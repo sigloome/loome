@@ -1,0 +1,6 @@
+# Self-install output of this repo: a build result, not source.
+/.loome/
+
+# Python bytecode
+__pycache__/
+*.pyc
