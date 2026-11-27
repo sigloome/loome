@@ -2,6 +2,26 @@
 
 只记录已确认的决定，最新的在前。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28（配置分层与密钥的落地）
+
+依据调研 workspace `local/research/harness-agnostic-core/C-config-layers.md`，原型在分支 `research/config-layers`。
+
+- **归属分五层：loome、组织、项目、个人、机器。** 组织层先只预留位置，出现 2 个项目的共同部分时再建。另有两类投射，不算归属：
+  - 宿主适配器（Claude Code、Codex）：只负责格式翻译和宿主自带的能力。
+  - 环境配置档（本机、云端、bot、同事机器）：决定权限姿态、启用哪些连接器、密钥从哪取。loome 自带每种环境的默认值；部署自己的授权（如 bot 的 `policy/routing.json`）留在部署里，loome 只给 schema 和 doctor 检查。
+- **合并规则：** 按 loome < 组织 < 项目 < 个人 < 环境 < 机器的顺序，标量由后者覆盖；权限列表取并集，deny 永远生效；连接器按名字整条覆盖。
+- **宿主文件都是生成物，不入库。** `.mcp.json`、`.codex/config.toml`、`settings.local.json`、Codex 的 profile 文件都由 restore 每次删掉重写。
+- **项目层入库在项目仓库。** 入库的内容：
+  - `.loome/config/connectors.json`：中性的连接器定义，只写密钥名；
+  - `.loome/config/externals.json`；
+  - `.claude/settings.json`：只放项目权限和 hook。宿主连接器和个人设备的权限移出，分别归适配器的本机默认和个人层。
+
+  workspace 照此迁移：取消忽略 `.claude/settings.json`，`.mcp.json` 和 `.codex/config.toml` 继续忽略，改为生成物。bot 的 MCP 网关同时改为读项目连接器，并在沙箱外从所有者的密钥库取值，不再读 `.mcp.json` 里的字面量 token。
+- **个人层放在单独的私有 GitHub env 仓库。** 内容为个人偏好、个人 skill（可限定给哪些宿主）、个人连接器、个人的外部安装器和密钥名单。活动安装里的 `~/.loome/user/` 只是 restore 的落点，源头在 env 仓库。云端 setup 能否克隆这个仓库，要先实测。
+- **密钥值只在机器层。** 默认存在 0600 的 `~/.loome/secrets.env`，卸载时保留；macOS Keychain、1Password 作为可选后端。值默认由 `loome secret-exec NAME… -- <命令>` 按服务注入，每个服务只拿到自己的密钥，宿主进程和 agent 的环境里不出现。宿主环境变量只作退路：Claude 用 `${NAME}`，Codex 用 `env_vars` 或 `bearer_token_env_var`。Claude 的 http 服务可以用 `headersHelper`。依据：Claude Code 2.1.332 实测，MCP 字段里的 `${NAME}` 会展开，stdio 服务会继承宿主的整个环境；codex-cli 0.163.0 实测，什么都不展开，也不把父进程环境传给 MCP 服务。
+- **安全姿态只由环境配置档放宽。** `bypassPermissions`、关闭危险模式提示、沙箱和联网设置都只出现在 `local` 配置档；云端、bot、同事机器默认不继承。其他层只能收紧。
+- **Codex 的环境配置档生成为 `$CODEX_HOME/<env>.config.toml`，用 `-p` 选用。** 实测 0.163.0 的 `[profiles.x]` 表会导致加载失败。Codex 的项目信任、Claude 的文件夹信任属于机器层，由 restore 按 clone 的实际位置重算。
+
 ## 2026-11-28（环境可移植与配置分层）
 
 - **所有配置都可移植，并按归属分开存放。** 至少分项目的和个人的：只对某个项目有用的 skill、文档、权限、功能开关等跟着项目走，克隆到要用这个项目的环境；个人的（如写周报的 skill）属于个人，作为个人副作用由 harness 管理。分开存放，新环境里按需组合。是否有更好的分类法待调研。
