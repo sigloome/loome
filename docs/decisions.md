@@ -22,7 +22,7 @@ These matched none of the ask cases (pause, framework-wide, irreversible, confli
 - Data that exists only on this machine stays local for now; `doctor` flags it as not recoverable, and an export is added. Its final home follows the project-data storage survey.
 - Codex's only hard enforcement is the pre-commit check; the doc-cleanup job never pushes on its own; the bot's Claude version is pinned at deploy, like its manifest.
 - Pitfall notes about repos the user doesn't control go into the separate project store, tagged with the repo, not into that repo (follows "where project data lives").
-- Humanizer: loome owns the style rules as a practice; the user gets an invoke-only skill; the bot prompt gets a short outbound style section.
+- 〔Superseded: this conflicts with the user's accepted decision in "the bot is a channel, a workflow and an environment". There, humanizer is a loome skill that the bot's outbound workflow invokes as an explicit step (`/humanizer-zh <draft>`), and the bot-prompt style section was rejected ("Actually, I think we have made it wrong here…", then "Accept all three").〕 Humanizer: loome owns the style rules as a practice; the user gets an invoke-only skill; the bot prompt gets a short outbound style section.
 - The architecture Claude Doc is archived with a banner pointing to this file and the README; it is no longer maintained.
 - `research/config-layers` is not merged yet; it lands together with the retention-mode design.
 - The bot migration-plan session starts after the storage and retention designs are settled.
@@ -222,7 +222,7 @@ On pinning the bot manifest at deploy:
 - **宿主文件都是生成物，不入库。** `.mcp.json`、`.codex/config.toml`、`settings.local.json`、Codex 的 profile 文件都由 restore 每次删掉重写。
 - **项目层入库在项目仓库。** 入库的内容：
   - `.loome/config/connectors.json`：中性的连接器定义，只写密钥名；
-  - `.loome/config/externals.json`；
+  - `.loome/config/externals.json`；〔Superseded by "decided by the agent under the 'when to ask' rubric": no `externals.json`. Each external source is one line naming its origin and how to check it.〕
   - `.claude/settings.json`：只放项目权限和 hook。宿主连接器和个人设备的权限移出，分别归适配器的本机默认和个人层。
 
   workspace 照此迁移：取消忽略 `.claude/settings.json`，`.mcp.json` 和 `.codex/config.toml` 继续忽略，改为生成物。bot 的 MCP 网关同时改为读项目连接器，并在沙箱外从所有者的密钥库取值，不再读 `.mcp.json` 里的字面量 token。
