@@ -331,38 +331,70 @@ def _event_list(doc: dict, host: dict, event: str) -> list:
         return []
 
 
-def _trust_records(spec: dict, specs: list[dict], scope: Scope, records: list[dict]) -> list[dict]:
-    """Trust records for loome's hook entries at the positions they will have.
+def _trust_layout(doc: dict, host: dict, event: str, pattern) -> tuple[list, list, dict]:
+    """(current list, indices of loome entries, user index -> index after install).
 
-    Install removes loome's entries and appends them after the user's, so an
-    entry's group index is (number of user entries) + its order among loome's.
-    A user's own `enabled` setting on such a record is kept.
+    Install removes loome's entries and appends them after the user's, so
+    user entries close up at the front, in order.
     """
+    lst = _event_list(doc, host, event)
+    ours = [i for i, x in enumerate(lst) if any(pattern.search(c) for c in _commands(x))]
+    users = [i for i in range(len(lst)) if i not in ours]
+    return lst, ours, {old: new for new, old in enumerate(users)}
+
+
+def _trust_context(spec: dict, specs: list[dict], scope: Scope):
     host = _trust_host(spec, specs)
     mod = _trust_module(spec)
     ctx = adapter_context(scope, host)
-    pattern = _command_pattern(scope, specs)
-    doc = _hooks_doc(scope, host)
-    hooks_file = str(scope.host / host_file(host, scope))
+    # The adapter knows the exact path string the host uses in its keys.
+    hooks_file = (mod.trust_hooks_path(ctx) if hasattr(mod, "trust_hooks_path")
+                  else str(scope.host / host_file(host, scope)))
     config = mod.trust_config(ctx)
     try:
         state = ((toml_load(Path(config)).get("hooks") or {}).get("state") or {})
     except ValueError:
-        state = {}
+        state = None
+    return host, mod, hooks_file, config, state
+
+
+def _trust_records(spec: dict, specs: list[dict], scope: Scope, records: list[dict]) -> list[dict]:
+    """Trust records for the hook entries at the positions they will have.
+
+    loome's own entries get a record with their current hash (keeping a
+    user's `enabled`). A user entry that install moves to another index
+    keeps its record, moved to the new key, so it stays trusted.
+    """
+    host, mod, hooks_file, config, state = _trust_context(spec, specs, scope)
+    state = state or {}
+    pattern = _command_pattern(scope, specs)
+    doc = _hooks_doc(scope, host)
     out = []
+
+    def record(key_, value):
+        out.append({"kind": "toml-table", "file": config,
+                    "path": ["hooks", "state", key_], "value": value})
+
     for event in host["events"].values():
-        users = [x for x in _event_list(doc, host, event)
-                 if not any(pattern.search(c) for c in _commands(x))]
+        lst, ours, moved = _trust_layout(doc, host, event, pattern)
+        for old, new in moved.items():
+            for h in range(len(lst[old].get("hooks", [])) if isinstance(lst[old], dict) else 0):
+                old_key = mod.trust_entry(event, old, h, lst[old], hooks_file)[0]
+                if old != new and isinstance(state.get(old_key), dict):
+                    record(mod.trust_entry(event, new, h, lst[old], hooks_file)[0],
+                           state[old_key])
         mine = [r["value"] for r in records if r["kind"] == "json-list-item"
                 and r["file"] == host_file(host, scope) and r["path"] == [*host["path"], event]]
         for i, group in enumerate(mine):
+            # The matching entry's current position, for its enabled setting.
+            prev = next((o for o in ours if lst[o] == group), None)
             for h, _handler in enumerate(group["hooks"]):
-                state_key, table = mod.trust_entry(event, len(users) + i, h, group, hooks_file)
-                old = state.get(state_key)
+                state_key, table = mod.trust_entry(event, len(moved) + i, h, group, hooks_file)
+                old = state.get(mod.trust_entry(event, prev, h, group, hooks_file)[0]
+                                if prev is not None else state_key)
                 if isinstance(old, dict) and "enabled" in old:
                     table = dict(table, enabled=old["enabled"])
-                out.append({"kind": "toml-table", "file": config,
-                            "path": ["hooks", "state", state_key], "value": table})
+                record(state_key, table)
     return out
 
 
@@ -475,32 +507,26 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
             if isinstance(value, dict) and mod.owns_mcp(value, ctx):
                 add({"kind": "toml-table", "file": file, "path": [table, name], "value": value})
 
-    # Hook trust records: keyed by hooks file, event and position. Ours when
-    # that position holds a loome entry now, or will after install (every
-    # slot past the user's own entries), or holds nothing at all.
+    # Hook trust records, keyed by hooks file, event and position. loome
+    # claims the record of a position that holds a loome entry, of a user
+    # entry that install will move (the record is rewritten at its new key),
+    # and of a position that holds nothing. Records of user entries that
+    # stay where they are are never touched.
     for s in specs:
         if s.get("kind") != "hook-trust":
             continue
-        host = _trust_host(s, specs)
-        mod = _trust_module(s)
-        ctx = adapter_context(scope, host)
-        doc = _hooks_doc(scope, host)
-        hooks_file = str(scope.host / host_file(host, scope))
-        config = mod.trust_config(ctx)
-        try:
-            state = ((toml_load(Path(config)).get("hooks") or {}).get("state") or {})
-        except ValueError:
+        host, mod, hooks_file, config, state = _trust_context(s, specs, scope)
+        if state is None:
             continue
+        doc = _hooks_doc(scope, host)
         for state_key, value in sorted(state.items() if isinstance(state, dict) else []):
             parsed = mod.parse_trust_key(state_key, hooks_file)
             if parsed is None or parsed[0] not in host["events"].values():
                 continue
             event, group_index, _h = parsed
-            lst = _event_list(doc, host, event)
-            users = sum(1 for x in lst if not any(pattern.search(c) for c in _commands(x)))
-            current_is_ours = group_index < len(lst) and any(
-                pattern.search(c) for c in _commands(lst[group_index]))
-            if current_is_ours or group_index >= users:
+            lst, ours, moved = _trust_layout(doc, host, event, pattern)
+            if (group_index >= len(lst) or group_index in ours
+                    or moved.get(group_index, group_index) != group_index):
                 add({"kind": "toml-table", "file": config,
                      "path": ["hooks", "state", state_key], "value": value})
 

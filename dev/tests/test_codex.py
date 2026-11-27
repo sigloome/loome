@@ -185,6 +185,35 @@ class CodexPointerTests(CodexTestCase):
         self.assertIs(rec["enabled"], False)
         self.ok(self.doctor())
 
+    def test_user_hook_moved_by_install_keeps_its_trust(self):
+        self.add_hooks()
+        self.ok(self.install_user())
+        hooks_file = self.codex_home / "hooks.json"
+        doc = json.loads(hooks_file.read_text())
+        user = {"hooks": [{"type": "command", "command": "mine-after"}]}
+        doc["hooks"]["SessionStart"].append(user)  # [loome, user]
+        hooks_file.write_text(json.dumps(doc))
+        cfg = self.codex_home / "config.toml"
+        cfg.write_text(cfg.read_text() + f'\n[hooks.state."{hooks_file}:session_start:1:0"]\n'
+                       'trusted_hash = "sha256:users-own"\n')
+        self.ok(self.install_user())  # becomes [user, loome]
+        state = self.trust_state()
+        self.assertEqual(state[f"{hooks_file}:session_start:0:0"]["trusted_hash"],
+                         "sha256:users-own")
+        self.assertNotEqual(state[f"{hooks_file}:session_start:1:0"]["trusted_hash"],
+                            "sha256:users-own")
+        self.ok(self.doctor())
+
+    def test_trust_key_uses_home_as_given(self):
+        # Codex keys $HOME/.codex/hooks.json without resolving symlinks.
+        link = self.tmp / "home-link"
+        link.symlink_to(self.home)
+        env = dict(self.env, HOME=str(link))
+        self.add_hooks()
+        self.ok(self.loome("install", env=env))
+        state = self.trust_state()
+        self.assertIn(f"{link}/.codex/hooks.json:session_start:0:0", state)
+
     def test_repo_hooks_are_trusted_in_user_config(self):
         self.add_hooks()
         self.ok(self.install_repo())

@@ -179,6 +179,25 @@ def _codex_home() -> Path:
     return Path(value).expanduser().resolve() if value else Path.home().resolve() / ".codex"
 
 
+def _key_home() -> Path:
+    """$CODEX_HOME as Codex spells it in hook trust keys.
+
+    Codex canonicalizes a set CODEX_HOME but uses $HOME/.codex as given
+    (no symlink resolution) when it is unset, e.g. /tmp vs /private/tmp.
+    """
+    value = os.environ.get("CODEX_HOME")
+    if value:
+        return Path(value).expanduser().resolve()
+    return Path(os.environ.get("HOME") or str(Path.home())) / ".codex"
+
+
+def trust_hooks_path(ctx: dict) -> str:
+    """The hooks.json path string Codex puts in this install's trust keys."""
+    if ctx["kind"] == "user":
+        return str(_key_home() / "hooks.json")
+    return str(Path(ctx["host"]) / ".codex" / "hooks.json")
+
+
 def _load_toml(path: Path) -> dict:
     try:
         return tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
@@ -191,10 +210,8 @@ def doctor_warnings(ctx: dict, is_ours) -> list[str]:
     out = []
     home = _codex_home()
     user_cfg = _load_toml(home / "config.toml")
-    if ctx["kind"] == "user":
-        hooks_file = home / "hooks.json"
-    else:
-        hooks_file = Path(ctx["host"]) / ".codex" / "hooks.json"
+    hooks_file = Path(trust_hooks_path(ctx))
+    if ctx["kind"] != "user":
         cfg = Path(ctx["host"]) / ".codex" / "config.toml"
         if cfg.is_file() and subprocess.run(
                 ["git", "-C", ctx["host"], "check-ignore", "-q", ".codex/config.toml"],
