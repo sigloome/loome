@@ -2,6 +2,41 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (the bot is a channel, a workflow and an environment)
+
+Background: workspace `local/research/harness-agnostic-core/B2-bot-as-channel.md`.
+
+- **A bot is three things combined, not a delivery specialization.**
+  - A **channel**: a connector that receives and sends messages, such as DingTalk.
+  - A **workflow** defined in loome core: receive → authorize → route → prepare worktree → run the agent → polish → sanitize → send → record. The agent (Claude Code or Codex) runs through the host adapters' headless-runner port. Step state lives in a run store in the active install's `local/` (SQLite), so failures can be retried and diagnosed.
+  - An **environment profile**: sandbox, permissions, connectors, skills, which channels are attached and who may trigger them.
+
+  The "bot harness" profile is dropped from `profiles/`; this replaces that part of the 2026-11-25 "three specializations" decision. Talking to the outside is an ability any environment can attach (local, cloud, bot host). Whether an environment may do so is set by its own profile, not by the bot. 〔Agent's reading of "where the bot I can't decide it".〕
+- **A bot run's agent works as it does when used directly.** Every mode gets the Skill tool, limited to the skills its environment profile and the caller's mode allow (for example, `ro` allows only read-only skills). Skill versions stay pinned at deploy time. This replaces "only remote dev runs load skills, from a hard-coded list".
+- **humanizer is a loome skill.** It goes in `practices/humanizer-zh/` with its upstream source tagged, and is used both by the person and by the bot environment. The DingTalk channel's outbound workflow invokes it as an explicit step (`/humanizer-zh <draft>`) before sanitizing and sending. It stays `disable-model-invocation: true`, so it never fires on its own in ordinary sessions. Tested on Claude Code 2.1.332 headless: a manual-only skill runs when invoked by slash name, and the model cannot trigger it unprompted. The Codex equivalent is not tested. This supersedes the "not decided yet" humanizer item in the section below.
+- **The owner's personal skills (env repo, pinned to a commit) load only in runs the owner triggers.** Runs triggered by others, including group chats, use only loome and project skills.
+- **Folder direction** 〔Agent's proposal, accepted as a whole; details may change during the split〕:
+  - `core/` gains channel, runner and connector-proxy ports, the request workflow, the run-store schema and environment-profile defaults (`core/environments/`).
+  - `adapters/claude-code/` and `adapters/codex/` gain a `runner/` port.
+  - New adapters: `adapters/dingtalk/` (channel, outbound steps, chat collector), `adapters/figma/`, a macOS sandbox adapter and a remote-execution adapter.
+  - What remains of workspace `modules/bot-harness/` (botctl, deploy, access-data schema) is the bot deployment, which moves to its own repo as already decided.
+
+### 用户原话
+
+The user replied to the redesign proposal's three decisions (drop the bot-harness profile; skills in every bot mode with humanizer as an explicit outbound step; owner's personal skills only in owner-triggered runs):
+
+> Accept all three
+
+The replies that led to the proposal are quoted in full in B2-bot-as-channel.md §6. The central ones:
+
+> I think a bot should have some skills and connectors that actually run it, just like a workflow.
+>
+> We define the workflow in the harness, but to run it, we still need other tools like an agent (such as Cloud Code or Codex, which we already have in the adapters) to read and write data. Additionally, to handle failures, we might need a database. I think that makes sense.
+
+> Actually, I think we have made it wrong here. The humanizer should be a skill which should be in the bot environment, and I don't think bots don't need skills. We shall let it use the skills, or if it can't, that's something wrong
+
+> I don't know what we should design for it. But I believe that the bot is just an interface that connects to the agent, and the agent should be able to work as when we use agents directly. But it's just communicating with bots, so I think there is something wrong.
+
 ## 2026-11-28 (skill placement: weekly report, Figma, DingTalk, humanizer)
 
 Background: workspace `local/research/harness-agnostic-core/C-config-layers.md` §4.5.
@@ -11,7 +46,7 @@ Background: workspace `local/research/harness-agnostic-core/C-config-layers.md` 
   - `figma-use`, `figma-generate-design`, `figma-generate-library` → `adapters/figma/`;
   - `reading-dingtalk-chats` → `adapters/dingtalk/`, as the intake collector and messaging port;
   - `manage-dingtalk-bot` and `grant-dingtalk-bot-access` → the bot environment profile.〕
-- humanizer: **not decided yet.** The user sees it as a personal tool, but wants the bot to apply it to DingTalk messages before sending. The agent's suggestion is waiting for an answer:
+- 〔Superseded by "the bot is a channel, a workflow and an environment" above.〕 humanizer: **not decided yet.** The user sees it as a personal tool, but wants the bot to apply it to DingTalk messages before sending. The agent's suggestion is waiting for an answer:
   - the rules (`humanizer-zh/patterns/`) become a source-tagged loome practice;
   - the skill stays invoke-only for personal editing;
   - the DingTalk adapter condenses the rules into a short outbound style section in the bot's system prompt, because bot `ro`/`qa` runs have no Skill tool;
