@@ -2,6 +2,18 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (where project data lives)
+
+- Keeping project data in the project's own repo is preferred where possible. Some repos can't take these files (the user can't freely add harness data to them), so only some data goes into project repos, and the rest needs separate storage — possibly a database, possibly in the cloud. To be surveyed.
+- Every stored skill, decision and doc is tagged with its project, requirement and repos; one item can link to several repos, and data must be queryable by repo. 〔Relayed from the eval session's reading of the user's dictation; the tagging itself was not contradicted.〕
+- 〔Agent's reading: "almost never reproduce" is likely dictation for repos the user doesn't control (business repos owned by other teams).〕
+
+### 用户原话
+
+> Actually, I think it's very good if it stays in the project report. But Nielsen has a problem that I almost never reproduce, so I can't just decide to add such files into them.
+>
+> I think we can put data into some of them, but not all, so we need another storage to store them. I think it may be a database, and it could be something in the cloud. Maybe you can You can survey  it.
+
 ## 2026-11-28 (the bot is a channel, a workflow and an environment)
 
 Background: workspace `local/research/harness-agnostic-core/B2-bot-as-channel.md`.
