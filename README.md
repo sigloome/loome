@@ -2,7 +2,27 @@
 
 一个以 skills 为基础、与具体 Agent 工具无关的 harness。仓库本身是干净、无状态的 skills 与工具集合；安装到目标仓库后，产生的副作用都收在目标仓库的 `.loome/` 下。
 
-状态：初始化中，尚无可安装的内容。
+状态：已有源码分组、首个 `install`/`uninstall`/`doctor` 和一个占位 skill（`loome-doctor`）。
+
+## 目录
+
+| 目录 | 内容 | 是否安装 |
+| --- | --- | --- |
+| [core/](core/README.md) | 通用交付模型；`formats/` 放多个工具共用的宿主格式 | 是 |
+| [profiles/](profiles/README.md) | 配置档（特化） | 是 |
+| [practices/](practices/README.md) | 引入的第三方实践，标注来源 | 是 |
+| [install/](install/README.md) | 安装、升级、卸载、体检 | 是 |
+| [adapters/](adapters/README.md) | 按工具分包的适配器 | 是 |
+| [dev/](dev/README.md) | loome 自身的开发工具与测试 | 否 |
+
+## 使用
+
+```bash
+python3 install/loome.py install --target <目标仓库根目录>
+python3 .loome/install/loome.py doctor
+```
+
+本仓库自安装：`python3 install/loome.py install --target .`。测试：`python3 -m unittest discover -s dev/tests -v`。命令行为、退出码和账本格式见 [install/README.md](install/README.md)。
 
 ## 约定（已确认）
 
@@ -16,4 +36,10 @@
 
 ## 待定
 
-- 暂无。下一步建目录结构、写首个 install 和 doctor。决定记录见 [docs/decisions.md](docs/decisions.md)。
+- 迁移命令（布局变更，执行前备份并经人工批准）未实现。
+- `AGENTS.md` 受管区块（在 init 和 doctor 时询问）未实现。
+- 尚无 `loome` 命令行入口，暂用 `python3 install/loome.py`。
+- 只有 `.agents/skills`、Claude Code、git 三类指针；其他宿主的适配器未写。
+- 核心的工作项、收件模型代码未写。
+
+决定记录见 [docs/decisions.md](docs/decisions.md)。

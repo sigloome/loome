@@ -2,6 +2,20 @@
 
 只记录已确认的决定，最新的在前。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-27（安装与体检）
+
+- 安装命令为 `python3 install/loome.py install --target <仓库根>`，只能从源码仓库运行；体检用安装后的副本 `python3 .loome/install/loome.py doctor`。只用 Python 标准库。
+- 安装账本放 `.loome/install-ledger.json`，随安装结果入库（不放 `.loome/local/`）：别的 clone 升级时要靠它判断文件归属。账本只含源码提交号和目标状态，不含时间戳和本机绝对路径，同一源码重装时字节不变。
+- 指针由适配器包根目录或 `core/formats/<格式>/` 下的 `pointers.json` 声明；`install/` 只实现通用的几类记录：`symlink`（由 `skill-links` 展开）、`json-list-item`、`git-config`、`gitignore-line`。`pointers.json` 是安装元数据，不算端口。
+- `install/` 可以假定目标是 git 仓库（检查忽略规则、写 `.gitignore`）；git hook 和 `core.hooksPath` 归 `adapters/git/`。
+- skill 以“每个 skill 一条软链”的方式放进 `.agents/skills/<name>`、`.claude/skills/<name>`，不整体链接目录，宿主目录里原有的 skill 不受影响。skill 名在所有分组间必须唯一。
+- 冲突默认整体阻断、不做任何改动（退出码 1）；`--skip-conflicts` 应用其余部分，冲突项原样保留并列出（退出码 3）。已存在但内容不同的宿主位置（指向别处的软链、别的 `core.hooksPath`、`.git/hooks` 里已有的 hook）也算冲突。
+- 指针记录带 `written`，卸载只撤销 loome 自己写入的；安装前就已满足的条目保留。
+- 用户所有的文件来自 `install/templates/`，目前只有 `.loome/config/loome.json`（`state_root`，默认 null）。
+- 卸载已实现：保留 `.loome/config/`、`.loome/local/`；`.loome/local/` 还在时保留它的忽略规则。
+- 提交前检查：`adapters/git/hooks/pre-commit` 运行 doctor，有问题时阻止提交。
+- 本仓库自安装写出的宿主指针（`.agents/skills/loome-*`、`.claude/skills/loome-*`、`.claude/settings.json`）和 `.loome/` 一样被忽略。以后本仓库需要入库的 Claude 设置时再改。
+
 ## 2026-11-27
 
 - 适配器按工具分包，包内按端口分子目录。多个工具共用的格式（如 `.agents/skills`、Claude 式 hook JSON）放 `core/formats/`；涉及两个工具的代码归持有凭据或策略的一方，另一方只经核心契约提供数据；适配器包之间不互相 import；同一端口的通用逻辑（访问控制、外部写入确认等）放核心。
