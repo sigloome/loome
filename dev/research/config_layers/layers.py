@@ -22,10 +22,13 @@ import sys
 import tomllib
 from pathlib import Path
 
-SECRET_KEY = re.compile(r"(TOKEN|PASSWORD|PASSWD|SECRET|API_?KEY|_KEY$|^KEY$|PRIVATE|AUTH|CREDENTIAL|COOKIE|SESSION)", re.I)
-SECRET_FLAG_NAME = r"[a-z0-9-]*(?:api-?key|key|token|password|passwd|secret|auth|credential)"
-SECRET_FLAG = re.compile(rf"^--({SECRET_FLAG_NAME})=(.+)$", re.I)
-SECRET_FLAG_BARE = re.compile(rf"^--({SECRET_FLAG_NAME})$", re.I)
+SECRET_KEY = re.compile(r"(TOKEN|PASSWORD|PASSWD|SECRET|API_?KEY|_KEY$|^KEY$|PRIVATE_KEY|CREDENTIAL|COOKIE"
+                        r"|^AUTH$|_AUTH$|AUTHORIZATION|SESSION_?ID$)", re.I)
+SECRET_FLAG_NAME = r"[a-z0-9-]*(?:api-?key|token|password|passwd|secret|credential)"
+SECRET_FLAG = re.compile(rf"^--((?!no-){SECRET_FLAG_NAME}|[a-z0-9-]*-key)=(.+)$", re.I)
+# A bare flag takes the next argument as its value only for clearly secret names (never --no-*).
+SECRET_FLAG_BARE = re.compile(rf"^--((?!no-){SECRET_FLAG_NAME})$", re.I)
+NOT_A_SECRET = re.compile(r"^(true|false|null|yes|no|on|off|\d+)$", re.I)
 SECRET_QUERY = re.compile(r"([?&](?:[a-z_]*(?:key|token|secret|password|auth)[a-z_]*)=)([^&#]+)", re.I)
 # Shapes of common tokens, scanned in every snapshot file whether or not the value was recognised.
 TOKEN_SHAPES = re.compile(r"(glpat-[\w-]{10,}|figd_[\w-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|"
@@ -90,7 +93,9 @@ class Secrets:
         self.values: set[str] = set()
 
     def note(self, name: str, value: str, where: str) -> str:
-        if value and not value.startswith("${"):
+        # Only values that could plausibly be secrets join the leak scan; short values, booleans and
+        # numbers would match unrelated text everywhere and abort every snapshot.
+        if value and not value.startswith("${") and len(value) >= 8 and not NOT_A_SECRET.match(value):
             self.values.add(value)
         self.names.setdefault(name, [])
         if where not in self.names[name]:
@@ -135,7 +140,17 @@ def neutral_server(name: str, spec: dict, sec: Secrets, where: str) -> dict:
         bare = SECRET_FLAG_BARE.match(a)
         if m or bare:
             var = (m or bare).group(1).upper().replace("-", "_")
-            value = m.group(2) if m else next(it, "")
+            if bare:
+                nxt = next(it, None)
+                if nxt is None or str(nxt).startswith("-"):
+                    # A flag without a value: keep both as plain args.
+                    args.append(a)
+                    if nxt is not None:
+                        args.append(str(nxt))
+                    continue
+                value = str(nxt)
+            else:
+                value = m.group(2)
             sec.note(var, value, where)
             # Most CLIs also read the same value from the environment; pass it there, not in argv.
             env[var] = {"secret": var}
@@ -381,7 +396,7 @@ def snapshot(home: Path, repo: Path, out: Path) -> dict:
     for p in out.rglob("*"):
         if p.is_file():
             text = p.read_text(errors="ignore")
-            if any(v in text for v in sec.values if len(v) >= 4) or TOKEN_SHAPES.search(text):
+            if any(v in text for v in sec.values) or TOKEN_SHAPES.search(text):
                 leaks.append(str(p.relative_to(out)))
     if leaks:
         shutil.rmtree(out)
@@ -536,7 +551,10 @@ def restore(snap: Path, home: Path, repo: Path, env_name: str, secrets: Path | N
     for s in list(proj_enabled.values()) + list(person_enabled.values()):
         needed |= {v["secret"] for v in s.get("env", {}).values() if "secret" in v}
         needed |= set(s.get("secret_headers", {}).values())
-        needed |= set(re.findall(r"\$\{(\w+)\}", s.get("url", "")))
+        # ${NAME} references left in the URL, args or plain env values (query-string secrets).
+        refs = " ".join([s.get("url", ""), *map(str, s.get("args", [])),
+                         *(str(v.get("value", "")) for v in s.get("env", {}).values())])
+        needed |= set(re.findall(r"\$\{(\w+)\}", refs))
         if s.get("bearer_secret"):
             needed.add(s["bearer_secret"])
     for n in sorted(needed):

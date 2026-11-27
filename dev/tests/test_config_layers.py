@@ -251,6 +251,22 @@ class RetentionGitTests(TempRepo):
         lines = (husky / "pre-commit").read_text().splitlines()
         self.assertEqual(lines, ["#!/bin/sh", "loome doctor # loome", "exec npm test"])
 
+    def test_hook_line_not_inside_a_branch(self):
+        husky = self.repo / ".husky"
+        (husky / "_").mkdir(parents=True)
+        (husky / "pre-commit").write_text("if ! npm test; then\n  exit 1\nfi\n")
+        git(self.repo, "add", ".husky/pre-commit")
+        git(self.repo, "commit", "-qm", "husky")
+        git(self.repo, "config", "core.hooksPath", ".husky/_")
+        self.apply(retention.resolve({}, {}, False), doctor_cmd="loome doctor")
+        self.assertEqual((husky / "pre-commit").read_text().splitlines()[-1], "loome doctor # loome")
+
+    def test_gitignore_keeps_user_blank_lines(self):
+        self.make_controlled()
+        (self.repo / ".gitignore").write_text("\n# mine\nnode_modules/\n")
+        self.apply(retention.resolve({}, {}, True))
+        self.assertTrue((self.repo / ".gitignore").read_text().startswith("\n# mine\nnode_modules/\n"))
+
 
 class LayersRestoreTests(TempRepo):
     def make_snapshot(self):
@@ -374,6 +390,27 @@ class SnapshotSecretTests(TempRepo):
         layers.restore(out, self.home, self.repo, "local", None)
         mcp = json.loads((self.repo / ".mcp.json").read_text())["mcpServers"]
         self.assertTrue(mcp["b"]["headers"]["PRIVATE-TOKEN"].startswith("${"))
+
+    def test_boolean_flags_and_lookalike_names_are_not_secrets(self):
+        sec = layers.Secrets()
+        out = layers.neutral_server("x", {
+            "command": "npx", "args": ["--no-auth", "--port", "3000", "--oauth", "--hotkey", "k", "--token"],
+            "env": {"AUTH_ENABLED": "true", "OAUTH_CALLBACK_URL": "http://localhost:1/cb",
+                    "AUTHOR": "someone", "SESSION_TIMEOUT": "30"}}, sec, "t")
+        self.assertEqual(out["args"], ["--no-auth", "--port", "3000", "--oauth", "--hotkey", "k", "--token"])
+        self.assertEqual(sec.names, {})
+        self.assertTrue(all("value" in v for v in out["env"].values()))
+
+    def test_snapshot_with_booleans_does_not_abort(self):
+        self.make_source()
+        person = self.home / ".claude/settings.json"
+        person.parent.mkdir(parents=True, exist_ok=True)
+        person.write_text(json.dumps({"includeCoAuthoredBy": False, "theme": "auto",
+                                      "permissions": {"allow": ["Bash(ls)"]}}))
+        (self.repo / ".mcp.json").write_text(json.dumps({"mcpServers": {
+            "c": {"command": "npx", "args": [], "env": {"FEATURE": "true", "GITLAB_TOKEN": "true-ish-but-long-value"}}}}))
+        index = layers.snapshot(self.home, self.repo, self.tmp / "snap")
+        self.assertIn("GITLAB_TOKEN", index["secrets"])
 
     def test_token_shape_in_copied_hook_refuses_snapshot(self):
         self.make_source(extra_hook="curl -H 'PRIVATE-TOKEN: glpat-" + "abcdefghijklmnopqrst' x")

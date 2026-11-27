@@ -151,7 +151,8 @@ def merge_hook_line(repo: Path, rel: str, command: str | None) -> None:
     text = p.read_text()
     lines = LINE.sub("", text).splitlines(keepends=True)
     if command:
-        at = next((i for i, ln in enumerate(lines) if re.match(r"\s*(exec|exit)\b", ln)), len(lines))
+        # Only a top-level (unindented) exec/exit ends the script; an indented one sits inside a branch.
+        at = next((i for i, ln in enumerate(lines) if re.match(r"(exec|exit)\b", ln)), len(lines))
         if at == len(lines) and lines and not lines[-1].endswith("\n"):
             lines[-1] += "\n"
         lines.insert(at, f"{command}{MARK}\n")
@@ -162,8 +163,8 @@ def merge_hook_line(repo: Path, rel: str, command: str | None) -> None:
 
 def _marked(text: str, lines: list[str]) -> str:
     """Replace the loome-marked section of a clone-local info file."""
-    text = re.sub(rf"(?:^|\n){re.escape(BEGIN)}\n.*?{re.escape(END)}\n?", "\n", text, flags=re.S).strip("\n")
-    parts = [text] if text else []
+    text = re.sub(rf"(?:^|\n){re.escape(BEGIN)}\n.*?{re.escape(END)}\n?", "\n", text, flags=re.S).rstrip("\n")
+    parts = [text] if text.strip("\n") else []
     if lines:
         parts.append("\n".join([BEGIN, *lines, END]))
     return "\n".join(parts) + "\n" if parts else ""
