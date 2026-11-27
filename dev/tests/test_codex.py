@@ -204,6 +204,24 @@ class CodexPointerTests(CodexTestCase):
                             "sha256:users-own")
         self.ok(self.doctor())
 
+    def test_uninstall_keeps_moved_user_hook_trust(self):
+        self.add_hooks()
+        self.ok(self.install_user())
+        hooks_file = self.codex_home / "hooks.json"
+        doc = json.loads(hooks_file.read_text())
+        doc["hooks"]["SessionStart"].append({"hooks": [{"type": "command", "command": "mine"}]})
+        hooks_file.write_text(json.dumps(doc))  # [loome, user]
+        cfg = self.codex_home / "config.toml"
+        cfg.write_text(cfg.read_text() + f'\n[hooks.state."{hooks_file}:session_start:1:0"]\n'
+                       'trusted_hash = "sha256:users-own"\n')
+        self.ok(self.loome("uninstall"))  # becomes [user]
+        self.assertEqual(self.trust_state(), {
+            f"{hooks_file}:session_start:0:0": {"trusted_hash": "sha256:users-own"}})
+
+    def test_host_home_variables_do_not_leak_into_tests(self):
+        self.assertNotIn("CODEX_HOME", self.env)
+        self.assertNotIn("CLAUDE_CONFIG_DIR", self.env)
+
     def test_trust_key_uses_home_as_given(self):
         # Codex keys $HOME/.codex/hooks.json without resolving symlinks.
         link = self.tmp / "home-link"
@@ -398,6 +416,14 @@ class McpTests(CodexTestCase):
             self.assertEqual(r.returncode, 2, (servers, r.stdout, r.stderr))
             self.assertNotIn("abc123", r.stderr)
         self.assertFalse((self.codex_home / "config.toml").exists())
+
+    def test_credentials_in_url_are_refused(self):
+        self.ok(self.install_user())
+        for url in ("https://bob:pw123@h/mcp", "https://h/mcp?access_token=pw123"):
+            self.write_mcp(self.root, {"x": {"url": url}})
+            r = self.install_user()
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertNotIn("pw123", r.stderr)
 
     def test_user_table_with_same_name_blocks(self):
         self.codex_home.mkdir()

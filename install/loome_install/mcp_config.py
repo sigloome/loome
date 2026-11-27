@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+from urllib.parse import parse_qsl, urlsplit
 
 from . import secrets
 from .common import CONFIG_NAME, LoomeError, Scope
@@ -74,6 +75,16 @@ def _check(where: str, name: str, decl) -> None:
     for key in ("command", "url", "cwd"):
         if key in decl and not isinstance(decl[key], str):
             raise LoomeError(f"{where}: '{key}' must be a string")
+    if "url" in decl:
+        parts = urlsplit(decl["url"])
+        if parts.username or parts.password:
+            raise LoomeError(f"{where}: 'url' carries credentials (user:pass@); "
+                             "use bearer_secret or a header {\"secret\": NAME}")
+        names = [k for k, _v in parse_qsl(parts.query, keep_blank_values=True)
+                 if secrets.looks_secret(k)]
+        if names:
+            raise LoomeError(f"{where}: 'url' query parameter {names[0]!r} looks like a "
+                             "secret; use bearer_secret or a header {\"secret\": NAME}")
     args = decl.get("args", [])
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         raise LoomeError(f"{where}: 'args' must be a list of strings")

@@ -19,6 +19,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SOURCE_ITEMS = ("core", "profiles", "practices", "install", "adapters")
 SKILL = "core/skills/loome-doctor"
+HOST_HOME_VARS = ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
 
 
 def sh(cwd, *args, env=None, check=True):
@@ -34,8 +35,10 @@ class LoomeTestCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = self.tmp / "home"
         self.home.mkdir()
+        # Host homes that override $HOME (e.g. CODEX_HOME) must not leak in:
+        # they would point the tests at the developer's real config.
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith(("LOOME_", "GIT_"))}
+                    if not k.startswith(("LOOME_", "GIT_")) and k not in HOST_HOME_VARS}
         self.env.update(HOME=str(self.home), GIT_CONFIG_NOSYSTEM="1")
         # A private copy of the source so tests can simulate upgrades.
         self.source = self.tmp / "source"

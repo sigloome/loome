@@ -166,7 +166,8 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
     # Pointers: find what is ours (declared by the source or the installed
     # copy), delete all of it, write the desired set.
     found = pointers.discover(scope, [source, root])
-    want = [] if uninstall else pointers.desired(source, scope, found)
+    want = (pointers.kept_user_trust(source, scope) if uninstall
+            else pointers.desired(source, scope, found))
     if uninstall:
         keep = [r for r in found if r["kind"] == "gitignore-line" and scope.local.exists()]
         if keep:

@@ -398,6 +398,17 @@ def _trust_records(spec: dict, specs: list[dict], scope: Scope, records: list[di
     return out
 
 
+def kept_user_trust(tree: Path, scope: Scope) -> list[dict]:
+    """On uninstall: the user's trust records, re-keyed to where their hooks
+    move once loome's entries are gone. They are the user's, so they stay."""
+    specs = load_specs(tree, scope)
+    out = []
+    for spec in specs:
+        if spec.get("kind") == "hook-trust":
+            out.extend(_trust_records(spec, specs, scope, []))
+    return out
+
+
 def _mcp_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
     """Tables the adapter renders from the install's MCP server declarations."""
     servers = mcp_config.load(scope)
