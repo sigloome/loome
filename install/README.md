@@ -71,8 +71,11 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 | --- | --- |
 | `skill-links`（`dir`） | `dir` 下的软链，目标落在安装目录内 |
 | `json-list-item`（`file`、`path`、`value`） | JSON 列表里等于声明值的条目 |
+| `json-list-item` 加 `"match": "command"` | 该列表里任何 `command` 字符串指向安装目录内（`~/.loome/…`、`$HOME/.loome/…`、仓库内的 `.loome/…` 或安装目录绝对路径）的条目，用于 hook 这类条目 |
 | `git-config`（`key`、`value`，仅仓库级） | 本机 git config 的值等于声明值 |
 | 安装自带：`.loome/local/` 忽略规则（仅仓库级） | `.gitignore` 里紧跟在 `# loome` 标记下的 `/.loome/local/` 一行；仓库已有别的规则忽略它时不写 |
+
+`value` 可以是字符串或 JSON 对象，`{loome}` 在其中任何字符串里展开。以后按配置生成的指针（如 `loome repos sync` 的 PreToolUse 钩子）也在“应有的一组”里算出：同一位置上按命令路径认出、但不在应有一组里的条目算过期，安装时删掉，doctor 报出，卸载全部删除。
 
 声明从源码和已安装副本两处读，所以源码里删掉的 skill，其旧软链也能被找到并删除。删掉重写的结果只取决于源码和范围：重复安装、卸载后再装，宿主文件字节不变；JSON 文件统一按 2 空格缩进写出，loome 的条目排在列表末尾。
 

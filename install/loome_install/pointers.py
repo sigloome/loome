@@ -7,7 +7,10 @@ target or marker:
 
   symlink         a symlink in a declared skills dir whose target lies inside
                   the install root (expanded from the `skill-links` spec)
-  json-list-item  a declared value inside a list in a JSON file
+  json-list-item  an item inside a list in a JSON file: with "match": "value"
+                  (default) the item equals a declared value; with
+                  "match": "command" any item whose "command" string runs
+                  something inside the install root (e.g. a hook entry)
   git-config      a local git config key whose value is a declared value
   gitignore-line  the `/.loome/local/` line directly under the `# loome` marker
 
@@ -19,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 from .common import (
@@ -78,7 +82,39 @@ def skills_in(tree: Path) -> list[str]:
 
 
 def _expand_value(value, scope: Scope):
-    return value.replace("{loome}", scope.ref) if isinstance(value, str) else value
+    if isinstance(value, str):
+        return value.replace("{loome}", scope.ref)
+    if isinstance(value, list):
+        return [_expand_value(v, scope) for v in value]
+    if isinstance(value, dict):
+        return {k: _expand_value(v, scope) for k, v in value.items()}
+    return value
+
+
+def _command_pattern(scope: Scope) -> re.Pattern:
+    """Matches a command that refers to a path inside this install root."""
+    refs = [re.escape(str(scope.root) + "/")]
+    if scope.kind == "user":
+        refs += [re.escape("~/.loome/"), re.escape("$HOME/.loome/"), re.escape("${HOME}/.loome/")]
+    else:
+        # A repo-relative .loome/ path that is not part of ~/.loome/ or $HOME/.loome/.
+        refs.append(r"(?:^|[\s\"'=])\.loome/")
+    return re.compile("|".join(refs))
+
+
+def _commands(item) -> list[str]:
+    """Every string stored under a "command" key, at any depth."""
+    out = []
+    if isinstance(item, dict):
+        for k, v in item.items():
+            if k == "command" and isinstance(v, str):
+                out.append(v)
+            else:
+                out.extend(_commands(v))
+    elif isinstance(item, list):
+        for v in item:
+            out.extend(_commands(v))
+    return out
 
 
 def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
@@ -118,7 +154,7 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
 
 
 def key(rec: dict) -> tuple:
-    return tuple(sorted((k, json.dumps(v)) for k, v in rec.items()))
+    return tuple(sorted((k, json.dumps(v, sort_keys=True)) for k, v in rec.items()))
 
 
 # --- discovery --------------------------------------------------------------
@@ -146,17 +182,26 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
                      "target": os.readlink(entry)})
 
     json_values: dict[tuple, set] = {}
+    by_command: set[tuple] = set()
     for s in specs:
         if s.get("kind") == "json-list-item":
-            json_values.setdefault((s["file"], tuple(s["path"])), set()).add(
-                json.dumps(_expand_value(s["value"], scope)))
+            loc = (s["file"], tuple(s["path"]))
+            json_values.setdefault(loc, set()).add(
+                json.dumps(_expand_value(s["value"], scope), sort_keys=True))
+            if s.get("match", "value") == "command":
+                by_command.add(loc)
+            elif s.get("match", "value") != "value":
+                raise LoomeError(f"{s['declared_by']}: unknown match {s['match']!r}")
+    pattern = _command_pattern(scope)
     for (file, path), values in sorted(json_values.items()):
         try:
             lst = _json_list(_read_json(scope.host / file), list(path), create=False)
         except ValueError:
             continue
         for item in lst or []:
-            if json.dumps(item) in values:
+            if json.dumps(item, sort_keys=True) in values or (
+                (file, path) in by_command and any(pattern.search(c) for c in _commands(item))
+            ):
                 add({"kind": "json-list-item", "file": file, "path": list(path), "value": item})
 
     git_values: dict[str, set] = {}
@@ -303,7 +348,10 @@ def describe(rec: dict) -> str:
     if kind == "symlink":
         return f"symlink {rec['path']} -> {rec['target']}"
     if kind == "json-list-item":
-        return f"{rec['file']} {'.'.join(rec['path'])} item {rec['value']!r}"
+        shown = rec["value"] if isinstance(rec["value"], str) else json.dumps(rec["value"])
+        if len(shown) > 80:
+            shown = shown[:77] + "..."
+        return f"{rec['file']} {'.'.join(rec['path'])} item {shown!r}"
     if kind == "git-config":
         return f"git config {rec['key']}={rec['value']}"
     if kind == "gitignore-line":

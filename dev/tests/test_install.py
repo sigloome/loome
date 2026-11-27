@@ -371,6 +371,65 @@ class DoctorTests(LoomeTestCase):
         self.assertEqual(self.loome("doctor", "--repo", str(self.repo)).returncode, 2)
 
 
+class CommandMatchedEntryTests(LoomeTestCase):
+    """Hook-style settings entries identified by their .loome/ command path."""
+
+    def setUp(self):
+        super().setUp()
+        pkg = self.source / "adapters/test-hooks"
+        pkg.mkdir()
+        self.hook = {"matcher": "Read", "hooks": [
+            {"type": "command", "command": "python3 {loome}/adapters/test-hooks/hook.py"}]}
+        (pkg / "pointers.json").write_text(json.dumps({"pointers": [{
+            "kind": "json-list-item", "file": ".claude/settings.json",
+            "path": ["hooks", "PreToolUse"], "match": "command", "value": self.hook}]}))
+        self.settings = self.home / ".claude/settings.json"
+
+    def entries(self):
+        return json.loads(self.settings.read_text())["hooks"]["PreToolUse"]
+
+    def test_install_writes_and_uninstall_removes_by_command_path(self):
+        self.settings.parent.mkdir(parents=True)
+        mine = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo mine"}]}
+        self.settings.write_text(json.dumps({"hooks": {"PreToolUse": [mine]}}))
+        self.ok(self.install_user())
+        cmd = self.entries()[1]["hooks"][0]["command"]
+        self.assertEqual(cmd, "python3 ~/.loome/adapters/test-hooks/hook.py")
+        # An entry written by another loome generator (same location, own value)
+        # is found by its command path: install treats it as stale ...
+        other = {"matcher": "Edit", "hooks": [
+            {"type": "command", "command": f"python3 {self.home}/.loome/x/hook.py"}]}
+        data = json.loads(self.settings.read_text())
+        data["hooks"]["PreToolUse"].append(other)
+        self.settings.write_text(json.dumps(data))
+        d = self.loome("doctor")
+        self.assertEqual(d.returncode, 1)
+        self.assertIn("pointer stale", d.stdout)
+        # ... and uninstall removes every loome entry but keeps the user's.
+        self.ok(self.loome("uninstall"))
+        self.assertEqual(self.entries(), [mine])
+
+    def test_repo_scope_does_not_claim_user_scope_commands(self):
+        settings = self.repo / ".claude/settings.json"
+        settings.parent.mkdir(parents=True)
+        user_entry = {"matcher": "Edit", "hooks": [
+            {"type": "command", "command": "python3 ~/.loome/x/hook.py"}]}
+        settings.write_text(json.dumps({"hooks": {"PreToolUse": [user_entry]}}))
+        self.ok(self.install_repo())
+        entries = json.loads(settings.read_text())["hooks"]["PreToolUse"]
+        self.assertEqual(entries[0], user_entry)
+        self.assertEqual(entries[1]["hooks"][0]["command"],
+                         "python3 .loome/adapters/test-hooks/hook.py")
+        self.ok(self.loome("uninstall", "--repo", str(self.repo)))
+        self.assertEqual(json.loads(settings.read_text())["hooks"]["PreToolUse"], [user_entry])
+
+    def test_reinstall_is_byte_identical(self):
+        self.ok(self.install_user())
+        before = self.snapshot(self.home)
+        self.ok(self.install_user())
+        self.assertEqual(before, self.snapshot(self.home))
+
+
 class ScopeAndStateTests(LoomeTestCase):
     def state_root(self, cwd, **env):
         return self.loome("state-root", cwd=cwd, env=dict(self.env, **env)).stdout.split("\t")[0]
