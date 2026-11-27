@@ -1,0 +1,11 @@
+{
+  "pointers": [
+    {"kind": "skill-links", "dir": ".claude/skills"},
+    {
+      "kind": "json-list-item",
+      "file": ".claude/settings.json",
+      "path": ["permissions", "allow"],
+      "value": "Bash(python3 .loome/install/loome.py doctor:*)"
+    }
+  ]
+}

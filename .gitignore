@@ -4,3 +4,8 @@
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Host pointers written by the self-install (they point into the ignored /.loome/).
+/.agents/skills/loome-*
+/.claude/skills/loome-*
+/.claude/settings.json

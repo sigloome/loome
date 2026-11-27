@@ -1,0 +1,10 @@
+#!/bin/sh
+# Pre-commit check installed by loome: refuse the commit when the loome
+# installation is broken (missing/modified managed files, broken pointers).
+root=$(git rev-parse --show-toplevel) || exit 1
+script="$root/.loome/install/loome.py"
+if [ ! -f "$script" ]; then
+  echo "loome pre-commit: $script not found; reinstall loome or unset core.hooksPath" >&2
+  exit 1
+fi
+exec python3 "$script" doctor --target "$root" --quiet
