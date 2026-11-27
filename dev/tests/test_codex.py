@@ -218,6 +218,52 @@ class CodexPointerTests(CodexTestCase):
         self.assertEqual(self.trust_state(), {
             f"{hooks_file}:session_start:0:0": {"trusted_hash": "sha256:users-own"}})
 
+    def test_disabled_loome_hook_before_user_hook_does_not_block(self):
+        self.add_hooks()
+        self.ok(self.install_user())
+        hooks_file = self.codex_home / "hooks.json"
+        doc = json.loads(hooks_file.read_text())
+        doc["hooks"]["SessionStart"].append({"hooks": [{"type": "command", "command": "mine"}]})
+        hooks_file.write_text(json.dumps(doc))  # [loome, user]
+        cfg = self.codex_home / "config.toml"
+        key0 = f'[hooks.state."{hooks_file}:session_start:0:0"]\n'
+        cfg.write_text(cfg.read_text().replace(key0, key0 + "enabled = false\n")
+                       + f'\n[hooks.state."{hooks_file}:session_start:1:0"]\n'
+                       'trusted_hash = "sha256:users-own"\n')
+        self.ok(self.install_user())  # becomes [user, loome]
+        state = self.trust_state()
+        self.assertEqual(state[f"{hooks_file}:session_start:0:0"],
+                         {"trusted_hash": "sha256:users-own"})
+        self.assertIs(state[f"{hooks_file}:session_start:1:0"]["enabled"], False)
+        self.ok(self.loome("uninstall"))
+
+    def test_uninstall_without_loome_leaves_user_trust_alone(self):
+        self.codex_home.mkdir()
+        hooks_file = self.codex_home / "hooks.json"
+        hooks_file.write_text(json.dumps({"hooks": {"SessionStart": [
+            {"hooks": [{"type": "command", "command": "mine"}]}]}}))
+        text = "".join(f'[hooks.state."{hooks_file}:session_start:{i}:0"]\n'
+                       f'trusted_hash = "sha256:u{i}"\n\n' for i in (0, 3))
+        (self.codex_home / "config.toml").write_text(text)
+        self.add_hooks()
+        r = self.ok(self.loome("uninstall"))  # loome was never installed here
+        self.assertIn("nothing to uninstall", r.stdout)
+        self.assertEqual((self.codex_home / "config.toml").read_text(), text)
+        self.assertEqual(sorted(self.trust_state()), [f"{hooks_file}:session_start:0:0",
+                                                      f"{hooks_file}:session_start:3:0"])
+
+    def test_unreadable_trust_config_blocks_moving_user_hooks(self):
+        self.add_hooks()
+        self.ok(self.install_user())
+        hooks_file = self.codex_home / "hooks.json"
+        doc = json.loads(hooks_file.read_text())
+        doc["hooks"]["SessionStart"].append({"hooks": [{"type": "command", "command": "mine"}]})
+        hooks_file.write_text(json.dumps(doc))
+        (self.codex_home / "config.toml").write_text("broken = \n")
+        r = self.loome("uninstall")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cannot be read as TOML", r.stdout)
+
     def test_host_home_variables_do_not_leak_into_tests(self):
         self.assertNotIn("CODEX_HOME", self.env)
         self.assertNotIn("CLAUDE_CONFIG_DIR", self.env)
@@ -419,7 +465,8 @@ class McpTests(CodexTestCase):
 
     def test_credentials_in_url_are_refused(self):
         self.ok(self.install_user())
-        for url in ("https://bob:pw123@h/mcp", "https://h/mcp?access_token=pw123"):
+        for url in ("https://bob:pw123@h/mcp", "https://h/mcp?access_token=pw123",
+                    "https://h/mcp?key=pw123", "https://h/mcp?q=1;sig=pw123"):
             self.write_mcp(self.root, {"x": {"url": url}})
             r = self.install_user()
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)

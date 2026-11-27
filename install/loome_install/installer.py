@@ -203,8 +203,12 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
     blocked = want_keys - found_keys - {pointers.key(r) for r in p.ptr_added}
     p.ptr_write = [r for r in want if pointers.key(r) not in blocked
                    and pointers.key(r) not in unchanged]
-    # A table loome owns but the user extended: rewriting it would drop their keys.
-    wanted_at = {(r["file"], tuple(r["path"])): r for r in want if r["kind"] == "toml-table"}
+    # A connector table loome owns but the user extended: rewriting it would
+    # drop their keys. (Trust records at a key may belong to different hooks
+    # before and after a re-key, so they are not compared.)
+    tables = pointers.connector_tables(source, scope)
+    wanted_at = {(r["file"], tuple(r["path"])): r for r in want
+                 if r["kind"] == "toml-table" and r["path"][0] in tables}
     for rec in found:
         other = wanted_at.get((rec.get("file"), tuple(rec.get("path", ()))))
         if rec["kind"] == "toml-table" and other and pointers.key(rec) not in unchanged:
@@ -214,6 +218,7 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
                                    f"does not write ({', '.join(extra)}); move them out of "
                                    "the connector declaration's table or delete the table")
                 _drop_toml(p, rec["file"], rec["path"])
+    p.conflicts += pointers.trust_problems(source, scope, uninstall)
     # Never write a TOML file whose simulated result does not parse, even
     # with --skip-conflicts.
     for file, why in pointers.toml_result_problems(scope, p.ptr_remove, p.ptr_write):

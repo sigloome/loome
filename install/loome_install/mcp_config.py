@@ -32,6 +32,8 @@ NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 HEADER = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 STDIO_KEYS = {"command", "args", "env", "cwd"}
 HTTP_KEYS = {"url", "bearer_secret", "headers"}
+# Query parameters that carry credentials in URLs (signed URLs, API keys).
+URL_SECRET_PARAM = re.compile(r"^(key|sig|signature|code|apikey|x-amz-signature)$", re.I)
 
 
 def load(scope: Scope) -> dict:
@@ -80,8 +82,9 @@ def _check(where: str, name: str, decl) -> None:
         if parts.username or parts.password:
             raise LoomeError(f"{where}: 'url' carries credentials (user:pass@); "
                              "use bearer_secret or a header {\"secret\": NAME}")
-        names = [k for k, _v in parse_qsl(parts.query, keep_blank_values=True)
-                 if secrets.looks_secret(k)]
+        query = parts.query.replace(";", "&")
+        names = [k for k, _v in parse_qsl(query, keep_blank_values=True)
+                 if secrets.looks_secret(k) or URL_SECRET_PARAM.match(k)]
         if names:
             raise LoomeError(f"{where}: 'url' query parameter {names[0]!r} looks like a "
                              "secret; use bearer_secret or a header {\"secret\": NAME}")

@@ -398,6 +398,31 @@ def _trust_records(spec: dict, specs: list[dict], scope: Scope, records: list[di
     return out
 
 
+def connector_tables(tree: Path, scope: Scope) -> set:
+    """Top-level TOML tables that hold rendered connectors."""
+    return {s["table"] for s in load_specs(tree, scope) if s.get("kind") == "mcp-host"}
+
+
+def trust_problems(tree: Path, scope: Scope, uninstall: bool) -> list[str]:
+    """Conflicts when user hooks would move but their trust cannot follow."""
+    specs = load_specs(tree, scope)
+    pattern = _command_pattern(scope, specs)
+    out = []
+    for spec in specs:
+        if spec.get("kind") != "hook-trust":
+            continue
+        host, _mod, _hooks_file, config, state = _trust_context(spec, specs, scope)
+        if state is not None:
+            continue
+        doc = _hooks_doc(scope, host)
+        if any(moved.get(i, i) != i for event in host["events"].values()
+               for moved in [_trust_layout(doc, host, event, pattern)[2]] for i in moved):
+            out.append(f"{config}: cannot be read as TOML, so the trust of your hooks that "
+                       f"move when loome's entries are {'removed' if uninstall else 'rewritten'} "
+                       "cannot follow them; fix the file first")
+    return out
+
+
 def kept_user_trust(tree: Path, scope: Scope) -> list[dict]:
     """On uninstall: the user's trust records, re-keyed to where their hooks
     move once loome's entries are gone. They are the user's, so they stay."""
@@ -536,7 +561,9 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
                 continue
             event, group_index, _h = parsed
             lst, ours, moved = _trust_layout(doc, host, event, pattern)
-            if (group_index >= len(lst) or group_index in ours
+            # A record past the end is a leftover of a loome entry only while
+            # loome still has entries there; otherwise it is not ours to judge.
+            if ((group_index >= len(lst) and ours) or group_index in ours
                     or moved.get(group_index, group_index) != group_index):
                 add({"kind": "toml-table", "file": config,
                      "path": ["hooks", "state", state_key], "value": value})
