@@ -2,6 +2,22 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (Codex hook trust, bot manifest pin, branch merging)
+
+- loome marks its own Codex hooks as trusted at install time, so cloud and other unattended environments don't stall on a hook-review prompt.
+- The bot manifest is pinned at deploy time (deploy is the bot's review step).
+- Finished, verified branches are merged automatically. When the repository's real main branch is controlled by others, work integrates into a personal main branch by default. 〔Agent's reading: personal main = the `<user>/master` style branch from the provenance proposal; to be written into the development workflow.〕
+
+### 用户原话
+
+> I think we should trust it because there is a situation where we run in a cloud environment, and it's not easy to approve it
+
+> Yeah, I think we should merge branches automatically. After it's done, we may have a personal main branch by default if the real main branch of the repository is under control. I don't know if this is in the current development workflow in the workspace. If not, you should add it
+
+On pinning the bot manifest at deploy:
+
+> Yes
+
 ## 2026-11-28 (language of docs and skills)
 
 - loome docs and skills are written in English by default. Workspace docs stay as they are; the workspace will be replaced by the harness soon, and its docs will be in English then.
