@@ -16,6 +16,7 @@
         "session_end": "SessionEnd"
       }
     },
+    {"kind": "hook-trust"},
     {
       "kind": "mcp-host",
       "file": ".codex/config.toml",

@@ -23,7 +23,7 @@ Codex 文档地址 `developers.openai.com/codex/*` 现在会 308 跳转到 `lear
 | hook 输出 | 退出码 2 阻断；`hookSpecificOutput.additionalContext`、`permissionDecision` allow/deny/ask/defer（已核实：同页“JSON output”） | 退出码 2 阻断；`additionalContext`（实测 SessionStart 的上下文进入会话）、`permissionDecision` allow/deny，不支持 ask（已核实） | 写 hook 时避免 `ask` |
 | hook matcher | 工具名正则，如 `Bash`、`Edit\|Write` | 工具名正则；shell 报为 `Bash`，`apply_patch` 也匹配 `Edit`、`Write`（已核实：`codex-rs/core/src/hook_runtime.rs`、`hooks/src/engine/dispatcher.rs`） | matcher 原样传 |
 | hook 运行目录 | 命令可用 `${CLAUDE_PROJECT_DIR}`（已核实：同页） | 会话 cwd，没有项目目录变量（实测） | 仓库级命令用 `$(git rev-parse --show-toplevel)` |
-| hook 信任 | 不需要：settings 里的 hook 在信任文件夹前就会用（已核实：code.claude.com/docs/en/permissions，“What runs before you trust a folder”） | 用户信任后才运行；记在用户 config.toml `[hooks.state."<文件>:<事件>:<组>:<序号>"].trusted_hash`；`--dangerously-bypass-hook-trust` 只对一次运行有效（已核实：`hooks/src/lib.rs`、`config_rules.rs`；实测未信任不运行，加旗标后运行） | 不代写信任；doctor 给 WARN |
+| hook 信任 | 不需要：settings 里的 hook 在信任文件夹前就会用（已核实：code.claude.com/docs/en/permissions，“What runs before you trust a folder”） | 用户信任后才运行；记在用户 config.toml `[hooks.state."<文件>:<事件>:<组>:<序号>"].trusted_hash`；`--dangerously-bypass-hook-trust` 只对一次运行有效（已核实：`hooks/src/lib.rs`、`config_rules.rs`；实测未信任不运行，加旗标后运行） | 安装时按 Codex 的算法为 loome 自己的 hook 写信任记录（实测不加旗标也运行） |
 | MCP 配置位置 | local 与用户范围都在 `~/.claude.json`，项目范围 `.mcp.json`（已核实：code.claude.com/docs/en/mcp，“MCP scopes”） | `config.toml` 的 `[mcp_servers.<名>]`（用户、受信任项目），插件 `.mcp.json`（已核实：learn.chatgpt.com/docs/extend/mcp） | 只渲染 Codex；Claude 暂缓 |
 | MCP 变量展开 | 展开 command、args、env、url、headers 里的 `${VAR}`、`${VAR:-默认}`（已核实：同页“Environment variable expansion”） | 不展开 `args`、`env`、`cwd`、`url` 里的 `${VAR}`、`$VAR`（实测；源码未见展开） | 经启动器 `loome.py secret-exec` 注入 |
 | MCP 进程环境 | 文档未说明是否继承全部环境，只说会设 `CLAUDE_PROJECT_DIR`（未核实） | 清空后只给白名单（HOME、PATH、SHELL、USER、TMPDIR、LANG 等）+ `env_vars` 转发 + `env` 表（实测；已核实：`rmcp-client/src/utils.rs`） | `env_vars` 列出被引用的名字 |
@@ -46,5 +46,5 @@ skill 链接、6 个通用 hook 事件、hook 格式与识别方式、只读 doc
 ## 未核实
 
 - Codex 是否还扫描 `$CODEX_HOME/skills` 里的用户 skill（文档没列；loome 不依赖它）。
-- Codex hook 信任 hash 的精确算法（只核到“规范化后的 JSON 取 sha256”）；所以 doctor 只看有没有信任记录，不比 hash。
+- Codex hook 信任 hash：已按 `discovery.rs` `hook_hash`、`fingerprint.rs` `version_for_toml` 重写并实测（含 matcher、timeout），但只覆盖 command 类 handler；Codex 升级可能改算法。
 - Claude Code 的 stdio MCP 服务是否继承全部环境（文档没说）。

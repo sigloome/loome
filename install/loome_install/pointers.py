@@ -22,6 +22,9 @@ Some declarations expand into those records instead of naming one directly:
   hook            a hook on one of the common events, declared by any package
   hook-host       where a host keeps hooks and how common events map to its
                   event names; every hook becomes one json-list-item per host
+  hook-trust      the host only runs hooks the user trusted; the adapter's
+                  module writes trust records for loome's own hook entries
+                  (toml-table records), recomputed from their final layout
   mcp-host        where a host keeps MCP servers; the adapter's module renders
                   the servers from the install's config/connectors.json
                   into tables and recognises its own tables
@@ -241,6 +244,8 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
             out.extend(_hook_records(spec, hooks, scope))
         elif kind == "mcp-host":
             out.extend(_mcp_records(tree, spec, scope))
+        elif kind == "hook-trust":
+            pass  # needs the hook records; computed below
         elif kind == "managed-file":
             out.append({"kind": kind, "file": host_file(spec, scope),
                         "content": _managed_content(spec, scope)})
@@ -257,6 +262,9 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
                         "value": _expand_value(spec["value"], scope)})
         else:
             raise LoomeError(f"{spec['declared_by']}: unknown pointer kind {kind!r}")
+    for spec in specs:
+        if spec.get("kind") == "hook-trust":
+            out.extend(_trust_records(spec, specs, scope, out))
     if scope.kind == "repo":
         ours = any(r["kind"] == "gitignore-line" for r in found)
         if ours or not is_ignored(scope.host, LOCAL_PROBE):
@@ -288,6 +296,73 @@ def _hook_records(host: dict, hooks: list[dict], scope: Scope) -> list[dict]:
         value["hooks"] = [handler]
         out.append({"kind": "json-list-item", "file": host_file(host, scope),
                     "path": [*host["path"], event], "value": value})
+    return out
+
+
+def _trust_host(spec: dict, specs: list[dict]) -> dict:
+    """The hook-host a hook-trust spec belongs to (same package, same tree)."""
+    for s in specs:
+        if (s.get("kind") == "hook-host" and s["declared_by"] == spec["declared_by"]
+                and s.get("tree") == spec.get("tree")):
+            return s
+    raise LoomeError(f"{spec['declared_by']}: hook-trust needs a hook-host in the same package")
+
+
+def _trust_module(spec: dict):
+    mod = load_module(Path(spec["tree"]), spec)
+    needed = ("trust_config", "trust_entry", "parse_trust_key")
+    if mod is None or not all(hasattr(mod, f) for f in needed):
+        raise LoomeError(f"{spec['declared_by']}: hook-trust needs a module with "
+                         + ", ".join(f"{f}()" for f in needed))
+    return mod
+
+
+def _hooks_doc(scope: Scope, host: dict) -> dict:
+    try:
+        return _read_json(scope.host / host_file(host, scope))
+    except ValueError:
+        return {}
+
+
+def _event_list(doc: dict, host: dict, event: str) -> list:
+    try:
+        return _json_list(doc, [*host["path"], event], create=False) or []
+    except ValueError:
+        return []
+
+
+def _trust_records(spec: dict, specs: list[dict], scope: Scope, records: list[dict]) -> list[dict]:
+    """Trust records for loome's hook entries at the positions they will have.
+
+    Install removes loome's entries and appends them after the user's, so an
+    entry's group index is (number of user entries) + its order among loome's.
+    A user's own `enabled` setting on such a record is kept.
+    """
+    host = _trust_host(spec, specs)
+    mod = _trust_module(spec)
+    ctx = adapter_context(scope, host)
+    pattern = _command_pattern(scope, specs)
+    doc = _hooks_doc(scope, host)
+    hooks_file = str(scope.host / host_file(host, scope))
+    config = mod.trust_config(ctx)
+    try:
+        state = ((toml_load(Path(config)).get("hooks") or {}).get("state") or {})
+    except ValueError:
+        state = {}
+    out = []
+    for event in host["events"].values():
+        users = [x for x in _event_list(doc, host, event)
+                 if not any(pattern.search(c) for c in _commands(x))]
+        mine = [r["value"] for r in records if r["kind"] == "json-list-item"
+                and r["file"] == host_file(host, scope) and r["path"] == [*host["path"], event]]
+        for i, group in enumerate(mine):
+            for h, _handler in enumerate(group["hooks"]):
+                state_key, table = mod.trust_entry(event, len(users) + i, h, group, hooks_file)
+                old = state.get(state_key)
+                if isinstance(old, dict) and "enabled" in old:
+                    table = dict(table, enabled=old["enabled"])
+                out.append({"kind": "toml-table", "file": config,
+                            "path": ["hooks", "state", state_key], "value": table})
     return out
 
 
@@ -399,6 +474,35 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
         for name, value in sorted(group.items() if isinstance(group, dict) else []):
             if isinstance(value, dict) and mod.owns_mcp(value, ctx):
                 add({"kind": "toml-table", "file": file, "path": [table, name], "value": value})
+
+    # Hook trust records: keyed by hooks file, event and position. Ours when
+    # that position holds a loome entry now, or will after install (every
+    # slot past the user's own entries), or holds nothing at all.
+    for s in specs:
+        if s.get("kind") != "hook-trust":
+            continue
+        host = _trust_host(s, specs)
+        mod = _trust_module(s)
+        ctx = adapter_context(scope, host)
+        doc = _hooks_doc(scope, host)
+        hooks_file = str(scope.host / host_file(host, scope))
+        config = mod.trust_config(ctx)
+        try:
+            state = ((toml_load(Path(config)).get("hooks") or {}).get("state") or {})
+        except ValueError:
+            continue
+        for state_key, value in sorted(state.items() if isinstance(state, dict) else []):
+            parsed = mod.parse_trust_key(state_key, hooks_file)
+            if parsed is None or parsed[0] not in host["events"].values():
+                continue
+            event, group_index, _h = parsed
+            lst = _event_list(doc, host, event)
+            users = sum(1 for x in lst if not any(pattern.search(c) for c in _commands(x)))
+            current_is_ours = group_index < len(lst) and any(
+                pattern.search(c) for c in _commands(lst[group_index]))
+            if current_is_ours or group_index >= users:
+                add({"kind": "toml-table", "file": config,
+                     "path": ["hooks", "state", state_key], "value": value})
 
     for file in sorted({host_file(s, scope) for s in specs if s.get("kind") == "managed-file"}):
         path = scope.host / file

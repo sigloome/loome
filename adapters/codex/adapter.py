@@ -17,6 +17,7 @@ Why every server goes through a loome launcher (all verified on codex-cli
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -101,6 +102,73 @@ def owns_mcp(table: dict, ctx: dict) -> bool:
     return isinstance(helper, str) and (helper == base or helper.startswith(base + " "))
 
 
+# --- hook trust ---------------------------------------------------------------
+# Codex runs a hook only when the user's config.toml holds
+# [hooks.state."<hooks file>:<event label>:<group>:<handler>"] with a
+# trusted_hash equal to the hook's current hash. Reimplemented from codex-rs
+# 0.163 (hooks/src/engine/discovery.rs hook_hash, config/src/fingerprint.rs
+# version_for_toml, hooks/src/events/common.rs matcher_pattern_for_event) and
+# verified by running real Codex without --dangerously-bypass-hook-trust.
+
+_LABELS = {
+    "SessionStart": "session_start", "SessionEnd": "session_end",
+    "PreToolUse": "pre_tool_use", "PostToolUse": "post_tool_use",
+    "UserPromptSubmit": "user_prompt_submit", "Stop": "stop",
+    "PermissionRequest": "permission_request", "PreCompact": "pre_compact",
+    "PostCompact": "post_compact", "SubagentStart": "subagent_start",
+    "SubagentStop": "subagent_stop", "Interrupt": "interrupt",
+    "PreModelRequest": "pre_model_request", "PostModelRequest": "post_model_request",
+}
+_EVENTS = {v: k for k, v in _LABELS.items()}
+# Events whose matcher Codex ignores, so the hash leaves it out.
+_NO_MATCHER = {"UserPromptSubmit", "Stop", "Interrupt", "PreModelRequest", "PostModelRequest"}
+
+
+def _timeout(event: str, value) -> int:
+    if event in ("SessionEnd", "Interrupt"):
+        return max(1, min(3, value if value is not None else 1))
+    return max(1, value if value is not None else 600)
+
+
+def hook_hash(event: str, group: dict, handler: dict) -> str:
+    """Codex's trust hash for one command handler of a matcher group."""
+    normalized = {"type": "command", "command": handler["command"],
+                  "timeout": _timeout(event, handler.get("timeout")),
+                  "async": bool(handler.get("async", False))}
+    for src, dst in (("statusMessage", "statusMessage"), ("onFailure", "onFailure"),
+                     ("additionalContextLimit", "additionalContextLimit")):
+        if handler.get(src) is not None:
+            normalized[dst] = handler[src]
+    identity = {"event_name": _LABELS[event], "hooks": [normalized]}
+    matcher = None if event in _NO_MATCHER else group.get("matcher")
+    if matcher is not None:
+        identity["matcher"] = matcher
+    data = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def trust_config(ctx: dict) -> str:
+    """Trust is read from the user's config.toml only, for every scope."""
+    return str(_codex_home() / "config.toml")
+
+
+def trust_entry(event: str, group_index: int, handler_index: int, group: dict,
+                hooks_file: str) -> tuple[str, dict]:
+    key = f"{hooks_file}:{_LABELS[event]}:{group_index}:{handler_index}"
+    return key, {"trusted_hash": hook_hash(event, group, group["hooks"][handler_index])}
+
+
+def parse_trust_key(key: str, hooks_file: str):
+    """(event, group, handler) for a key of hooks_file, else None."""
+    prefix = hooks_file + ":"
+    if not key.startswith(prefix):
+        return None
+    parts = key[len(prefix):].split(":")
+    if len(parts) != 3 or parts[0] not in _EVENTS or not all(p.isdigit() for p in parts[1:]):
+        return None
+    return _EVENTS[parts[0]], int(parts[1]), int(parts[2])
+
+
 # --- doctor -----------------------------------------------------------------
 
 _EVENT_LABEL = re.compile(r"(?<!^)(?=[A-Z])")
@@ -148,11 +216,13 @@ def doctor_warnings(ctx: dict, is_ours) -> list[str]:
         for gi, group in enumerate(groups if isinstance(groups, list) else []):
             if not is_ours(group):
                 continue
-            for hi, _handler in enumerate(group.get("hooks", [])):
+            for hi, handler in enumerate(group.get("hooks", [])):
                 key = f"{hooks_file}:{label}:{gi}:{hi}"
-                if not (state.get(key) or {}).get("trusted_hash"):
+                stored = (state.get(key) or {}).get("trusted_hash")
+                if event not in _LABELS or stored != hook_hash(event, group, handler):
                     pending.append(f"{event}[{gi}]")
     if pending:
-        out.append("Codex runs loome hooks only after you trust them (in Codex: /hooks): "
+        out.append("Codex will not run these loome hooks: no trust record matches "
+                   "(reinstall, or trust them in Codex with /hooks): "
                    + ", ".join(pending) + f" in {hooks_file}")
     return out

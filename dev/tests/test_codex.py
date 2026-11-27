@@ -117,7 +117,7 @@ class CodexPointerTests(CodexTestCase):
             self.assertEqual(hooks["PreToolUse"][0]["matcher"], "Bash")
             self.assertEqual(hooks["PreToolUse"][0]["hooks"][0]["timeout"], 5)
         d = self.ok(self.doctor())
-        self.assertIn("Codex runs loome hooks only after you trust them", d.stdout)
+        self.assertNotIn("trust them", d.stdout)
 
     def test_hooks_keep_user_entries_and_are_stateless(self):
         self.codex_home.mkdir()
@@ -136,16 +136,62 @@ class CodexPointerTests(CodexTestCase):
         self.ok(self.install_user())
         self.assertEqual(json.loads((self.codex_home / "hooks.json").read_text()), mine)
 
-    def test_trusted_hook_is_not_reported(self):
+    def trust_state(self) -> dict:
+        return self.config_toml().get("hooks", {}).get("state", {})
+
+    def test_install_trusts_loome_hooks_and_uninstall_removes_trust(self):
+        self.codex_home.mkdir()
+        (self.codex_home / "config.toml").write_text('model = "gpt"\n')
         self.add_hooks()
         self.ok(self.install_user())
         hooks_file = self.codex_home / "hooks.json"
-        state = "".join(
-            f'[hooks.state."{hooks_file}:{label}:0:0"]\ntrusted_hash = "sha256:x"\n\n'
-            for label in ("session_start", "pre_tool_use"))
-        (self.codex_home / "config.toml").write_text(state)
-        d = self.ok(self.doctor())
-        self.assertNotIn("trust them", d.stdout)
+        state = self.trust_state()
+        self.assertEqual(sorted(state), [f"{hooks_file}:pre_tool_use:0:0",
+                                         f"{hooks_file}:session_start:0:0"])
+        for v in state.values():
+            self.assertRegex(v["trusted_hash"], r"^sha256:[0-9a-f]{64}$")
+        before = self.snapshot(self.home)
+        self.ok(self.install_user())
+        self.assertEqual(self.snapshot(self.home), before)
+        self.ok(self.loome("uninstall"))
+        self.assertEqual((self.codex_home / "config.toml").read_text(), 'model = "gpt"\n')
+
+    def test_trust_follows_position_and_content(self):
+        self.codex_home.mkdir()
+        mine = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "mine"}]}]}}
+        (self.codex_home / "hooks.json").write_text(json.dumps(mine))
+        user_trust = f'[hooks.state."{self.codex_home}/hooks.json:session_start:0:0"]\n' \
+                     'trusted_hash = "sha256:users-own"\n'
+        (self.codex_home / "config.toml").write_text(user_trust)
+        self.add_hooks()
+        self.ok(self.install_user())
+        state = self.trust_state()
+        hooks_file = self.codex_home / "hooks.json"
+        # The user's hook keeps its own record; loome's entry sits after it.
+        self.assertEqual(state[f"{hooks_file}:session_start:0:0"]["trusted_hash"],
+                         "sha256:users-own")
+        first = state[f"{hooks_file}:session_start:1:0"]["trusted_hash"]
+        # A user who disabled a loome hook keeps that choice across installs.
+        cfg = self.codex_home / "config.toml"
+        cfg.write_text(cfg.read_text().replace(
+            f'[hooks.state."{hooks_file}:session_start:1:0"]\n',
+            f'[hooks.state."{hooks_file}:session_start:1:0"]\nenabled = false\n'))
+        decl = json.loads((self.source / HOOK_PKG / "pointers.json").read_text())
+        decl["pointers"][0]["command"] += " --changed"
+        (self.source / HOOK_PKG / "pointers.json").write_text(json.dumps(decl))
+        self.ok(self.install_user())
+        rec = self.trust_state()[f"{hooks_file}:session_start:1:0"]
+        self.assertNotEqual(rec["trusted_hash"], first)
+        self.assertIs(rec["enabled"], False)
+        self.ok(self.doctor())
+
+    def test_repo_hooks_are_trusted_in_user_config(self):
+        self.add_hooks()
+        self.ok(self.install_repo())
+        state = self.trust_state()
+        self.assertIn(f"{self.repo}/.codex/hooks.json:session_start:0:0", state)
+        self.ok(self.loome("uninstall", "--repo", str(self.repo)))
+        self.assertFalse((self.codex_home / "config.toml").exists())
 
     def test_unknown_common_event_is_an_error(self):
         pkg = self.source / HOOK_PKG
@@ -479,7 +525,7 @@ class RealCodexTests(CodexTestCase):
         # An unreachable local model endpoint: Codex starts MCP servers and
         # hooks, then keeps retrying the model; stop it once both have run.
         proc = subprocess.Popen(
-            ["codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-hook-trust",
+            ["codex", "exec", "--skip-git-repo-check",
              "-c", 'openai_base_url="http://127.0.0.1:9/v1"', "hi"],
             cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
@@ -518,6 +564,7 @@ class RealCodexTests(CodexTestCase):
         self.assertEqual(seen["argv"][1:], ["--flag"])
         self.assertNotIn("UNRELATED_SECRET", seen["env"])
         self.assertNotIn("UNUSED_SECRET", seen["env"])
+        # No --dangerously-bypass-hook-trust: the hook ran because install trusted it.
         self.assertEqual(json.loads(hook_out.read_text())["hook_event_name"], "SessionStart")
 
 

@@ -8,6 +8,7 @@ Codex（codex-cli）的适配器。与 Claude Code 适配器能力相同的地�
 | --- | --- | --- |
 | skill | 不写：Codex 读 `~/.agents/skills`、`<仓库>/.agents/skills`，由 `core/formats/agents-skills/` 负责 | 软链目标在安装目录内 |
 | hook | `$CODEX_HOME/hooks.json` / `<仓库>/.codex/hooks.json`，格式同 Claude 式 hook JSON | 条目的 `command` 指向安装目录 |
+| hook 信任 | 用户级 `$CODEX_HOME/config.toml` 的 `[hooks.state."…"]`（两种范围都写这里） | 记录的键指向 loome 的 hook 位置 |
 | MCP 服务 | `$CODEX_HOME/config.toml` / `<仓库>/.codex/config.toml` 里的 `[mcp_servers.<名>]` 表 | 表里的命令（启动器或 header 助手）指向安装目录 |
 | 只读命令放行 | `$CODEX_HOME/rules/loome.rules` / `<仓库>/.codex/rules/loome.rules`，放行 `python3 {loome}/install/loome.py doctor` | 整个文件由 loome 生成，首行是 loome 标记 |
 
@@ -20,7 +21,7 @@ Codex（codex-cli）的适配器。与 Claude Code 适配器能力相同的地�
 - **每个 stdio 服务都经启动器 `loome.py secret-exec`。** Codex 不展开 `args`、`env`、`url` 里的 `${VAR}` / `$VAR`，服务进程拿到的是清空后的环境（固定白名单 + `env_vars` 列出的变量 + `env` 表）。启动器先查 `~/.loome/secrets.env`（或配置的密钥库），再查环境；`env_vars` 列出用到的密钥名，作为环境变量退路。每个服务只拿到自己的密钥。config.toml 里只有名字。
 - **HTTP 服务的密钥只走 `http_headers_helper = "… loome.py secret-headers …"`。** 实测 `bearer_token_env_var` 指向的变量没设置时，Codex 根本不连这个服务，助手也不运行，所以不能把它和助手并用作退路。助手只拿到白名单环境，实际从密钥库取值；环境变量退路对 HTTP 不可用。字面值的头写成 `http_headers`。助手同时是这张表的归属标记。
 - **不能用相对路径。** Codex 在会话 cwd（可能是子目录）启动 MCP 服务、header 助手和 hook，没有类似 `$CLAUDE_PROJECT_DIR` 的变量。config.toml 按 2026-11-28 的决定是每个 clone 生成、不入库的文件，所以 MCP 启动器两种范围都写绝对路径；仓库级 doctor 在 `.codex/config.toml` 没被忽略时给 WARN。hooks.json 的仓库级命令写成 `"$(git rev-parse --show-toplevel)/.loome/…"`。服务声明的 `cwd` 交给启动器（`--cwd`），不写进表里，否则启动器自己会在那个目录里启动。
-- **hook 要用户信任后才运行。** Codex 把信任记在用户 config.toml 的 `[hooks.state."<文件>:<事件>:<组>:<序号>"].trusted_hash`；未信任的 hook 不运行。loome 不替用户写信任，`doctor` 对未信任的 loome hook 给 WARN，提示在 Codex 里用 `/hooks` 审阅。仓库级 `.codex/` 只在项目被信任（`projects."<路径>".trust_level = "trusted"`）后加载，doctor 同样给 WARN。
+- **loome 在安装时信任自己的 hook。** Codex 只运行用户信任过的 hook，信任记在用户 config.toml 的 `[hooks.state."<hooks 文件>:<事件>:<组>:<序号>"].trusted_hash`（仓库级 hook 也记在用户级 config.toml）。loome 按 Codex 源码的算法（规范化后的 handler 加事件名、matcher，排序键的紧凑 JSON 取 sha256）为自己的每个 hook 写这条记录，按 hook 安装后的位置算序号；和其他指针一样每次重算，卸载删除。用户在 Codex 里把某个 loome hook 关掉（`enabled = false`）会被保留。实测真实 Codex 不加 `--dangerously-bypass-hook-trust` 也运行了 loome 的 hook。算法是 Codex 内部实现，升级后若对不上，Codex 会把 hook 显示为“已修改”并重新询问，doctor 也会报 WARN。用户自己的 hook 排在 loome 的后面时，安装会把 loome 的挪到最后，用户那几条的信任记录要重新确认。仓库级 `.codex/` 只在项目被信任（`projects."<路径>".trust_level = "trusted"`）后加载，doctor 给 WARN。
 
 ## 事件映射
 
@@ -37,7 +38,7 @@ loome 的通用事件（Spec Kit 的 6 个）在两个宿主上都有同名事�
 
 ## Codex 缺的或不同的
 
-- hook 需要用户逐个信任（Claude 不需要）；hook 的 cwd 是会话 cwd，没有项目目录变量。
+- hook 需要信任记录才运行（Claude 不需要）；loome 自己写，算法依赖 Codex 内部实现。hook 的 cwd 是会话 cwd，没有项目目录变量。
 - config.toml 被 Codex 改写时丢注释和未知键，没有 include。
 - MCP 不展开环境变量；HTTP 头的助手看不到 Codex 的环境变量，HTTP 服务没有环境变量退路。
 - 密钥不能出现在参数里（两边都一样：中性格式只在 `env`、头里放密钥）。

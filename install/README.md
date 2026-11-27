@@ -83,12 +83,13 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 | --- | --- | --- |
 | `hook`（`event`、`command`，可选 `matcher`、`timeout`） | 任何包 | 每个 `hook-host` 一条 `json-list-item`（按命令路径识别）；`event` 必须是通用事件之一：`session_start`、`pre_tool_use`、`post_tool_use`、`user_prompt_submit`、`stop`、`session_end` |
 | `hook-host`（`file`、`path`、`events`、`ref`） | 宿主适配器 | `events` 把通用事件映射到宿主事件名；宿主没有的事件不写。`command` 里的 `{loome}` 换成该宿主 shell 里指向安装目录的写法（`ref`） |
+| `hook-trust` | 宿主适配器 | 宿主只运行信任过的 hook 时，适配器模块为 loome 自己的每个 hook 写信任记录（`toml-table`），序号按安装后的位置算 |
 | `mcp-host`（`file`、`table`、`ref`） | 宿主适配器 | 适配器模块的 `render_mcp()` 把 `config/connectors.json` 里的服务渲染成 `toml-table`，`owns_mcp()` 只按启动命令认领 |
 
 其他字段：
 - `dir_env`：如 `{"CODEX_HOME": ".codex"}`，用户级安装时，若该环境变量有值，`.codex/` 下的路径改到它下面。
 - `ref`：按范围给出宿主命令里指向安装目录的写法（如仓库级的 `$CLAUDE_PROJECT_DIR/.loome`），同时加入“指向安装目录”的识别。
-- 包的 `pointers.json` 顶层 `module`：适配器自带的 Python 模块（只用标准库，不 import 其他包），提供 `render_mcp(servers, ctx)`、`owns_mcp(table, ctx)` 和可选的 `doctor_warnings(ctx, is_ours)`。
+- 包的 `pointers.json` 顶层 `module`：适配器自带的 Python 模块（只用标准库，不 import 其他包），提供 `render_mcp(servers, ctx)`、`owns_mcp(table, ctx)`、hook 信任用的 `trust_config`、`trust_entry`、`parse_trust_key`，和可选的 `doctor_warnings(ctx, is_ours)`。
 
 `value` 可以是字符串或 JSON 对象，`{loome}` 在其中任何字符串里展开。以后按配置生成的指针（如 `loome repos sync` 的 PreToolUse 钩子）也在“应有的一组”里算出：同一位置上按命令路径认出、但不在应有一组里的条目算过期，安装时删掉，doctor 报出，卸载全部删除。
 

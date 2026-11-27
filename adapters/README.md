@@ -12,5 +12,5 @@
 
 现有适配器：
 - `claude-code/`：skill 软链放进 `.claude/skills/`；向 `.claude/settings.json` 合并受管条目（doctor 放行、hook）。
-- `codex/`：hook 写进 `hooks.json`，MCP 服务写进 `config.toml` 的表，doctor 放行写成 `rules/loome.rules`；skill 走 `.agents/skills`。见 [codex/README.md](codex/README.md)。
+- `codex/`：hook 写进 `hooks.json` 并在用户 config.toml 里写信任记录，MCP 服务写进 `config.toml` 的表，doctor 放行写成 `rules/loome.rules`；skill 走 `.agents/skills`。见 [codex/README.md](codex/README.md)。
 - `git/`：`hooks/` 端口提供提交前检查；仓库级安装时设置 `core.hooksPath`。
