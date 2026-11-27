@@ -1,4 +1,4 @@
-"""doctor: compare the install ledger with the disk and the host pointers."""
+"""doctor: check one install (files against the ledger, host pointers, ignore rules)."""
 
 from __future__ import annotations
 
@@ -7,15 +7,16 @@ from pathlib import Path
 from . import ledger as ledger_mod
 from . import pointers
 from .common import (
-    CONFIG_DIR,
-    LEDGER_PATH,
-    LOCAL_DIR,
-    LOOME_DIR,
+    CONFIG_NAME,
+    LEDGER_NAME,
+    LOCAL_NAME,
     LoomeError,
+    Scope,
     is_excluded,
     is_ignored,
     resolve_state_root,
     sha256_file,
+    user_scope,
 )
 
 EXIT_OK = 0
@@ -23,16 +24,17 @@ EXIT_PROBLEMS = 1
 EXIT_ERROR = 2
 
 
-def diagnose(repo: Path) -> tuple[list[str], list[str]]:
+def diagnose(scope: Scope) -> tuple[list[str], list[str]]:
     """Return (problems, warnings). Raises LoomeError when it cannot check."""
-    led = ledger_mod.load(repo)
+    led = ledger_mod.load(scope)
     if led is None:
-        raise LoomeError(f"no install ledger at {LEDGER_PATH}; run loome install first")
+        raise LoomeError(f"no install ledger at {scope.ledger}; run loome install first")
     problems: list[str] = []
     warnings: list[str] = []
+    root = scope.root
 
     for rel, entry in sorted(led["files"].items()):
-        path = repo / rel
+        path = root / rel
         if entry.get("owner") == "user":
             if not path.exists():
                 warnings.append(f"user-owned file missing: {rel} (install recreates it)")
@@ -42,32 +44,46 @@ def diagnose(repo: Path) -> tuple[list[str], list[str]]:
         elif sha256_file(path) != entry["sha256"]:
             problems.append(f"modified: {rel}")
 
-    skip_dirs = {repo / LOCAL_DIR, repo / CONFIG_DIR}
-    loome = repo / LOOME_DIR
-    if loome.is_dir():
-        for path in sorted(loome.rglob("*")):
-            if any(d == path or d in path.parents for d in skip_dirs):
-                continue
-            rel = path.relative_to(repo).as_posix()
-            if path.is_dir() or rel == LEDGER_PATH or is_excluded(Path(rel)):
-                continue
-            if rel not in led["files"]:
-                problems.append(f"unmanaged: {rel}")
+    skip = {root / LOCAL_NAME, root / CONFIG_NAME}
+    for path in sorted(root.rglob("*")):
+        if any(d == path or d in path.parents for d in skip):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if path.is_dir() or rel == LEDGER_NAME or is_excluded(Path(rel)):
+            continue
+        if rel not in led["files"]:
+            problems.append(f"unmanaged: {rel}")
 
-    has_ignore_record = False
-    for rec in led["pointers"]:
-        has_ignore_record |= rec["kind"] == "gitignore-line"
-        issue = pointers.check(repo, rec)
-        if issue:
-            problems.append(f"pointer: {issue}")
-    if not has_ignore_record and not is_ignored(repo, pointers.LOCAL_PROBE):
-        problems.append("pointer: .loome/local/ is not git-ignored")
+    # Pointers are recomputed from the installed copy, then compared with disk.
+    found = pointers.discover(scope, [root])
+    want = pointers.desired(root, scope, found)
+    found_keys = {pointers.key(r) for r in found}
+    want_keys = {pointers.key(r) for r in want}
+    for rec in want:
+        if pointers.key(rec) not in found_keys:
+            why = pointers.blocker(scope, rec, set())
+            problems.append(f"pointer missing: {pointers.describe(rec)}"
+                            + (f" ({why})" if why else ""))
+    for rec in found:
+        if pointers.key(rec) not in want_keys:
+            problems.append(f"pointer stale: {pointers.describe(rec)}")
+        else:
+            issue = pointers.problem(scope, rec)
+            if issue:
+                problems.append(f"pointer broken: {issue}")
 
-    root, origin = resolve_state_root(repo)
-    try:
-        rel_root = root.resolve().relative_to(repo.resolve()).as_posix()
-    except ValueError:
-        rel_root = None
-    if rel_root is not None and not is_ignored(repo, f"{rel_root}/.probe"):
-        problems.append(f"state root {rel_root}/ ({origin}) is inside the repo but not git-ignored")
+    if scope.kind == "repo":
+        if not is_ignored(scope.host, pointers.LOCAL_PROBE):
+            problems.append(".loome/local/ is not git-ignored")
+        state, origin = resolve_state_root(scope)
+        try:
+            rel_state = state.resolve().relative_to(scope.host).as_posix()
+        except ValueError:
+            rel_state = None
+        if rel_state is not None and not is_ignored(scope.host, f"{rel_state}/.probe"):
+            problems.append(f"state root {rel_state}/ ({origin}) is inside the repo "
+                            "but not git-ignored")
+        if user_scope().ledger.is_file():
+            warnings.append("a user-level install also exists; inside this repo the repo "
+                            "install is in use (records go to its local/)")
     return problems, warnings

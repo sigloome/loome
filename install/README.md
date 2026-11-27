@@ -2,39 +2,54 @@
 
 安装生命周期：install、uninstall、doctor、状态根解析。只用 Python 标准库。
 
-放这里：把源码装进目标仓库、维护安装账本、检查安装状态的代码；安装时写给用户的初始文件（`templates/`）。
+放这里：把源码装进安装目录、维护文件账本、写和找宿主指针、检查安装状态的代码；安装时写给用户的初始文件（`templates/`）。
 
-不放这里：具体工具的宿主指针声明（放对应适配器或 `core/formats/` 的 `pointers.json`）；loome 自身的测试（放 `dev/tests/`）。`install/` 可以假定目标是 git 仓库（安装方式就是复制进仓库并提交），其他工具名不出现在这里。
+不放这里：具体工具的宿主指针声明（放对应适配器或 `core/formats/` 的 `pointers.json`）；loome 自身的测试（放 `dev/tests/`）。仓库级安装可以假定目标是 git 仓库；其他工具名不出现在这里。
+
+## 安装范围
+
+| 范围 | 安装目录 | 宿主指针写在 | 用途 |
+| --- | --- | --- | --- |
+| 用户级（默认） | `~/.loome/` | `$HOME` 下：`~/.claude/skills/`、`~/.agents/skills/`、`~/.claude/settings.json` | 对所有仓库生效 |
+| 仓库级（`--repo`） | `<仓库>/.loome/` | 仓库根下：`.claude/skills/`、`.agents/skills/`、`.claude/settings.json`、本机 `core.hooksPath`、`.gitignore` | 固定版本、入库 |
+
+两份同时存在时：在有仓库级安装的仓库里（`<仓库>/.loome/install-ledger.json` 存在），用仓库级安装，记录写进它的 `local/`；其他地方用用户级安装。两份的配置互不合并。宿主会同时看到两级的 skill 软链，doctor 对此给出 WARN。
+
+用户级安装不设全局 git hook：全局 `core.hooksPath` 会让每个仓库自己的 hook 失效。提交前检查只随仓库级安装生效。
 
 ## 命令
 
-在 loome 源码仓库里安装或升级：
+在 loome 源码仓库里运行（install 和 uninstall 只能从源码运行）：
 
 ```bash
-python3 install/loome.py install --target <仓库根目录> [--dry-run] [--skip-conflicts]
+python3 install/loome.py install [--user | --repo <仓库根>] [--dry-run] [--skip-conflicts]
+python3 install/loome.py uninstall [--user | --repo <仓库根>] [--dry-run] [--skip-conflicts]
 ```
 
-在目标仓库里检查：
+用安装后的副本检查（不带范围参数时检查当前目录所用的那份安装）：
 
 ```bash
-python3 .loome/install/loome.py doctor [--quiet]
+python3 ~/.loome/install/loome.py doctor [--user | --repo <仓库根>] [--quiet]
+python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 ```
-
-其他：`uninstall --target <仓库根目录>`（从源码仓库运行）、`state-root`（打印解析出的状态根及来源）。
 
 | 命令 | 0 | 1 | 2 | 3 |
 | --- | --- | --- | --- | --- |
-| install / uninstall | 完成 | 有冲突，已阻断，未做任何改动 | 无法运行（不是 git 仓库、源码不对等） | 用了 `--skip-conflicts`：其余已完成，冲突项原样保留并列出 |
+| install / uninstall | 完成 | 有冲突，已阻断，未做任何改动 | 无法运行（`--repo` 不是仓库根、源码不对等） | 用了 `--skip-conflicts`：其余已完成，冲突项原样保留并列出 |
 | doctor | 安装完好 | 有问题，逐条列出 | 无法检查（没有账本等） | — |
 
 ## 安装做什么
 
-1. 把 `core/`、`profiles/`、`practices/`、`install/`、`adapters/` 复制到 `<目标>/.loome/` 下同名目录。`dev/` 不安装。
-2. `install/templates/<相对路径>` 复制到 `.loome/<相对路径>`，登记为用户所有：缺失时创建，之后不改写，卸载时保留。目前只有 `.loome/config/loome.json`。
-3. 写宿主指针（见下），确保 `.loome/local/` 被 git 忽略（未被忽略时在根 `.gitignore` 末尾追加 `/.loome/local/`），建 `.loome/local/`。
-4. 写安装账本 `.loome/install-ledger.json`，随安装结果入库。
+1. 把 `core/`、`profiles/`、`practices/`、`install/`、`adapters/` 复制到安装目录下同名目录。`dev/` 不安装。
+2. `install/templates/<相对路径>` 复制到 `<安装目录>/<相对路径>`，登记为用户所有：缺失时创建，之后不改写，卸载时保留。目前只有 `config/loome.json`。
+3. 找出磁盘上现有的 loome 指针，全部删掉，再按源码和范围写入应有的一组（见下）。建 `local/`。
+4. 写账本 `<安装目录>/install-ledger.json`（仓库级安装随结果入库）。
+
+先做完整的计划，有冲突就整体阻断；没有冲突才动手。
 
 ### 文件归属（按 hash，不做三方合并）
+
+账本只记复制进安装目录的文件，路径相对安装目录。
 
 | 磁盘状态 | 结果 |
 | --- | --- |
@@ -46,33 +61,39 @@ python3 .loome/install/loome.py doctor [--quiet]
 | 已不再发布且未改动 | 删除 |
 | 已不再发布但被改动 | 冲突 |
 
-有冲突时默认整体阻断；`--skip-conflicts` 时冲突文件保持原样，账本保留旧 hash，doctor 会继续报出。
+`--skip-conflicts` 时冲突文件保持原样，账本保留旧 hash，doctor 会继续报出。
 
-### 指针
+### 宿主指针（无状态）
 
-适配器包根目录或 `core/formats/<格式>/` 下的 `pointers.json` 声明指针，`install/` 实现通用的几类：
+指针不进账本。适配器包根目录或 `core/formats/<格式>/` 下的 `pointers.json` 声明指针，可用 `scopes` 限定范围；值里的 `{loome}` 展开为 `~/.loome`（用户级）或 `.loome`（仓库级）。
 
-| 声明 | 账本记录 | 说明 |
-| --- | --- | --- |
-| `skill-links`（`dir`） | `symlink` | 为每个 `*/skills/<name>/SKILL.md` 在 `dir/<name>` 建相对软链；skill 名必须唯一 |
-| `json-list-item`（`file`、`path`、`value`） | `json-list-item` | 保证 JSON 文件中某个列表含有该值；文件会以 2 空格缩进重写 |
-| `git-config`（`key`、`value`） | `git-config` | 写本机 `.git/config`；`core.hooksPath` 在 `.git/hooks` 有非 sample hook 时算冲突 |
-| （安装自带） | `gitignore-line` | `.loome/local/` 的忽略规则 |
+| 声明 | 磁盘上怎么认出是 loome 的 |
+| --- | --- |
+| `skill-links`（`dir`） | `dir` 下的软链，目标落在安装目录内 |
+| `json-list-item`（`file`、`path`、`value`） | JSON 列表里等于声明值的条目 |
+| `git-config`（`key`、`value`，仅仓库级） | 本机 git config 的值等于声明值 |
+| 安装自带：`.loome/local/` 忽略规则（仅仓库级） | `.gitignore` 里紧跟在 `# loome` 标记下的 `/.loome/local/` 一行；仓库已有别的规则忽略它时不写 |
 
-每条记录带 `written`：为 true 表示由 loome 写入，卸载时只撤销这类记录；安装前就已满足的记录为 false，卸载不动。已有但内容不同的宿主位置（指向别处的软链、别的 `core.hooksPath` 值）算冲突，不覆盖。
+声明从源码和已安装副本两处读，所以源码里删掉的 skill，其旧软链也能被找到并删除。删掉重写的结果只取决于源码和范围：重复安装、卸载后再装，宿主文件字节不变；JSON 文件统一按 2 空格缩进写出，loome 的条目排在列表末尾。
+
+代价：JSON 条目、git config 按值识别，用户自己写的同值条目会被当成 loome 的，卸载时一并删除。宿主位置已被别的东西占着（同名的非 loome 文件或软链、别的 `core.hooksPath`、`.git/hooks` 里已有的 hook）算冲突，不覆盖。
 
 ## 状态根
 
-`LOOME_STATE_ROOT` > `.loome/config/loome.json` 的 `state_root` > `.loome/local/`。相对路径按仓库根解析。安装只创建 `.loome/local/`，不创建 `~/.loome`。状态根在仓库内时，doctor 检查它是否被忽略。
+`LOOME_STATE_ROOT` > 所用安装的 `config/loome.json` 中的 `state_root` > 所用安装的 `local/`。相对路径按该安装的宿主根解析（仓库根或 `$HOME`）。状态根在仓库内时，doctor 检查它是否被忽略。
 
 ## doctor 检查什么
 
 - 账本中的受管文件：缺失、hash 不符（被改动）。
-- `.loome/` 下未登记的文件（`local/`、`config/`、账本本身除外）。
-- 每条指针是否仍然到位（软链指向、JSON 条目、git config、忽略规则）。
-- `.loome/local/` 及仓库内状态根是否被 git 忽略。
-- 用户所有的文件缺失只给 WARN，不影响退出码。
+- 安装目录下未登记的文件（`local/`、`config/`、账本本身除外）。
+- 指针：按已安装副本重新算出应有的一组，与磁盘上找到的比较，报缺失、过期（应删未删）、悬空软链。
+- 仓库级：`.loome/local/` 及仓库内状态根是否被 git 忽略。
+- 用户所有的文件缺失、两级安装同时存在，只给 WARN，不影响退出码。
 
 ## 卸载
 
-按账本撤销：删除未改动的受管文件和 loome 写入的指针；被改动的文件按冲突处理。`.loome/config/`、`.loome/local/` 保留；`.loome/local/` 仍存在时，`.gitignore` 里对它的忽略规则也保留。没有剩余受管项时删除账本。
+删除未改动的受管文件和找到的全部指针；被改动的文件按冲突处理。`config/`、`local/` 保留；仓库级安装的 `local/` 仍存在时，`.gitignore` 里对它的忽略规则也保留。没有剩余受管文件时删除账本。
+
+## 测试
+
+`dev/tests/` 的测试为每个用例建临时的假 `HOME` 和临时 git 仓库，不碰真实的家目录。

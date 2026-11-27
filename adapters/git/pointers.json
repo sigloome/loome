@@ -1,5 +1,10 @@
 {
   "pointers": [
-    {"kind": "git-config", "key": "core.hooksPath", "value": ".loome/adapters/git/hooks"}
+    {
+      "kind": "git-config",
+      "key": "core.hooksPath",
+      "value": ".loome/adapters/git/hooks",
+      "scopes": ["repo"]
+    }
   ]
 }

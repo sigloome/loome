@@ -1,4 +1,4 @@
-"""Shared helpers: paths, hashing, git access, atomic writes, state root."""
+"""Shared helpers: install scopes, hashing, git access, atomic writes, state root."""
 
 from __future__ import annotations
 
@@ -7,17 +7,18 @@ import json
 import os
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
-LOOME_DIR = ".loome"
-LEDGER_PATH = ".loome/install-ledger.json"
-LOCAL_DIR = ".loome/local"
-CONFIG_DIR = ".loome/config"
-CONFIG_FILE = ".loome/config/loome.json"
+LOOME_DIRNAME = ".loome"
+LEDGER_NAME = "install-ledger.json"
+LOCAL_NAME = "local"
+CONFIG_NAME = "config"
+CONFIG_FILE = "config/loome.json"
 
-# Source groups copied into the target's .loome/. dev/ is never installed.
+# Source groups copied into the install root. dev/ is never installed.
 INSTALLED_GROUPS = ("core", "profiles", "practices", "install", "adapters")
-# install/templates/<rel> are copied to .loome/<rel> as user-owned files.
+# install/templates/<rel> are copied to <root>/<rel> as user-owned files.
 TEMPLATES_DIR = "install/templates"
 
 EXCLUDED_NAMES = {"__pycache__", ".DS_Store"}
@@ -26,6 +27,63 @@ EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 
 class LoomeError(Exception):
     """An error that stops a command before it changes anything (exit 2)."""
+
+
+@dataclass(frozen=True)
+class Scope:
+    """Where an install lives and which host locations its pointers go to.
+
+    user: root ~/.loome, pointers under $HOME (~/.claude/..., ~/.agents/...).
+    repo: root <repo>/.loome, pointers under the repository root.
+    """
+
+    kind: str  # "user" or "repo"
+    host: Path  # base for host pointer paths
+    root: Path  # the install root (<host>/.loome)
+
+    @property
+    def ref(self) -> str:
+        """How commands refer to the install root ({loome} in pointer values)."""
+        return "~/.loome" if self.kind == "user" else LOOME_DIRNAME
+
+    @property
+    def ledger(self) -> Path:
+        return self.root / LEDGER_NAME
+
+    @property
+    def local(self) -> Path:
+        return self.root / LOCAL_NAME
+
+    def label(self) -> str:
+        return f"{self.kind} install at {self.root}"
+
+
+def home() -> Path:
+    # Path.home() honours $HOME, which is what tests rely on.
+    return Path(os.path.expanduser("~")).resolve()
+
+
+def user_scope() -> Scope:
+    h = home()
+    return Scope("user", h, h / LOOME_DIRNAME)
+
+
+def repo_scope(path: Path) -> Scope:
+    root = repo_root(path)
+    return Scope("repo", root, root / LOOME_DIRNAME)
+
+
+def active_scope(cwd: Path) -> Scope | None:
+    """The install in use at cwd: a repo install wins inside its repo."""
+    proc = git(cwd, "rev-parse", "--show-toplevel", check=False)
+    if proc.returncode == 0:
+        repo = Path(proc.stdout.strip()).resolve()
+        if (repo / LOOME_DIRNAME / LEDGER_NAME).is_file():
+            return Scope("repo", repo, repo / LOOME_DIRNAME)
+    user = user_scope()
+    if user.ledger.is_file():
+        return user
+    return None
 
 
 def is_excluded(path: Path) -> bool:
@@ -47,11 +105,7 @@ def is_executable(path: Path) -> bool:
 
 
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-    )
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
     if check and proc.returncode != 0:
         raise LoomeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc
@@ -88,27 +142,34 @@ def dump_json(obj) -> bytes:
     return (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def resolve_state_root(repo: Path) -> tuple[Path, str]:
-    """State root order: LOOME_STATE_ROOT > config state_root > .loome/local/.
+def rmdir_empty(path: Path, stop: Path) -> None:
+    """Remove empty directories from path upwards, staying strictly inside stop."""
+    while path != stop and stop in path.parents and path.is_dir() and not any(path.iterdir()):
+        path.rmdir()
+        path = path.parent
 
-    Relative values are resolved against the repository root. Nothing is
-    created here; callers decide whether to create the directory.
+
+def resolve_state_root(scope: Scope) -> tuple[Path, str]:
+    """State root of an install: LOOME_STATE_ROOT > its config state_root > its local/.
+
+    Relative values resolve against the scope's host (repo root or $HOME).
+    Nothing is created here.
     """
     env = os.environ.get("LOOME_STATE_ROOT")
     if env:
-        return _resolve(repo, env), "LOOME_STATE_ROOT"
-    cfg_path = repo / CONFIG_FILE
+        return _resolve(scope.host, env), "LOOME_STATE_ROOT"
+    cfg_path = scope.root / CONFIG_FILE
     if cfg_path.is_file():
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         except (ValueError, OSError) as exc:
-            raise LoomeError(f"cannot read {CONFIG_FILE}: {exc}") from exc
+            raise LoomeError(f"cannot read {cfg_path}: {exc}") from exc
         value = cfg.get("state_root") if isinstance(cfg, dict) else None
         if isinstance(value, str) and value.strip():
-            return _resolve(repo, value), f"{CONFIG_FILE} state_root"
-    return repo / LOCAL_DIR, "default"
+            return _resolve(scope.host, value), f"{scope.ref}/{CONFIG_FILE} state_root"
+    return scope.local, "default"
 
 
-def _resolve(repo: Path, value: str) -> Path:
+def _resolve(base: Path, value: str) -> Path:
     p = Path(value).expanduser()
-    return p if p.is_absolute() else repo / p
+    return p if p.is_absolute() else base / p

@@ -7,4 +7,4 @@ if [ ! -f "$script" ]; then
   echo "loome pre-commit: $script not found; reinstall loome or unset core.hooksPath" >&2
   exit 1
 fi
-exec python3 "$script" doctor --target "$root" --quiet
+exec python3 "$script" doctor --repo "$root" --quiet

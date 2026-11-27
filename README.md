@@ -2,7 +2,7 @@
 
 一个以 skills 为基础、与具体 Agent 工具无关的 harness。仓库本身是干净、无状态的 skills 与工具集合；安装到目标仓库后，产生的副作用都收在目标仓库的 `.loome/` 下。
 
-状态：已有源码分组、首个 `install`/`uninstall`/`doctor` 和一个占位 skill（`loome-doctor`）。
+状态：已有源码分组、`install`/`uninstall`/`doctor`（用户级和仓库级两种安装范围）和一个占位 skill（`loome-doctor`）。
 
 ## 目录
 
@@ -17,28 +17,43 @@
 
 ## 使用
 
+在 loome 源码仓库里安装（默认用户级，装到 `~/.loome/`）：
+
 ```bash
-python3 install/loome.py install --target <目标仓库根目录>
-python3 .loome/install/loome.py doctor
+python3 install/loome.py install
 ```
 
-本仓库自安装：`python3 install/loome.py install --target .`。测试：`python3 -m unittest discover -s dev/tests -v`。命令行为、退出码和账本格式见 [install/README.md](install/README.md)。
+装进某个仓库（固定版本或入库）：
+
+```bash
+python3 install/loome.py install --repo <仓库根目录>
+```
+
+检查当前使用的安装：
+
+```bash
+python3 ~/.loome/install/loome.py doctor
+```
+
+本仓库自安装：`python3 install/loome.py install --repo .`（结果被忽略）。测试：`python3 -m unittest discover -s dev/tests -v`。命令行为、退出码和账本格式见 [install/README.md](install/README.md)。
 
 ## 约定（已确认）
 
-- **三处位置**：本仓库只放源码；目标仓库里，安装结果放 `.loome/`，本机状态放 `.loome/local/`。暂不使用 `~/.loome`。
-- **安装方式**：把安装结果复制进目标仓库并提交。`.loome/local/` 不入库。
-- **宿主位置只放指针**：`.agents/skills` 等目录里的软链、git 的 `core.hooksPath`、合并进 `.claude/settings.json` 的受管条目。每处写入都记入安装账本，卸载按账本逐项移除。`AGENTS.md` 的受管区块是可选项。
-- **升级**：按 hash 判断文件归属，只改写未被改动过的受管文件；有改动就阻断，或者保留并列出来。布局变更走单独的迁移命令。
-- **状态根**：`LOOME_STATE_ROOT` > `.loome/config` 中的 `state_root` > `.loome/local/`。
+- **安装范围**：默认装在用户级 `~/.loome/`；可选装进工作目录的 `.loome/`。记录等本机状态放在所用那份安装的 `local/` 下。
+- **仓库级安装**：安装结果复制进目标仓库并提交，`.loome/local/` 不入库。
+- **宿主位置只放指针，指针无状态**：`.agents/skills`、`.claude/skills` 里的软链，合并进 `.claude/settings.json` 的条目，仓库级安装的 `core.hooksPath` 和忽略规则。每次安装从源码加配置重新算出、删掉旧的再写；卸载按标记或链接目标找到它们，不靠账本。`AGENTS.md` 注入默认关闭。
+- **升级**：复制进安装目录的文件按 hash 账本判断归属，只改写未被改动过的；有改动就阻断，或者保留并列出来。布局变更走单独的迁移命令。
+- **状态根**：`LOOME_STATE_ROOT` > 所用安装的 `config/loome.json` 中的 `state_root` > 所用安装的 `local/`。在有仓库级安装的仓库里用仓库级安装，其他地方用用户级安装。
 - **自用**：本仓库开发时，也从源码把自己安装进 `.loome/`。这份安装结果只是打包输出，在本仓库里被 Git 忽略。
 - **构建产物**：不入库。
 
 ## 待定
 
 - 迁移命令（布局变更，执行前备份并经人工批准）未实现。
-- `AGENTS.md` 受管区块（在 init 和 doctor 时询问）未实现。
+- `AGENTS.md` 注入（默认关闭，只有一行用途说明加路由链接）未实现。
 - 尚无 `loome` 命令行入口，暂用 `python3 install/loome.py`。
+- `AGENTS.md` 注入的标记写法和 skill 路由文档未定。
+- 用户级 `~/.agents/skills` 是否被各宿主读取，待 hosts 调研核实。
 - 只有 `.agents/skills`、Claude Code、git 三类指针；其他宿主的适配器未写。
 - 核心的工作项、收件模型代码未写。
 
