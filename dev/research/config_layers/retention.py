@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -38,7 +39,10 @@ KINDS = {
 }
 
 BLOCK = re.compile(r"\n<!-- loome -->\n.*?\n<!-- /loome -->\n", re.S)
-LINE = re.compile(r"^.*# loome\n?", re.M)
+# A loome line ends with exactly " # loome" (space, marker, end of line). Only used for non-Markdown
+# files, so headings such as "# loome usage" in AGENTS.md are never touched.
+MARK = " # loome"
+LINE = re.compile(r"^.*" + re.escape(MARK) + r"$\n?", re.M)
 BEGIN, END = "# loome begin", "# loome end"
 
 
@@ -62,8 +66,15 @@ def inject_block(text: str, body: str) -> str:
     return text + "\n<!-- loome -->\n" + body.rstrip("\n") + "\n<!-- /loome -->\n"
 
 
-def clean(text: str) -> str:
-    return LINE.sub("", BLOCK.sub("", text))
+def clean(text: str, path: str = "") -> str:
+    """Remove loome content: the HTML-comment block in Markdown, marked lines elsewhere."""
+    if path.endswith(".md"):
+        return BLOCK.sub("", text)
+    return LINE.sub("", text)
+
+
+def tracked(repo: Path) -> set[str]:
+    return set(filter(None, git(repo, "ls-files", "-z").split("\0")))
 
 
 def refresh_stat(repo: Path, paths: list[str]) -> None:
@@ -74,8 +85,10 @@ def refresh_stat(repo: Path, paths: list[str]) -> None:
     updates the stat. Only files whose cleaned content equals the index are touched, so
     the user's own unstaged edits are never staged.
     """
+    known = tracked(repo)
     for p in paths:
-        if subprocess.run(["git", "-C", str(repo), "diff", "--quiet", "--", p]).returncode == 0:
+        # Untracked files would show "no diff" too; never stage them.
+        if p in known and subprocess.run(["git", "-C", str(repo), "diff", "--quiet", "--", p]).returncode == 0:
             git(repo, "add", "--", p)
 
 
@@ -118,8 +131,8 @@ def hook_manager_files(repo: Path) -> list[str]:
         return []
     d = Path(hp)
     cands = [d / "pre-commit"] + ([d.parent / "pre-commit"] if d.name == "_" else [])
-    tracked = set(git(repo, "ls-files").split())
-    return [str(c) for c in cands if str(c) in tracked]
+    known = tracked(repo)
+    return [str(c) for c in cands if str(c) in known]
 
 
 def fragments(kind: str, repo: Path) -> list[str]:
@@ -129,12 +142,20 @@ def fragments(kind: str, repo: Path) -> list[str]:
     return [f] if f else []
 
 
-def merge_hook_line(repo: Path, rel: str, command: str) -> None:
-    """Add one `# loome`-marked line at the end of a hook file (idempotent)."""
+def merge_hook_line(repo: Path, rel: str, command: str | None) -> None:
+    """Set (or, with command None, remove) the one loome line in a hook file. Idempotent.
+
+    The line goes before the first `exec`/`exit` so it actually runs.
+    """
     p = repo / rel
     text = p.read_text()
-    rest = LINE.sub("", text)
-    new = rest + ("" if not rest or rest.endswith("\n") else "\n") + f"{command} # loome\n"
+    lines = LINE.sub("", text).splitlines(keepends=True)
+    if command:
+        at = next((i for i, ln in enumerate(lines) if re.match(r"\s*(exec|exit)\b", ln)), len(lines))
+        if at == len(lines) and lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.insert(at, f"{command}{MARK}\n")
+    new = "".join(lines)
     if new != text:
         p.write_text(new)
 
@@ -165,21 +186,22 @@ def apply(repo: Path, modes: dict, filter_cmd: str, doctor_cmd: str | None = Non
     for name, lines in (("exclude", ["/" + p for p in excl]), ("attributes", attrs)):
         f = info / name
         f.write_text(_marked(f.read_text() if f.exists() else "", lines))
-    git(repo, "config", "filter.loome.clean", filter_cmd)
+    git(repo, "config", "filter.loome.clean", f"{filter_cmd} %f")
     git(repo, "config", "filter.loome.smudge", "cat")
     git(repo, "config", "filter.loome.required", "true")
     if controlled(repo):
+        # `#` starts a comment only at the beginning of a line, so markers go on their own lines.
         gi = repo / ".gitignore"
-        old = gi.read_text().splitlines() if gi.exists() else []
-        new = [ln for ln in old if not ln.endswith(" # loome")] + [f"/{p} # loome" for p in ignore]
+        old = gi.read_text() if gi.exists() else ""
+        new = _marked(old, ["/" + p for p in ignore])
         if new != old:
-            gi.write_text("\n".join(new) + "\n" if new else "")
-    hooks = []
-    if doctor_cmd and modes.get("hook-lines") == "strip":
-        for f in hook_manager_files(repo):
-            merge_hook_line(repo, f, doctor_cmd)
-            hooks.append(f)
-        refresh_stat(repo, hooks)
+            gi.write_text(new)
+    hooks = hook_manager_files(repo)
+    for f in hooks:
+        merge_hook_line(repo, f, doctor_cmd if modes.get("hook-lines") == "strip" else None)
+    refresh_stat(repo, hooks)
+    if not doctor_cmd:
+        hooks = []
     return {"strip": excl, "filtered": [a.split()[0] for a in attrs], "ignore": ignore, "hook_lines": hooks}
 
 
@@ -187,12 +209,15 @@ def check(repo: Path, modes: dict) -> list[str]:
     """Problems: forbidden paths staged or committed, loome fragments staged, missing pointers."""
     repo = repo.resolve()
     problems = []
-    staged = set(git(repo, "diff", "--cached", "--name-only").split())
-    committed = set(git(repo, "ls-tree", "-r", "--name-only", "HEAD", check=False).split())
+    staged = set(filter(None, git(repo, "diff", "--cached", "--name-only", "-z").split("\0")))
+    committed = set(filter(None, git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD", check=False).split("\0")))
     for kind, mode in modes.items():
         if mode == "commit":
             continue
         for p in KINDS[kind].get("paths", []):
+            probe = p + "x" if p.endswith("/") else p
+            if subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--no-index", probe]).returncode != 0:
+                problems.append(f"{kind}: {p} is not ignored (run apply)")
             for f in sorted(x for x in staged | committed if x == p or (p.endswith("/") and x.startswith(p))):
                 where = "staged" if f in staged else "already committed"
                 problems.append(f"{kind}: {f} is {where} but its mode is {mode}")
@@ -202,17 +227,22 @@ def check(repo: Path, modes: dict) -> list[str]:
             if not git(repo, "check-attr", "filter", "--", f).strip().endswith("filter: loome"):
                 problems.append(f"{kind}: {f} has no loome filter attribute (run apply)")
             blob = subprocess.run(["git", "-C", str(repo), "show", f":{f}"], capture_output=True, text=True).stdout
-            if BLOCK.search(blob) or LINE.search(blob):
+            if clean(blob, f) != blob:
                 problems.append(f"{kind}: staged {f} still contains loome content")
     if not git(repo, "config", "--get", "filter.loome.clean", check=False).strip():
         problems.append("filter.loome.clean is not configured (run apply)")
     return problems
 
 
+def filter_command() -> str:
+    """The clean-filter command, quoted so paths with spaces work (git appends ` %f`)."""
+    return f"{shlex.quote(sys.executable)} -B {shlex.quote(str(Path(__file__).resolve()))} clean"
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("clean")
+    sub.add_parser("clean").add_argument("path", nargs="?", default="")
     for c in ("apply", "check"):
         p = sub.add_parser(c)
         p.add_argument("--repo", type=Path, required=True)
@@ -222,12 +252,12 @@ def main():
             p.add_argument("--doctor-cmd", help="command merged into the repo's own pre-commit as a strip line")
     a = ap.parse_args()
     if a.cmd == "clean":
-        sys.stdout.write(clean(sys.stdin.read()))
+        sys.stdout.write(clean(sys.stdin.read(), a.path))
         return
     project = json.loads(a.config.read_text()).get("retention", {}) if a.config and a.config.is_file() else {}
     modes = resolve(project, json.loads(a.override) if a.override else {}, controlled(a.repo))
     if a.cmd == "apply":
-        res = apply(a.repo, modes, f"{sys.executable} {Path(__file__).resolve()} clean", a.doctor_cmd)
+        res = apply(a.repo, modes, filter_command(), a.doctor_cmd)
         json.dump({"modes": modes, **res}, sys.stdout, indent=1)
     else:
         problems = check(a.repo, modes)

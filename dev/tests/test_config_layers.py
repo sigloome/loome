@@ -61,7 +61,10 @@ class TempRepo(unittest.TestCase):
         git(self.repo, "commit", "-qm", "loome config")
 
     def apply(self, modes, doctor_cmd=None):
-        return retention.apply(self.repo, modes, f"{sys.executable} {PROTO / 'retention.py'} clean", doctor_cmd)
+        return retention.apply(self.repo, modes, retention.filter_command(), doctor_cmd)
+
+    def ignored(self, path: str) -> bool:
+        return subprocess.run(["git", "-C", str(self.repo), "check-ignore", "-q", "--no-index", path]).returncode == 0
 
 
 class ResolveTests(unittest.TestCase):
@@ -118,7 +121,7 @@ class RetentionGitTests(TempRepo):
         text = "# Rules\nno trailing newline"
         once = retention.inject_block(text, "x")
         self.assertEqual(retention.inject_block(once, "x"), once)
-        self.assertEqual(retention.clean(once), text + "\n")
+        self.assertEqual(retention.clean(once, "AGENTS.md"), text + "\n")
 
     def test_missing_filter_command_blocks_commit(self):
         modes = retention.resolve({}, {}, False)
@@ -154,13 +157,56 @@ class RetentionGitTests(TempRepo):
         self.apply(modes)
         lines = (self.repo / ".gitignore").read_text().splitlines()
         self.assertEqual(lines[0], "node_modules/")
-        self.assertEqual(lines.count("/.loome/local/ # loome"), 1)
+        self.assertEqual(lines.count("/.loome/local/"), 1)
+        self.assertEqual(lines.count("# loome begin"), 1)
+        # The rules must actually ignore (a trailing "# loome" on the same line would not).
+        self.assertTrue(self.ignored(".loome/local/records.db"))
+        self.assertTrue(self.ignored(".mcp.json"))
+        self.assertTrue(self.ignored("node_modules/x"))
+        self.assertEqual(retention.check(self.repo, modes), [])
         modes["host-files"] = "strip"
         self.apply(modes)
         text = (self.repo / ".gitignore").read_text()
         self.assertNotIn(".mcp.json", text)
+        self.assertTrue(self.ignored(".mcp.json"))
         self.assertIn("/.mcp.json", (self.repo / ".git/info/exclude").read_text())
         self.assertEqual((self.repo / ".git/info/exclude").read_text().count("# loome begin"), 1)
+
+    def test_check_reports_missing_ignore_pointers(self):
+        modes = retention.resolve({}, {}, False)
+        self.assertTrue(any("is not ignored" in p for p in retention.check(self.repo, modes)))
+
+    def test_clean_never_touches_user_text(self):
+        md = "# loome usage\n\n## loome\nUse `# loome` markers.\n"
+        self.assertEqual(retention.clean(md, "AGENTS.md"), md)
+        sh = 'echo "# loome"\nnpm test\nloome doctor # loome\n'
+        self.assertEqual(retention.clean(sh, ".husky/pre-commit"), 'echo "# loome"\nnpm test\n')
+
+    def test_heading_named_loome_survives_commit(self):
+        modes = retention.resolve({}, {}, False)
+        self.apply(modes)
+        p = self.repo / "AGENTS.md"
+        p.write_text("# loome usage\n\nkeep\n")
+        retention.place_block(self.repo, "AGENTS.md", "x")
+        git(self.repo, "commit", "-qam", "heading")
+        self.assertEqual(git(self.repo, "show", "HEAD:AGENTS.md"), "# loome usage\n\nkeep\n")
+
+    def test_place_block_never_stages_a_new_file(self):
+        (self.repo / "AGENTS.md").unlink()
+        git(self.repo, "commit", "-qam", "rm")
+        modes = retention.resolve({}, {}, False)
+        self.apply(modes)
+        retention.place_block(self.repo, "AGENTS.md", "x")
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only"), "")
+
+    def test_filter_path_with_spaces(self):
+        modes = retention.resolve({}, {}, False)
+        self.apply(modes)
+        cmd = git(self.repo, "config", "--get", "filter.loome.clean").strip()
+        self.assertTrue(cmd.endswith(" clean %f"))
+        retention.place_block(self.repo, "AGENTS.md", "x")
+        git(self.repo, "commit", "-qam", "ok", "--allow-empty")
+        self.assertNotIn("loome", git(self.repo, "show", "HEAD:AGENTS.md"))
 
     def test_info_files_cover_linked_worktrees(self):
         modes = retention.resolve({}, {}, False)
@@ -190,6 +236,20 @@ class RetentionGitTests(TempRepo):
         committed = git(self.repo, "show", "HEAD:.husky/pre-commit")
         self.assertIn("--ci", committed)
         self.assertNotIn("loome", committed)
+        # Stateless: applying without a doctor command removes the line again.
+        self.apply(modes)
+        self.assertNotIn("# loome", (husky / "pre-commit").read_text())
+
+    def test_hook_line_goes_before_exec(self):
+        husky = self.repo / ".husky"
+        (husky / "_").mkdir(parents=True)
+        (husky / "pre-commit").write_text("#!/bin/sh\nexec npm test\n")
+        git(self.repo, "add", ".husky/pre-commit")
+        git(self.repo, "commit", "-qm", "husky")
+        git(self.repo, "config", "core.hooksPath", ".husky/_")
+        self.apply(retention.resolve({}, {}, False), doctor_cmd="loome doctor")
+        lines = (husky / "pre-commit").read_text().splitlines()
+        self.assertEqual(lines, ["#!/bin/sh", "loome doctor # loome", "exec npm test"])
 
 
 class LayersRestoreTests(TempRepo):
@@ -260,10 +320,80 @@ class LayersRestoreTests(TempRepo):
         self.assertEqual(settings["permissions"]["defaultMode"], "acceptEdits")
         self.assertEqual([c["secret"] for c in report["checks"] if "secret" in c], ["GITLAB_PERSONAL_ACCESS_TOKEN"])
 
+    def test_unknown_environment_fails(self):
+        with self.assertRaises(SystemExit):
+            layers.restore(self.make_snapshot(), self.home, self.repo, "clodu", self.secrets_file())
+
     def test_open_secrets_file_is_flagged(self):
         snap = self.make_snapshot()
         report = layers.restore(snap, self.home, self.repo, "local", self.secrets_file(0o644))
         self.assertIn({"secrets_file": "mode too open", "ok": False}, report["checks"])
+
+
+class SnapshotSecretTests(TempRepo):
+    SECRETS = {
+        "flag_eq": "s3cr3t-flag-eq-value",
+        "flag_bare": "s3cr3t-flag-bare-value",
+        "apikey": "s3cr3t-apikey-value",
+        "env_key": "s3cr3t-env-key-value",
+        "env_auth": "s3cr3t-env-auth-value",
+        "query": "s3cr3t-query-value",
+        "header": "s3cr3t-header-value",
+        "bearer": "s3cr3t-bearer-value",
+    }
+
+    def make_source(self, extra_hook=None):
+        s = self.SECRETS
+        (self.repo / ".mcp.json").write_text(json.dumps({"mcpServers": {
+            "a": {"command": "npx", "args": ["-y", "pkg", f"--figma-api-key={s['flag_eq']}", "--token", s["flag_bare"],
+                                             f"--apikey={s['apikey']}"],
+                  "env": {"OPENAI_KEY": s["env_key"], "AUTH": s["env_auth"], "PLAIN": "ok"}},
+            "b": {"type": "http", "url": f"https://h.example.invalid/mcp?x=1&api_key={s['query']}",
+                  "headers": {"PRIVATE-TOKEN": s["header"], "Authorization": f"Bearer {s['bearer']}"}},
+        }}))
+        settings = {"permissions": {"allow": ["Bash(npm test)"]}, "hooks": {}}
+        if extra_hook:
+            settings["hooks"] = {"PreToolUse": [{"hooks": [{"type": "command", "command": extra_hook}]}]}
+        (self.repo / ".claude").mkdir(exist_ok=True)
+        (self.repo / ".claude/settings.json").write_text(json.dumps(settings))
+
+    def test_all_secret_shapes_become_names(self):
+        self.make_source()
+        out = self.tmp / "snap"
+        index = layers.snapshot(self.home, self.repo, out)
+        blob = "".join(p.read_text() for p in out.rglob("*") if p.is_file())
+        for v in self.SECRETS.values():
+            self.assertNotIn(v, blob)
+        self.assertIn("FIGMA_API_KEY", index["secrets"])
+        self.assertIn("TOKEN", index["secrets"])
+        self.assertIn("OPENAI_KEY", index["secrets"])
+        conn = json.loads((out / "project/.loome/config/connectors.json").read_text())["servers"]
+        self.assertEqual(conn["a"]["env"]["PLAIN"], {"value": "ok"})
+        self.assertIn("${", conn["b"]["url"])
+        # The restored Claude config carries every reference.
+        layers.restore(out, self.home, self.repo, "local", None)
+        mcp = json.loads((self.repo / ".mcp.json").read_text())["mcpServers"]
+        self.assertTrue(mcp["b"]["headers"]["PRIVATE-TOKEN"].startswith("${"))
+
+    def test_token_shape_in_copied_hook_refuses_snapshot(self):
+        self.make_source(extra_hook="curl -H 'PRIVATE-TOKEN: glpat-" + "abcdefghijklmnopqrst' x")
+        out = self.tmp / "snap"
+        with self.assertRaises(SystemExit):
+            layers.snapshot(self.home, self.repo, out)
+        self.assertFalse(out.exists())
+
+    def test_person_skill_with_symlink_refused(self):
+        self.make_source()
+        skill = self.home / ".codex/skills/phone-harness"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: phone-harness\n---\n")
+        (self.home / ".ssh").mkdir()
+        (self.home / ".ssh/id_test").write_text("private")
+        (skill / "keys").symlink_to(self.home / ".ssh")
+        out = self.tmp / "snap"
+        with self.assertRaises(SystemExit):
+            layers.snapshot(self.home, self.repo, out)
+        self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

@@ -22,8 +22,14 @@ import sys
 import tomllib
 from pathlib import Path
 
-SECRET_KEY = re.compile(r"(TOKEN|PASSWORD|SECRET|API_?KEY|PRIVATE)", re.I)
-SECRET_FLAG = re.compile(r"^--([a-z0-9-]*(?:api-key|token|password|secret))=(.+)$", re.I)
+SECRET_KEY = re.compile(r"(TOKEN|PASSWORD|PASSWD|SECRET|API_?KEY|_KEY$|^KEY$|PRIVATE|AUTH|CREDENTIAL|COOKIE|SESSION)", re.I)
+SECRET_FLAG_NAME = r"[a-z0-9-]*(?:api-?key|key|token|password|passwd|secret|auth|credential)"
+SECRET_FLAG = re.compile(rf"^--({SECRET_FLAG_NAME})=(.+)$", re.I)
+SECRET_FLAG_BARE = re.compile(rf"^--({SECRET_FLAG_NAME})$", re.I)
+SECRET_QUERY = re.compile(r"([?&](?:[a-z_]*(?:key|token|secret|password|auth)[a-z_]*)=)([^&#]+)", re.I)
+# Shapes of common tokens, scanned in every snapshot file whether or not the value was recognised.
+TOKEN_SHAPES = re.compile(r"(glpat-[\w-]{10,}|figd_[\w-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|"
+                          r"sk-[A-Za-z0-9_-]{20,}|xox[abposr]-[\w-]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
 # ExternalSuite's installer owns these user-level skills (from E-env-export-compare.md).
 EXT_SUITE_SKILLS = {"ext-suite", "ext-feedback", "advance-bug", "capture-feedback", "complete-requirement",
                   "find-product-work", "investigate-incident", "organize-feedback", "report-bug",
@@ -95,13 +101,26 @@ class Secrets:
 def neutral_server(name: str, spec: dict, sec: Secrets, where: str) -> dict:
     """Host-neutral connector: secrets become {"secret": NAME}, versioned runtimes become plain tools."""
     out: dict = {}
+    base = name.upper().replace("-", "_")
+
+    def scrub_url(url: str) -> str:
+        def rep(m):
+            var = f"{base}_URL_{m.group(1).strip('?&=').upper()}"
+            return m.group(1) + sec.note(var, m.group(2), where)
+        return SECRET_QUERY.sub(rep, url)
+
     if "url" in spec:
-        out["url"] = spec["url"]
+        out["url"] = scrub_url(spec["url"])
         for h, v in (spec.get("headers") or {}).items():
             m = re.match(r"Bearer (.+)", v)
             if m:
-                out["bearer_secret"] = name.upper().replace("-", "_") + "_TOKEN"
+                out["bearer_secret"] = base + "_TOKEN"
                 sec.note(out["bearer_secret"], m.group(1), where)
+            else:
+                # Header values are treated as secret by default (Authorization, PRIVATE-TOKEN, X-API-Key…).
+                var = f"{base}_{h.upper().replace('-', '_')}"
+                sec.note(var, str(v), where)
+                out.setdefault("secret_headers", {})[h] = var
         return out
     cmd = spec.get("command", "")
     out["command"] = Path(cmd).name if ("/.nvm/" in cmd or "/.local/share/uv" in cmd) else cmd
@@ -113,12 +132,16 @@ def neutral_server(name: str, spec: dict, sec: Secrets, where: str) -> dict:
             next(it, None)
             continue
         m = SECRET_FLAG.match(a)
-        if m:
-            var = m.group(1).upper().replace("-", "_")
-            sec.note(var, m.group(2), where)
+        bare = SECRET_FLAG_BARE.match(a)
+        if m or bare:
+            var = (m or bare).group(1).upper().replace("-", "_")
+            value = m.group(2) if m else next(it, "")
+            sec.note(var, value, where)
             # Most CLIs also read the same value from the environment; pass it there, not in argv.
             env[var] = {"secret": var}
             continue
+        if "://" in a:
+            a = scrub_url(a)
         args.append(a)
     for k, v in (spec.get("env") or {}).items():
         if k == "PATH":
@@ -126,8 +149,11 @@ def neutral_server(name: str, spec: dict, sec: Secrets, where: str) -> dict:
         if SECRET_KEY.search(k):
             sec.note(k, str(v), where)
             env[k] = {"secret": k}
+        elif TOKEN_SHAPES.search(str(v)):
+            sec.note(k, str(v), where)
+            env[k] = {"secret": k}
         else:
-            env[k] = {"value": v}
+            env[k] = {"value": scrub_url(v) if isinstance(v, str) and "://" in v else v}
     out["args"] = args
     if env:
         out["env"] = env
@@ -172,7 +198,7 @@ def inventory(home: Path, repo: Path) -> list[dict]:
     for n, s in (cj.get("mcpServers") or {}).items():
         add(f"mcp {n}", "~/.claude.json", "person", "person",
             "与宿主状态（oauthAccount、projects 等）同一文件", "进个人层 connectors，生成到各宿主")
-    add(f"~/.claude.json 其他键 ({len(cj) - 1} 个)", "~/.claude.json", "host", "machine(host state)", "", "不搬", kind="state")
+    add(f"~/.claude.json 其他键 ({len([k for k in cj if k != 'mcpServers'])} 个)", "~/.claude.json", "host", "machine(host state)", "", "不搬", kind="state")
 
     sk = home / ".claude/skills"
     for e in sorted(sk.iterdir()) if sk.is_dir() else []:
@@ -338,17 +364,30 @@ def snapshot(home: Path, repo: Path, out: Path) -> dict:
         p = out / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
-    # User skills (person layer): copy the files, not links.
+    # User skills (person layer): copy regular files only; refuse links (they could point at ~/.ssh).
     for name in sorted(PERSON_SKILLS):
         for base in (home / ".codex/skills", home / ".claude/skills", home / ".loome/user/skills"):
-            if (base / name / "SKILL.md").is_file():
-                shutil.copytree(base / name, out / "person/skills" / name, symlinks=False)
+            src = base / name
+            if (src / "SKILL.md").is_file():
+                links = [str(p.relative_to(src)) for p in src.rglob("*") if p.is_symlink()]
+                if src.is_symlink() or links:
+                    shutil.rmtree(out)
+                    sys.exit(f"skill {name} contains symlinks {links or [str(src)]}; snapshot removed")
+                shutil.copytree(src, out / "person/skills" / name, symlinks=True)
                 break
-    leaks = [str(p.relative_to(out)) for p in out.rglob("*") if p.is_file() and any(v in p.read_text(errors="ignore") for v in sec.values if len(v) > 5)]
+    # Leak check: values recognised as secrets, plus known token shapes anywhere (catches values the
+    # recogniser missed, e.g. inside copied permission rules or hooks). It is not a general scan.
+    leaks = []
+    for p in out.rglob("*"):
+        if p.is_file():
+            text = p.read_text(errors="ignore")
+            if any(v in text for v in sec.values if len(v) >= 4) or TOKEN_SHAPES.search(text):
+                leaks.append(str(p.relative_to(out)))
     if leaks:
         shutil.rmtree(out)
-        sys.exit(f"secret value found in {leaks}; snapshot removed")
-    index = {"layers": sorted(layers), "secrets": sorted(sec.names), "leak_check": "passed"}
+        sys.exit(f"secret value or token shape found in {leaks}; snapshot removed")
+    index = {"layers": sorted(layers), "secrets": sorted(sec.names),
+             "leak_check": "passed (recognised values and known token shapes)"}
     (out / "snapshot.json").write_text(json.dumps(index, indent=2) + "\n")
     return index
 
@@ -358,8 +397,11 @@ def snapshot(home: Path, repo: Path, out: Path) -> dict:
 def to_claude(server: dict) -> dict:
     if "url" in server:
         d = {"type": "http", "url": server["url"]}
+        headers = {h: "${%s}" % var for h, var in server.get("secret_headers", {}).items()}
         if server.get("bearer_secret"):
-            d["headers"] = {"Authorization": "Bearer ${%s}" % server["bearer_secret"]}
+            headers["Authorization"] = "Bearer ${%s}" % server["bearer_secret"]
+        if headers:
+            d["headers"] = headers
         return d
     d = {"command": server["command"], "args": server.get("args", [])}
     env = {k: ("${%s}" % v["secret"] if "secret" in v else v["value"]) for k, v in server.get("env", {}).items()}
@@ -386,6 +428,10 @@ def to_codex(name: str, server: dict) -> list[str]:
         lines.append(f"url = {toml_value(server['url'])}")
         if server.get("bearer_secret"):
             lines.append(f"bearer_token_env_var = {toml_value(server['bearer_secret'])}")
+        if server.get("secret_headers"):
+            lines.append(f"env_http_headers = {toml_value(server['secret_headers'])}")
+        # A ${NAME} left in the URL (a query-string secret) is not expanded by Codex (实测);
+        # restore reports it through the needed-secrets check, the server will fail on Codex.
         return lines
     lines += [f"command = {toml_value(server['command'])}", f"args = {toml_value(server.get('args', []))}"]
     plain = {k: v["value"] for k, v in server.get("env", {}).items() if "value" in v}
@@ -412,6 +458,8 @@ def restore(snap: Path, home: Path, repo: Path, env_name: str, secrets: Path | N
     conn = L("project/.loome/config/connectors.json")["servers"]
     pconn = L("person/connectors.json")
     person = L("person/person.json")
+    if not (snap / f"environments/{env_name}.json").is_file():
+        sys.exit(f"unknown environment profile {env_name!r}")
     envp = L(f"environments/{env_name}.json")
     proj_claude = L("project/.loome/config/claude-code.json")
     report = {"written": [], "checks": []}
@@ -441,11 +489,13 @@ def restore(snap: Path, home: Path, repo: Path, env_name: str, secrets: Path | N
     cc.update({k: v for k, v in env_cc.items() if k not in ("permissions", "permissions_extra", "flags")})
     cc["permissions"] = cc_perm
     write(home / ".claude/settings.json", json.dumps(cc, indent=2, sort_keys=True) + "\n")
-    write(home / ".claude.json", json.dumps({"mcpServers": {n: to_claude(s) for n, s in pconn.get("servers", {}).items()}}, indent=2) + "\n")
+    # Person connectors follow the same environment selection as project ones.
+    person_enabled = {n: s for n, s in pconn.get("servers", {}).items() if n in enabled}
+    write(home / ".claude.json", json.dumps({"mcpServers": {n: to_claude(s) for n, s in person_enabled.items()}}, indent=2) + "\n")
     codex = dict(person.get("codex", {})) | envp.get("codex", {})
     top = [f"{k} = {toml_value(v)}" for k, v in codex.items() if not isinstance(v, dict)]
     tables = [f"[{k}]\n" + "\n".join(f"{kk} = {toml_value(vv)}" for kk, vv in v.items()) for k, v in codex.items() if isinstance(v, dict)]
-    pc = ["\n".join(to_codex(n, s)) for n, s in pconn.get("servers", {}).items()]
+    pc = ["\n".join(to_codex(n, s)) for n, s in person_enabled.items()]
     trust = f'[projects.{json.dumps(str(repo.resolve()))}]\ntrust_level = "trusted"'  # machine layer, recomputed
     write(home / ".codex/config.toml", "\n".join(top) + "\n\n" + "\n\n".join(tables + pc + [trust]) + "\n")
     report["written"] += ["~/.claude/settings.json", "~/.claude.json", "~/.codex/config.toml"]
@@ -458,13 +508,20 @@ def restore(snap: Path, home: Path, repo: Path, env_name: str, secrets: Path | N
         for host in person.get("skill_hosts", {}).get(sd.name, list(hosts_dir)):
             link = home / hosts_dir[host] / sd.name
             link.parent.mkdir(parents=True, exist_ok=True)
-            if not link.is_symlink():
-                link.symlink_to(dest)
+            if link.is_symlink() or link.exists():
+                if not (link.is_symlink() and link.resolve() == dest.resolve()):
+                    report["checks"].append({"skill_link": str(link), "ok": False, "reason": "path taken"})
+                continue
+            link.symlink_to(dest)
         report["written"].append(f"~/.loome/user/skills/{sd.name}")
 
     # Externals and secrets are checked, not reproduced.
     for name, x in {**L("person/externals.json")["externals"], **L("project/.loome/config/externals.json")["externals"]}.items():
-        miss = [c for c in x["check"] if subprocess.run(c.replace("~", str(home)), shell=True).returncode != 0]
+        # Check commands come from the person's own env repo or the project (both trusted inputs);
+        # only a leading "~/" is expanded, and their output is kept off restore's JSON.
+        miss = [c for c in x["check"]
+                if subprocess.run(re.sub(r"(^|\s)~/", lambda m: m.group(1) + str(home) + "/", c), shell=True,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0]
         report["checks"].append({"external": name, "ok": not miss, "missing": len(miss)})
     have = {}
     if secrets and secrets.is_file():
@@ -472,10 +529,16 @@ def restore(snap: Path, home: Path, repo: Path, env_name: str, secrets: Path | N
             report["checks"].append({"secrets_file": "mode too open", "ok": False})
         for line in secrets.read_text().splitlines():
             if "=" in line and not line.lstrip().startswith("#"):
-                have[line.split("=", 1)[0].strip()] = True
-    # Only the secrets of connectors enabled in this environment are required here.
-    needed = {v["secret"] for s in proj_enabled.values() for v in s.get("env", {}).values() if "secret" in v}
-    needed |= {s["bearer_secret"] for s in list(proj_enabled.values()) + list(pconn.get("servers", {}).values()) if s.get("bearer_secret")}
+                key = line.split("=", 1)[0].strip()
+                have[key.removeprefix("export ").strip()] = True
+    # Only the secrets of connectors enabled in this environment (project and person) are required.
+    needed = set()
+    for s in list(proj_enabled.values()) + list(person_enabled.values()):
+        needed |= {v["secret"] for v in s.get("env", {}).values() if "secret" in v}
+        needed |= set(s.get("secret_headers", {}).values())
+        needed |= set(re.findall(r"\$\{(\w+)\}", s.get("url", "")))
+        if s.get("bearer_secret"):
+            needed.add(s["bearer_secret"])
     for n in sorted(needed):
         report["checks"].append({"secret": n, "ok": n in have})
     return report
