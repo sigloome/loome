@@ -2,7 +2,41 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (data model answers: CLI-first, one shared store)
+
+The user's answers to the four questions in the data-model survey (workspace `local/research/harness-agnostic-core/M-project-data-model.md`). The storage type is being surveyed next.
+
+- **Agents use a CLI, not the storage.** Agents are expected to query and write project data through loome CLI commands; how records are stored underneath doesn't matter to them.
+- **The storage type is to be surveyed, not assumed.** The user worries that one file per decision, plus the link indexes it needs, costs too much extra storage. So the survey's "one file per decision with generated indexes" proposal is not adopted for now; the storage type is surveyed first.
+- **One store shared by all projects.** Much of the data is shared by several projects, so the user prefers keeping all projects' data together where possible, for example mixed in one online database, rather than split into standalone per-project git repos. The user doesn't consider the survey's recommendation ("one private git data repo per project", with the one-file-per-decision format) the best way, so it is not adopted. It partly revises "where project data lives" below: data still goes into a project's own repo where possible, but data that can't, including data shared across projects, goes into one common store, not per-project stores.
+- **Intake stays a separate record from iterations and tasks.** An intake item can lead to one or more iterations, an iteration can split into several tasks, and tasks can be appended to an iteration later. The relationships still need to be worked out to fit these requirements. 〔Refines "project data model" below: the records stay separate, and an accepted intake item leads to its iterations rather than becoming one.〕
+- **ID scheme is deferred** until the storage type is chosen. 〔The survey's proposals, ULID with an 8-character alias, are not decided.〕
+
+### 用户原话
+
+On one file per decision:
+
+> I think maybe you should survey for the proper storage type. Actually, for the agent, we may just need to provide certain CLI for query and write, but it doesn't matter what we store them in detail.
+>
+> If we just use one for decision, I think it will take too much extra storage to make the link index or something else, which would cost too much. And so, maybe you need to do a survey on it.
+
+On ULID IDs:
+
+> I think we need to decide it later，After we define the type of storage
+
+On keeping intake separate:
+
+> Yes, it's okay to make them separate. Moreover, I think for example, intake may have one or more iterations, and an iteration can be split into multiple tasks. We may append tasks to iterations.
+>
+> I just want to figure out their relationship and how we should construct it to fit our requirements.
+
+On the per-project data repo plus option B:
+
+> Actually, I don't think it's the best way because much of the storage is shared among multiple projects. If we can store them together, it would be easier to manage. For example, if we use a database to store them online, they should be mixed together. So, I prefer to keep them together instead of just splitting them into a standalone Git
+
 ## 2026-11-28 (project data model: decisions, iterations, intake, IDs)
+
+〔Partly revised by "2026-11-28 (data model answers: CLI-first, one shared store)": intake stays a separate record that leads to iterations, and the ID scheme waits for the storage type.〕
 
 The direction the user asked for; the design is still being surveyed (workspace `local/research/harness-agnostic-core/D-storage-adapters.md` and its data-model follow-up).
 
@@ -121,6 +155,8 @@ Asked whether loome should stop taking over `core.hooksPath` when a repo already
 > Also, we should be able to set which side effects we can keep in the repo, and which ones we just create when we are working, but remove when committing them, or just set the side effects in gitignore
 
 ## 2026-11-28 (where project data lives)
+
+〔Partly revised by "2026-11-28 (data model answers: CLI-first, one shared store)": data that can't go into a project repo goes into one store shared by all projects.〕
 
 - Keeping project data in the project's own repo is preferred where possible. Some repos can't take these files (the user can't freely add harness data to them), so only some data goes into project repos, and the rest needs separate storage — possibly a database, possibly in the cloud. To be surveyed.
 - Every stored skill, decision and doc is tagged with its project, requirement and repos; one item can link to several repos, and data must be queryable by repo. 〔Relayed from the eval session's reading of the user's dictation; the tagging itself was not contradicted.〕
