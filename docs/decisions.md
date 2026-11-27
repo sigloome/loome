@@ -2,6 +2,27 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (skill placement: weekly report, Figma, DingTalk, humanizer)
+
+Background: workspace `local/research/harness-agnostic-core/C-config-layers.md` §4.5.
+
+- `drafting-weekly-report` is a **user** skill. Its source is the personal env repo; the weekly pages it writes stay in the project's iteration `weekly/` folder. 〔Agent's reading: where the output pages go was not discussed.〕
+- The Figma and DingTalk skills go into loome **adapters**. 〔Agent's reading: they remain the loome type; "adapter" is a place inside loome, not a fifth skill type. The placement is:
+  - `figma-use`, `figma-generate-design`, `figma-generate-library` → `adapters/figma/`;
+  - `reading-dingtalk-chats` → `adapters/dingtalk/`, as the intake collector and messaging port;
+  - `manage-dingtalk-bot` and `grant-dingtalk-bot-access` → the bot environment profile.〕
+- humanizer: **not decided yet.** The user sees it as a personal tool, but wants the bot to apply it to DingTalk messages before sending. The agent's suggestion is waiting for an answer:
+  - the rules (`humanizer-zh/patterns/`) become a source-tagged loome practice;
+  - the skill stays invoke-only for personal editing;
+  - the DingTalk adapter condenses the rules into a short outbound style section in the bot's system prompt, because bot `ro`/`qa` runs have no Skill tool;
+  - a second rewrite pass before sending waits until an eval shows it helps.
+
+### 用户原话
+
+> A weekly report is personal, and I think Figma and DingTalk should be an adapter or collector. As for the humanizer, I doubt it because, first, it is for personal usage.
+>
+> But what I want is to apply it to DingTalk, which will let the bot improve its speech before sending messages. So, what's your suggestion?
+
 ## 2026-11-28 (Codex hook trust, bot manifest pin, branch merging)
 
 - loome marks its own Codex hooks as trusted at install time, so cloud and other unattended environments don't stall on a hook-review prompt.
@@ -85,6 +106,12 @@ On pinning the bot manifest at deploy:
 - **密钥值只在机器层。** 默认存在 0600 的 `~/.loome/secrets.env`，卸载时保留；macOS Keychain、1Password 作为可选后端。值默认由 `loome secret-exec NAME… -- <命令>` 按服务注入，每个服务只拿到自己的密钥，宿主进程和 agent 的环境里不出现。宿主环境变量只作退路：Claude 用 `${NAME}`，Codex 用 `env_vars` 或 `bearer_token_env_var`。Claude 的 http 服务可以用 `headersHelper`。依据：Claude Code 2.1.332 实测，MCP 字段里的 `${NAME}` 会展开，stdio 服务会继承宿主的整个环境；codex-cli 0.163.0 实测，什么都不展开，也不把父进程环境传给 MCP 服务。
 - **安全姿态只由环境配置档放宽。** `bypassPermissions`、关闭危险模式提示、沙箱和联网设置都只出现在 `local` 配置档；云端、bot、同事机器默认不继承。其他层只能收紧。
 - **Codex 的环境配置档生成为 `$CODEX_HOME/<env>.config.toml`，用 `-p` 选用。** 实测 0.163.0 的 `[profiles.x]` 表会导致加载失败。Codex 的项目信任、Claude 的文件夹信任属于机器层，由 restore 按 clone 的实际位置重算。
+
+### 用户原话
+
+用户看过 C-config-layers 报告第 6 节的四项建议（项目层入库并同步改 bot 网关、个人层单独建私有 env 仓库、密钥默认用 `secret-exec` 按服务注入、只有本机配置档能放宽安全姿态）以及其余按建议走的项后回复：
+
+> 按建议，四项都同意
 
 ## 2026-11-28（环境可移植与配置分层）
 
