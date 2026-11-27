@@ -33,6 +33,43 @@ Still for the user: storage option B (framework-wide, after the survey), the eva
 
 > Which of them do you think are not able to be decided by yourself automatically with respect to the rules? I told you to do things automatically
 
+## 2026-11-28 (retention modes: declaration and enforcement)
+
+Background: workspace `local/research/harness-agnostic-core/C-config-layers.md` §4.6 (tested with git in temp repos, including a linked worktree).
+
+- **Three modes per side-effect kind:**
+  - `commit`: kept in the repo.
+  - `strip`: present while working, never committed, leaves no trace in the repo. Whole files go in the clone's `.git/info/exclude`. A block inside a file (such as the `<!-- loome -->` section of `AGENTS.md`, or loome's own entries in a project `settings.json`) is removed by a clean filter declared in `.git/info/attributes`, with `filter.loome.required=true`.
+  - `ignore`: marked `# loome` lines in the repo's `.gitignore`.
+- **Where modes are set and how overrides work.** loome declares each kind's default and allowed modes. The project sets modes in `.loome/config/loome.json`; person and machine layers may override.
+  - Overrides may only lower retention (commit → strip), never raise it.
+  - Project items marked `required: commit` (such as `.loome/config/`) cannot be removed.
+  - Items holding secrets or personal data are locked out of the repo.
+- **Repos without a committed `.loome/config/` count as repos you don't control.** There, loome never edits tracked files: `ignore` becomes `strip`, and everything stays clone-local. This confirms and widens the earlier reading about `.git/info/exclude`.
+- **Enforcement does not depend on hooks.** install and restore write the exclude lines, attributes and filter config as stateless clone-local pointers. Tested results:
+  - The filter holds under `git commit -a`. A missing filter command fails the commit when `required` is set.
+  - Info files apply to all linked worktrees, because they live in the common `.git` directory.
+  - A `.git/hooks` pre-commit is bypassed once husky sets `core.hooksPath`.
+  - `--skip-worktree` is not used, since the git FAQ says not to use it this way.
+- **Checks.** doctor gains a `retention` check:
+  - forbidden items in the index or HEAD → error;
+  - missing or stale pointers → fixable error;
+  - items already committed → reported only; a migration with `git rm --cached` runs after approval, and history is never rewritten.
+
+  The agent-side commit hook runs doctor before agent commits.
+- **Repos with their own hook manager (husky, lefthook, pre-commit).** loome uses the repo's configuration and does not take over `core.hooksPath`. loome's check is merged into their hook file while working (a `# loome`-marked `loome doctor` line) and removed when committing, as a `strip` block. 〔Agent's reading of the user's answer. Not yet tested on a real husky repo.〕 Repos with no hook manager keep loome's own `core.hooksPath` pre-commit (2026-11-27).
+- **New clones need a restore before work.** This applies to cloud setup scripts and bot worktree preparation, because clone-local settings don't travel with the repo.
+
+### 用户原话
+
+Asked whether, in repos without a committed `.loome/config/`, loome should never edit tracked files and keep every side effect clone-local, the user chose:
+
+> Yes, clone-local only (Recommended)
+
+Asked whether loome should stop taking over `core.hooksPath` when a repo already uses husky, lefthook or the pre-commit framework:
+
+> I think we should use configuration instead of ours, but we can just merge them in the working steps and maybe remove them when committing
+
 ## 2026-11-28 (per-side-effect retention in repos)
 
 - Each side effect loome produces in a repo gets a configurable retention mode: kept and committed in the repo; created while working but removed before committing; or ignored through git ignore rules. Design to be folded into the config-layers work.
