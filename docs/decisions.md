@@ -1,6 +1,45 @@
 # 决定记录
 
-只记录已确认的决定，最新的在前。调研过程和备选方案保存在发起调研的工作区，不放在这里。
+只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
+
+## 2026-11-28（env 对比后的决定）
+
+依据 env export 原型与 workspace 实际环境的对比（workspace `local/research/harness-agnostic-core/E-env-export-compare.md`）。
+
+- **用户级的宿主设置要存下来，可移植，随时能恢复环境。** 包括权限、hook、MCP 设置；`bypassPermissions` 这类绕过权限的默认值也要存。
+- **从别处装来的东西只记来源，不由 loome 安装。** 例如从某个 git 仓库装的 MCP 或 skill：任何类型都只记录来源等基本信息，由 agent 在运行时恢复（可以只是写进给 agent 的提示），loome 不做重的安装流程。
+- **本地改过、没有存在任何仓库里的东西要存内容。** 例如直接在本机改出来的 skill：它不再是从别处装的，而是新东西，要存下来；同时要能转成“从远端安装”，比如 fork 改过的 bot 推到 GitHub 后，就成了一个有自己安装方式的新来源。
+- **项目层先用 git 存储和版本管理，按 workspace 现在的做法放；存储设计要能扩展。** 功能、决定等数据今后可能存成 Markdown、SQLite、远程数据库或别的记忆类软件，存储方式会变，所以经连接器或适配器接入，只要求能恢复。现在不实现，只要求设计留出这个扩展。
+- **不建外部安装器登记表，保持简单。** 只记基本信息，让 agent 自动恢复；loome 负责核对是否按预期装好、能得到想要的东西（例如 ext-suite 可以用它自己的工具查询或搜索来核对）。
+- **ext-suite 是项目数据的存储来源之一，做成适配器。** 项目会有很多数据存储，ext-suite 只是其中一种；ext-suite 一个适配器，其他来源各有适配器。这一方向要调研。〔推断：用户说的 “I don't want to do an external repo” 理解为不另建登记表或仓库来管外部安装器，待确认。〕
+- **用户的决定和原话要当场保存。** 调研、状态、上下文容易重现；用户说过什么、做了什么决定最难重放，所以每次讨论时就记下用户的回复。见本文件开头的约定。
+
+### 用户原话
+
+关于是否搬运用户级的权限、hook、MCP 设置：
+
+> I think it's better that we store it so that it is portable, and we can recover the environment whenever we want. Also, I think bypass permissions still need to be stored.But I don't know what hooks need an external installer.
+>
+> If you mean, for example, we install some MCP or skills from a git repo, I think we can just record it in any type. We don't need to make it; we can just record it and let the agent recover it at runtime. Maybe we just add it to a prompt, but don't do it.In a heavy way, but if some skills are customized directly in the dock and it's not stored in a repo, I think we should record it because it's no longer installed from somewhere else.It's a new skill, but we should also make it be able to convert to a remote installer anyway. Because for example, for the bots functionality, it was just the Discord bot, but we forked it and add something new. So if we just put it into GitHub or somewhere else, it's something new and with an installer I think.
+
+关于项目层是否入 git：
+
+> Yeah, I think git is a good way to store it and version it, but what I'm curious about is we will store some features,
+> Some decisions and a lot of things, and that could be a markdown files or database like SQLite or something else and maybe they should be a storage, which is supported by some other kind of software like some memory storage or something else. And the problem is the, the the thing we have varies. So all this maybe can be done with some type of connector or adapter. For example, currently we knocked some decisions, in the future we may support to write down the decisions in a SQLite or a remote database. Was something else, but we put it in a way that is recoverable, that would be fine. I think, yeah, this, I think this is what we would be, but not currently, so we shall just put it as what we have now in the workspace folder, but the design should be extensive to that situation
+
+关于是否登记外部安装器（如 ext-suite）：
+
+> I think I don't want to do an external repo. Our software is very heavy in our project. I think we should keep it simple and just record some basic things, and let agents do it automatically. But what we do is to verify if it's installed in the right way so that we can get what we want.For example, if it's Team Hub, we can use some tools to get the information or search for it.
+>
+> Basically, I think it should be a kind of storage where we store a lot of data for our projects, and Team Hub is only one of those ways. So, I think we can have an adapter for Team Hub, and we can have some other adapters too.
+>
+> I think this is what I want, and you may survey it.
+
+关于记录方式：
+
+> Moreover, I think there is a very important thing for each feature: since we are in the middle of this, you should just gather my decisions and include what I'm telling you, such as my replies in the current response.That would be very important because I think the survey, the state, and the context would be easy to reproduce. But what I said and what I decided would be more important and hard to replay, because it will consume a lot of effort.
+>
+> That's what I think about the decision. You may check the decision right now; if it's not the way I thought it is, you need to tweak the skills or the docs.
 
 ## 2026-11-28（配置分层与密钥的落地）
 
@@ -28,7 +67,7 @@
 - **目标环境：** 本机 workspace、云端环境、bot（含沙箱）、同事的电脑。bot 和沙箱只是其中一种环境，它有自己的权限、连接器等。
 - **每项配置要定一个“预期归属”：** 跟项目、跟个人，还是跟某个宿主适配器（如云端相关的设置放云端适配器）。现状与预期不一致的地方要列出来，再把整体存成快照或别的形式。初始化环境时选定项目，就恢复成同样的状态，在不同环境里保持一致。
 - **密钥属于个人，单独保密存放（如某个 dotfile），不直接写在 `.mcp.json` 等配置里。** 初始化环境后再放到该放的位置。
-- **默认一切可移植，外部安装器（如 ext-suite）也记进清单，** apply 和 doctor 能组合出环境并检查是否齐全。
+- **默认一切可移植，外部安装器（如 ext-suite）也记进清单，** apply 和 doctor 能组合出环境并检查是否齐全。〔“记进清单”的做法由下一节细化：只记基本信息，由 agent 在运行时恢复，loome 只核对；不建外部安装器登记表。〕
 - **Claude Code 和 Codex 都要有适配器，下周开始用 Codex。** 两边能力相同的地方保持一致；某个宿主少几个 hook 之类可以接受。loome 要能生成 Codex 的 `config.toml`。
 - **环境清单放在哪里、bot 和沙箱怎么承接，先调研并实测，再决定。**
 
