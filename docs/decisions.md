@@ -43,7 +43,7 @@
 - **注入无状态、幂等。** 写进宿主文件的内容（如 `AGENTS.md`）都能直接删掉后重新生成。它不靠账本、hash 或本机状态判断归属，重复生成结果字节不变。更新的做法是：删掉注入的内容，然后重新生成。
 - **`AGENTS.md` 尽量不改。** 默认不写入。确实需要时，只注入一小段：什么情况下用 loome，加一个指向 skill 路由文档的链接。不把模块清单、规则正文写进去。仓库原有的内容不动。
 - **注入标记为 `<!-- loome -->` … `<!-- /loome -->`。** 取代原提案的 `harness:begin/end`。
-- **skill 按归属拆分，作为副作用保存，以便复现环境。** 至少分项目的和用户的；workspace 现有 skill 因历史原因混放，迁移时重新归类。loome 管理的 skill 放在所用那份安装的 `.loome/` 里，用软链同步到各宿主，带类型标签，能在新环境里复现。分类细节（是否另有 loome 自带、外部安装两类）待确认，提案在 workspace `local/research/harness-skills-framework/skill-types.md`。依据：Claude Code 2.1.332 和 codex-cli 0.163.0 实测都跟随软链加载 skill；Claude 读 `.claude/skills`、`~/.claude/skills`，Codex 读 `.agents/skills`、`~/.agents/skills`，所以 Codex 不再需要 `~/.codex/skills`。
+- **skill 按归属拆分，作为副作用保存，以便复现环境。** 至少分项目的和用户的；workspace 现有 skill 因历史原因混放，迁移时重新归类。loome 管理的 skill 放在所用那份安装的 `.loome/` 里，用软链同步到各宿主，带类型标签，能在新环境里复现。分四类：loome（随 loome 版本，放安装副本）、project（项目仓库入库）、user（用户自己的目录，卸载保留）、external（ext-suite、宿主插件和内置等别的安装器管理的，loome 只登记来源和版本，不复制、不改）。软链目标所在的根目录即类型，`SKILL.md` 的 `metadata.loome-kind` 另作标签；skill 名全局唯一。各 skill 的归类和用户目录位置待定，提案在 workspace `local/research/harness-skills-framework/skill-types.md`。依据：Claude Code 2.1.332 和 codex-cli 0.163.0 实测都跟随软链加载 skill；Claude 读 `.claude/skills`、`~/.claude/skills`，Codex 读 `.agents/skills`、`~/.agents/skills`，所以 Codex 不再需要 `~/.codex/skills`。
 - **命令行主要给 agent 用，不是给人用。** 另做一个创建 CLI 的 skill，统一 agent 友好的 CLI 写法。
 - **目标：用户能轻松安装、卸载、升级 harness；任何一个情况都能轻松复现和测试。** 下面的机制按这个目标取舍。
 - **目标：harness 环境能在不同环境间同步。** 用户自己的副作用和各项目的副作用都能保存下来，再自动在别的环境里复现：bot、云端环境、同事的电脑。具体机制待调研。
