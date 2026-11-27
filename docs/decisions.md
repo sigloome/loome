@@ -2,6 +2,11 @@
 
 只记录已确认的决定，最新的在前。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-27（反馈回路与 bot）
+
+- 自动收集反馈（工具报错、无用的权限请求、bot 和其他组件的错误等）：同类问题累积超过阈值后才进收件（intake），不另设实体。loome 自身的问题也留在本机记录里。任何数据离开本机前，都要先生成草稿并经人确认。设计见 workspace 的 `local/research/harness-agnostic-core/F-feedback-loop.md`。
+- bot 也是一个 loome 环境，有自己的 bot 环境清单；bot 的 skill 和 MCP 由 loome 管理。清单是否在部署时固定版本待确认。讨论见 workspace 的 `local/research/harness-agnostic-core/B-bot-skill-trust.md`。
+
 ## 2026-11-27（可复现与 AGENTS.md 注入）
 
 - **核心原则：可复现。** harness 在一个仓库里的全部效果，只由三样输入决定：loome 源码、项目对 harness 的配置（`.loome/config/`）、用户自己的配置和 skill。三者相同，就能重新得到同样的功能。生成和注入都按这个原则设计，测试也靠它搭环境。agent 的决定本身有随机性，所以行为不保证完全一致。
