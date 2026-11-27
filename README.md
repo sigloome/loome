@@ -41,7 +41,7 @@ python3 ~/.loome/install/loome.py doctor
 
 - **安装范围**：默认装在用户级 `~/.loome/`；可选装进工作目录的 `.loome/`。记录等本机状态放在所用那份安装的 `local/` 下。
 - **仓库级安装**：安装结果复制进目标仓库并提交，`.loome/local/` 不入库。
-- **宿主位置只放指针，指针无状态**：`.agents/skills`、`.claude/skills` 里的软链，合并进 `.claude/settings.json` 的条目，仓库级安装的 `core.hooksPath` 和忽略规则。每次安装从源码加配置重新算出、删掉旧的再写；卸载按标记或链接目标找到它们，不靠账本。`AGENTS.md` 注入默认关闭。
+- **宿主位置只放指针，指针无状态**：`.agents/skills`、`.claude/skills` 里的软链，宿主设置里的受管条目（用户级安装写 `~/.claude/settings.json`，仓库级安装写 `.claude/settings.local.json`；项目的 `.claude/settings.json` 只放项目权限和 hook），仓库级安装的 `core.hooksPath` 和忽略规则。每次安装从源码加配置重新算出、删掉旧的再写；卸载按标记或链接目标找到它们，不靠账本。`AGENTS.md` 注入默认关闭。
 - **升级**：复制进安装目录的文件按 hash 账本判断归属，只改写未被改动过的；有改动就阻断，或者保留并列出来。布局变更走单独的迁移命令。
 - **状态根**：`LOOME_STATE_ROOT` > 所用安装的 `config/loome.json` 中的 `state_root` > 所用安装的 `local/`。在有仓库级安装的仓库里用仓库级安装，其他地方用用户级安装。
 - **自用**：本仓库开发时，也从源码把自己安装进 `.loome/`。这份安装结果只是打包输出，在本仓库里被 Git 忽略。

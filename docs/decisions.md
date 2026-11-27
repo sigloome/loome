@@ -2,6 +2,15 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (language of docs and skills)
+
+- loome docs and skills are written in English by default. Workspace docs stay as they are; the workspace will be replaced by the harness soon, and its docs will be in English then.
+- Existing Chinese docs in loome are not translated in bulk; switch them when they are next edited. 〔Agent's reading, not stated by the user.〕
+
+### 用户原话
+
+> In the harness, we shall write docs skills in English by default, but I don't think we should change the docs in the workspace. Currently, we just started in the harness ripple, which means noon and noon we will replace the workspace with the harness, and these docs would be in English at that time
+
 ## 2026-11-28（env 对比后的决定）
 
 依据 env export 原型与 workspace 实际环境的对比（workspace `local/research/harness-agnostic-core/E-env-export-compare.md`）。
