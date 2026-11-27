@@ -2,6 +2,15 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (per-side-effect retention in repos)
+
+- Each side effect loome produces in a repo gets a configurable retention mode: kept and committed in the repo; created while working but removed before committing; or ignored through git ignore rules. Design to be folded into the config-layers work.
+- 〔Agent's reading: for repos the user doesn't control, "ignored" should use the clone-local `.git/info/exclude` rather than editing the repo's `.gitignore`.〕
+
+### 用户原话
+
+> Also, we should be able to set which side effects we can keep in the repo, and which ones we just create when we are working, but remove when committing them, or just set the side effects in gitignore
+
 ## 2026-11-28 (where project data lives)
 
 - Keeping project data in the project's own repo is preferred where possible. Some repos can't take these files (the user can't freely add harness data to them), so only some data goes into project repos, and the rest needs separate storage — possibly a database, possibly in the cloud. To be surveyed.
