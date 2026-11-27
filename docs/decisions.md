@@ -2,8 +2,31 @@
 
 只记录已确认的决定，最新的在前。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-27
+
+- 适配器按工具分包，包内按端口分子目录。多个工具共用的格式（如 `.agents/skills`、Claude 式 hook JSON）放 `core/formats/`；涉及两个工具的代码归持有凭据或策略的一方，另一方只经核心契约提供数据；适配器包之间不互相 import；同一端口的通用逻辑（访问控制、外部写入确认等）放核心。
+- 源码分组：`core/`、`profiles/`、`practices/`、`install/`（原称 lifecycle）、`adapters/`，外加不安装的 `dev/`；不设 `tools` 组。
+- 配置分两处：机器读取的配置放 `.loome/config/`，在安装账本里登记为用户所有，卸载时保留；给人读的项目文档留在 `project/`。
+- K 的附带问题按建议：bot 服务以后拆成独立仓库；工时拆成核心端口加 TAPD 适配器；引入的第三方实践单独标注来源。
+- 工作项标准状态集：draft → ready → in_progress → verifying → released → done，另有 cancelled；blocked 是标记，不是状态。补充字段：`resolution`（完成、不做、重复、无法复现等）、`duplicate_of`、`blocked_reason`、verifying 的子阶段（测试中、测完待发版）。每个项目在配置里指定哪个平台状态算已上线；没有发布环节的项目可跳过 released。依据是 TAPD、Linear、Jira 的对照。
+- 核心包含收件（intake）环节，用来记录内外部提出的需求、Bug 等，再决定是否做。收件条目是独立实体，不是工作项的初始状态，只存本机。
+  - 状态：new / needs_info / accepted / deferred / declined / duplicate / linked。needs_info 记等谁、何时复查；deferred 记复查时间。
+  - 拒绝和标重复由人决定，必须写理由，不要求先转 deferred。
+  - duplicate 可指向另一条收件或既有工作项，被合并条目的来源和附件转到保留的一方。
+  - 开工时新建工作项（初始 ready；还要补需求文档的为 draft），或关联既有工作项。两边都记：收件写 `work_item`，工作项写 `sources[]`。
+  - 平台有收件箱状态（如 Linear Triage）时，适配器可以把收件条目镜像过去，核心模型不依赖它。
+
 ## 2026-11-26
 
+- 远程仓库：自建 GitLab 和 GitHub 都要，先建 GitHub。
+- 交付核心先沿用 `delivery-workflow` 这个名字。
+- 特化只能比基础更严，不能放宽基础要求。
+- 分类登记写在术语表里另开的一节；出现 2 个共同实例就提取公共父类。
+- 工作项内部 ID 的格式为 `wi-<ulid>`。现有按 TAPD ID 命名的需求目录保留原名，另加别名索引。
+- hook 事件名沿用 Spec Kit 的 6 个通用事件（session_start、pre_tool_use、post_tool_use、user_prompt_submit、stop、session_end），再由各宿主适配器映射到自己的事件名。
+- 适配器先手写；同类适配器有 2 个以上、重复明显了，再考虑生成。
+- 会话内直接提问算作人机交互端口的第二个真实实现，与钉钉并列。
+- 评测先用 promptfoo，不依赖 Docker。第一批落地先做会话账本和提交 trailer。
 - 分发仓库的目录叫 `loome/`；安装进目标仓库后，安装目录叫 `.loome/`。
 - harness 只在本仓库里开发。使用它的工作仓库在功能开发好后再安装、升级，不兼做开发场所。
 - 暂不创建 `~/.loome`。harness 的结果和副作用，除非特别声明或确有必要，都放在所在仓库的 `.loome/` 下。本机状态（记录库、账本、运行记录、本机仓库路径）放在 `.loome/local/`。

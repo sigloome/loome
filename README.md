@@ -16,8 +16,4 @@
 
 ## 待定
 
-- 适配器怎么分包：每个工具一个包、包内按端口分目录，还是按端口分包？
-- 源码怎么分组：core、profiles、tools、lifecycle、practices 五组是否合适？
-- 交付核心的命名、标准状态集、工作项内部 ID 格式。
-
-这些定下来之前，不建目录结构。决定记录见 [docs/decisions.md](docs/decisions.md)。
+- 暂无。下一步建目录结构、写首个 install 和 doctor。决定记录见 [docs/decisions.md](docs/decisions.md)。
