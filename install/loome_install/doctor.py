@@ -72,6 +72,14 @@ def diagnose(scope: Scope) -> tuple[list[str], list[str]]:
             if issue:
                 problems.append(f"pointer broken: {issue}")
 
+    # Host-specific advice (e.g. hooks a host will not run until trusted).
+    pattern = pointers.command_pattern(scope, root)
+    for _pkg, mod in pointers.adapter_modules(root, scope):
+        if hasattr(mod, "doctor_warnings"):
+            warnings.extend(mod.doctor_warnings(
+                pointers.adapter_context(scope),
+                lambda item: any(pattern.search(c) for c in pointers.commands_in(item))))
+
     if scope.kind == "repo":
         if not is_ignored(scope.host, pointers.LOCAL_PROBE):
             problems.append(".loome/local/ is not git-ignored")

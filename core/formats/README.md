@@ -8,3 +8,4 @@
 
 现有格式：
 - `agents-skills/`：把每个 skill 以软链形式放进 `.agents/skills/<name>`。
+- `hooks-json/`：Claude 式 hook JSON（Claude Code 的 settings.json、Codex 的 hooks.json 共用）。

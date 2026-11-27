@@ -6,6 +6,20 @@
       "file": ".claude/settings.json",
       "path": ["permissions", "allow"],
       "value": "Bash(python3 {loome}/install/loome.py doctor:*)"
+    },
+    {
+      "kind": "hook-host",
+      "file": ".claude/settings.json",
+      "path": ["hooks"],
+      "ref": {"user": "$HOME/.loome", "repo": "$CLAUDE_PROJECT_DIR/.loome"},
+      "events": {
+        "session_start": "SessionStart",
+        "pre_tool_use": "PreToolUse",
+        "post_tool_use": "PostToolUse",
+        "user_prompt_submit": "UserPromptSubmit",
+        "stop": "Stop",
+        "session_end": "SessionEnd"
+      }
     }
   ]
 }

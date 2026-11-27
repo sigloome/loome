@@ -247,6 +247,22 @@ On pinning the bot manifest at deploy:
 - **Claude Code 和 Codex 都要有适配器，下周开始用 Codex。** 两边能力相同的地方保持一致；某个宿主少几个 hook 之类可以接受。loome 要能生成 Codex 的 `config.toml`。
 - **环境清单放在哪里、bot 和沙箱怎么承接，先调研并实测，再决定。**
 
+## 2026-11-27 (Codex adapter)
+
+Based on codex-cli 0.163.0 tests and Codex's docs and source; the comparison is in `adapters/codex/capability-map.md`. Agent-decided under the "when to ask" rubric unless noted.
+
+- **Skills need no Codex pointer.** Codex reads `~/.agents/skills` and `<repo>/.agents/skills`, which `core/formats/agents-skills/` already links (`codex debug prompt-input` lists loome's skill). Install checks that a skill's frontmatter `name` equals its directory name, since hosts match the link name.
+- **Hooks are declared once and mapped per host.** Any package declares `hook` with a common event; each host adapter declares `hook-host` (file, event map, how its shell refers to the install root). All six common events exist under the same names in Claude Code and Codex. Codex hooks go to `$CODEX_HOME/hooks.json` or `.codex/hooks.json`, not to `[hooks]` in config.toml.
+- **Hook trust** follows "2026-11-28 (Codex hook trust, …)": install writes trust records for loome's own hooks in the user's config.toml, reimplementing codex-rs 0.163's hash, as stateless pointers. A user's own hook keeps its record, re-keyed when loome's entries move or go; a user's `enabled = false` on a loome hook is kept.
+- **config.toml gets no comment block and has no include.** Codex's own writes drop comments, move the trailing comment and drop unknown keys; `-p` profiles need a flag on every run. loome appends its MCP tables and claims them only by their launcher command, so they survive Codex's rewrites.
+- **Connectors come from the neutral `config/connectors.json`** of the install in use (secrets only as `{"secret": NAME}`, `bearer_secret` for HTTP). Merging layers into it is restore's job. Rendering connectors for Claude Code waits: the user scope would mean writing `~/.claude.json`.
+- **Codex gets secrets per server.** Each stdio server starts through `loome.py secret-exec NAME… [--env VAR=NAME] [--cwd DIR] -- CMD`; `env_vars` lists the names as an environment fallback. HTTP secrets go only through `http_headers_helper` (`loome.py secret-headers`): when a `bearer_token_env_var` is unset Codex skips the server and the helper never runs, so HTTP has no environment fallback. Literal secret-looking values, `--token x`-style arguments and credentials in URLs are refused at install.
+- **Resolvers are pluggable**, default `["dotenv", "env"]`: `dotenv` reads the 0600 `~/.loome/secrets.env` (refused if wider), `{"command": [argv]}` runs `argv + [NAME]` (Keychain, 1Password). Configured in `config/loome.json` `secrets.resolvers`. The helpers live in `install/loome_install/secrets.py` until there is a proper `loome` entry point.
+- **TOML edits are conservative.** A table that is already right stays in place; user comments and CRLF are kept; the whole result is simulated and parsed before writing, and an invalid result leaves the file untouched even with `--skip-conflicts`; keys a user added to a loome table block the install instead of being dropped.
+- **No relative paths for Codex.** Codex starts servers, header helpers and hooks in the session cwd and has no project-dir variable. config.toml is generated per clone and never committed, so MCP launchers use absolute paths; repo-scope hooks use `$(git rev-parse --show-toplevel)/.loome/…` (Claude: `$CLAUDE_PROJECT_DIR/.loome`).
+- **The doctor allow rule** is a generated `rules/loome.rules` `prefix_rule`, matching Claude's `Bash(python3 {loome}/install/loome.py doctor:*)`.
+- **User-scope Codex pointers follow `CODEX_HOME`** (default `~/.codex`); changing it needs a reinstall.
+
 ## 2026-11-27（反馈回路与 bot）
 
 - 自动收集反馈（工具报错、无用的权限请求、bot 和其他组件的错误等）：同类问题累积超过阈值后才进收件（intake），不另设实体。loome 自身的问题也留在本机记录里。任何数据离开本机前，都要先生成草稿并经人确认。设计见 workspace 的 `local/research/harness-agnostic-core/F-feedback-loop.md`。

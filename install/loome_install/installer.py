@@ -172,22 +172,61 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
         if keep:
             p.notes.append(".gitignore entry for .loome/local/ kept: the directory still exists")
         found = [r for r in found if r not in keep]
+    want_keys = {pointers.key(r) for r in want}
+    # A TOML table that is already exactly right stays where it is: rewriting
+    # it would move it to the end of a file Codex may have reordered.
+    unchanged = {pointers.key(r) for r in found
+                 if r["kind"] == "toml-table" and pointers.key(r) in want_keys}
+    stuck = set()
+    for rec in found:
+        why = None if pointers.key(rec) in unchanged else pointers.unremovable(scope, rec)
+        if why:
+            p.conflicts.append(why)
+            stuck.add(("toml-table", rec["file"], tuple(rec["path"])))
+    found = [r for r in found if pointers.key(r) in unchanged
+             or ("toml-table", r.get("file"), tuple(r.get("path", ()))) not in stuck]
     freed = pointers.freed_slots(found)
     found_keys = {pointers.key(r) for r in found}
-    want_keys = {pointers.key(r) for r in want}
     for rec in want:
         if pointers.key(rec) in found_keys:
             continue
+        if rec["kind"] == "toml-table" and ("toml-table", rec["file"], tuple(rec["path"])) in stuck:
+            continue  # already reported as unremovable
         why = pointers.blocker(scope, rec, freed)
         if why:
             p.conflicts.append(why)
         else:
             p.ptr_added.append(rec)
     p.ptr_dropped = [r for r in found if pointers.key(r) not in want_keys]
-    p.ptr_remove = found
-    blocked = {pointers.key(r) for r in want} - found_keys - {pointers.key(r) for r in p.ptr_added}
-    p.ptr_write = [r for r in want if pointers.key(r) not in blocked]
+    p.ptr_remove = [r for r in found if pointers.key(r) not in unchanged]
+    blocked = want_keys - found_keys - {pointers.key(r) for r in p.ptr_added}
+    p.ptr_write = [r for r in want if pointers.key(r) not in blocked
+                   and pointers.key(r) not in unchanged]
+    # A table loome owns but the user extended: rewriting it would drop their keys.
+    wanted_at = {(r["file"], tuple(r["path"])): r for r in want if r["kind"] == "toml-table"}
+    for rec in found:
+        other = wanted_at.get((rec.get("file"), tuple(rec.get("path", ()))))
+        if rec["kind"] == "toml-table" and other and pointers.key(rec) not in unchanged:
+            extra = pointers.extra_keys(rec["value"], other["value"])
+            if extra:
+                p.conflicts.append(f"{rec['file']} [{'.'.join(rec['path'])}]: has keys loome "
+                                   f"does not write ({', '.join(extra)}); move them out of "
+                                   "the connector declaration's table or delete the table")
+                _drop_toml(p, rec["file"], rec["path"])
+    # Never write a TOML file whose simulated result does not parse, even
+    # with --skip-conflicts.
+    for file, why in pointers.toml_result_problems(scope, p.ptr_remove, p.ptr_write):
+        p.conflicts.append(why)
+        _drop_toml(p, file, None)
     return p
+
+
+def _drop_toml(p: Plan, file: str, path) -> None:
+    def hit(r):
+        return (r["kind"] == "toml-table" and r["file"] == file
+                and (path is None or list(r["path"]) == list(path)))
+    for name in ("ptr_remove", "ptr_write", "ptr_added", "ptr_dropped"):
+        setattr(p, name, [r for r in getattr(p, name) if not hit(r)])
 
 
 # --- applying ---------------------------------------------------------------

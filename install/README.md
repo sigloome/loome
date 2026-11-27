@@ -10,8 +10,8 @@
 
 | 范围 | 安装目录 | 宿主指针写在 | 用途 |
 | --- | --- | --- | --- |
-| 用户级（默认） | `~/.loome/` | `$HOME` 下：`~/.claude/skills/`、`~/.agents/skills/`、`~/.claude/settings.json` | 对所有仓库生效 |
-| 仓库级（`--repo`） | `<仓库>/.loome/` | 仓库根下：`.claude/skills/`、`.agents/skills/`、`.claude/settings.json`、本机 `core.hooksPath`、`.gitignore` | 固定版本、入库 |
+| 用户级（默认） | `~/.loome/` | `$HOME` 下：`~/.claude/skills/`、`~/.agents/skills/`、`~/.claude/settings.json`；`$CODEX_HOME`（默认 `~/.codex`）下：`hooks.json`、`config.toml`、`rules/loome.rules` | 对所有仓库生效 |
+| 仓库级（`--repo`） | `<仓库>/.loome/` | 仓库根下：`.claude/skills/`、`.agents/skills/`、`.claude/settings.json`、`.codex/hooks.json`、`.codex/config.toml`、`.codex/rules/loome.rules`、本机 `core.hooksPath`、`.gitignore` | 固定版本、入库 |
 
 两份同时存在时：在有仓库级安装的仓库里（`<仓库>/.loome/install-ledger.json` 存在），用仓库级安装，记录写进它的 `local/`；其他地方用用户级安装。两份的配置互不合并。宿主会同时看到两级的 skill 软链，doctor 对此给出 WARN。
 
@@ -73,13 +73,46 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 | `json-list-item`（`file`、`path`、`value`） | JSON 列表里等于声明值的条目 |
 | `json-list-item` 加 `"match": "command"` | 该列表里任何 `command` 字符串指向安装目录内（`~/.loome/…`、`$HOME/.loome/…`、仓库内的 `.loome/…` 或安装目录绝对路径）的条目，用于 hook 这类条目 |
 | `git-config`（`key`、`value`，仅仓库级） | 本机 git config 的值等于声明值 |
+| `toml-table`（由 `mcp-host` 展开） | TOML 文件里某个表（如 `[mcp_servers.<名>]`），由适配器的 `owns_mcp()` 按启动命令认出；表里别处提到安装目录不算。内容完全没变的表原地不动 |
+| `managed-file`（`file`、`lines`、可选 `comment`） | 整个文件由 loome 生成，首行是 loome 标记注释 |
 | 安装自带：`.loome/local/` 忽略规则（仅仓库级） | `.gitignore` 里紧跟在 `# loome` 标记下的 `/.loome/local/` 一行；仓库已有别的规则忽略它时不写 |
+
+几种声明不直接对应一条指针，而是展开成上面的记录：
+
+| 声明 | 由谁声明 | 展开成 |
+| --- | --- | --- |
+| `hook`（`event`、`command`，可选 `matcher`、`timeout`） | 任何包 | 每个 `hook-host` 一条 `json-list-item`（按命令路径识别）；`event` 必须是通用事件之一：`session_start`、`pre_tool_use`、`post_tool_use`、`user_prompt_submit`、`stop`、`session_end` |
+| `hook-host`（`file`、`path`、`events`、`ref`） | 宿主适配器 | `events` 把通用事件映射到宿主事件名；宿主没有的事件不写。`command` 里的 `{loome}` 换成该宿主 shell 里指向安装目录的写法（`ref`） |
+| `mcp-host`（`file`、`table`、`ref`） | 宿主适配器 | 适配器模块的 `render_mcp()` 把 `config/connectors.json` 里的服务渲染成 `toml-table`，`owns_mcp()` 只按启动命令认领 |
+
+其他字段：
+- `dir_env`：如 `{"CODEX_HOME": ".codex"}`，用户级安装时，若该环境变量有值，`.codex/` 下的路径改到它下面。
+- `ref`：按范围给出宿主命令里指向安装目录的写法（如仓库级的 `$CLAUDE_PROJECT_DIR/.loome`），同时加入“指向安装目录”的识别。
+- 包的 `pointers.json` 顶层 `module`：适配器自带的 Python 模块（只用标准库，不 import 其他包），提供 `render_mcp(servers, ctx)`、`owns_mcp(table, ctx)` 和可选的 `doctor_warnings(ctx, is_ours)`。
 
 `value` 可以是字符串或 JSON 对象，`{loome}` 在其中任何字符串里展开。以后按配置生成的指针（如 `loome repos sync` 的 PreToolUse 钩子）也在“应有的一组”里算出：同一位置上按命令路径认出、但不在应有一组里的条目算过期，安装时删掉，doctor 报出，卸载全部删除。
 
 声明从源码和已安装副本两处读，所以源码里删掉的 skill，其旧软链也能被找到并删除。删掉重写的结果只取决于源码和范围：重复安装、卸载后再装，宿主文件字节不变；JSON 文件统一按 2 空格缩进写出，loome 的条目排在列表末尾。
 
 代价：JSON 条目、git config 按值识别，用户自己写的同值条目会被当成 loome 的，卸载时一并删除。宿主位置已被别的东西占着（同名的非 loome 文件或软链、别的 `core.hooksPath`、`.git/hooks` 里已有的 hook）算冲突，不覆盖。
+
+## 连接器（MCP 服务）与密钥
+
+连接器声明在所用那份安装的 `config/connectors.json`（不存在就没有服务），格式与宿主无关，按 2026-11-28 配置分层的决定，密钥只写名字：
+
+```json
+{"servers": {
+  "gitlab": {"command": "npx", "args": ["-y", "gitlab-mcp"],
+             "env": {"GITLAB_TOKEN": {"secret": "GITLAB_TOKEN"}, "MODE": {"value": "readonly"}}},
+  "remote": {"url": "https://…/mcp", "bearer_secret": "REMOTE_TOKEN",
+             "headers": {"X-Team": {"secret": "TEAM_ID"}}}
+}}
+```
+
+- `env`、`headers` 的每一项是 `{"value": …}` 或 `{"secret": 名字}`。名字像密钥（TOKEN、SECRET、PASSWORD、API_KEY、PAT、AUTH、COOKIE 等，`-` 与 `_` 等同）的项写成 `value`，或 `--token x` 这类参数带了字面值，安装报错，什么都不写。`args` 里不能放密钥。
+- 值在服务启动时才取：宿主配置调用 `loome.py secret-exec [名字 …] [--env 变量=名字 …] -- 命令 …`（只给这个服务它自己的密钥，再 exec），或 `loome.py secret-headers [--bearer 名字] [--header 头=名字 …]`（输出 JSON 头）。
+- 解析器按 `config/loome.json` 的 `secrets.resolvers` 依次尝试，默认 `["dotenv", "env"]`：`dotenv` 读 0600 的 `~/.loome/secrets.env`（权限更宽时拒绝），`{"dotenv": 路径}` 换文件，`env` 读进程环境（退路），`{"command": [argv…]}` 运行 `argv + [名字]` 取值，用来接 Keychain、1Password 等。值不写盘、不打印；取不到时只报名字。
+- 项目、个人、环境三层合并成这份文件是 restore 的事，install 不做。各宿主怎么接见对应适配器的 README。
 
 ## 状态根
 
@@ -92,6 +125,7 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 - 指针：按已安装副本重新算出应有的一组，与磁盘上找到的比较，报缺失、过期（应删未删）、悬空软链。
 - 仓库级：`.loome/local/` 及仓库内状态根是否被 git 忽略。
 - 用户所有的文件缺失、两级安装同时存在，只给 WARN，不影响退出码。
+- 适配器模块的 `doctor_warnings()` 给出的提醒（如宿主还没信任的 hook），只给 WARN。
 
 ## 卸载
 

@@ -8,6 +8,9 @@
 - 多个工具共用的格式放 `core/formats/`，不放这里。
 - 包根目录的 `pointers.json` 声明安装时要写入宿主位置的指针（见 [install/README.md](../install/README.md)）；它是安装元数据，不算端口。`scopes` 可限定只用于 `user` 或 `repo` 安装，默认两者都用。
 
+- 包需要宿主专属的渲染或体检逻辑时，在 `pointers.json` 顶层用 `module` 指向包内的 Python 模块（只用标准库）。
+
 现有适配器：
-- `claude-code/`：skill 软链放进 `.claude/skills/`；向 `.claude/settings.json` 合并受管条目。
+- `claude-code/`：skill 软链放进 `.claude/skills/`；向 `.claude/settings.json` 合并受管条目（doctor 放行、hook）。
+- `codex/`：hook 写进 `hooks.json`，MCP 服务写进 `config.toml` 的表，doctor 放行写成 `rules/loome.rules`；skill 走 `.agents/skills`。见 [codex/README.md](codex/README.md)。
 - `git/`：`hooks/` 端口提供提交前检查；仓库级安装时设置 `core.hooksPath`。

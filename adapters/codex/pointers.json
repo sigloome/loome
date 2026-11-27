@@ -1,0 +1,34 @@
+{
+  "module": "adapter.py",
+  "pointers": [
+    {
+      "kind": "hook-host",
+      "file": ".codex/hooks.json",
+      "path": ["hooks"],
+      "dir_env": {"CODEX_HOME": ".codex"},
+      "ref": {"user": "$HOME/.loome", "repo": "$(git rev-parse --show-toplevel)/.loome"},
+      "events": {
+        "session_start": "SessionStart",
+        "pre_tool_use": "PreToolUse",
+        "post_tool_use": "PostToolUse",
+        "user_prompt_submit": "UserPromptSubmit",
+        "stop": "Stop",
+        "session_end": "SessionEnd"
+      }
+    },
+    {
+      "kind": "mcp-host",
+      "file": ".codex/config.toml",
+      "table": "mcp_servers",
+      "dir_env": {"CODEX_HOME": ".codex"}
+    },
+    {
+      "kind": "managed-file",
+      "file": ".codex/rules/loome.rules",
+      "dir_env": {"CODEX_HOME": ".codex"},
+      "lines": [
+        "prefix_rule(pattern=[\"python3\", \"{loome}/install/loome.py\", \"doctor\"], decision=\"allow\")"
+      ]
+    }
+  ]
+}
