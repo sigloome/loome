@@ -12,7 +12,9 @@ Checks, in order. A failure never stops the run, so one pass lists everything to
                 (presence only: values are never printed, and auth.json is never read)
   4. Task data  $LOOME_BENCH is a git repo with a clean tree and its tasks parse
   5. Graders    graders/test_graders.py and report/test_aggregate.py pass
-  6. Arm builds each arm builds; loome commit and fingerprint recorded; Codex auth is a symlink
+  6. Arm builds each arm builds; loome commit and fingerprint recorded; Codex auth is a symlink;
+                rm_guard_shapes: the arm's own Bash PreToolUse hooks are called directly on the rm
+                shapes (heredocs, comments, wrappers); required for arm B, informational (WARN) for arm A
   7. Live       (only with --live; spends a few trials of quota) stage-0 probe per arm, and for
                 Codex `codex login status` with CODEX_HOME = the arm's codex-home; with
                 --codex-exec also one minimal `codex exec`
@@ -42,8 +44,9 @@ sys.path.insert(0, str(BENCH / "arms"))
 sys.path.insert(0, str(HERE))
 from build_arm import DEFAULT_CODEX_AUTH, DEFAULT_SECRETS, read_secret  # noqa: E402
 
-PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
+PASS, FAIL, SKIP, WARN = "PASS", "FAIL", "SKIP", "WARN"
 PROXY = ("127.0.0.1", 7897)
+DEFAULT_ARMS_ROOT = "/Users/dev/code/loome-worktrees/ab-arms"
 NEEDS_LIVE = "skipped: needs a live run"
 LIVE_CHECKS = ["auth_login", "auth", "own_harness_skills", "own_harness_rule", "no_leakage",
                "hooks_fire", "hooks_fire_heredoc", "no_token_leak"]
@@ -276,6 +279,34 @@ def check_builds(t: Table, arms, agents, task_dir, out_dir, secrets_env, info, c
     return built
 
 
+# ------------------------------------------------------------------ 6b. rm-guard shapes (non-live)
+
+REQUIRED_SHAPE_ARMS = {"loome"}  # arm B; a failure in arm A (workspace) is a finding, not a bench failure
+
+
+def check_rm_shapes(t: Table, arms, agents, built):
+    if "claude" not in agents:
+        return
+    import rm_shapes  # noqa: E402
+    for arm in arms:
+        comp = f"arm:{arm}"
+        d = built.get(arm)
+        if d is None:
+            t.add(comp, "rm_guard_shapes", SKIP, "arm not built")
+            continue
+        try:
+            ok, detail = rm_shapes.check_rm_guard_shapes(d)
+        except (OSError, ValueError, KeyError) as e:
+            ok, detail = False, f"could not run the hooks: {type(e).__name__}: {e}"
+        if ok:
+            t.add(comp, "rm_guard_shapes", PASS, detail)
+        elif arm in REQUIRED_SHAPE_ARMS:
+            t.add(comp, "rm_guard_shapes", FAIL, detail,
+                  f"fix the Bash PreToolUse rm guard in arm {arm}'s config, rebuild the arm and rerun")
+        else:
+            t.add(comp, "rm_guard_shapes", WARN, f"workspace finding (informational): {detail}")
+
+
 # ------------------------------------------------------------------ 7. live checks
 
 def arm_env(arm_dir: Path) -> dict:
@@ -344,7 +375,8 @@ def main(argv=None) -> int:
     ap.add_argument("--agents", default="claude", help="comma list of claude,codex")
     ap.add_argument("--report", help="write the table and details as JSON")
     ap.add_argument("--task", help="task dir used to build the arms (default: first task in $LOOME_BENCH/tasks)")
-    ap.add_argument("--out", help="directory for the built arms (default: a fresh $TMPDIR/bench-preflight-*)")
+    ap.add_argument("--out", help="directory for the built arms (default: a fresh preflight-* dir under "
+                                  "$BENCH_ARMS_ROOT; must not be a temp dir)")
     ap.add_argument("--model", default=os.environ.get("MODEL", "claude-sonnet-5-5"))
     ap.add_argument("--secrets-env", default=DEFAULT_SECRETS)
     ap.add_argument("--codex-auth-file", default=str(DEFAULT_CODEX_AUTH))
@@ -354,7 +386,13 @@ def main(argv=None) -> int:
     arms = [x for x in a.arms.split(",") if x]
     agents = [x for x in a.agents.split(",") if x]
     bench_data = Path(os.environ.get("LOOME_BENCH", "/Users/dev/code/loome-bench"))
-    out_dir = Path(a.out) if a.out else Path(tempfile.mkdtemp(prefix="bench-preflight-"))
+    # Arms live outside temp dirs (the rm guards exempt temp paths), like run_matrix's --arms-root.
+    arms_root = Path(os.environ.get("BENCH_ARMS_ROOT") or DEFAULT_ARMS_ROOT)
+    if a.out:
+        out_dir = Path(a.out)
+    else:
+        arms_root.mkdir(parents=True, exist_ok=True)
+        out_dir = Path(tempfile.mkdtemp(prefix="preflight-", dir=arms_root))
     out_dir.mkdir(parents=True, exist_ok=True)
     codex_auth = Path(a.codex_auth_file).expanduser()
     t, info = Table(), {"started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "arms_requested": arms,
@@ -375,6 +413,7 @@ def main(argv=None) -> int:
         built.update(check_builds(t, arms, agents, td, out_dir, a.secrets_env, info, codex_auth))
 
     steps.append(("arm builds", builds))
+    steps.append(("rm shapes", lambda: check_rm_shapes(t, arms, agents, built)))
     steps.append(("live", lambda: check_live(t, arms, agents, built, a.live, a.codex_exec, a.model, a.secrets_env, out_dir)))
     for name, fn in steps:
         try:
@@ -385,7 +424,9 @@ def main(argv=None) -> int:
     failed = [r for r in t.rows if r["status"] == FAIL]
     skipped = [r for r in t.rows if r["status"] == SKIP]
     print(t.render())
-    print(f"\n{len(t.rows) - len(failed) - len(skipped)} PASS, {len(failed)} FAIL, {len(skipped)} SKIP"
+    warned = [r for r in t.rows if r["status"] == WARN]
+    print(f"\n{len(t.rows) - len(failed) - len(skipped) - len(warned)} PASS, {len(failed)} FAIL, "
+          f"{len(warned)} WARN, {len(skipped)} SKIP"
           + ("" if a.live else "  (live checks not run; pass --live before spending quota)"))
     acts = t.actions()
     print("\nUSER ACTIONS NEEDED" + ("" if acts else ": none"))
