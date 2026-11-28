@@ -146,6 +146,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command in ("install", "uninstall"):
             scope = _pick_scope(args, default_active=False)
+            if args.command == "uninstall" and scope.kind == "user" and not args.dry_run:
+                installer.check_source(SOURCE_ROOT, scope)
+                if restore.teardown(SOURCE_ROOT, scope, out):
+                    print("loome: some restored clones still hold loome entries; "
+                          "uninstall stopped", file=sys.stderr)
+                    return installer.EXIT_BLOCKED
             return installer.run(SOURCE_ROOT, scope, skip_conflicts=args.skip_conflicts,
                                  dry_run=args.dry_run, uninstall=args.command == "uninstall",
                                  out=out)

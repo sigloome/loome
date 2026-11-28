@@ -23,6 +23,9 @@ import layers  # noqa: E402
 from loome_install import retention  # noqa: E402
 from loome_install.common import LoomeError  # noqa: E402
 
+# What the adapters declare as per-clone host files (restore passes them in).
+HOST_FILES = [".mcp.json", ".codex/config.toml"]
+
 FAKE_TOKEN = "fake-" + "gitlab-token-for-tests-0001"
 
 
@@ -63,7 +66,8 @@ class TempRepo(unittest.TestCase):
         git(self.repo, "commit", "-qm", "loome config")
 
     def apply(self, modes, doctor_cmd=None):
-        return retention.apply(self.repo, modes, retention.filter_command(HERE.parents[1]), doctor_cmd)
+        return retention.apply(self.repo, modes, retention.filter_command(HERE.parents[1]), doctor_cmd,
+                               host_files=HOST_FILES)
 
     def ignored(self, path: str) -> bool:
         return subprocess.run(["git", "-C", str(self.repo), "check-ignore", "-q", "--no-index", path]).returncode == 0
@@ -108,7 +112,7 @@ class RetentionGitTests(TempRepo):
         self.assertIn("edited", committed)
         self.assertNotIn("loome", committed)
         self.assertIn("<!-- loome -->", p.read_text())
-        self.assertEqual(retention.check(self.repo, modes), [])
+        self.assertEqual(retention.check(self.repo, modes, HOST_FILES), [])
 
     def test_refresh_never_stages_user_edits(self):
         modes = retention.resolve({}, {}, False)
@@ -127,7 +131,7 @@ class RetentionGitTests(TempRepo):
 
     def test_missing_filter_command_blocks_commit(self):
         modes = retention.resolve({}, {}, False)
-        retention.apply(self.repo, modes, "/nonexistent/loome-clean")
+        retention.apply(self.repo, modes, "/nonexistent/loome-clean", host_files=HOST_FILES)
         p = self.repo / "AGENTS.md"
         p.write_text(retention.inject_block(p.read_text(), "x"))
         r = subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "x"], capture_output=True, text=True)
@@ -149,7 +153,7 @@ class RetentionGitTests(TempRepo):
         self.apply(modes)
         (self.repo / ".mcp.json").write_text("{}\n")
         git(self.repo, "add", "-f", ".mcp.json")
-        self.assertTrue(any(".mcp.json is staged" in p for p in retention.check(self.repo, modes)))
+        self.assertTrue(any(".mcp.json is staged" in p for p in retention.check(self.repo, modes, HOST_FILES)))
 
     def test_controlled_repo_writes_marked_gitignore_lines_statelessly(self):
         self.make_controlled()
@@ -165,7 +169,7 @@ class RetentionGitTests(TempRepo):
         self.assertTrue(self.ignored(".loome/local/records.db"))
         self.assertTrue(self.ignored(".mcp.json"))
         self.assertTrue(self.ignored("node_modules/x"))
-        self.assertEqual(retention.check(self.repo, modes), [])
+        self.assertEqual(retention.check(self.repo, modes, HOST_FILES), [])
         modes["host-files"] = "strip"
         self.apply(modes)
         text = (self.repo / ".gitignore").read_text()
@@ -176,7 +180,7 @@ class RetentionGitTests(TempRepo):
 
     def test_check_reports_missing_ignore_pointers(self):
         modes = retention.resolve({}, {}, False)
-        self.assertTrue(any("is not ignored" in p for p in retention.check(self.repo, modes)))
+        self.assertTrue(any("is not ignored" in p for p in retention.check(self.repo, modes, HOST_FILES)))
 
     def test_clean_never_touches_user_text(self):
         md = "# loome usage\n\n## loome\nUse `# loome` markers.\n"

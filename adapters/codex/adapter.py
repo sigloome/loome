@@ -270,7 +270,11 @@ def trust_project(clone: str, servers: list[str], ctx: dict) -> list[str]:
     if text and not text.endswith("\n"):
         text += "\n"
     new = text + ("\n" if text else "") + f"[projects.{json.dumps(clone)}]\ntrust_level = \"trusted\"\n"
-    tomllib.loads(new)  # never write a file Codex cannot read
+    try:
+        tomllib.loads(new)  # never write a file Codex cannot read
+    except tomllib.TOMLDecodeError:
+        return [f"{path}: adding [projects.{json.dumps(clone)}] would not be valid TOML "
+                "(is `projects` an inline table?); trust the project in Codex by hand"]
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
     tmp = path.with_name(f".{path.name}.loome-tmp")
@@ -278,3 +282,9 @@ def trust_project(clone: str, servers: list[str], ctx: dict) -> list[str]:
     os.chmod(tmp, mode)
     os.replace(tmp, path)
     return []
+
+
+def trust_record(clone: str) -> dict:
+    """The trust state of a clone, for the fingerprint."""
+    project = (_load_toml(_codex_home() / "config.toml").get("projects") or {}).get(clone)
+    return {"trust_level": project.get("trust_level")} if isinstance(project, dict) else {}

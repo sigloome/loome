@@ -16,6 +16,7 @@ Agent-decided under the "when to ask" rubric, for items 5, 6 and 8 of the benchm
 - **The fingerprint hashes loome's own entries, not whole host files.** Hosts rewrite their state files between runs, so `digest` is computed from loome's records with machine paths replaced by placeholders; whole-file hashes are reported but left out of it. Same inputs give the same digest in any fake HOME (tested three times).
 - **Retention moved from the dev prototype into `install/`** so restore can apply it; its clean filter is `loome.py retention-clean`.
 - **`~/.loome/secrets.env` is not an unmanaged file** for doctor (it is the machine layer's default store).
+- **After review:** restore trusts a clone only when it rendered connectors there (trust also lets the host run the clone's own committed settings); a host file git tracks is a conflict, not overwritten; restored clones are recorded so a user uninstall removes their connectors and retention filter first (the filter is `required` and would otherwise break `git add`); the per-clone host files retention ignores come from the adapters' `mcp-host` declarations, not a list in `install/`.
 
 ## 2026-11-28 (porting the workspace rules and core skills: decided by the agent)
 

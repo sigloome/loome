@@ -33,8 +33,8 @@ KINDS = {
                 "default": "commit", "allowed": MODES},
     "config": {"paths": [".loome/config/"], "default": "commit", "allowed": ("commit",), "required": True},
     "records": {"paths": [".loome/local/"], "default": "ignore", "allowed": ("ignore", "strip"), "locked": True},
-    "host-files": {"paths": [".mcp.json", ".codex/config.toml", ".claude/settings.local.json"],
-                   "default": "ignore", "allowed": ("ignore", "strip")},
+    # Paths come from the caller (the adapters' generated per-clone host files), so no tool is named here.
+    "host-files": {"paths": [], "default": "ignore", "allowed": ("ignore", "strip")},
     "agents-block": {"fragment": "AGENTS.md", "default": "commit", "allowed": ("commit", "strip")},
     "hook-lines": {"default": "strip", "allowed": ("strip",)},
 }
@@ -171,7 +171,12 @@ def _marked(text: str, lines: list[str]) -> str:
     return "\n".join(parts) + "\n" if parts else ""
 
 
-def apply(repo: Path, modes: dict, filter_cmd: str, doctor_cmd: str | None = None) -> dict:
+def _paths(kind: str, host_files) -> list[str]:
+    return list(host_files) if kind == "host-files" else KINDS[kind].get("paths", [])
+
+
+def apply(repo: Path, modes: dict, filter_cmd: str, doctor_cmd: str | None = None,
+          host_files=()) -> dict:
     """Write the pointers for the final modes. Stateless: old loome entries are removed first."""
     repo = repo.resolve()
     common = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
@@ -179,10 +184,10 @@ def apply(repo: Path, modes: dict, filter_cmd: str, doctor_cmd: str | None = Non
     for kind, mode in modes.items():
         d = KINDS[kind]
         if mode == "strip":
-            excl += d.get("paths", [])
+            excl += _paths(kind, host_files)
             attrs += [f"{f} filter=loome" for f in fragments(kind, repo)]
         elif mode == "ignore":
-            ignore += d.get("paths", [])
+            ignore += _paths(kind, host_files)
     info = common / "info"
     info.mkdir(exist_ok=True)
     for name, lines in (("exclude", ["/" + p for p in excl]), ("attributes", attrs)):
@@ -207,7 +212,7 @@ def apply(repo: Path, modes: dict, filter_cmd: str, doctor_cmd: str | None = Non
     return {"strip": excl, "filtered": [a.split()[0] for a in attrs], "ignore": ignore, "hook_lines": hooks}
 
 
-def check(repo: Path, modes: dict) -> list[str]:
+def check(repo: Path, modes: dict, host_files=()) -> list[str]:
     """Problems: forbidden paths staged or committed, loome fragments staged, missing pointers."""
     repo = repo.resolve()
     problems = []
@@ -216,7 +221,7 @@ def check(repo: Path, modes: dict) -> list[str]:
     for kind, mode in modes.items():
         if mode == "commit":
             continue
-        for p in KINDS[kind].get("paths", []):
+        for p in _paths(kind, host_files):
             probe = p + "x" if p.endswith("/") else p
             if subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--no-index", probe]).returncode != 0:
                 problems.append(f"{kind}: {p} is not ignored (run apply)")
@@ -234,6 +239,30 @@ def check(repo: Path, modes: dict) -> list[str]:
     if not git(repo, "config", "--get", "filter.loome.clean", check=False).strip():
         problems.append("filter.loome.clean is not configured (run apply)")
     return problems
+
+
+def remove(repo: Path) -> None:
+    """Take every retention pointer out of a clone (when the install its filter runs from goes)."""
+    repo = repo.resolve()
+    common = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    for name in ("exclude", "attributes"):
+        f = common / "info" / name
+        if f.is_file():
+            f.write_text(_marked(f.read_text(), []))
+    git(repo, "config", "--remove-section", "filter.loome", check=False)
+    gi = repo / ".gitignore"
+    if gi.is_file():
+        old = gi.read_text()
+        new = _marked(old, [])
+        if new != old:
+            if new or gi.name in tracked(repo):
+                gi.write_text(new)
+            else:
+                gi.unlink()
+    hooks = hook_manager_files(repo)
+    for f in hooks:
+        merge_hook_line(repo, f, None)
+    refresh_stat(repo, hooks)
 
 
 def filter_command(root: Path) -> str:

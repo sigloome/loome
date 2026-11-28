@@ -23,8 +23,13 @@ environment < machine. What restore does, in order:
 
 The environment profile (core/environments/<env>.json, overridden by the person's
 environments/<env>.json) chooses which connectors are on. --stub-connectors
-replaces every connector by the stub server (stub_mcp.py) and adds one per
-fixture DIR/<name>.json, so nothing reaches an outside system.
+replaces every connector loome renders by the stub server (stub_mcp.py) and adds
+one per fixture DIR/<name>.json; servers loome does not manage (the user's own
+entries in a host file) are left as they are.
+
+Restored clones are listed in <user install>/local/restored-clones.json, so a
+user uninstall can take loome's connectors and retention pointers out of them
+first (teardown()); their filter would otherwise point at a removed install.
 
 Exit codes: 0 done; 1 something was blocked (conflicts listed, the rest done);
 2 cannot run (bad input, nothing changed); 3 done but secrets are missing.
@@ -45,6 +50,7 @@ from .common import (
     LoomeError,
     Scope,
     dump_json,
+    git,
     repo_root,
     resolve_state_root,
     user_scope,
@@ -54,6 +60,7 @@ EXIT_OK, EXIT_BLOCKED, EXIT_ERROR, EXIT_MISSING = 0, 1, 2, 3
 ENV_DIR = "core/environments"
 GENERATED = "loome restore"
 STUB_LOG = "stub-calls.jsonl"
+CLONES = "restored-clones.json"
 PERSON_PARTS = {"connectors.json", "skills", "environments", "README.md", ".git", ".gitignore"}
 
 
@@ -141,6 +148,10 @@ def project_clone(source: Path, user: Scope, clone: Path, servers: dict) -> tupl
     writes = [r for r in want if pointers.key(r) not in unchanged]
     freed = pointers.freed_slots(removes)
     conflicts = [why for why in (pointers.blocker(scope, r, freed) for r in writes) if why]
+    tracked = set(git(clone, "ls-files", "-z", check=False).stdout.split("\0"))
+    conflicts += [f"{f} is tracked by git; loome writes machine paths into it, so it must not "
+                  "be committed (untrack it first)"
+                  for f in sorted({r["file"] for r in writes} & tracked)]
     conflicts += [why for why in (pointers.unremovable(scope, r) for r in removes) if why]
     wanted_at = {(r["file"], tuple(r["path"])): r for r in want}
     for rec in removes:
@@ -168,6 +179,38 @@ def trust_clone(source: Path, user: Scope, clone: Path, names: list[str]) -> lis
     return notes
 
 
+def _remember(user: Scope, clone: Path) -> None:
+    path = user.local / CLONES
+    known = _clones(user)
+    if str(clone) not in known:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(dump_json({"clones": sorted(known + [str(clone)])}))
+
+
+def _clones(user: Scope) -> list[str]:
+    try:
+        return list(json.loads((user.local / CLONES).read_text(encoding="utf-8"))["clones"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def teardown(source: Path, user: Scope, out) -> int:
+    """Before a user uninstall: take loome's connectors and retention pointers out of
+    every clone restore projected into. Returns the number of clones left with conflicts."""
+    left = 0
+    for name in _clones(user):
+        clone = Path(name)
+        if not (clone / ".git").exists() or (clone / LOOME_DIRNAME / LEDGER_NAME).is_file():
+            continue
+        conflicts, _names = project_clone(source, user, clone, {})
+        for c in conflicts:
+            print(f"CONFLICT {c}", file=out)
+        left += bool(conflicts)
+        retention.remove(clone)
+        print(f"clone {clone}: loome connectors and retention pointers removed", file=out)
+    return left
+
+
 # --- the command ------------------------------------------------------------------
 
 
@@ -192,7 +235,12 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         check_person(person)
         if landed.resolve() == person:
             person = None  # already in place
+        elif landed.resolve() in person.parents:
+            raise LoomeError(f"--person {person} is inside {landed}, which restore replaces")
     layer = person if person is not None else (landed if landed.is_dir() else None)
+    if layer is not None:
+        # The checks install would make on the landed skills, made before anything is copied.
+        pointers.user_skills(user, pointers.skills_in(source), base=layer / "skills")
     prof = environment(source, env, layer)
     if stubs is not None:
         stubs = stubs.resolve()
@@ -248,7 +296,7 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
     blocked = code == installer.EXIT_PARTIAL
 
     # 4. Clones.
-    by_name = person_servers or {}
+    by_name = _filter(person_servers or {}, prof, "person")
     for root, has_install, project in targets:
         if has_install:
             code = installer.run(source, Scope("repo", root, root / LOOME_DIRNAME),
@@ -267,10 +315,15 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
                 blocked = True
                 continue
             rendered[str(root)] = servers
-        for note in trust_clone(source, user, root, names):
+        # Trust only clones loome rendered connectors for: trusting also lets the host run
+        # whatever the clone's own committed host settings declare.
+        for note in trust_clone(source, user, root, names) if names else []:
             print(f"NOTE    {note}", file=out)
         modes = retention.project_modes(root)
-        res = retention.apply(root, modes, retention.filter_command(user.root))
+        if not has_install:
+            _remember(user, root)
+        res = retention.apply(root, modes, retention.filter_command(user.root),
+                              host_files=pointers.connector_files(source, Scope("repo", root, user.root)))
         print(f"clone {root}: connectors {', '.join(names) or 'none'}; "
               f"retention strip {len(res['strip'])}, ignore {len(res['ignore'])}", file=out)
 

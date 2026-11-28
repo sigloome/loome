@@ -191,7 +191,7 @@ def skills_in(tree: Path) -> list[str]:
     return found
 
 
-def user_skills(scope: Scope, loome_skills: list[str]) -> list[str]:
+def user_skills(scope: Scope, loome_skills: list[str], base: Path | None = None) -> list[str]:
     """The user's own skills in a user install (<root>/user/skills/<name>/SKILL.md).
 
     `user/` is where restore lands the person layer (docs/decisions.md
@@ -199,7 +199,7 @@ def user_skills(scope: Scope, loome_skills: list[str]) -> list[str]:
     """
     if scope.kind != "user":
         return []
-    base = scope.root / USER_NAME / "skills"
+    base = base or scope.root / USER_NAME / "skills"
     if not base.is_dir() or base.is_symlink():
         return []
     taken = {Path(s).name for s in loome_skills}
@@ -701,6 +701,16 @@ def connector_records(scope: Scope, trees: list[Path]) -> list[dict]:
             seen.add(key(rec))
             out.append(rec)
     return out
+
+
+def connector_files(tree: Path, scope: Scope) -> list[str]:
+    """Host files the mcp-host specs of tree write in scope (e.g. a clone's generated files)."""
+    return sorted({host_file(s, scope) for s in load_specs(tree, scope) if s.get("kind") == "mcp-host"})
+
+
+def dir_env_vars(tree: Path, scope: Scope) -> list[str]:
+    """Environment variables that relocate host files (the specs' dir_env)."""
+    return sorted({v for s in load_specs(tree, scope) for v in (s.get("dir_env") or {})})
 
 
 def connector_desired(tree: Path, scope: Scope, servers: dict) -> list[dict]:

@@ -50,9 +50,10 @@ def _sha(obj) -> str:
 
 def _placeholders(user: Scope, clone: Path | None = None) -> list[tuple[str, str]]:
     pairs = [(str(user.root), "{loome}"), (str(home()), "~")]
-    for var, name in (("CODEX_HOME", "{codex_home}"), ("CLAUDE_CONFIG_DIR", "{claude_config}")):
+    # Host home variables (e.g. a tool's config dir) come from the adapters' dir_env.
+    for var in pointers.dir_env_vars(user.root, user):
         if os.environ.get(var):
-            pairs.append((str(Path(os.environ[var]).expanduser().resolve()), name))
+            pairs.append((str(Path(os.environ[var]).expanduser().resolve()), "{" + var + "}"))
     if clone is not None:
         pairs.append((str(clone), "{repo}"))
     return sorted(pairs, key=lambda p: -len(p[0]))
@@ -131,6 +132,10 @@ def collect(clones: list[Path]) -> dict:
             entry["repo_install"] = _install(rscope, cpairs)
             records += pointers.discover(rscope, [rscope.root])
         entry["host_files"] = _host_files(Scope("repo", root, user.root), records, cpairs)
+        # Whether the hosts load the clone's files at all (machine-layer trust).
+        entry["trust"] = {pkg: mod.trust_record(str(root))
+                          for pkg, mod in pointers.adapter_modules(user.root, user)
+                          if mod is not None and hasattr(mod, "trust_record")}
         doc["repos"].append(entry)
     stable = {"loome": doc["loome"],
               "install": {k: v for k, v in doc["install"].items() if k != "doctor_problems"},
@@ -138,8 +143,11 @@ def collect(clones: list[Path]) -> dict:
               "repos": [{"head": r["head"], "project_config_sha256": r["project_config_sha256"],
                          "retention": r["retention"],
                          "repo_install": (r.get("repo_install") or {}).get("files_sha256"),
+                         "trust": r["trust"],
                          "host_files": {k: v["loome_sha256"] for k, v in r["host_files"].items()}}
                         for r in doc["repos"]]}
+    # The order of --repo arguments does not matter.
+    stable["repos"].sort(key=_canon)
     doc["digest"] = _sha(stable)
     return doc
 

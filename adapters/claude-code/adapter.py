@@ -128,3 +128,13 @@ def trust_project(clone: str, servers: list[str], ctx: dict) -> list[str]:
     os.chmod(tmp, mode)
     os.replace(tmp, path)
     return notes
+
+
+def trust_record(clone: str) -> dict:
+    """The trust state of a clone, for the fingerprint."""
+    try:
+        project = (json.loads(_state_file().read_text(encoding="utf-8")).get("projects") or {}).get(clone)
+    except (OSError, ValueError, AttributeError):
+        return {}
+    keys = ("hasTrustDialogAccepted", "enabledMcpjsonServers", "disabledMcpjsonServers")
+    return {k: project[k] for k in keys if k in project} if isinstance(project, dict) else {}

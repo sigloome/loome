@@ -299,6 +299,89 @@ class RestoreTests(RestoreTestCase):
         self.assertNotEqual(fp()["digest"], first["digest"])
 
 
+class ReviewRegressionTests(RestoreTestCase):
+    def test_bad_person_skill_changes_nothing(self):
+        person = self.make_person(skills=())
+        d = person / "skills/bad"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text("---\nname: other\n---\n")
+        before = self.snapshot(self.home)
+        r = self.restore("--env", "local", "--person", str(person))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(before, self.snapshot(self.home))
+
+    def test_bot_keeps_project_connector_when_person_has_same_name(self):
+        own = dict(GITLAB, args=["-y", "personal-gitlab"])
+        person = self.make_person(servers={"gitlab": own})
+        clone = self.make_clone(self.tmp / "clone")
+        self.secrets_file()
+        self.ok(self.restore("--env", "bot", "--person", str(person), "--repo", str(clone)))
+        args = json.loads((clone / ".mcp.json").read_text())["mcpServers"]["gitlab"]["args"]
+        self.assertEqual(args[-1], "gitlab-mcp")
+
+    def test_user_uninstall_cleans_restored_clones(self):
+        plain = self.git_init(self.tmp / "plain")
+        (plain / "AGENTS.md").write_text("rules\n")
+        sh(plain, "git", "add", ".", env=self.env)
+        sh(plain, "git", "commit", "-qm", "init", env=self.env)
+        clone = self.make_clone(self.tmp / "clone")
+        self.secrets_file()
+        self.ok(self.restore("--env", "local", "--person", str(self.make_person()),
+                             "--repo", str(clone), "--repo", str(plain)))
+        self.ok(self.loome("uninstall"))
+        (plain / "AGENTS.md").write_text("rules\nmore\n")
+        sh(plain, "git", "add", "AGENTS.md", env=self.env)  # the filter is gone, add works
+        self.assertEqual(sh(plain, "git", "config", "--get-regexp", "filter", env=self.env,
+                            check=False).stdout, "")
+        self.assertFalse((clone / ".mcp.json").exists())
+        self.assertNotIn("loome", (plain / ".git/info/exclude").read_text())
+        self.assertFalse((clone / ".gitignore").exists())
+
+    def test_tracked_mcp_json_is_a_conflict(self):
+        clone = self.make_clone(self.tmp / "clone")
+        self.write_json(clone / ".mcp.json", {"mcpServers": {}})
+        sh(clone, "git", "add", ".mcp.json", env=self.env)
+        sh(clone, "git", "commit", "-qm", "mcp", env=self.env)
+        self.secrets_file()
+        r = self.restore("--env", "local", "--person", str(self.make_person()), "--repo", str(clone))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("tracked by git", r.stdout)
+        self.assertEqual(json.loads((clone / ".mcp.json").read_text()), {"mcpServers": {}})
+
+    def test_clone_without_connectors_is_not_trusted(self):
+        plain = self.git_init(self.tmp / "plain")
+        (plain / "README.md").write_text("x\n")
+        sh(plain, "git", "add", ".", env=self.env)
+        sh(plain, "git", "commit", "-qm", "init", env=self.env)
+        self.ok(self.restore("--env", "local", "--repo", str(plain)))
+        state = self.home / ".claude.json"
+        self.assertNotIn(str(plain.resolve()),
+                         (json.loads(state.read_text()) if state.exists() else {}).get("projects", {}))
+
+    def test_codex_inline_projects_table_is_reported_not_fatal(self):
+        clone = self.make_clone(self.tmp / "clone")
+        (self.home / ".codex").mkdir()
+        (self.home / ".codex/config.toml").write_text('projects = { "/x" = { trust_level = "trusted" } }\n')
+        self.secrets_file()
+        r = self.restore("--env", "local", "--person", str(self.make_person()), "--repo", str(clone))
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("inline table", r.stdout)
+
+    def test_fingerprint_ignores_repo_order_and_sees_trust(self):
+        a = self.make_clone(self.tmp / "a")
+        b = self.make_clone(self.tmp / "b", servers={})
+        self.secrets_file()
+        self.ok(self.restore("--env", "local", "--person", str(self.make_person()),
+                             "--repo", str(a), "--repo", str(b)))
+        fp = lambda *r: json.loads(self.ok(self.loome("fingerprint", *r)).stdout)["digest"]
+        first = fp("--repo", str(a), "--repo", str(b))
+        self.assertEqual(first, fp("--repo", str(b), "--repo", str(a)))
+        state = self.claude_state()
+        state["projects"][str(a.resolve())]["disabledMcpjsonServers"] = ["gitlab"]
+        self.write_json(self.home / ".claude.json", state)
+        self.assertNotEqual(first, fp("--repo", str(a), "--repo", str(b)))
+
+
 class StubTests(RestoreTestCase):
     FIXTURE = {"tools": [{"name": "create_issue", "write": True,
                           "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}}}},
