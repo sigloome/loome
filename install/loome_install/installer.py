@@ -91,10 +91,20 @@ def template_files(source: Path) -> dict[str, Path]:
 
 
 def source_info(source: Path) -> dict:
-    proc = git(source, "rev-parse", "HEAD", check=False)
-    commit = proc.stdout.strip() if proc.returncode == 0 else None
+    """The commit the installed tree comes from, and whether it has local changes.
+
+    The commit is the last one touching an installed group, so commits that only
+    change dev/, docs/ or other uninstalled paths leave the recorded source (and
+    `loome fingerprint`) unchanged. HEAD is the fallback when no commit touches
+    them; outside a git checkout the commit is None.
+    """
+    head = git(source, "rev-parse", "HEAD", check=False)
+    if head.returncode != 0:
+        return {"commit": None, "dirty": False}
+    last = git(source, "log", "-1", "--format=%H", "--", *INSTALLED_GROUPS, check=False)
+    commit = last.stdout.strip() if last.returncode == 0 else ""
     status = git(source, "status", "--porcelain", "--", *INSTALLED_GROUPS, check=False)
-    return {"commit": commit, "dirty": bool(proc.returncode == 0 and status.stdout.strip())}
+    return {"commit": commit or head.stdout.strip(), "dirty": bool(status.stdout.strip())}
 
 
 # --- planning ---------------------------------------------------------------

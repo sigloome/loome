@@ -42,6 +42,12 @@ The main session relayed the A/B screen's finding 2 (decision lookup over-report
   - `q` results carry `revised_by` (and `superseded_by` with `--include-superseded`).
 - **Not fixed.** A later decision that overrides an earlier one without naming it can't be linked by the importer. For example, D-370 sets aside "分享老师优先" (D-51, D-300). The agent has to read the reviser's text.
 
+## 2026-11-28 (install source ignores dev-only commits: decided by the agent)
+
+Lifted from the bench branch (`feat/ab-bench`, eca9e16) at the skill-system session's request.
+
+- **The recorded install source is the last commit that touches an installed group** (`core`, `profiles`, `practices`, `install`, `adapters`), not HEAD. Commits that only change `dev/`, `docs/` or the bench no longer change the ledger's source or the `loome fingerprint` digest, so bench arms built at different dev commits compare as the same harness. HEAD is the fallback when no commit touches those groups; `dirty` still reports uncommitted changes in them.
+
 ## 2026-11-28 (K=5 waits for loome fixes: decided by the agent)
 
 The main session decided this after the provisional A/B screen, under the "does the work; asks only for decisions" principle in [principles.md](principles.md). The user can overturn it. The provisional report is in workspace `local/research/harness-skills-framework/ab-screen-20261128-report.md`.
