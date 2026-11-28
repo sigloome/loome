@@ -30,6 +30,17 @@
       "automatic_estimates": false,
       "background_settlement": false
     },
+    "tests": {
+      "<logical repo>": {
+        "files": ["<glob of test files>"],
+        "commands": {"files": "<command template with {files} or {names}>", "full": "<full-suite command>"},
+        "count": "<regex with named groups total|passed|failed|errors|skipped>",
+        "map": [{"from": "<regex on a changed path>", "to": "<matching test path>"}],
+        "full_triggers": ["<globs that mean the full suite>"],
+        "ignore": ["<globs never counted as unmapped>"],
+        "full_suite": "on_merge"
+      }
+    },
     "repositories": {
       "<logical repo>": {
         "rules": [

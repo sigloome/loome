@@ -57,7 +57,7 @@ Maintain a short coverage table in the existing requirement record or plan, cove
 |---|---|---|---|---|
 | Source link or ID, version / date read | The necessary summary of role, preconditions, key steps and expected result | The matching plan section, repository or code location | Automated test, manual acceptance or pending; add the actual evidence after implementation | Covered, to clarify, unverified, or excluded after confirmation with the basis |
 
-In the plan stage fill in the source, expected behaviour and planned verification; in the implementation stage add implementation and verification evidence; in the review stage re-check the source and differences per the requirement-conformance review standard of the `reviewing-changes` skill. The same table runs through the whole process; do not create three duplicate lists; a simple requirement may use an equivalent item-by-item list.
+For an automated check, the verification method is the test ID `<item alias>.AC<n>` that the test carries in its name or tag, and the evidence is the passing run's `TR-…` alias (`<loome>/core/delivery-workflow/docs/tests.md`). In the plan stage fill in the source, expected behaviour and planned verification; in the implementation stage add implementation and verification evidence; in the review stage re-check the source and differences per the requirement-conformance review standard of the `reviewing-changes` skill. The same table runs through the whole process; do not create three duplicate lists; a simple requirement may use an equivalent item-by-item list.
 
 - When the source requirement differs from a decision made in discussion, record the difference, who confirmed it and on what basis and date, and state which agreement is currently in force and whether it still needs to be written back to the task platform; never silently pick one version.
 - When the task platform later adds or changes requirements, first identify the impact on scope, plan and tests, then confirm how to take them in; do not silently expand the scope of this development.
@@ -121,7 +121,7 @@ The SQL directory, version-number rules, registry document and ticket entry are 
 |---|---|
 | Toolchain installed | The actual version command and its result |
 | Compiles | Command, commit, exit result; state whether tests were skipped |
-| Tests executed and passed | Command, actual test count, result; zero tests are not treated as passing |
+| Tests executed and passed | Command, actual test count, result; zero tests are not treated as passing. Record runs with `delivery.py test run` and cite the `TR-…` alias (`<loome>/core/delivery-workflow/docs/tests.md`) |
 | Process started | Start command, listening address, start result |
 | Business flow integration passed | The commit combination across repositories, request targets, scenarios, actual results and what was not covered |
 | (1) Functional rendering passed (required when there are pages; blocks submitting for test) | Command, case count, result and screenshot paths of the automated rendering test or smoke run: no "resource load failed" on the page, no console errors, key blocks present; the matching stage-gate evidence is `render` |

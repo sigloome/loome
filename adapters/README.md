@@ -19,4 +19,5 @@
 - `git/store_merge.py`: clone-local registration of the data store's merge driver, and where merge reports go inside a work tree.
 - `tapd/`: requirements provider, intake channel (`source` `tapd`) and timesheet notes for the delivery workflow. See [tapd/README.md](tapd/README.md).
 - `dingtalk/`: chat intake channel and document sync for the delivery workflow. See [dingtalk/README.md](dingtalk/README.md).
+- `test-runners/`: recipes for `delivery.tests` in project config (naming tests after items, selection commands, count patterns) for common runners; config only, no code. See [test-runners/README.md](test-runners/README.md).
 - An adapter that adds an intake source declares it in `<tool>/intake/channel.json` (`{"source": "<name>"}`); `core/delivery-workflow/delivery.py` reads these.

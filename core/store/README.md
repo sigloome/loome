@@ -13,6 +13,7 @@ Python standard library only.
 | task | `task-` | `T-xxxxxxxx` | no |
 | release | `rel-` | `R-xxxxxxxx` | no |
 | research | `res-` | `RS-xxxxxxxx` | no |
+| testrun | `tr-` | `TR-xxxxxxxx` | no |
 | intake | `in-` | `IN-xxxxxxxx` | yes |
 | note | `note-` | `N-xxxxxxxx` | yes |
 
@@ -26,7 +27,8 @@ Python standard library only.
   - A task's `parent` is its one iteration.
   - `projects`, `scopes` (`<repo>:<path glob>`), `topics` and `legacy` are lists of strings.
 - **Versions:** every change is a new version. A version is identified by a hash of its ID, kind, parent hashes and data, and its `rev` is the length of its longest chain. Old versions are never changed.
-- **Links:** typed edges `src rel dst` (`supersedes`, `applies_to`, `ships_in`, `led_to`, `relates`, …).
+- **Test runs** (`testrun`) record one run of a repo's tests: command, selection, counts, outcome, commit. They link `verifies` to the iterations and tasks they prove, and are written by `delivery.py test` (`core/delivery-workflow/docs/tests.md`).
+- **Links:** typed edges `src rel dst` (`supersedes`, `applies_to`, `ships_in`, `led_to`, `relates`, `verifies`, …).
   - They are stored as add and remove events, and a link is present unless a remove event names it.
   - `dst` may also be an external reference (a URL or `repo:…`).
   - A record that is the target of a present `supersedes` link drops out of queries unless `--include-superseded` is given.

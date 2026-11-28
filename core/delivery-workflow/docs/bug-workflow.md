@@ -21,7 +21,7 @@ Bugs and features share one workflow: the same intake, the same phases, the same
 
    The owner takes the report into [intake](intake.md): `source` by channel, the original report's ID or link in `ref`, `kind` `bug`.
 3. **Reproduce (before accepting).** Set up an environment from the report and reproduce the problem.
-   - Keep the evidence: a repro script or a failing test, plus the environment it ran in. Record it with `intake repro`.
+   - Keep the evidence: a repro script or a failing test, plus the environment it ran in. Record it with `intake repro`. Once the bug has its iteration, the failing test names the bug's alias (`[IT-…]`), and a red run is recorded before the fix: `delivery.py test run --repo <r> --item <bug> --expect fail` ([tests.md](tests.md)).
    - If it doesn't reproduce, ask the reporter for more: `decide … --decision needs_info --waiting-on <reporter>`. If it still doesn't reproduce, decline it with the reason "cannot reproduce".
    - Mark repeated reports `duplicate`.
    - Accept only after it reproduces. Starting it creates an iteration with `work_type: bug`.
@@ -30,7 +30,7 @@ Bugs and features share one workflow: the same intake, the same phases, the same
    - By default, list about two candidate fixes and run a small benchmark on the repro test and related tests, following the trial and benchmark steps of the technology-selection practice.
    - When one fix is obvious you may skip the comparison, but write down why.
    - Record the chosen fix and why.
-5. **Implement and verify.** As for features. Also: the repro test that failed now passes and stays in the test suite as a regression test.
+5. **Implement and verify.** As for features. Also: the repro test that failed now passes and stays in the test suite as a regression test. `delivery.py test status <bug>` shows `red_then_green: true`; the bug is fixed exactly when that holds and the item's tests pass ([test-rubric.md](test-rubric.md), TD-4 and TD-5).
 6. **Release and tell the reporter.** After release, notify the reporter and keep a record of it; only then is it done.
 
 ## Relation to existing parts
@@ -49,7 +49,7 @@ These keys add to the phase evidence in [stages.md](stages.md). `delivery.py gat
 | --- | --- | --- |
 | before intake accept | `repro` (on the intake item) | repro script or failing test, and its environment |
 | entering `planned` | `root_cause`, `fix_decision` | the root cause; `fix_decision.candidates` (two or more, with the benchmark result) or `fix_decision.skip_reason`; `fix_decision.choice` and why |
-| entering `verified` and later | `regression_test` | the repro test passes and stays in the suite |
+| entering `verified` and later | `regression_test` | the repro test passes and stays in the suite; `runs` lists the red and the green `TR-…` aliases |
 | entering `completed` | `reporter_notified` | the record of telling the reporter |
 
 "Before work starts" in the decision means `planned`; "before release" means `verified`.

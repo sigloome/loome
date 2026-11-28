@@ -22,6 +22,7 @@ import data as data_mod  # noqa: E402
 import gates  # noqa: E402
 import intake  # noqa: E402
 import pure  # noqa: E402
+import testing  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
 
@@ -128,6 +129,52 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("iteration")
     sub.add_parser("data", help="run `loome data`: delivery.py data <command> …")
 
+    tp = sub.add_parser("test", help="a work item's tests: select, run, record, status (docs/tests.md)")
+    tsub = tp.add_subparsers(dest="tcmd", required=True)
+
+    def selection(s):
+        s.add_argument("--repo", required=True, help="logical repo in delivery.tests")
+        s.add_argument("--root", help="the repo's checkout (default: current git top level)")
+        g = s.add_mutually_exclusive_group(required=True)
+        g.add_argument("--item", help="iteration or task: tests that name it or its tasks")
+        g.add_argument("--diff", metavar="BASE", help="tests affected by changes since BASE")
+        g.add_argument("--full", action="store_true", help="the whole suite")
+
+    s = tsub.add_parser("select", help="which tests to run, and the command; writes nothing")
+    selection(s)
+    s = tsub.add_parser("run", help="select, run, and record a testrun")
+    selection(s)
+    s.add_argument("--for", dest="verifies", action="append", metavar="REF",
+                   help="item the run verifies (default: --item); repeatable")
+    s.add_argument("--expect", choices=("pass", "fail"), default="pass",
+                   help="fail: a bug's reproduction run before the fix")
+    s.add_argument("--trigger", choices=("dev", "review", "merge", "release", "schedule", "manual"))
+    s.add_argument("--transcript", help="session or transcript reference")
+    s.add_argument("--by")
+    s.add_argument("--timeout", type=int, help="seconds")
+    s = tsub.add_parser("record", help="record a run made elsewhere (CI, a test environment, by hand)")
+    s.add_argument("--repo", required=True)
+    s.add_argument("--for", dest="verifies", action="append", required=True, metavar="REF")
+    s.add_argument("--mode", choices=("item", "diff", "full"), default="item")
+    s.add_argument("--command", required=True, help="what was run, or how (e.g. a CI job URL)")
+    s.add_argument("--outcome", required=True, choices=testing.OUTCOMES)
+    s.add_argument("--expect", choices=("pass", "fail"), default="pass")
+    for key in testing.COUNT_KEYS:
+        s.add_argument(f"--{key}", type=int)
+    s.add_argument("--commit")
+    s.add_argument("--env", help="where it ran, e.g. test environment and version")
+    s.add_argument("--log", help="path or URL of the full output")
+    s.add_argument("--trigger", choices=("dev", "review", "merge", "release", "schedule", "manual"))
+    s.add_argument("--transcript")
+    s.add_argument("--by")
+    s = tsub.add_parser("status", help="the item's tests, criteria and runs against the rubric")
+    s.add_argument("item")
+    s.add_argument("--repo", help="also scan this repo's tests for the item")
+    s.add_argument("--root")
+    s = tsub.add_parser("policy", help="the repo's full-suite policy, and whether a trigger needs it")
+    s.add_argument("--repo", required=True)
+    s.add_argument("--trigger", choices=("merge", "schedule", "manual"))
+
     for name in pure.COMMANDS:
         s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
         s.add_argument("--payload", help="JSON, '-' for stdin (default), or @file")
@@ -179,6 +226,42 @@ def advance(conf, db, a):
             "verifying_stage": stage, "check": message}
 
 
+def checkout(a) -> Path:
+    if getattr(a, "root", None):
+        return Path(a.root).expanduser()
+    top = cfg.git_toplevel(Path.cwd())
+    if top is None:
+        raise testing.TestsError("not in a git checkout; pass --root", "usage")
+    return top
+
+
+def test_command(conf, db, a):
+    if a.tcmd == "policy":
+        return testing.policy(conf, a.repo, a.trigger)
+    if a.tcmd == "status":
+        return testing.status(conf, db, a.item, a.repo, checkout(a) if a.repo else None)
+    if a.tcmd == "record":
+        counts = {k: getattr(a, k) for k in testing.COUNT_KEYS if getattr(a, k) is not None}
+        data = {"repo": a.repo, "mode": a.mode, "items": [], "command": a.command, "outcome": a.outcome,
+                "expect": a.expect, "counts": counts, "commit": a.commit, "exit_code": None}
+        if a.log:
+            data["log"] = a.log
+        return testing.record(conf, db, data, verifies=a.verifies, by=a.by, transcript=a.transcript,
+                              trigger=a.trigger, env=a.env)
+    sel = testing.select(conf, db, a.repo, checkout(a), a.item, a.diff, a.full)
+    if a.tcmd == "select":
+        return sel
+    verifies = a.verifies or ([a.item] if a.item else [])
+    if not verifies:
+        raise testing.TestsError("--for <item> is required with --diff or --full", "usage")
+    log_dir = conf.workdir / "test-runs" if conf.workdir else None
+    out = testing.run(conf, db, sel, verifies=verifies, expect=a.expect, by=a.by,
+                      transcript=a.transcript, trigger=a.trigger, timeout=a.timeout, log_dir=log_dir)
+    out["selection"] = {k: sel.get(k) for k in ("mode", "items", "base", "reasons", "unmapped", "full_reason")
+                        if sel.get(k)}
+    return out
+
+
 def run(a):
     warnings = []
     if a.cmd in pure.COMMANDS:
@@ -196,6 +279,12 @@ def run(a):
                 "sources": list(intake.sources())}, warnings
     if a.cmd == "gate":
         return advance(conf, db, a), warnings
+    if a.cmd == "test":
+        out = test_command(conf, db, a)
+        if a.tcmd in ("run", "record") and not out.get("met_expectation"):
+            want = "fail on its tests" if out.get("expect") == "fail" else "pass"
+            warnings.append(f"{out['alias']}: expected the tests to {want}, got {out['outcome']}")
+        return out, warnings
     if a.cmd == "tasks":
         it = db.get(a.iteration)
         if it["kind"] != "iteration":
@@ -245,6 +334,9 @@ def main(argv=None) -> int:
     except data_mod.DataError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_CONFLICT if exc.exit_code == 3 else EXIT_ERROR
+    except testing.TestsError as exc:
+        emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
+        return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except (intake.IntakeError, gates.GateError, cfg.ConfigError) as exc:
         code = getattr(exc, "code", "invalid")
         emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc)}})

@@ -2,6 +2,27 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (tests as the definition of done: decided by the agent)
+
+These follow the user's request and answers in the two sections below. None of them matched an ask case, so the agent decided them; the user can overturn any of them. The survey is in the workspace's `local/research/harness-agnostic-core/T-tests-definition-of-done.md`.
+
+- **Where it lives.**
+  - The flow is `core/delivery-workflow/docs/tests.md`, with a mermaid flow graph like the one in `stages.md`.
+  - The rubric is `core/delivery-workflow/docs/test-rubric.md`, checks TD-1 to TD-12. It is written as a review document, so the reviewer hands it to one independent review agent; the review trigger table and the dimensions index name it by path. It stays with the delivery workflow because the development flow applies the same checks.
+  - The `development-workflow` and `following-development-process` skills, the bug workflow and `stages.md` point to it. Weakened, circular and zero-count tests stay in the review's TS-1 to TS-3 and are not repeated in the rubric.
+- **Selection is file-level and runner-neutral.**
+  - `delivery.py test select|run|record|status|policy` reads `delivery.tests.<logical repo>` from the project config: test-file globs, command templates (`{files}`, `{names}`), a count regex, `map` rules, `full_triggers`, `ignore` and the full-suite policy.
+  - By item, it picks test files whose text names the item's or its tasks' aliases. By diff, it picks changed tests, tests that `map` rules derive from changed files, and tests of open items whose `scopes` cover the change. A change to a `full_triggers` file switches to the full suite, the fall-back of test impact analysis.
+  - An empty selection is an error, never a pass, and files nothing covers are listed as `unmapped`.
+  - Import-graph or coverage-based selection is left to the runners (Jest and Vitest `related`), because each needs runner-specific code.
+- **Runner recipes are config, in `adapters/test-runners/README.md`.** That covers Maven with JUnit 5, Vitest, Jest, Playwright, `node --test`, pytest and unittest. It is one package for several tools because the recipes are a few lines each with no code; core names no runner.
+- **Counting.** A run passes only with exit code 0 and at least one non-skipped test counted by the repo's `count` pattern. A run with no readable count is `no_tests`, which doesn't pass. This keeps the existing rule that zero tests don't count.
+- **`testrun` records** (`tr-`, `TR-…`, shared) hold the selection, command, counts, outcome, `expect` (`fail` for a bug's red run), commit and dirty flag, output tail, log path, trigger, `by` and transcript reference. They link `verifies` to items. Full logs go to `<requirements workdir>/test-runs/`, not the store.
+- **Acceptance criteria** are an item's `acceptance` list, numbered `AC1`… in order. Tests name them as `<alias>.AC<n>`.
+- **No gate change** (the user's answer). `test status` reports the rubric's mechanical checks (`missing`, `done`, `red_then_green`), and the `tests` gate evidence lists run aliases in `runs`.
+- **Full suite.** `full_suite` is `on_merge` (default), `manual`, `scheduled` (with `schedule`, run by the host's scheduler) or `never`. Failures already present in a recorded full run on the base commit are baseline and don't block. No nightly job is set up now, because the repos' CI mostly runs no tests.
+- **Task platform.** No test-case writes are added. A project may later mirror acceptance-level cases and one result per release, after the user confirms each write.
+
 ## 2026-11-28 (tests as the definition of done: the user's answers)
 
 The four framework-wide questions of the tests-as-done design, each asked with a recommendation.

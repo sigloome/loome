@@ -27,6 +27,19 @@ Record work sessions for requirement discussion, research, design and engineerin
 
 Before advancing a phase run `delivery.py gate check --evidence <this direction's or the integration branch's gate-evidence.json>` and advance only on `PASS`, with `delivery.py gate advance <iteration> --phase <phase> --evidence … --by <you>`; include the output in your report. Requirements with pages need `ui_basis` (with front-end task cards) at `planned`, `render` at `verified`, and `design_check` and `proposals` before test deployment. For a bug, set `"kind": "bug"` in the evidence file so `gate check` applies the bug gates (`gate advance` also takes them from the iteration's `work_type`). Bugs need `root_cause` and `fix_decision` at `planned`, `regression_test` from `verified`, and `reporter_notified` at `completed` (bug workflow (`<loome>/core/delivery-workflow/docs/bug-workflow.md`)). Evidence belongs to the current requirement revision and every participating repo's fingerprint; when code, docs or scope change, redo the affected results. When a business decision, a required human acceptance, a permission or credential, or an unverifiable write result is missing, list the gap exactly and keep going with work that doesn't depend on it.
 
+## Tests are the definition of done
+
+A feature is ready, and a bug is fixed, exactly when the tests that encode it pass. Follow the flow in `<loome>/core/delivery-workflow/docs/tests.md` and check your work against its rubric (`<loome>/core/delivery-workflow/docs/test-rubric.md`) at each point it names.
+
+1. **Plan.** Give each acceptance criterion a test named after the item: `[<alias>.AC<n>]` in the test's name, tag or marker.
+2. **Bugs: red run first.** Write the reproduction test first and record a red run: `delivery.py test run --repo <r> --item <bug> --expect fail`.
+3. **Implement until the item's tests pass:** `delivery.py test run --repo <r> --item <item>`.
+4. **Before review, run the change's tests:** `delivery.py test run --repo <r> --diff <base> --for <item>`. Cover every `unmapped` file.
+5. **Before merging into a main branch,** run the full suite when `delivery.py test policy --repo <r> --trigger merge` says it is required.
+6. **At release verification,** record the acceptance runs on the test environment (`delivery.py test record … --env … --trigger release`).
+
+Never claim done, fixed or ready without a passing run from this session on the claimed commit. Cite its `TR-…` alias, list the aliases in the `tests` evidence `runs`, and check `delivery.py test status <item> --repo <r>` shows nothing `missing`. A repo with no test framework is a verification limit to report, not a pass.
+
 Record decisions and open questions as you go (iterations and decisions (`<loome>/core/delivery-workflow/docs/iteration-record.md`)).
 
 ## Done and boundaries

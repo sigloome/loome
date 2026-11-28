@@ -1,0 +1,417 @@
+"""Tests as the definition of done (docs/tests.md): select, run and record a work item's tests.
+
+A test names the work item it proves in its own text: the item's alias in the test's name
+or tag, e.g. `[T-1a2b3c4d]` or `[IT-1a2b3c4d.AC2]` for acceptance criterion AC2. Selection
+works at file level: by item (files that carry the item's or its tasks' aliases), by diff
+(changed test files, source files mapped to tests, and tests of items whose `scopes` match
+the change), or the full suite. Runs are `testrun` records linked `verifies` to the items.
+
+How a repo runs its tests is project config (`delivery.tests.<repo>`), so no runner is
+named here. Python standard library only.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+FULL_SUITE_POLICIES = ("on_merge", "manual", "scheduled", "never")
+OUTCOMES = ("passed", "failed", "no_tests", "error")
+TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,3}-[0-9a-fA-F]{8})(?:\.(AC\d+))?(?![0-9a-fA-F])")
+COUNT_KEYS = ("total", "passed", "failed", "errors", "skipped")
+TAIL_LINES = 30
+
+
+class TestsError(ValueError):
+    def __init__(self, message: str, code: str = "invalid", **extra):
+        super().__init__(message)
+        self.code = code
+        self.extra = extra
+
+
+# -- config
+
+def repo_config(conf, repo: str) -> dict:
+    tests = conf.delivery.get("tests") or {}
+    if not isinstance(tests, dict) or repo not in tests:
+        known = ", ".join(sorted(tests)) if isinstance(tests, dict) else ""
+        raise TestsError(f"no delivery.tests.{repo} in the project config (configured: {known or 'none'})",
+                         "usage")
+    rc = tests[repo]
+    if not isinstance(rc, dict):
+        raise TestsError(f"delivery.tests.{repo} must be an object")
+    files = rc.get("files")
+    if not isinstance(files, list) or not files or not all(isinstance(g, str) and g for g in files):
+        raise TestsError(f"delivery.tests.{repo}.files must list the test file globs")
+    commands = rc.get("commands") or {}
+    if not isinstance(commands, dict) or not commands.get("files") or not commands.get("full"):
+        raise TestsError(f"delivery.tests.{repo}.commands needs `files` and `full` command templates")
+    policy = rc.get("full_suite", "on_merge")
+    if policy not in FULL_SUITE_POLICIES:
+        raise TestsError(f"delivery.tests.{repo}.full_suite must be one of {', '.join(FULL_SUITE_POLICIES)}")
+    if policy == "scheduled" and not rc.get("schedule"):
+        raise TestsError(f"delivery.tests.{repo}.full_suite is scheduled but no `schedule` is set")
+    for rule in rc.get("map", []):
+        if not (isinstance(rule, dict) and rule.get("from") and rule.get("to")):
+            raise TestsError(f"delivery.tests.{repo}.map entries need `from` (regex) and `to`")
+        re.compile(rule["from"])
+    if rc.get("count"):
+        re.compile(rc["count"])
+    return {**rc, "full_suite": policy}
+
+
+def policy(conf, repo: str, trigger: str | None = None) -> dict:
+    rc = repo_config(conf, repo)
+    p = rc["full_suite"]
+    required = {"merge": p == "on_merge", "schedule": p == "scheduled", "manual": False}
+    out = {"repo": repo, "full_suite": p, "schedule": rc.get("schedule")}
+    if trigger:
+        if trigger not in required:
+            raise TestsError(f"unknown trigger {trigger!r}; use merge, schedule or manual", "usage")
+        out["trigger"] = trigger
+        out["full_required"] = required[trigger]
+    return out
+
+
+# -- globs and git
+
+def glob_re(pattern: str) -> re.Pattern:
+    """A path glob: `**/` any directories (or none), `**` anything, `*` and `?` within one segment."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def matches(path: str, globs) -> bool:
+    return any(glob_re(g).match(path) for g in globs or ())
+
+
+def git(root: Path, *args: str) -> str:
+    proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise TestsError(f"git {' '.join(args)} failed in {root}: {proc.stderr.strip()[:300]}", "git")
+    return proc.stdout
+
+
+def lines(text: str) -> list[str]:
+    return [x for x in text.splitlines() if x.strip()]
+
+
+def repo_files(root: Path) -> list[str]:
+    """Tracked plus untracked, not ignored, files that exist."""
+    names = set(lines(git(root, "ls-files"))) | set(lines(git(root, "ls-files", "--others", "--exclude-standard")))
+    return sorted(n for n in names if (root / n).is_file())
+
+
+def changed_files(root: Path, base: str) -> list[str]:
+    """Changed since the merge base with `base`, plus uncommitted and untracked changes."""
+    names = set(lines(git(root, "diff", "--name-only", f"{base}...HEAD")))
+    names |= set(lines(git(root, "diff", "--name-only", "HEAD")))
+    names |= set(lines(git(root, "ls-files", "--others", "--exclude-standard")))
+    return sorted(names)
+
+
+def head_commit(root: Path) -> tuple[str | None, bool]:
+    try:
+        commit = git(root, "rev-parse", "HEAD").strip()
+    except TestsError:
+        commit = None
+    try:
+        dirty = bool(git(root, "status", "--porcelain").strip())
+    except TestsError:
+        dirty = False
+    return commit, dirty
+
+
+# -- items and tokens
+
+def item_tokens(db, ref: str) -> tuple[dict, dict]:
+    """The item and {ALIAS (upper case): record} for it and, for an iteration, its tasks."""
+    rec = db.get(ref)
+    if rec["kind"] not in ("iteration", "task"):
+        raise TestsError(f"{rec['alias']} is a {rec['kind']}; tests prove iterations and tasks", "usage")
+    found = {rec["alias"].upper(): rec}
+    if rec["kind"] == "iteration":
+        for task in db.q(kind="task"):
+            if task["data"].get("parent") == rec["id"]:
+                found[task["alias"].upper()] = task
+    return rec, found
+
+
+def scan(root: Path, files: list[str]) -> dict:
+    """{path: {alias: [criteria]}} for each test file that names any alias."""
+    out = {}
+    for name in files:
+        try:
+            text = (root / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        hits: dict[str, set] = {}
+        for m in TOKEN_RE.finditer(text):
+            crit = hits.setdefault(m.group(1).upper(), set())
+            if m.group(2):
+                crit.add(m.group(2).upper())
+        if hits:
+            out[name] = {k: sorted(v) for k, v in hits.items()}
+    return out
+
+
+def scope_aliases(db, repo: str, paths: list[str]) -> dict:
+    """{ALIAS: (alias, [paths])} for open iterations and tasks whose scopes (`<repo>:<glob>`) match a path."""
+    out: dict[str, list] = {}
+    for kind in ("iteration", "task"):
+        for rec in db.q(kind=kind):
+            if rec["data"].get("status") in ("done", "cancelled"):
+                continue
+            globs = [s.partition(":")[2] for s in rec["data"].get("scopes", []) if s.partition(":")[0] == repo]
+            hit = [p for p in paths if any(g in ("", "**") or glob_re(g).match(p) for g in globs)]
+            if hit:
+                out[rec["alias"].upper()] = (rec["alias"], hit)
+    return out
+
+
+# -- selection
+
+def select(conf, db, repo: str, root: Path, item: str | None = None, base: str | None = None,
+           full: bool = False) -> dict:
+    rc = repo_config(conf, repo)
+    root = root.resolve()
+    if sum(bool(x) for x in (item, base, full)) != 1:
+        raise TestsError("choose exactly one of --item, --diff or --full", "usage")
+    test_files = [f for f in repo_files(root) if matches(f, rc["files"])]
+    out = {"repo": repo, "root": str(root), "full_suite": rc["full_suite"], "items": [], "files": [],
+           "reasons": {}, "unmapped": [], "criteria": {}}
+    if full:
+        out.update(mode="full", command=rc["commands"]["full"])
+        return out
+    reasons: dict[str, list] = {}
+    if item:
+        rec, tokens = item_tokens(db, item)
+        out.update(mode="item", items=sorted(r["alias"] for r in tokens.values()))
+        for path, hits in scan(root, test_files).items():
+            for key in sorted(set(hits) & set(tokens)):
+                alias = tokens[key]["alias"]
+                reasons.setdefault(path, []).append(f"names {alias}")
+                for c in hits[key]:
+                    out["criteria"].setdefault(f"{alias}.{c}", []).append(path)
+    else:
+        out.update(mode="diff", base=base)
+        changed = changed_files(root, base)
+        out["changed"] = changed
+        triggers = [p for p in changed if matches(p, rc.get("full_triggers"))]
+        if triggers:
+            out.update(mode="full", command=rc["commands"]["full"], full_reason=triggers)
+            return out
+        test_set = set(test_files)
+        ignore = rc.get("ignore") or []
+        sources = []
+        for path in changed:
+            if path in test_set:
+                reasons.setdefault(path, []).append("changed")
+            elif not matches(path, ignore):
+                sources.append(path)
+        for path in sources:
+            mapped = False
+            for rule in rc.get("map", []):
+                m = re.fullmatch(rule["from"], path)
+                if not m:
+                    continue
+                target = m.expand(rule["to"])
+                if target in test_set:
+                    reasons.setdefault(target, []).append(f"maps from {path}")
+                    mapped = True
+            if not mapped:
+                out["unmapped"].append(path)
+        scoped = scope_aliases(db, repo, sources)
+        if scoped:
+            out["items"] = sorted(alias for alias, _ in scoped.values())
+            covered = set()
+            for path, hits in scan(root, test_files).items():
+                for key in sorted(set(hits) & set(scoped)):
+                    alias, paths = scoped[key]
+                    reasons.setdefault(path, []).append(f"names {alias}, whose scope has the change")
+                    covered.update(paths)
+            out["unmapped"] = [p for p in out["unmapped"] if p not in covered]
+    out["files"] = sorted(reasons)
+    out["reasons"] = {k: reasons[k] for k in out["files"]}
+    if not out["files"]:
+        raise TestsError("no tests selected: write the item's tests first, or run the full suite"
+                         if item else "no tests selected for this diff; see unmapped", "empty_selection",
+                         unmapped=out["unmapped"], items=out["items"])
+    out["command"] = render(rc["commands"]["files"], out["files"])
+    return out
+
+
+def render(template: str, files: list[str]) -> str:
+    """{files}: shell-quoted paths; {names}: comma-joined file names without extension."""
+    names = ",".join(dict.fromkeys(Path(f).name.split(".")[0] for f in files))
+    return template.replace("{files}", " ".join(shlex.quote(f) for f in files)).replace("{names}", names)
+
+
+# -- running and recording
+
+def parse_counts(pattern: str | None, output: str) -> dict:
+    if not pattern:
+        return {}
+    found = list(re.finditer(pattern, output, re.MULTILINE))
+    if not found:
+        return {}
+    groups = found[-1].groupdict()
+    counts = {k: int(v) for k, v in groups.items() if k in COUNT_KEYS and v is not None}
+    if "total" not in counts and "passed" in counts:
+        counts["total"] = sum(counts.get(k, 0) for k in ("passed", "failed", "errors", "skipped"))
+    return counts
+
+
+def outcome_of(exit_code: int, counts: dict) -> str:
+    total = counts.get("total")
+    if exit_code != 0:
+        return "failed"
+    if not total or total - counts.get("skipped", 0) <= 0:
+        return "no_tests"
+    return "passed"
+
+
+def run(conf, db, sel: dict, *, verifies: list[str], expect: str, by: str | None,
+        transcript: str | None, trigger: str | None, timeout: int | None, log_dir: Path | None) -> dict:
+    rc = repo_config(conf, sel["repo"])
+    root = Path(sel["root"])
+    commit, dirty = head_commit(root)
+    started = time.time()
+    try:
+        proc = subprocess.run(sel["command"], shell=True, cwd=root, capture_output=True, text=True,
+                              timeout=timeout)
+        output, code = (proc.stdout or "") + (proc.stderr or ""), proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        output = ((exc.stdout or b"").decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+        output += f"\n[loome: timed out after {timeout}s]"
+        code = 124
+    duration = round(time.time() - started, 3)
+    counts = parse_counts(rc.get("count"), output)
+    outcome = outcome_of(code, counts)
+    data = {"repo": sel["repo"], "mode": sel["mode"], "items": sel.get("items", []), "base": sel.get("base"),
+            "files": sel.get("files", []), "command": sel["command"], "exit_code": code, "counts": counts,
+            "outcome": outcome, "expect": expect, "commit": commit, "dirty": dirty,
+            "duration_s": duration, "output_tail": output.splitlines()[-TAIL_LINES:]}
+    return record(conf, db, data, verifies=verifies, by=by, transcript=transcript, trigger=trigger,
+                  log_text=output, log_dir=log_dir)
+
+
+def record(conf, db, data: dict, *, verifies: list[str], by: str | None, transcript: str | None,
+           trigger: str | None, log_text: str | None = None, log_dir: Path | None = None,
+           env: str | None = None) -> dict:
+    if data.get("outcome") not in OUTCOMES:
+        raise TestsError(f"outcome must be one of {', '.join(OUTCOMES)}", "usage")
+    targets = [db.get(ref) for ref in verifies]
+    for t in targets:
+        if t["kind"] not in ("iteration", "task"):
+            raise TestsError(f"{t['alias']} is a {t['kind']}; a run verifies iterations or tasks", "usage")
+    total = data.get("counts", {}).get("total")
+    data = {**data, "title": f"{data['mode']} tests of {data['repo']}: {data['outcome']}"
+                             + (f" ({total})" if total is not None else ""),
+            "verifies": [t["alias"] for t in targets], "at": now()}
+    if conf.project:
+        data["project"] = conf.project
+    for key, value in (("by", by), ("transcript", transcript), ("trigger", trigger), ("env", env)):
+        if value:
+            data[key] = value
+    if log_text is not None and log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+        log = log_dir / f"{stamp}-{re.sub(r'[^A-Za-z0-9_.-]', '_', data['repo'])}-{uuid.uuid4().hex[:6]}.log"
+        log.write_text(log_text, encoding="utf-8")
+        data["log"] = str(log)
+    rec = db.add("testrun", data)["record"]
+    for t in targets:
+        db.link(rec["id"], "verifies", t["id"])
+    return {"id": rec["id"], "alias": rec["alias"], **{k: rec["data"].get(k) for k in
+            ("repo", "mode", "outcome", "expect", "counts", "exit_code", "commit", "dirty", "files",
+             "verifies", "log")}, "met_expectation": met(rec["data"])}
+
+
+def met(run_data: dict) -> bool:
+    """A green run passed; a red run (a bug's reproduction before the fix) failed on its tests."""
+    if run_data.get("expect") == "fail":
+        return run_data.get("outcome") == "failed"
+    return run_data.get("outcome") == "passed"
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+# -- status: the rubric's mechanical part
+
+def status(conf, db, ref: str, repo: str | None = None, root: Path | None = None) -> dict:
+    """What the rubric can check mechanically for one item: tests, criteria, runs, red-then-green."""
+    rec, tokens = item_tokens(db, ref)
+    d = rec["data"]
+    # testrun IDs are UUIDv7, so ID order is creation order.
+    runs = sorted((r for r in db.q(kind="testrun")
+                   if {v.upper() for v in r["data"].get("verifies", [])} & set(tokens)),
+                  key=lambda r: r["id"])
+    out = {"item": {"id": rec["id"], "alias": rec["alias"], "kind": rec["kind"], "title": d.get("title"),
+                    "work_type": d.get("work_type")},
+           "aliases": sorted(r["alias"] for r in tokens.values()), "runs": [summary(r) for r in runs], "missing": []}
+    criteria = [c if isinstance(c, str) else c.get("id") for c in d.get("acceptance", [])
+                if isinstance(c, (str, dict))]
+    criteria = [f"AC{i + 1}" if not c or not re.fullmatch(r"AC\d+", str(c).upper()) else str(c).upper()
+                for i, c in enumerate(criteria)]
+    if repo:
+        rc = repo_config(conf, repo)
+        base = (root or Path.cwd()).resolve()
+        found = scan(base, [f for f in repo_files(base) if matches(f, rc["files"])])
+        files = {p: sorted(tokens[k]["alias"] for k in set(h) & set(tokens))
+                 for p, h in found.items() if set(h) & set(tokens)}
+        out["tests"] = {"repo": repo, "files": files}
+        named = {c for h in found.values() for c in h.get(rec["alias"].upper(), [])}
+        out["criteria"] = {c: c in named for c in criteria}
+        if not files:
+            out["missing"].append("no test names this item or its tasks")
+        out["missing"] += [f"acceptance criterion {c} has no test naming {rec['alias']}.{c}"
+                           for c, ok in out["criteria"].items() if not ok]
+    latest = runs[-1]["data"] if runs else None
+    green = [r for r in runs if r["data"].get("expect") != "fail"]
+    if not green:
+        out["missing"].append("no recorded run of this item's tests")
+    elif not met(green[-1]["data"]):
+        out["missing"].append(f"latest run {green[-1]['alias']} did not pass ({green[-1]['data'].get('outcome')})")
+    if d.get("work_type") == "bug":
+        reds = [i for i, r in enumerate(runs) if r["data"].get("expect") == "fail" and met(r["data"])]
+        greens_after = [r for i, r in enumerate(runs)
+                        if reds and i > reds[0] and r["data"].get("expect") != "fail" and met(r["data"])]
+        out["red_then_green"] = bool(reds and greens_after)
+        if not reds:
+            out["missing"].append("bug: no recorded failing run of the reproduction test before the fix")
+        elif not greens_after:
+            out["missing"].append("bug: no passing run after the failing reproduction run")
+    if latest and latest.get("dirty"):
+        out["warnings"] = ["the latest run was on uncommitted changes; rerun after committing"]
+    out["done"] = not out["missing"]
+    return out
+
+
+def summary(r: dict) -> dict:
+    d = r["data"]
+    return {"alias": r["alias"], "at": d.get("at"), "repo": d.get("repo"), "mode": d.get("mode"),
+            "outcome": d.get("outcome"), "expect": d.get("expect"), "met": met(d),
+            "total": d.get("counts", {}).get("total"), "commit": d.get("commit"), "dirty": d.get("dirty")}

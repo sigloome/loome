@@ -32,6 +32,8 @@ flowchart TD
 | `released` | `production`: actual production version, release authorization and check | `released` |
 | `completed` | `production`, `documents_delivered`, `requirements_synced`; nothing unsynced may be reported as done | `done` |
 
+The `tests` evidence is the item's own tests passing ([tests.md](tests.md)): list the passing runs' `TR-…` aliases in its `runs`. Before a merge into a main branch, the repo's full-suite policy applies. The reviewer applies [test-rubric.md](test-rubric.md).
+
 Bugs add `root_cause` and `fix_decision` (planned on), `regression_test` (verified on) and `reporter_notified` (completed); see [bug-workflow.md](bug-workflow.md).
 
 ## Checking and advancing

@@ -20,6 +20,7 @@ KINDS = {
     "task": ("task", "T", False),
     "release": ("rel", "R", False),
     "research": ("res", "RS", False),
+    "testrun": ("tr", "TR", False),
     "intake": ("in", "IN", True),
     "note": ("note", "N", True),
 }

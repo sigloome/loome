@@ -16,11 +16,14 @@ Python standard library only.
 | --- | --- |
 | `delivery.py` | the agent CLI (below) |
 | `config.py`, `data.py`, `intake.py`, `gates.py` | config lookup, the `loome data` client, the intake queue, the stage gates |
+| `testing.py` | tests as the definition of done: select, run, record and check an item's tests |
 | `pure.py` and its modules | pure helpers: daily allocation, sync intent, work summary, git snapshot, spec checks |
 | [docs/intake.md](docs/intake.md) | intake states, fields, priorities, rules |
 | [docs/bug-workflow.md](docs/bug-workflow.md) | bugs: report, reproduce, root cause, regression test, notify |
 | [docs/iteration-record.md](docs/iteration-record.md) | iterations and decisions as records |
 | [docs/stages.md](docs/stages.md) | engineering phases, gate evidence, work-item status mapping |
+| [docs/tests.md](docs/tests.md) | tests as the definition of done: the flow, naming tests after items, selection, full-suite policy, runs |
+| [docs/test-rubric.md](docs/test-rubric.md) | the pass/fail rubric for that flow, for the agent and the reviewer |
 | [docs/frontend-task-card.md](docs/frontend-task-card.md) | the front-end task card checked at `planned` |
 | [docs/tech-design-doc.md](docs/tech-design-doc.md) | how to write a technical design document |
 | [docs/interaction-protocol.md](docs/interaction-protocol.md) | how the skills hand over, identities, work time and timesheets |
@@ -31,6 +34,7 @@ Python standard library only.
 `<loome>` is the install in use: `.loome` at the repo root when the repo has a repo-scope install (`.loome/install-ledger.json` exists), otherwise `~/.loome`.
 
 - Delivery CLI: `python3 -B <loome>/core/delivery-workflow/delivery.py <command> …`
+- Tests: `python3 -B <loome>/core/delivery-workflow/delivery.py test select|run|record|status|policy …` ([docs/tests.md](docs/tests.md))
 - Project records: `python3 -B <loome>/core/delivery-workflow/delivery.py data <command> …`, the `loome data` command line (`core/store/README.md`) passed through unchanged to whichever store is installed
 
 ## Project config
@@ -51,6 +55,7 @@ The settings live in the project's `.loome/config/project.json` (see `core/route
 | `delivery.policies` | | `worktree`, `spec_before_mr`, `human_acceptance_before_merge`, `automatic_estimates`, `background_settlement` |
 | `delivery.repositories` | | per logical repo: `rules`, `spec_style`, `locations`, `indexes`, `notes` |
 | `delivery.profile_rule` | | how to turn the repository catalog into a task profile |
+| `delivery.tests` | none | per logical repo: test file globs, commands, count pattern, map rules, full-suite policy ([docs/tests.md](docs/tests.md)); runner recipes in `adapters/test-runners/` |
 
 ### Worked example: the current workspace
 

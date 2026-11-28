@@ -6,6 +6,7 @@ Each document is a review document that can be issued independently to a review 
 - [behavior.md](behavior.md): behavior: correctness (CR), error handling (EH). Mainly based on upstream and caller source and interface contracts.
 - [consistency.md](consistency.md): consistency and reuse (CS). Mainly based on similar implementations repo-wide and written conventions.
 - [verification.md](verification.md): tests and delivery evidence: tests (TS), requirement conformance and delivery (DV). Mainly based on test code, requirement sources and records, and build artifacts.
+- `<loome>/core/delivery-workflow/docs/test-rubric.md`: tests as the definition of done (TD): each acceptance criterion and bug has its named test, red-then-green for bugs, recorded runs for the item, the diff and the full-suite policy. Mainly based on `delivery.py test status` output and `testrun` records. It lives with the delivery workflow because the development flow applies the same checks.
 
 ## Numbering and corresponding standards
 

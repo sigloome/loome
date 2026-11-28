@@ -1,0 +1,235 @@
+"""Tests as the definition of done (core/delivery-workflow/testing.py, docs/tests.md).
+
+Each test gets a fake HOME, a throwaway git repo whose project config declares how its
+tests run (a real `python -m unittest` suite), and its own data store. The real
+`delivery.py test …` CLI is driven through subprocess.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import unittest
+
+from test_delivery import DeliveryTestCase, write_json
+
+PASSING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_{name}(self):\n        self.assertTrue({value})\n"
+
+
+class TestsTestCase(DeliveryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.tests_conf = {
+            "files": ["tests/**/test_*.py"],
+            "map": [{"from": r"src/(.*)\.py", "to": r"tests/test_\1.py"}],
+            "ignore": ["**/*.md"],
+            "full_triggers": ["requirements.txt"],
+            "commands": {"files": f"{sys.executable} -B -m unittest {{files}}",
+                         "full": f"{sys.executable} -B -m unittest discover -s tests"},
+            "count": r"^Ran (?P<total>\d+) tests?",
+        }
+        self.write_config()
+        self.data_cli("init")
+        (self.repo / "src").mkdir()
+        (self.repo / "tests").mkdir()
+
+    def write_config(self, **overrides):
+        path = self.repo / ".loome" / "config" / "project.json"
+        conf = json.loads(path.read_text(encoding="utf-8"))
+        conf["delivery"]["tests"] = {"app": {**self.tests_conf, **overrides}}
+        write_json(path, conf)
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.repo, env=self.env, check=True, capture_output=True)
+
+    def commit(self, message="c"):
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", message)
+
+    def write(self, rel, text):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def write_test(self, rel, name="it", value="True", tag=""):
+        self.write(rel, f"# {tag}\n" + PASSING.format(name=name, value=value))
+
+    def item(self, kind="iteration", title="Course mall", **fields):
+        args = ["add", kind, "--title", title, "--project", "demo"]
+        for k, v in fields.items():
+            args += ["--set", f"{k}={json.dumps(v)}"]
+        return self.data_cli(*args)["record"]
+
+    def tcli(self, *args, **kw):
+        return self.ok("test", *args, **kw)
+
+
+class SelectionTests(TestsTestCase):
+    def test_item_selects_tests_naming_it_or_its_tasks(self):
+        it = self.item()
+        task = self.item("task", "Cart", parent=it["id"])
+        self.write_test("tests/test_mall.py", tag=f"[{it['alias']}.AC1] browse")
+        self.write_test("tests/cart/test_cart.py", tag=f"[{task['alias'].lower()}]")
+        self.write_test("tests/test_other.py", tag="[T-00000000]")
+        self.write("src/notes.py", f"# {it['alias']} in a source file is not a test\n")
+        sel = self.tcli("select", "--repo", "app", "--item", it["alias"])
+        self.assertEqual(sel["mode"], "item")
+        self.assertEqual(sel["files"], ["tests/cart/test_cart.py", "tests/test_mall.py"])
+        self.assertEqual(sel["criteria"], {f"{it['alias']}.AC1": ["tests/test_mall.py"]})
+        self.assertIn("tests/cart/test_cart.py tests/test_mall.py", sel["command"])
+        only_task = self.tcli("select", "--repo", "app", "--item", task["alias"])
+        self.assertEqual(only_task["files"], ["tests/cart/test_cart.py"])
+
+    def test_item_without_tests_is_an_empty_selection(self):
+        it = self.item()
+        self.write_test("tests/test_other.py")
+        err = self.fails("test", "select", "--repo", "app", "--item", it["alias"], code=1, error="empty_selection")
+        self.assertIn("write the item's tests first", err["message"])
+
+    def test_names_placeholder_and_unknown_repo(self):
+        self.write_config(commands={"files": "mvn test -Dtest={names}", "full": "mvn test"})
+        it = self.item()
+        self.write_test("tests/test_a.py", tag=it["alias"])
+        self.write_test("tests/test_b.py", tag=it["alias"])
+        self.assertEqual(self.tcli("select", "--repo", "app", "--item", it["id"])["command"],
+                         "mvn test -Dtest=test_a,test_b")
+        self.fails("test", "select", "--repo", "web", "--item", it["id"], code=2, error="usage")
+
+    def test_diff_maps_changes_and_reports_unmapped(self):
+        self.write("src/cart.py", "x = 1\n")
+        self.write("src/util.py", "y = 1\n")
+        self.write_test("tests/test_cart.py")
+        self.write_test("tests/test_pay.py")
+        self.commit("base")
+        self.git("branch", "base")
+        self.write("src/cart.py", "x = 2\n")       # mapped to tests/test_cart.py
+        self.write("src/util.py", "y = 2\n")       # no test: unmapped
+        self.write_test("tests/test_pay.py", value="1")  # a changed test runs itself
+        self.write("README.md", "docs\n")          # ignored
+        sel = self.tcli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual(sel["mode"], "diff")
+        self.assertEqual(sel["files"], ["tests/test_cart.py", "tests/test_pay.py"])
+        self.assertEqual(sel["reasons"]["tests/test_cart.py"], ["maps from src/cart.py"])
+        self.assertEqual(sel["unmapped"], ["src/util.py"])
+
+    def test_diff_uses_item_scopes_and_full_triggers(self):
+        self.write("src/pay/gateway.py", "a = 1\n")
+        self.write_test("tests/test_misc.py")
+        self.commit("base")
+        self.git("branch", "base")
+        it = self.item(scopes=["app:src/pay/**"])
+        self.write_test("tests/test_checkout.py", tag=f"[{it['alias']}]")
+        self.commit("tests")
+        self.write("src/pay/gateway.py", "a = 2\n")
+        sel = self.tcli("select", "--repo", "app", "--diff", "base")
+        self.assertIn("tests/test_checkout.py", sel["files"])
+        self.assertEqual(sel["items"], [it["alias"]])
+        self.assertEqual(sel["unmapped"], [])
+        self.write("requirements.txt", "x\n")
+        full = self.tcli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual((full["mode"], full["full_reason"]), ("full", ["requirements.txt"]))
+        self.assertIn("discover", full["command"])
+
+    def test_diff_with_nothing_mapped_fails(self):
+        self.commit_empty_base()
+        self.write("src/lonely.py", "z = 1\n")
+        err = self.fails("test", "select", "--repo", "app", "--diff", "base", error="empty_selection")
+        self.assertEqual(err["unmapped"], ["src/lonely.py"])
+
+    def commit_empty_base(self):
+        self.write(".gitkeep", "")
+        self.commit("base")
+        self.git("branch", "base")
+
+
+class RunAndStatusTests(TestsTestCase):
+    def test_feature_is_done_when_its_tests_and_criteria_pass(self):
+        it = self.item(acceptance=["browse courses", {"id": "AC2", "text": "buy one"}])
+        self.write_test("tests/test_browse.py", tag=f"[{it['alias']}.AC1]")
+        st = self.tcli("status", it["alias"], "--repo", "app")
+        self.assertFalse(st["done"])
+        self.assertIn(f"acceptance criterion AC2 has no test naming {it['alias']}.AC2", st["missing"])
+        self.assertIn("no recorded run of this item's tests", st["missing"])
+        self.write_test("tests/test_buy.py", name="buy", tag=f"[{it['alias']}.AC2]")
+        out = self.tcli("run", "--repo", "app", "--item", it["alias"], "--trigger", "dev", "--by", "agent",
+                        "--transcript", "session-1")
+        self.assertEqual((out["outcome"], out["counts"], out["met_expectation"]), ("passed", {"total": 2}, True))
+        self.assertTrue(out["alias"].startswith("TR-"))
+        rec = self.data_cli("get", out["id"])
+        self.assertEqual(rec["data"]["transcript"], "session-1")
+        self.assertEqual(rec["data"]["files"], ["tests/test_browse.py", "tests/test_buy.py"])
+        self.assertEqual(len(rec["data"]["commit"] or ""), 0 if rec["data"]["commit"] is None else 40)
+        self.assertIn("verifies", json.dumps(rec["links"]))
+        log = (self.repo / "local" / "requirements" / "test-runs")
+        self.assertTrue(any(log.glob("*.log")))
+        st = self.tcli("status", it["alias"], "--repo", "app")
+        self.assertEqual(st["missing"], [], st)
+        self.assertTrue(st["done"])
+        self.assertEqual(st["criteria"], {"AC1": True, "AC2": True})
+
+    def test_failing_and_zero_test_runs_are_not_done(self):
+        it = self.item()
+        self.write_test("tests/test_x.py", tag=it["alias"], value="False")
+        code, env = self.run_cli("test", "run", "--repo", "app", "--item", it["alias"])
+        self.assertEqual(code, 0, env)
+        self.assertEqual(env["data"]["outcome"], "failed")
+        self.assertTrue(env["warnings"])
+        self.assertIn("did not pass (failed)", " ".join(self.tcli("status", it["alias"])["missing"]))
+        self.write_config(count=r"^NEVER (?P<total>\d+)")
+        self.write_test("tests/test_x.py", tag=it["alias"])
+        out = self.tcli("run", "--repo", "app", "--item", it["alias"])
+        self.assertEqual(out["outcome"], "no_tests")
+
+    def test_bug_needs_red_then_green(self):
+        bug = self.item(title="Cart total wrong", work_type="bug")
+        self.write_test("tests/test_total.py", tag=f"[{bug['alias']}] repro", value="False")
+        red = self.tcli("run", "--repo", "app", "--item", bug["alias"], "--expect", "fail")
+        self.assertTrue(red["met_expectation"])
+        st = self.tcli("status", bug["alias"])
+        self.assertFalse(st["red_then_green"])
+        self.assertIn("no recorded run of this item's tests", st["missing"])
+        self.write_test("tests/test_total.py", tag=f"[{bug['alias']}] repro")
+        self.tcli("run", "--repo", "app", "--item", bug["alias"])
+        st = self.tcli("status", bug["alias"])
+        self.assertTrue(st["red_then_green"])
+        self.assertTrue(st["done"], st)
+
+    def test_bug_without_red_run_is_not_done(self):
+        bug = self.item(title="Crash", work_type="bug")
+        self.write_test("tests/test_crash.py", tag=bug["alias"])
+        self.tcli("run", "--repo", "app", "--item", bug["alias"])
+        st = self.tcli("status", bug["alias"])
+        self.assertIn("bug: no recorded failing run of the reproduction test before the fix", st["missing"])
+
+    def test_full_run_needs_for_and_record_from_elsewhere(self):
+        it = self.item()
+        self.write_test("tests/test_a.py")
+        self.fails("test", "run", "--repo", "app", "--full", code=2, error="usage")
+        out = self.tcli("run", "--repo", "app", "--full", "--for", it["alias"], "--trigger", "merge")
+        self.assertEqual((out["mode"], out["outcome"]), ("full", "passed"))
+        rec = self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "e2e on staging",
+                        "--outcome", "passed", "--total", "12", "--env", "test v1.2", "--trigger", "release")
+        self.assertEqual(rec["counts"], {"total": 12})
+        self.assertEqual(len(self.tcli("status", it["alias"])["runs"]), 2)
+        self.fails("test", "record", "--repo", "app", "--for", it["alias"], "--command", "x",
+                   "--outcome", "maybe", code=2)
+
+
+class PolicyTests(TestsTestCase):
+    def test_full_suite_policy(self):
+        p = self.tcli("policy", "--repo", "app", "--trigger", "merge")
+        self.assertEqual((p["full_suite"], p["full_required"]), ("on_merge", True))
+        self.write_config(full_suite="manual")
+        self.assertFalse(self.tcli("policy", "--repo", "app", "--trigger", "merge")["full_required"])
+        self.write_config(full_suite="scheduled")
+        self.fails("test", "policy", "--repo", "app", error="invalid")
+        self.write_config(full_suite="scheduled", schedule="0 2 * * *")
+        p = self.tcli("policy", "--repo", "app", "--trigger", "schedule")
+        self.assertEqual((p["full_required"], p["schedule"]), (True, "0 2 * * *"))
+        self.write_config(full_suite="sometimes")
+        self.fails("test", "policy", "--repo", "app", error="invalid")
+
+
+if __name__ == "__main__":
+    unittest.main()
