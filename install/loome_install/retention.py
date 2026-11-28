@@ -122,6 +122,29 @@ def resolve(project: dict | None, override: dict | None, is_controlled: bool) ->
     return out
 
 
+def merge_overrides(layers: list[tuple[str, object]]) -> dict:
+    """Combine person and machine `retention` layers into one override: per kind, the lowest mode wins.
+
+    A layer must be an object of known kinds and modes those kinds allow; resolve() later ignores
+    any mode that would raise retention above what the project (or loome) set.
+    """
+    out: dict = {}
+    for label, layer in layers:
+        if layer is None:
+            continue
+        if not isinstance(layer, dict):
+            raise LoomeError(f"{label}: 'retention' must be an object")
+        for kind, mode in layer.items():
+            if kind not in KINDS:
+                raise LoomeError(f"{label}: retention kind {kind!r} is unknown (known: {', '.join(KINDS)})")
+            if mode not in KINDS[kind]["allowed"]:
+                raise LoomeError(f"{label}: retention {kind}: mode {mode!r} not allowed "
+                                 f"(allowed: {', '.join(KINDS[kind]['allowed'])})")
+            if kind not in out or RANK[mode] < RANK[out[kind]]:
+                out[kind] = mode
+    return out
+
+
 def hook_manager_files(repo: Path) -> list[str]:
     """Tracked pre-commit files of the repo's own hook manager.
 
@@ -135,6 +158,32 @@ def hook_manager_files(repo: Path) -> list[str]:
     cands = [d / "pre-commit"] + ([d.parent / "pre-commit"] if d.name == "_" else [])
     known = tracked(repo)
     return [str(c) for c in cands if str(c) in known]
+
+
+# Hook managers whose config loome cannot edit safely without a YAML parser: (file, manager, how to add).
+# loome only names them so the user can add the line by hand (it must never be committed).
+MANUAL_MANAGERS = (
+    ("lefthook.yml", "lefthook", "under `pre-commit: commands:` add `loome: {{run: {cmd}}}`"),
+    ("lefthook.yaml", "lefthook", "under `pre-commit: commands:` add `loome: {{run: {cmd}}}`"),
+    (".pre-commit-config.yaml", "pre-commit",
+     "add a `repo: local` hook with `entry: {cmd}`, `language: system`, `always_run: true`"),
+)
+
+
+def manual_hook_managers(repo: Path, doctor_cmd: str | None) -> list[str]:
+    """NOTE texts for tracked hook-manager configs loome does not merge into."""
+    if not doctor_cmd:
+        return []
+    known = tracked(repo)
+    return [f"{rel} is this repo's {name} config; loome's check is not merged into it. "
+            f"To run it while working, {how.format(cmd=doctor_cmd)} in your working tree and "
+            "do not commit that change"
+            for rel, name, how in MANUAL_MANAGERS if rel in known]
+
+
+def doctor_command(root: Path) -> str:
+    """The command a hook line runs: the doctor of an install (quiet, non-zero on a problem)."""
+    return f"python3 -B {shlex.quote(str(root / 'install' / 'loome.py'))} doctor --quiet"
 
 
 def fragments(kind: str, repo: Path) -> list[str]:
@@ -214,7 +263,8 @@ def apply(repo: Path, modes: dict, filter_cmd: str, doctor_cmd: str | None = Non
     refresh_stat(repo, hooks)
     if not doctor_cmd:
         hooks = []
-    return {"strip": excl, "filtered": [a.split()[0] for a in attrs], "ignore": ignore, "hook_lines": hooks}
+    return {"strip": excl, "filtered": [a.split()[0] for a in attrs], "ignore": ignore, "hook_lines": hooks,
+            "notes": manual_hook_managers(repo, doctor_cmd) if modes.get("hook-lines") == "strip" else []}
 
 
 def check(repo: Path, modes: dict, host_files=()) -> list[str]:

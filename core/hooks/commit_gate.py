@@ -13,7 +13,9 @@ For every repository a commit runs in:
    block, since the owner is ambiguous. No matching file: allowed, with a hint. Commits in the
    repository that holds the state root (and, for a repo install, its own repository) are not
    gate-checked, like the workspace's own commits before.
-2. Doc-size budgets (doc_size.py) on the Markdown files the commit takes: a BLOCK overrun blocks.
+2. Retention (loome_install.retention): in a clone loome restored, a
+   staged file whose retention mode is strip or ignore (such as a generated host file) blocks (exit 2).
+3. Doc-size budgets (doc_size.py) on the Markdown files the commit takes: a BLOCK overrun blocks.
    This is the commit-time check git's pre-commit hook gives a repo install; a user install has
    no git hook, so the agent-side check carries it.
 
@@ -241,6 +243,24 @@ def doc_size_block(target, args=()):
     return err.getvalue().strip() if status else ''
 
 
+def retention_block(target):
+    """The retention problems that should stop a commit in `target`, as text ('' when none or not managed).
+
+    Only "is staged/committed but its mode is ..." and "still contains loome content" items block;
+    a missing pointer is for doctor to report (fixable with `retention apply`). Any failure to run
+    the check allows the commit, like the other checks of this backstop.
+    """
+    try:
+        from loome_install import restore  # imported late: it loads the adapters
+        from loome_install.common import repo_root, user_scope
+        root = repo_root(target)
+        found = restore.retention_problems(INSTALL_ROOT, user_scope(), root)
+    except Exception:  # noqa: BLE001 - a broken check must not block every commit
+        return ''
+    blocking = [p for p in found or [] if ' is staged but its mode is ' in p or 'still contains loome content' in p]
+    return '\n'.join(blocking)
+
+
 def decide(command, cwd):
     """Return (exit_code, message)."""
     if 'commit' not in command:
@@ -257,6 +277,10 @@ def decide(command, cwd):
         if report:
             return 2, (f'commit-gate: {target}: {report}\n'
                        'Split the BLOCK files per the documentation guide, then retry.')
+        report = retention_block(target)
+        if report:
+            return 2, (f'commit-gate: {target}: retention check failed:\n{report}\n'
+                       'Unstage these files (git restore --staged <file>), then retry.')
         common = common_dir(target)
         if not common or common in exempt:
             continue

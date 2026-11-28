@@ -50,6 +50,7 @@ from pathlib import Path
 
 from . import extensions, installer, mcp_config, permissions, pointers, posture, retention, secrets
 from .common import (
+    CONFIG_FILE,
     CONFIG_NAME,
     LEDGER_NAME,
     LOCAL_NAME,
@@ -297,6 +298,45 @@ def clone_policy(policy: dict, servers: dict) -> tuple[dict, list[str]]:
     return out, skipped
 
 
+def retention_override(source: Path, user: Scope, prof: dict | None = None) -> dict:
+    """Lower-only retention overrides: the person's environment profile, then the machine layer.
+
+    `prof` is the profile restore has just loaded; elsewhere it is read from the landed person
+    layer for the environment the last restore applied.
+    """
+    if prof is None:
+        env = extensions.environment(user.root).get("env")
+        landed = user.root / USER_NAME
+        prof = environment(source, env, landed if landed.is_dir() else None) if env else {}
+    machine = user.root / CONFIG_FILE
+    cfg = {}
+    if machine.is_file():
+        try:
+            cfg = json.loads(machine.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise LoomeError(f"{machine}: invalid JSON ({exc})") from None
+    layers = [("environment profile", prof.get("retention")),
+              (str(machine), cfg.get("retention") if isinstance(cfg, dict) else None)]
+    return retention.merge_overrides(layers)
+
+
+def managed_clone(user: Scope, root: Path) -> bool:
+    """Whether retention applies to this repo: a restored clone, or a repo whose own install
+    has had retention applied (a plain repo install writes no retention pointers)."""
+    if str(root) in _clones(user):
+        return True
+    return ((root / LOOME_DIRNAME / LEDGER_NAME).is_file()
+            and bool(retention.git(root, "config", "--get", "filter.loome.clean", check=False).strip()))
+
+
+def retention_problems(source: Path, user: Scope, root: Path) -> list[str] | None:
+    """`retention.check` for a managed repo with the layered modes; None when it is not managed."""
+    if not managed_clone(user, root):
+        return None
+    modes = retention.project_modes(root, retention_override(source, user))
+    return retention.check(root, modes, host_files=clone_host_files(source, user, root))
+
+
 def clone_host_files(source: Path, user: Scope, clone: Path) -> list[str]:
     """Every host file restore may generate in a clone (kept out of commits by retention)."""
     return sorted(set(pointers.connector_files(source, Scope("repo", clone, user.root)))
@@ -395,6 +435,7 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         off = {n for n, e in extensions.collect(layer, user.root).items()
                if e["kind"] == "connector" and not e["enabled"]}
         person_servers = {n: d for n, d in person_servers.items() if n not in off}
+    override = retention_override(source, user, prof)
     targets = []
     for clone in clones:
         root = repo_root(clone)
@@ -406,7 +447,7 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
                              "committed; --stub-connectors cannot replace them")
         project = mcp_config.load_file(root / LOOME_DIRNAME / CONFIG_NAME / "connectors.json",
                                        f"{root.name}/.loome/config/connectors.json")
-        retention.project_modes(root)  # validates the project's retention settings
+        retention.project_modes(root, override)  # validates the project's and overriding layers' settings
         # The project's permission rules (validated now, rendered clone-locally below).
         policy = permissions.config_policy(Scope("repo", root, root / LOOME_DIRNAME))
         targets.append((root, has_install, project, policy))
@@ -484,11 +525,14 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         # ask/deny rules of an untrusted clone simply wait for the user's trust.)
         for note in trust_clone(source, user, root, names) if names else []:
             print(f"NOTE    {note}", file=out)
-        modes = retention.project_modes(root)
+        modes = retention.project_modes(root, override)
         if not has_install:
             _remember(user, root)
         res = retention.apply(root, modes, retention.filter_command(user.root),
+                              retention.doctor_command(user.root),
                               host_files=clone_host_files(source, user, root))
+        for note in res["notes"]:
+            print(f"NOTE    {root}: {note}", file=out)
         print(f"clone {root}: connectors {', '.join(names) or 'none'}; permission rules {rules}; "
               f"retention strip {len(res['strip'])}, ignore {len(res['ignore'])}", file=out)
 

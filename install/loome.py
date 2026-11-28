@@ -104,6 +104,16 @@ def _launch_helper(argv: list[str]) -> int | None:
     return secrets.secret_headers(SOURCE_ROOT, bearer, headers)
 
 
+def _retention_problems() -> list[str]:
+    """Retention problems of the repo around the cwd, when loome manages it (see restore.managed_clone)."""
+    try:
+        root = repo_root(Path.cwd())
+    except LoomeError:
+        return []
+    found = restore.retention_problems(SOURCE_ROOT, user_scope(), root)
+    return [f"retention {root}: {p}" for p in found or []]
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     helper = _launch_helper(argv)
@@ -197,11 +207,14 @@ def main(argv: list[str] | None = None) -> int:
             return stub_mcp.serve(args.name, args.fixture, args.log)
         if args.command == "retention":
             root = repo_root(args.repo)
-            modes = retention.project_modes(root)
+            override = restore.retention_override(SOURCE_ROOT, user_scope())
+            modes = retention.project_modes(root, override)
             host_files = restore.clone_host_files(SOURCE_ROOT, user_scope(), root)
             if args.action == "apply":
                 res = retention.apply(root, modes, retention.filter_command(SOURCE_ROOT),
-                                      host_files=host_files)
+                                      retention.doctor_command(SOURCE_ROOT), host_files=host_files)
+                for note in res["notes"]:
+                    print(f"NOTE    {root}: {note}", file=out)
                 print(f"retention applied: strip {len(res['strip'])}, ignore {len(res['ignore'])}",
                       file=out)
                 return 0
@@ -215,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{root}\t({origin}; {scope.kind} install)", file=out)
             return 0
         problems, warnings = doctor.diagnose(scope)
+        problems += _retention_problems()
         err = sys.stderr if args.quiet else out
         if not args.quiet:
             print(f"loome doctor: {scope.label()}", file=out)

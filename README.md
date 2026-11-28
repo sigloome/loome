@@ -53,7 +53,7 @@ python3 ~/.loome/install/loome.py doctor
 
 - 迁移命令（布局变更，执行前备份并经人工批准）未实现。
 - 尚无 `loome` 命令行入口，暂用 `python3 install/loome.py`。
-- restore does not yet apply the hook-manager doctor line from the retention design. Per-host limits for user skills are the extension manifest's `hosts` (see install/README.md, "User extensions").
+- The hook-manager doctor line is merged for husky only; lefthook and pre-commit configs get a NOTE to add the line by hand. Per-host limits for user skills are the extension manifest's `hosts` (see install/README.md, "User extensions").
 - 除 Claude Code、Codex、git 外的宿主适配器未写。
 
 决定记录见 [docs/decisions.md](docs/decisions.md)。

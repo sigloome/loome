@@ -23,7 +23,7 @@ import json
 import os
 from pathlib import Path
 
-from . import doctor, ledger, permissions, pointers, retention
+from . import doctor, ledger, permissions, pointers, restore, retention
 from .common import (
     CONFIG_NAME,
     LEDGER_NAME,
@@ -118,6 +118,7 @@ def collect(clones: list[Path]) -> dict:
     doc = {"loome": None, "install": _install(user, pairs),
            "host_files": _host_files(user, found, pairs), "repos": []}
     doc["loome"] = doc["install"]["source"]
+    override = restore.retention_override(user.root, user)
     for clone in clones:
         root = repo_root(clone)
         cpairs = _placeholders(user, root)
@@ -125,7 +126,7 @@ def collect(clones: list[Path]) -> dict:
         entry = {"path": str(root),
                  "head": head.stdout.strip() if head.returncode == 0 else None,
                  "project_config_sha256": _tree_digest(root / LOOME_DIRNAME / CONFIG_NAME),
-                 "retention": retention.project_modes(root)}
+                 "retention": retention.project_modes(root, override)}
         records = pointers.connector_records(Scope("repo", root, user.root), [user.root])
         # The project's permission rules restore rendered into clone-local files.
         records += pointers.clone_permissions(user.root, pointers.clone_scope(user, root),
