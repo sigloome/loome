@@ -4,7 +4,7 @@
 
 核心原则见 [docs/principles.md](docs/principles.md)：随处运行、配置一次；能做的自己做完，只有需要人决定时才找人。
 
-状态：已有源码分组、`install`/`uninstall`/`doctor`（用户级和仓库级两种安装范围）、Claude Code 与 Codex 两个宿主适配器（skill、hook、Codex 的 MCP 服务与放行规则）和一个占位 skill（`loome-doctor`）。
+状态：已有源码分组、`install`/`uninstall`/`doctor`（用户级和仓库级两种安装范围）、Claude Code 与 Codex 两个宿主适配器（skill、hook、Codex 的 MCP 服务与放行规则）和一个占位 skill（`loome-doctor`）。 Benchmark transcript collection: `core/bench/` (see [core/bench/README.md](core/bench/README.md)).
 
 ## 目录
 
