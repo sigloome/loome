@@ -2,6 +2,14 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (the user decides on replacing the workspace after seeing the benchmark result)
+
+- **When the benchmark is done, the user is told and shown the result.** The user then decides whether to replace the workspace folder with the harness right now. 〔Agent's reading: "the benchmark" is the A/B of loome against the current workspace recorded below.〕
+
+### 用户原话
+
+> And when it's done, tell me and show me the result of the benchmark. Then I'll decide if we shall replace the workspace folder with the harness right now.
+
 ## 2026-11-28 (A/B pass criteria and v1 scope: decided by the agent)
 
 The main session decided these three questions from the A/B design per the eval session's recommendations, under the "does the work; asks only for decisions" principle in [principles.md](principles.md). None conflicts with anything the user said. The user can overturn any of them. Details are in workspace `project/research/harness-skills-framework/eval-loop.md`, §11.
