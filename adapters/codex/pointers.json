@@ -28,12 +28,9 @@
       "dir_env": {"CODEX_HOME": ".codex"}
     },
     {
-      "kind": "managed-file",
+      "kind": "permissions-host",
       "file": ".codex/rules/loome.rules",
-      "dir_env": {"CODEX_HOME": ".codex"},
-      "lines": [
-        "prefix_rule(pattern=[\"python3\", \"{loome}/install/loome.py\", \"doctor\"], decision=\"allow\")"
-      ]
+      "dir_env": {"CODEX_HOME": ".codex"}
     }
   ]
 }

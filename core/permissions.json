@@ -1,0 +1,28 @@
+{
+  "description": "loome's default permission policy: local, non-destructive commands run without asking; pushes, hard resets and recursive deletes ask; force-pushes are refused. Format and layers: install/loome_install/permissions.py.",
+  "commands": {
+    "allow": [
+      ["python3", "{loome}/install/loome.py", "doctor"],
+      ["git", "add"], ["git", "apply"], ["git", "branch"], ["git", "bundle"],
+      ["git", "cat-file"], ["git", "check-ignore"], ["git", "checkout"], ["git", "commit"],
+      ["git", "commit-tree"], ["git", "diff"], ["git", "fetch"], ["git", "format-patch"],
+      ["git", "log"], ["git", "ls-files"], ["git", "ls-tree"], ["git", "merge"],
+      ["git", "merge-base"], ["git", "merge-tree"], ["git", "read-tree"], ["git", "rev-parse"],
+      ["git", "show"], ["git", "stash", "list"], ["git", "status"], ["git", "submodule", "status"],
+      ["git", "switch"], ["git", "worktree"], ["git", "write-tree"],
+      ["jq"], ["lsof"], ["ps"], ["pgrep"],
+      ["eslint"], ["prettier"], ["tsc"], ["vitest"], ["npx", "tsc", "--noEmit"],
+      ["gofmt", "-l"], ["go", "vet"],
+      ["python3", "-m", "unittest"],
+      ["adb", "devices"]
+    ],
+    "ask": [
+      ["git", "push"],
+      ["git", "reset", "--hard"],
+      ["rm", "-rf"], ["rm", "-fr"]
+    ],
+    "deny": [
+      ["git", "push", "--force"], ["git", "push", "-f"], ["git", "push", "--force-with-lease"]
+    ]
+  }
+}

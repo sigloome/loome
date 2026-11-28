@@ -84,6 +84,27 @@ def owns_mcp(entry: dict, ctx: dict) -> bool:
     return isinstance(helper, str) and (helper == base or helper.startswith(base + " "))
 
 
+# --- permissions ------------------------------------------------------------------
+# A command prefix becomes `Bash(<words>:*)`, which matches the command alone and
+# with any arguments (the same as `Bash(<words> *)`); a tool becomes
+# `mcp__<server>__<tool>`. Claude applies deny, then ask, then allow.
+
+
+def render_permissions(policy: dict, ctx: dict) -> dict:
+    """permissions.allow/ask/deny (and additionalDirectories) for settings.json."""
+    out = {}
+    for decision in ("allow", "ask", "deny"):
+        rules = ["Bash(" + " ".join(words) + ":*)" for words in policy["commands"][decision]]
+        rules += [f"mcp__{server}__{tool}" for server, tool in policy["tools"][decision]]
+        if rules:
+            out[decision] = rules
+    if ctx["kind"] == "user":
+        # The user install lives outside every project: without this, reading loome's
+        # own skills and docs under it asks for permission in each session.
+        out["additionalDirectories"] = [ctx["root"]]
+    return out
+
+
 # --- restore: project trust (machine layer) ------------------------------------
 
 

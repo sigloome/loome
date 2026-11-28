@@ -9,6 +9,7 @@ Put here:
 - `formats/`: host formats several tools share.
 - `hooks/`: the built-in agent hooks (commit check, delete guard, doc size), each declared once and registered by the host adapters. See [hooks/README.md](hooks/README.md).
 - `environments/`: environment profiles (local, cloud, bot, colleague) that `loome restore --env` reads.
+- `permissions.json`: loome's default permission policy (which commands run without asking, which ask, which are refused), rendered by each host adapter. It names commands, not agent hosts or services. See "Permission policy" in [install/README.md](../install/README.md).
 - `delivery-workflow/`: the generic delivery workflow (intake, iterations, tasks, phases and gates) behind the `triaging-intake`, `requirements-management` and `development-workflow` skills. See [delivery-workflow/README.md](delivery-workflow/README.md).
 
 Not here:

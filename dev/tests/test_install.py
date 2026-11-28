@@ -116,8 +116,9 @@ class UserInstallTests(LoomeTestCase):
             self.assertEqual(os.readlink(link), "../../.loome/core/skills/loome-doctor")
             self.assertTrue((link / "SKILL.md").is_file())
         settings = json.loads((self.home / ".claude/settings.json").read_text())
-        self.assertEqual(settings["permissions"]["allow"],
-                         ["Bash(python3 ~/.loome/install/loome.py doctor:*)"])
+        # The doctor rule comes first; the rest of loome's policy follows (test_permissions).
+        self.assertEqual(settings["permissions"]["allow"][0],
+                         "Bash(python3 ~/.loome/install/loome.py doctor:*)")
         self.assertTrue((root / "local").is_dir())
         # The installed copy checks itself from any directory.
         d = self.ok(self.loome("doctor", script=root / "install/loome.py"))
@@ -256,8 +257,9 @@ class RepoInstallTests(LoomeTestCase):
         self.assertEqual(os.readlink(self.repo / ".claude/skills/loome-doctor"),
                          "../../.loome/core/skills/loome-doctor")
         settings = json.loads((self.repo / ".claude/settings.json").read_text())
-        self.assertEqual(settings["permissions"]["allow"],
-                         ["Bash(python3 .loome/install/loome.py doctor:*)"])
+        # The doctor rule comes first; the rest of loome's policy follows (test_permissions).
+        self.assertEqual(settings["permissions"]["allow"][0],
+                         "Bash(python3 .loome/install/loome.py doctor:*)")
         self.assertEqual(self.git("config", "--get", "core.hooksPath").stdout.strip(),
                          ".loome/adapters/git/hooks")
         self.assertIn("# loome\n/.loome/local/\n", (self.repo / ".gitignore").read_text())

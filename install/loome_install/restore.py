@@ -44,7 +44,7 @@ import json
 import shutil
 from pathlib import Path
 
-from . import extensions, installer, mcp_config, pointers, retention, secrets
+from . import extensions, installer, mcp_config, permissions, pointers, retention, secrets
 from .common import (
     CONFIG_NAME,
     LEDGER_NAME,
@@ -102,6 +102,9 @@ def _record(user: Scope, env: str, prof: dict, person: Path | None) -> None:
     prev = extensions.environment(user.root)
     data = {"env": env, "extensions": {"person": (prof.get("extensions") or {}).get("person", True)
                                        is not False}}
+    if prof.get("permissions"):
+        # Read by the user install's permission rendering (permissions.environment_policy).
+        data["permissions"] = prof["permissions"]
     if person is not None or prev.get("person_dir"):
         data["person_dir"] = str(person) if person is not None else prev["person_dir"]
     (local / extensions.ENVIRONMENT_FILE).write_bytes(dump_json(data))
@@ -127,6 +130,8 @@ def environment(source: Path, name: str, person: Path | None) -> dict:
             if not isinstance(extra, dict):
                 raise LoomeError(f"{own}: must be an object")
             prof.update(extra)
+    if prof.get("permissions") is not None:
+        permissions.check(prof["permissions"], f"environment {name} permissions")
     enabled = prof.get("enabled")
     if enabled is not None and not (isinstance(enabled, list)
                                     and all(isinstance(n, str) for n in enabled)):

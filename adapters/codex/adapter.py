@@ -102,6 +102,25 @@ def owns_mcp(table: dict, ctx: dict) -> bool:
     return isinstance(helper, str) and (helper == base or helper.startswith(base + " "))
 
 
+# --- permissions ------------------------------------------------------------------
+# Command prefixes become Starlark prefix_rule()s in rules/loome.rules; Codex's
+# decisions are allow / prompt / forbidden, and the strictest matching rule wins.
+# Tool rules are not rendered: they name MCP tools, whose approval Codex keeps
+# per server, not in rules files.
+
+_CODEX_DECISION = {"allow": "allow", "ask": "prompt", "deny": "forbidden"}
+
+
+def render_permissions(policy: dict, ctx: dict) -> list[str]:
+    """The lines of rules/loome.rules (after the loome header)."""
+    lines = []
+    for decision in ("allow", "ask", "deny"):
+        for words in policy["commands"][decision]:
+            pattern = ", ".join(json.dumps(w) for w in words)
+            lines.append(f"prefix_rule(pattern=[{pattern}], decision=\"{_CODEX_DECISION[decision]}\")")
+    return lines
+
+
 # --- hook trust ---------------------------------------------------------------
 # Codex runs a hook only when the user's config.toml holds
 # [hooks.state."<hooks file>:<event label>:<group>:<handler>"] with a

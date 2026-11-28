@@ -1,0 +1,10 @@
+{
+  "description": "Read-only DingTalk CLI (dws) chat commands. Merged into loome's policy.",
+  "commands": {
+    "allow": [
+      ["dws", "chat", "--help"],
+      ["dws", "chat", "+recent-conversations"],
+      ["dws", "chat", "+chat-messages"]
+    ]
+  }
+}

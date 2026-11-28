@@ -34,6 +34,11 @@ Some declarations expand into those records instead of naming one directly:
                   the servers from the install's config/connectors.json
                   into tables (TOML) or members (a .json file) and
                   recognises its own
+  permissions-host
+                  where a host keeps permission rules; the adapter's
+                  render_permissions() turns the merged policy (see
+                  permissions.py) into json-list-items under "path" (a .json
+                  file) or the lines of one managed-file (any other file)
 
 Install removes the pointers it finds that are no longer desired and writes
 the missing ones; uninstall removes every pointer it finds.
@@ -48,7 +53,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from . import extensions, mcp_config
+from . import extensions, mcp_config, permissions
 from .common import (
     CONFIG_FILE,
     INSTALLED_GROUPS,
@@ -342,6 +347,8 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
                                             or host & set(h["user_hosts"])], scope))
         elif kind == "mcp-host":
             out.extend(_mcp_records(tree, spec, scope))
+        elif kind == "permissions-host":
+            out.extend(permission_records(tree, spec, scope))
         elif kind == "hook-trust":
             pass  # needs the hook records; computed below
         elif kind == "uses-format":
@@ -568,6 +575,51 @@ def _mcp_records(tree: Path, spec: dict, scope: Scope, servers: dict | None = No
             for name, table in sorted(tables.items())]
 
 
+def permission_records(tree: Path, spec: dict, scope: Scope, policy: dict | None = None) -> list[dict]:
+    """The host rules the adapter renders from a permission policy.
+
+    `policy` defaults to the merged policy tree has for scope (permissions.load).
+    """
+    policy = permissions.load(tree, scope) if policy is None else policy
+    mod = load_module(tree, spec)
+    if mod is None or not hasattr(mod, "render_permissions"):
+        raise LoomeError(f"{spec['declared_by']}: permissions-host needs a module with "
+                         "render_permissions()")
+    try:
+        rendered = mod.render_permissions(_expand_value(policy, scope),
+                                          adapter_context(scope, spec))
+    except ValueError as exc:
+        raise LoomeError(f"{spec['declared_by']}: {exc}") from exc
+    file = host_file(spec, scope)
+    if not file.endswith(".json"):
+        lines = [f"{spec.get('comment', '#')} {MANAGED_HEADER}", *rendered]
+        return [{"kind": "managed-file", "file": file, "content": "\n".join(lines) + "\n"}]
+    out, seen = [], set()
+    for list_key, values in rendered.items():
+        for value in values:
+            if (list_key, value) not in seen:
+                seen.add((list_key, value))
+                out.append({"kind": "json-list-item", "file": file,
+                            "path": [*spec["path"], list_key], "value": value})
+    return out
+
+
+def _permission_values(spec: dict, scope: Scope, trees: list[Path]) -> dict[tuple, set]:
+    """Every rule loome may have written for a permissions-host, by (file, path).
+
+    Rendered from the current policy plus every environment profile's rules, so
+    rules of an earlier environment are still recognised as loome's.
+    """
+    out: dict[tuple, set] = {}
+    tree = Path(spec.get("tree", trees[0]))
+    pol = permissions.merge(permissions.load(tree, scope), permissions.every_environment(tree))
+    for rec in permission_records(tree, spec, scope, pol):
+        if rec["kind"] == "json-list-item":
+            out.setdefault((rec["file"], tuple(rec["path"])), set()).add(
+                json.dumps(rec["value"], sort_keys=True))
+    return out
+
+
 def _managed_content(spec: dict, scope: Scope) -> str:
     comment = spec.get("comment", "#")
     lines = [f"{comment} {MANAGED_HEADER}"] + [_expand_value(x, scope) for x in spec["lines"]]
@@ -659,6 +711,9 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
                 by_command.add(loc)
             elif s.get("match", "value") != "value":
                 raise LoomeError(f"{s['declared_by']}: unknown match {s['match']!r}")
+        elif s.get("kind") == "permissions-host" and host_file(s, scope).endswith(".json"):
+            for loc, values in _permission_values(s, scope, trees).items():
+                json_values.setdefault(loc, set()).update(values)
         elif s.get("kind") == "hook-host":
             # Hook entries are recognised by command path, under every mapped event.
             for event in s["events"].values():
@@ -716,7 +771,9 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
                 add({"kind": "toml-table", "file": config,
                      "path": ["hooks", "state", state_key], "value": value})
 
-    for file in sorted({host_file(s, scope) for s in specs if s.get("kind") == "managed-file"}):
+    for file in sorted({host_file(s, scope) for s in specs if s.get("kind") == "managed-file"
+                        or (s.get("kind") == "permissions-host"
+                            and not host_file(s, scope).endswith(".json"))}):
         path = scope.host / file
         if path.is_file() and not path.is_symlink():
             text = path.read_text(encoding="utf-8")

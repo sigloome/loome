@@ -87,11 +87,22 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 | `hook-host`（`file`、`path`、`events`、`ref`，可选 `skip_hooks`） | 宿主适配器 | `events` 把通用事件映射到宿主事件名；宿主没有的事件不写；`skip_hooks` 列出的 hook `id` 不登记。`command` 里的 `{loome}` 换成该宿主 shell 里指向安装目录的写法（`ref`） |
 | `hook-trust` | 宿主适配器 | 宿主只运行信任过的 hook 时，适配器模块为 loome 自己的每个 hook 写信任记录（`toml-table`），序号按安装后的位置算 |
 | `mcp-host`（`file`、`table`、`ref`） | 宿主适配器 | 适配器模块的 `render_mcp()` 把 `config/connectors.json` 里的服务渲染成 `toml-table`（`.json` 文件为 `json-member`），`owns_mcp()` 只按启动命令认领。`file` 可以按范围写成 `{"user": …, "repo": …}` |
+| `permissions-host` (`file`, and `path` for a `.json` file) | host adapter | The module's `render_permissions(policy, ctx)` turns the merged permission policy (below) into host rules: for a `.json` file, a `json-list-item` per rule under `path` + `allow`/`ask`/`deny`/…; for any other file, the lines of one `managed-file`. Rules any environment profile could have added are recognised too, so switching environments removes them |
+
+**Permission policy.** Which commands and connector tools run without asking is a host-neutral policy (format and layers in `loome_install/permissions.py`). A command entry is a word prefix (`["git", "status"]` covers it with any arguments), and a tool entry is `[server, tool]`. Each layer adds rules, and the host's own order decides conflicts: deny, then ask, then allow.
+
+| Layer | Where |
+| --- | --- |
+| loome | `core/permissions.json`: local, non-destructive commands are allowed; `git push`, `git reset --hard` and `rm -rf` ask; force-pushes are denied. An adapter's own `permissions.json` adds rules for its tools (Claude's built-in read tools, the read-only `dws chat` commands). |
+| environment (user install only) | `permissions` in the profile the last `loome restore --env` applied (recorded in `local/environment.json`). `local` adds broad rules (interpreters, package managers, `curl`, `scp`); the other profiles add none. |
+| install config | `config/permissions.json` of the install. In a repo install this is the project layer, for example read tools of the project's connectors; in the user install it holds the person's additions. |
+
+Claude renders `Bash(<words>:*)` and `mcp__<server>__<tool>`. In a user install it also adds `additionalDirectories` with the install root, so reading loome's own files doesn't prompt. Codex renders `prefix_rule(...)` with the decisions allow, prompt and forbidden; tool rules have no Codex rules-file form and are skipped. Prefix rules only match the command's leading words, so a force flag placed after the remote (`git push origin main --force`) is not caught by the deny rule; it still asks, through the `git push` rule.
 
 其他字段：
 - `dir_env`：如 `{"CODEX_HOME": ".codex"}`，用户级安装时，若该环境变量有值，`.codex/` 下的路径改到它下面。值也可以是前缀表，如 Claude 的 `{"CLAUDE_CONFIG_DIR": {".claude": "", ".claude.json": ".claude.json"}}`。
 - `ref`：按范围给出宿主命令里指向安装目录的写法（如仓库级的 `$CLAUDE_PROJECT_DIR/.loome`），同时加入“指向安装目录”的识别。
-- 包的 `pointers.json` 顶层 `module`：适配器自带的 Python 模块（只用标准库，不 import 其他包），提供 `render_mcp(servers, ctx)`、`owns_mcp(table, ctx)`、hook 信任用的 `trust_config`、`trust_entry`、`parse_trust_key`，可选的 `doctor_warnings(ctx, is_ours)`，以及 restore 用的可选 `trust_project(clone, servers, ctx)`（在机器层信任一个 clone）。
+- 包的 `pointers.json` 顶层 `module`：适配器自带的 Python 模块（只用标准库，不 import 其他包），提供 `render_mcp(servers, ctx)`、`owns_mcp(table, ctx)`、`render_permissions(policy, ctx)`、hook 信任用的 `trust_config`、`trust_entry`、`parse_trust_key`，可选的 `doctor_warnings(ctx, is_ours)`，以及 restore 用的可选 `trust_project(clone, servers, ctx)`（在机器层信任一个 clone）。
 
 `value` 可以是字符串或 JSON 对象，`{loome}` 在其中任何字符串里展开。以后按配置生成的指针（如 `loome repos sync` 的 PreToolUse 钩子）也在“应有的一组”里算出：同一位置上按命令路径认出、但不在应有一组里的条目算过期，安装时删掉，doctor 报出，卸载全部删除。
 

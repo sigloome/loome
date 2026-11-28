@@ -1,0 +1,16 @@
+{
+  "description": "Read-only tools of the Claude desktop app's built-in servers (browser, desktop screenshots, session list). Merged into loome's policy; Codex does not render tool rules.",
+  "tools": {
+    "allow": [
+      ["claude-in-chrome", "find"], ["claude-in-chrome", "tabs_context_mcp"],
+      ["claude-in-chrome", "get_page_text"], ["claude-in-chrome", "read_network_requests"],
+      ["claude-in-chrome", "read_console_messages"],
+      ["Claude_Browser", "find"], ["Claude_Browser", "get_page_text"],
+      ["Claude_Browser", "read_network_requests"],
+      ["computer-use", "app_screenshot"], ["computer-use", "app_list_windows"],
+      ["computer-use", "app_zoom"], ["computer-use", "app_ax_find"],
+      ["ccd_session_mgmt", "list_sessions"], ["ccd_session_mgmt", "get_session"],
+      ["ccd_session_mgmt", "list_events"], ["ccd_session_mgmt", "search_session_transcripts"]
+    ]
+  }
+}

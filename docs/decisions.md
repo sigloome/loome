@@ -2,6 +2,27 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (permission parity with the workspace: decided by the agent)
+
+The skill-system session asked for this after the A/B screen: arm B prompted 206 times for Bash to arm A's 139. The work was done under the "does the work; asks only for decisions" principle; the user can overturn any of it.
+
+- **Two causes, both fixed.**
+  - loome's allow-list held only `loome doctor`, while the workspace allows about 90 commands and read tools.
+  - loome lives in `~/.loome`, outside every project, so Claude asked before reading loome's own skills and docs. In the workspace those sit inside the project.
+- **A host-neutral permission policy, rendered by each adapter (`permissions-host`).** Commands are word prefixes, and tools are `[server, tool]`. Claude gets `Bash(<words>:*)` and `mcp__<server>__<tool>` rules in `settings.json`; Codex gets `prefix_rule`s in `rules/loome.rules`. Claude's user install also adds the install root to `additionalDirectories`.
+- **Where each workspace rule went** (rules taken from the workspace's `.claude/settings.json` and the owner's user `settings.json` on 2026-11-28; the coverage list is `dev/tests/fixtures/workspace-allow-20261128.json`):
+  - **`core/permissions.json`:** local, non-destructive commands. These are git's local and read commands, the linters and type checkers, `jq`, `ps` and `lsof`, `python3 -m unittest`, and `loome doctor`. They name commands, not agent hosts, so they fit in core.
+  - **The `local` environment profile:** broad rules, meaning any interpreter, package manager, `curl` or `scp`. A recorded decision says only an environment profile may loosen the security posture, and allowing `python3 *` is close to bypassing prompts. The `cloud`, `bot` and `colleague` profiles don't get them. Restore records the profile's rules; the user install renders them and removes them when the environment changes.
+  - **Adapters:** read-only tools of the Claude desktop app's built-in servers go in `adapters/claude-code/permissions.json`, and the read-only `dws chat` commands in `adapters/dingtalk/permissions.json`.
+  - **The project layer:** read tools of a project's own connectors (GitLab, TAPD, Figma, a device server) go in the project's `.loome/config/permissions.json`, rendered by a repo install. loome holds no project data.
+  - **Left out:**
+    - the owner's SSH host alias and `claude -p`, which are person-layer additions;
+    - one account-specific connector's tools, which belong to the machine layer.
+- **Kept from the workspace:** `git push`, `git reset --hard` and `rm -rf` ask. Force-pushes (`--force`, `-f`, `--force-with-lease`) are denied outright, following the rule never to force-push. Prefix rules don't catch a force flag placed after the remote; that push still asks through the `git push` rule.
+- **Not fixed by rules:**
+  - The screen's other large prompt groups are compound commands. Typical ones are `cd <dir>; …` and `L=…; python3 $L/…`. Claude asks for these whatever the allow-list says.
+  - The shell-commands rule already tells agents to use absolute paths and `git -C`. The next K=5 run shows how much is left.
+  - `git -C <path> <cmd>` is not covered, because prefix rules can't skip the path.
 ## 2026-11-28 (decision lookup over-reports: decided by the agent)
 
 The main session relayed the A/B screen's finding 2 (decision lookup over-reports, `decision-lookup-02`; workspace `local/research/harness-skills-framework/ab-screen-20261128-report.md`). The agent decided the fix; the user can overturn it.

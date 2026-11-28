@@ -7,5 +7,15 @@
   "enabled": null,
   "extensions": {
     "person": true
+  },
+  "permissions": {
+    "commands": {
+      "allow": [
+        ["python3"], ["node"], ["npm"], ["npx"], ["pnpm"], ["yarn"],
+        ["pip"], ["pip3"], ["java"], ["javac"], ["mvn"],
+        ["process-compose"], ["sips"], ["/usr/bin/sandbox-exec"],
+        ["curl"], ["scp"]
+      ]
+    }
   }
 }
