@@ -9,7 +9,9 @@ Counting rules (only counts and identifiers leave this module, never content):
                       message ends with a question mark in its tail.
   permission_prompts  event_msg types ending in "_approval_request" (exec,
                       apply_patch). No local rollout has one yet, so the
-                      format is unverified.
+                      format is unverified, and rollouts may not keep them:
+                      with no such event the count is None (unmeasured)
+                      unless every approval_policy is "never".
   user_interrupts     event_msg turn_aborted with reason "interrupted".
 """
 
@@ -191,5 +193,10 @@ def count(path: Path) -> dict:
     m["approval_policy"] = sorted(policies)
     # An approval request is shown to the user whatever they answer; the
     # answer is not in the rollout, so it is not split into approved/denied.
-    m["permission_prompts"] = m["permission_requests"]
+    # Rollouts may not persist approval requests at all, so zero is only
+    # trusted when the policy never asks; otherwise it is unmeasured (None).
+    if m["permission_requests"] or (policies and policies <= {"never"}):
+        m["permission_prompts"] = m["permission_requests"]
+    else:
+        m["permission_prompts"] = None
     return m

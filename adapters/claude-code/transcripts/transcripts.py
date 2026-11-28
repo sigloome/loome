@@ -17,7 +17,8 @@ Counting rules (only counts and identifiers leave this module, never content):
                          excluded: they are question rounds.
   user_interrupts        the user stopped a turn ("[Request interrupted by user").
 Permission prompts are counted in subagent transcripts too, since they reach
-the same person; question rounds and human messages come from the main one.
+the same person; question rounds, human messages and tokens come from the
+main one (subagent tokens are not totalled yet).
 """
 
 from __future__ import annotations
@@ -72,10 +73,26 @@ def detect(path: Path) -> bool:
 
 
 def companions(path: Path) -> list[tuple[Path, str]]:
-    """Subagent transcripts, as (source, path relative to the transcript's folder)."""
+    """Files in the session's folder (subagent transcripts and their .meta.json,
+    saved tool results, ...), as (source, path relative to the transcript's folder).
+    Symlinks are skipped so nothing outside the folder is copied."""
     sid = path.stem
-    sub = path.parent / sid / "subagents"
-    return [(p, f"{sid}/subagents/{p.name}") for p in sorted(sub.glob("*.jsonl")) if p.is_file()]
+    folder = path.parent / sid
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    out = []
+    for p in sorted(folder.rglob("*")):
+        rel = p.relative_to(folder)
+        # rglob does not descend into symlinked folders; skip symlinked files too.
+        if p.is_symlink() or not p.is_file() or any(part.startswith(".") for part in rel.parts):
+            continue
+        out.append((p, f"{sid}/{rel.as_posix()}"))
+    return out
+
+
+def subagent_transcripts(path: Path) -> list[Path]:
+    sub = path.parent / path.stem / "subagents"
+    return [p for p in sorted(sub.glob("*.jsonl")) if p.is_file() and not p.is_symlink()]
 
 
 def _text(content) -> str:
@@ -215,9 +232,9 @@ def count(path: Path) -> dict:
             "input_includes_cache": False,
         }
     _permission_counts(path, m)
-    subs = companions(path)
+    subs = subagent_transcripts(path)
     m["subagent_files"] = len(subs)
-    for sub, _ in subs:
+    for sub in subs:
         _permission_counts(sub, m)
     m["permission_prompts"] = (m["permission_approved"] + m["permission_denied"]
                                + m["permission_unattended"])

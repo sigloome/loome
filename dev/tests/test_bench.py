@@ -6,8 +6,11 @@ and Codex rollouts, written into a fake CLAUDE_CONFIG_DIR and CODEX_HOME.
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import tarfile
+from unittest import mock
 from pathlib import Path
 
 from test_install import LoomeTestCase
@@ -289,3 +292,94 @@ class ExportTests(BenchTestCase):
         proc, out = self.bench("export", "--out", str(self.tmp / "x.tar.gz"), "--task", "none")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(out["error"]["code"], "empty")
+
+
+class ReviewFixTests(BenchTestCase):
+    def test_subagent_unattended_denial_and_companion_files(self):
+        folder = self.claude_path.parent / CLAUDE_SID
+        jsonl(folder / "subagents" / "agent-a2.jsonl", [
+            c_assistant([tool("s2", "Write", file_path="c")], "sm2", isSidechain=True),
+            c_result("s2", "Claude requested permissions to write to c", is_error=True,
+                     decision={"decision": "reject", "source": "config"}),
+        ])
+        (folder / "subagents" / "agent-a2.meta.json").write_text("{}")
+        (folder / "tool-results").mkdir()
+        (folder / "tool-results" / "toolu_1.txt").write_text("big output")
+        outside = self.tmp / "secret.txt"
+        outside.write_text("not for graders")
+        os.symlink(outside, folder / "tool-results" / "link.txt")
+        proc, out = self.collect(CLAUDE_SID)
+        self.ok(proc)
+        self.assertEqual(out["data"]["permission_prompts"], 5)
+        rec = json.loads((self.state / "bench" / "runs" / f"claude-code-{CLAUDE_SID}" / "run.json").read_text())
+        paths = {f["path"] for f in rec["files"]}
+        self.assertIn(f"transcript/{CLAUDE_SID}/tool-results/toolu_1.txt", paths)
+        self.assertIn(f"transcript/{CLAUDE_SID}/subagents/agent-a2.meta.json", paths)
+        self.assertNotIn(f"transcript/{CLAUDE_SID}/tool-results/link.txt", paths)
+        self.assertEqual(rec["metrics"]["permission_unattended"], 2)
+
+    def test_codex_prompts_unmeasured_unless_policy_never(self):
+        recs = [r for r in codex_records() if "approval_request" not in json.dumps(r)]
+        path = jsonl(self.codex_path, recs)
+        proc, out = self.bench("metrics", "--transcript", str(path))
+        self.ok(proc)
+        self.assertIsNone(out["data"]["metrics"]["permission_prompts"])
+        self.assertIsNone(out["data"]["metrics"]["interruptions"])
+        never = [{"type": "turn_context", "payload": {"model": "gpt-test", "approval_policy": "never"}}
+                 if r.get("type") == "turn_context" else r for r in recs]
+        jsonl(path, never)
+        proc, out = self.bench("metrics", "--transcript", str(path))
+        self.assertEqual(out["data"]["metrics"]["permission_prompts"], 0)
+        self.assertEqual(out["data"]["metrics"]["interruptions"], 1)
+
+    def test_export_ignores_tampered_run_json(self):
+        self.ok(self.collect(CLAUDE_SID)[0])
+        runs = self.state / "bench" / "runs"
+        rec_path = runs / f"claude-code-{CLAUDE_SID}" / "run.json"
+        rec = json.loads(rec_path.read_text())
+        rec["files"].append({"path": "../../../secret.txt", "sha256": "x", "bytes": 1})
+        rec_path.write_text(json.dumps(rec))
+        bogus = runs / "bogus"
+        bogus.mkdir()
+        (bogus / "run.json").write_text(json.dumps({"run_id": "../../etc", "files": []}))
+        dest = self.tmp / "out.tar.gz"
+        proc, out = self.bench("export", "--out", str(dest))
+        self.ok(proc)
+        self.assertEqual(out["data"]["runs"], 1)
+        self.assertTrue(any("unsafe" in w for w in out["warnings"]))
+        with tarfile.open(dest) as tar:
+            names = tar.getnames()
+            self.assertFalse([n for n in names if ".." in n])
+            self.assertEqual({m.uname for m in tar.getmembers()}, {""})
+            manifest = json.loads(tar.extractfile("manifest.jsonl").read().decode().splitlines()[0])
+        self.assertNotIn("source", manifest)
+
+    def test_relative_state_root_resolves_against_install_host(self):
+        self.ok(self.install_user())
+        env = dict(self.env, LOOME_STATE_ROOT="bench-state")
+        installed = self.home / ".loome" / "core" / "bench" / "loome_bench.py"
+        proc = self.loome("collect", "--session", CLAUDE_SID, "--arm", "a", "--task", "t",
+                          "--fingerprint", "f", script=installed, env=env)
+        self.ok(proc)
+        self.assertTrue((self.home / "bench-state" / "bench" / "runs" / f"claude-code-{CLAUDE_SID}").is_dir())
+
+    def test_failed_refresh_keeps_previous_copy(self):
+        spec = importlib.util.spec_from_file_location("lb", self.source / "core" / "bench" / "loome_bench.py")
+        lb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lb)
+        args = ["collect", "--session", CLAUDE_SID, "--arm", "a", "--task", "t", "--fingerprint", "f"]
+        with mock.patch.dict(os.environ, {**self.env, "LOOME_STATE_ROOT": str(self.state)}, clear=True):
+            with mock.patch("sys.stdout"):
+                self.assertEqual(lb.main(args), 0)
+            with open(self.claude_path, "a") as fh:
+                fh.write(json.dumps(c_user("more", origin={"kind": "human"})) + "\n")
+            real = Path.rename
+            def flaky(src, dst):
+                if Path(src).name.startswith(".claude-code-") and not Path(src).name.startswith(".claude-code-" + CLAUDE_SID + ".old"):
+                    raise OSError("disk full")
+                return real(src, dst)
+            with mock.patch.object(Path, "rename", flaky), mock.patch("sys.stdout"):
+                self.assertEqual(lb.main(args), 1)
+        run_dir = self.state / "bench" / "runs" / f"claude-code-{CLAUDE_SID}"
+        rec = json.loads((run_dir / "run.json").read_text())
+        self.assertEqual(rec["metrics"]["human_messages"], 2)

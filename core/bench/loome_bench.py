@@ -100,17 +100,17 @@ def resolve_transcript(args) -> tuple[str, object, Path]:
 def bench_dir() -> Path:
     sys.path.insert(0, str(LOOME_ROOT / "install"))
     from loome_install.common import LoomeError, active_scope, resolve_state_root  # noqa: E402
-    if os.environ.get("LOOME_STATE_ROOT"):
-        # Same precedence as resolve_state_root, without needing an install.
-        return Path(os.environ["LOOME_STATE_ROOT"]).expanduser().resolve() / "bench"
     scope = active_scope(Path.cwd())
     if scope is None:
+        if os.environ.get("LOOME_STATE_ROOT"):
+            # No install to resolve a relative value against: use the current directory.
+            return Path(os.environ["LOOME_STATE_ROOT"]).expanduser().resolve() / "bench"
         raise BenchError("no_install", "no loome install found here; install loome or set LOOME_STATE_ROOT")
     try:
         root, _ = resolve_state_root(scope)
     except LoomeError as exc:
         raise BenchError("config", str(exc)) from exc
-    return root / "bench"
+    return root.resolve() / "bench"
 
 
 def runs_dir() -> Path:
@@ -137,9 +137,19 @@ def check_id(value: str, what: str) -> str:
     return value
 
 
-def interruptions(metrics: dict) -> int:
+def interruptions(metrics: dict) -> int | None:
     # eval-loop §11.3: interruptions per task = question rounds + permission prompts.
-    return int(metrics.get("question_rounds") or 0) + int(metrics.get("permission_prompts") or 0)
+    # A host that cannot measure prompts reports None; so does the total, so an
+    # unmeasured arm never looks like one that was never interrupted.
+    if metrics.get("permission_prompts") is None:
+        return None
+    return int(metrics.get("question_rounds") or 0) + int(metrics["permission_prompts"])
+
+
+def safe_rel(path: str) -> bool:
+    """A relative path made of ID-like parts: no '..', not absolute."""
+    parts = path.split("/")
+    return bool(parts) and all(ID.match(p) for p in parts)
 
 
 def measure(mod, path: Path) -> dict:
@@ -160,8 +170,15 @@ def all_runs() -> list[dict]:
     base = runs_dir()
     if not base.is_dir():
         return []
-    runs = [read_run(d) for d in sorted(base.iterdir()) if d.is_dir() and not d.name.startswith(".")]
-    return [r for r in runs if r]
+    runs = []
+    for d in sorted(base.iterdir()):
+        if d.name.startswith(".") or d.is_symlink() or not d.is_dir():
+            continue
+        rec = read_run(d)
+        # The folder name is the run id; a run.json that disagrees is not trusted.
+        if rec and rec.get("run_id") == d.name:
+            runs.append(rec)
+    return runs
 
 
 def select(runs: list[dict], args) -> list[dict]:
@@ -209,12 +226,19 @@ def cmd_collect(args) -> tuple[dict, list[str]]:
     run_id = f"{host}-{session_id}"
     tags = {"arm": args.arm, "task": args.task, "trial": args.trial, "fingerprint": fingerprint}
 
-    files = [(path, path.name)] + list(mod.companions(path))
+    warnings = []
+    files = [(path, path.name)]
+    for src, rel in mod.companions(path):
+        if safe_rel(rel):
+            files.append((src, rel))
+        else:
+            warnings.append(f"skipped companion file with an unsafe name: {rel!r}")
+    if not safe_rel(path.name):
+        raise BenchError("unsafe_name", f"transcript file name {path.name!r} is not a safe name")
     listing = [{"path": f"transcript/{rel}", "sha256": sha256_file(src), "bytes": src.stat().st_size}
                for src, rel in files]
     base = runs_dir()
     final = base / run_id
-    warnings = []
     old = read_run(final) if final.exists() else None
     if final.exists() and old is None:
         raise BenchError("corrupt", f"{final} exists but has no readable run.json; move it aside first")
@@ -244,10 +268,15 @@ def cmd_collect(args) -> tuple[dict, list[str]]:
         (stage / "run.json").write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n",
                                         encoding="utf-8")
         if final.exists():
-            retired = base / f".{run_id}.old-{os.getpid()}"
+            retired = Path(tempfile.mkdtemp(prefix=f".{run_id}.old.", dir=base)) / "run"
             final.rename(retired)
-            stage.rename(final)
-            shutil.rmtree(retired, ignore_errors=True)
+            try:
+                stage.rename(final)
+            except BaseException:
+                retired.rename(final)  # put the previous copy back
+                retired.parent.rmdir()
+                raise
+            shutil.rmtree(retired.parent, ignore_errors=True)
         else:
             stage.rename(final)
     except BaseException:
@@ -274,26 +303,43 @@ def cmd_export(args) -> tuple[dict, list[str]]:
     warnings = []
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+
+    def add_bytes(tar, name, data):
+        info = tarfile.TarInfo(name)
+        info.size, info.mtime, info.mode = len(data), int(time.time()), 0o644
+        tar.addfile(info, io.BytesIO(data))
+
+    def anonymous(info):
+        # Graders need the files, not this machine's user names.
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        return info
+
     try:
         with tarfile.open(tmp, "w:gz") as tar:
-            manifest = io.BytesIO()
-            for r in runs:
-                manifest.write((json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8"))
-            data = manifest.getvalue()
-            info = tarfile.TarInfo("manifest.jsonl")
-            info.size, info.mtime = len(data), int(time.time())
-            tar.addfile(info, io.BytesIO(data))
-            for r in runs:
-                run_dir = base / r["run_id"]
-                tar.add(run_dir / "run.json", arcname=f"runs/{r['run_id']}/run.json")
+            # The local source path is left out: it only names this machine's layout.
+            shared = [{k: v for k, v in r.items() if k != "source"} for r in runs]
+            add_bytes(tar, "manifest.jsonl",
+                      b"".join((json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8") for r in shared))
+            for r in shared:
+                run_id = r["run_id"]
+                run_dir = base / run_id
+                add_bytes(tar, f"runs/{run_id}/run.json",
+                          (json.dumps(r, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
                 if args.metadata_only:
                     continue
                 for entry in r.get("files") or []:
-                    src = run_dir / entry["path"]
-                    if not src.is_file() or sha256_file(src) != entry["sha256"]:
-                        warnings.append(f"{r['run_id']}: {entry['path']} is missing or changed since collect")
-                    if src.is_file():
-                        tar.add(src, arcname=f"runs/{r['run_id']}/{entry['path']}")
+                    rel = entry.get("path") if isinstance(entry, dict) else None
+                    if not isinstance(rel, str) or not safe_rel(rel):
+                        warnings.append(f"{run_id}: skipped unsafe file entry {rel!r}")
+                        continue
+                    src = run_dir / rel
+                    if src.is_symlink() or not src.is_file():
+                        warnings.append(f"{run_id}: {rel} is missing or not a regular file")
+                        continue
+                    if sha256_file(src) != entry.get("sha256"):
+                        warnings.append(f"{run_id}: {rel} changed since collect")
+                    tar.add(src, arcname=f"runs/{run_id}/{rel}", recursive=False, filter=anonymous)
         os.replace(tmp, out)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -366,6 +412,9 @@ def main(argv=None) -> int:
         return EXIT_USAGE
     except BenchError as exc:
         emit({"schema": SCHEMA, "ok": False, "error": {"code": exc.code, "message": str(exc)}})
+        return EXIT_ERROR
+    except OSError as exc:
+        emit({"schema": SCHEMA, "ok": False, "error": {"code": "io", "message": str(exc)}})
         return EXIT_ERROR
     emit({"schema": SCHEMA, "ok": True, "data": data, "warnings": warnings})
     return EXIT_OK

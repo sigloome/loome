@@ -9,7 +9,7 @@ The eval session handed item 10 of the A/B v1 scope ("both arms' transcripts can
 - **Layout.** Tool-agnostic collection, tags and export live in `core/bench/` (`loome_bench.py`, standard library only). Each host's parsing is a `transcripts/` port in its adapter (`adapters/claude-code/transcripts/`, `adapters/codex/transcripts/`), loaded by path like the store adapter.
 - **Where runs go.** `<state root>/bench/runs/<host>-<session id>/`, holding the copied transcript and companion files plus `run.json`. The state root is the active install's, as for the data store.
 - **Tags.** Every run carries arm, task, trial and the harness fingerprint, which the runner passes in. One session is one run; re-tagging a collected session is refused.
-- **Counts.** `interruptions = question_rounds + permission_prompts`, as eval-loop §11.3 defines it. Unattended permission denials count as prompts, and so do prompts in Claude Code subagent transcripts. User interrupts and the text-question heuristic are reported separately.
+- **Counts.** `interruptions = question_rounds + permission_prompts`, as eval-loop §11.3 defines it. Unattended permission denials count as prompts, and so do prompts in Claude Code subagent transcripts. User interrupts and the text-question heuristic are reported separately. A host that cannot measure prompts reports them, and the total, as null rather than zero.
 - **Export.** A local `.tar.gz` with `manifest.jsonl` for graders. Transcripts are not redacted yet; that comes with the shared redactor.
 
 ## 2026-11-28 (the user decides on replacing the workspace after seeing the benchmark result)
