@@ -114,6 +114,21 @@ def owns_mcp(table: dict, ctx: dict) -> bool:
 # whose approval Codex keeps per server, not in rules files.
 
 _CODEX_DECISION = {"allow": "allow", "ask": "prompt", "deny": "forbidden"}
+# The store CLI's subcommands that only read or write loome's own records. Any
+# other (test run executes project commands; data merge/import read arbitrary
+# paths; --db/--config before the subcommand) is never a Codex allow, whichever
+# layer asks for it: a repo install's project layer is committed by the project.
+_STORE_COMMANDS = {("config",), ("tasks",), ("test", "status"), ("test", "policy"),
+                   ("data", "q"), ("data", "get"), ("data", "history"), ("data", "add"),
+                   ("data", "update"), ("data", "link"), ("data", "unlink"),
+                   ("intake", "list"), ("intake", "show"), ("intake", "add"), ("intake", "decide"),
+                   ("intake", "edit"), ("intake", "repro"), ("intake", "start"),
+                   ("intake", "apply-rules")}
+
+
+def _own_store_command(words: list[str], store: list[str]) -> bool:
+    rest = tuple(words[3:])
+    return words[:3] == store and any(rest[:len(c)] == c for c in _STORE_COMMANDS)
 
 
 def render_permissions(policy: dict, ctx: dict) -> list[str]:
@@ -123,7 +138,7 @@ def render_permissions(policy: dict, ctx: dict) -> list[str]:
     lines = []
     for decision in ("allow", "ask", "deny"):
         for words in policy["commands"][decision]:
-            if decision == "allow" and words[:2] != launcher and (words[:3] != store or len(words) < 4):
+            if decision == "allow" and words[:2] != launcher and not _own_store_command(words, store):
                 continue
             pattern = ", ".join(json.dumps(w) for w in words)
             lines.append(f"prefix_rule(pattern=[{pattern}], decision=\"{_CODEX_DECISION[decision]}\")")

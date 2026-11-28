@@ -205,7 +205,8 @@ def _parse_rule(rule: str) -> dict:
 
 def migrate_read(repo: str) -> dict:
     base = Path(repo)
-    out = {"rules": [], "servers": {}, "hooks": [], "notes": []}
+    # CLAUDE.md: the instructions file this host reads when there is no AGENTS.md.
+    out = {"rules": [], "servers": {}, "hooks": [], "notes": [], "instructions": ["CLAUDE.md"]}
     for rel, layer in _SETTINGS:
         path = base / rel
         if not path.is_file():
