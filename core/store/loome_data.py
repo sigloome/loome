@@ -7,7 +7,7 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 conflict (stale rev or open merge conflict
 merge-driver follows git: 0 merged cleanly, 1 conflicts left to resolve.
 
 Python standard library only. The storage backend is loaded from the adapter
-named by LOOME_STORE_ADAPTER (default: the first-version adapter, see README).
+named by LOOME_STORE_ADAPTER (default: the only installed store adapter).
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shlex
 import sys
 import uuid
 from pathlib import Path
@@ -27,7 +28,6 @@ sys.path.insert(0, str(HERE))
 import model  # noqa: E402
 import ops  # noqa: E402
 
-DEFAULT_ADAPTER = "sqlite"
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
 
 
@@ -35,8 +35,27 @@ class UsageError(Exception):
     pass
 
 
+class EnvelopeParser(argparse.ArgumentParser):
+    """Usage errors also come out as one JSON envelope on stdout."""
+
+    def error(self, message):
+        emit({"schema": 1, "ok": False, "error": {"code": "usage", "message": message}})
+        raise SystemExit(EXIT_USAGE)
+
+
+def store_adapters() -> list[str]:
+    root = LOOME_ROOT / "adapters"
+    return sorted(p.parent.parent.name for p in root.glob("*/store/backend.py"))
+
+
 def load_adapter():
-    name = os.environ.get("LOOME_STORE_ADAPTER", DEFAULT_ADAPTER)
+    name = os.environ.get("LOOME_STORE_ADAPTER")
+    if not name:
+        # With no explicit choice, use the one installed store adapter.
+        found = store_adapters()
+        if len(found) != 1:
+            raise UsageError(f"set LOOME_STORE_ADAPTER to one of: {', '.join(found) or '(none installed)'}")
+        name = found[0]
     if not name.replace("-", "").replace("_", "").isalnum():
         raise UsageError(f"bad adapter name {name!r}")
     path = LOOME_ROOT / "adapters" / name / "store" / "backend.py"
@@ -104,7 +123,7 @@ def select_fields(obj, fields):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="loome data", description="Query and write loome project data.")
+    p = EnvelopeParser(prog="loome data", description="Query and write loome project data.")
     p.add_argument("--db", help="database path (default: <state root>/data/loome.db)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -169,6 +188,11 @@ def build_parser() -> argparse.ArgumentParser:
     md.add_argument("ours")
     md.add_argument("theirs")
 
+    sm = sub.add_parser("setup-merge", help="register the git merge driver in this clone only")
+    sm.add_argument("--repo", default=".", help="work tree (default: current directory)")
+    sm.add_argument("--pattern", action="append", help="file pattern (default: *.loome.db, *.loome.jsonl)")
+    sm.add_argument("--remove", action="store_true", help="remove the registration")
+
     sub.add_parser("conflicts", help="list unresolved merge conflicts")
 
     r = sub.add_parser("resolve", help="settle a merge conflict")
@@ -182,27 +206,98 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+DB_MAGIC = b"SQLite format 3\x00"
+
+
+def is_database(path: Path) -> bool:
+    """git hands drivers temporary files without the original name, so sniff the content."""
+    with open(path, "rb") as fh:
+        return fh.read(len(DB_MAGIC)) == DB_MAGIC
+
+
+def load_export(adapter, path: Path):
+    mem = adapter.open_memory()
+    with open(path, encoding="utf-8") as fh:
+        with mem.tx():
+            ops.load_lines(mem, fh)
+    return mem
+
+
 def open_source(adapter, source: str):
     path = Path(source).expanduser()
     if not path.is_file():
         raise UsageError(f"merge source not found: {source}")
-    if path.suffix == ".jsonl":
-        mem = adapter.open_memory()
-        with open(path, encoding="utf-8") as fh:
-            with mem.tx():
-                ops.load_lines(mem, fh)
-        return mem
-    return adapter.open_store(path, readonly=True)
+    if is_database(path):
+        return adapter.open_store(path, readonly=True)
+    return load_export(adapter, path)
+
+
+def load_git():
+    path = LOOME_ROOT / "adapters" / "git" / "store_merge.py"
+    spec = importlib.util.spec_from_file_location("loome_git_store_merge", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def write_report(db, report: dict, target: Path, source: str, mode: str) -> Path | None:
+    """Every merge leaves a report for the user to review: summary plus both sides of each conflict."""
+    in_driver = mode == "git-driver"
+    try:
+        directory = load_git().report_dir(target, in_driver)
+    except Exception:  # noqa: BLE001 - no git available: keep the report next to the target
+        directory = target.parent / "merge-reports"
+    conflicts = []
+    for c in ops.conflict_details(db):
+        if c["id"] not in report["conflicts"]:
+            continue
+        conflicts.append({"id": c["id"], "alias": c["alias"],
+                          "ours": {k: c["ours"][k] for k in ("rev", "hash", "device", "at", "data")},
+                          "theirs": {k: c["theirs"][k] for k in ("rev", "hash", "device", "at", "data")}})
+    body = {"schema": 1, "at": model.now(), "mode": mode, "target": str(target), "source": source,
+            "summary": {k: report[k] if isinstance(report[k], int) else len(report[k])
+                        for k in ("added", "fast_forwarded", "unchanged", "conflicts",
+                                  "skipped_private", "versions", "link_events", "open_conflicts")},
+            "conflicts": conflicts}
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = body["at"].replace(":", "").replace("-", "").replace(".", "")
+    path = directory / f"merge-{stamp}-{uuid.uuid4().hex[:6]}.json"
+    path.write_text(json.dumps(body, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def summary_line(report: dict, path) -> str:
+    s = (f"loome data merge: {len(report['added'])} added, {len(report['fast_forwarded'])} fast-forwarded, "
+         f"{len(report['conflicts'])} conflict(s); report: {path}")
+    return s
 
 
 def run(args, adapter) -> tuple[object, list[str], int]:
     warnings: list[str] = []
     if args.cmd == "merge-driver":
-        dst = adapter.open_store(Path(args.ours))
-        src = adapter.open_store(Path(args.theirs), readonly=True)
+        ours, theirs = Path(args.ours), Path(args.theirs)
+        db_mode = is_database(ours)
+        if db_mode != is_database(theirs):
+            raise UsageError("merge-driver: one side is a database and the other an export")
+        dst = adapter.open_store(ours) if db_mode else load_export(adapter, ours)
+        src = open_source(adapter, str(theirs))
         with dst.tx():
             report = ops.merge(dst, src, include_private=True)
+        if not db_mode:
+            lines = [json.dumps(x, ensure_ascii=False, sort_keys=True)
+                     for x in ops.export_lines(dst, include_private=True)]
+            ours.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        report["report"] = str(write_report(dst, report, Path.cwd(), "git merge", "git-driver"))
+        sys.stderr.write(summary_line(report, report["report"]) + "\n")
+        for c in report["conflicts"]:
+            sys.stderr.write(f"  conflict: {c} (run `loome data conflicts`, then `resolve`)\n")
         return report, warnings, EXIT_ERROR if report["open_conflicts"] else EXIT_OK
+
+    if args.cmd == "setup-merge":
+        driver = (f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} "
+                  "merge-driver %O %A %B")
+        out = load_git().setup(Path(args.repo).expanduser().resolve(), driver, args.pattern, args.remove)
+        return out, warnings, EXIT_OK
 
     db_path = Path(args.db).expanduser() if args.db else default_db_path()
     if args.cmd == "init":
@@ -236,6 +331,8 @@ def run(args, adapter) -> tuple[object, list[str], int]:
             if out["conflicts"]:
                 warnings.append(f"{len(out['conflicts'])} record(s) changed on both sides; "
                                 "see `conflicts`, settle with `resolve`")
+            if not dry:
+                out["report"] = str(write_report(db, out, db_path, args.source, "manual"))
         elif args.cmd == "conflicts":
             out = ops.conflict_details(db)
         elif args.cmd == "resolve":

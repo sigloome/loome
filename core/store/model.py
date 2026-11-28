@@ -81,17 +81,18 @@ def is_private(ident: str) -> bool:
     return kind_of(ident) in PRIVATE_KINDS
 
 
-def version_hash(ident: str, kind: str, parents: list[str], data: dict) -> str:
-    body = canonical({"id": ident, "kind": kind, "parents": sorted(parents), "data": data})
+def version_hash(ident: str, kind: str, parents: list[str], data: dict, rev: int) -> str:
+    # device and time stay out of the hash, so identical edits on two machines converge.
+    body = canonical({"id": ident, "kind": kind, "parents": sorted(parents), "data": data, "rev": rev})
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 def make_version(ident: str, kind: str, parents: list[str], parent_revs: list[int],
                  data: dict, device: str) -> dict:
     canonical(data)  # rejects NaN and non-JSON values early
-    return {"hash": version_hash(ident, kind, parents, data), "id": ident, "kind": kind,
-            "parents": sorted(parents), "rev": 1 + max(parent_revs, default=0),
-            "data": data, "device": device, "at": now()}
+    rev = 1 + max(parent_revs, default=0)
+    return {"hash": version_hash(ident, kind, parents, data, rev), "id": ident, "kind": kind,
+            "parents": sorted(parents), "rev": rev, "data": data, "device": device, "at": now()}
 
 
 def validate(kind: str, data: dict) -> dict:

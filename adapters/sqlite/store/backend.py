@@ -194,12 +194,25 @@ def _check(conn: sqlite3.Connection, path: str) -> None:
 def init(path: Path, device_id: str) -> Backend:
     """Create the database if missing; an existing one is opened unchanged."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fresh = not path.exists()
     conn = _connect(str(path))
     conn.execute("PRAGMA journal_mode=DELETE")
-    if fresh:
-        conn.executescript(_DDL)
-        conn.executemany("INSERT INTO meta VALUES (?,?)", [("schema", str(SCHEMA)), ("device", device_id)])
+    # Decide and create inside one exclusive transaction, so concurrent or
+    # interrupted inits leave either no schema or a complete one.
+    conn.execute("BEGIN EXCLUSIVE")
+    try:
+        has_meta = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+        if not has_meta:
+            if conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
+                raise StoreError("storage", f"{path} is a database that is not a loome data store")
+            for stmt in filter(str.strip, _DDL.split(";")):
+                conn.execute(stmt)
+            conn.executemany("INSERT INTO meta VALUES (?,?)",
+                             [("schema", str(SCHEMA)), ("device", device_id)])
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     _check(conn, str(path))
     return Backend(conn)
 

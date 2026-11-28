@@ -237,12 +237,20 @@ def merge(dst, src, include_private: bool = False) -> dict:
         if rec["kind"] in PRIVATE_KINDS and not include_private:
             report["skipped_private"] += 1
             continue
-        if rec["kind"] not in KINDS or alias_of(rec["id"]) != rec["alias"]:
+        if (rec["kind"] not in KINDS or kind_of(rec["id"]) != rec["kind"]
+                or alias_of(rec["id"]) != rec["alias"]):
             raise ModelError("invalid", f"source record {rec['id']} is malformed")
         for v in src.versions(rec["id"]):
             _check_version(v)
+            if v["id"] != rec["id"] or v["kind"] != rec["kind"]:
+                raise ModelError("invalid", f"version {v['hash'][:12]} does not belong to {rec['id']}")
             report["versions"] += int(dst.put_version(v))
         theirs_heads = [rec["head"]] + [c["theirs"] for c in src.conflicts(rec["id"])]
+        for h in theirs_heads:
+            v = dst.get_version(h)
+            # A head or conflict must name a real version of this same record.
+            if v is None or v["id"] != rec["id"] or v["kind"] != rec["kind"]:
+                raise ModelError("invalid", f"source head {h[:12]} of {rec['id']} is not one of its versions")
         mine = dst.get_record(rec["id"])
         if mine is None:
             dst.set_head(rec["id"], rec["kind"], rec["alias"], rec["head"])
@@ -282,13 +290,25 @@ def _merge_head(dst, mine: dict, theirs: str, at: str) -> str:
             for c in remaining:
                 dst.add_conflict(mine["id"], c["theirs"], c["detected_at"])
         return "fast_forward"
+    open_ = dst.conflicts(mine["id"])
+    theirs_line = _ancestors(dst, theirs)
+    if any(theirs in _ancestors(dst, c["theirs"]) for c in open_):
+        return "conflict"  # an open conflict already includes this head
+    stale = [c for c in open_ if c["theirs"] in theirs_line]
+    if stale:
+        # The new head supersedes older conflicting heads from the same side.
+        dst.clear_conflicts(mine["id"])
+        for c in open_:
+            if c not in stale:
+                dst.add_conflict(mine["id"], c["theirs"], c["detected_at"])
     dst.add_conflict(mine["id"], theirs, at)
     return "conflict"
 
 
 def _check_version(v: dict) -> None:
     from model import version_hash
-    if version_hash(v["id"], v["kind"], v["parents"], v["data"]) != v["hash"]:
+    if (not isinstance(v.get("rev"), int) or v["rev"] < 1
+            or version_hash(v["id"], v["kind"], v["parents"], v["data"], v["rev"]) != v["hash"]):
         raise ModelError("invalid", f"version {v['hash'][:12]} of {v['id']} fails its hash check")
 
 
@@ -312,6 +332,7 @@ def resolve_conflict(db, ref: str, take: str | None = None, data: dict | None = 
     else:
         raise ModelError("invalid", "pass --take ours|theirs or --data")
     clean = validate(rec["kind"], chosen)
+    _check_parent(db, clean)
     v = make_version(ident, rec["kind"], heads, [x["rev"] for x in versions], clean, db.device_id())
     db.put_version(v)
     db.set_head(ident, rec["kind"], rec["alias"], v["hash"])
@@ -331,26 +352,35 @@ def conflict_details(db) -> list[dict]:
 # -- export / import ---------------------------------------------------------
 
 def export_lines(db, include_private: bool = False):
+    counts = {"version": 0, "head": 0, "conflict": 0, "link_event": 0}
     yield {"type": "meta", "schema": EXPORT_SCHEMA, "device": db.device_id(), "at": now()}
     for rec in db.records():
         if rec["kind"] in PRIVATE_KINDS and not include_private:
             continue
         for v in db.versions(rec["id"]):
+            counts["version"] += 1
             yield {"type": "version", **v}
+        counts["head"] += 1
         yield {"type": "head", "id": rec["id"], "kind": rec["kind"], "alias": rec["alias"],
                "head": rec["head"]}
         for c in db.conflicts(rec["id"]):
+            counts["conflict"] += 1
             yield {"type": "conflict", **c}
     for e in db.link_events():
         if not include_private and (is_private(e["src"]) or is_private(e["dst"])):
             continue
+        counts["link_event"] += 1
         yield {"type": "link_event", **e}
+    # The end line lets a reader tell a complete export from a truncated one.
+    yield {"type": "end", "counts": counts}
 
 
 def load_lines(mem, lines) -> None:
     """Load an export into an empty in-memory backend, to be used as a merge source."""
     heads = []
     first = True
+    counts = {"version": 0, "head": 0, "conflict": 0, "link_event": 0}
+    ended = False
     for n, line in enumerate(lines, 1):
         line = line.strip()
         if not line:
@@ -360,6 +390,10 @@ def load_lines(mem, lines) -> None:
         except ValueError as exc:
             raise ModelError("invalid", f"export line {n} is not JSON") from exc
         t = item.pop("type", None)
+        if ended:
+            raise ModelError("invalid", f"export line {n} comes after the end line")
+        if t in counts:
+            counts[t] += 1
         if first:
             if t != "meta" or item.get("schema") != EXPORT_SCHEMA:
                 raise ModelError("schema", "not a loome data export (schema 1)")
@@ -374,10 +408,16 @@ def load_lines(mem, lines) -> None:
             mem.add_conflict(item["id"], item["theirs"], item["detected_at"])
         elif t == "link_event":
             mem.put_link_event(item)
+        elif t == "end":
+            if item.get("counts") != counts:
+                raise ModelError("invalid", "export counts do not match its end line; it may be truncated")
+            ended = True
         else:
             raise ModelError("invalid", f"export line {n} has unknown type {t!r}")
     if first:
         raise ModelError("schema", "empty export")
+    if not ended:
+        raise ModelError("invalid", "export has no end line; it may be truncated")
     for h in heads:
         if not mem.get_version(h["head"]):
             raise ModelError("invalid", f"export head of {h['id']} has no version")

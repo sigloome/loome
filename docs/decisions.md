@@ -151,7 +151,15 @@ Decided by the agent after the user's "[No preference]" answers, following the u
     - both sides changed the record: the record is kept as ours and listed as a conflict.
   - A conflict is settled with `loome data resolve`, which writes a version with both parents.
   - Links are add and remove events, merged as a set union, so they never conflict.
-- **Merging is offered two ways.** It can be run by hand, and it can run as a git merge driver (`loome data merge-driver %O %A %B`, exiting non-zero while conflicts remain). Which one is used when two branches merge waits for the user's answer about "generates a code".
+- **Merging is offered two ways, and the user wants both.**
+  - It can be run by hand.
+  - It can run as a git merge driver (`loome data merge-driver %O %A %B`), so that merging two branches merges their data automatically. The driver exits non-zero while conflicts remain.
+  - Every merge, by hand or from git, writes a report the user can review: a summary plus each conflict, showing both versions.
+  - 〔Agent's decisions on how:〕
+    - The driver takes either a database file or a JSONL export, and tells which by its content, because git hands drivers temporary files without the original name.
+    - A tracked binary `.db` merges safely, because the driver opens both sides with SQLite (tested). A JSONL export is the better choice for files kept in git, since it diffs as text; the driver merges it in memory and writes the export back.
+    - Reports go to `<git dir>/loome/merge-reports/` when the database is inside a git work tree, so nothing untracked lands in the repo. Otherwise they go to a `merge-reports/` directory next to the database.
+    - `loome data setup-merge` registers the driver clone-locally: in `.git/config` and in a marked block in `.git/info/attributes`, never in tracked files. This follows the retention rule for repos the user doesn't control.
 - **IDs are a kind prefix plus a UUIDv7** (`dec-…`, `it-…`, `task-…`, `rel-…`, `in-…`). The short alias is the kind letter plus the last 8 hex characters (`D-1a2b3c4d`). No central store hands out numbers, because databases are merged. Lookups accept the full ID, the alias or a unique prefix, and an ambiguous one is an error that lists the candidates. Old D-numbers go in `legacy` and can be looked up.
 - **Requirement and iteration are one level** (kind `iteration`), with `release` records as a light grouping (`ships_in` links). Iterations and tasks use the 7 work-item states. A task has at most one parent iteration at a time.
 - **Intake stays local.** Kinds `intake` and `note` are private: export and merge leave them out unless `--include-private` is given.
@@ -161,6 +169,12 @@ Decided by the agent after the user's "[No preference]" answers, following the u
   - The database lives at `<state root>/data/loome.db`. `--db` or `LOOME_DATA_DB` overrides that.
   - The CLI only uses the Python standard library.
   - `records.py`'s design is reused (versioned history, optimistic checks, canonical JSON), but each record has its own revision instead of one global store revision, so that two machines can merge.
+
+### 用户原话
+
+On whether merging two branches runs the data merge automatically, or produces a report:
+
+> Both
 
 ## 2026-11-28 (store survey: "no preference" on the four follow-up questions)
 

@@ -132,22 +132,22 @@ class TestRecords(DataStoreCase):
         self.assertEqual(self.cli("q", db=self.a)["data"], [])
 
     def test_links_supersede_and_queries(self):
-        it = self.add(self.a, "iteration", "1.1.3", "--project", "demo-app")
-        old = self.add(self.a, "decision", "old", "--set", 'scopes=["demo-app:src/pages/**"]')
-        new = self.add(self.a, "decision", "new", "--set", 'scopes=["demo-app:src/pages/mall/*.ts"]')
+        it = self.add(self.a, "iteration", "1.1.3", "--project", "repo-a")
+        old = self.add(self.a, "decision", "old", "--set", 'scopes=["repo-a:src/pages/**"]')
+        new = self.add(self.a, "decision", "new", "--set", 'scopes=["repo-a:src/pages/mall/*.ts"]')
         self.cli("link", new["alias"], "supersedes", old["alias"], db=self.a)
         self.cli("link", new["alias"], "applies_to", it["alias"], db=self.a)
         again = self.cli("link", new["alias"], "applies_to", it["alias"], db=self.a)
         self.assertFalse(again["data"]["changed"])
 
-        hits = self.cli("q", "--path", "demo-app:src/pages/mall/a.ts", "--fields", "alias", db=self.a)["data"]
+        hits = self.cli("q", "--path", "repo-a:src/pages/mall/a.ts", "--fields", "alias", db=self.a)["data"]
         self.assertEqual(hits, [{"alias": new["alias"]}])
-        hits = self.cli("q", "--path", "demo-app:src/pages/mall/a.ts", "--include-superseded",
+        hits = self.cli("q", "--path", "repo-a:src/pages/mall/a.ts", "--include-superseded",
                         db=self.a)["data"]
         self.assertEqual({h["alias"] for h in hits}, {new["alias"], old["alias"]})
         linked = self.cli("q", "--linked", it["alias"], "--rel", "applies_to", db=self.a)["data"]
         self.assertEqual([x["id"] for x in linked], [new["id"]])
-        self.assertEqual(len(self.cli("q", "--project", "demo-app", db=self.a)["data"]), 1)
+        self.assertEqual(len(self.cli("q", "--project", "repo-a", db=self.a)["data"]), 1)
         self.assertEqual(len(self.cli("q", "--text", "NEW", db=self.a)["data"]), 1)
 
         self.cli("unlink", new["alias"], "supersedes", old["alias"], db=self.a)
@@ -156,11 +156,16 @@ class TestRecords(DataStoreCase):
         err = self.cli("link", new["alias"], "Bad Rel", old["alias"], db=self.a, expect=1)
         self.assertEqual(err["error"]["code"], "invalid")
 
+    def test_usage_errors_are_envelopes(self):
+        for args in (("add", "bogus"), ("frobnicate",), ("update",)):
+            err = self.cli(*args, db=self.a, expect=2)
+            self.assertEqual(err["error"]["code"], "usage", args)
+
     def test_chinese_and_json_stdin(self):
-        payload = json.dumps({"title": "示例商城", "body": "按课时扣费"})
+        payload = json.dumps({"title": "示例标题", "body": "按次计费"})
         rec = self.cli("add", "decision", "--data", "-", db=self.a, stdin=payload)["data"]["record"]
-        self.assertEqual(rec["data"]["title"], "示例商城")
-        self.assertEqual(len(self.cli("q", "--text", "课时", db=self.a)["data"]), 1)
+        self.assertEqual(rec["data"]["title"], "示例标题")
+        self.assertEqual(len(self.cli("q", "--text", "计费", db=self.a)["data"]), 1)
 
 
 class TestMerge(DataStoreCase):
@@ -284,13 +289,77 @@ class TestMerge(DataStoreCase):
         self.assertIn("hash check", err["error"]["message"])
         self.assertEqual(self.cli("q", db=self.b)["data"], [])
 
+    def _export(self):
+        out = self.tmp / "x.jsonl"
+        self.cli("export", "--out", out, db=self.a)
+        return out, [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+
+    def _write(self, path, items):
+        path.write_text("\n".join(json.dumps(i, ensure_ascii=False) for i in items) + "\n",
+                        encoding="utf-8")
+
+    def test_head_pointing_at_another_record_is_rejected(self):
+        d1 = self.add(self.a, "decision", "one")
+        self.add(self.a, "decision", "two")
+        out, items = self._export()
+        heads = [i for i in items if i["type"] == "head"]
+        heads[1]["head"] = heads[0]["head"] if heads[1]["id"] != d1["id"] else heads[1]["head"]
+        heads[0]["head"] = heads[1]["head"] if heads[0]["id"] != d1["id"] else heads[0]["head"]
+        self._write(out, items)
+        err = self.cli("merge", out, db=self.b, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+        self.assertEqual(self.cli("q", db=self.b)["data"], [])
+
+    def test_dangling_conflict_is_rejected(self):
+        rec = self.add(self.a, "decision", "d")
+        out, items = self._export()
+        end = items.pop()
+        items.append({"type": "conflict", "id": rec["id"], "theirs": "0" * 64,
+                      "detected_at": "2026-01-01T00:00:00Z"})
+        end["counts"]["conflict"] += 1
+        items.append(end)
+        self._write(out, items)
+        err = self.cli("merge", out, db=self.b, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+
+    def test_truncated_export_is_rejected(self):
+        self.add(self.a, "decision", "d")
+        out, items = self._export()
+        self._write(out, items[:-1])
+        err = self.cli("merge", out, db=self.b, expect=1)
+        self.assertIn("truncated", err["error"]["message"])
+
+    def test_tampered_rev_is_rejected(self):
+        self.add(self.a, "decision", "d")
+        out, items = self._export()
+        for i in items:
+            if i["type"] == "version":
+                i["rev"] = 7
+        self._write(out, items)
+        err = self.cli("merge", out, db=self.b, expect=1)
+        self.assertIn("hash check", err["error"]["message"])
+
+    def test_newer_head_from_same_side_replaces_old_conflict(self):
+        rec = self.add(self.a, "decision", "d")
+        self.cli("merge", self.a, db=self.b)
+        self.cli("update", rec["alias"], "--status", "decided", db=self.a)
+        self.cli("update", rec["alias"], "--status", "rejected", db=self.b)
+        self.cli("merge", self.b, db=self.a)
+        self.cli("update", rec["alias"], "--set", "note=later", db=self.b)
+        self.cli("merge", self.b, db=self.a)
+        details = self.cli("conflicts", db=self.a)["data"]
+        self.assertEqual(len(details), 1)
+        self.assertEqual(details[0]["theirs"]["data"].get("note"), "later")
+        out = self.cli("resolve", rec["alias"], "--take", "theirs", db=self.a)["data"]["record"]
+        self.assertEqual(out["data"]["note"], "later")
+
     def test_merge_dry_run(self):
         self.add(self.b, "decision", "d")
         self.cli("merge", self.b, "--dry-run", db=self.a)
         self.assertEqual(self.cli("q", db=self.a)["data"], [])
 
 
-class TestGitMergeDriver(DataStoreCase):
+class GitRepoCase(DataStoreCase):
     def git(self, *args, check=True):
         proc = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True,
                               env=self.env)
@@ -314,6 +383,8 @@ class TestGitMergeDriver(DataStoreCase):
         self.git("add", "-A")
         self.git("commit", "-qm", "base")
 
+
+class TestGitMergeDriver(GitRepoCase):
     def test_clean_merge_of_two_branches(self):
         self.git("checkout", "-qb", "other")
         theirs = self.add(self.db, "decision", "on other")
@@ -340,6 +411,87 @@ class TestGitMergeDriver(DataStoreCase):
         self.git("add", "data.db")
         self.git("commit", "-qm", "merge")
         self.assertEqual(self.cli("conflicts", db=self.db)["data"], [])
+
+
+class TestSetupAndReports(GitRepoCase):
+    def setUp(self):
+        super().setUp()
+        # Replace the test's own registration with the one setup-merge writes.
+        self.git("config", "--local", "--remove-section", "merge.loome-data")
+        (self.repo / ".gitattributes").unlink()
+        self.git("add", "-A")
+        self.git("commit", "-qm", "drop test registration")
+
+    def setup_merge(self, *extra):
+        return self.cli("setup-merge", "--repo", self.repo, *extra)["data"]
+
+    def test_setup_is_clone_local_and_idempotent(self):
+        tracked = self.git("ls-files").stdout
+        self.setup_merge("--pattern", "*.db")
+        self.setup_merge("--pattern", "*.db")
+        attrs = (self.repo / ".git" / "info" / "attributes").read_text()
+        self.assertEqual(attrs.count("merge=loome-data"), 1)
+        self.assertIn("merge-driver %O %A %B", self.git("config", "--local", "merge.loome-data.driver").stdout)
+        self.assertEqual(self.git("status", "--porcelain").stdout, "")
+        self.assertEqual(self.git("ls-files").stdout, tracked)
+        (self.repo / ".git" / "info" / "attributes").write_text(attrs + "*.png binary\n")
+        self.setup_merge("--remove")
+        self.assertEqual((self.repo / ".git" / "info" / "attributes").read_text(), "*.png binary\n")
+        self.assertNotEqual(self.git("config", "--local", "merge.loome-data.driver", check=False).returncode, 0)
+
+    def test_driver_merge_writes_report_in_git_dir(self):
+        self.setup_merge("--pattern", "*.db")
+        self.git("checkout", "-qb", "other")
+        self.cli("update", self.base["alias"], "--status", "rejected", db=self.db)
+        self.git("commit", "-qam", "other")
+        self.git("checkout", "-q", "main")
+        self.cli("update", self.base["alias"], "--status", "decided", db=self.db)
+        self.git("commit", "-qam", "main")
+        proc = self.git("merge", "--no-edit", "other", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("1 conflict(s)", proc.stdout + proc.stderr)
+        reports = list((self.repo / ".git" / "loome" / "merge-reports").glob("merge-*.json"))
+        self.assertEqual(len(reports), 1)
+        body = json.loads(reports[0].read_text())
+        self.assertEqual(body["mode"], "git-driver")
+        c = body["conflicts"][0]
+        self.assertEqual((c["ours"]["data"]["status"], c["theirs"]["data"]["status"]), ("decided", "rejected"))
+        self.assertNotIn("merge-reports", self.git("status", "--porcelain").stdout)
+
+    def test_driver_merges_jsonl_exports(self):
+        self.setup_merge()
+        export = self.repo / "project.loome.jsonl"
+        self.cli("export", "--out", export, db=self.db)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "export")
+        self.git("checkout", "-qb", "other")
+        theirs = self.add(self.db, "decision", "on other")
+        self.cli("export", "--out", export, db=self.db)
+        self.git("commit", "-qam", "other")
+        self.git("checkout", "-q", "main")
+        self.git("checkout", "-q", "--", "data.db")
+        main_db = self.tmp / "main.db"
+        self.cli("init", db=main_db)
+        self.cli("merge", export, db=main_db)
+        ours = self.add(main_db, "decision", "on main")
+        self.cli("export", "--out", export, db=main_db)
+        self.git("commit", "-qm", "main", "--", "project.loome.jsonl")
+        self.git("merge", "-q", "--no-edit", "other")
+        check = self.tmp / "check.db"
+        self.cli("init", db=check)
+        self.cli("merge", export, db=check)
+        ids = {r["id"] for r in self.cli("q", db=check)["data"]}
+        self.assertEqual(ids, {self.base["id"], ours["id"], theirs["id"]})
+
+    def test_manual_merge_report_outside_git(self):
+        a, b = self.tmp / "x" / "a.db", self.tmp / "x" / "b.db"
+        self.cli("init", db=a)
+        self.cli("init", db=b)
+        self.add(b, "decision", "d")
+        out = self.cli("merge", b, db=a)["data"]
+        report = Path(out["report"])
+        self.assertEqual(report.parent, self.tmp / "x" / "merge-reports")
+        self.assertEqual(json.loads(report.read_text())["summary"]["added"], 1)
 
 
 class TestConcurrency(DataStoreCase):
