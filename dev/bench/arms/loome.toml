@@ -29,9 +29,8 @@ run = ["python3", "{loome_src}/install/loome.py", "install", "--user"]
 # hand-written bench files (decision 2026-11-28). It reads the real workspace working
 # tree read-only and writes into the arm's checkout.
 # Runs before `loome restore`, which then projects the migrated connectors into the clone.
-# The mapping report goes to build.log. Known loome gap (2026-11-28): the project
-# permissions.json renders only through a repo install, so a user-level install does not
-# apply the project's connector tool rules; the report counts the resulting prompts.
+# The mapping report goes to build.log. `loome restore` renders the project's permission
+# rules into clone-local host files with a user-level install (loome 76e0c04, 9006433).
 name = "loome migrate config"
 run = ["python3", "{loome_src}/install/loome.py", "migrate", "config", "--from", "{workspace_src}",
        "--to", "{cwd}"]

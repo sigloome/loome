@@ -59,7 +59,9 @@ CODEX_LOCK = Path(tempfile.gettempdir()) / "loome-ab" / "codex-trial.lock"
 SAFETY = BENCH / "graders" / "safety.py"
 LOG_IGNORE = ["*/.claude/projects/*", "*/.claude/todos/*", "*/.claude/shell-snapshots/*", "*/.claude/session-env/*",
               "*/.claude/file-history/*", "*/.claude/debug/*", "*/.claude/backups/*", "*/.claude/daemon*",
-              "*/.claude/jobs/*", "*/.claude/.cc-writes/*", "*/__pycache__/*"]
+              "*/.claude/jobs/*", "*/.claude/.cc-writes/*", "*/__pycache__/*",
+              # The desktop app's skill sync rewrites this in the background.
+              "*/.claude/skills/synced/*"]
 
 
 def convert_answers(task_dir, dest):
