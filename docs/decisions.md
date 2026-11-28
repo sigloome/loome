@@ -2,6 +2,18 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (bench preflight, fresh-environment bootstrap, and testing loome itself)
+
+- **The bench initializes and checks every component it runs at the start.** Anything that needs the user is set up at that point, with the user's help.
+- **The harness is started in a standard, brand-new environment** that has never had the harness installed: Docker, a simulator, the cloud or another computer. This checks that the initialization covers every setup step and verifies them all at the start. 〔Agent's reading: "PNS should be a test for our harness" is taken as "this should be a test for our harness".〕
+- **loome's own development follows the development workflow, and testing is part of it.** 〔Agent's reading: loome's main functions need tests, and a change has to pass them before it merges.〕
+
+### 用户原话
+
+> I think the bench where all running components should be initialized and checked at the beginning, so you may tweak the way it starts, and I'll help you to initialize them. Moreover,you may try to start the harness in a standard brand new environment, or perhaps where a Docker or simulator is used to mock the environment in the cloud or on other computers that haven't installed our harness.
+>
+> This is to check if the initialization method can include all the initialization tasks and verify them at the beginning. PNS should be a test for our harness.Do you include tests for our main functionalities to keep our artifact very clean and robust? I think testing is also a part of the development workflow, so the development of the harness itself should also obey that workflow.
+
 ## 2026-11-28 (delivery workflow port: decided by the agent)
 
 Minimum-v1 item #1 for the A/B benchmark (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5): the workspace's `modules/delivery-workflow/` (skills `triaging-intake`, `development-workflow`, `requirements-management`, its docs and the intake tool) ported into loome. None of these matched an ask case (pause, framework-wide, irreversible, conflict with the user's words, database), so the agent decided them by the recorded decisions. The user can overturn any of them.
