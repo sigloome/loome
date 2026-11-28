@@ -205,6 +205,10 @@ class RetentionGitTests(TempRepo):
         retention.place_block(self.repo, "AGENTS.md", "x")
         self.assertEqual(git(self.repo, "diff", "--cached", "--name-only"), "")
 
+    def test_clean_matches_the_install_block(self):
+        for text in ("<!-- loome -->\nx\n<!-- /loome -->\n", "rules\r\n\r\n<!-- loome -->\r\nx\r\n<!-- /loome -->\r\n"):
+            self.assertNotIn("loome", retention.clean(text, "AGENTS.md"))
+
     def test_filter_path_with_spaces(self):
         modes = retention.resolve({}, {}, False)
         self.apply(modes)

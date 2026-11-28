@@ -39,7 +39,8 @@ KINDS = {
     "hook-lines": {"default": "strip", "allowed": ("strip",)},
 }
 
-BLOCK = re.compile(r"\n<!-- loome -->\n.*?\n<!-- /loome -->\n", re.S)
+# Same shape install's agents-md pointer writes (pointers.BLOCK_RE), plus the line break before it.
+BLOCK = re.compile(r"(?:\r?\n)?^<!-- loome -->\r?\n.*?^<!-- /loome -->(?:\r?\n|\Z)", re.M | re.S)
 # A loome line ends with exactly " # loome" (space, marker, end of line). Only used for non-Markdown
 # files, so headings such as "# loome usage" in AGENTS.md are never touched.
 MARK = " # loome"
