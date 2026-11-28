@@ -126,8 +126,13 @@ def present_links(db) -> list[dict]:
     return [e for e in events if e["op"] == "add" and e["event_id"] not in removed]
 
 
-def link(db, src_ref: str, rel: str, dst_ref: str, remove: bool = False, external: bool = False) -> dict:
-    """external=True keeps dst as given (a URL or path), without resolving it to a record."""
+def link(db, src_ref: str, rel: str, dst_ref: str, remove: bool = False, external: bool = False,
+         id_seed: str | None = None) -> dict:
+    """external=True keeps dst as given (a URL or path), without resolving it to a record.
+
+    id_seed makes the event ID deterministic (imports), so the same import on two machines
+    writes the same link events and a later removal covers both.
+    """
     validate_rel(rel)
     src = resolve(db, src_ref)
     if external or (_looks_external(dst_ref) and not kind_of(dst_ref)):
@@ -138,14 +143,24 @@ def link(db, src_ref: str, rel: str, dst_ref: str, remove: bool = False, externa
     if remove:
         if not adds:
             return {"changed": False, "link": {"src": src, "rel": rel, "dst": dst}}
-        event = {"event_id": f"lnk-{uuid7()}", "src": src, "rel": rel, "dst": dst, "op": "remove",
-                 "removes": sorted(e["event_id"] for e in adds), "device": db.device_id(), "at": now()}
+        removes = sorted(e["event_id"] for e in adds)
+        eid = (f"lnk-{uuid.uuid5(IMPORT_NAMESPACE, id_seed + chr(0) + 'remove' + chr(0) + ','.join(removes))}"
+               if id_seed else f"lnk-{uuid7()}")
+        event = {"event_id": eid, "src": src, "rel": rel, "dst": dst, "op": "remove",
+                 "removes": removes, "device": db.device_id(), "at": now()}
     else:
         if adds:
             return {"changed": False, "link": {"src": src, "rel": rel, "dst": dst}}
         if rel == "supersedes" and src == dst:
             raise ModelError("invalid", "a record cannot supersede itself")
-        event = {"event_id": f"lnk-{uuid7()}", "src": src, "rel": rel, "dst": dst, "op": "add",
+        if id_seed:
+            # A link removed and later re-added needs a fresh add event; count past removals.
+            generation = sum(1 for e in db.link_events()
+                             if e["op"] == "remove" and (e["src"], e["rel"], e["dst"]) == (src, rel, dst))
+            eid = f"lnk-{uuid.uuid5(IMPORT_NAMESPACE, f'{id_seed}{chr(0)}add{chr(0)}{generation}')}"
+        else:
+            eid = f"lnk-{uuid7()}"
+        event = {"event_id": eid, "src": src, "rel": rel, "dst": dst, "op": "add",
                  "removes": [], "device": db.device_id(), "at": now()}
     db.put_link_event(event)
     return {"changed": True, "link": {"src": src, "rel": rel, "dst": dst}}
@@ -486,6 +501,8 @@ def import_items(db, parsed: dict, project: str) -> dict:
                 add(db, kind, {**item.get("create_only", {}), **fields}, ident=ident)
                 by_key[key] = ident
                 report["created"] += 1
+                if item.get("create_note"):
+                    report["issues"].append({"key": key, "reason": item["create_note"]})
                 continue
             cur = head_data(db, db.get_record(ident))
             if cur.get("import_hash") == digest:
@@ -496,11 +513,15 @@ def import_items(db, parsed: dict, project: str) -> dict:
             report["updated"] += 1
         except ModelError as exc:
             report["issues"].append({"key": key, "reason": f"{exc.code}: {exc}"})
+    # Collect every link the whole run asks for first, so a link one item claims is not
+    # pruned because another item stopped naming it.
+    wanted: dict[tuple, bool] = {}
+    owners: dict[str, set] = {}
     for item in parsed["items"]:
         src = by_key.get(item["key"])
         if src is None or item.get("merge_only"):
             continue
-        wanted = set()
+        owners.setdefault(src, set())
         for lk in item.get("links", []):
             rel = lk["rel"]
             if "dst_key" in lk:
@@ -514,15 +535,20 @@ def import_items(db, parsed: dict, project: str) -> dict:
                 dst = lk["dst"]
             a, r, b = (dst, REVERSED[rel], src) if rel in REVERSED else (src, rel, dst)
             if a != b:
-                wanted.add((a, r, b, "dst_key" not in lk and rel not in REVERSED))
+                wanted[(a, r, b)] = "dst_key" not in lk and rel not in REVERSED
+                owners[src].add((a, r, b))
+    for (a, r, b), external in sorted(wanted.items()):
+        if link(db, a, r, b, external=external, id_seed=f"{project}{chr(0)}{a}{chr(0)}{r}{chr(0)}{b}")["changed"]:
+            report["links_added"] += 1
+    for src, mine in sorted(owners.items()):
         before = {tuple(x) for x in head_data(db, db.get_record(src)).get("import_links", [])}
-        now_set = {(a, r, b) for a, r, b, _ in wanted}
-        for a, r, b, external in sorted(wanted):
-            if link(db, a, r, b, external=external)["changed"]:
-                report["links_added"] += 1
-        for a, r, b in sorted(before - now_set):
-            if link(db, a, r, b, remove=True, external=True)["changed"]:
+        for a, r, b in sorted(before - set(wanted)):
+            if link(db, a, r, b, remove=True, external=True,
+                    id_seed=f"{project}{chr(0)}{a}{chr(0)}{r}{chr(0)}{b}")["changed"]:
                 report["links_removed"] += 1
-        if before != now_set:
-            update(db, src, {"import_links": sorted([list(x) for x in now_set])}, None)
+        if before != mine:
+            try:
+                update(db, src, {"import_links": sorted([list(x) for x in mine])}, None)
+            except ModelError as exc:
+                report["issues"].append({"key": src, "reason": f"{exc.code}: link bookkeeping not saved: {exc}"})
     return report

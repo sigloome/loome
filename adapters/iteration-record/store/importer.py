@@ -23,7 +23,7 @@ STORY_LINK = re.compile(r"\[([^\]]+)\]\(https://www\.tapd\.cn/\d+/prong/stories/
 ITER_LINK = re.compile(r"https://www\.tapd\.cn/\d+/prong/iterations/[^\s)]*?/(\d+)")
 T_ROW = re.compile(r"^\|\s*(T-\d+)\s*\|\s*([^|]+?)\s*\|")
 # "被 D-12 取代" / "被 D-496 推翻": the named decision replaces this one ("部分" makes it a revision).
-SUPERSEDED_BY = re.compile(r"被\s*(D-\d+)\s*(部分)?\s*(?:取代|推翻)")
+SUPERSEDED_BY = re.compile(r"被\s*((?:D-\d+(?:\s*[、,，和与及]\s*)?)+)\s*(部分)?\s*(?:取代|推翻)")
 # "取代 D-03" / "推翻 D-494" replace the named decisions; "取代 D-144 中…" or "部分取代" only revise them.
 SUPERSEDES = re.compile(r"(部分)?(?:取代|推翻)\s*((?:D-\d+(?:\s*[、,，和与及]\s*)?)+)(\s*(?:中|里|的|第|前半|后半))?")
 REVISES = re.compile(r"修订\s*((?:D-\d+(?:\s*[、,，和与及]\s*)?)+)")
@@ -102,9 +102,8 @@ def read(root: Path, project: str) -> dict:
             iteration_by_story[parent] = it_key
         # Status is not in the source; it is only set when the record is first created.
         items.append({"key": it_key, "kind": "iteration", "data": it_data, "links": [],
-                      "create_only": {"status": "in_progress"}})
-        issues.append({"source": str(index.relative_to(root)), "key": it_key,
-                       "reason": "iteration status is not in the source; set to in_progress on first import"})
+                      "create_only": {"status": "in_progress"},
+                      "create_note": "iteration status is not in the source; set to in_progress"})
         seen_story = set()
         for line in text.splitlines():
             if not line.startswith("| ["):
@@ -181,7 +180,8 @@ def _decisions(root, d, code, it_key, project, repos, issues):
             for m in SUPERSEDED_BY.finditer(status):
                 matched = True
                 rel_by = "revised_by" if m.group(2) else "superseded_by"
-                links.append({"rel": rel_by, "dst_key": f"decision:{code}/{_norm_d(m.group(1))}"})
+                for r in D_REF.findall(m.group(1)):
+                    links.append({"rel": rel_by, "dst_key": f"decision:{code}/{_norm_d(r)}"})
             for m in SUPERSEDES.finditer(status):
                 matched = True
                 partial = bool(m.group(1) or m.group(3))

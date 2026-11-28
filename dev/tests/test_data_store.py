@@ -706,6 +706,34 @@ class TestImport(DataStoreCase):
         again = self.run_import()["data"]
         self.assertEqual((again["updated"], again["links_added"], again["links_removed"]), (0, 0, 0))
 
+    def test_link_removed_on_one_machine_stays_removed_after_merge(self):
+        self.cli("init", db=self.b)
+        self.run_import()
+        self.cli("import", "--from", "iteration-record", "--root", self.ws, "--project", "proj-a", db=self.b)
+        f = next((self.ws / "project" / "iterations").glob("*/decisions/decided-D001-D200.md"))
+        f.write_text(f.read_text(encoding="utf-8").replace("被 D-03 取代", "已决定")
+                     .replace("已决定，取代 D-01", "已决定"), encoding="utf-8")
+        self.run_import()
+        self.cli("merge", self.a, db=self.b)
+        self.cli("merge", self.b, db=self.a)
+        for db in (self.a, self.b):
+            d1 = self.cli("get", "9.9.9/D-01", db=db)["data"]
+            self.assertEqual([l for l in d1["links"]["in"] if l["rel"] == "supersedes"], [], db)
+            dups = self.cli("get", "9.9.9/D-02", db=db)["data"]["links"]["out"]
+            self.assertEqual(len(dups), len({(l["rel"], l["dst"]) for l in dups}), db)
+
+    def test_conflicted_record_does_not_abort_import(self):
+        self.cli("init", db=self.b)
+        self.run_import()
+        self.cli("merge", self.a, db=self.b)
+        self.cli("update", "9.9.9/D-02", "--status", "rejected", db=self.a)
+        self.cli("update", "9.9.9/D-02", "--status", "proposed", db=self.b)
+        self.cli("merge", self.b, db=self.a)
+        f = next((self.ws / "project" / "iterations").glob("*/decisions/decided-D001-D200.md"))
+        f.write_text(f.read_text(encoding="utf-8").replace("已决定；T-01", "已决定"), encoding="utf-8")
+        out = self.run_import()["data"]
+        self.assertTrue(any("conflict" in i["reason"] for i in out["issues"]))
+
     def test_unknown_importer(self):
         err = self.cli("import", "--from", "nope", "--root", self.ws, "--project", "p", db=self.a, expect=2)
         self.assertIn("iteration-record", err["error"]["message"])
