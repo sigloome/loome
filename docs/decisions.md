@@ -72,9 +72,17 @@ The user's direction; to be surveyed, nothing decided yet.
   - The loome CLI should keep the store behind its own interface, so that a shared store can replace it later without changing the commands agents use.
   - The ID scheme, merging the requirement and iteration levels, and whether intake goes into a shared store stay open.
 
+- **A CLI command merges two databases from different sources,** and it is tied to merging two branches. 〔The user's phrase "generates a code when merging two branches" is unclear; the agent's guesses are below, and the user is asked which one is meant.〕 〔Agent's reading of the consequences, not the user's words:〕
+  - Guess (a): merging two git branches runs the database merge automatically, for example as a git merge driver or hook.
+  - Guess (b): the merge produces a code or report, such as a conflict list.
+  - Records then need IDs that stay unique across machines, so short numbers can't be handed out in order by one central store.
+  - A record changed on both sides must show up as a conflict, not be overwritten silently. The per-record revision and history in `records.py` fit this.
+
 ### 用户原话
 
 > I think we should go with circle and store information data locally in the first version, and we will optimize it later
+
+> There should also be a command line that merges two databases from different sources, which generates a code when merging two branches
 
 ## 2026-11-28 (store selection: constraint answers)
 
