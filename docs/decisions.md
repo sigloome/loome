@@ -2,6 +2,21 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (core principles)
+
+- Two principles are the basic idea of loome and take precedence in design conflicts; they are written out in [principles.md](principles.md):
+  1. Runs anywhere, configured once: it runs in the user's environment, in the cloud and as a bot, and its configuration is easy to share and portable.
+  2. Does the work; asks only for decisions: it handles what it can automatically to cut human-in-the-loop time, comes to a human only for problems that need a decision, and otherwise continues.
+- 〔Agent's reading: "It shall continue if the problem is that hard" is taken as "keep going even when the problem is hard, unless it needs a human decision".〕
+
+### 用户原话
+
+> I think I'd like to add award to the harness when we design it, which should be the basic idea of the harness.
+>
+> The harness should run in our environment, local cloud, or as a bot, etc., so that it shall be able to share the configuration easily, be portable, and it should do things.It can handle what it can handle automatically and reduce the time to reduce human-in-the-loop. If the agent meets a problem that needs a decision, it shall come to a human; otherwise, it shall continue.It shall continue if the problem is that hard.
+>
+> I think basically these two points, I'd like you to write them down in some docs in the harness repo. They are kind of decisions which are really important.
+
 ## 2026-11-28 (bug fixing as a workflow: report, reproduce, fix)
 
 The user's direction; to be surveyed, nothing decided yet.

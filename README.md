@@ -2,6 +2,8 @@
 
 一个以 skills 为基础、与具体 Agent 工具无关的 harness。仓库本身是干净、无状态的 skills 与工具集合；安装到目标仓库后，产生的副作用都收在目标仓库的 `.loome/` 下。
 
+核心原则见 [docs/principles.md](docs/principles.md)：随处运行、配置一次；能做的自己做完，只有需要人决定时才找人。
+
 状态：已有源码分组、`install`/`uninstall`/`doctor`（用户级和仓库级两种安装范围）、Claude Code 与 Codex 两个宿主适配器（skill、hook、Codex 的 MCP 服务与放行规则）和一个占位 skill（`loome-doctor`）。
 
 ## 目录

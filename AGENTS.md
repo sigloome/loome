@@ -1,6 +1,6 @@
 # loome 开发规则
 
-- 先读 [README.md](README.md) 和 [docs/decisions.md](docs/decisions.md)。
+- 先读 [docs/principles.md](docs/principles.md)（两条核心原则，设计冲突时以它为准）、[README.md](README.md) 和 [docs/decisions.md](docs/decisions.md)。
 - 只改源码。`.loome/` 是本仓库的自安装结果，被 Git 忽略；要改它，就改源码后重新安装，不要直接编辑。
 - 仓库里不放任何项目数据、凭据、Token、Cookie 或真实用户数据。
 - 核心概念层不写具体工具名；工具相关的内容只放在对应的适配器里。
