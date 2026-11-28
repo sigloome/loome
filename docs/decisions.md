@@ -2,6 +2,14 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (store selection: a full database comparison first)
+
+- **The database choice gets a thorough comparison before any store is picked.** It shouldn't be limited to the options the user or the agent named: what the user stores today is not necessarily the best fit, so the requirements come from how the data is used, not from the current files. The survey's four open questions (where the store is hosted, IDs, merging requirement and iteration, intake in the shared store) stay open until this comparison is done. 〔Agent's reading: the "central Postgres" recommendation in workspace `M2-shared-store.md` is not accepted yet.〕
+
+### 用户原话
+
+> I need a thorough comparison of dbs for our project, and they could be different from what I said, because the data I store now is not necessarily the best choice for my situation
+
 ## 2026-11-28 (data model answers: CLI-first, one shared store)
 
 The user's answers to the four questions in the data-model survey (workspace `local/research/harness-agnostic-core/M-project-data-model.md`). The storage type is being surveyed next.
