@@ -164,7 +164,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--linked", help="only records linked to this one")
     q.add_argument("--rel", help="with --linked: only this relation")
     q.add_argument("--path", help="<repo>:<path>; records whose scopes match")
-    q.add_argument("--text")
+    q.add_argument("--text", action="append",
+                   help="title or body contains this text (repeatable: records matching any)")
     q.add_argument("--include-superseded", action="store_true")
     q.add_argument("--fields")
 

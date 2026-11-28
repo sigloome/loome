@@ -198,6 +198,8 @@ def superseded_ids(db) -> set[str]:
 
 def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=None,
           text=None, include_superseded=False) -> list[dict]:
+    # text: one word or a list of them; a record matches when it contains any.
+    words = [w.lower() for w in ([text] if isinstance(text, str) else text or []) if w]
     links = present_links(db)
     superseded = set() if include_superseded else superseded_ids(db)
     # A revised record still matches, but carries who narrowed it, so a reader
@@ -233,7 +235,8 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
             continue
         if path and not _matches_path(data.get("scopes", []), path):
             continue
-        if text and text.lower() not in (data.get("title", "") + "\n" + str(data.get("body", ""))).lower():
+        if words and not any(w in (data.get("title", "") + "\n" + str(data.get("body", ""))).lower()
+                             for w in words):
             continue
         item = view(db, rec)
         for rel_name, key in (("revises", "revised_by"), ("supersedes", "superseded_by")):

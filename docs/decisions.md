@@ -2,6 +2,30 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-29 (project rules and prompts on loome's own commands, after the final A/B run)
+
+The final A/B run (workspace `local/research/harness-skills-framework/ab-final-20261129.md`, "Why B fails") found two loome gaps. The skill-system session relayed the user's approval to fix them and re-run; the details below were decided by the agent under the recorded decisions, and the user can overturn them.
+
+- **The project's own rules reach every session.** Arm B removes the workspace's root `AGENTS.md` (it was the old harness entry), and migrate didn't carry it. So the project's own conventions never reached the agent, for example "keep an index per directory and update it when you add a file". That was the failure in every loome portability task.
+  - `loome migrate config` now copies the source repo's `AGENTS.md` (or `CLAUDE.md`) to the project layer as `.loome/config/rules.md`, but only when the target repo has neither file. If the target has one, the hosts read it, and AGENTS.md stays untouched as decided on 2026-11-27.
+  - Relative links are rewritten for the new place. A link to a path the target doesn't have becomes plain text and is listed in the report. The text goes through the same redaction and secret backstop as the other files. A file without the first-line marker is the user's, so migrate reports a conflict instead of writing over it.
+  - loome's session-start hook (both hosts, also after compaction) adds `rules.md` of the session's repo as "Project rules", after loome's own rules and before personal ones. A file over 16000 characters is pointed to instead of included.
+  - A repo's committed rules reach the agent the same way the hosts deliver a committed `AGENTS.md`, so trust is unchanged.
+  - The text is copied whole, not filtered: guessing which sentences loome covers would be a heuristic. The report's list of dead links shows what to prune by hand.
+- **loome's own commands run without prompts.** 186 of the B arm's prompts were compound shell lines around `delivery.py`: variables, shell functions, loops and `cd`. No prefix rule can match those, so three things changed:
+  - **One plain command.** The router and the delivery skills say to run each call as one plain command, with the full prefix as documented. `data q --text` is now repeatable (any word matches), so a lookup needs no loop.
+  - **Spelling.** The session hook now gives `<loome>` in the spelling the rules use: `~/.loome` for a user install, `.loome` from the repo root for a repo install. Before, it printed the absolute path, which no rendered rule matched.
+  - **Narrow rules.** loome's read-only store commands are in the core policy. Its record writes are in the `local` profile only, which keeps parity with arm A, where the store sits inside the repo. `data merge`, `data import` and `--db` are not covered.
+  - **Codex.** A Codex allow runs outside the sandbox, so Codex allows still only loome's own commands. The delivery/store CLI joins the launcher there, and only with a subcommand. The store under `~/.loome/local/` is outside the sandbox's writable roots, so its writes need that allow.
+  - Not changed: compound commands outside loome still prompt on both arms, a shared cost.
+- **A re-run needs fresh arms:** rebuild arm B (migrate, then restore) with this loome, because `rules.md`, the new rules and the hook text only appear after that.
+
+### 用户原话
+
+（经 skill-system 会话转达）
+
+> Yes, fix and re-run
+
 ## 2026-11-28 (project permissions with a user-level install: decided by the agent)
 
 The final A/B run found a gap: a project's `.loome/config/permissions.json` was rendered only by a repo install, so with the default user-level install the project's connector read tools still prompted. The skill-system session asked for this fix; the user can overturn it.

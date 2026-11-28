@@ -9,7 +9,7 @@ metadata:
 
 The step before development: collect requests, decide by rule or by a person, and lead accepted items to iterations. Read the intake convention (`<loome>/core/delivery-workflow/docs/intake.md`) first: states, fields, priorities, rules. Bugs also follow the bug workflow (`<loome>/core/delivery-workflow/docs/bug-workflow.md`).
 
-`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. The tool is `python3 -B <loome>/core/delivery-workflow/delivery.py intake …`; its output is one JSON envelope.
+`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. The tool is `python3 -B <loome>/core/delivery-workflow/delivery.py intake …`; its output is one JSON envelope. Run each call as one plain command with that full prefix (no shell variables, functions or loops), so it matches loome's permission rules.
 
 ## Prepare
 

@@ -9,7 +9,7 @@ metadata:
 
 Manages work items and their external records. The provider comes from the project config (`delivery.entrypoints.requirements.provider` in `.loome/config/project.json`, shown by `delivery.py config`); no platform or person is a generic default. For a provider adapter read `<loome>/adapters/<provider>/requirements/provider.md` and the project's provider rules (`paths.requirements_provider_rules`). With no platform configured (`local`), use local records explicitly; never turn a permission failure into a silent local success.
 
-`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. The tool is `python3 -B <loome>/core/delivery-workflow/delivery.py`: records through `delivery.py data <loome data command> …` (see `core/store/README.md`), an iteration's tasks through `delivery.py tasks <iteration>`, pure computations through `delivery.py allocate | prepare-sync | summary`. Every command prints one JSON envelope.
+`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. The tool is `python3 -B <loome>/core/delivery-workflow/delivery.py`: records through `delivery.py data <loome data command> …` (see `core/store/README.md`), an iteration's tasks through `delivery.py tasks <iteration>`, pure computations through `delivery.py allocate | prepare-sync | summary`. Every command prints one JSON envelope. Run each call as one plain command with that full prefix (no shell variables, functions or loops), so it matches loome's permission rules.
 
 ## Records
 

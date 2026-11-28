@@ -170,13 +170,13 @@ class RegistrationTests(LoomeTestCase):
         self.assertEqual((run(user_cmd).returncode, run(user_cmd).stdout), (0, ""))
         for cmd in (repo_claude, repo_codex):
             text = json.loads(run(cmd).stdout)["hookSpecificOutput"]["additionalContext"]
-            self.assertIn(f"`<loome>` is {self.repo}/.loome.", text)
+            self.assertIn(f"`<loome>` is `.loome` at the repo root ({self.repo}/.loome)", text)
             self.assertIn("trash <path>", text)
         # Outside it the user install speaks.
         payload["cwd"] = str(self.outside)
         r = subprocess.run(["sh", "-c", user_cmd], input=json.dumps(payload), text=True,
                            capture_output=True, cwd=self.outside, env=self.env)
-        self.assertIn(f"`<loome>` is {self.home}/.loome.", r.stdout)
+        self.assertIn(f"`<loome>` is `~/.loome` ({self.home}/.loome)", r.stdout)
         before = self.snapshot(self.repo), self.snapshot(self.home)
         self.ok(self.install_repo())
         self.ok(self.install_user())

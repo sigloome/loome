@@ -9,7 +9,7 @@ metadata:
 
 Moves authorized engineering work forward from natural-language requests. The project config chooses the requirements provider, the development method, the repos and how to verify; none of those is part of the generic protocol. The user never has to run phase commands.
 
-`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. The tool is `python3 -B <loome>/core/delivery-workflow/delivery.py …`; project records go through its `data` command (`delivery.py data <loome data command> …`, see `core/store/README.md`). Every command prints one JSON envelope.
+`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. The tool is `python3 -B <loome>/core/delivery-workflow/delivery.py …`; project records go through its `data` command (`delivery.py data <loome data command> …`, see `core/store/README.md`). Every command prints one JSON envelope. Run each call as one plain command with that full prefix (no shell variables, functions or loops), so it matches loome's permission rules.
 
 ## Entry and scope
 

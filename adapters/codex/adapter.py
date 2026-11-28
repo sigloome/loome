@@ -108,8 +108,9 @@ def owns_mcp(table: dict, ctx: dict) -> bool:
 # A Codex "allow" runs the command outside the sandbox without asking
 # (learn.chatgpt.com/docs/agent-configuration/rules), which is broader than the
 # policy's "run without asking": inside the sandbox Codex does not ask anyway.
-# So only loome's own launcher commands are rendered as allow; ask and deny
-# rules are rendered in full. Tool rules are not rendered: they name MCP tools,
+# So only loome's own commands (its launcher and its delivery/store CLI, as
+# `python3 -B <loome>/core/delivery-workflow/delivery.py`) are rendered as
+# allow; ask and deny rules are rendered in full. Tool rules are not rendered: they name MCP tools,
 # whose approval Codex keeps per server, not in rules files.
 
 _CODEX_DECISION = {"allow": "allow", "ask": "prompt", "deny": "forbidden"}
@@ -118,10 +119,11 @@ _CODEX_DECISION = {"allow": "allow", "ask": "prompt", "deny": "forbidden"}
 def render_permissions(policy: dict, ctx: dict) -> list[str]:
     """The lines of rules/loome.rules (after the loome header)."""
     launcher = ["python3", f"{ctx['ref']}/install/loome.py"]
+    store = ["python3", "-B", f"{ctx['ref']}/core/delivery-workflow/delivery.py"]
     lines = []
     for decision in ("allow", "ask", "deny"):
         for words in policy["commands"][decision]:
-            if decision == "allow" and words[:2] != launcher:
+            if decision == "allow" and words[:2] != launcher and (words[:3] != store or len(words) < 4):
                 continue
             pattern = ", ".join(json.dumps(w) for w in words)
             lines.append(f"prefix_rule(pattern=[{pattern}], decision=\"{_CODEX_DECISION[decision]}\")")

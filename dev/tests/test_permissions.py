@@ -87,7 +87,10 @@ class ParityTests(PermissionTestCase):
         # does not ask anyway, so the workspace commands need no Codex rule.
         self.restore_env("local")
         rules = codex_rules(self.codex_home / "rules/loome.rules")
-        self.assertEqual(rules["allow"], [("python3", "~/.loome/install/loome.py", "doctor")])
+        # loome's own commands only: its launcher and its delivery/store CLI.
+        self.assertIn(("python3", "~/.loome/install/loome.py", "doctor"), rules["allow"])
+        self.assertEqual([w for w in rules["allow"] if w[:2] != ("python3", "~/.loome/install/loome.py")
+                          and w[:3] != ("python3", "-B", "~/.loome/core/delivery-workflow/delivery.py")], [])
         prompts = ["Bash(" + " ".join(w) + ":*)" for w in rules["prompt"]]
         self.assertEqual([r for r in FIXTURE["ask"] if not covered(r, prompts)], [])
         self.assertIn(("git", "push", "--force"), rules["forbidden"])
