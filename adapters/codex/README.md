@@ -10,7 +10,7 @@ Codex（codex-cli）的适配器。与 Claude Code 适配器能力相同的地�
 | hook | `$CODEX_HOME/hooks.json` / `<仓库>/.codex/hooks.json`，格式同 Claude 式 hook JSON | 条目的 `command` 指向安装目录 |
 | hook 信任 | 用户级 `$CODEX_HOME/config.toml` 的 `[hooks.state."…"]`（两种范围都写这里） | 记录的键指向 loome 的 hook 位置 |
 | MCP 服务 | `$CODEX_HOME/config.toml` / `<仓库>/.codex/config.toml` 里的 `[mcp_servers.<名>]` 表 | 表里的命令（启动器或 header 助手）指向安装目录 |
-| Command rules | `$CODEX_HOME/rules/loome.rules` / `<仓库>/.codex/rules/loome.rules`: loome's permission policy (see "Permission policy" in install/README.md) as `prefix_rule(pattern=[…], decision=…)`, with allow / ask / deny mapped to allow / prompt / forbidden. Tool rules are not rendered. Verified with `codex execpolicy check` (dev/tests/test_permissions.py) | 整个文件由 loome 生成，首行是 loome 标记 |
+| Command rules | `$CODEX_HOME/rules/loome.rules` / `<仓库>/.codex/rules/loome.rules`: loome's permission policy (see "Permission policy" in install/README.md) as `prefix_rule(pattern=[…], decision=…)`: ask and deny become prompt and forbidden. A Codex allow runs the command outside the sandbox (learn.chatgpt.com/docs/agent-configuration/rules), so only loome's own launcher commands (`loome doctor`) are rendered as allow. Tool rules are not rendered. Verified with `codex execpolicy check` (dev/tests/test_permissions.py) | 整个文件由 loome 生成，首行是 loome 标记 |
 | Rules file (optional, off by default) | User install only: the `<!-- loome -->` block in `$CODEX_HOME/AGENTS.md`; a repo's `AGENTS.md` is handled by `core/formats/agents-md/` (see its README) | The marker lines |
 
 `$CODEX_HOME` 未设置时为 `~/.codex`。用户级安装按安装时的 `CODEX_HOME` 落位；换了 `CODEX_HOME` 后要重新安装，卸载也要在同样的 `CODEX_HOME` 下运行。

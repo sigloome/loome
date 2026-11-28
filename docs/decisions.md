@@ -23,6 +23,13 @@ The skill-system session asked for this after the A/B screen: arm B prompted 206
   - The screen's other large prompt groups are compound commands. Typical ones are `cd <dir>; …` and `L=…; python3 $L/…`. Claude asks for these whatever the allow-list says.
   - The shell-commands rule already tells agents to use absolute paths and `git -C`. The next K=5 run shows how much is left.
   - `git -C <path> <cmd>` is not covered, because prefix rules can't skip the path.
+- **After the independent review:**
+  - **Ownership.** loome now owns its rules through a record of what it wrote (`local/permission-rules.json`), not by matching text. Matching by text would have deleted a user's identical rule. It also left orphans behind when a policy shrank or a person's environment override changed. The doctor rule an older loome wrote is taken over as `legacy_values`.
+  - **Code-running tools move to `local`.** Linters and test runners (`eslint`, `prettier`, `vitest`, `python3 -m unittest`, `npx tsc`) execute project code, so they moved to the `local` profile.
+  - **More commands ask.** The git commands that discard changes or branches now ask: `checkout --`/`.`/`-f`, `switch -f`/`--discard-changes`, `branch -D` and `worktree remove`.
+  - **Codex renders only loome's launcher as allow.** A Codex allow runs the command outside the sandbox, and inside the sandbox Codex doesn't ask anyway, so Codex now renders only loome's launcher commands as allow.
+  - **`secrets.env` stays denied.** Claude's user install now also denies reading `secrets.env`, because `additionalDirectories` would otherwise expose it.
+
 ## 2026-11-28 (decision lookup over-reports: decided by the agent)
 
 The main session relayed the A/B screen's finding 2 (decision lookup over-reports, `decision-lookup-02`; workspace `local/research/harness-skills-framework/ab-screen-20261128-report.md`). The agent decided the fix; the user can overturn it.

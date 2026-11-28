@@ -1,5 +1,5 @@
 {
-  "description": "loome's default permission policy: local, non-destructive commands run without asking; pushes, hard resets and recursive deletes ask; force-pushes are refused. Format and layers: install/loome_install/permissions.py.",
+  "description": "loome's default permission policy: local commands that neither run project code nor discard work run without asking; pushes, commands that discard changes or branches, and recursive deletes ask; force-pushes are refused. Linters and test runners execute project code, so they are in the local environment profile. Format and layers: install/loome_install/permissions.py.",
   "commands": {
     "allow": [
       ["python3", "{loome}/install/loome.py", "doctor"],
@@ -11,14 +11,15 @@
       ["git", "show"], ["git", "stash", "list"], ["git", "status"], ["git", "submodule", "status"],
       ["git", "switch"], ["git", "worktree"], ["git", "write-tree"],
       ["jq"], ["lsof"], ["ps"], ["pgrep"],
-      ["eslint"], ["prettier"], ["tsc"], ["vitest"], ["npx", "tsc", "--noEmit"],
-      ["gofmt", "-l"], ["go", "vet"],
-      ["python3", "-m", "unittest"],
+      ["tsc"], ["gofmt", "-l"], ["go", "vet"],
       ["adb", "devices"]
     ],
     "ask": [
       ["git", "push"],
       ["git", "reset", "--hard"],
+      ["git", "checkout", "--"], ["git", "checkout", "."], ["git", "checkout", "-f"],
+      ["git", "switch", "--discard-changes"], ["git", "switch", "-f"],
+      ["git", "branch", "-D"], ["git", "worktree", "remove"],
       ["rm", "-rf"], ["rm", "-fr"]
     ],
     "deny": [

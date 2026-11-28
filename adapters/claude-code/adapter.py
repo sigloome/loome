@@ -102,6 +102,8 @@ def render_permissions(policy: dict, ctx: dict) -> dict:
         # The user install lives outside every project: without this, reading loome's
         # own skills and docs under it asks for permission in each session.
         out["additionalDirectories"] = [ctx["root"]]
+        # ...but never the secrets file kept in it ("//" marks an absolute path).
+        out.setdefault("deny", []).append(f"Read(/{ctx['root']}/secrets.env)")
     return out
 
 

@@ -10,7 +10,8 @@
       "kind": "permissions-host",
       "file": ".claude/settings.json",
       "dir_env": {"CLAUDE_CONFIG_DIR": ".claude"},
-      "path": ["permissions"]
+      "path": ["permissions"],
+      "legacy_values": {"allow": ["Bash(python3 {loome}/install/loome.py doctor:*)"]}
     },
     {
       "kind": "hook-host",

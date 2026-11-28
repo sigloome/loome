@@ -38,7 +38,11 @@ Some declarations expand into those records instead of naming one directly:
                   where a host keeps permission rules; the adapter's
                   render_permissions() turns the merged policy (see
                   permissions.py) into json-list-items under "path" (a .json
-                  file) or the lines of one managed-file (any other file)
+                  file) or the lines of one managed-file (any other file).
+                  Rules are short strings users often write themselves, so
+                  these items are recognised by the install's record of the
+                  rules it wrote (local/permission-rules.json), never by
+                  value: a user's identical rule is left alone
 
 Install removes the pointers it finds that are no longer desired and writes
 the missing ones; uninstall removes every pointer it finds.
@@ -348,7 +352,12 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
         elif kind == "mcp-host":
             out.extend(_mcp_records(tree, spec, scope))
         elif kind == "permissions-host":
-            out.extend(permission_records(tree, spec, scope))
+            owned = _owned(scope) | {_rule_id(r) for r in _legacy_records(spec, scope)}
+            for rec in permission_records(tree, spec, scope):
+                if rec["kind"] == "json-list-item" and _rule_id(rec) not in owned and \
+                        _on_disk(scope, rec):
+                    continue  # the user's own identical rule: already in effect, stays theirs
+                out.append(rec)
         elif kind == "hook-trust":
             pass  # needs the hook records; computed below
         elif kind == "uses-format":
@@ -600,24 +609,70 @@ def permission_records(tree: Path, spec: dict, scope: Scope, policy: dict | None
             if (list_key, value) not in seen:
                 seen.add((list_key, value))
                 out.append({"kind": "json-list-item", "file": file,
-                            "path": [*spec["path"], list_key], "value": value})
+                            "path": [*spec["path"], list_key], "value": value, "owned": True})
     return out
 
 
-def _permission_values(spec: dict, scope: Scope, trees: list[Path]) -> dict[tuple, set]:
-    """Every rule loome may have written for a permissions-host, by (file, path).
+PERMISSION_RECORD = "permission-rules.json"  # in the install's local/
 
-    Rendered from the current policy plus every environment profile's rules, so
-    rules of an earlier environment are still recognised as loome's.
-    """
-    out: dict[tuple, set] = {}
-    tree = Path(spec.get("tree", trees[0]))
-    pol = permissions.merge(permissions.load(tree, scope), permissions.every_environment(tree))
-    for rec in permission_records(tree, spec, scope, pol):
-        if rec["kind"] == "json-list-item":
-            out.setdefault((rec["file"], tuple(rec["path"])), set()).add(
-                json.dumps(rec["value"], sort_keys=True))
+
+def _rule_id(rec: dict) -> str:
+    return json.dumps([rec["file"], list(rec["path"]), rec["value"]], sort_keys=True)
+
+
+def _owned(scope: Scope) -> set:
+    """The permission rules this install wrote into host files (by _rule_id)."""
+    try:
+        data = json.loads((scope.local / PERMISSION_RECORD).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    rules = data.get("rules") if isinstance(data, dict) else None
+    return {json.dumps(r, sort_keys=True) for r in rules or [] if isinstance(r, list) and len(r) == 3}
+
+
+def _set_owned(scope: Scope, rec: dict, owned: bool) -> None:
+    rules = _owned(scope)
+    rules.add(_rule_id(rec)) if owned else rules.discard(_rule_id(rec))
+    path = scope.local / PERMISSION_RECORD
+    if not rules:
+        if path.is_file():
+            path.unlink()
+        return
+    if not scope.root.is_dir():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, dump_json({"rules": [json.loads(r) for r in sorted(rules)]}))
+
+
+def _on_disk(scope: Scope, rec: dict) -> bool:
+    try:
+        lst = _json_list(_read_json(scope.host / rec["file"]), rec["path"], create=False)
+    except ValueError:
+        return False
+    return rec["value"] in (lst or [])
+
+
+def _permission_found(spec: dict, scope: Scope) -> list[dict]:
+    """loome's rules in a permissions-host .json file: recorded ones still on disk,
+    plus the legacy values an older loome wrote before the record existed."""
+    file = host_file(spec, scope)
+    out = []
+    for raw in sorted(_owned(scope)):
+        f, path, value = json.loads(raw)
+        rec = {"kind": "json-list-item", "file": f, "path": path, "value": value, "owned": True}
+        if f == file and _on_disk(scope, rec):
+            out.append(rec)
+    out += [r for r in _legacy_records(spec, scope) if _on_disk(scope, r)]
     return out
+
+
+def _legacy_records(spec: dict, scope: Scope) -> list[dict]:
+    """Rules an older loome wrote by value, before the record existed (`legacy_values`)."""
+    if not host_file(spec, scope).endswith(".json"):
+        return []
+    return [{"kind": "json-list-item", "file": host_file(spec, scope),
+             "path": [*spec["path"], list_key], "value": _expand_value(value, scope), "owned": True}
+            for list_key, values in (spec.get("legacy_values") or {}).items() for value in values]
 
 
 def _managed_content(spec: dict, scope: Scope) -> str:
@@ -712,8 +767,8 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
             elif s.get("match", "value") != "value":
                 raise LoomeError(f"{s['declared_by']}: unknown match {s['match']!r}")
         elif s.get("kind") == "permissions-host" and host_file(s, scope).endswith(".json"):
-            for loc, values in _permission_values(s, scope, trees).items():
-                json_values.setdefault(loc, set()).update(values)
+            for rec in _permission_found(s, scope):
+                add(rec)
         elif s.get("kind") == "hook-host":
             # Hook entries are recognised by command path, under every mapped event.
             for event in s["events"].values():
@@ -980,6 +1035,8 @@ def apply(scope: Scope, rec: dict) -> None:
         data = _read_json(file)
         _json_list(data, rec["path"], create=True).append(rec["value"])
         write_atomic(file, dump_json(data))
+        if rec.get("owned"):
+            _set_owned(scope, rec, True)
     elif kind == "git-config":
         git(host, "config", "--local", rec["key"], rec["value"])
     elif kind == "toml-table":
@@ -1038,6 +1095,8 @@ def remove(scope: Scope, rec: dict) -> None:
             else:
                 file.unlink()
                 rmdir_empty(file.parent, host)
+        if rec.get("owned"):
+            _set_owned(scope, rec, False)
     elif kind == "git-config":
         git(host, "config", "--local", "--unset", rec["key"], check=False)
     elif kind == "toml-table":

@@ -118,20 +118,3 @@ def config_policy(scope: Scope) -> dict:
 def load(tree: Path, scope: Scope) -> dict:
     """The merged policy tree renders for scope."""
     return merge(*package_policies(tree), environment_policy(scope), config_policy(scope))
-
-
-def every_environment(tree: Path) -> dict:
-    """The permissions of all of loome's environment profiles, merged.
-
-    Discovery uses it so a rule a previous environment added is still found
-    (and removed) after restore switches to an environment without it.
-    """
-    pols = []
-    for path in sorted((tree / ENV_DIR).glob("*.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8")).get("permissions")
-        except (OSError, ValueError, AttributeError):
-            continue
-        if data:
-            pols.append(check(data, path.name))
-    return merge(*pols)

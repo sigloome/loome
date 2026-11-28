@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_install import LoomeTestCase  # noqa: E402
+from test_restore import RestoreTestCase  # noqa: E402
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "fixtures/workspace-allow-20261128.json")
                      .read_text())
@@ -56,7 +57,7 @@ def codex_rules(path: Path) -> dict:
     return out
 
 
-class PermissionTestCase(LoomeTestCase):
+class PermissionTestCase(RestoreTestCase):
     @property
     def codex_home(self) -> Path:
         return self.home / ".codex"  # CODEX_HOME is unset in the tests
@@ -81,12 +82,12 @@ class ParityTests(PermissionTestCase):
         # Person-layer rules are not loome's to add.
         self.assertEqual([r for r in FIXTURE["allow"]["person"] if covered(r, perms["allow"])], [])
 
-    def test_codex_rules_cover_the_workspace_commands(self):
+    def test_codex_rules_keep_ask_and_deny_and_allow_only_loome_itself(self):
+        # A Codex "allow" would run the command outside the sandbox; inside it, Codex
+        # does not ask anyway, so the workspace commands need no Codex rule.
         self.restore_env("local")
         rules = codex_rules(self.codex_home / "rules/loome.rules")
-        as_bash = ["Bash(" + " ".join(w) + ":*)" for w in rules["allow"]]
-        commands = [r for r in FIXTURE["allow"]["loome"] if r.startswith("Bash(")]
-        self.assertEqual([r for r in commands if not covered(r, as_bash)], [])
+        self.assertEqual(rules["allow"], [("python3", "~/.loome/install/loome.py", "doctor")])
         prompts = ["Bash(" + " ".join(w) + ":*)" for w in rules["prompt"]]
         self.assertEqual([r for r in FIXTURE["ask"] if not covered(r, prompts)], [])
         self.assertIn(("git", "push", "--force"), rules["forbidden"])
@@ -118,19 +119,72 @@ class LayerTests(PermissionTestCase):
 
     def test_user_install_can_read_its_own_root(self):
         self.ok(self.install_user())
-        self.assertEqual(self.claude_permissions()["additionalDirectories"],
-                         [str((self.home / ".loome").resolve())])
+        root = str((self.home / ".loome").resolve())
+        perms = self.claude_permissions()
+        self.assertEqual(perms["additionalDirectories"], [root])
+        self.assertIn(f"Read(/{root}/secrets.env)", perms["deny"])
 
-    def test_user_rules_are_kept_and_loome_rules_removed_on_uninstall(self):
+    def test_user_rules_are_kept_even_when_identical_to_loome_rules(self):
         settings = self.home / ".claude/settings.json"
         settings.parent.mkdir(parents=True)
-        settings.write_text(json.dumps({"permissions": {"allow": ["Bash(git log*)"],
-                                                        "ask": ["Bash(make deploy)"]}}))
+        mine = {"permissions": {"allow": ["Bash(git status:*)", "Bash(python3:*)", "Bash(git log*)"],
+                                "ask": ["Bash(make deploy)"]}}
+        settings.write_text(json.dumps(mine))
         self.restore_env("local")
+        allow = self.claude_permissions()["allow"]
+        self.assertEqual(allow.count("Bash(git status:*)"), 1)
+        # Switching to bot drops loome's broad rules, never the user's identical one.
+        self.restore_env("bot")
+        self.assertIn("Bash(python3:*)", self.claude_permissions()["allow"])
         self.ok(self.loome("uninstall", "--user"))
-        self.assertEqual(json.loads(settings.read_text()),
-                         {"permissions": {"allow": ["Bash(git log*)"], "ask": ["Bash(make deploy)"]}})
+        self.assertEqual(json.loads(settings.read_text()), mine)
         self.assertFalse((self.codex_home / "rules/loome.rules").exists())
+
+    def test_rules_of_a_person_override_go_when_the_environment_changes(self):
+        person = self.make_person(servers={})
+        self.write_json(person / "environments/local.json",
+                        {"permissions": {"commands": {"allow": [["terraform"]]}}})
+        self.ok(self.restore("--env", "local", "--person", str(person)))
+        self.assertIn("Bash(terraform:*)", self.claude_permissions()["allow"])
+        self.ok(self.restore("--env", "bot", "--person", str(person)))
+        self.assertNotIn("Bash(terraform:*)", self.claude_permissions()["allow"])
+
+    def test_a_shrinking_policy_leaves_no_orphans(self):
+        cfg = self.write_json(self.home / ".loome/config/permissions.json",
+                              {"commands": {"allow": [["make", "test"]]}})
+        self.ok(self.install_user())
+        self.assertIn("Bash(make test:*)", self.claude_permissions()["allow"])
+        self.write_json(cfg, {})
+        self.ok(self.install_user())
+        self.assertNotIn("Bash(make test:*)", self.claude_permissions()["allow"])
+
+    def test_broken_policy_does_not_block_uninstall(self):
+        self.ok(self.install_user())
+        self.write_json(self.home / ".loome/config/permissions.json",
+                        {"commands": {"allow": [["make *"]]}})
+        self.ok(self.loome("uninstall", "--user"))
+        self.assertFalse((self.home / ".claude/settings.json").exists())
+
+    def test_claude_config_dir_moves_the_rules(self):
+        alt = self.tmp / "claude-config"
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(alt))
+        self.ok(self.loome("install", env=env))
+        self.assertIn("Bash(git status:*)",
+                      json.loads((alt / "settings.json").read_text())["permissions"]["allow"])
+        self.assertFalse((self.home / ".claude/settings.json").exists())
+        self.ok(self.loome("uninstall", "--user", env=env))
+        self.assertFalse((alt / "settings.json").exists())
+
+    def test_upgrade_takes_over_the_doctor_rule_an_older_loome_wrote(self):
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"permissions": {"allow": [
+            "Bash(python3 ~/.loome/install/loome.py doctor:*)"]}}))
+        self.ok(self.install_user())
+        allow = self.claude_permissions()["allow"]
+        self.assertEqual(allow.count("Bash(python3 ~/.loome/install/loome.py doctor:*)"), 1)
+        self.ok(self.loome("uninstall", "--user"))
+        self.assertFalse(settings.exists())
 
     def test_config_layer_adds_rules_and_bad_policy_is_refused(self):
         cfg = self.home / ".loome/config"
@@ -149,16 +203,17 @@ class LayerTests(PermissionTestCase):
 
 @unittest.skipUnless(shutil.which("codex"), "codex CLI not installed")
 class CodexExecpolicyTests(PermissionTestCase):
-    def check(self, *cmd) -> str:
+    def check(self, *cmd) -> str | None:
         p = subprocess.run(["codex", "execpolicy", "check", "--rules",
                             str(self.codex_home / "rules/loome.rules"), *cmd],
                            capture_output=True, text=True, env=self.env, check=True)
-        return json.loads(p.stdout)["decision"]
+        return json.loads(p.stdout).get("decision")  # None: no rule matched
 
     def test_real_codex_reads_the_rules(self):
         self.restore_env("local")
-        self.assertEqual(self.check("git", "status", "--short"), "allow")
-        self.assertEqual(self.check("python3", "x.py"), "allow")
+        self.assertEqual(self.check("python3", "~/.loome/install/loome.py", "doctor"), "allow")
+        self.assertIsNone(self.check("python3", "x.py"))  # sandboxed, no escalation rule
+        self.assertEqual(self.check("git", "checkout", "--", "."), "prompt")
         self.assertEqual(self.check("git", "push", "origin", "main"), "prompt")
         self.assertEqual(self.check("rm", "-rf", "build"), "prompt")
         self.assertEqual(self.check("git", "push", "--force", "origin", "main"), "forbidden")

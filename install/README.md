@@ -87,17 +87,23 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 | `hook-host`（`file`、`path`、`events`、`ref`，可选 `skip_hooks`） | 宿主适配器 | `events` 把通用事件映射到宿主事件名；宿主没有的事件不写；`skip_hooks` 列出的 hook `id` 不登记。`command` 里的 `{loome}` 换成该宿主 shell 里指向安装目录的写法（`ref`） |
 | `hook-trust` | 宿主适配器 | 宿主只运行信任过的 hook 时，适配器模块为 loome 自己的每个 hook 写信任记录（`toml-table`），序号按安装后的位置算 |
 | `mcp-host`（`file`、`table`、`ref`） | 宿主适配器 | 适配器模块的 `render_mcp()` 把 `config/connectors.json` 里的服务渲染成 `toml-table`（`.json` 文件为 `json-member`），`owns_mcp()` 只按启动命令认领。`file` 可以按范围写成 `{"user": …, "repo": …}` |
-| `permissions-host` (`file`, and `path` for a `.json` file) | host adapter | The module's `render_permissions(policy, ctx)` turns the merged permission policy (below) into host rules: for a `.json` file, a `json-list-item` per rule under `path` + `allow`/`ask`/`deny`/…; for any other file, the lines of one `managed-file`. Rules any environment profile could have added are recognised too, so switching environments removes them |
+| `permissions-host` (`file`, and `path` for a `.json` file) | host adapter | The module's `render_permissions(policy, ctx)` turns the merged permission policy (below) into host rules: for a `.json` file, a `json-list-item` per rule under `path` + `allow`/`ask`/`deny`/…; for any other file, the lines of one `managed-file`. The rules are recognised by the install's record of what it wrote (`local/permission-rules.json`), not by value: a rule the user already has stays the user's, and a rule that drops out of the policy (environment switch, a smaller config) is removed. `legacy_values` names rules an older loome wrote before the record existed |
 
 **Permission policy.** Which commands and connector tools run without asking is a host-neutral policy (format and layers in `loome_install/permissions.py`). A command entry is a word prefix (`["git", "status"]` covers it with any arguments), and a tool entry is `[server, tool]`. Each layer adds rules, and the host's own order decides conflicts: deny, then ask, then allow.
 
 | Layer | Where |
 | --- | --- |
-| loome | `core/permissions.json`: local, non-destructive commands are allowed; `git push`, `git reset --hard` and `rm -rf` ask; force-pushes are denied. An adapter's own `permissions.json` adds rules for its tools (Claude's built-in read tools, the read-only `dws chat` commands). |
-| environment (user install only) | `permissions` in the profile the last `loome restore --env` applied (recorded in `local/environment.json`). `local` adds broad rules (interpreters, package managers, `curl`, `scp`); the other profiles add none. |
+| loome | `core/permissions.json`: local commands that neither run project code nor discard work are allowed; `git push`, `git reset --hard`, the git commands that discard changes or branches (`checkout --`/`.`/`-f`, `switch -f`/`--discard-changes`, `branch -D`, `worktree remove`) and `rm -rf` ask; force-pushes are denied. An adapter's own `permissions.json` adds rules for its tools (Claude's built-in read tools, the read-only `dws chat` commands). |
+| environment (user install only) | `permissions` in the profile the last `loome restore --env` applied (recorded in `local/environment.json`). `local` adds broad rules (interpreters, package managers, linters and test runners, `curl`, `scp`); the other profiles add none. |
 | install config | `config/permissions.json` of the install. In a repo install this is the project layer, for example read tools of the project's connectors; in the user install it holds the person's additions. |
 
-Claude renders `Bash(<words>:*)` and `mcp__<server>__<tool>`. In a user install it also adds `additionalDirectories` with the install root, so reading loome's own files doesn't prompt. Codex renders `prefix_rule(...)` with the decisions allow, prompt and forbidden; tool rules have no Codex rules-file form and are skipped. Prefix rules only match the command's leading words, so a force flag placed after the remote (`git push origin main --force`) is not caught by the deny rule; it still asks, through the `git push` rule.
+Claude renders `Bash(<words>:*)` and `mcp__<server>__<tool>`. In a user install it also adds `additionalDirectories` with the install root, so reading loome's own files doesn't prompt. Codex renders ask and deny as `prefix_rule(...)` with prompt and forbidden. A Codex allow rule would run the command outside the sandbox, and inside the sandbox Codex doesn't ask anyway, so only loome's own launcher commands are rendered as allow. Tool rules have no Codex rules-file form and are skipped.
+
+Limits and side effects:
+- Prefix rules only match the command's leading words. A force flag after the remote (`git push origin main --force`) or written as `--force-with-lease=<ref>` is not caught by a deny rule; that push still asks, through the `git push` rule.
+- Claude checks ask rules before allow rules across all settings files, so loome's ask rules also apply when the user's own settings allow the same command.
+- `additionalDirectories` makes the whole user install readable without asking, `local/` (the state root) included. Reading `secrets.env` there stays denied by a `Read(//…/secrets.env)` rule the user install adds.
+- A repo install writes the whole policy into the repo's `.claude/settings.json`, which a project usually commits.
 
 其他字段：
 - `dir_env`：如 `{"CODEX_HOME": ".codex"}`，用户级安装时，若该环境变量有值，`.codex/` 下的路径改到它下面。值也可以是前缀表，如 Claude 的 `{"CLAUDE_CONFIG_DIR": {".claude": "", ".claude.json": ".claude.json"}}`。
