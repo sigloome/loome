@@ -72,8 +72,9 @@ class MigrateUserTests(LoomeTestCase):
         files = self.files()
         self.assertEqual(sorted(files), ["connectors.json", "environments/local.json"])
         profile = json.loads(files["environments/local.json"])
-        # Claude wins over Codex's "ask"; bypass is stored; sandbox and network come from each host.
-        self.assertEqual(profile["posture"], {"permission_mode": "bypass", "sandbox": False, "network": True})
+        # The stricter value wins a clash: Codex's "ask" over Claude's bypass, Codex's sandbox over
+        # Claude's disabled one; network comes from Codex only.
+        self.assertEqual(profile["posture"], {"permission_mode": "ask", "sandbox": True, "network": True})
         pol = permissions.check(profile["permissions"], "p")
         self.assertIn(["make", "test"], pol["commands"]["allow"])
         self.assertIn(["ssh", "devbox"], pol["commands"]["allow"])  # the person's own, no host-alias split
@@ -92,6 +93,29 @@ class MigrateUserTests(LoomeTestCase):
         self.assertIn("permission_mode", proc.stdout)
         restore.check_person(self.person)  # the layer restore accepts
 
+    def test_lossy_codex_values_are_dropped_not_loosened(self):
+        self.write(self.home / ".claude/settings.json", {"permissions": {"allow": []}})
+        self.write(self.codex / "config.toml", 'approval_policy = "untrusted"\nsandbox_mode = "read-only"\n')
+        proc = self.ok(self.migrate())
+        self.assertNotIn("posture", json.loads((self.person / "environments/local.json").read_text()))
+        self.assertIn("untrusted", proc.stdout)
+        self.assertIn("read-only", proc.stdout)
+
+    def test_restore_on_the_same_machine_after_capture_has_no_conflict(self):
+        self.write(self.codex / "config.toml", 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n')
+        self.ok(self.loome("install"))
+        self.ok(self.migrate())
+        self.write(self.home / ".claude.json", {"projects": {}})  # the report's next step: servers moved
+        proc = self.loome("restore", "--env", "local", "--person", str(self.person))
+        self.assertIn(proc.returncode, (0, 3), proc.stdout + proc.stderr)
+        self.assertNotIn("CONFLICT", proc.stdout)
+        settings = json.loads((self.home / ".claude/settings.json").read_text())
+        self.assertEqual(settings["permissions"]["defaultMode"], "bypassPermissions")
+        # The user's own setting stays theirs: uninstall leaves it.
+        self.ok(self.loome("uninstall", "--user"))
+        settings = json.loads((self.home / ".claude/settings.json").read_text())
+        self.assertEqual(settings["permissions"]["defaultMode"], "bypassPermissions")
+
     def test_a_new_machine_restores_the_captured_settings(self):
         self.ok(self.migrate())
         other = self.tmp / "machine2"
@@ -101,7 +125,7 @@ class MigrateUserTests(LoomeTestCase):
         proc = self.loome("restore", "--env", "local", "--person", str(self.person), env=env2)
         self.assertIn(proc.returncode, (0, 3), proc.stdout + proc.stderr)  # 3: secrets not on it yet
         settings = json.loads((other / ".claude/settings.json").read_text())
-        self.assertEqual(settings["permissions"]["defaultMode"], "bypassPermissions")
+        self.assertEqual(settings["permissions"]["defaultMode"], "default")  # the stricter "ask"
         self.assertIn("Bash(make test:*)", settings["permissions"]["allow"])
         self.assertIn("Bash(curl:*)", settings["permissions"]["allow"])  # the local profile's own
         self.assertTrue((other / ".codex/local.config.toml").is_file())

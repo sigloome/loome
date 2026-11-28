@@ -182,8 +182,14 @@ def manual_hook_managers(repo: Path, doctor_cmd: str | None) -> list[str]:
 
 
 def doctor_command(root: Path) -> str:
-    """The command a hook line runs: the doctor of an install (quiet, non-zero on a problem)."""
-    return f"python3 -B {shlex.quote(str(root / 'install' / 'loome.py'))} doctor --quiet"
+    """The command a hook line runs: the retention check of the repo, staged items only, so an
+    item committed earlier (doctor's to report) never stalls later commits."""
+    return f"python3 -B {shlex.quote(str(root / 'install' / 'loome.py'))} retention check --staged --repo ."
+
+
+def blocking(problems: list[str]) -> list[str]:
+    """The retention problems that stop a commit: a staged strip/ignore file, loome content left in."""
+    return [p for p in problems if " is staged but its mode is " in p or "still contains loome content" in p]
 
 
 def fragments(kind: str, repo: Path) -> list[str]:

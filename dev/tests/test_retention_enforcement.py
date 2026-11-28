@@ -82,7 +82,7 @@ class RetentionEnforcementTests(RestoreTestCase):
         text = (clone / ".husky/pre-commit").read_text()
         self.assertEqual(text.count("# loome"), 1)
         lines = text.splitlines()
-        self.assertTrue(lines[1].endswith(" doctor --quiet # loome"), lines)
+        self.assertTrue(lines[1].endswith(" retention check --staged --repo . # loome"), lines)
         self.assertEqual(lines[2], "exec npm test")
         self.assertEqual(self.git_in(clone, "status", "--porcelain"), "")
         (clone / ".husky/pre-commit").write_text(text.replace("npm test", "npm test -- --ci"))
@@ -90,6 +90,19 @@ class RetentionEnforcementTests(RestoreTestCase):
         self.assertNotIn("loome", self.git_in(clone, "show", "HEAD:.husky/pre-commit"))
         self.assertIn("--ci", self.git_in(clone, "show", "HEAD:.husky/pre-commit"))
         self.assertEqual(self.git_in(clone, "status", "--porcelain"), "")
+
+    def test_hook_line_check_ignores_items_committed_earlier(self):
+        clone = self.plain_clone("old")
+        self.restore_ok(clone)
+        (clone / ".mcp.json").write_text("{}\n")
+        self.git_in(clone, "add", "-f", ".mcp.json")
+        self.git_in(clone, "commit", "-qm", "old mistake")
+        check = ("retention", "check", "--repo", ".")
+        self.assertEqual(self.loome(*check, cwd=clone).returncode, 1)  # doctor's to report
+        self.ok(self.loome(*check, "--staged", cwd=clone))  # never stalls later commits
+        (clone / ".mcp.json").write_text('{"a": 1}\n')
+        self.git_in(clone, "add", "-f", ".mcp.json")
+        self.assertEqual(self.loome(*check, "--staged", cwd=clone).returncode, 1)
 
     def test_apply_command_merges_the_line_too(self):
         clone = self.husky_clone()

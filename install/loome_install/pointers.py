@@ -390,7 +390,12 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
                     continue  # the user's own identical rule: already in effect, stays theirs
                 out.append(rec)
         elif kind == "posture-host":
-            out.extend(posture_records(tree, spec, scope))
+            owned = _owned(scope, POSTURE_RECORD)
+            for rec in posture_records(tree, spec, scope):
+                if rec["kind"] == "json-member" and _rule_id(rec) not in owned \
+                        and _json_value(scope, rec["file"], rec["path"]) == json.dumps(rec["value"]):
+                    continue  # the user's own identical setting: already in effect, stays theirs
+                out.append(rec)
         elif kind == "hook-trust":
             pass  # needs the hook records; computed below
         elif kind == "uses-format":
@@ -656,6 +661,8 @@ def posture_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
     posture = env.get("posture")
     if not posture or not env.get("env"):
         return []
+    from . import posture as posture_mod  # noqa: PLC0415 - posture imports nothing of ours
+    posture = posture_mod.check(posture, env["env"])  # a hand-edited record never loosens bot
     mod = load_module(tree, spec)
     if mod is None or not hasattr(mod, "render_posture"):
         raise LoomeError(f"{spec['declared_by']}: posture-host needs a module with render_posture()")
@@ -670,6 +677,17 @@ def posture_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
     return [{"kind": "managed-file", "file": file, "content": "\n".join(lines) + "\n"}]
 
 
+def _json_value(scope: Scope, file: str, path: list) -> str | None:
+    """The JSON text of the value at path in a host .json file, or None."""
+    try:
+        node = _read_json(scope.host / file)
+    except ValueError:
+        return None
+    for part in path:
+        node = node.get(part) if isinstance(node, dict) else None
+    return None if node is None else json.dumps(node)
+
+
 def _posture_found(spec: dict, scope: Scope) -> list[dict]:
     """loome's posture settings on disk: recorded json values that still hold
     the value loome wrote, or generated per-environment files."""
@@ -680,13 +698,7 @@ def _posture_found(spec: dict, scope: Scope) -> list[dict]:
             f, path, value = json.loads(raw)
             if f != file:
                 continue
-            try:
-                node = _read_json(scope.host / f)
-            except ValueError:
-                continue
-            for part in path:
-                node = node.get(part) if isinstance(node, dict) else None
-            if node is not None and json.dumps(node) == json.dumps(value):
+            if _json_value(scope, f, path) == json.dumps(value):
                 out.append({"kind": "json-member", "file": f, "path": path, "value": value,
                             "owned": True})
         return out
@@ -1091,7 +1103,7 @@ def blocker(scope: Scope, rec: dict, freed: set) -> str | None:
             node = node.get(part)
             if node is None:
                 break
-            if not isinstance(node, dict):
+            if not isinstance(node, dict) and depth < len(rec["path"]) - 1:
                 where = ".".join(rec["path"][: depth + 1])
                 return f"{rec['file']}: {where} is not an object ({type(node).__name__})"
         if node is not None and ("json-member", rec["file"], tuple(rec["path"])) not in freed:

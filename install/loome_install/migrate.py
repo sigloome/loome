@@ -39,6 +39,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from . import mcp_config, permissions, pointers, secrets
+from . import posture as posture_mod
 from .common import (CONFIG_NAME, LOOME_DIRNAME, LoomeError, Scope, dump_json, user_scope,
                      write_atomic)
 
@@ -501,7 +502,7 @@ def collect_user(source: Path) -> list[dict]:
 
 
 def _posture(m: Migration, reads: list[dict]) -> dict:
-    """One posture from every adapter's; the adapter with the lowest posture_rank wins a clash."""
+    """One posture from every adapter's; when two hosts disagree the stricter value is kept."""
     out: dict = {}
     won: dict[str, tuple] = {}
     for r in sorted(reads, key=lambda r: (r.get("posture_rank", 100), r["adapter"])):
@@ -514,8 +515,12 @@ def _posture(m: Migration, reads: list[dict]) -> dict:
             if key not in out:
                 out[key], won[key] = posture[key], (r["adapter"],)
             elif out[key] != posture[key]:
+                keep = posture_mod.stricter(key, out[key], posture[key])
                 m.add("notes", r["adapter"], f"posture {key}",
-                      f"{posture[key]!r} here, {out[key]!r} from {won[key][0]}; kept the latter")
+                      f"{posture[key]!r} here, {out[key]!r} from {won[key][0]}; kept the stricter "
+                      f"{keep!r}")
+                if keep != out[key]:
+                    out[key], won[key] = keep, (r["adapter"],)
     return {k: out[k] for k in POSTURE_KEYS if k in out}
 
 

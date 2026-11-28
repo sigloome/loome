@@ -37,6 +37,16 @@ def loosening(posture: dict) -> list[str]:
     return out
 
 
+_STRICT = {"permission_mode": {"ask": 0, "accept-edits": 1, "bypass": 2},
+           "sandbox": {True: 0, False: 1}, "network": {False: 0, True: 1}}
+
+
+def stricter(key: str, a, b):
+    """The stricter of two values of one posture key."""
+    rank = _STRICT[key]
+    return a if rank.get(a, 0) <= rank.get(b, 0) else b
+
+
 def check(data, env: str) -> dict:
     """A validated posture (an empty dict when absent); raises LoomeError."""
     if data is None:

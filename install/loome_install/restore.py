@@ -148,6 +148,8 @@ def environment(source: Path, name: str, person: Path | None) -> dict:
                 raise LoomeError(f"{own}: invalid JSON ({exc})") from None
             if not isinstance(extra, dict):
                 raise LoomeError(f"{own}: must be an object")
+            if name != posture.LOOSEN_ENV:
+                _only_tightens(prof, extra, own)
             for k, v in extra.items():
                 if k == "permissions" and prof.get(k) is not None and v is not None:
                     # Rules add to the profile's own (lists are a union; deny still wins).
@@ -166,6 +168,37 @@ def environment(source: Path, name: str, person: Path | None) -> dict:
                                     and all(isinstance(n, str) for n in enabled)):
         raise LoomeError(f"environment {name}: 'enabled' must be a list of connector names")
     return prof
+
+
+_PERSON_RANK = {False: 0, "owner": 1, True: 2}  # how much of the person layer a run gets
+
+
+def _only_tightens(prof: dict, extra: dict, own: Path) -> None:
+    """Outside `local` the person's profile may only tighten (docs/decisions.md 2026-11-28:
+    only an environment profile loosens the posture, and only `local`; other layers tighten)."""
+    why = []
+    rules = extra.get("permissions")
+    if isinstance(rules, dict):
+        why += [f"{s}.allow" for s in permissions.SECTIONS
+                if isinstance(rules.get(s), dict) and rules[s].get("allow")]
+    if "extensions" in extra:
+        base = (prof.get("extensions") or {}).get("person", True)
+        new = extra["extensions"].get("person", True) if isinstance(extra["extensions"], dict) else None
+        if new not in _PERSON_RANK or not isinstance(new, (bool, str)) \
+                or _PERSON_RANK[new] > _PERSON_RANK.get(base, 2):
+            why.append("extensions.person")
+    if "connectors" in extra:
+        conn = extra["connectors"] if isinstance(extra["connectors"], dict) else {}
+        base = prof.get("connectors") or {}
+        why += [f"connectors.{k}" for k, v in conn.items() if v is not False and base.get(k, True) is False]
+    base_on = prof.get("enabled")
+    if "enabled" in extra and base_on is not None and (
+            extra["enabled"] is None or not set(extra["enabled"] or []) <= set(base_on)):
+        why.append("enabled")
+    if why:
+        raise LoomeError(f"{own}: {', '.join(why)} would loosen this environment; outside "
+                         f"{posture.LOOSEN_ENV!r} the person layer may only tighten it (ask/deny "
+                         "rules, fewer connectors or extensions)")
 
 
 def check_extension_names(source: Path, user: Scope, layer: Path) -> None:

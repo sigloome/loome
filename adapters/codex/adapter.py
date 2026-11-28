@@ -462,8 +462,10 @@ def migrate_read(repo: str) -> dict:
 # approval_policy never is the bypass mode; the sandbox and its network switch map to
 # the posture keys (see core/environments/README.md).
 
-_APPROVAL = {"never": "bypass", "on-request": "ask", "untrusted": "ask", "on-failure": "ask"}
-_SANDBOX = {"danger-full-access": False, "workspace-write": True, "read-only": True}
+# untrusted, on-failure and read-only are stricter than any posture value renders back,
+# so they are reported (dropped), never stored as something looser.
+_APPROVAL = {"never": "bypass", "on-request": "ask"}
+_SANDBOX = {"danger-full-access": False, "workspace-write": True}
 
 
 def migrate_read_user(ctx: dict) -> dict:
@@ -485,8 +487,10 @@ def migrate_read_user(ctx: dict) -> dict:
                 if isinstance(data[key], str) and data[key] in table:
                     posture[field] = table[data[key]]
                 else:
-                    out["notes"].append({"source": src, "item": key, "layer": "dropped",
-                                         "why": "no loome posture for this value"})
+                    out["notes"].append({"source": src, "item": f"{key} = {data[key]!r}",
+                                         "layer": "dropped",
+                                         "why": "no loome posture for this value (storing the "
+                                                "nearest one would loosen it)"})
         wsw = data.get("sandbox_workspace_write") or {}
         if not isinstance(wsw, dict):
             raise ValueError(f"{src}: 'sandbox_workspace_write' must be a table")

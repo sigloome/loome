@@ -257,8 +257,8 @@ def retention_block(target):
         found = restore.retention_problems(INSTALL_ROOT, user_scope(), root)
     except Exception:  # noqa: BLE001 - a broken check must not block every commit
         return ''
-    blocking = [p for p in found or [] if ' is staged but its mode is ' in p or 'still contains loome content' in p]
-    return '\n'.join(blocking)
+    from loome_install import retention
+    return '\n'.join(retention.blocking(found or []))
 
 
 def decide(command, cwd):

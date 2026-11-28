@@ -126,6 +126,16 @@ class PostureTests(ProfileTestCase):
         self.assertIn("permissions.defaultMode", proc.stdout)
         self.assertEqual(self.settings()["permissions"]["defaultMode"], "acceptEdits")
 
+    def test_a_single_value_conflict_says_already_exists(self):
+        path = self.home / ".claude/settings.json"
+        data = self.settings()
+        data["skipDangerousModePermissionPrompt"] = False
+        path.write_text(json.dumps(data))
+        self.profile("local", {"posture": {"permission_mode": "bypass"}})
+        proc = self.restore("local")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("skipDangerousModePermissionPrompt already exists", proc.stdout)
+
     def test_person_overrides_single_posture_keys(self):
         self.profile("local", {"posture": {"permission_mode": "accept-edits"}})
         self.ok(self.restore("local"))
@@ -143,12 +153,21 @@ class PermissionLayerTests(ProfileTestCase):
         self.assertIn("Bash(make test:*)", perms["allow"])
         self.assertIn("Bash(curl:*)", perms["allow"])  # the local profile's own rule stays
         self.assertIn("Bash(curl -T:*)", perms["deny"])
-        # In a profile without rules of its own, the person's rules are the profile's.
-        self.profile("cloud", {"permissions": {"commands": {"allow": [["make", "test"]]}}})
-        self.ok(self.restore("cloud"))
-        perms = self.settings()["permissions"]
-        self.assertIn("Bash(make test:*)", perms["allow"])
-        self.assertNotIn("Bash(curl:*)", perms["allow"])
+
+    def test_outside_local_the_person_layer_only_tightens(self):
+        for bad in ({"extensions": {"person": True}},
+                    {"permissions": {"commands": {"allow": [["curl"]]}}},
+                    {"connectors": {"project": True, "person": True}}):
+            self.profile("bot", bad)
+            before = self.snapshot(self.home)
+            proc = self.restore("bot")
+            self.assertEqual(proc.returncode, 2, (bad, proc.stdout, proc.stderr))
+            self.assertIn("may only tighten", proc.stderr)
+            self.assertEqual(before, self.snapshot(self.home))
+        self.profile("bot", {"extensions": {"person": False},
+                             "permissions": {"commands": {"deny": [["curl"]]}}})
+        self.ok(self.restore("bot"))
+        self.assertIn("Bash(curl:*)", self.settings()["permissions"]["deny"])
 
     def test_bad_person_rules_are_refused(self):
         self.profile("local", {"permissions": {"commands": {"allow": ["make"]}}})

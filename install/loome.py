@@ -110,7 +110,10 @@ def _retention_problems() -> list[str]:
         root = repo_root(Path.cwd())
     except LoomeError:
         return []
-    found = restore.retention_problems(SOURCE_ROOT, user_scope(), root)
+    try:
+        found = restore.retention_problems(SOURCE_ROOT, user_scope(), root)
+    except LoomeError as exc:  # e.g. a broken person profile: one problem, not a crash
+        return [f"retention {root}: cannot check ({exc})"]
     return [f"retention {root}: {p}" for p in found or []]
 
 
@@ -156,6 +159,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("retention", help="retention pointers of a clone")
     p.add_argument("action", choices=("apply", "check"))
     p.add_argument("--repo", type=Path, required=True)
+    p.add_argument("--staged", action="store_true",
+                   help="check: only what would stop a commit (the hook line's mode)")
     ext_cli.add_parser(sub)
     p = sub.add_parser("migrate", help="turn existing host config into .loome/config/ (config) "
                                        "or into the env repo (user)")
@@ -219,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
                       file=out)
                 return 0
             problems = retention.check(root, modes, host_files=host_files)
+            if args.staged:
+                problems = retention.blocking(problems)
             for prob in problems:
                 print(f"PROBLEM {prob}", file=out)
             return 1 if problems else 0
