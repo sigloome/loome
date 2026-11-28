@@ -179,8 +179,33 @@ class SessionRulesTests(ProjectRulesTestCase):
         self.assertNotIn("Project rules", self.session_context(self.src))
         self.rules.write_text("- x " * 5000)
         text = self.session_context(self.dst)
-        self.assertIn(f"read {self.rules}", text)
-        self.assertLess(len(text), 12000)
+        self.assertIn(f"in {self.rules} (too long", text)
+        self.assertNotIn("- x - x", text)
+
+    def test_combined_output_stays_under_both_hosts_caps(self):
+        # Claude Code previews only 2,000 characters past 10,000; Codex's default
+        # cap is 2,500 tokens. loome's rules come first and stay whole.
+        sys.path.insert(0, str(self.home / ".loome/core/hooks"))
+        self.addCleanup(sys.path.remove, str(self.home / ".loome/core/hooks"))
+        import session_rules  # noqa: PLC0415
+        alone = self.session_context(self.src)
+        self.assertIn("**Deleting files**", alone)
+        self.assertTrue(session_rules.fits(alone))
+        person = self.tmp / "bob-env"
+        (person / "rules").mkdir(parents=True)
+        (person / "rules/long.md").write_text("Always do the thing. " * 600)
+        self.ok(self.loome("restore", "--env", "local", "--person", str(person)))
+        for body in ("- 新增文件时同步更新目录索引。\n" * 300, "- keep the index current\n" * 2000,
+                     "- 新增文件时同步更新目录索引。\n" * 5):
+            self.rules.write_text(body)
+            text = self.session_context(self.dst)
+            self.assertLessEqual(len(text), 10000)
+            self.assertLessEqual(session_rules.estimated_tokens(text), 2500)
+            self.assertTrue(text.startswith(alone.split("\n\n")[0]))
+            self.assertIn("**Deleting files**", text)
+            self.assertIn("Project rules", text)
+        # A short file still goes in whole.
+        self.assertIn("新增文件时同步更新目录索引", text)
 
 
 class OwnCommandTests(LoomeTestCase):
