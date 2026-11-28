@@ -24,11 +24,16 @@ name = "loome install --user"
 run = ["python3", "{loome_src}/install/loome.py", "install", "--user"]
 
 [[steps]]
-# TODO: the project config source (a committed .loome/config/ for the workspace data
-# repo) does not exist yet. The builtin copies <bench>/arms/project-config/* into
-# <cwd>/.loome/config/ when that directory exists and otherwise only warns.
-name = "project config into .loome/config"
-run = "builtin:project_config"
+# The project's .loome/config/ (permissions, connectors with secret names only, doc
+# budget) comes from loome's own migration of the workspace host config, never from
+# hand-written bench files (decision 2026-11-28). It reads the real workspace working
+# tree read-only and writes into the arm's checkout.
+# TODO when the command lands: confirm the target flag (`--repo` assumed) and keep the
+# mapping report it prints in build.log.
+name = "loome migrate config"
+run = ["python3", "{loome_src}/install/loome.py", "migrate", "config", "--from", "{workspace_src}",
+       "--repo", "{cwd}"]
+requires = "loome migrate config"
 
 [[steps]]
 # The importer also reads local/intake/items/*.json; the same files go to arm A.
