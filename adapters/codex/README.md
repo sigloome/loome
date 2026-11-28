@@ -11,6 +11,7 @@ Codex（codex-cli）的适配器。与 Claude Code 适配器能力相同的地�
 | hook 信任 | 用户级 `$CODEX_HOME/config.toml` 的 `[hooks.state."…"]`（两种范围都写这里） | 记录的键指向 loome 的 hook 位置 |
 | MCP 服务 | `$CODEX_HOME/config.toml` / `<仓库>/.codex/config.toml` 里的 `[mcp_servers.<名>]` 表 | 表里的命令（启动器或 header 助手）指向安装目录 |
 | 只读命令放行 | `$CODEX_HOME/rules/loome.rules` / `<仓库>/.codex/rules/loome.rules`，放行 `python3 {loome}/install/loome.py doctor` | 整个文件由 loome 生成，首行是 loome 标记 |
+| Rules file (optional, off by default) | User install only: the `<!-- loome -->` block in `$CODEX_HOME/AGENTS.md`; a repo's `AGENTS.md` is handled by `core/formats/agents-md/` (see its README) | The marker lines |
 
 `$CODEX_HOME` 未设置时为 `~/.codex`。用户级安装按安装时的 `CODEX_HOME` 落位；换了 `CODEX_HOME` 后要重新安装，卸载也要在同样的 `CODEX_HOME` 下运行。
 

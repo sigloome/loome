@@ -17,6 +17,8 @@
       }
     },
     {"kind": "hook-trust"},
+    {"kind": "agents-md", "file": ".codex/AGENTS.md", "scopes": ["user"],
+     "dir_env": {"CODEX_HOME": ".codex"}},
     {
       "kind": "mcp-host",
       "file": ".codex/config.toml",

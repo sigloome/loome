@@ -174,10 +174,10 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
             p.notes.append(".gitignore entry for .loome/local/ kept: the directory still exists")
         found = [r for r in found if r not in keep]
     want_keys = {pointers.key(r) for r in want}
-    # A TOML table that is already exactly right stays where it is: rewriting
-    # it would move it to the end of a file Codex may have reordered.
+    # A TOML table or AGENTS.md block that is already exactly right stays
+    # where it is: rewriting it would move it to the end of its file.
     unchanged = {pointers.key(r) for r in found
-                 if r["kind"] == "toml-table" and pointers.key(r) in want_keys}
+                 if r["kind"] in ("toml-table", "agents-md") and pointers.key(r) in want_keys}
     stuck = set()
     for rec in found:
         why = None if pointers.key(rec) in unchanged else pointers.unremovable(scope, rec)

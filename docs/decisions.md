@@ -2,6 +2,27 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (porting the workspace rules and core skills: decided by the agent)
+
+Minimum-v1 items 2–4 of the A/B design (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5). The port session decided these under the "does the work; asks only for decisions" principle. They follow the recorded decisions on skill types, the `AGENTS.md` block and English docs, and none conflicts with anything the user said. The user can overturn any of them.
+
+- **Rules go in `core/rules/`, with the router at `core/router.md`.** The always-on rules are loome's own, not third-party practices, and not skills because they apply to every task: when to ask, change scope, delegation, shell commands (permission-prompt explanation, fewer prompts, `trash`, agent temp folders) and artifact placement. Classification check: `core/` already holds general content that names no tool, and the name `rules` clashes with nothing. The router holds the short form of each rule, the skill table and the names skills use (`<loome>`, `<state-root>`, project config `paths`). A test keeps the table complete.
+- **The `AGENTS.md` block is a pointer kind, `agents-md`.** It is written only when the install's `config/loome.json` sets `"agents_md": true`; the template now says `false`. The text is one sentence naming the router. The repo scope writes `AGENTS.md`, and also `CLAUDE.md` when that file exists on its own and does not import `@AGENTS.md`. The user scope writes `~/.claude/CLAUDE.md` and `$CODEX_HOME/AGENTS.md`. A block that is already right stays in place. A symlinked file or an unmatched marker is a conflict. Details are in `core/formats/agents-md/README.md`.
+- **Ported skills are the loome type, placed by host-neutrality.** `following-development-process`, `reviewing-changes`, `surveying-technology-options`, `tracking-deferred-work` and `checking-mcp-servers` go in `core/skills/`. `auditing-permission-prompts` goes in `adapters/claude-code/skills/`, because it reads Claude desktop logs. Each skill carries `metadata.loome-kind: loome` and `metadata.source`. Long docs move into the owning skill's `references/`. Links stay inside the skill, because hosts load skills through symlinks. Other files are referred to by `<loome>/…` path or skill name.
+- **Project-specific parts become project config.** They are referenced through `paths.<name>` in the project's `.loome/config/project.json`, each with a default. Examples are `project_rules`, `release_handbook`, `deferred_work`, `research`, `process_records`, `permission_audit`, `test_hosts`, `test_accounts`, `data_changes` and `agent_tmp`. The text they replace (TAPD commit keyword, SQL registry, test hosts, username, Figma draft tabs, browser preference) belongs in the project's own rules doc. It is not stored in loome, because the repo holds no project data. Defaults that were `local/…` in the workspace are now under the state root.
+- **Behaviour is kept, not improved.** Translations keep the steps, gates, thresholds and "never" lists, and skill descriptions keep the source triggers. Known differences are listed in the session report:
+  - `check_mcp.py` also reads loome's `connectors.json` (through `secret-exec`) and skips URL servers instead of crashing;
+  - `audit.py` takes the project root as a parameter instead of a hard-coded workspace path.
+- **Not ported here:**
+  - `summarizing-requirement-mrs` and `drafting-weekly-report` are project and user skills;
+  - `link-skills.sh` is replaced by install's skill links;
+  - the rm guard hook is owned by the hook port;
+  - the Codex compatibility review doc is host-specific and left for the Codex adapter;
+  - the delivery-workflow skills belong to their own port.
+- **Open:**
+  - With the block off (the default), nothing makes an agent read the router, so the always-on rules reach agents only through skills that link them. The benchmark's loome arm turns the block on.
+  - Retention `strip` for the block in repos (the clean filter) belongs to restore.
+
 ## 2026-11-28 (benchmark transcript collection: decided by the agent)
 
 The eval session handed item 10 of the A/B v1 scope ("both arms' transcripts can be found", workspace `project/research/harness-skills-framework/eval-loop.md` §11.5) to the provenance session, which decided these under the "does the work; asks only for decisions" principle. None conflicts with anything the user said; the user can overturn any of them.

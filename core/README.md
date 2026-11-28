@@ -1,13 +1,15 @@
 # core
 
-通用交付模型：与具体工具、具体项目类型都无关的部分。
+The general delivery model: everything independent of specific tools and project types.
 
-放这里：
-- 通用的 skills（`skills/<name>/SKILL.md`）、契约、端口定义、端口层面的通用逻辑（访问控制、外部写入确认等）。
-- `formats/`：多个工具共用的宿主格式。
+Put here:
+- [router.md](router.md): what agents read first, with the always-on rules in short form and the skill table.
+- `rules/`: the always-on working rules in full (when to ask, change scope, delegation, shell commands, artifact placement). See [rules/README.md](rules/README.md).
+- General skills (`skills/<name>/SKILL.md`), contracts, port definitions, and port-level common logic (access control, confirming external writes, and so on).
+- `formats/`: host formats several tools share.
 
-不放这里：
-- 任何具体工具名或工具专属逻辑（放 `adapters/<tool>/`）。
-- 只适用于某类项目的规则（放 `profiles/`）。
-- 第三方引入的实践（放 `practices/`）。
-- 安装、升级、体检的代码（放 `install/`）。
+Not here:
+- Any specific tool name or tool-specific logic (goes in `adapters/<tool>/`, including skills that only work on one host: `adapters/<tool>/skills/`).
+- Rules that apply only to one kind of project (`profiles/`), or to one project (that project's own rules doc, `paths.project_rules`).
+- Third-party practices (`practices/`).
+- Install, upgrade and doctor code (`install/`).

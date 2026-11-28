@@ -1,0 +1,5 @@
+{
+  "pointers": [
+    {"kind": "agents-md", "file": "AGENTS.md", "scopes": ["repo"]}
+  ]
+}

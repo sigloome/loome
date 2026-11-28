@@ -1,0 +1,86 @@
+"""Static checks on loome's own skills, rules and router (no install needed)."""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+GROUPS = ("core", "profiles", "practices", "adapters")
+LINK = re.compile(r"\]\(([^)\s]+)\)")
+# Workspace locations that must not leak into loome (see core/router.md for the
+# names loome uses instead).
+WORKSPACE_PATHS = ("modules/", "/code/workspace", "project/delivery", "local/requirements")
+
+
+def skills() -> list[Path]:
+    return sorted(p.parent for g in GROUPS for p in (REPO / g).rglob("SKILL.md"))
+
+
+def frontmatter(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    m = re.match(r"---\n(.*?)\n---\n", text, re.S)
+    return m.group(1) if m else ""
+
+
+def local_links(path: Path) -> list[str]:
+    out = []
+    for target in LINK.findall(path.read_text(encoding="utf-8")):
+        if re.match(r"[a-z]+:", target) or target.startswith("#"):
+            continue
+        out.append(target.split("#", 1)[0])
+    return out
+
+
+class SkillTests(unittest.TestCase):
+    def test_frontmatter(self):
+        self.assertTrue(skills())
+        for skill in skills():
+            fm = frontmatter(skill / "SKILL.md")
+            with self.subTest(skill=skill.name):
+                self.assertRegex(fm, rf"(?m)^name: {re.escape(skill.name)}$")
+                self.assertRegex(fm, r"(?m)^description: \S")
+                self.assertRegex(fm, r"(?m)^  loome-kind: loome$")
+
+    def test_router_lists_every_skill(self):
+        router = (REPO / "core/router.md").read_text(encoding="utf-8")
+        for skill in skills():
+            with self.subTest(skill=skill.name):
+                self.assertIn(f"| `{skill.name}` |", router)
+
+    def test_skill_links_stay_inside_the_skill(self):
+        # Hosts load skills through symlinks, so links that climb out of the
+        # skill directory resolve against the link, not the source.
+        for skill in skills():
+            for md in skill.rglob("*.md"):
+                for target in local_links(md):
+                    with self.subTest(file=md.relative_to(REPO).as_posix(), link=target):
+                        resolved = (md.parent / target).resolve()
+                        self.assertTrue(resolved == skill or skill in resolved.parents)
+                        self.assertTrue(resolved.exists())
+
+    def test_rule_and_router_links_resolve(self):
+        files = [REPO / "core/router.md", *sorted((REPO / "core/rules").glob("*.md"))]
+        for md in files:
+            for target in local_links(md):
+                with self.subTest(file=md.relative_to(REPO).as_posix(), link=target):
+                    self.assertTrue((md.parent / target).resolve().exists())
+
+    def test_no_workspace_paths(self):
+        # Provenance (the frontmatter's metadata.source, "Source:" lines of the
+        # rules) may name workspace paths; instructions may not.
+        files = [REPO / "core/router.md"]
+        files += [f for s in skills() for f in s.rglob("*") if f.is_file()
+                  and f.suffix in (".md", ".py")]
+        for f in files:
+            text = f.read_text(encoding="utf-8")
+            if f.name == "SKILL.md":
+                text = text.replace(frontmatter(f), "")
+            for needle in WORKSPACE_PATHS:
+                with self.subTest(file=f.relative_to(REPO).as_posix(), path=needle):
+                    self.assertNotIn(needle, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

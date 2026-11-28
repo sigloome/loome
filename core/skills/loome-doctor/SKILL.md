@@ -1,24 +1,26 @@
 ---
 name: loome-doctor
-description: 检查当前使用的 loome 安装是否完好（受管文件、宿主指针、本机状态目录的忽略规则）。在怀疑 loome 安装被改动、不完整，或提交前检查失败时使用。
+description: Check that the loome install in use is intact (managed files, host pointers, the ignore rule for the local state directory). Use when the loome install may have been changed or be incomplete, or when the pre-commit check fails.
+metadata:
+  loome-kind: loome
 ---
 
 # loome-doctor
 
-仓库里有仓库级安装（`.loome/install-ledger.json` 存在）时，在仓库内运行：
+When the repo has a repo-level install (`.loome/install-ledger.json` exists), run inside the repo:
 
 ```bash
 python3 .loome/install/loome.py doctor
 ```
 
-否则检查用户级安装：
+Otherwise check the user-level install:
 
 ```bash
 python3 ~/.loome/install/loome.py doctor
 ```
 
-- 退出码 0：安装完好。
-- 退出码 1：有问题，逐条列出（缺失、被改动、未登记的文件，缺失或过期的指针，`.loome/local/` 未被忽略）。
-- 退出码 2：无法检查（没有安装账本等）。
+- Exit code 0: the install is intact.
+- Exit code 1: problems, listed one per line (missing, modified or unregistered files; missing or stale pointers; `.loome/local/` not ignored).
+- Exit code 2: cannot check (no install ledger, and so on).
 
-不要直接修改安装目录下的受管文件。需要改动时，到 loome 源码仓库修改后重新安装。
+Do not edit managed files under the install directory. To change one, change the loome source repo and reinstall.

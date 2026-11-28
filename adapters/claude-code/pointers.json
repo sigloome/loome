@@ -1,6 +1,9 @@
 {
   "pointers": [
     {"kind": "skill-links", "dir": ".claude/skills"},
+    {"kind": "agents-md", "file": ".claude/CLAUDE.md", "scopes": ["user"]},
+    {"kind": "agents-md", "file": "CLAUDE.md", "scopes": ["repo"],
+     "only_if_exists": true, "skip_if_contains": "@AGENTS.md"},
     {
       "kind": "json-list-item",
       "file": ".claude/settings.json",

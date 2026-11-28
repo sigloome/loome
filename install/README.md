@@ -75,6 +75,7 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 | `git-config`（`key`、`value`，仅仓库级） | 本机 git config 的值等于声明值 |
 | `toml-table`（由 `mcp-host` 展开） | TOML 文件里某个表（如 `[mcp_servers.<名>]`），由适配器的 `owns_mcp()` 按启动命令认出；表里别处提到安装目录不算。内容完全没变的表原地不动 |
 | `managed-file`（`file`、`lines`、可选 `comment`） | 整个文件由 loome 生成，首行是 loome 标记注释 |
+| `agents-md`（`file`，可选 `only_if_exists`、`skip_if_contains`、`dir_env`） | 文件里 `<!-- loome -->` 到 `<!-- /loome -->` 的区块。只有所用安装的 `config/loome.json` 设了 `"agents_md": true` 才写；内容不变的区块原地不动。见 [core/formats/agents-md/README.md](../core/formats/agents-md/README.md) |
 | 安装自带：`.loome/local/` 忽略规则（仅仓库级） | `.gitignore` 里紧跟在 `# loome` 标记下的 `/.loome/local/` 一行；仓库已有别的规则忽略它时不写 |
 
 几种声明不直接对应一条指针，而是展开成上面的记录：
