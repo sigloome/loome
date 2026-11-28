@@ -2,6 +2,23 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (bug workflow decisions)
+
+The user accepted the four recommendations of the bug-workflow survey (workspace `local/research/harness-agnostic-core/W2-bug-feature-workflow.md`). This settles the open question in "bug fixing as a workflow: report, reproduce, fix" below.
+
+1. **Bugs and features share one workflow.** Bugs use the same 7 work-item states and add evidence gates:
+   - reproduction, required before intake accept;
+   - root cause, candidate fixes, a small benchmark and the fix decision, required before work starts;
+   - a regression test, required before release;
+   - notifying the reporter, required before done.
+2. **Reproduction is a hard gate for accepting a bug.** It happens in an environment set up from the report. A bug that can't be reproduced gets `needs_info`, then `declined` ("cannot reproduce"). Production incidents are first stopped outside the work-item flow; the bug item created afterwards passes every gate.
+3. **Bugs in loome itself are reported as issues on the GitLab mirror,** where colleagues can reach them.
+4. **A small benchmark of candidate fixes is the default.** It compares about two candidates on the repro test. It may be skipped only when one fix is obvious, and the reason must be written down.
+
+### 用户原话
+
+> Go as what you recommended
+
 ## 2026-11-28 (core principles)
 
 - Two principles are the basic idea of loome and take precedence in design conflicts; they are written out in [principles.md](principles.md):
