@@ -68,7 +68,10 @@ class RegistrationTests(LoomeTestCase):
     def test_user_install_registers_all_on_claude_and_commit_gate_on_codex(self):
         self.ok(self.install_user())
         claude = self.claude_hooks()
-        self.assertEqual(sorted(claude), ["PostToolUse", "PreToolUse"])
+        self.assertEqual(sorted(claude), ["PostToolUse", "PreToolUse", "SessionStart"])
+        rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f"'
+        # No matcher: Claude runs it for every source, including "compact".
+        self.assertEqual(claude["SessionStart"], [{"hooks": [{"type": "command", "command": rules_cmd}]}])
         self.assertEqual([e["matcher"] for e in claude["PreToolUse"]], ["Bash", "Bash"])
         self.assertEqual(self.commands(claude["PreToolUse"]), [
             'f="$HOME/.loome/core/hooks/commit_gate.py"; [ -f "$f" ] || exit 0; exec python3 "$f"',
@@ -76,14 +79,13 @@ class RegistrationTests(LoomeTestCase):
         self.assertEqual(claude["PostToolUse"][0]["matcher"], "Write|Edit|MultiEdit")
         self.assertIn('exec python3 "$f" hook', self.commands(claude["PostToolUse"])[0])
         codex = json.loads((self.codex_home / "hooks.json").read_text())["hooks"]
-        self.assertEqual(list(codex), ["PreToolUse"])
+        self.assertEqual(sorted(codex), ["PreToolUse", "SessionStart"])
         self.assertEqual(self.commands(codex["PreToolUse"]), [self.commands(claude["PreToolUse"])[0]])
-        # Codex runs only trusted hooks: install trusts the commit gate.
+        self.assertEqual(self.commands(codex["SessionStart"]), [rules_cmd])
+        # Codex runs only trusted hooks: install trusts the commit gate and the rules hook.
         state = tomllib.loads((self.codex_home / "config.toml").read_text())["hooks"]["state"]
-        self.assertEqual(len(state), 1)
-        (key, value), = state.items()
-        self.assertTrue(key.endswith(":pre_tool_use:0:0"), key)
-        self.assertTrue(value["trusted_hash"].startswith("sha256:"))
+        self.assertEqual(sorted(k.rsplit(":", 3)[1] for k in state), ["pre_tool_use", "session_start"])
+        self.assertTrue(all(v["trusted_hash"].startswith("sha256:") for v in state.values()))
         self.ok(self.loome("doctor", script=self.home / ".loome/install/loome.py"))
         before = self.snapshot(self.home), self.snapshot(self.codex_home)
         self.ok(self.install_user())
@@ -113,8 +115,41 @@ class RegistrationTests(LoomeTestCase):
         self.assertIn("rm_guard.py", self.commands(codex["PreToolUse"])[0])
 
     def run_hook(self, command, payload, cwd):
-        return subprocess.run(["sh", "-c", command], input=json.dumps(payload), text=True,
+        data = "not json" if payload is None else json.dumps(payload)
+        return subprocess.run(["sh", "-c", command], input=data, text=True,
                               capture_output=True, cwd=cwd, env=self.env)
+
+    def test_session_rules_reach_the_agent_and_are_inert_once_removed(self):
+        self.ok(self.install_user())
+        for event, cmd in (("SessionStart", self.commands(self.claude_hooks()["SessionStart"])[0]),
+                           ("SessionStart", self.commands(json.loads(
+                               (self.codex_home / "hooks.json").read_text())["hooks"]["SessionStart"])[0])):
+            for source in ("startup", "compact"):
+                r = self.run_hook(cmd, {"hook_event_name": event, "source": source,
+                                        "cwd": str(self.repo)}, self.repo)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                out = json.loads(r.stdout)["hookSpecificOutput"]
+                self.assertEqual(out["hookEventName"], "SessionStart")
+                text = out["additionalContext"]
+                self.assertIn("trash <path>", text)
+                self.assertIn("When to ask", text)
+                self.assertIn(str(self.home / ".loome/core/router.md"), text)
+                self.assertIn(f"]({self.home}/.loome/core/rules/asking-the-user.md)", text)
+                self.assertNotIn("## Skills", text)
+                self.assertLess(len(text), 8000)  # small: the short form only
+        # Malformed stdin still injects; a missing router injects nothing.
+        r = self.run_hook(cmd, None, self.repo)
+        self.assertIn("additionalContext", r.stdout)
+        (self.home / ".loome/core/router.md").unlink()
+        r = self.run_hook(cmd, {"hook_event_name": "SessionStart"}, self.repo)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        (self.home / ".loome/core/hooks/session_rules.py").unlink()
+        r = self.run_hook(cmd, {"hook_event_name": "SessionStart"}, self.repo)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        d = self.loome("doctor", script=self.home / ".loome/install/loome.py")
+        self.assertEqual(d.returncode, 1)
+        self.ok(self.loome("uninstall"))
+        self.assertFalse((self.codex_home / "hooks.json").exists())
 
     def test_installed_commands_run_and_are_inert_once_removed(self):
         self.ok(self.install_user())

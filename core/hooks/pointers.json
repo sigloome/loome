@@ -2,6 +2,12 @@
   "pointers": [
     {
       "kind": "hook",
+      "id": "session-rules",
+      "event": "session_start",
+      "command": "f=\"{loome}/core/hooks/session_rules.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\""
+    },
+    {
+      "kind": "hook",
       "id": "commit-gate",
       "event": "pre_tool_use",
       "matcher": "Bash",

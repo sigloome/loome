@@ -2,6 +2,20 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (always-on rules through a session-start hook: decided by the agent)
+
+The main session decided this. The reason: the A/B stage-0 check found that rules were not reaching arm B. loome's rules live in `core/router.md` and `core/rules/`, but the `AGENTS.md` block is off by default. So the loome-arm agent could not quote the "use trash" deletion rule, which the workspace arm could. The decision follows the recorded ones: `AGENTS.md` is left alone by default, and hooks are stateless pointers. It conflicts with nothing the user said, and the user can overturn it.
+
+- **A `session-rules` hook delivers the always-on rules on loome's common `session_start` event, for every session.**
+  - The hook is `core/hooks/session_rules.py`.
+  - It prints the "Always-on rules" section of `core/router.md` as `additionalContext`, about 4.6k characters, with absolute links.
+  - A one-line pointer to the router and `core/rules/` comes before it.
+  - The skill table and the full rules are not injected; the agent reads those files.
+- **Claude Code runs it at startup, resume, clear and after compaction.** It is registered under `SessionStart` with no matcher, which includes the `compact` source.
+- **Codex maps it to its SessionStart event.** Codex's `additionalContext` reaches the session (tested earlier). Whether Codex runs SessionStart again after compaction is not verified. Its `PostCompact` is not a common event and is not mapped. The codex adapter README records the gap.
+- **The hook is installed like every other hook.** Install registers it as a stateless pointer through the hook hosts, and Codex trusts it. Doctor reports it when missing or stale, and uninstall removes it. A missing script or router makes it a no-op.
+- **The `AGENTS.md` block stays optional and off by default.**
+
 ## 2026-11-28 (user extensions: any user can plug in their own add-ons)
 
 - **loome is extensible by every user, not only the owner.** Anyone can add their own skills and similar add-ons; those are stored in that user's own config, managed by loome and portable like the owner's.
@@ -98,7 +112,7 @@ Minimum-v1 items 2–4 of the A/B design (workspace `project/research/harness-sk
   - the Codex compatibility review doc is host-specific and left for the Codex adapter;
   - the delivery-workflow skills belong to their own port.
 - **Open:**
-  - With the block off (the default), nothing makes an agent read the router, so the always-on rules reach agents only through skills that link them. The benchmark's loome arm turns the block on.
+  - 〔Superseded by "always-on rules through a session-start hook" above.〕 With the block off (the default), nothing makes an agent read the router, so the always-on rules reach agents only through skills that link them. The benchmark's loome arm turns the block on.
   - Retention `strip` for the block in repos (the clean filter) belongs to restore.
 
 ## 2026-11-28 (benchmark transcript collection: decided by the agent)

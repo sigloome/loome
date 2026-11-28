@@ -4,6 +4,7 @@ loome's built-in agent hooks, ported from the workspace. Each is declared once i
 
 | id | event / matcher | script | blocks with exit 2 when |
 | --- | --- | --- | --- |
+| `session-rules` | `session_start` / (none) | [session_rules.py](session_rules.py) | never; prints the always-on rules of [core/router.md](../router.md) as `additionalContext` |
 | `commit-gate` | `pre_tool_use` / `Bash` | [commit_gate.py](commit_gate.py) | a `git commit` would take a Markdown file over a BLOCK budget, or the branch's gate evidence fails |
 | `rm-guard` | `pre_tool_use` / `Bash` | [rm_guard.py](rm_guard.py) | `rm`, `unlink` or `find -delete` targets something outside a temporary directory (use `trash`) |
 | `doc-size` | `post_tool_use` / `Write\|Edit\|MultiEdit` | [doc_size.py](doc_size.py) `hook` | the edited Markdown file is over its budget (WARN or BLOCK), so the agent splits it now |
@@ -13,6 +14,15 @@ Host commands are `f="{loome}/core/hooks/<script>"; [ -f "$f" ] || exit 0; exec 
 ## Which hosts register which
 
 A host adapter registers every hook unless its `hook-host` lists the id in `skip_hooks`; each adapter's README says which it skips and why. The version-control adapter's commit hook (repo installs only) also runs `doc_size.py check --staged`.
+
+## Session rules
+
+loome's always-on rules reach every session through this hook, not through `AGENTS.md`; the `AGENTS.md` block stays optional and off by default (`docs/decisions.md`, 2026-11-28 "always-on rules through a session-start hook").
+
+- The script prints `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": …}}`. The context is the "Always-on rules" section of the installed `core/router.md`, with its relative links made absolute, after one line naming the router, the install root (`<loome>`) and `core/rules/`. It is about 4.6k characters. The skill table and the full rules stay in the files, and the context points to them.
+- No matcher, so Claude Code runs it for every SessionStart source: `startup`, `resume`, `clear` and `compact`. After compaction the rules come back.
+- Codex maps the common `session_start` event to its SessionStart; its `additionalContext` reaches the session (tested, see the codex adapter's capability map). Re-injection after compaction on Codex is not verified: see the codex adapter README.
+- A missing router, or a router without the section, prints nothing and exits 0. Stdin that is not JSON is ignored.
 
 ## Commit gate
 

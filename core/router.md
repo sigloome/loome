@@ -1,6 +1,6 @@
 # loome router
 
-Read this before starting a task in an environment that uses loome. It holds the always-on rules in short form and says which skill to use for what. The full rules are in `<loome>/core/rules/`.
+Read this before starting a task in an environment that uses loome. The always-on rules below also reach every session through loome's session-start hook (`core/hooks/session_rules.py`). It holds the always-on rules in short form and says which skill to use for what. The full rules are in `<loome>/core/rules/`.
 
 ## Names used in loome docs and skills
 
