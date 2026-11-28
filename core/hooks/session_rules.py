@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Session-start hook: put loome's always-on rules into the agent's context.
 
-Reads the host's hook JSON on stdin (only `hook_event_name` is used) and prints
+Reads the host's hook JSON on stdin (`hook_event_name` and `cwd`) and prints
 `hookSpecificOutput.additionalContext` with the "Always-on rules" section of
 core/router.md in this install, its links made absolute, plus a pointer to
 the router and the full rules. Hosts call it on session start, and Claude Code
 also after compaction (SessionStart with source "compact"), so the rules come
 back once the earlier context is summarised.
+
+Inside a repo that has its own repo-level install, a user install's hook
+prints nothing: the repo install's hook injects that install's rules, so the
+session gets one copy and one <loome>.
 
 Never blocks: when the router or its section is missing, it exits 0 silently.
 """
@@ -15,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -44,15 +49,39 @@ def rules_text(core: Path = CORE) -> str | None:
             f"{(core / 'rules').as_posix()}/.\n\n{body}\n")
 
 
+def repo_install_elsewhere(cwd: str | None, core: Path = CORE) -> bool:
+    """True when cwd's repo has its own install and this hook is not it.
+
+    The router says <loome> is the repo install inside such a repo, and that
+    install registers its own session-start hook, so this one stays quiet.
+    """
+    try:
+        proc = subprocess.run(["git", "-C", cwd or ".", "rev-parse", "--show-toplevel"],
+                              capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    repo_root = Path(proc.stdout.strip()) / ".loome"
+    if not (repo_root / "install-ledger.json").is_file():
+        return False
+    return repo_root.resolve() != core.parent
+
+
 def main() -> int:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    if repo_install_elsewhere(cwd):
+        return 0
     text = rules_text()
     if not text:
         return 0
-    event = payload.get("hook_event_name") if isinstance(payload, dict) else None
+    event = payload.get("hook_event_name")
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": event if isinstance(event, str) and event else "SessionStart",
         "additionalContext": text,

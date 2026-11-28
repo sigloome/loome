@@ -12,7 +12,7 @@ The main session decided this. The reason: the A/B stage-0 check found that rule
   - A one-line pointer to the router and `core/rules/` comes before it.
   - The skill table and the full rules are not injected; the agent reads those files.
 - **Claude Code runs it at startup, resume, clear and after compaction.** It is registered under `SessionStart` with no matcher, which includes the `compact` source.
-- **Codex maps it to its SessionStart event.** Codex's `additionalContext` reaches the session (tested earlier). Whether Codex runs SessionStart again after compaction is not verified. Its `PostCompact` is not a common event and is not mapped. The codex adapter README records the gap.
+- **Codex maps it to its SessionStart event.** Codex's SessionStart `additionalContext` reaches the session (tested; `adapters/codex/capability-map.md`, "hook 输出" row). Whether Codex runs SessionStart again after compaction is not verified. Its `PostCompact` is not a common event and is not mapped. The codex adapter README records the gap.
 - **The hook is installed like every other hook.** Install registers it as a stateless pointer through the hook hosts, and Codex trusts it. Doctor reports it when missing or stale, and uninstall removes it. A missing script or router makes it a no-op.
 - **The `AGENTS.md` block stays optional and off by default.**
 
@@ -72,7 +72,7 @@ Minimum-v1 item #1 for the A/B benchmark (workspace `project/research/harness-sk
 
 Porting the workspace's three hooks (A/B v1 scope item 8). None of these matched an ask case in [principles.md](principles.md); the user can overturn any of them. Code and details: [core/hooks/README.md](../core/hooks/README.md).
 
-- **The hooks live in `core/hooks/`, declared once with an `id`.** Hosts register all of them unless their `hook-host` lists the id in `skip_hooks`. Codex skips `rm-guard` and `doc-size` and registers only `commit-gate`, trusted at install, following "Codex's only hard enforcement is the pre-commit check" above; Claude Code registers all three.
+- **The hooks live in `core/hooks/`, declared once with an `id`.** Hosts register all of them unless their `hook-host` lists the id in `skip_hooks`. Codex skips `rm-guard` and `doc-size` and registers only `commit-gate`, trusted at install, following "Codex's only hard enforcement is the pre-commit check" above; Claude Code registers all three. 〔Since "always-on rules through a session-start hook" above, both hosts also register `session-rules`.〕
 - **One doc-size implementation** (`doc_size.py`) replaces the workspace's shell checker, its post-edit wrapper and the bot's Python copy. Its output is byte-identical to the workspace scripts on the workspace's Markdown, tested with the real budget and a tightened one. The budget file is the repository's own `.loome/config/doc-budget.conf`; there is no install-wide fallback, so repositories without a budget (including ones the user doesn't control) are not checked.
 - **The commit gate also checks doc budgets of the files a commit takes.** User installs set no git hook, so without this the commit-time budget check would exist only in repo installs. The git `pre-commit` of repo installs runs the same check.
 - **Gate evidence is read from `<state root>/requirements/`** in the workspace layout, and checked by the delivery workflow's `scripts/check_gate.py` found in the install. Without a checker the commit is allowed with a note, so the hook can land before the delivery workflow port.

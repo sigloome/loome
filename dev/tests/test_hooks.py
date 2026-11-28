@@ -151,6 +151,38 @@ class RegistrationTests(LoomeTestCase):
         self.ok(self.loome("uninstall"))
         self.assertFalse((self.codex_home / "hooks.json").exists())
 
+    def test_session_rules_with_user_and_repo_installs(self):
+        self.ok(self.install_user())
+        self.ok(self.install_repo())
+        sub = self.repo / "sub"
+        sub.mkdir()
+        user_cmd = self.commands(self.claude_hooks()["SessionStart"])[0]
+        repo_claude = self.commands(self.claude_hooks(self.repo)["SessionStart"])[0]
+        repo_codex = self.commands(json.loads(
+            (self.repo / ".codex/hooks.json").read_text())["hooks"]["SessionStart"])[0]
+        env = dict(self.env, CLAUDE_PROJECT_DIR=str(self.repo))
+        payload = {"hook_event_name": "SessionStart", "source": "startup", "cwd": str(sub)}
+
+        def run(cmd):
+            return subprocess.run(["sh", "-c", cmd], input=json.dumps(payload), text=True,
+                                  capture_output=True, cwd=sub, env=env)
+        # Inside the repo only the repo install speaks, naming itself as <loome>.
+        self.assertEqual((run(user_cmd).returncode, run(user_cmd).stdout), (0, ""))
+        for cmd in (repo_claude, repo_codex):
+            text = json.loads(run(cmd).stdout)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn(f"`<loome>` is {self.repo}/.loome.", text)
+            self.assertIn("trash <path>", text)
+        # Outside it the user install speaks.
+        payload["cwd"] = str(self.outside)
+        r = subprocess.run(["sh", "-c", user_cmd], input=json.dumps(payload), text=True,
+                           capture_output=True, cwd=self.outside, env=self.env)
+        self.assertIn(f"`<loome>` is {self.home}/.loome.", r.stdout)
+        before = self.snapshot(self.repo), self.snapshot(self.home)
+        self.ok(self.install_repo())
+        self.ok(self.install_user())
+        self.assertEqual((self.snapshot(self.repo), self.snapshot(self.home)), before)
+        self.ok(self.loome("doctor", cwd=self.repo))
+
     def test_installed_commands_run_and_are_inert_once_removed(self):
         self.ok(self.install_user())
         claude = self.claude_hooks()

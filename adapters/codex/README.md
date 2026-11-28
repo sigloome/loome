@@ -39,9 +39,13 @@ loome 的通用事件（Spec Kit 的 6 个）在两个宿主上都有同名事�
 
 ## 内置 hook
 
-`core/hooks` 里，Codex 登记 `session-rules` 和 `commit-gate`（`pointers.json` 里 hook-host 的 `skip_hooks` 跳过 `rm-guard`、`doc-size`），安装时同样写信任记录。原因：Codex 唯一的硬性强制是提交检查（decisions 2026-11-28）；`apply_patch` 的输入没有 `file_path`，文档体积要另写 patch 解析，提交时的检查已覆盖；删除交给 Codex 自己的审批和沙箱。
+`core/hooks` 里，Codex 登记 `session-rules` 和 `commit-gate`（`pointers.json` 里 hook-host 的 `skip_hooks` 跳过 `rm-guard`、`doc-size`），安装时同样写信任记录。原因：Codex 唯一的硬性强制是提交检查（decisions 2026-11-28）；`apply_patch` 的输入没有 `file_path`，文档体积要另写 patch 解析，提交时的检查已覆盖；删除交给 Codex 自己的审批和沙箱。实测未做：Codex 下 `PreToolUse` 真正拦截一次 `git commit`（本机 Codex 跑不了模型）。
 
-Session rules on Codex: the SessionStart hook injects loome's always-on rules as `additionalContext`; Codex's SessionStart context reaching the session was tested earlier. Gap, not verified: whether Codex fires SessionStart again after compaction (Claude Code does, with source `compact`). Codex has its own `PostCompact` event, but it is not one of loome's common events and its support for `additionalContext` is untested, so it is not mapped. If compaction drops the rules on Codex, the agent can still read `core/router.md`, and the optional `AGENTS.md` block can be switched on.实测未做：Codex 下 `PreToolUse` 真正拦截一次 `git commit`（本机 Codex 跑不了模型）。
+Session rules on Codex: the SessionStart hook injects loome's always-on rules as `additionalContext`. That SessionStart `additionalContext` reaches the Codex session is recorded in [capability-map.md](capability-map.md) ("hook 输出" row, tested). Not verified:
+- whether Codex fires SessionStart again after compaction (Claude Code does, with source `compact`). Codex has its own `PostCompact` event, but it is not one of loome's common events and its support for `additionalContext` is untested, so it is not mapped;
+- a repo install's `.codex/hooks.json` loads only in a trusted project (doctor warns). Until then, inside that repo neither hook injects, because the user install's hook defers to the repo install.
+
+If the rules are missing on Codex, the agent can still read `core/router.md`, and the optional `AGENTS.md` block can be switched on.
 
 ## Codex 缺的或不同的
 
