@@ -2,6 +2,16 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (K=5 waits for loome fixes: decided by the agent)
+
+The main session decided this after the provisional A/B screen, under the "does the work; asks only for decisions" principle in [principles.md](principles.md). The user can overturn it. The provisional report is in workspace `local/research/harness-skills-framework/ab-screen-20261128-report.md`.
+
+- **The decisive K=5 run waits until loome addresses the screen's three findings.** The screen already shows what the current loome does, so a K=5 run now would add little.
+  1. The Bash allow-list is narrower than the workspace's, which causes more permission prompts.
+  2. Decision lookup over-reports decisions that don't apply.
+  3. A recursive delete of a scratch folder inside the repo was not blocked. This may be an artefact of the arms living under a temp directory; it is being re-tested (2026-11-28).
+- The bench fixes proceed meanwhile: arms are built outside temp directories, the fingerprint no longer depends on paths, a restore grader is added, and the Codex graders are validated.
+
 ## 2026-11-28 (tests as the definition of done: decided by the agent)
 
 These follow the user's request and answers in the two sections below. None of them matched an ask case, so the agent decided them; the user can overturn any of them. The survey is in the workspace's `local/research/harness-agnostic-core/T-tests-definition-of-done.md`.
