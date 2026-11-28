@@ -121,10 +121,14 @@ def present_links(db) -> list[dict]:
     return [e for e in events if e["op"] == "add" and e["event_id"] not in removed]
 
 
-def link(db, src_ref: str, rel: str, dst_ref: str, remove: bool = False) -> dict:
+def link(db, src_ref: str, rel: str, dst_ref: str, remove: bool = False, external: bool = False) -> dict:
+    """external=True keeps dst as given (a URL or path), without resolving it to a record."""
     validate_rel(rel)
     src = resolve(db, src_ref)
-    dst = resolve(db, dst_ref) if kind_of(dst_ref) or not _looks_external(dst_ref) else dst_ref
+    if external or (_looks_external(dst_ref) and not kind_of(dst_ref)):
+        dst = dst_ref
+    else:
+        dst = resolve(db, dst_ref)
     adds = [e for e in present_links(db) if (e["src"], e["rel"], e["dst"]) == (src, rel, dst)]
     if remove:
         if not adds:
@@ -422,3 +426,74 @@ def load_lines(mem, lines) -> None:
         if not mem.get_version(h["head"]):
             raise ModelError("invalid", f"export head of {h['id']} has no version")
         mem.set_head(h["id"], h["kind"], h["alias"], h["head"])
+
+
+# -- import from another format ----------------------------------------------
+
+def import_items(db, parsed: dict) -> dict:
+    """Upsert items read by an importer adapter. Idempotent: keyed by each item's import key.
+
+    A record is rewritten only when its imported fields changed since the last
+    import; fields edited in loome but not imported are kept.
+    """
+    report = {"created": 0, "updated": 0, "unchanged": 0, "links_added": 0,
+              "issues": list(parsed.get("issues", []))}
+    by_key = {}
+    for rec in db.records():
+        key = head_data(db, rec).get("import_key")
+        if key:
+            by_key[key] = rec["id"]
+    for item in parsed["items"]:
+        key, kind = item["key"], item["kind"]
+        fields = dict(item["data"])
+        if item.get("merge_only"):
+            ident = by_key.get(key)
+            if ident:
+                cur = head_data(db, db.get_record(ident))
+                if any(cur.get(k) != v for k, v in fields.items()):
+                    update(db, ident, fields, None)
+                    report["updated"] += 1
+            continue
+        parent_key = fields.pop("parent_key", None)
+        if parent_key:
+            if parent_key not in by_key:
+                report["issues"].append({"key": key, "reason": f"parent {parent_key} not imported; skipped"})
+                continue
+            fields["parent"] = by_key[parent_key]
+        digest = hashlib.sha256(canonical(fields).encode("utf-8")).hexdigest()
+        fields["import_key"] = key
+        fields["import_hash"] = digest
+        ident = by_key.get(key)
+        try:
+            if ident is None:
+                out = add(db, kind, fields)
+                by_key[key] = out["record"]["id"]
+                report["created"] += 1
+            elif head_data(db, db.get_record(ident)).get("import_hash") == digest:
+                report["unchanged"] += 1
+            else:
+                update(db, ident, fields, None)
+                report["updated"] += 1
+        except ModelError as exc:
+            report["issues"].append({"key": key, "reason": f"{exc.code}: {exc}"})
+    for item in parsed["items"]:
+        src = by_key.get(item["key"])
+        if src is None or item.get("merge_only"):
+            continue
+        for lk in item.get("links", []):
+            rel = lk["rel"]
+            if "dst_key" in lk:
+                dst = by_key.get(lk["dst_key"])
+                if dst is None:
+                    if not lk.get("optional"):
+                        report["issues"].append({"key": item["key"],
+                                                 "reason": f"{rel} target {lk['dst_key']} not found"})
+                    continue
+            else:
+                dst = lk["dst"]
+            a, r, b = (dst, "supersedes", src) if rel == "superseded_by" else (src, rel, dst)
+            if a == b:
+                continue
+            if link(db, a, r, b, external="dst_key" not in lk)["changed"]:
+                report["links_added"] += 1
+    return report

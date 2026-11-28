@@ -188,6 +188,13 @@ def build_parser() -> argparse.ArgumentParser:
     md.add_argument("ours")
     md.add_argument("theirs")
 
+    im = sub.add_parser("import", help="import records from another format (idempotent)")
+    im.add_argument("--from", dest="source_format", required=True,
+                    help="importer adapter, e.g. iteration-record")
+    im.add_argument("--root", required=True, help="directory to read")
+    im.add_argument("--project", required=True, help="project slug to tag records with")
+    im.add_argument("--dry-run", action="store_true")
+
     sm = sub.add_parser("setup-merge", help="register the git merge driver in this clone only")
     sm.add_argument("--repo", default=".", help="work tree (default: current directory)")
     sm.add_argument("--pattern", action="append", help="file pattern (default: *.loome.db, *.loome.jsonl)")
@@ -230,6 +237,19 @@ def open_source(adapter, source: str):
     if is_database(path):
         return adapter.open_store(path, readonly=True)
     return load_export(adapter, path)
+
+
+def load_importer(name: str):
+    if not name.replace("-", "").replace("_", "").isalnum():
+        raise UsageError(f"bad importer name {name!r}")
+    path = LOOME_ROOT / "adapters" / name / "store" / "importer.py"
+    if not path.is_file():
+        found = sorted(p.parent.parent.name for p in (LOOME_ROOT / "adapters").glob("*/store/importer.py"))
+        raise UsageError(f"no importer {name!r}; available: {', '.join(found) or '(none)'}")
+    spec = importlib.util.spec_from_file_location(f"loome_import_{name.replace('-', '_')}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def load_git():
@@ -333,6 +353,12 @@ def run(args, adapter) -> tuple[object, list[str], int]:
                                 "see `conflicts`, settle with `resolve`")
             if not dry:
                 out["report"] = str(write_report(db, out, db_path, args.source, "manual"))
+        elif args.cmd == "import":
+            importer = load_importer(args.source_format)
+            parsed = importer.read(Path(args.root).expanduser(), args.project)
+            out = ops.import_items(db, parsed)
+            if out["issues"]:
+                warnings.append(f"{len(out['issues'])} item(s) could not be mapped cleanly; see data.issues")
         elif args.cmd == "conflicts":
             out = ops.conflict_details(db)
         elif args.cmd == "resolve":

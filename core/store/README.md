@@ -52,7 +52,9 @@ The database is `<state root>/data/loome.db`, using the state root of the instal
 | `merge <file.db\|export.jsonl> [--include-private] [--dry-run]` | merge another store or export into this one |
 | `conflicts` | list records changed on both sides, with both versions |
 | `resolve <ref> --take ours\|theirs` or `--data JSON` | settle a conflict with a version whose parents are both heads |
-| `export [--out FILE] [--include-private]` | JSONL export: versions, heads, conflicts and link events |
+| `export [--out FILE] [--include-private]` | JSONL export: versions, heads, conflicts and link events, then an `end` line with counts so a truncated file is rejected |
+| `import --from <importer> --root DIR --project SLUG [--dry-run]` | read another format through an importer adapter (`adapters/<name>/store/importer.py`) and upsert it; see Import |
+| `setup-merge [--repo DIR] [--pattern P …] [--remove]` | register the git merge driver for this clone only |
 | `merge-driver %O %A %B` | git merge driver; merges `%B` into `%A` in place |
 
 **Output:** stdout is one JSON envelope, `{"schema": 1, "ok": true, "data": …, "warnings": […]}` or `{"schema": 1, "ok": false, "error": {"code", "message", …}}`. A JSONL export written to stdout is the only exception.
@@ -78,16 +80,44 @@ Other details:
 - Conflicts carry over in later merges.
 - A version whose hash doesn't match its content is rejected, and the whole merge is rolled back.
 
+**Every merge writes a report**, whether it runs by hand or from git. The report is a JSON file with the summary counts and, for each conflict, both versions.
+- When the database (or, for the driver, the repo) is inside a git work tree, it goes to `<git dir>/loome/merge-reports/`, so nothing untracked lands in the repo.
+- Otherwise it goes to a `merge-reports/` directory next to the database.
+- `merge` returns the report's path in `data.report`. The driver prints a one-line summary and the conflicting IDs to stderr.
+
 ### As a git merge driver
 
-When the database file is tracked in git:
+`setup-merge` registers the driver in the clone only:
+- `merge.loome-data.*` goes into `.git/config`;
+- a marked block goes into `.git/info/attributes`, by default for `*.loome.db` and `*.loome.jsonl`.
 
-```bash
-git config merge.loome-data.driver "python3 <install>/core/store/loome_data.py merge-driver %O %A %B"
-echo '*.db -diff -text merge=loome-data' >> .gitattributes
-```
+Tracked files are never edited. Running it again rewrites the same block, and `--remove` takes both out. The git side lives in `adapters/git/store_merge.py`.
 
-A clean merge completes normally. If both sides changed a record, git stops with the file conflicted. Run `conflicts`, then `resolve` each record, then `git add` the file and commit. Whether loome sets this up on install, or merging stays a manual command, is not decided yet.
+The driver takes either a database or a JSONL export, and tells which by its content, since git passes temporary files. A tracked `.db` merges safely because both sides are opened with SQLite. A JSONL export is merged in memory and written back as an export. For data kept in git, prefer the JSONL export, because it diffs as text.
+
+A clean merge completes normally. If both sides changed a record, git stops with the file conflicted. Run `conflicts`, then `resolve` each record, then `git add` the file and commit.
+
+## Import
+
+`import` calls an importer adapter's `read(root, project)`. That function returns items and issues, and writes nothing. Core then upserts each item by its import key: new keys are added, and keys whose imported fields changed get a new version. Fields edited in loome that the importer doesn't set are kept. Links are added only once, so running the same import twice changes nothing.
+
+Anything the importer can't map cleanly is returned in `data.issues` with its source line, and the command adds a warning.
+
+`iteration-record` reads the workspace layout used by the delivery workflow:
+
+| Source | Becomes |
+| --- | --- |
+| `project/iterations/<code>-*/index.md` | an iteration |
+| TAPD child stories listed in that index | tasks under the iteration |
+| `T-xx` design rows in that index | tasks under the iteration |
+| `decisions/decided-*.md` rows | decisions, linked `applies_to` the iteration and any `T-xx` they mention, plus `supersedes` and `revises` links, and `repos` tagged from repo names found in `project/repositories.md` |
+| `local/intake/items/*.json` | intake records (private) |
+| `local/requirements/<id>/` | metadata on the matching iteration; otherwise an iteration whose status isn't known |
+
+Issues it reports:
+- rows with the wrong column count;
+- "同上" rows (the title is kept, or copied from the previous row);
+- requirement folders whose status is unknown.
 
 ## Port
 

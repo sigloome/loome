@@ -1,0 +1,237 @@
+"""Read a workspace that follows the iteration-record convention into importable items.
+
+Pure parsing, Python standard library only; core/store/ops.py does the writes.
+Sources:
+- project/iterations/<code>-<name>/index.md        -> iteration (+ its TAPD stories and T-xx design items as tasks)
+- project/iterations/<code>-*/decisions/decided-*.md -> decisions (D-xx rows)
+- local/intake/items/*.json                          -> intake (private)
+- local/requirements/<id>/                           -> iteration per requirement folder (or metadata on a matching one)
+- project/repositories.md                            -> repo IDs used to tag decisions that name a repo
+
+Each item: {"key", "kind", "data", "links": [{"rel", "dst_key"} | {"rel", "dst"}]}.
+Anything that can't be mapped cleanly is listed in "issues" instead of guessed silently.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+D_ROW = re.compile(r"^\|\s*(D-\d+)\s*\|")
+STORY_LINK = re.compile(r"\[([^\]]+)\]\(https://www\.tapd\.cn/\d+/prong/stories/view/(\d+)\)")
+ITER_LINK = re.compile(r"https://www\.tapd\.cn/\d+/prong/iterations/[^\s)]*?/(\d+)")
+T_ROW = re.compile(r"^\|\s*(T-\d+)\s*\|\s*([^|]+?)\s*\|")
+SUPERSEDED_BY = re.compile(r"被\s*(D-\d+)\s*取代")
+SUPERSEDES = re.compile(r"(?<!被)取代\s*((?:D-\d+(?:\s*[、,，和与及]\s*)?)+)")
+REVISES = re.compile(r"修订\s*((?:D-\d+(?:\s*[、,，和与及]\s*)?)+)")
+D_REF = re.compile(r"D-\d+")
+T_REF = re.compile(r"(?<![A-Za-z0-9])T-\d+")
+REPO_ROW = re.compile(r"^\|\s*\[([\w.-]+)/([\w.-]+)\]\(")
+
+
+def _split_row(line: str) -> list[str]:
+    body = line.strip()
+    if body.startswith("|"):
+        body = body[1:]
+    if body.endswith("|"):
+        body = body[:-1]
+    return [c.strip() for c in body.split("|")]
+
+
+def _norm_d(ref: str) -> str:
+    """D-1, D-01 and D-001 name the same decision."""
+    return f"D-{int(ref[2:]):02d}"
+
+
+def _title(md: Path) -> str:
+    for line in md.read_text(encoding="utf-8").splitlines():
+        if line.startswith("# "):
+            return line[2:].strip()
+    return md.parent.name
+
+
+def repo_ids(root: Path) -> list[str]:
+    reg = root / "project" / "repositories.md"
+    if not reg.is_file():
+        return []
+    out = []
+    for line in reg.read_text(encoding="utf-8").splitlines():
+        m = REPO_ROW.match(line)
+        if m:
+            out.append(m.group(2))
+    return out
+
+
+def _mentioned_repos(text: str, repos: list[str]) -> list[str]:
+    found = []
+    for r in repos:
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(r)}(?![A-Za-z0-9_])", text):
+            found.append(r)
+    return found
+
+
+def read(root: Path, project: str) -> dict:
+    root = root.resolve()
+    items, issues = [], []
+    repos = repo_ids(root)
+    iter_dir = root / "project" / "iterations"
+    iteration_by_story: dict[str, str] = {}
+
+    for d in sorted(p for p in iter_dir.glob("*") if (p / "index.md").is_file()) if iter_dir.is_dir() else []:
+        code = d.name.split("-", 1)[0]
+        index = d / "index.md"
+        text = index.read_text(encoding="utf-8")
+        it_key = f"iteration:{code}"
+        it_data = {"title": _title(index), "project": project, "status": "in_progress",
+                   "legacy": [code, d.name], "source": str(index.relative_to(root))}
+        m = ITER_LINK.search(text)
+        if m:
+            it_data["tapd_iteration"] = m.group(1)
+        stories = []
+        for _, sid in STORY_LINK.findall(text):
+            if sid not in stories:
+                stories.append(sid)
+        # The first story linked is the parent PRD; the table rows are its child requirements.
+        parent = stories[0] if stories else None
+        if parent:
+            it_data["tapd_story"] = parent
+            iteration_by_story[parent] = it_key
+        items.append({"key": it_key, "kind": "iteration", "data": it_data, "links": []})
+        seen_story = set()
+        for line in text.splitlines():
+            if not line.startswith("| ["):
+                continue
+            for name, sid in STORY_LINK.findall(line):
+                if sid == parent or sid in seen_story:
+                    continue
+                seen_story.add(sid)
+                items.append({"key": f"task:tapd:{sid}", "kind": "task",
+                              "data": {"title": name, "project": project, "parent_key": it_key,
+                                       "legacy": [f"tapd:{sid}"], "tapd_story": sid, "status": "draft"},
+                              "links": []})
+        for line in text.splitlines():
+            m = T_ROW.match(line)
+            if m:
+                tkey = f"task:{code}/{m.group(1)}"
+                cells = _split_row(line)
+                items.append({"key": tkey, "kind": "task",
+                              "data": {"title": f"{m.group(1)} {m.group(2)}", "project": project,
+                                       "parent_key": it_key, "legacy": [f"{code}/{m.group(1)}"],
+                                       "body": " | ".join(cells[2:]), "status": "draft",
+                                       "task_type": "tech-design"},
+                              "links": []})
+        items.extend(_decisions(root, d, code, it_key, project, repos, issues))
+
+    items.extend(_intake(root, project, iteration_by_story, issues))
+    items.extend(_requirements(root, project, iteration_by_story, issues))
+    return {"items": items, "issues": issues}
+
+
+def _decisions(root, d, code, it_key, project, repos, issues):
+    out = []
+    files = sorted((d / "decisions").glob("decided-*.md")) if (d / "decisions").is_dir() else []
+    previous_title = None
+    for f in files:
+        rel = str(f.relative_to(root))
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            if not D_ROW.match(line):
+                continue
+            cells = _split_row(line)
+            if len(cells) != 5:
+                issues.append({"source": f"{rel}:{n}", "reason": f"expected 5 columns, found {len(cells)}",
+                               "text": line[:120]})
+                continue
+            ref, date, question, words, status = cells
+            dnum = _norm_d(ref)
+            key = f"decision:{code}/{dnum}"
+            title = question
+            if question.startswith("同上"):
+                rest = question[2:].lstrip("：:，, ").strip()
+                if rest:
+                    title = rest
+                    issues.append({"source": f"{rel}:{n}", "key": key, "reason": "同上 with its own text; "
+                                   "title kept, context belongs to the previous row", "text": question[:80]})
+                else:
+                    title = previous_title or question
+                    issues.append({"source": f"{rel}:{n}", "key": key, "reason": "同上 with no text; "
+                                   "title copied from the previous row", "text": question[:80]})
+            if not title:
+                issues.append({"source": f"{rel}:{n}", "key": key, "reason": "empty question; skipped"})
+                continue
+            previous_title = title
+            body = f"{words}\n\n状态：{status}"
+            data = {"title": title, "project": project, "date": date, "body": body,
+                    "words": words, "status_text": status,
+                    "status": "decided" if ("已决定" in status or "取代" in status) else "proposed",
+                    "legacy": [f"{code}/{dnum}", f"{code}/{ref}"] if ref != dnum else [f"{code}/{dnum}"],
+                    "source": f"{rel}:{n}"}
+            mentioned = _mentioned_repos(" ".join(cells), repos)
+            if mentioned:
+                data["repos"] = mentioned
+            links = [{"rel": "applies_to", "dst_key": it_key}]
+            text = " ".join(cells[2:])
+            for m in SUPERSEDED_BY.finditer(status):
+                # Recorded on the newer decision's side: newer supersedes this one.
+                links.append({"rel": "superseded_by", "dst_key": f"decision:{code}/{_norm_d(m.group(1))}"})
+            for m in SUPERSEDES.finditer(status):
+                for r in D_REF.findall(m.group(1)):
+                    links.append({"rel": "supersedes", "dst_key": f"decision:{code}/{_norm_d(r)}"})
+            for m in REVISES.finditer(text):
+                for r in D_REF.findall(m.group(1)):
+                    links.append({"rel": "revises", "dst_key": f"decision:{code}/{_norm_d(r)}"})
+            for t in sorted(set(T_REF.findall(text))):
+                links.append({"rel": "applies_to", "dst_key": f"task:{code}/{t}", "optional": True})
+            out.append({"key": key, "kind": "decision", "data": data, "links": links})
+    return out
+
+
+def _intake(root, project, iteration_by_story, issues):
+    out = []
+    folder = root / "local" / "intake" / "items"
+    for f in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            raw = json.loads(f.read_text(encoding="utf-8"))
+        except ValueError:
+            issues.append({"source": str(f.relative_to(root)), "reason": "not valid JSON; skipped"})
+            continue
+        title = raw.get("title") or raw.get("summary")
+        if not title:
+            issues.append({"source": str(f.relative_to(root)), "reason": "no title; skipped"})
+            continue
+        data = {k: v for k, v in raw.items() if k not in ("id", "project", "history") and v not in (None, [], "")}
+        data.update(title=title, project=project, legacy=[raw.get("id", f.stem)],
+                    source=str(f.relative_to(root)), intake_history=raw.get("history", []))
+        links = [{"rel": "source", "dst": u} for u in raw.get("links", []) if isinstance(u, str)]
+        req = raw.get("requirement")
+        if req and str(req) in iteration_by_story:
+            links.append({"rel": "led_to", "dst_key": iteration_by_story[str(req)]})
+        out.append({"key": f"intake:{raw.get('id', f.stem)}", "kind": "intake", "data": data, "links": links})
+    return out
+
+
+def _requirements(root, project, iteration_by_story, issues):
+    out = []
+    folder = root / "local" / "requirements"
+    for d in sorted(p for p in folder.iterdir() if p.is_dir()) if folder.is_dir() else []:
+        if d.name in iteration_by_story:
+            # The iteration already exists: only note where its working files are.
+            out.append({"key": iteration_by_story[d.name], "kind": "iteration", "merge_only": True,
+                        "data": {"workdir": str(d.relative_to(root))}, "links": []})
+            continue
+        head = next((d / n for n in ("record.md", "plan.md", "index.md") if (d / n).is_file()), None)
+        if head is None:
+            mds = sorted(d.glob("*.md"))
+            head = mds[0] if mds else None
+        if head is None:
+            issues.append({"source": str(d.relative_to(root)), "reason": "no Markdown file to name it; skipped"})
+            continue
+        data = {"title": _title(head), "project": project, "status": "draft",
+                "status_note": "not known at import", "legacy": [d.name],
+                "workdir": str(d.relative_to(root)), "source": str(head.relative_to(root))}
+        if d.name.isdigit():
+            data["tapd_story"] = d.name
+        out.append({"key": f"iteration:req:{d.name}", "kind": "iteration", "data": data, "links": []})
+        issues.append({"source": str(d.relative_to(root)), "key": f"iteration:req:{d.name}",
+                       "reason": "requirement folder imported as an iteration with unknown status"})
+    return out

@@ -15,3 +15,5 @@
 - `codex/`：hook 写进 `hooks.json` 并在用户 config.toml 里写信任记录，MCP 服务写进 `config.toml` 的表，doctor 放行写成 `rules/loome.rules`；skill 走 `.agents/skills`。见 [codex/README.md](codex/README.md)。 The `transcripts/` port finds and counts rollouts for `core/bench/`.
 - `git/`：`hooks/` 端口提供提交前检查；仓库级安装时设置 `core.hooksPath`。
 - `sqlite/`: the `store/` port backs the first-version data store (`core/store/`), with one local database per machine. See [sqlite/README.md](sqlite/README.md).
+- `iteration-record/`: the `store/` importer reads a workspace that follows the iteration-record convention into the data store. See [iteration-record/README.md](iteration-record/README.md).
+- `git/store_merge.py`: clone-local registration of the data store's merge driver, and where merge reports go inside a work tree.

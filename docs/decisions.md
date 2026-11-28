@@ -163,6 +163,11 @@ Decided by the agent after the user's "[No preference]" answers, following the u
 - **IDs are a kind prefix plus a UUIDv7** (`dec-…`, `it-…`, `task-…`, `rel-…`, `in-…`). The short alias is the kind letter plus the last 8 hex characters (`D-1a2b3c4d`). No central store hands out numbers, because databases are merged. Lookups accept the full ID, the alias or a unique prefix, and an ambiguous one is an error that lists the candidates. Old D-numbers go in `legacy` and can be looked up.
 - **Requirement and iteration are one level** (kind `iteration`), with `release` records as a light grouping (`ships_in` links). Iterations and tasks use the 7 work-item states. A task has at most one parent iteration at a time.
 - **Intake stays local.** Kinds `intake` and `note` are private: export and merge leave them out unless `--include-private` is given.
+- **Importing the workspace** (for the eval's minimum v1, item 4): `loome data import --from iteration-record --root <workspace> --project <slug>`. 〔Agent's decisions:〕
+  - The parsing lives in an importer adapter (`adapters/iteration-record/store/importer.py`), because the iteration-record layout is one workspace's convention, not a core concept. Core does the writes.
+  - The import is idempotent, keyed by each item's import key. Changed source rows get a new version; fields edited in loome that the importer doesn't set are kept.
+  - TAPD child stories and `T-xx` design items become tasks under the iteration. Decisions link `applies_to` the iteration and any `T-xx` they mention, and get `supersedes` and `revises` links parsed from their status text, plus `repos` from repo names in `project/repositories.md`.
+  - Rows it can't map cleanly are reported, not guessed silently: wrong column counts, "同上" rows, and requirement folders whose status is unknown.
 - **Layout:**
   - `core/store/` holds the port contract, IDs, the merge logic and the CLI, with no tool names in it.
   - `adapters/sqlite/store/` holds the SQLite backend.

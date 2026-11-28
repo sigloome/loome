@@ -551,3 +551,104 @@ class TestDefaultLocation(DataStoreCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestImport(DataStoreCase):
+    """loome data import --from iteration-record, against a small synthetic workspace."""
+
+    def setUp(self):
+        super().setUp()
+        self.cli("init", db=self.a)
+        ws = self.ws = self.tmp / "ws"
+        it = ws / "project" / "iterations" / "9.9.9-示例迭代"
+        (it / "decisions").mkdir(parents=True)
+        (ws / "project" / "repositories.md").write_text(
+            "| 仓库 | 路径 |\n|---|---|\n"
+            "| [backend/svc_a](https://git.example.invalid/backend/svc_a) | `../svc_a` |\n",
+            encoding="utf-8")
+        (it / "index.md").write_text(
+            "# 9.9.9 示例迭代\n\n"
+            "- **迭代**：[x](https://www.tapd.cn/1/prong/iterations/card_view/5550001)\n"
+            "- **需求来源**：[完整 PRD](https://www.tapd.cn/1/prong/stories/view/7770000)\n\n"
+            "| 需求 | 标注 |\n|---|---|\n"
+            "| [子需求甲](https://www.tapd.cn/1/prong/stories/view/7770001) | 新增 |\n"
+            "| [子需求乙](https://www.tapd.cn/1/prong/stories/view/7770002) | 修改 |\n\n"
+            "| 编号 | 设计项 | 要点 | 文档 |\n|---|---|---|---|\n"
+            "| T-01 | 第一项 | 要点 | 草稿 |\n",
+            encoding="utf-8")
+        (it / "decisions" / "decided-D001-D200.md").write_text(
+            "# 已决定\n\n| 编号 | 日期 | 问题 | 决定（原话） | 状态 |\n|---|---|---|---|---|\n"
+            "| D-01 | 2026-01-01 | 旧问题 | “旧答” | 被 D-03 取代 |\n"
+            "| D-02 | 2026-01-01 | 改 svc_a 的接口？ | “改” | 已决定；T-01 |\n"
+            "| D-03 | 2026-01-02 | D-01 的含义 | “新答” | 已决定，取代 D-01 |\n"
+            "| D-04 | 2026-01-02 | 同上 | “补充” | 已决定 |\n"
+            "| D-05 | 2026-01-02 | 同上：另一个点 | “答” | 已决定 |\n"
+            "| D-06 | 坏行 | 只有四列 |\n",
+            encoding="utf-8")
+        intake = ws / "local" / "intake" / "items"
+        intake.mkdir(parents=True)
+        (intake / "IN-1.json").write_text(json.dumps(
+            {"id": "IN-1", "title": "一个诉求", "links": ["https://example.invalid/x", "some/path.md#D-1"],
+             "requirement": "7770000", "state": "new", "history": []}, ensure_ascii=False), encoding="utf-8")
+        req = ws / "local" / "requirements"
+        (req / "7770000").mkdir(parents=True)
+        (req / "7770000" / "notes.md").write_text("# notes\n", encoding="utf-8")
+        (req / "other-req").mkdir()
+        (req / "other-req" / "record.md").write_text("# 另一个需求\n", encoding="utf-8")
+
+    def run_import(self, expect=0):
+        return self.cli("import", "--from", "iteration-record", "--root", self.ws, "--project", "proj-a",
+                        db=self.a, expect=expect)
+
+    def test_import_maps_and_reports(self):
+        out = self.run_import()
+        r = out["data"]
+        self.assertTrue(out["warnings"])
+        reasons = " / ".join(i["reason"] for i in r["issues"])
+        self.assertIn("expected 5 columns", reasons)
+        self.assertIn("同上 with no text", reasons)
+        self.assertIn("同上 with its own text", reasons)
+        self.assertIn("unknown status", reasons)
+
+        it = self.cli("get", "9.9.9", db=self.a)["data"]
+        self.assertEqual((it["kind"], it["data"]["tapd_story"], it["data"]["workdir"]),
+                         ("iteration", "7770000", "local/requirements/7770000"))
+        tasks = self.cli("q", "--kind", "task", db=self.a)["data"]
+        self.assertEqual(sorted(t["data"]["title"] for t in tasks), ["T-01 第一项", "子需求乙", "子需求甲"])
+        self.assertTrue(all(t["data"]["parent"] == it["id"] for t in tasks))
+
+        # D-01 is superseded by D-03, so only D-02..D-05 show by default.
+        active = self.cli("q", "--kind", "decision", db=self.a)["data"]
+        self.assertEqual(sorted(d["data"]["legacy"][0] for d in active),
+                         ["9.9.9/D-02", "9.9.9/D-03", "9.9.9/D-04", "9.9.9/D-05"])
+        d4 = self.cli("get", "9.9.9/D-04", db=self.a)["data"]
+        self.assertEqual(d4["data"]["title"], "D-01 的含义")  # copied from the previous row
+        d2 = self.cli("get", "9.9.9/D-02", db=self.a)["data"]
+        self.assertEqual(d2["data"]["repos"], ["svc_a"])
+        rels = {(l["rel"], l["dst"]) for l in d2["links"]["out"]}
+        t01 = self.cli("get", "9.9.9/T-01", db=self.a)["data"]["id"]
+        self.assertIn(("applies_to", t01), rels)
+        self.assertIn(("applies_to", it["id"]), rels)
+
+        intake = self.cli("get", "IN-1", db=self.a)["data"]
+        out_links = {(l["rel"], l["dst"]) for l in intake["links"]["out"]}
+        self.assertIn(("led_to", it["id"]), out_links)
+        self.assertIn(("source", "some/path.md#D-1"), out_links)
+        other = self.cli("get", "other-req", db=self.a)["data"]
+        self.assertEqual((other["data"]["title"], other["data"]["status"]), ("另一个需求", "draft"))
+
+    def test_import_is_idempotent_and_updates_changed_rows(self):
+        first = self.run_import()["data"]
+        again = self.run_import()["data"]
+        self.assertEqual((again["created"], again["updated"], again["links_added"]), (0, 0, 0))
+        self.assertEqual(again["unchanged"], first["created"])
+        f = next((self.ws / "project" / "iterations").glob("*/decisions/decided-D001-D200.md"))
+        f.write_text(f.read_text(encoding="utf-8").replace("“改”", "“改，并通知”"), encoding="utf-8")
+        third = self.run_import()["data"]
+        self.assertEqual((third["created"], third["updated"]), (0, 1))
+        d2 = self.cli("get", "9.9.9/D-02", db=self.a)["data"]
+        self.assertEqual((d2["rev"], d2["data"]["words"]), (2, "“改，并通知”"))
+
+    def test_unknown_importer(self):
+        err = self.cli("import", "--from", "nope", "--root", self.ws, "--project", "p", db=self.a, expect=2)
+        self.assertIn("iteration-record", err["error"]["message"])

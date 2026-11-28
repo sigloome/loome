@@ -109,7 +109,7 @@ def validate(kind: str, data: dict) -> dict:
         out.setdefault("status", DEFAULT_STATE[kind])
         if out["status"] not in STATES[kind]:
             raise ModelError("invalid", f"{kind} status must be one of {', '.join(STATES[kind])}")
-    for key in ("projects", "scopes", "topics", "legacy"):
+    for key in ("projects", "scopes", "topics", "legacy", "repos"):
         if key in out:
             value = out[key]
             if isinstance(value, str):
