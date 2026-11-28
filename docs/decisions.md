@@ -2,6 +2,35 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (bug fixing as a workflow: report, reproduce, fix)
+
+The user's direction; to be surveyed, nothing decided yet.
+
+- **One common way to fix problems,** whether they come from the harness, a harness submodule or a project built with it, since the harness is used to build any software.
+- **The proposed flow:**
+  1. collect the problem automatically, including the environment, its configuration and how to reproduce it;
+  2. check and reproduce it;
+  3. survey for the cause and for ways to resolve it;
+  4. test the candidate solutions, usually with a small benchmark;
+  5. decide on a solution;
+  6. apply it.
+- **Problems may need reporting to someone else.** For example, a person using the harness reports to the user. A report is generated and sent to a proper channel (issues, TAPD, chat, etc.). The receiver takes it in as intake, fixes it in a running runtime environment, and releases it.
+- **Open question:** should bugs have a separate workflow, or bug-specific nodes in the feature workflow? The user thinks the two flows are similar and should probably share one workflow, while bugs have some separate requirements (how to report and how to reproduce).
+- **Rule and skill changes should probably go in sub-docs,** not in `AGENTS.md` itself. 〔Agent's reading of "a sub doc instead of agents MD itself".〕
+
+### 用户原话
+
+> What's the update config and should it all of them go to go into agents markdown I think it may be a sub doc instead of agents MD itself. Moreover,
+> In the we are building, I think now should a common way that to fix the issues of the harness itself or a sub module of the of the harness or a project, we are using the harness to build basically anything of the software or engineering. So is that we should if we me we first we shall try to collect the problem automatically including the environment, the necessary environment configuration, the way to reproduce it, then we shall to check it first,
+> Reproduce the situation and survey on it to find find the reason it occurs and find some ways to resolve it. Then test the solutions and generally a small benchmark and then decide a solution and then apply it.
+> Also since something may since of example, we may not just resolve the issues ourselves, we may need to report it, For example, if something someone else is using the harness and he or she should report the situation to me, so he so a report should be generated and put report to a proper,
+> 嗯，A proper way for example issues TAPD or charting ETC and then the receiver receive it as a intake and do it run do it in a running runtime environment, and then release it. So what I'm saying is that this is a common way to,
+> For a workflow and to fix a bug. Yeah, so I'm wondering if we should have a separate workflow or some, some work, some nodes in the workflow to, for the bug,
+> Bug fix problem only, which means the, the,
+> How to report them and how to reproduce them, but I think its this,
+> This flow is quite similar with quite similar to the way we, to the way we build a field,
+> Build a feature so I thought it so maybe I think we should show this this bug and feature should sell workflow basically but they do have some separate requirements, yeah that's what I think and do you mean server survey on this topic and make some suggestions.
+
 ## 2026-11-28 (store selection: a full database comparison first)
 
 - **The database choice gets a thorough comparison before any store is picked.** It shouldn't be limited to the options the user or the agent named: what the user stores today is not necessarily the best fit, so the requirements come from how the data is used, not from the current files. The survey's four open questions (where the store is hosted, IDs, merging requirement and iteration, intake in the shared store) stay open until this comparison is done. 〔Agent's reading: the "central Postgres" recommendation in workspace `M2-shared-store.md` is not accepted yet.〕
