@@ -198,12 +198,21 @@ def superseded_ids(db) -> set[str]:
 
 def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=None,
           text=None, include_superseded=False) -> list[dict]:
+    links = present_links(db)
     superseded = set() if include_superseded else superseded_ids(db)
+    # A revised record still matches, but carries who narrowed it, so a reader
+    # checks the reviser before treating the old text as the current rule.
+    replaced_by: dict[tuple[str, str], list[str]] = {}
+    for e in links:
+        if e["rel"] in ("revises", "supersedes"):
+            by = replaced_by.setdefault((e["dst"], e["rel"]), [])
+            if e["src"] not in by:
+                by.append(e["src"])
     linked_ids = None
     if linked:
         target = resolve(db, linked)
         linked_ids = set()
-        for e in present_links(db):
+        for e in links:
             if rel and e["rel"] != rel:
                 continue
             if e["src"] == target:
@@ -226,8 +235,21 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
             continue
         if text and text.lower() not in (data.get("title", "") + "\n" + str(data.get("body", ""))).lower():
             continue
-        out.append(view(db, rec))
+        item = view(db, rec)
+        for rel_name, key in (("revises", "revised_by"), ("supersedes", "superseded_by")):
+            by = replaced_by.get((rec["id"], rel_name))
+            if by:
+                item[key] = [_ref(db, s) for s in by]
+        out.append(item)
     return out
+
+
+def _ref(db, ident: str) -> dict:
+    """Short reference to another record: its alias and any legacy numbers (e.g. 1.1.2/D-417)."""
+    rec = db.get_record(ident)
+    if not rec:
+        return {"id": ident}
+    return {"alias": rec["alias"], "legacy": head_data(db, rec).get("legacy", [])}
 
 
 def _matches_path(scopes: list[str], path: str) -> bool:

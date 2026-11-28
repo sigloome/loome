@@ -758,3 +758,69 @@ class TestImport(DataStoreCase):
     def test_unknown_importer(self):
         err = self.cli("import", "--from", "nope", "--root", self.ws, "--project", "p", db=self.a, expect=2)
         self.assertIn("iteration-record", err["error"]["message"])
+
+
+class TestDecisionLookup(DataStoreCase):
+    """Regression for the A/B screen's decision-lookup-02: revised decisions must not read as current.
+
+    The rows copy the status-column shapes of that task's fixture (workspace 1.1.2): a replaced
+    row ("被 D-12 取代"), two rows narrowed by a later "修订 D-x", and a neighbouring rule that
+    is linked to nothing.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.cli("init", db=self.a)
+        ws = self.ws = self.tmp / "ws"
+        it = ws / "project" / "iterations" / "9.9.8-咨询分配"
+        (it / "decisions").mkdir(parents=True)
+        (it / "index.md").write_text("# 9.9.8 咨询分配\n", encoding="utf-8")
+        (it / "decisions" / "decided-D001-D500.md").write_text(
+            "# 已决定\n\n| 编号 | 日期 | 问题 | 决定（原话） | 状态 |\n|---|---|---|---|---|\n"
+            "| D-03 | 2026-01-01 | 多校区课程的咨询给谁 | “给第一个校区” | 被 D-12 取代 |\n"
+            "| D-12 | 2026-01-02 | 多校区且没选校区 | “进待分配” | 已决定，取代 D-03 |\n"
+            "| D-190 | 2026-01-03 | 待分配谁能认领 | “总校和开课校区都能认领” | 已决定 |\n"
+            "| D-417 | 2026-01-04 | 意向校区为空时谁能看到待分配 | “只在总校” | "
+            "已决定：意向校区为空时只在总校可见。修订 D-190（开课校区不再能看、不能认领） |\n"
+            "| D-418 | 2026-01-04 | 没选校区能否转购课 | “先设校区” | 已决定：须总校先设意向校区 |\n"
+            "| D-440 | 2026-01-05 | 老师接待资格 | “都能被分配” | 已决定：老师都能被分配、在 App 认领待分配 |\n"
+            "| D-442 | 2026-01-06 | 普通老师能看到哪些咨询 | “按 PRD” | "
+            "已决定：PRD 无认领，待分配由有权管理人员分配；修订 D-440 里“在 App 认领” |\n",
+            encoding="utf-8")
+        self.cli("import", "--from", "iteration-record", "--root", ws, "--project", "p", db=self.a)
+
+    def lookup(self, *extra, text="待分配"):
+        rows = self.cli("q", "--kind", "decision", "--text", text, *extra, db=self.a)["data"]
+        return {r["data"]["legacy"][0].split("/")[1]: r for r in rows}
+
+    def legacy_of(self, refs):
+        return sorted(l for ref in refs for l in ref["legacy"])
+
+    def test_replaced_drop_out_and_revised_are_marked(self):
+        self.assertNotIn("D-03", self.lookup(text="校区"))
+        self.assertIn("D-12", self.lookup(text="校区"))
+        found = self.lookup()
+        self.assertEqual(self.legacy_of(found["D-190"]["revised_by"]), ["9.9.8/D-417"])
+        self.assertEqual(self.legacy_of(found["D-440"]["revised_by"]), ["9.9.8/D-442"])
+        for current in ("D-12", "D-417", "D-442"):
+            with self.subTest(decision=current):
+                self.assertNotIn("revised_by", found[current])
+                self.assertNotIn("superseded_by", found[current])
+
+    def test_include_superseded_names_the_replacement(self):
+        found = self.lookup("--include-superseded", text="校区")
+        self.assertEqual(self.legacy_of(found["D-03"]["superseded_by"]), ["9.9.8/D-12"])
+
+    def test_fields_can_select_the_marks(self):
+        rows = self.cli("q", "--kind", "decision", "--text", "认领", "--fields", "legacy,revised_by",
+                        db=self.a)["data"]
+        marked = {r["legacy"][0]: r["revised_by"] for r in rows}
+        self.assertEqual(self.legacy_of(marked["9.9.8/D-190"]), ["9.9.8/D-417"])
+        self.assertIsNone(marked["9.9.8/D-417"])
+
+    def test_router_carries_the_lookup_rule(self):
+        # The screen's arm B never opened iteration-record.md, so the rule must be always-on.
+        router = (REPO / "core" / "router.md").read_text(encoding="utf-8")
+        always_on = router.split("## Always-on rules", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("Looking up recorded decisions", always_on)
+        self.assertIn("revised_by", always_on)

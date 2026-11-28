@@ -31,7 +31,8 @@ Python standard library only.
 - **Links:** typed edges `src rel dst` (`supersedes`, `applies_to`, `ships_in`, `led_to`, `relates`, `verifies`, …).
   - They are stored as add and remove events, and a link is present unless a remove event names it.
   - `dst` may also be an external reference (a URL or `repo:…`).
-  - A record that is the target of a present `supersedes` link drops out of queries unless `--include-superseded` is given.
+  - A record that is the target of a present `supersedes` link drops out of queries unless `--include-superseded` is given; with it, the record carries `superseded_by`.
+  - A record that is the target of a `revises` link stays in queries and carries `revised_by`: the revising records' aliases and `legacy` numbers (just the `id` when the reviser isn't in this store). Its old text holds only where the revisers leave it standing.
 - **Private kinds** (`intake`, `note`) stay on the machine. Export and merge leave them out, and their links too, unless `--include-private` is given.
 
 ## CLI

@@ -2,6 +2,18 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (decision lookup over-reports: decided by the agent)
+
+The main session relayed the A/B screen's finding 2 (decision lookup over-reports, `decision-lookup-02`; workspace `local/research/harness-skills-framework/ab-screen-20261128-report.md`). The agent decided the fix; the user can overturn it.
+
+- **Cause.** In every arm B trial the agent grepped the Markdown archive, like arm A, and never used the store. Arm B's always-on rules said nothing about decision lookups, and the guidance in `iteration-record.md` was never reached. The extra decisions it reported were on the same topic, not replaced ones: background (a share counted as a parent's), neighbouring rules (transfer to purchase) and App scope. The import and the scope matching were not involved.
+- **A store gap found on the way.** `q` dropped superseded records but returned revised ones unmarked. In the real archive, D-190 is revised by D-417 and D-440 by D-442, and a `--text 待分配` query returned D-190 as if it still held.
+- **Fix.**
+  - An always-on router line: report only the decisions still in force that the change must obey, each with its effect; follow supersede and revise chains; leave related or background decisions off.
+  - The same guidance, in full, in `iteration-record.md`.
+  - `q` results carry `revised_by` (and `superseded_by` with `--include-superseded`).
+- **Not fixed.** A later decision that overrides an earlier one without naming it can't be linked by the importer. For example, D-370 sets aside "分享老师优先" (D-51, D-300). The agent has to read the reviser's text.
+
 ## 2026-11-28 (K=5 waits for loome fixes: decided by the agent)
 
 The main session decided this after the provisional A/B screen, under the "does the work; asks only for decisions" principle in [principles.md](principles.md). The user can overturn it. The provisional report is in workspace `local/research/harness-skills-framework/ab-screen-20261128-report.md`.
