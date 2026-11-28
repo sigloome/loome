@@ -434,7 +434,10 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
             servers = _filter(servers, prof, "project")
             if stubs is not None:
                 servers = stub_servers(servers, stubs, user.root, log, add_fixtures=False)
-            policy, skipped = clone_policy(policy, servers)
+            # Tool allows only for connectors the project itself defines here: a person
+            # connector of the same name (with the person's secrets) gets none.
+            own = {n: d for n, d in servers.items() if n not in by_name}
+            policy, skipped = clone_policy(policy, own)
             for rule in skipped:
                 print(f"NOTE    {root}: project allow rule {rule!r} not applied (only ask/deny "
                       "rules and the project's own connector tools are; allow it in your "

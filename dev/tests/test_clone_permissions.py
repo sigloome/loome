@@ -102,6 +102,13 @@ class ClonePermissionTests(RestoreTestCase):
         state = self.claude_state() if (self.home / ".claude.json").exists() else {}
         self.assertNotIn(str(self.clone), state.get("projects", {}))
 
+    def test_no_tool_allows_for_a_person_connector_of_the_same_name(self):
+        person = self.make_person(servers={"gitlab": GITLAB})
+        self.ok(self.restore("--env", "local", "--person", str(person), "--repo", str(self.clone)))
+        perms = self.claude_local()
+        self.assertNotIn("allow", perms)
+        self.assertEqual(perms["deny"], ["Bash(make wipe:*)"])
+
     def test_a_project_cannot_add_a_codex_allow(self):
         self.write_json(self.clone / ".loome/config/permissions.json",
                         {"commands": {"allow": [["python3", "{loome}/install/loome.py"]]}})
