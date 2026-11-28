@@ -182,9 +182,10 @@ def _looks_external(ref: str) -> bool:
 def links_of(db, ident: str) -> dict:
     out, inc = [], []
     for e in present_links(db):
-        if e["src"] == ident:
+        # A link backed by several add events (e.g. by hand and by an import) is listed once.
+        if e["src"] == ident and {"rel": e["rel"], "dst": e["dst"]} not in out:
             out.append({"rel": e["rel"], "dst": e["dst"]})
-        if e["dst"] == ident:
+        if e["dst"] == ident and {"rel": e["rel"], "src": e["src"]} not in inc:
             inc.append({"rel": e["rel"], "src": e["src"]})
     return {"out": out, "in": inc}
 
