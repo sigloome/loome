@@ -103,7 +103,8 @@ A clean merge completes normally. If both sides changed a record, git stops with
 - New keys are added. `create_only` fields (such as a status the source doesn't hold) are set only then.
 - Keys whose imported fields changed get a new version. Imported fields that disappeared from the source are cleared.
 - Fields edited in loome that the importer doesn't own are kept.
-- Links the import created are tracked on each record and removed when the source stops naming them.
+- Links the import created are tracked on each record and removed when the source stops naming them. Import link events have deterministic IDs (prefix `lnki-`), so the same import on two machines writes the same events and a removal made on one machine covers both after a merge. An import only removes its own link events; a link added by hand stays.
+- Known edge: if one machine removes and re-adds an imported link while another has only seen the first removal, the other machine's later re-add can share an ID with the already-removed one. After a merge the link stays removed until that machine's next import adds it again.
 - Running the same import twice changes nothing.
 
 Anything the importer can't map cleanly is returned in `data.issues` with its source line, and the command adds a warning.

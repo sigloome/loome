@@ -734,6 +734,27 @@ class TestImport(DataStoreCase):
         out = self.run_import()["data"]
         self.assertTrue(any("conflict" in i["reason"] for i in out["issues"]))
 
+    def test_prune_keeps_links_added_by_hand(self):
+        f = next((self.ws / "project" / "iterations").glob("*/decisions/decided-D001-D200.md"))
+        orig = f.read_text(encoding="utf-8")
+        f.write_text(orig.replace("被 D-03 取代", "已决定").replace("已决定，取代 D-01", "已决定"), encoding="utf-8")
+        self.run_import()
+        self.cli("link", "9.9.9/D-03", "supersedes", "9.9.9/D-01", db=self.a)  # by hand
+        f.write_text(orig, encoding="utf-8")
+        self.run_import()
+        f.write_text(orig.replace("被 D-03 取代", "已决定").replace("已决定，取代 D-01", "已决定"), encoding="utf-8")
+        self.run_import()
+        d1 = self.cli("get", "9.9.9/D-01", db=self.a)["data"]
+        self.assertEqual([l["rel"] for l in d1["links"]["in"] if l["rel"] == "supersedes"], ["supersedes"])
+
+    def test_superseded_by_several(self):
+        f = next((self.ws / "project" / "iterations").glob("*/decisions/decided-D001-D200.md"))
+        f.write_text(f.read_text(encoding="utf-8").replace("被 D-03 取代", "被 D-03、D-04 取代"), encoding="utf-8")
+        self.run_import()
+        d1 = self.cli("get", "9.9.9/D-01", db=self.a)["data"]
+        srcs = {self.cli("get", r, db=self.a)["data"]["id"] for r in ("9.9.9/D-03", "9.9.9/D-04")}
+        self.assertEqual({l["src"] for l in d1["links"]["in"] if l["rel"] == "supersedes"}, srcs)
+
     def test_unknown_importer(self):
         err = self.cli("import", "--from", "nope", "--root", self.ws, "--project", "p", db=self.a, expect=2)
         self.assertIn("iteration-record", err["error"]["message"])

@@ -140,6 +140,15 @@ def link(db, src_ref: str, rel: str, dst_ref: str, remove: bool = False, externa
     else:
         dst = resolve(db, dst_ref)
     adds = [e for e in present_links(db) if (e["src"], e["rel"], e["dst"]) == (src, rel, dst)]
+    if id_seed:
+        # An import only ever cancels its own add events; a link someone added by hand stays.
+        own = [e for e in adds if e["event_id"].startswith(IMPORT_LINK_PREFIX)]
+        if remove:
+            adds = own
+        elif own:
+            return {"changed": False, "link": {"src": src, "rel": rel, "dst": dst}}
+        else:
+            adds = []
     if remove:
         if not adds:
             return {"changed": False, "link": {"src": src, "rel": rel, "dst": dst}}
@@ -157,7 +166,7 @@ def link(db, src_ref: str, rel: str, dst_ref: str, remove: bool = False, externa
             # A link removed and later re-added needs a fresh add event; count past removals.
             generation = sum(1 for e in db.link_events()
                              if e["op"] == "remove" and (e["src"], e["rel"], e["dst"]) == (src, rel, dst))
-            eid = f"lnk-{uuid.uuid5(IMPORT_NAMESPACE, f'{id_seed}{chr(0)}add{chr(0)}{generation}')}"
+            eid = f"{IMPORT_LINK_PREFIX}{uuid.uuid5(IMPORT_NAMESPACE, f'{id_seed}{chr(0)}add{chr(0)}{generation}')}"
         else:
             eid = f"lnk-{uuid7()}"
         event = {"event_id": eid, "src": src, "rel": rel, "dst": dst, "op": "add",
@@ -451,6 +460,7 @@ def load_lines(mem, lines) -> None:
 # -- import from another format ----------------------------------------------
 
 IMPORT_NAMESPACE = uuid.UUID("5b1d3c2e-8f47-4a6e-9c1d-6f0e2a7b9d41")
+IMPORT_LINK_PREFIX = "lnki-"
 REVERSED = {"superseded_by": "supersedes", "revised_by": "revises"}
 
 
@@ -546,9 +556,14 @@ def import_items(db, parsed: dict, project: str) -> dict:
             if link(db, a, r, b, remove=True, external=True,
                     id_seed=f"{project}{chr(0)}{a}{chr(0)}{r}{chr(0)}{b}")["changed"]:
                 report["links_removed"] += 1
+        # Own only what an import add event currently backs (not links someone made by hand).
+        present = {(e["src"], e["rel"], e["dst"]) for e in present_links(db)
+                   if e["event_id"].startswith(IMPORT_LINK_PREFIX)}
+        mine = {t for t in mine if t in present}
         if before != mine:
             try:
                 update(db, src, {"import_links": sorted([list(x) for x in mine])}, None)
             except ModelError as exc:
-                report["issues"].append({"key": src, "reason": f"{exc.code}: link bookkeeping not saved: {exc}"})
+                report["issues"].append({"key": src, "reason": f"{exc.code}: link bookkeeping not saved, so "
+                                         f"links added now won't be pruned later: {exc}"})
     return report
