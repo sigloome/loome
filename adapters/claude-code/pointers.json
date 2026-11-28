@@ -1,18 +1,22 @@
 {
+  "module": "adapter.py",
   "pointers": [
-    {"kind": "skill-links", "dir": ".claude/skills"},
-    {"kind": "agents-md", "file": ".claude/CLAUDE.md", "scopes": ["user"]},
+    {"kind": "skill-links", "dir": ".claude/skills", "dir_env": {"CLAUDE_CONFIG_DIR": ".claude"}},
+    {"kind": "agents-md", "file": ".claude/CLAUDE.md", "scopes": ["user"],
+     "dir_env": {"CLAUDE_CONFIG_DIR": ".claude"}},
     {"kind": "agents-md", "file": "CLAUDE.md", "scopes": ["repo"],
      "only_if_exists": true, "skip_if_contains": "@AGENTS.md"},
     {
       "kind": "json-list-item",
       "file": ".claude/settings.json",
+      "dir_env": {"CLAUDE_CONFIG_DIR": ".claude"},
       "path": ["permissions", "allow"],
       "value": "Bash(python3 {loome}/install/loome.py doctor:*)"
     },
     {
       "kind": "hook-host",
       "file": ".claude/settings.json",
+      "dir_env": {"CLAUDE_CONFIG_DIR": ".claude"},
       "path": ["hooks"],
       "ref": {"user": "$HOME/.loome", "repo": "$CLAUDE_PROJECT_DIR/.loome"},
       "events": {
@@ -23,6 +27,12 @@
         "stop": "Stop",
         "session_end": "SessionEnd"
       }
+    },
+    {
+      "kind": "mcp-host",
+      "file": {"user": ".claude.json", "repo": ".mcp.json"},
+      "table": "mcpServers",
+      "dir_env": {"CLAUDE_CONFIG_DIR": {".claude": "", ".claude.json": ".claude.json"}}
     }
   ]
 }

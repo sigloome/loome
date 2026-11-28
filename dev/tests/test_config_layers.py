@@ -17,9 +17,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PROTO = HERE.parent / "research" / "config_layers"
 sys.path.insert(0, str(PROTO))
+sys.path.insert(0, str(HERE.parents[1] / "install"))
 
 import layers  # noqa: E402
-import retention  # noqa: E402
+from loome_install import retention  # noqa: E402
+from loome_install.common import LoomeError  # noqa: E402
 
 FAKE_TOKEN = "fake-" + "gitlab-token-for-tests-0001"
 
@@ -61,7 +63,7 @@ class TempRepo(unittest.TestCase):
         git(self.repo, "commit", "-qm", "loome config")
 
     def apply(self, modes, doctor_cmd=None):
-        return retention.apply(self.repo, modes, retention.filter_command(), doctor_cmd)
+        return retention.apply(self.repo, modes, retention.filter_command(HERE.parents[1]), doctor_cmd)
 
     def ignored(self, path: str) -> bool:
         return subprocess.run(["git", "-C", str(self.repo), "check-ignore", "-q", "--no-index", path]).returncode == 0
@@ -88,7 +90,7 @@ class ResolveTests(unittest.TestCase):
         m = retention.resolve({}, {"config": "commit", "records": "strip"}, True)
         self.assertEqual(m["config"], "commit")
         self.assertEqual(m["records"], "ignore")
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(LoomeError):
             retention.resolve({"records": "commit"}, {}, True)
 
 
@@ -203,7 +205,7 @@ class RetentionGitTests(TempRepo):
         modes = retention.resolve({}, {}, False)
         self.apply(modes)
         cmd = git(self.repo, "config", "--get", "filter.loome.clean").strip()
-        self.assertTrue(cmd.endswith(" clean %f"))
+        self.assertTrue(cmd.endswith(" retention-clean %f"))
         retention.place_block(self.repo, "AGENTS.md", "x")
         git(self.repo, "commit", "-qam", "ok", "--allow-empty")
         self.assertNotIn("loome", git(self.repo, "show", "HEAD:AGENTS.md"))

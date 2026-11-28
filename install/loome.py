@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""loome command line: install, uninstall, doctor, state-root, and the launch
-helpers secret-exec / secret-headers that host configs call to deliver
-secrets at start-up (see loome_install/secrets.py).
+"""loome command line: install, uninstall, doctor, state-root, restore,
+fingerprint, retention, and the launch helpers host configs call:
+secret-exec / secret-headers deliver secrets at start-up (loome_install/
+secrets.py), stub-mcp stands in for a connector (loome_install/stub_mcp.py),
+retention-clean is the git clean filter (loome_install/retention.py).
 
 Install scopes: user (default, ~/.loome/, serves every repo) or repo
 (--repo <root>, <root>/.loome/). Inside a repo that has a repo install, that
@@ -26,7 +28,15 @@ from pathlib import Path  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from loome_install import doctor, installer, secrets  # noqa: E402
+from loome_install import (  # noqa: E402
+    doctor,
+    fingerprint,
+    installer,
+    restore,
+    retention,
+    secrets,
+    stub_mcp,
+)
 from loome_install.common import (  # noqa: E402
     LoomeError,
     active_scope,
@@ -95,6 +105,11 @@ def main(argv: list[str] | None = None) -> int:
     helper = _launch_helper(argv)
     if helper is not None:
         return helper
+    if argv and argv[0] == "retention-clean":
+        # git runs this as `<cmd> %f` with the staged content on stdin.
+        path = argv[1] if len(argv) > 1 else ""
+        sys.stdout.write(retention.clean(sys.stdin.read(), path))
+        return 0
     parser = argparse.ArgumentParser(prog="loome")
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_ in (("install", "install or upgrade loome (default: user level)"),
@@ -110,6 +125,21 @@ def main(argv: list[str] | None = None) -> int:
         _scope_args(p)
         if name == "doctor":
             p.add_argument("--quiet", action="store_true", help="print only problems")
+    p = sub.add_parser("restore", help="rebuild this HOME's environment from its layers")
+    p.add_argument("--env", required=True, help="environment profile (core/environments/)")
+    p.add_argument("--person", type=Path, help="person layer dir (the private env repo checkout)")
+    p.add_argument("--repo", type=Path, action="append", default=[], help="a clone to restore")
+    p.add_argument("--stub-connectors", type=Path, metavar="DIR",
+                   help="replace every connector by the recording stub; DIR/<name>.json are fixtures")
+    p = sub.add_parser("fingerprint", help="what this environment runs, as JSON")
+    p.add_argument("--repo", type=Path, action="append", default=[], help="a clone to include")
+    p = sub.add_parser("retention", help="retention pointers of a clone")
+    p.add_argument("action", choices=("apply", "check"))
+    p.add_argument("--repo", type=Path, required=True)
+    p = sub.add_parser("stub-mcp", help="a recording stub MCP server (stdio)")
+    p.add_argument("--name", required=True)
+    p.add_argument("--log", required=True)
+    p.add_argument("--fixture")
 
     args = parser.parse_args(argv)
     out = sys.stdout
@@ -119,6 +149,26 @@ def main(argv: list[str] | None = None) -> int:
             return installer.run(SOURCE_ROOT, scope, skip_conflicts=args.skip_conflicts,
                                  dry_run=args.dry_run, uninstall=args.command == "uninstall",
                                  out=out)
+        if args.command == "restore":
+            installer.check_source(SOURCE_ROOT, user_scope())
+            return restore.run(SOURCE_ROOT, args.env, args.person, args.repo,
+                               args.stub_connectors, out)
+        if args.command == "fingerprint":
+            return fingerprint.run(args.repo, out)
+        if args.command == "stub-mcp":
+            return stub_mcp.serve(args.name, args.fixture, args.log)
+        if args.command == "retention":
+            root = repo_root(args.repo)
+            modes = retention.project_modes(root)
+            if args.action == "apply":
+                res = retention.apply(root, modes, retention.filter_command(SOURCE_ROOT))
+                print(f"retention applied: strip {len(res['strip'])}, ignore {len(res['ignore'])}",
+                      file=out)
+                return 0
+            problems = retention.check(root, modes)
+            for prob in problems:
+                print(f"PROBLEM {prob}", file=out)
+            return 1 if problems else 0
         scope = _pick_scope(args, default_active=True)
         if args.command == "state-root":
             root, origin = resolve_state_root(scope)

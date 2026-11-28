@@ -7,6 +7,7 @@ Put here:
 - `rules/`: the always-on working rules in full (when to ask, change scope, delegation, shell commands, artifact placement). See [rules/README.md](rules/README.md).
 - General skills (`skills/<name>/SKILL.md`), contracts, port definitions, and port-level common logic (access control, confirming external writes, and so on).
 - `formats/`: host formats several tools share.
+- `environments/`: environment profiles (local, cloud, bot, colleague) that `loome restore --env` reads.
 
 Not here:
 - Any specific tool name or tool-specific logic (goes in `adapters/<tool>/`, including skills that only work on one host: `adapters/<tool>/skills/`).

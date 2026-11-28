@@ -1,0 +1,8 @@
+{
+  "description": "Another person's machine with their own person layer.",
+  "connectors": {
+    "project": true,
+    "person": true
+  },
+  "enabled": null
+}

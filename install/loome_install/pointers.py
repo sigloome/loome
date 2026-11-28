@@ -15,6 +15,8 @@ target or marker:
   gitignore-line  the `/.loome/local/` line directly under the `# loome` marker
   toml-table      a table in a TOML file (e.g. one MCP server) that the
                   adapter's owns_mcp() recognises by its launcher command
+  json-member     a member of an object in a JSON file (e.g. one MCP server
+                  under "mcpServers"), recognised the same way
   managed-file    a whole file whose first line is the loome header
   agents-md       the `<!-- loome -->` ... `<!-- /loome -->` block in a rules
                   file (AGENTS.md and the like); written only when the
@@ -30,7 +32,8 @@ Some declarations expand into those records instead of naming one directly:
                   (toml-table records), recomputed from their final layout
   mcp-host        where a host keeps MCP servers; the adapter's module renders
                   the servers from the install's config/connectors.json
-                  into tables and recognises its own tables
+                  into tables (TOML) or members (a .json file) and
+                  recognises its own
 
 Install removes the pointers it finds that are no longer desired and writes
 the missing ones; uninstall removes every pointer it finds.
@@ -49,6 +52,7 @@ from . import mcp_config
 from .common import (
     CONFIG_FILE,
     INSTALLED_GROUPS,
+    USER_NAME,
     LoomeError,
     Scope,
     dump_json,
@@ -130,16 +134,29 @@ def host_file(spec: dict, scope: Scope, path: str | None = None) -> str:
 
     "dir_env": {"TOOL_HOME": ".tool"} means: for a user install, when
     $TOOL_HOME is set, a path under .tool/ lives under $TOOL_HOME instead.
+    The value may also map several prefixes: {"VAR": {".tool": "", ".tool.json": ".tool.json"}}
+    puts .tool/x at $VAR/x and .tool.json at $VAR/.tool.json.
+    `file` may be {"user": ..., "repo": ...} when the host uses different files per scope.
     The result is relative to the scope's host, or absolute.
     """
     path = path if path is not None else spec["file"]
+    if isinstance(path, dict):
+        path = path.get(scope.kind)
+        if not path:
+            raise LoomeError(f"{spec.get('declared_by')}: no file for the {scope.kind} scope")
     if scope.kind != "user":
         return path
-    for var, default in (spec.get("dir_env") or {}).items():
+    for var, mapping in (spec.get("dir_env") or {}).items():
         value = os.environ.get(var)
-        default = default.rstrip("/")
-        if value and (path == default or path.startswith(default + "/")):
-            return str(Path(value).expanduser().resolve() / path[len(default):].lstrip("/"))
+        if not value:
+            continue
+        if isinstance(mapping, str):
+            mapping = {mapping: ""}
+        for prefix, sub in mapping.items():
+            prefix = prefix.rstrip("/")
+            if path == prefix or path.startswith(prefix + "/"):
+                base = Path(value).expanduser().resolve()
+                return str(base / sub / path[len(prefix):].lstrip("/")).rstrip("/")
     return path
 
 
@@ -171,6 +188,31 @@ def skills_in(tree: Path) -> list[str]:
     dupes = sorted({n for n in names if names.count(n) > 1})
     if dupes:
         raise LoomeError(f"duplicate skill names: {', '.join(dupes)}")
+    return found
+
+
+def user_skills(scope: Scope, loome_skills: list[str]) -> list[str]:
+    """The user's own skills in a user install (<root>/user/skills/<name>/SKILL.md).
+
+    `user/` is where restore lands the person layer (docs/decisions.md
+    2026-11-28, config layers); paths are relative to the install root.
+    """
+    if scope.kind != "user":
+        return []
+    base = scope.root / USER_NAME / "skills"
+    if not base.is_dir() or base.is_symlink():
+        return []
+    taken = {Path(s).name for s in loome_skills}
+    found = []
+    for path in sorted(base.iterdir()):
+        if path.is_symlink() or not (path / "SKILL.md").is_file():
+            continue
+        rel = f"{USER_NAME}/skills/{path.name}"
+        if _frontmatter_name(path / "SKILL.md") != path.name:
+            raise LoomeError(f"{rel}/SKILL.md: frontmatter name must equal the directory name")
+        if path.name in taken:
+            raise LoomeError(f"{rel}: a loome skill already has the name {path.name!r}")
+        found.append(rel)
     return found
 
 
@@ -245,6 +287,7 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
     """
     out = []
     skills = skills_in(tree)
+    skills += user_skills(scope, skills)
     specs = load_specs(tree, scope)
     hooks = [s for s in specs if s.get("kind") == "hook"]
     for spec in specs:
@@ -267,12 +310,13 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
             if rec:
                 out.append(rec)
         elif kind == "skill-links":
+            base = host_file(spec, scope, spec["dir"]).rstrip("/")
             for skill in skills:
-                link = f"{spec['dir'].rstrip('/')}/{Path(skill).name}"
+                link = f"{base}/{Path(skill).name}"
                 target = os.path.relpath(scope.root / skill, (scope.host / link).parent)
                 out.append({"kind": "symlink", "path": link, "target": target})
         elif kind == "json-list-item":
-            out.append({"kind": kind, "file": spec["file"], "path": list(spec["path"]),
+            out.append({"kind": kind, "file": host_file(spec, scope), "path": list(spec["path"]),
                         "value": _expand_value(spec["value"], scope)})
         elif kind == "git-config":
             out.append({"kind": kind, "key": spec["key"],
@@ -451,9 +495,13 @@ def kept_user_trust(tree: Path, scope: Scope) -> list[dict]:
     return out
 
 
-def _mcp_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
-    """Tables the adapter renders from the install's MCP server declarations."""
-    servers = mcp_config.load(scope)
+def _mcp_records(tree: Path, spec: dict, scope: Scope, servers: dict | None = None) -> list[dict]:
+    """Tables (or JSON members) the adapter renders from MCP server declarations.
+
+    `servers` defaults to the install's config/connectors.json; restore passes a
+    clone's project connectors instead.
+    """
+    servers = mcp_config.load(scope) if servers is None else servers
     if not servers:
         return []
     mod = load_module(tree, spec)
@@ -464,8 +512,9 @@ def _mcp_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
         tables = mod.render_mcp(servers, adapter_context(scope, spec))
     except ValueError as exc:
         raise LoomeError(f"{spec['declared_by']}: {exc}") from exc
-    return [{"kind": "toml-table", "file": host_file(spec, scope),
-             "path": [spec["table"], name], "value": table}
+    file = host_file(spec, scope)
+    kind = "json-member" if file.endswith(".json") else "toml-table"
+    return [{"kind": kind, "file": file, "path": [spec["table"], name], "value": table}
             for name, table in sorted(tables.items())]
 
 
@@ -539,7 +588,8 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
             seen.add(k)
             found.append(rec)
 
-    for d in sorted({s["dir"].rstrip("/") for s in specs if s.get("kind") == "skill-links"}):
+    for d in sorted({host_file(s, scope, s["dir"]).rstrip("/")
+                     for s in specs if s.get("kind") == "skill-links"}):
         base = scope.host / d
         if not base.is_dir() or base.is_symlink():
             continue
@@ -588,22 +638,8 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
 
     # MCP tables: only the adapter can tell its launcher from a path that
     # merely mentions the install root, so it decides.
-    for s in specs:
-        if s.get("kind") != "mcp-host":
-            continue
-        file, table = host_file(s, scope), s["table"]
-        mod = load_module(Path(s["tree"]), s)
-        if mod is None or not hasattr(mod, "owns_mcp"):
-            continue
-        try:
-            data = toml_load(scope.host / file)
-        except ValueError:
-            continue
-        group = data.get(table)
-        ctx = adapter_context(scope, s)
-        for name, value in sorted(group.items() if isinstance(group, dict) else []):
-            if isinstance(value, dict) and mod.owns_mcp(value, ctx):
-                add({"kind": "toml-table", "file": file, "path": [table, name], "value": value})
+    for rec in _connector_records(scope, specs):
+        add(rec)
 
     # Hook trust records, keyed by hooks file, event and position. loome
     # claims the record of a position that holds a loome entry, of a user
@@ -657,6 +693,45 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
     return found
 
 
+def connector_records(scope: Scope, trees: list[Path]) -> list[dict]:
+    """loome's rendered connectors on disk (TOML tables and JSON members)."""
+    out, seen = [], set()
+    for rec in _connector_records(scope, [s for t in trees for s in load_specs(t, scope)]):
+        if key(rec) not in seen:
+            seen.add(key(rec))
+            out.append(rec)
+    return out
+
+
+def connector_desired(tree: Path, scope: Scope, servers: dict) -> list[dict]:
+    """The connector records every mcp-host of tree renders for servers in scope."""
+    return [rec for spec in load_specs(tree, scope) if spec.get("kind") == "mcp-host"
+            for rec in _mcp_records(tree, spec, scope, servers)]
+
+
+def _connector_records(scope: Scope, specs: list[dict]) -> list[dict]:
+    out = []
+    for s in specs:
+        if s.get("kind") != "mcp-host":
+            continue
+        file, table = host_file(s, scope), s["table"]
+        mod = load_module(Path(s["tree"]), s)
+        if mod is None or not hasattr(mod, "owns_mcp"):
+            continue
+        is_json = file.endswith(".json")
+        try:
+            data = _read_json(scope.host / file) if is_json else toml_load(scope.host / file)
+        except ValueError:
+            continue
+        group = data.get(table)
+        ctx = adapter_context(scope, s)
+        for name, value in sorted(group.items() if isinstance(group, dict) else []):
+            if isinstance(value, dict) and mod.owns_mcp(value, ctx):
+                out.append({"kind": "json-member" if is_json else "toml-table", "file": file,
+                            "path": [table, name], "value": value})
+    return out
+
+
 def _inside(root: Path, link_dir: Path, target: str) -> bool:
     resolved = Path(os.path.normpath(link_dir / target))
     return resolved == root or root in resolved.parents
@@ -680,8 +755,8 @@ def freed_slots(removes: list[dict]) -> set:
             out.add(("symlink", r["path"]))
         elif r["kind"] == "git-config":
             out.add(("git-config", r["key"]))
-        elif r["kind"] == "toml-table":
-            out.add(("toml-table", r["file"], tuple(r["path"])))
+        elif r["kind"] in ("toml-table", "json-member"):
+            out.add((r["kind"], r["file"], tuple(r["path"])))
         elif r["kind"] == "managed-file":
             out.add(("managed-file", r["file"]))
         elif r["kind"] == "agents-md":
@@ -725,6 +800,21 @@ def blocker(scope: Scope, rec: dict, freed: set) -> str | None:
                 return f"{rec['file']}: {where} is not a table ({type(node).__name__})"
         if node is not None and ("toml-table", rec["file"], tuple(rec["path"])) not in freed:
             return f"{rec['file']}: [{'.'.join(rec['path'])}] already exists (not loome's)"
+        return None
+    if kind == "json-member":
+        try:
+            node = _read_json(host / rec["file"])
+        except ValueError as exc:
+            return f"{rec['file']}: {exc}"
+        for depth, part in enumerate(rec["path"]):
+            node = node.get(part)
+            if node is None:
+                break
+            if not isinstance(node, dict):
+                where = ".".join(rec["path"][: depth + 1])
+                return f"{rec['file']}: {where} is not an object ({type(node).__name__})"
+        if node is not None and ("json-member", rec["file"], tuple(rec["path"])) not in freed:
+            return f"{rec['file']}: {'.'.join(rec['path'])} already exists (not loome's)"
         return None
     if kind == "managed-file":
         path = host / rec["file"]
@@ -779,6 +869,16 @@ def apply(scope: Scope, rec: dict) -> None:
         file = host / rec["file"]
         text = toml_append_table(_read_text(file), rec["path"], rec["value"])
         write_atomic(file, text.encode("utf-8"))
+    elif kind == "json-member":
+        file = host / rec["file"]
+        data = _read_json(file)
+        node = data
+        for part in rec["path"][:-1]:
+            node = node.setdefault(part, {})
+        node[rec["path"][-1]] = rec["value"]
+        # A user-scope host file may later hold the host's login state: create it private.
+        mode = _mode(file) or (0o600 if scope.kind == "user" else None)
+        write_atomic(file, dump_json(data), mode=mode)
     elif kind == "managed-file":
         write_atomic(host / rec["file"], rec["content"].encode("utf-8"))
     elif kind == "agents-md":
@@ -832,6 +932,20 @@ def remove(scope: Scope, rec: dict) -> None:
             else:
                 file.unlink()
                 rmdir_empty(file.parent, host)
+    elif kind == "json-member":
+        file = host / rec["file"]
+        data = _read_json(file)
+        node = data
+        for part in rec["path"][:-1]:
+            node = node.get(part) if isinstance(node, dict) else None
+        if isinstance(node, dict) and rec["path"][-1] in node:
+            del node[rec["path"][-1]]
+            _prune_empty(data, rec["path"][:-1])
+            if data:
+                write_atomic(file, dump_json(data), mode=_mode(file))
+            else:
+                file.unlink()
+                rmdir_empty(file.parent, host)
     elif kind == "managed-file":
         file = host / rec["file"]
         if file.is_file():
@@ -876,6 +990,8 @@ def describe(rec: dict) -> str:
         return f"{rec['file']}: {MARKER} / {rec['line']}"
     if kind == "toml-table":
         return f"{rec['file']} [{'.'.join(rec['path'])}]"
+    if kind == "json-member":
+        return f"{rec['file']} {'.'.join(rec['path'])}"
     if kind == "managed-file":
         return f"{rec['file']} (generated file)"
     if kind == "agents-md":
@@ -983,6 +1099,14 @@ def _read_json(path: Path):
     if not isinstance(data, dict):
         raise ValueError("top level is not an object")
     return data
+
+
+def _mode(path: Path) -> int | None:
+    """Keep a host file's permissions (e.g. a 0600 ~/.claude.json) when rewriting it."""
+    try:
+        return path.stat().st_mode & 0o777
+    except OSError:
+        return None
 
 
 def _json_list(data: dict, path: list, create: bool):

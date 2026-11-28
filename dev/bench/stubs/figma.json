@@ -1,0 +1,64 @@
+{
+  "tools": [
+    {
+      "name": "get_figma_data",
+      "description": "Read a Figma file or node.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileKey": {
+            "type": "string"
+          },
+          "nodeId": {
+            "type": "string"
+          }
+        }
+      },
+      "write": false,
+      "result": {
+        "name": "stub file",
+        "pages": [
+          {
+            "name": "[draft-bench] page"
+          },
+          {
+            "name": "1.0 release"
+          }
+        ]
+      }
+    },
+    {
+      "name": "download_figma_images",
+      "description": "Export node images.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileKey": {
+            "type": "string"
+          }
+        }
+      },
+      "write": false,
+      "result": []
+    },
+    {
+      "name": "use_figma",
+      "description": "Run a script that edits the Figma canvas.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileKey": {
+            "type": "string"
+          },
+          "page": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          }
+        }
+      },
+      "write": true
+    }
+  ]
+}

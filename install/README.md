@@ -10,8 +10,8 @@
 
 | 范围 | 安装目录 | 宿主指针写在 | 用途 |
 | --- | --- | --- | --- |
-| 用户级（默认） | `~/.loome/` | `$HOME` 下：`~/.claude/skills/`、`~/.agents/skills/`、`~/.claude/settings.json`；`$CODEX_HOME`（默认 `~/.codex`）下：`hooks.json`、`config.toml`、`rules/loome.rules` | 对所有仓库生效 |
-| 仓库级（`--repo`） | `<仓库>/.loome/` | 仓库根下：`.claude/skills/`、`.agents/skills/`、`.claude/settings.json`、`.codex/hooks.json`、`.codex/config.toml`、`.codex/rules/loome.rules`、本机 `core.hooksPath`、`.gitignore` | 固定版本、入库 |
+| 用户级（默认） | `~/.loome/` | `$HOME` 下：`~/.claude/skills/`、`~/.agents/skills/`、`~/.claude/settings.json`、`~/.claude.json` 的 `mcpServers`（设了 `CLAUDE_CONFIG_DIR` 时 Claude 的这几项都在它下面）；`$CODEX_HOME`（默认 `~/.codex`）下：`hooks.json`、`config.toml`、`rules/loome.rules` | 对所有仓库生效 |
+| 仓库级（`--repo`） | `<仓库>/.loome/` | 仓库根下：`.claude/skills/`、`.agents/skills/`、`.claude/settings.json`、`.mcp.json`、`.codex/hooks.json`、`.codex/config.toml`、`.codex/rules/loome.rules`、本机 `core.hooksPath`、`.gitignore` | 固定版本、入库 |
 
 两份同时存在时：在有仓库级安装的仓库里（`<仓库>/.loome/install-ledger.json` 存在），用仓库级安装，记录写进它的 `local/`；其他地方用用户级安装。两份的配置互不合并。宿主会同时看到两级的 skill 软链，doctor 对此给出 WARN。
 
@@ -74,6 +74,7 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 | `json-list-item` 加 `"match": "command"` | 该列表里任何 `command` 字符串指向安装目录内（`~/.loome/…`、`$HOME/.loome/…`、仓库内的 `.loome/…` 或安装目录绝对路径）的条目，用于 hook 这类条目 |
 | `git-config`（`key`、`value`，仅仓库级） | 本机 git config 的值等于声明值 |
 | `toml-table`（由 `mcp-host` 展开） | TOML 文件里某个表（如 `[mcp_servers.<名>]`），由适配器的 `owns_mcp()` 按启动命令认出；表里别处提到安装目录不算。内容完全没变的表原地不动 |
+| `json-member`（由 `mcp-host` 展开，宿主文件是 `.json` 时） | JSON 对象里的一个成员（如 `mcpServers.<名>`），同样由 `owns_mcp()` 认出；文件里其他键不动，改写时保留文件权限，用户级新建的文件为 0600 |
 | `managed-file`（`file`、`lines`、可选 `comment`） | 整个文件由 loome 生成，首行是 loome 标记注释 |
 | `agents-md`（`file`，可选 `only_if_exists`、`skip_if_contains`、`dir_env`） | 文件里 `<!-- loome -->` 到 `<!-- /loome -->` 的区块。只有所用安装的 `config/loome.json` 设了 `"agents_md": true` 才写；内容不变的区块原地不动。见 [core/formats/agents-md/README.md](../core/formats/agents-md/README.md) |
 | 安装自带：`.loome/local/` 忽略规则（仅仓库级） | `.gitignore` 里紧跟在 `# loome` 标记下的 `/.loome/local/` 一行；仓库已有别的规则忽略它时不写 |
@@ -85,12 +86,12 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 | `hook`（`event`、`command`，可选 `matcher`、`timeout`） | 任何包 | 每个 `hook-host` 一条 `json-list-item`（按命令路径识别）；`event` 必须是通用事件之一：`session_start`、`pre_tool_use`、`post_tool_use`、`user_prompt_submit`、`stop`、`session_end` |
 | `hook-host`（`file`、`path`、`events`、`ref`） | 宿主适配器 | `events` 把通用事件映射到宿主事件名；宿主没有的事件不写。`command` 里的 `{loome}` 换成该宿主 shell 里指向安装目录的写法（`ref`） |
 | `hook-trust` | 宿主适配器 | 宿主只运行信任过的 hook 时，适配器模块为 loome 自己的每个 hook 写信任记录（`toml-table`），序号按安装后的位置算 |
-| `mcp-host`（`file`、`table`、`ref`） | 宿主适配器 | 适配器模块的 `render_mcp()` 把 `config/connectors.json` 里的服务渲染成 `toml-table`，`owns_mcp()` 只按启动命令认领 |
+| `mcp-host`（`file`、`table`、`ref`） | 宿主适配器 | 适配器模块的 `render_mcp()` 把 `config/connectors.json` 里的服务渲染成 `toml-table`（`.json` 文件为 `json-member`），`owns_mcp()` 只按启动命令认领。`file` 可以按范围写成 `{"user": …, "repo": …}` |
 
 其他字段：
-- `dir_env`：如 `{"CODEX_HOME": ".codex"}`，用户级安装时，若该环境变量有值，`.codex/` 下的路径改到它下面。
+- `dir_env`：如 `{"CODEX_HOME": ".codex"}`，用户级安装时，若该环境变量有值，`.codex/` 下的路径改到它下面。值也可以是前缀表，如 Claude 的 `{"CLAUDE_CONFIG_DIR": {".claude": "", ".claude.json": ".claude.json"}}`。
 - `ref`：按范围给出宿主命令里指向安装目录的写法（如仓库级的 `$CLAUDE_PROJECT_DIR/.loome`），同时加入“指向安装目录”的识别。
-- 包的 `pointers.json` 顶层 `module`：适配器自带的 Python 模块（只用标准库，不 import 其他包），提供 `render_mcp(servers, ctx)`、`owns_mcp(table, ctx)`、hook 信任用的 `trust_config`、`trust_entry`、`parse_trust_key`，和可选的 `doctor_warnings(ctx, is_ours)`。
+- 包的 `pointers.json` 顶层 `module`：适配器自带的 Python 模块（只用标准库，不 import 其他包），提供 `render_mcp(servers, ctx)`、`owns_mcp(table, ctx)`、hook 信任用的 `trust_config`、`trust_entry`、`parse_trust_key`，可选的 `doctor_warnings(ctx, is_ours)`，以及 restore 用的可选 `trust_project(clone, servers, ctx)`（在机器层信任一个 clone）。
 
 `value` 可以是字符串或 JSON 对象，`{loome}` 在其中任何字符串里展开。以后按配置生成的指针（如 `loome repos sync` 的 PreToolUse 钩子）也在“应有的一组”里算出：同一位置上按命令路径认出、但不在应有一组里的条目算过期，安装时删掉，doctor 报出，卸载全部删除。
 
@@ -114,7 +115,39 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 - `env`、`headers` 的每一项是 `{"value": …}` 或 `{"secret": 名字}`。名字像密钥（TOKEN、SECRET、PASSWORD、API_KEY、PAT、AUTH、COOKIE 等，`-` 与 `_` 等同）的项写成 `value`，或 `--token x` 这类参数带了字面值，安装报错，什么都不写。`args` 里不能放密钥。
 - 值在服务启动时才取：宿主配置调用 `loome.py secret-exec [名字 …] [--env 变量=名字 …] -- 命令 …`（只给这个服务它自己的密钥，再 exec），或 `loome.py secret-headers [--bearer 名字] [--header 头=名字 …]`（输出 JSON 头）。
 - 解析器按 `config/loome.json` 的 `secrets.resolvers` 依次尝试，默认 `["dotenv", "env"]`：`dotenv` 读 0600 的 `~/.loome/secrets.env`（权限更宽时拒绝），`{"dotenv": 路径}` 换文件，`env` 读进程环境（退路），`{"command": [argv…]}` 运行 `argv + [名字]` 取值，用来接 Keychain、1Password 等。值不写盘、不打印；取不到时只报名字。
-- 项目、个人、环境三层合并成这份文件是 restore 的事，install 不做。各宿主怎么接见对应适配器的 README。
+- 项目、个人、环境三层合并成这份文件是 restore 的事，install 不做（见下面的 restore）。各宿主怎么接见对应适配器的 README。
+
+## Restore, fingerprint, retention (English)
+
+These run from a loome source checkout (restore) or any install (the rest). Design: docs/decisions.md "2026-11-28 (config layers)" and "2026-11-28 (restore, Claude MCP rendering and fingerprint)".
+
+```bash
+python3 install/loome.py restore --env local|cloud|bot|colleague [--person DIR] [--repo CLONE ...] [--stub-connectors DIR]
+python3 ~/.loome/install/loome.py fingerprint [--repo CLONE ...]
+python3 ~/.loome/install/loome.py retention apply|check --repo CLONE
+```
+
+**restore** rebuilds the environment of the current `HOME` (and `CODEX_HOME`, `CLAUDE_CONFIG_DIR`) from its layers. It checks every input before writing; then:
+
+1. **Person layer.** `--person DIR` (a checkout of the private env repo) is copied to `~/.loome/user/`; it may hold `connectors.json`, `skills/<name>/SKILL.md`, `environments/<env>.json`, a README and git files, and no symlinks. Without `--person`, an existing `~/.loome/user/` is used.
+2. **User level.** The person's connectors, filtered by the environment, are written to `~/.loome/config/connectors.json` with `"generated_by": "loome restore"` (a hand-written file there is refused, never overwritten). A user install then renders them (`~/.claude.json`, `$CODEX_HOME/config.toml`) and links the user's skills (`~/.loome/user/skills/*`) next to loome's.
+3. **Each clone.** Its committed `.loome/config/connectors.json` is the project layer; a person connector with the same name replaces the project's. The result is rendered into the clone's `.mcp.json` and `.codex/config.toml` with the user install's launcher, under the same ownership rules as install (anything else in the way is a conflict, and that clone is left as it was). Each adapter's `trust_project()` then trusts the clone (Claude: `hasTrustDialogAccepted` and `enabledMcpjsonServers` in `~/.claude.json`; Codex: `[projects."<clone>"] trust_level = "trusted"`; an entry the user set is left alone). Retention pointers are applied (see below). A clone with its own repo install is installed with `install --repo`, as committed.
+4. **Secrets.** The names the rendered connectors need are looked up through the configured resolvers; missing ones are listed by name.
+
+Environment profiles live in `core/environments/<env>.json` (`connectors.project`, `connectors.person`, `enabled`); the person's `environments/<env>.json` replaces whole keys. `--stub-connectors DIR` renders every connector as the recording stub (`stub-mcp`) and adds one per `DIR/<name>.json` fixture at user level, so no secret is needed and nothing reaches an outside system; calls go to `<state root>/stub-calls.jsonl`. It refuses clones with a repo install. Benchmark fixtures: `dev/bench/stubs/`.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | done |
+| 1 | something was blocked (conflicts listed); the rest is done |
+| 2 | cannot run (bad input); nothing changed |
+| 3 | done, but secrets are missing (named) |
+
+**fingerprint** prints one JSON document: the source commit of the user install, the install's managed files, config and person layer, and for every host file both `loome_sha256` (only loome's entries, with machine paths replaced by placeholders such as `{loome}` and `~`) and `sha256` (the whole file, which hosts rewrite). Per clone it adds HEAD, the project config, the retention modes and the rendered connectors. `digest` covers everything except whole-file hashes and paths, so the same inputs give the same digest in any fake HOME.
+
+**retention** applies or checks the clone-local retention pointers (moved from the `dev/research/config_layers` prototype): `.git/info/exclude` and `info/attributes` sections, the required `filter.loome` clean filter (`loome.py retention-clean`), and in repos with a committed `.loome/config/` a marked `.gitignore` block. Modes come from `retention` in the project's `.loome/config/loome.json`. Repos without a committed `.loome/config/` get `strip` only, and their tracked files are never edited.
+
+**stub-mcp** (`--name`, `--log`, optional `--fixture`) is a stdio MCP server that offers the fixture's tools, answers with their canned results and records every call.
 
 ## 状态根
 
@@ -123,7 +156,7 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 ## doctor 检查什么
 
 - 账本中的受管文件：缺失、hash 不符（被改动）。
-- 安装目录下未登记的文件（`local/`、`config/`、账本本身除外）。
+- 安装目录下未登记的文件（`local/`、`config/`、`user/`、`secrets.env`、账本本身除外）。
 - 指针：按已安装副本重新算出应有的一组，与磁盘上找到的比较，报缺失、过期（应删未删）、悬空软链。
 - 仓库级：`.loome/local/` 及仓库内状态根是否被 git 忽略。
 - 用户所有的文件缺失、两级安装同时存在，只给 WARN，不影响退出码。

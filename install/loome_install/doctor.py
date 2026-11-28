@@ -10,6 +10,7 @@ from .common import (
     CONFIG_NAME,
     LEDGER_NAME,
     LOCAL_NAME,
+    USER_NAME,
     LoomeError,
     Scope,
     is_excluded,
@@ -44,12 +45,13 @@ def diagnose(scope: Scope) -> tuple[list[str], list[str]]:
         elif sha256_file(path) != entry["sha256"]:
             problems.append(f"modified: {rel}")
 
-    skip = {root / LOCAL_NAME, root / CONFIG_NAME}
+    skip = {root / LOCAL_NAME, root / CONFIG_NAME, root / USER_NAME}
     for path in sorted(root.rglob("*")):
         if any(d == path or d in path.parents for d in skip):
             continue
         rel = path.relative_to(root).as_posix()
-        if path.is_dir() or rel == LEDGER_NAME or is_excluded(Path(rel)):
+        # secrets.env is the machine layer's default secret store (secrets.py), kept on uninstall.
+        if path.is_dir() or rel in (LEDGER_NAME, "secrets.env") or is_excluded(Path(rel)):
             continue
         if rel not in led["files"]:
             problems.append(f"unmanaged: {rel}")

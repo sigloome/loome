@@ -51,3 +51,7 @@ loome 的通用事件（Spec Kit 的 6 个）在两个宿主上都有同名事�
 
 - `env.json`（环境清单盘点）在 `feat/env-export` 分支上，没有并进来。
 - 连接器的分层合并和 restore（含 Codex profile 文件、项目信任）由配置分层那边实现；这里只读 `config/connectors.json`，解析器接口见 `install/loome_install/secrets.py`。
+
+## Project trust (restore)
+
+`trust_project()` appends `[projects."<clone>"] trust_level = "trusted"` to `$CODEX_HOME/config.toml` when the clone has no entry, so Codex loads the clone's generated `.codex/config.toml`. An entry the user set to another level is left alone and reported. The result is parsed before it is written.

@@ -1,0 +1,299 @@
+"""restore: rebuild a working environment from its layers in the current HOME.
+
+    loome.py restore --env ENV [--person DIR] [--repo CLONE ...] [--stub-connectors DIR]
+
+Layers (docs/decisions.md 2026-11-28, config layers): loome < project < person <
+environment < machine. What restore does, in order:
+
+ 1. Check every input first; nothing is written when one is invalid (exit 2).
+ 2. Person layer: copy DIR (a checkout of the private env repo) to ~/.loome/user/
+    (no symlinks allowed); without --person an existing ~/.loome/user/ is used.
+    Its parts: connectors.json, skills/<name>/SKILL.md, environments/<env>.json.
+ 3. User level: write ~/.loome/config/connectors.json from the person's
+    connectors (marked "generated_by": "loome restore"; a hand-written file is
+    never overwritten), then run a user install, which renders the host files and
+    links the user's skills.
+ 4. Each clone: project connectors (its .loome/config/connectors.json, with a
+    person connector of the same name replacing the project's) are rendered into
+    the clone's host files with this install's launcher; the adapters trust the
+    clone (machine layer); retention pointers are applied. A clone with its own
+    repo install is installed with `install --repo` instead, as committed.
+ 5. Secrets: the names every rendered connector needs are looked up (values are
+    never read out); missing names are listed.
+
+The environment profile (core/environments/<env>.json, overridden by the person's
+environments/<env>.json) chooses which connectors are on. --stub-connectors
+replaces every connector by the stub server (stub_mcp.py) and adds one per
+fixture DIR/<name>.json, so nothing reaches an outside system.
+
+Exit codes: 0 done; 1 something was blocked (conflicts listed, the rest done);
+2 cannot run (bad input, nothing changed); 3 done but secrets are missing.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+from . import installer, mcp_config, pointers, retention, secrets
+from .common import (
+    CONFIG_NAME,
+    LEDGER_NAME,
+    LOOME_DIRNAME,
+    USER_NAME,
+    LoomeError,
+    Scope,
+    dump_json,
+    repo_root,
+    resolve_state_root,
+    user_scope,
+)
+
+EXIT_OK, EXIT_BLOCKED, EXIT_ERROR, EXIT_MISSING = 0, 1, 2, 3
+ENV_DIR = "core/environments"
+GENERATED = "loome restore"
+STUB_LOG = "stub-calls.jsonl"
+PERSON_PARTS = {"connectors.json", "skills", "environments", "README.md", ".git", ".gitignore"}
+
+
+# --- inputs -------------------------------------------------------------------
+
+
+def environment(source: Path, name: str, person: Path | None) -> dict:
+    """The environment profile: loome's default, then the person's override (whole keys)."""
+    path = source / ENV_DIR / f"{name}.json"
+    if not path.is_file():
+        known = sorted(p.stem for p in (source / ENV_DIR).glob("*.json"))
+        raise LoomeError(f"unknown environment {name!r} (known: {', '.join(known)})")
+    prof = json.loads(path.read_text(encoding="utf-8"))
+    if person is not None:
+        own = person / "environments" / f"{name}.json"
+        if own.is_file():
+            try:
+                extra = json.loads(own.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise LoomeError(f"{own}: invalid JSON ({exc})") from None
+            if not isinstance(extra, dict):
+                raise LoomeError(f"{own}: must be an object")
+            prof.update(extra)
+    enabled = prof.get("enabled")
+    if enabled is not None and not (isinstance(enabled, list)
+                                    and all(isinstance(n, str) for n in enabled)):
+        raise LoomeError(f"environment {name}: 'enabled' must be a list of connector names")
+    return prof
+
+
+def check_person(person: Path) -> None:
+    """The person layer is copied into the install: refuse links and unknown parts."""
+    if not person.is_dir():
+        raise LoomeError(f"--person {person}: not a directory")
+    for path in sorted(person.rglob("*")):
+        if ".git" in path.relative_to(person).parts:
+            continue
+        if path.is_symlink():
+            raise LoomeError(f"--person: {path.relative_to(person)} is a symlink; "
+                             "the person layer must hold its own files")
+    extra = sorted(p.name for p in person.iterdir() if p.name not in PERSON_PARTS)
+    if extra:
+        raise LoomeError(f"--person: unknown entries {', '.join(extra)} "
+                         f"(allowed: {', '.join(sorted(PERSON_PARTS - {'.git', '.gitignore'}))})")
+
+
+def _filter(servers: dict, prof: dict, level: str) -> dict:
+    if not prof.get("connectors", {}).get(level, True):
+        return {}
+    enabled = prof.get("enabled")
+    return {n: d for n, d in servers.items() if enabled is None or n in enabled}
+
+
+def stub_servers(servers: dict, stubs: Path, root: Path, log: Path, add_fixtures: bool) -> dict:
+    """Every server replaced by the stub; with add_fixtures, one more per fixture file."""
+    names = set(servers)
+    if add_fixtures:
+        names |= {p.stem for p in stubs.glob("*.json")}
+    out = {}
+    for name in sorted(names):
+        args = [str(root / "install" / "loome.py"), "stub-mcp", "--name", name, "--log", str(log)]
+        fixture = stubs / f"{name}.json"
+        if fixture.is_file():
+            args += ["--fixture", str(fixture)]
+        out[name] = {"command": "python3", "args": args}
+    return out
+
+
+# --- clone projection -----------------------------------------------------------
+
+
+def project_clone(source: Path, user: Scope, clone: Path, servers: dict) -> tuple[list, list]:
+    """Render a clone's connectors with the user install's launcher.
+
+    Returns (conflicts, rendered names). Same rules as install: loome's own
+    entries are recognised by their launcher and rewritten; anything else in the
+    way is a conflict, and then nothing in this clone is changed.
+    """
+    scope = Scope("repo", clone, user.root)
+    found = pointers.connector_records(scope, [source, user.root])
+    want = pointers.connector_desired(source, scope, servers)
+    want_keys = {pointers.key(r) for r in want}
+    unchanged = {pointers.key(r) for r in found} & want_keys
+    removes = [r for r in found if pointers.key(r) not in unchanged]
+    writes = [r for r in want if pointers.key(r) not in unchanged]
+    freed = pointers.freed_slots(removes)
+    conflicts = [why for why in (pointers.blocker(scope, r, freed) for r in writes) if why]
+    conflicts += [why for why in (pointers.unremovable(scope, r) for r in removes) if why]
+    wanted_at = {(r["file"], tuple(r["path"])): r for r in want}
+    for rec in removes:
+        other = wanted_at.get((rec["file"], tuple(rec["path"])))
+        extra = pointers.extra_keys(rec["value"], other["value"]) if other else []
+        if extra:
+            conflicts.append(f"{clone}/{rec['file']} {'.'.join(rec['path'])}: has keys loome "
+                             f"does not write ({', '.join(extra)})")
+    conflicts += [why for _f, why in pointers.toml_result_problems(scope, removes, writes)]
+    if conflicts:
+        return [f"{clone}: {c}" for c in conflicts], []
+    for rec in removes:
+        pointers.remove(scope, rec)
+    for rec in writes:
+        pointers.apply(scope, rec)
+    return [], sorted(servers)
+
+
+def trust_clone(source: Path, user: Scope, clone: Path, names: list[str]) -> list[str]:
+    """Ask every adapter with a trust_project() to trust the clone (machine layer)."""
+    notes = []
+    for _pkg, mod in pointers.adapter_modules(source, user):
+        if mod is not None and hasattr(mod, "trust_project"):
+            notes += mod.trust_project(str(clone), names, pointers.adapter_context(user))
+    return notes
+
+
+# --- the command ------------------------------------------------------------------
+
+
+def _user_connectors(user: Scope) -> tuple[Path, dict | None]:
+    path = user.root / CONFIG_NAME / "connectors.json"
+    if not path.is_file():
+        return path, None
+    try:
+        return path, json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise LoomeError(f"{path}: invalid JSON ({exc})") from None
+
+
+def run(source: Path, env: str, person: Path | None, clones: list[Path],
+        stubs: Path | None, out) -> int:
+    user = user_scope()
+    landed = user.root / USER_NAME
+
+    # 1. Check every input before writing anything.
+    if person is not None:
+        person = person.resolve()
+        check_person(person)
+        if landed.resolve() == person:
+            person = None  # already in place
+    layer = person if person is not None else (landed if landed.is_dir() else None)
+    prof = environment(source, env, layer)
+    if stubs is not None:
+        stubs = stubs.resolve()
+        if not stubs.is_dir():
+            raise LoomeError(f"--stub-connectors {stubs}: not a directory")
+    person_servers = (mcp_config.load_file(layer / "connectors.json", "person layer connectors.json")
+                      if layer is not None else None)
+    targets = []
+    for clone in clones:
+        root = repo_root(clone)
+        if clone.resolve() != root:
+            raise LoomeError(f"--repo must be the repository root ({root})")
+        has_install = (root / LOOME_DIRNAME / LEDGER_NAME).is_file()
+        if has_install and stubs is not None:
+            raise LoomeError(f"{root}: has its own repo install, whose connectors are "
+                             "committed; --stub-connectors cannot replace them")
+        project = mcp_config.load_file(root / LOOME_DIRNAME / CONFIG_NAME / "connectors.json",
+                                       f"{root.name}/.loome/config/connectors.json")
+        retention.project_modes(root)  # validates the project's retention settings
+        targets.append((root, has_install, project))
+    if stubs is not None and person_servers is None:
+        person_servers = {}  # the stubs are rendered at user level
+    conn_path, conn_data = _user_connectors(user)
+    if (person_servers is not None and conn_data is not None
+            and conn_data.get("generated_by") != GENERATED):
+        raise LoomeError(f"{conn_path} was not written by restore; move its servers to the "
+                         "person layer's connectors.json, then delete it")
+    log = resolve_state_root(user)[0] / STUB_LOG
+
+    print(f"loome restore: environment {env}, {user.label()}", file=out)
+    # 2. Person layer.
+    if person is not None:
+        if landed.exists():
+            shutil.rmtree(landed)
+        shutil.copytree(person, landed, ignore=shutil.ignore_patterns(".git"))
+        print(f"person layer: {person} -> {landed}", file=out)
+    elif layer is None:
+        print("person layer: none", file=out)
+
+    # 3. User level.
+    rendered = {}
+    if person_servers is not None:
+        servers = _filter(person_servers, prof, "person")
+        if stubs is not None:
+            servers = stub_servers(servers, stubs, user.root, log, add_fixtures=True)
+        rendered["user"] = servers
+        conn_path.parent.mkdir(parents=True, exist_ok=True)
+        conn_path.write_bytes(dump_json({"generated_by": GENERATED, "servers": servers}))
+    code = installer.run(source, user, skip_conflicts=False, dry_run=False, uninstall=False, out=out)
+    if code not in (installer.EXIT_OK, installer.EXIT_PARTIAL):
+        print("loome restore: the user install was blocked; clones not restored", file=out)
+        return EXIT_BLOCKED if code == installer.EXIT_BLOCKED else EXIT_ERROR
+    blocked = code == installer.EXIT_PARTIAL
+
+    # 4. Clones.
+    by_name = person_servers or {}
+    for root, has_install, project in targets:
+        if has_install:
+            code = installer.run(source, Scope("repo", root, root / LOOME_DIRNAME),
+                                 skip_conflicts=False, dry_run=False, uninstall=False, out=out)
+            blocked |= code != installer.EXIT_OK
+            names = sorted(project)
+        else:
+            servers = {n: by_name.get(n, d) for n, d in project.items()}
+            servers = _filter(servers, prof, "project")
+            if stubs is not None:
+                servers = stub_servers(servers, stubs, user.root, log, add_fixtures=False)
+            conflicts, names = project_clone(source, user, root, servers)
+            for c in conflicts:
+                print(f"CONFLICT {c}", file=out)
+            if conflicts:
+                blocked = True
+                continue
+            rendered[str(root)] = servers
+        for note in trust_clone(source, user, root, names):
+            print(f"NOTE    {note}", file=out)
+        modes = retention.project_modes(root)
+        res = retention.apply(root, modes, retention.filter_command(user.root))
+        print(f"clone {root}: connectors {', '.join(names) or 'none'}; "
+              f"retention strip {len(res['strip'])}, ignore {len(res['ignore'])}", file=out)
+
+    # 5. Secrets: names only.
+    needed = sorted({n for servers in rendered.values() for d in servers.values()
+                     for n in mcp_config.secret_names(d)})
+    missing = []
+    if needed:
+        try:
+            lookup = secrets.resolver_chain(user.root)
+            missing = [n for n in needed if lookup(n) is None]
+        except secrets.SecretError as exc:
+            print(f"PROBLEM {exc}", file=out)
+            missing = needed
+    for n in missing:
+        print(f"MISSING secret {n} (add it to ~/.loome/secrets.env or a configured store)",
+              file=out)
+    if stubs is not None:
+        print(f"stub calls are recorded in {log}", file=out)
+    if blocked:
+        print("loome restore: blocked items listed above; the rest is done", file=out)
+        return EXIT_BLOCKED
+    if missing:
+        return EXIT_MISSING
+    print("loome restore: ok", file=out)
+    return EXIT_OK

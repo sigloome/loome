@@ -1,0 +1,132 @@
+{
+  "tools": [
+    {
+      "name": "get_stories_or_tasks",
+      "description": "Query stories or tasks.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "write": false,
+      "result": []
+    },
+    {
+      "name": "get_bug",
+      "description": "Query bugs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "write": false,
+      "result": []
+    },
+    {
+      "name": "get_iterations",
+      "description": "Query iterations.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "write": false,
+      "result": []
+    },
+    {
+      "name": "create_story_or_task",
+      "description": "Create a story or task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "write": true
+    },
+    {
+      "name": "update_story_or_task",
+      "description": "Update a story or task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      },
+      "write": true
+    },
+    {
+      "name": "create_bug",
+      "description": "Create a bug.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "write": true
+    },
+    {
+      "name": "create_comments",
+      "description": "Comment on an item.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          }
+        }
+      },
+      "write": true
+    },
+    {
+      "name": "add_timesheets",
+      "description": "Log time.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "entity_id": {
+            "type": "string"
+          },
+          "timespent": {
+            "type": "string"
+          }
+        }
+      },
+      "write": true
+    }
+  ]
+}

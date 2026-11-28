@@ -243,3 +243,38 @@ def doctor_warnings(ctx: dict, is_ours) -> list[str]:
                    "(reinstall, or trust them in Codex with /hooks): "
                    + ", ".join(pending) + f" in {hooks_file}")
     return out
+
+
+# --- restore: project trust (machine layer) ------------------------------------
+
+
+def trust_project(clone: str, servers: list[str], ctx: dict) -> list[str]:
+    """Trust a restored clone so Codex loads its .codex/ (docs/decisions.md 2026-11-28).
+
+    Appends [projects."<clone>"] trust_level = "trusted" to the user's config.toml
+    when the project has no entry. An entry the user set to anything else is
+    left alone and reported. Returns notes for the restore report.
+    """
+    path = _codex_home() / "config.toml"
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        return [f"{path}: not valid TOML ({exc}); project trust for {clone} not written"]
+    current = (data.get("projects") or {}).get(clone)
+    if isinstance(current, dict) and current.get("trust_level") == "trusted":
+        return []
+    if current is not None:
+        return [f"{path}: [projects.{json.dumps(clone)}] is set by you "
+                f"(trust_level={current.get('trust_level')!r}); left as it is"]
+    if text and not text.endswith("\n"):
+        text += "\n"
+    new = text + ("\n" if text else "") + f"[projects.{json.dumps(clone)}]\ntrust_level = \"trusted\"\n"
+    tomllib.loads(new)  # never write a file Codex cannot read
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    tmp = path.with_name(f".{path.name}.loome-tmp")
+    tmp.write_text(new, encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    return []

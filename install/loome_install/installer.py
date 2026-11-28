@@ -177,7 +177,7 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
     # A TOML table or AGENTS.md block that is already exactly right stays
     # where it is: rewriting it would move it to the end of its file.
     unchanged = {pointers.key(r) for r in found
-                 if r["kind"] in ("toml-table", "agents-md") and pointers.key(r) in want_keys}
+                 if r["kind"] in ("toml-table", "agents-md", "json-member") and pointers.key(r) in want_keys}
     stuck = set()
     for rec in found:
         why = None if pointers.key(rec) in unchanged else pointers.unremovable(scope, rec)
@@ -207,11 +207,12 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
     # drop their keys. (Trust records at a key may belong to different hooks
     # before and after a re-key, so they are not compared.)
     tables = pointers.connector_tables(source, scope)
+    connector_kinds = ("toml-table", "json-member")
     wanted_at = {(r["file"], tuple(r["path"])): r for r in want
-                 if r["kind"] == "toml-table" and r["path"][0] in tables}
+                 if r["kind"] in connector_kinds and r["path"][0] in tables}
     for rec in found:
         other = wanted_at.get((rec.get("file"), tuple(rec.get("path", ()))))
-        if rec["kind"] == "toml-table" and other and pointers.key(rec) not in unchanged:
+        if rec["kind"] in connector_kinds and other and pointers.key(rec) not in unchanged:
             extra = pointers.extra_keys(rec["value"], other["value"])
             if extra:
                 p.conflicts.append(f"{rec['file']} [{'.'.join(rec['path'])}]: has keys loome "
@@ -229,7 +230,7 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
 
 def _drop_toml(p: Plan, file: str, path) -> None:
     def hit(r):
-        return (r["kind"] == "toml-table" and r["file"] == file
+        return (r["kind"] in ("toml-table", "json-member") and r["file"] == file
                 and (path is None or list(r["path"]) == list(path)))
     for name in ("ptr_remove", "ptr_write", "ptr_added", "ptr_dropped"):
         setattr(p, name, [r for r in getattr(p, name) if not hit(r)])

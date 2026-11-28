@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from . import secrets
@@ -38,10 +39,13 @@ URL_SECRET_PARAM = re.compile(r"^(key|sig|signature|code|apikey|x-amz-signature)
 
 def load(scope: Scope) -> dict:
     """Validated server declarations, or {} when the file does not exist."""
-    path = scope.root / FILE
+    return load_file(scope.root / FILE, f"{scope.ref}/{FILE}")
+
+
+def load_file(path: Path, where: str) -> dict:
+    """Validated server declarations of any connectors file (a layer), or {}."""
     if not path.is_file():
         return {}
-    where = f"{scope.ref}/{FILE}"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as exc:

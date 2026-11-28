@@ -1,25 +1,26 @@
-#!/usr/bin/env python3
-"""Research prototype: per-side-effect retention modes (commit / strip / ignore).
+"""Per-side-effect retention modes (commit / strip / ignore) in a project clone.
 
-Design: workspace local/research/harness-agnostic-core/C-config-layers.md §4.6, and loome
-docs/decisions.md "2026-11-28 (retention modes: declaration and enforcement)".
+Design: docs/decisions.md "2026-11-28 (retention modes: declaration and enforcement)";
+moved here from the dev/research/config_layers prototype for `loome restore`.
 
-  retention.py apply --repo <clone> [--config <loome.json>] [--override <json>] [--doctor-cmd <cmd>]
-  retention.py check --repo <clone> [--config <loome.json>] [--override <json>]
-  retention.py clean            # git clean filter: stdin -> stdout without loome blocks/lines
+  loome.py retention apply --repo <clone>     write the clone-local pointers
+  loome.py retention check --repo <clone>     list what would leak into a commit
+  loome.py retention-clean [path]             the git clean filter (stdin -> stdout)
 
+The project's modes come from `retention` in its committed .loome/config/loome.json.
 Standard library only. Every pointer this writes is clone-local, except `ignore` lines in
 .gitignore, which are written only in repos that have a committed .loome/config/.
 """
+
 from __future__ import annotations
 
-import argparse
 import json
 import re
 import shlex
 import subprocess
-import sys
 from pathlib import Path
+
+from .common import LoomeError
 
 MODES = ("commit", "strip", "ignore")
 # How much of the side effect stays in the repo. Person/machine overrides may only lower it.
@@ -49,7 +50,7 @@ BEGIN, END = "# loome begin", "# loome end"
 def git(repo: Path, *args: str, check: bool = True) -> str:
     r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
     if check and r.returncode != 0:
-        raise SystemExit(f"git {' '.join(args)}: {r.stderr.strip()}")
+        raise LoomeError(f"git {' '.join(args)}: {r.stderr.strip()}")
     return r.stdout
 
 
@@ -109,7 +110,7 @@ def resolve(project: dict | None, override: dict | None, is_controlled: bool) ->
             if want is None:
                 continue
             if want not in d["allowed"]:
-                raise SystemExit(f"{kind}: mode {want!r} not allowed (allowed: {', '.join(d['allowed'])})")
+                raise LoomeError(f"retention {kind}: mode {want!r} not allowed (allowed: {', '.join(d['allowed'])})")
             if d.get("locked") or (d.get("required") and not is_project):
                 continue
             if is_project or RANK[want] <= RANK[mode]:
@@ -235,38 +236,21 @@ def check(repo: Path, modes: dict) -> list[str]:
     return problems
 
 
-def filter_command() -> str:
-    """The clean-filter command, quoted so paths with spaces work (git appends ` %f`)."""
-    return f"{shlex.quote(sys.executable)} -B {shlex.quote(str(Path(__file__).resolve()))} clean"
+def filter_command(root: Path) -> str:
+    """The clean-filter command of an install (git appends ` %f`)."""
+    return (f"python3 -B {shlex.quote(str(root / 'install' / 'loome.py'))} retention-clean")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("clean").add_argument("path", nargs="?", default="")
-    for c in ("apply", "check"):
-        p = sub.add_parser(c)
-        p.add_argument("--repo", type=Path, required=True)
-        p.add_argument("--config", type=Path, help="project .loome/config/loome.json")
-        p.add_argument("--override", help="person/machine overrides as JSON")
-        if c == "apply":
-            p.add_argument("--doctor-cmd", help="command merged into the repo's own pre-commit as a strip line")
-    a = ap.parse_args()
-    if a.cmd == "clean":
-        sys.stdout.write(clean(sys.stdin.read(), a.path))
-        return
-    project = json.loads(a.config.read_text()).get("retention", {}) if a.config and a.config.is_file() else {}
-    modes = resolve(project, json.loads(a.override) if a.override else {}, controlled(a.repo))
-    if a.cmd == "apply":
-        res = apply(a.repo, modes, filter_command(), a.doctor_cmd)
-        json.dump({"modes": modes, **res}, sys.stdout, indent=1)
-    else:
-        problems = check(a.repo, modes)
-        json.dump({"modes": modes, "problems": problems}, sys.stdout, indent=1)
-        print()
-        sys.exit(1 if problems else 0)
-    print()
-
-
-if __name__ == "__main__":
-    main()
+def project_modes(repo: Path, override: dict | None = None) -> dict:
+    """Final modes for a clone: its committed config's `retention`, then lower-only overrides."""
+    cfg = repo / ".loome" / "config" / "loome.json"
+    project = {}
+    if cfg.is_file():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise LoomeError(f"{cfg}: invalid JSON ({exc})") from None
+        project = data.get("retention", {}) if isinstance(data, dict) else {}
+        if not isinstance(project, dict):
+            raise LoomeError(f"{cfg}: 'retention' must be an object")
+    return resolve(project, override, controlled(repo))

@@ -7,7 +7,7 @@ Throwaway prototype for the config-layers survey (workspace `local/research/harn
 - `layers.py restore`: regenerates host files (Claude `.mcp.json` with `${NAME}`, Codex `config.toml` with `env_vars`, settings, Codex trust, user skill pointers) into a target HOME and clone. It also checks externals and the secrets the environment needs.
 - `layers.py measure`: compares what the agent can do in two environments: permission rules, hooks, MCP servers, preferences and user skills.
 
-`retention.py` implements per-side-effect retention modes (decisions.md "retention modes: declaration and enforcement"):
+`install/loome_install/retention.py` (moved there for `loome restore`) implements per-side-effect retention modes (decisions.md "retention modes: declaration and enforcement"):
 - `resolve` merges loome defaults, the project's modes and lower-only overrides. In a repo without a committed `.loome/config/`, everything becomes `strip`.
 - `apply` writes clone-local `.git/info/exclude` and `info/attributes` sections, the required `filter.loome` config, and marked `.gitignore` lines (controlled repos only). It also merges a `# loome` doctor line into the repo's own hook manager file.
 - `check` reports forbidden staged or committed paths, unfiltered fragments and missing pointers.

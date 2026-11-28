@@ -14,6 +14,8 @@ LOOME_DIRNAME = ".loome"
 LEDGER_NAME = "install-ledger.json"
 LOCAL_NAME = "local"
 CONFIG_NAME = "config"
+# Where restore lands the person layer (a checkout of the private env repo).
+USER_NAME = "user"
 CONFIG_FILE = "config/loome.json"
 
 # Source groups copied into the install root. dev/ is never installed.
@@ -124,13 +126,14 @@ def is_ignored(repo: Path, rel: str) -> bool:
     return proc.returncode == 0
 
 
-def write_atomic(path: Path, data: bytes, executable: bool = False) -> None:
+def write_atomic(path: Path, data: bytes, executable: bool = False,
+                 mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        os.chmod(tmp, 0o755 if executable else 0o644)
+        os.chmod(tmp, mode if mode is not None else (0o755 if executable else 0o644))
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):

@@ -1,0 +1,8 @@
+{
+  "description": "A bot run. Person connectors load only for runs the owner triggers, which the bot deployment decides.",
+  "connectors": {
+    "project": true,
+    "person": false
+  },
+  "enabled": null
+}

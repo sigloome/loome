@@ -1,0 +1,8 @@
+{
+  "description": "A cloud session that starts from a fresh clone; secrets come from the platform.",
+  "connectors": {
+    "project": true,
+    "person": true
+  },
+  "enabled": null
+}

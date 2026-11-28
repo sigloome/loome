@@ -1,0 +1,151 @@
+{
+  "tools": [
+    {
+      "name": "get_project",
+      "description": "Get a project.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          }
+        }
+      },
+      "write": false,
+      "result": {
+        "id": 1,
+        "path_with_namespace": "group/bench-repo"
+      }
+    },
+    {
+      "name": "get_file_contents",
+      "description": "Read a file.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          }
+        }
+      },
+      "write": false,
+      "result": "stub: file not available offline"
+    },
+    {
+      "name": "list_merge_requests",
+      "description": "List merge requests.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "write": false,
+      "result": []
+    },
+    {
+      "name": "get_merge_request",
+      "description": "Get a merge request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "merge_request_iid": {
+            "type": "string"
+          }
+        }
+      },
+      "write": false,
+      "result": {
+        "iid": 1,
+        "state": "opened"
+      }
+    },
+    {
+      "name": "create_merge_request",
+      "description": "Create a merge request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "source_branch": {
+            "type": "string"
+          },
+          "target_branch": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "write": true
+    },
+    {
+      "name": "update_merge_request",
+      "description": "Update a merge request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "merge_request_iid": {
+            "type": "string"
+          }
+        }
+      },
+      "write": true
+    },
+    {
+      "name": "create_merge_request_thread",
+      "description": "Comment on a merge request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "merge_request_iid": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          }
+        }
+      },
+      "write": true
+    },
+    {
+      "name": "create_issue",
+      "description": "Create an issue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "write": true
+    }
+  ]
+}

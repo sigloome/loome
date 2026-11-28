@@ -2,6 +2,21 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (restore, Claude MCP rendering and fingerprint)
+
+Agent-decided under the "when to ask" rubric, for items 5, 6 and 8 of the benchmark's minimum loome v1 (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5). They follow "2026-11-28（配置分层与密钥的落地）" and the retention decisions; commands and file layouts are in `install/README.md`.
+
+- **Claude Code connectors are rendered like Codex's.** User install: `mcpServers` in `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json` when set); repo install and restored clones: `.mcp.json`. Each entry is a JSON member that loome recognises only by its launcher (`secret-exec`, or `secret-headers` as `headersHelper`), so the rest of Claude's state file is never touched. No `${NAME}` is written: secret-exec already falls back to the environment. This supersedes "Rendering connectors for Claude Code waits" in the Codex adapter section.
+- **`CLAUDE_CONFIG_DIR` relocates every Claude user pointer** (skills, settings, `.claude.json`), as `CODEX_HOME` does for Codex, so a benchmark arm can isolate config directories without a fake HOME.
+- **restore is one command over the layers**, run from a loome source checkout: person layer to `~/.loome/user/`, person connectors to the user install's `config/connectors.json` (marked as generated; a hand-written file is refused), a user install, then per clone the project connectors rendered with the user install's launcher, project trust and retention. A clone with its own repo install keeps its committed connectors.
+- **A person connector replaces the project's of the same name** in the clone's files (the merge rule "connectors are replaced whole by name"); person-only connectors stay at user level.
+- **Environment profiles are `core/environments/<env>.json`,** not `profiles/`: `profiles/` may only tighten, while an environment profile is the one layer that may loosen. v1 profiles only switch connectors (`connectors.project`, `connectors.person`, `enabled`); `bot` leaves person connectors off. Posture is not applied yet.
+- **Project trust is the machine layer, written by restore through adapter hooks** (`trust_project()`), never by install: Claude's `hasTrustDialogAccepted` and `enabledMcpjsonServers`, Codex's `trust_level = "trusted"`. Settings the user made are left alone.
+- **Stub connectors replace real ones in a restore** (`--stub-connectors DIR`): a standard-library stdio MCP server offers the fixture's tools and records every call with a `write` flag. Fixtures for the benchmark's external systems live in `dev/bench/stubs/`, because they name specific tools.
+- **The fingerprint hashes loome's own entries, not whole host files.** Hosts rewrite their state files between runs, so `digest` is computed from loome's records with machine paths replaced by placeholders; whole-file hashes are reported but left out of it. Same inputs give the same digest in any fake HOME (tested three times).
+- **Retention moved from the dev prototype into `install/`** so restore can apply it; its clean filter is `loome.py retention-clean`.
+- **`~/.loome/secrets.env` is not an unmanaged file** for doctor (it is the machine layer's default store).
+
 ## 2026-11-28 (porting the workspace rules and core skills: decided by the agent)
 
 Minimum-v1 items 2–4 of the A/B design (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5). The port session decided these under the "does the work; asks only for decisions" principle. They follow the recorded decisions on skill types, the `AGENTS.md` block and English docs, and none conflicts with anything the user said. The user can overturn any of them.
