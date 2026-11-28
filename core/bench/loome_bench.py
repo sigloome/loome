@@ -334,7 +334,8 @@ def cmd_export(args) -> tuple[dict, list[str]]:
                         warnings.append(f"{run_id}: skipped unsafe file entry {rel!r}")
                         continue
                     src = run_dir / rel
-                    if src.is_symlink() or not src.is_file():
+                    inside = src.resolve().is_relative_to(run_dir.resolve())
+                    if not inside or src.is_symlink() or not src.is_file():
                         warnings.append(f"{run_id}: {rel} is missing or not a regular file")
                         continue
                     if sha256_file(src) != entry.get("sha256"):
