@@ -2,6 +2,22 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (tests as the definition of done for project work)
+
+The user's direction. The design decisions follow in their own sections.
+
+- **Tests are created and stored with the work.** Building a feature or fixing a bug creates or updates the project's tests (unit, E2E and so on), so they can check that every functionality has been met.
+- **Passing tests are the definition of done.** When a feature's tests pass, the feature is ready; when a bug's tests pass, the bug is fixed.
+- **Test cases are organized so a part can run alone.** Agents run only the tests for the feature at hand instead of the whole suite every time, since the suite may grow too large to run on every turn.
+- **Survey how to write this into the workflow, and write it as a rubric.**
+- 〔Agent's reading: "On your floor" is taken as "in your flow", meaning loome's development workflow. "run the four tests" is taken as "run the full tests", and "in each term" as "in each turn".〕
+
+### 用户原话
+
+> Oh, I remember something. On your floor, we should create and store tests (unit tests, E2E tests, etc.) for the project, so that we can check if all functionalities have been met. This should be done when we are building new features and fixing bugs.We shall get into a situation that the feature pass, the tests are passed means that our features is ready and the bugs is totally fixed.
+>
+> Moreover, we should organize the cases, so that we can run the part of the feature test only instead of run the four tests all the time, because the test, the tests may be a lot, maybe too many to run in each term.Yeah, that's very important, and a survey about how to write this in workflow and write it in a rubric way.
+
 ## 2026-11-28 (loome's own pre-merge check: decided by the agent)
 
 This puts the user's direction "loome's own development follows the development workflow, and testing is part of it" (2026-11-28, bench preflight section below) into practice. The main session asked for it. It conflicts with nothing the user said, and the user can overturn it.
