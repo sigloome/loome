@@ -13,8 +13,8 @@ Config (doc-budget.conf): one rule per line, first matching rule wins; '#' start
   <mode> <max_lines> <max_chars> <max_bytes> <pattern>
   mode: block | warn | skip; limits: 0 means unlimited, chars are UTF-8 characters;
   pattern: shell case pattern on the repo-relative path ('*' also matches '/').
-Without --config the budget is <repo>/.loome/config/doc-budget.conf, then the active install's
-config/doc-budget.conf; with neither, nothing is checked. A relative --config resolves against
+Without --config the budget is <repo>/.loome/config/doc-budget.conf; without one, nothing
+is checked. A relative --config resolves against
 the repository root.
 
 Replaces the workspace's check-doc-size.sh, claude-post-edit-hook.sh and the bot's
@@ -32,7 +32,6 @@ import sys
 from pathlib import Path
 
 CONFIG_NAME = "doc-budget.conf"
-INSTALL_ROOT = Path(__file__).resolve().parents[2]
 SPLIT_HINT = "doc-size: split the BLOCK files as described in the documentation guide (section on splitting)."
 HOOK_HINTS = {
     True: "Over a BLOCK budget: the commit will fail. Split it per the documentation guide now.",
@@ -63,8 +62,10 @@ def parse_rules(text: str) -> list[tuple]:
         fields = line.split()
         if not fields or fields[0].startswith("#") or len(fields) < 5:
             continue
-        mode, lines, chars, size, pattern = fields[:5]
-        rules.append((mode, int(lines), int(chars), int(size), pattern))
+        mode, pattern = fields[0], fields[4]
+        # A limit that is not a number never reports, as in the shell original (test -gt fails).
+        limits = [int(x) if x.isdigit() else 0 for x in fields[1:4]]
+        rules.append((mode, *limits, pattern))
     return rules
 
 
@@ -100,10 +101,10 @@ def find_config(root: Path, given: str | None) -> Path | None:
     if given:
         path = Path(given).expanduser()
         return path if path.is_absolute() else root / path
-    for candidate in (root / ".loome/config" / CONFIG_NAME, INSTALL_ROOT / "config" / CONFIG_NAME):
-        if candidate.is_file():
-            return candidate
-    return None
+    # Only the repository's own budget: budgets are per project, and a repo without one
+    # (e.g. a repository the user does not control) is not checked.
+    candidate = root / ".loome/config" / CONFIG_NAME
+    return candidate if candidate.is_file() else None
 
 
 def rel_in(root: Path, path: str) -> str | None:
@@ -189,7 +190,7 @@ def cmd_check(args: list[str]) -> int:
                 print(f"doc-size: outside repository: {f}", file=sys.stderr)
                 continue
             rels.append(rel)
-        return check_files(root, rules, rels, staged=False)
+        return check_files(root, rules, rels, staged=staged)
     if staged:
         return check_files(root, rules, staged_md(root), staged=True)
     return check_files(root, rules, git_md_files(root, "ls-files"), staged=False)

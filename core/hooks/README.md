@@ -16,19 +16,20 @@ A host adapter registers every hook unless its `hook-host` lists the id in `skip
 
 ## Commit gate
 
-- **Gate evidence** lives in the state root of the active install: `<state root>/requirements/<id>/gate-evidence.json` for the integration branch and `<state root>/requirements/<id>/<direction>/gate-evidence.json` for each direction. The file whose `branches` lists the current branch is checked by the delivery workflow's gate checker, found in the install as `*/skills/*/scripts/check_gate.py` (CLI `--evidence <file>`: exit 0 pass, 1 block with the reason on stdout). With no checker installed, or if it crashes, the commit is allowed with a note. Two files claiming one branch block. No file: allowed, with a hint.
+- **Gate evidence** lives in the state root of the active install: `<state root>/requirements/<id>/gate-evidence.json` for the integration branch and `<state root>/requirements/<id>/<direction>/gate-evidence.json` for each direction. The file whose `branches` lists the current branch is checked by the delivery workflow's gate checker, found in the install as `*/skills/*/scripts/check_gate.py` (CLI `--evidence <file>`: exit 0 pass, 1 block with the reason on stdout). With no checker installed, or if it crashes (any exit other than 0/1, or a traceback), the commit is allowed with a note. Two files claiming one branch block. No file: allowed, with a hint.
 - Commits in the repository that holds the state root (and a repo install's own repository) are not gate-checked, like the workspace's own commits.
-- **Doc budgets at commit.** The staged Markdown files (plus modified tracked files for `-a` / `--all`) are checked against the repo's budget; a BLOCK overrun blocks. This gives user installs, which set no commit hook in version control, the commit-time check the workspace got from its own pre-commit hook.
+- **Doc budgets at commit.** The Markdown files the commit takes are checked against the repo's budget: the staged ones; with `-a` / `--all` also modified tracked files; with pathspecs the working-tree copies of the named files (plus the staged ones for `-i`); a BLOCK overrun blocks. This gives user installs, which set no commit hook in version control, the commit-time check the workspace got from its own pre-commit hook.
 
 ## Doc-size budgets
 
 One implementation for the commit check, the post-edit hook and the CLI (`doc_size.py check [--config FILE] [--staged | FILE...]`, exit 0/1/2 as the workspace's `check-doc-size.sh`). It replaces the workspace's `check-doc-size.sh`, its post-edit hook wrapper and the bot's `doc_size_hook.py`, which repeated the same rules.
 
-- Budget file: `<repo>/.loome/config/doc-budget.conf`, else the active install's `config/doc-budget.conf`; none means nothing is checked. Format unchanged from the workspace (`<mode> <max_lines> <max_chars> <max_bytes> <pattern>`, first match wins, `*` also matches `/`).
+- Budget file: `<repo>/.loome/config/doc-budget.conf` only; a repository without one (for example one the user does not control) is not checked. Budgets are per project, so there is no install-wide fallback. Format unchanged from the workspace (`<mode> <max_lines> <max_chars> <max_bytes> <pattern>`, first match wins, `*` also matches `/`).
 - The hook does not need git: when git cannot read the repository (a sandbox), the root is the hook input's `cwd`.
 
 ## Differences from the workspace versions
 
 - rm guard: a payload without `cwd` falls back to the process cwd, not a host-specific project-dir variable. `<cwd>/local/tmp` stays an allowed temporary root.
 - commit gate: evidence is under the state root's `requirements/` instead of `<workspace>/local/requirements/` (the same place when `LOOME_STATE_ROOT` is the workspace's `local/`); the checker is found in the install instead of imported from the workspace; the doc-budget check at commit is new; messages name evidence relative to the state root.
-- doc size: no `--config` means auto-locating the budget (the workspace script required it); the hook also accepts an absolute `--config`.
+- doc size: no `--config` means the repo's `.loome/config/doc-budget.conf` (the workspace script required `--config`); the hook also accepts an absolute `--config`. A limit that is not a number never reports, as before.
+- Commit detection is the workspace's: `sudo git commit`, `env git commit` and `sh -c "git commit"` are not seen, as before.

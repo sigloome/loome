@@ -104,27 +104,33 @@ COMMIT_VALUE_OPTS = {'-m', '-F', '-C', '-c', '-t', '--message', '--file', '--reu
                      '--fixup', '--squash', '--trailer', '--pathspec-from-file'}
 
 
-def commits_all(args):
-    """True when the commit stages tracked changes itself (-a / --all)."""
-    skip = False
+def commit_takes(args):
+    """(stages tracked changes itself: -a / --all, pathspecs, -i / --include) of a commit."""
+    everything, include, paths, skip, opts_done = False, False, [], False, False
     for a in args:
         if skip:
             skip = False
-            continue
-        if a == '--':
-            break
-        if a in COMMIT_VALUE_OPTS:
+        elif opts_done or not a.startswith('-') or a == '-':
+            paths.append(a)
+        elif a == '--':
+            opts_done = True
+        elif a in COMMIT_VALUE_OPTS:
             skip = True
         elif a == '--all':
-            return True
-        elif a.startswith('-') and not a.startswith('--'):
+            everything = True
+        elif a == '--include':
+            include = True
+        elif not a.startswith('--'):
             # Bundled short flags: the first flag that takes a value ends the bundle.
-            for ch in a[1:]:
+            for i, ch in enumerate(a[1:], 2):
                 if ch == 'a':
-                    return True
+                    everything = True
+                elif ch == 'i':
+                    include = True
                 if ch in 'mFCct':
+                    skip = i == len(a)  # `-am msg`: the value is the next word
                     break
-    return False
+    return everything, paths, include
 
 
 # --- install context ----------------------------------------------------------
@@ -179,38 +185,59 @@ def gate_checker():
 
 
 def run_checker(checker, evidence):
-    """(ok or None when the checker itself failed, message)."""
+    """(ok, or None when the checker itself failed, message).
+
+    Exit 1 is a verdict only without a traceback: a checker that crashes (e.g. a missing
+    import) must not block every commit on the branch.
+    """
     proc = subprocess.run([sys.executable, str(checker), '--evidence', str(evidence)],
                           capture_output=True, text=True)
     message = (proc.stdout.strip() or proc.stderr.strip()).splitlines()
     message = message[-1] if message else ''
-    if proc.returncode in (0, 1):
-        return proc.returncode == 0, message
+    if proc.returncode == 0:
+        return True, message
+    if proc.returncode == 1 and 'Traceback (most recent call last)' not in proc.stderr:
+        return False, message
     return None, message
 
 
-def doc_size_block(target, everything):
+def path_md(target, root, paths):
+    """Repo-relative *.md files a pathspec commit takes from the working tree."""
+    for args in (('diff', 'HEAD', '--name-only', '--diff-filter=AMR'), ('ls-files', '--full-name')):
+        proc = doc_size.git(target, *args, '--', *paths)
+        if proc.returncode == 0:
+            names = proc.stdout.decode('utf-8', 'replace').splitlines()
+            return {n for n in names if n.endswith('.md')}
+    return set()
+
+
+def doc_size_block(target, args=()):
     """The doc-size report when the commit would take a file over a BLOCK budget, else ''."""
     root = doc_size.repo_root(target)
     config = doc_size.find_config(root, None) if root else None
     if config is None:
         return ''
+    everything, paths, include = commit_takes(list(args))
     rules = doc_size.parse_rules(config.read_text(encoding='utf-8'))
-    files = doc_size.staged_md(root)
-    read = None
-    if everything:
+    staged = set(doc_size.staged_md(root))
+    if paths:
+        worktree = path_md(target, root, paths)
+        files = (staged | worktree) if include else worktree
+    elif everything:
         worktree = set(doc_size.git_md_files(root, 'diff', '--name-only', '--diff-filter=AMR'))
-        files = sorted(set(files) | worktree)
+        files = staged | worktree
+    else:
+        worktree, files = set(), staged
 
-        def read(rel):
-            if rel in worktree:
-                path = root / rel
-                return path.read_bytes() if path.is_file() else b''
-            proc = doc_size.git(root, 'show', f':{rel}')
-            return proc.stdout if proc.returncode == 0 else b''
+    def read(rel):
+        if rel in worktree:
+            path = root / rel
+            return path.read_bytes() if path.is_file() else b''
+        proc = doc_size.git(root, 'show', f':{rel}')
+        return proc.stdout if proc.returncode == 0 else b''
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        status = doc_size.check_files(root, rules, files, staged=True, read=read)
+        status = doc_size.check_files(root, rules, sorted(files), staged=True, read=read)
     return err.getvalue().strip() if status else ''
 
 
@@ -226,7 +253,7 @@ def decide(command, cwd):
     exempt = exempt_dirs(scope, root)
     notes = []
     for target, args in targets:
-        report = doc_size_block(target, commits_all(args))
+        report = doc_size_block(target, args)
         if report:
             return 2, (f'commit-gate: {target}: {report}\n'
                        'Split the BLOCK files per the documentation guide, then retry.')

@@ -316,6 +316,13 @@ class CommitGateTests(TempDirCase):
             code, message = commit_gate.decide('git commit -m x', str(self.repo))
         self.assertEqual(code, 0)
         self.assertIn('gate checker failed', message)
+        # A crash with exit 1 (a traceback, e.g. a missing import) is not a verdict either.
+        crash = self.tmp / "crash.py"
+        crash.write_text("import no_such_module_for_loome_tests\n")
+        with mock.patch.object(commit_gate, "gate_checker", return_value=crash):
+            code, message = commit_gate.decide('git commit -m x', str(self.repo))
+        self.assertEqual(code, 0)
+        self.assertIn('gate checker failed', message)
 
     def test_doc_budget_blocks_at_commit(self):
         cfg = self.repo / ".loome/config"
@@ -330,11 +337,17 @@ class CommitGateTests(TempDirCase):
         self.assertEqual(commit_gate.decide('git commit -m x', str(self.repo))[0], 0)  # warn only
         (self.repo / "a.md").write_text("1\n2\n3\n4\n")  # modified, not staged
         self.assertEqual(commit_gate.decide('git commit -m x', str(self.repo))[0], 0)
-        for cmd in ('git commit -am x', 'git commit --all -m x', 'git commit -a -m x'):
+        for cmd in ('git commit -am x', 'git commit --all -m x', 'git commit -a -m x', 'git commit -amx',
+                    'git commit -qam "a b"'):
             code, message = commit_gate.decide(cmd, str(self.repo))
             self.assertEqual(code, 2, cmd)
             self.assertIn('doc-size: BLOCK a.md: 4 lines', message)
         self.assertEqual(commit_gate.decide('git commit -m -a', str(self.repo))[0], 0)
+        # Pathspec commits take the working-tree copy of the named files only.
+        for cmd in ('git commit -m x a.md', 'git commit -m x -- a.md', 'git commit -o a.md -m x',
+                    'git commit -i -m x notes/w.md a.md', f'git -C {self.repo}/notes commit -m x ../a.md'):
+            self.assertEqual(commit_gate.decide(cmd, str(self.repo))[0], 2, cmd)
+        self.assertEqual(commit_gate.decide('git commit -m x notes/w.md', str(self.repo))[0], 0)
         git(self.repo, "add", "a.md")
         self.assertEqual(commit_gate.decide('git commit -m x', str(self.repo))[0], 2)
         # The state-root repository is exempt from the gate, not from doc budgets.
@@ -409,6 +422,15 @@ class DocSizeTests(TempDirCase):
         self.assertEqual(self.check("--staged").returncode, 1)
         self.assertEqual(self.check("--staged", cwd=self.repo / "a").returncode, 1)
 
+    def test_staged_files_and_bad_limits(self):
+        path = self.write("a/index.md", "1\n")
+        git(self.repo, "add", "-A")
+        path.write_text("1\n2\n3\n4\n")
+        self.assertEqual(self.check("--staged", "a/index.md").returncode, 0)  # reads the index
+        self.assertEqual(self.check("a/index.md").returncode, 1)
+        (self.repo / ".loome/config/doc-budget.conf").write_text("block x 0 0 *\n")
+        self.assertEqual(self.check("a/index.md").returncode, 0)  # a non-number limit never reports
+
     def test_files_and_explicit_config(self):
         self.write("x.md", "1\n2\n3\n")
         r = self.check("x.md", "missing.md", "/etc/hosts")
@@ -424,8 +446,7 @@ class DocSizeTests(TempDirCase):
     def test_without_config_nothing_is_checked(self):
         (self.repo / ".loome/config/doc-budget.conf").unlink()
         self.write("x.md", "x\n" * 999)
-        with mock.patch.object(doc_size, "INSTALL_ROOT", self.tmp / "no-install"):
-            self.assertIsNone(doc_size.find_config(self.repo, None))
+        self.assertIsNone(doc_size.find_config(self.repo, None))
         self.assertEqual(self.check("x.md").returncode, 0)
 
     def test_hook_reports_with_hints(self):
