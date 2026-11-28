@@ -2,7 +2,12 @@
 
 Reads the host's hook JSON on stdin and inspects shell (`Bash`) commands only. Each simple command whose program is
 `rm` (also `/bin/rm`, after `sudo`/`env`/`nice`/`timeout`/`xargs`/... wrappers) is checked; the strings of
-`sh -c`, `eval`, `find -exec` and command substitutions are parsed again:
+`sh -c`, `eval`, `find -exec` and command substitutions are parsed again. Comments and here-document
+bodies are skipped and scanning resumes after the terminator; a body is still parsed as commands
+unless every command on its line is a known data reader (DATA_READER) and the `<<` is neither piped on
+nor inside an open `(` or backtick, and its `$(...)` when the delimiter is unquoted. A script written by a
+here-document and run later (`cat <<EOF >s.sh; bash s.sh`) is not inspected. An unterminated
+here-document blocks when rm / unlink / -delete appears anywhere. A path argument is then judged:
 - every path argument resolves under a temporary directory (/tmp, /private/tmp, /var/folders,
   $TMPDIR unless the command assigns it, <cwd>/local/tmp) -> allowed;
 - anything else, including paths built from variables or globs that cannot be resolved -> exit 2
@@ -45,12 +50,141 @@ SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
 SEPARATORS = {';', '&&', '||', '|', '&', '\n', '(', ')'}
 SUBSTITUTION = re.compile(r'\$\(([^()]*)\)|`([^`]*)`')
 WHOLE_WORD = {'rm', 'unlink', '-delete'}
+# Programs whose here-document body is data, not shell commands (`python3 - <<EOF`, `git commit -F -`).
+DATA_READER = re.compile(r'^(python[0-9.]*|node|ruby|perl|cat|tee|git|gh|glab|jq|yq|grep|head|tail|'
+                         r'wc|sort|uniq|tr|cut|diff|patch|curl)$')
+# Readers that would run inline code (`perl -ne 'system $_'`, `git -c alias.x='!sh'`): data only
+# when no option is given apart from a lone `-` for stdin.
+OPTION_SENSITIVE = re.compile(r'^(python[0-9.]*|node|ruby|perl|git)$')
+
+
+def deleting_word(text):
+    """True when a whole-word rm / unlink / -delete appears anywhere (quotes and backslashes ignored)."""
+    text = re.sub(r'[\\\'"]', '', text)
+    return any(os.path.basename(w) in WHOLE_WORD for w in re.split(r'[\s;&|()`$<>]+', text))
+
+
+def feeds_shell(line, nested):
+    """True unless the body is plainly data: not inside an open `(`/backtick (`nested`), not piped on,
+    and every command on the line is a known data reader (anything else may run it as a script)."""
+    if nested or line.rstrip().endswith(('|', '|&')):
+        return True
+    try:
+        commands = split_commands(line)
+    except ValueError:
+        return True
+    for words in commands:
+        words = program(words)
+        name = os.path.basename(words[0]) if words else ''
+        if not DATA_READER.match(name):
+            return True
+        if OPTION_SENSITIVE.match(name):
+            # git subcommand options (`commit -F -`) are fine; only options before the subcommand count.
+            args = words[1:]
+            while name == 'git' and args[:1] == ['-C'] and len(args) > 1:  # `git -C <dir>` stays data
+                args = args[2:]
+            opts = args[:1] if name == 'git' else args
+            if any(a.startswith('-') and a != '-' for a in opts):
+                return True
+    return False
+
+
+def strip_heredocs(cmd):
+    """Remove comments and here-document bodies; join lines with ` ; ` outside quotes.
+
+    Returns (text, bodies, terminated): `text` is the command with bodies removed, `bodies` a list of
+    (body, delimiter_quoted, feeds_shell) and `terminated` False when a here-document never ends.
+    """
+    out, bodies, pending, line_start = [], [], [], 0
+    i, n, quote = 0, len(cmd), None
+    while i < n:
+        c = cmd[i]
+        if quote == "'":
+            quote = None if c == "'" else quote
+            out.append(c)
+            i += 1
+            continue
+        if c == '\\' and i + 1 < n:
+            if cmd[i + 1] != '\n':  # a backslash-newline is a line continuation: drop both
+                out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if quote == '"':
+            quote = None if c == '"' else quote
+            out.append(c)
+            i += 1
+            continue
+        if c in '\'"':
+            quote = c
+            out.append(c)
+            i += 1
+            continue
+        # A comment starts at a word boundary; an escaped character (`\ `) is not one.
+        if c == '#' and (not out or out[-1] in (' ', '\t', ';', '&', '|', '(', ')', ' ; ')):
+            end = cmd.find('\n', i)
+            i = n if end < 0 else end
+            continue
+        if cmd.startswith('<<<', i):  # a here-string, not a here-document
+            out.append('<<<')
+            i += 3
+            continue
+        line_so_far = ''.join(out[line_start:])
+        if cmd.startswith('<<', i) and line_so_far.count('((') <= line_so_far.count('))'):  # not $((1<<2))
+            j = i + 2
+            strip_tabs = cmd.startswith('-', j)
+            j += strip_tabs
+            while j < n and cmd[j] in ' \t':
+                j += 1
+            word, wquote = [], None
+            while j < n and (wquote or cmd[j] not in ' \t\n;&|()<>'):
+                ch = cmd[j]
+                if wquote:
+                    wquote = None if ch == wquote else wquote
+                elif ch in '\'"':
+                    wquote = ch
+                word.append(ch)
+                j += 1
+            raw = ''.join(word)
+            delim = re.sub(r'[\\\'"]', '', raw)
+            if delim:
+                before = ''.join(out)  # inside an open $( <( >( ( or backtick, the output may be run
+                nested = before.count('(') > before.count(')') or before.count('`') % 2 == 1
+                pending.append((delim, strip_tabs, raw != delim, nested))
+                out.append(' ')
+                i = j
+                continue
+        if c == '\n':
+            line = ''.join(out[line_start:])
+            out.append(' ; ')
+            i += 1
+            for delim, strip_tabs, quoted, nested in pending:
+                body, found = [], False
+                while i < n:
+                    end = cmd.find('\n', i)
+                    text = cmd[i:] if end < 0 else cmd[i:end]
+                    i = n if end < 0 else end + 1
+                    if (text.lstrip('\t') if strip_tabs else text) == delim:
+                        found = True
+                        break
+                    body.append(text)
+                if not found:
+                    return ''.join(out), bodies, False
+                bodies.append(('\n'.join(body), quoted, feeds_shell(line, nested)))
+            pending, line_start = [], len(out)
+            continue
+        out.append(c)
+        i += 1
+    return ''.join(out), bodies, not pending
 
 
 def split_commands(cmd):
-    """Split a shell string into simple commands (word lists); raises ValueError on bad quoting."""
+    """Split a shell string into simple commands (word lists); raises ValueError on bad quoting.
+
+    Expects text from strip_heredocs (comments removed, lines joined), so `#` is an ordinary character.
+    """
     lex = shlex.shlex(cmd.replace('\n', ' ; '), posix=True, punctuation_chars=';&|()')
     lex.whitespace_split = True
+    lex.commenters = ''
     out, cur = [], []
     for tok in lex:
         if tok in SEPARATORS or set(tok) <= set(';&|()'):
@@ -155,15 +289,24 @@ def analyze(cmd, cwd, depth=0):
     """Return the blocked targets of every deleting command in a shell string."""
     if depth > 5:
         return ['<nesting too deep>']
+    text, bodies, terminated = strip_heredocs(cmd)
+    if not terminated:  # a here-document never ends: block when a deleting word appears at all
+        return ['<unterminated here-document>'] if deleting_word(cmd) else []
     bad = []
     try:
-        for words in split_commands(cmd):
+        for words in split_commands(text):
             bad += offending(words, cwd) or []
-    except ValueError:  # unbalanced quotes: block when a deleting word appears at all
-        if any(os.path.basename(w) in WHOLE_WORD for w in re.split(r'[\s;&|()`$]+', cmd)):
+    except ValueError:  # unbalanced quotes: block when a deleting word appears outside the bodies
+        if deleting_word(text):
             bad.append('<unparseable command>')
-    for m in SUBSTITUTION.finditer(cmd):
+    for m in SUBSTITUTION.finditer(text):
         bad += analyze(m.group(1) or m.group(2), cwd, depth + 1)
+    for body, quoted, shell in bodies:
+        if shell:  # e.g. `bash <<EOF`: the body is a script
+            bad += analyze(body, cwd, depth + 1)
+        elif not quoted:  # an unquoted delimiter still expands $(...) and `...` in the body
+            for m in SUBSTITUTION.finditer(body):
+                bad += analyze(m.group(1) or m.group(2), cwd, depth + 1)
     return bad
 
 

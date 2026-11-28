@@ -286,6 +286,60 @@ class RmGuardTests(unittest.TestCase):
         with mock.patch('os.getcwd', return_value='/proj'):
             self.assertEqual(run_rm(None, raw=raw), 0)
 
+    def test_heredoc_then_rm_is_blocked(self):
+        for cmd in ("python3 - <<EOF\nprint(1)  # note\nEOF\nrm -rf t local_x.md",
+                    "python3 - <<'EOF'\nprint(\"it's\")\nEOF\nrm -rf t zz",
+                    "python3 - <<PY\nx = 1\nPY\necho done; rm -rf t",
+                    "cat <<EOF; rm -rf t\nbody\nEOF",
+                    "cat <<EOF && rm -rf t\nbody # x\nEOF",
+                    "cat <<-EOF\n\tbody\n\tEOF\nrm -rf t",
+                    "cat <<-'EOF'\n\tit's\n\tEOF\nrm -rf t",
+                    "cat <<A <<'B'\nfirst\nA\nsecond\nB\nrm -rf t",
+                    "cat <<A\none\nA\ncat <<B\ntwo # c\nB\nrm -rf t",
+                    "echo a # comment\nrm -rf t",
+                    "cat <<EOF\n$(rm -rf t)\nEOF",
+                    "bash <<EOF\nrm -rf t\nEOF",
+                    "cat <<'EOF' | sh\nrm -rf t\nEOF",
+                    "cat <<EOF\nno end\nrm -rf t",
+                    "python3 - <<'EOF'\nprint('it's')\nEOF\nrm -rf t"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_rm(cmd), 2)
+
+    def test_heredoc_body_that_gets_run_is_blocked(self):
+        for cmd in ("bash -euo pipefail <<'EOF'\nrm -rf t\nEOF", "bash /dev/stdin <<'EOF'\nrm -rf t\nEOF",
+                    "sh -s -- a <<'EOF'\nrm -rf t\nEOF", ". /dev/stdin <<'EOF'\nrm -rf t\nEOF",
+                    "eval $(cat <<'EOF'\nrm -rf t\nEOF\n)", "bash -c $(cat <<'EOF'\nrm -rf t\nEOF\n)",
+                    "bash <(cat <<'EOF'\nrm -rf t\nEOF\n)", "source <(cat <<'EOF'\nrm -rf t\nEOF\n)",
+                    "eval \"$(cat <<'EOF'\nrm -rf t\nEOF\n)\"", "cat <<'EOF' |\nrm -rf t\nEOF\nbash",
+                    "cat <<<EOF\nrm -rf t\nEOF", "echo \\ #x; rm -rf t",
+                    "bash -c 'source /dev/stdin' <<'EOF'\nrm -rf t\nEOF", "sh -c 'cat | sh' <<'EOF'\nrm -rf t\nEOF",
+                    "xargs -I{} sh -c {} <<'EOF'\nrm -rf t\nEOF", "sudo -s <<'EOF'\nrm -rf t\nEOF",
+                    "tcsh <<'EOF'\nrm -rf t\nEOF", "/bin/csh <<'EOF'\nrm -rf t\nEOF",
+                    "ssh localhost <<'EOF'\nrm -rf t\nEOF",
+                    "awk '{system($0)}' <<'EOF'\nrm -rf t\nEOF", "perl -ne 'system $_' <<'EOF'\nrm -rf t\nEOF",
+                    "python3 -c 'import os,sys; os.system(sys.stdin.read())' <<'EOF'\nrm -rf t\nEOF",
+                    "git -c alias.x='!sh' x <<'EOF'\nrm -rf t\nEOF"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_rm(cmd), 2)
+
+    def test_arithmetic_and_here_string_are_not_heredocs(self):
+        for cmd in ("echo $((1<<2))\nrm -rf /tmp/foo", "grep -q x <<<\"$v\"\nrm -rf /tmp/foo"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_rm(cmd), 0)
+
+    def test_rm_inside_heredoc_body_is_allowed(self):
+        for cmd in ("python3 - <<'EOF'\nprint(\"rm -rf src\")  # it's rm\nEOF",
+                    "python3 - <<EOF\nimport os\nprint('rm', 'unlink')\nEOF\necho done",
+                    "cat <<'EOF' > notes.md\nUse trash, not rm -rf (it's $(rm x) text).\nEOF",
+                    "cat <<-EOF\n\trm -rf src\n\tEOF\ngit status",
+                    f"cat <<A <<B\nrm a\nA\nrm b\nB\nrm -rf {SCRATCH}/x",
+                    "V=$(pwd)\npython3 - <<'EOF'\nrm = 1\nprint(rm)\nEOF",
+                    "git commit -F - <<'EOF'\nfix: use trash, not rm -rf\nEOF",
+                    "git -C /work/repo commit -F - <<'EOF'\nfix: rm -rf build\nEOF",
+                    "git commit -m \"$(cat <<'EOF'\nfix: drop rm -rf usage\nEOF\n)\""):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_rm(cmd), 0)
+
     def test_malformed_input_is_allowed(self):
         self.assertEqual(run_rm(None, raw='not json'), 0)
         self.assertEqual(run_rm(None), 0)
