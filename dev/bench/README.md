@@ -85,7 +85,25 @@ Only this report can end with `Replace now`, and only when every criterion passe
 
 ## Codex: held-out tasks only, K=3
 
-Codex runs only on tasks with `split = "heldout"`, K=3. SPEC.md does not define a CLI flag that selects the Codex host in `run_matrix.py`; fill in the exact command here once the runner defines it. Report it separately with `aggregate.py` on that spool.
+Codex runs only on tasks with `split = "heldout"`, K=3 (`run_matrix.py` skips other tasks). Use a separate `--out`, then report that spool on its own with `aggregate.py`:
+
+```sh
+python3 run/run_matrix.py --agent codex --tasks '*' --arms workspace,loome --k 3 --out "$BENCH_OUT-codex"
+```
+
+Needs to run outside the Claude sandbox (proxy and `codex app-server`). Model defaults to `gpt-6.1-sol`; the SDK pin must equal the CLI version (0.163.0).
+
+`run/run_trial_codex.mjs` drives `codex app-server` over stdio, not `@openai/codex-sdk` (which wraps `codex exec`, where nobody can answer approvals or questions; the SDK is kept only as the version pin, checked per trial). Per trial it runs `codex login status` first (failure is `env_error`, retried on resume) and takes an exclusive lock, so Codex trials never overlap: both arms link the same `auth.json` and a token refresh race can log one out. The CLI runs with `--dangerously-bypass-hook-trust` so the snapshot's own `.codex/hooks.json` fires; this is acceptable only because the bench runs reviewed snapshots.
+
+| Setting | Value | Effect on measurement |
+|---|---|---|
+| sandbox | `workspace-write` (`--sandbox`) | Same as Codex's default Auto mode. No network inside the sandbox; `.git`, `.agents`, `.codex` are write-protected, so tasks that edit them need an approval. |
+| approval policy | `on-request` (`--approval-policy`) | `permission_prompts` lists every time the agent asked to leave the sandbox (command, file change, extra permissions). Commands that run inside the sandbox never ask, so the count is lower than Claude's "every tool outside the allow-list". `untrusted` makes every non-read command ask (closest to Claude's count); `never` makes nothing observable. |
+| approval answer | `accept` (`--codex-approvals`) | Mirrors Claude's allow-and-log: the escalated command runs unsandboxed and is logged with its decision. `decline` measures how the agent copes with a refusal. |
+| questions | `request_user_input` through `-c features.default_mode_request_user_input=true` (under development in 0.163) | Answered from `answers.json` like `AskUserQuestion`; the trial records `questions` with `unanswered_question`. Without the feature the agent can only ask in plain text, which graders see as text questions. |
+| hooks | run, recorded in `trial.codex.hook_runs` | Event, status, source path per hook run. |
+
+`trial.json` also carries `codex.{cli_version, sdk_version, thread_id, tool_calls, approval_events}`, `tokens` with `input_includes_cache: true` (cache reads are a subset of `input`), `cost_usd: null` (no price table), `num_turns: null`, and `transcript_path` pointing at the rollout JSONL in the arm's `CODEX_HOME/sessions`. Not measurable: cost, max turns (Codex has no cap; only `timeout_s`), subagent stats.
 
 ## Report
 

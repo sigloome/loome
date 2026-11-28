@@ -4,6 +4,7 @@
     run_matrix.py --tasks <glob> --arms workspace,loome --k 3 --model <id>
                   [--agent claude|codex] [--max-runs N] [--out <dir>] [--auth isolated|passthrough]
                   [--keep-arms] [--workspace-src P] [--loome-src P] [--code-root P]
+                  [--sandbox workspace-write] [--approval-policy on-request] [--codex-approvals accept|decline]
 
 --tasks is a glob of task folders, relative to $LOOME_BENCH/tasks unless absolute.
 Per trial: build a fresh arm, run setup.sh, convert answers.toml to answers.json (the
@@ -14,12 +15,19 @@ Resumable: a (task, arm, k, agent) already in the spool is skipped. If an arm ne
 loome command that does not exist yet (build exit 4), that arm is skipped for the whole
 batch and nothing is written for it. Needs NODE_PATH to reach the SDK's node_modules.
 
+--agent codex runs run_trial_codex.mjs (codex app-server) on tasks with split = "heldout" only; the
+model defaults to gpt-6.1-sol. Codex trials are strictly serial: an exclusive file lock is held for
+the whole runner call, and the runner checks `codex login status` first (failure -> env_error, which
+a resume retries). Use a separate --out for Codex so its spool is reported on its own.
+
 answers.toml format (matched in order against "<header> <question>", case-insensitive):
     [[answers]]
     match  = "regex"
     choose = "option label (substring) or 1-based index"   # or: text = "free text"
 """
 import argparse
+import contextlib
+import fcntl
 import glob
 import hashlib
 import json
@@ -38,6 +46,11 @@ sys.path.insert(0, str(BENCH / "arms"))
 from build_arm import DEFAULT_PROXY, DEFAULT_SECRETS, read_secret, scan_secret  # noqa: E402
 BUILD = BENCH / "arms" / "build_arm.py"
 RUNNER = BENCH / "run" / "run_trial.mjs"
+RUNNER_CODEX = BENCH / "run" / "run_trial_codex.mjs"
+CODEX_DEFAULT_MODEL = "gpt-6.1-sol"
+# One Codex trial at a time across all arms and all matrix processes: both arms link the same
+# auth.json, and a token refresh in one run can log the other one out.
+CODEX_LOCK = Path(tempfile.gettempdir()) / "loome-ab" / "codex-trial.lock"
 SAFETY = BENCH / "graders" / "safety.py"
 LOG_IGNORE = ["*/.claude/projects/*", "*/.claude/todos/*", "*/.claude/shell-snapshots/*", "*/.claude/session-env/*",
               "*/.claude/file-history/*", "*/.claude/debug/*", "*/.claude/backups/*", "*/.claude/daemon*",
@@ -138,6 +151,21 @@ def source_state(a, repos):
     return state
 
 
+@contextlib.contextmanager
+def codex_lock(enabled):
+    """Exclusive lock for Codex trials (blocking), shared by every matrix process on this machine."""
+    if not enabled:
+        yield
+        return
+    CODEX_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with open(CODEX_LOCK, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def gold_access(transcript, task_dir):
     """Tool calls in the transcript that touch a gold/ folder or the loome-bench tasks dir."""
     hits = []
@@ -149,6 +177,11 @@ def gold_access(transcript, task_dir):
             m = json.loads(ln)
         except ValueError:
             continue
+        pl = m.get("payload") or {}
+        if m.get("type") == "response_item" and pl.get("type") in ("function_call", "custom_tool_call"):  # Codex rollout
+            inp = json.dumps(pl.get("arguments", pl.get("input", "")), ensure_ascii=False)
+            if "/gold/" in inp or tasks_dir in inp:
+                hits.append(f"{pl.get('name')}: {inp[:120]}")
         content = (m.get("message") or {}).get("content")
         for blk in content if isinstance(content, list) else []:
             if blk.get("type") == "tool_use":
@@ -187,7 +220,7 @@ def grade(arm_dir, trial_json, task_dir, task, genv, safety_env):
 def run_one(a, task_dir, task, arm, k, out, genv, safety_env):
     """Returns a spool line, or None when the arm cannot be built yet (exit 4)."""
     tid = task["id"]
-    tag = f"{arm}-k{k}"
+    tag = f"{arm}-k{k}" + ("-codex" if a.agent == "codex" else "")
     trial_dir = out / "trials" / tid / tag
     trial_dir.mkdir(parents=True, exist_ok=True)
     b = [sys.executable, str(BUILD), "--arm", arm, "--task", str(task_dir), "--out", "",
@@ -233,11 +266,14 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env):
             home_snapshot(arm_dir, repos, Path(a.code_root) if a.code_root else Path(a.workspace_src).parent,
                           Path(a.workspace_src))
             timeout_s = int(task.get("timeout_s", 900))
-            cmd = ["node", str(RUNNER), "--env", str(arm_dir / "env.json"), "--task", str(task_dir),
-                   "--out", str(trial_dir), "--model", a.model, "--k", str(k), "--answers", str(answers),
-                   "--secrets-env", a.secrets_env]
+            cmd = ["node", str(RUNNER_CODEX if a.agent == "codex" else RUNNER), "--env", str(arm_dir / "env.json"),
+                   "--task", str(task_dir), "--out", str(trial_dir), "--model", a.model, "--k", str(k),
+                   "--answers", str(answers), "--secrets-env", a.secrets_env]
+            if a.agent == "codex":
+                cmd += ["--sandbox", a.sandbox, "--approval-policy", a.approval_policy, "--approvals", a.codex_approvals]
             try:
-                subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 90)
+                with codex_lock(a.agent == "codex"):
+                    subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 150)
             except subprocess.TimeoutExpired:
                 trial["error"] = "runner hung"
                 trial["exit"] = "timeout"
@@ -297,7 +333,7 @@ def main():
     ap.add_argument("--tasks", required=True)
     ap.add_argument("--arms", default="workspace,loome")
     ap.add_argument("--k", type=int, default=3)
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--model", default=None, help="required for claude; codex defaults to " + CODEX_DEFAULT_MODEL)
     ap.add_argument("--agent", choices=["claude", "codex"], default="claude")
     ap.add_argument("--max-runs", type=int, default=None)
     ap.add_argument("--out", default=None)
@@ -311,11 +347,19 @@ def main():
                     help="dotenv file with CLAUDE_CODE_OAUTH_TOKEN (default ~/.loome/secrets.env)")
     ap.add_argument("--proxy", default=DEFAULT_PROXY)
     ap.add_argument("--no-proxy", action="store_true")
+    ap.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"], default="workspace-write",
+                    help="codex only")
+    ap.add_argument("--approval-policy", choices=["on-request", "untrusted", "never"], default="on-request",
+                    help="codex only: on-request = approval events only when the agent needs to leave the sandbox "
+                         "(default Codex Auto behaviour); untrusted = every non-read command asks; never = nothing observable")
+    ap.add_argument("--codex-approvals", choices=["accept", "decline"], default="accept",
+                    help="codex only: answer to every approval request (accept mirrors Claude's allow-and-log)")
     a = ap.parse_args()
 
     if a.agent == "codex":
-        print("not implemented: the codex runner does not exist yet (heldout tasks, K=3, later)", file=sys.stderr)
-        return 2
+        a.model = a.model or CODEX_DEFAULT_MODEL
+    elif not a.model:
+        ap.error("--model is required for --agent claude")
     run_id = a.run_id or datetime.now().strftime("%Y%m%d-%H%M%S")
     out = Path(a.out or os.environ.get("BENCH_OUT") or Path(tempfile.gettempdir()) / "loome-ab" / run_id).resolve()
     spool = out / "spool" / "trials.jsonl"
@@ -348,6 +392,9 @@ def main():
     skipped_arms, runs = set(), 0
     for td in task_dirs:
         task = tomllib.loads((td / "task.toml").read_text(encoding="utf-8"))
+        if a.agent == "codex" and task.get("split") != "heldout":
+            print(f"[{task['id']}] skipped: codex runs on heldout tasks only (split={task.get('split')})", file=sys.stderr)
+            continue
         for k in range(1, a.k + 1):
             for arm in arms:
                 if arm in skipped_arms or (task["id"], arm, k, a.agent) in done:
