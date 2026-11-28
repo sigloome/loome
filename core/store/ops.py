@@ -1,0 +1,384 @@
+"""Store operations over any backend that implements the port (core/store/README.md).
+
+Tool-agnostic; Python standard library only. Every function expects the
+caller to hold an open transaction on `db` (backend.tx()).
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+
+from model import (KINDS, PRIVATE_KINDS, ModelError, alias_of, canonical, is_private,
+                   kind_of, make_version, new_id, now, uuid7, validate, validate_rel)
+
+EXPORT_SCHEMA = 1
+
+
+# -- lookups ---------------------------------------------------------------
+
+def resolve(db, ref: str) -> str:
+    """Full ID, alias (D-1a2b3c4d), legacy alias, or unique ID prefix -> full ID."""
+    if db.get_record(ref):
+        return ref
+    candidates = set(db.find_alias(ref))
+    if not candidates:
+        for rec in db.records():
+            legacy = head_data(db, rec).get("legacy", [])
+            if ref in legacy:
+                candidates.add(rec["id"])
+    if not candidates and len(ref) >= 6:
+        candidates = set(db.find_prefix(ref))
+    if not candidates:
+        raise ModelError("not_found", f"no record matches {ref!r}")
+    if len(candidates) > 1:
+        raise ModelError("ambiguous", f"{ref!r} matches {len(candidates)} records",
+                         candidates=sorted(candidates))
+    return candidates.pop()
+
+
+def head_version(db, rec: dict) -> dict:
+    return db.get_version(rec["head"])
+
+
+def head_data(db, rec: dict) -> dict:
+    return head_version(db, rec)["data"]
+
+
+def view(db, rec: dict) -> dict:
+    v = head_version(db, rec)
+    return {"id": rec["id"], "kind": rec["kind"], "alias": rec["alias"], "rev": v["rev"],
+            "head": v["hash"], "updated_at": v["at"], "data": v["data"],
+            "conflicts": [c["theirs"] for c in db.conflicts(rec["id"])]}
+
+
+# -- writes ----------------------------------------------------------------
+
+def _idempotent(db, op_id, payload, fn):
+    if not op_id:
+        return fn()
+    digest = hashlib.sha256(canonical(payload).encode("utf-8")).hexdigest()
+    prior = db.get_op(op_id)
+    if prior:
+        if prior[0] != digest:
+            raise ModelError("conflict", f"op-id {op_id} was already used with different content")
+        return dict(prior[1], replayed=True)
+    result = fn()
+    db.put_op(op_id, digest, result)
+    return result
+
+
+def add(db, kind: str, data: dict, op_id: str | None = None) -> dict:
+    def run():
+        clean = validate(kind, data)
+        _check_parent(db, clean)
+        ident = new_id(kind)
+        v = make_version(ident, kind, [], [], clean, db.device_id())
+        db.put_version(v)
+        db.set_head(ident, kind, alias_of(ident), v["hash"])
+        return {"created": True, "record": view(db, db.get_record(ident))}
+    return _idempotent(db, op_id, {"op": "add", "kind": kind, "data": data}, run)
+
+
+def update(db, ref: str, changes: dict, expect_rev: int | None, replace: bool = False,
+           op_id: str | None = None) -> dict:
+    def run():
+        ident = resolve(db, ref)
+        rec = db.get_record(ident)
+        cur = head_version(db, rec)
+        if db.conflicts(ident):
+            raise ModelError("conflict", f"{ident} has unresolved merge conflicts; run `resolve` first")
+        if expect_rev is not None and cur["rev"] != expect_rev:
+            raise ModelError("conflict", f"{ident} is at rev {cur['rev']}, not {expect_rev}",
+                             current_rev=cur["rev"], current=view(db, rec))
+        merged = dict(changes) if replace else {**cur["data"], **changes}
+        merged = {k: v for k, v in merged.items() if v is not None}
+        clean = validate(rec["kind"], merged)
+        _check_parent(db, clean)
+        if clean == cur["data"]:
+            return {"changed": False, "record": view(db, rec)}
+        v = make_version(ident, rec["kind"], [cur["hash"]], [cur["rev"]], clean, db.device_id())
+        db.put_version(v)
+        db.set_head(ident, rec["kind"], rec["alias"], v["hash"])
+        return {"changed": True, "record": view(db, db.get_record(ident))}
+    return _idempotent(db, op_id, {"op": "update", "ref": ref, "changes": changes,
+                                   "expect_rev": expect_rev, "replace": replace}, run)
+
+
+def _check_parent(db, data: dict) -> None:
+    parent = data.get("parent")
+    if parent and not db.get_record(parent):
+        raise ModelError("invalid", f"parent iteration {parent} does not exist")
+
+
+# -- links -----------------------------------------------------------------
+
+def present_links(db) -> list[dict]:
+    """Observed-remove set: an add counts unless a remove event names it."""
+    events = db.link_events()
+    removed = {eid for e in events if e["op"] == "remove" for eid in e["removes"]}
+    return [e for e in events if e["op"] == "add" and e["event_id"] not in removed]
+
+
+def link(db, src_ref: str, rel: str, dst_ref: str, remove: bool = False) -> dict:
+    validate_rel(rel)
+    src = resolve(db, src_ref)
+    dst = resolve(db, dst_ref) if kind_of(dst_ref) or not _looks_external(dst_ref) else dst_ref
+    adds = [e for e in present_links(db) if (e["src"], e["rel"], e["dst"]) == (src, rel, dst)]
+    if remove:
+        if not adds:
+            return {"changed": False, "link": {"src": src, "rel": rel, "dst": dst}}
+        event = {"event_id": f"lnk-{uuid7()}", "src": src, "rel": rel, "dst": dst, "op": "remove",
+                 "removes": sorted(e["event_id"] for e in adds), "device": db.device_id(), "at": now()}
+    else:
+        if adds:
+            return {"changed": False, "link": {"src": src, "rel": rel, "dst": dst}}
+        if rel == "supersedes" and src == dst:
+            raise ModelError("invalid", "a record cannot supersede itself")
+        event = {"event_id": f"lnk-{uuid7()}", "src": src, "rel": rel, "dst": dst, "op": "add",
+                 "removes": [], "device": db.device_id(), "at": now()}
+    db.put_link_event(event)
+    return {"changed": True, "link": {"src": src, "rel": rel, "dst": dst}}
+
+
+def _looks_external(ref: str) -> bool:
+    return "://" in ref or ref.startswith("repo:")
+
+
+def links_of(db, ident: str) -> dict:
+    out, inc = [], []
+    for e in present_links(db):
+        if e["src"] == ident:
+            out.append({"rel": e["rel"], "dst": e["dst"]})
+        if e["dst"] == ident:
+            inc.append({"rel": e["rel"], "src": e["src"]})
+    return {"out": out, "in": inc}
+
+
+def superseded_ids(db) -> set[str]:
+    return {e["dst"] for e in present_links(db) if e["rel"] == "supersedes"}
+
+
+# -- queries ---------------------------------------------------------------
+
+def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=None,
+          text=None, include_superseded=False) -> list[dict]:
+    superseded = set() if include_superseded else superseded_ids(db)
+    linked_ids = None
+    if linked:
+        target = resolve(db, linked)
+        linked_ids = set()
+        for e in present_links(db):
+            if rel and e["rel"] != rel:
+                continue
+            if e["src"] == target:
+                linked_ids.add(e["dst"])
+            if e["dst"] == target:
+                linked_ids.add(e["src"])
+    out = []
+    for rec in db.records(kind):
+        if rec["id"] in superseded:
+            continue
+        if linked_ids is not None and rec["id"] not in linked_ids:
+            continue
+        v = head_version(db, rec)
+        data = v["data"]
+        if project and project != data.get("project") and project not in data.get("projects", []):
+            continue
+        if status and data.get("status") != status:
+            continue
+        if path and not _matches_path(data.get("scopes", []), path):
+            continue
+        if text and text.lower() not in (data.get("title", "") + "\n" + str(data.get("body", ""))).lower():
+            continue
+        out.append(view(db, rec))
+    return out
+
+
+def _matches_path(scopes: list[str], path: str) -> bool:
+    repo, _, rel = path.partition(":")
+    for scope in scopes:
+        s_repo, _, glob = scope.partition(":")
+        if s_repo == repo and (fnmatch.fnmatchcase(rel, glob) or glob in ("", "**")):
+            return True
+    return False
+
+
+def history(db, ident: str) -> list[dict]:
+    return db.versions(ident)
+
+
+# -- merge -----------------------------------------------------------------
+
+def _ancestors(db, head: str) -> set[str]:
+    seen, stack = set(), [head]
+    while stack:
+        h = stack.pop()
+        if h in seen:
+            continue
+        seen.add(h)
+        v = db.get_version(h)
+        if v:
+            stack.extend(v["parents"])
+    return seen
+
+
+def merge(dst, src, include_private: bool = False) -> dict:
+    """Merge every record, version, conflict and link event of `src` into `dst`.
+
+    Records: fast-forward when one side is behind; both changed -> keep ours and
+    record a conflict. Links: union of events, so links never conflict.
+    """
+    report = {"added": [], "fast_forwarded": [], "unchanged": 0, "conflicts": [],
+              "skipped_private": 0, "versions": 0, "link_events": 0}
+    at = now()
+    for rec in src.records():
+        if rec["kind"] in PRIVATE_KINDS and not include_private:
+            report["skipped_private"] += 1
+            continue
+        if rec["kind"] not in KINDS or alias_of(rec["id"]) != rec["alias"]:
+            raise ModelError("invalid", f"source record {rec['id']} is malformed")
+        for v in src.versions(rec["id"]):
+            _check_version(v)
+            report["versions"] += int(dst.put_version(v))
+        theirs_heads = [rec["head"]] + [c["theirs"] for c in src.conflicts(rec["id"])]
+        mine = dst.get_record(rec["id"])
+        if mine is None:
+            dst.set_head(rec["id"], rec["kind"], rec["alias"], rec["head"])
+            report["added"].append(rec["id"])
+            mine = dst.get_record(rec["id"])
+            theirs_heads = theirs_heads[1:]
+        for theirs in theirs_heads:
+            outcome = _merge_head(dst, mine, theirs, at)
+            if outcome == "fast_forward":
+                report["fast_forwarded"].append(rec["id"])
+                mine = dst.get_record(rec["id"])
+            elif outcome == "conflict":
+                report["conflicts"].append(rec["id"])
+            else:
+                report["unchanged"] += 1
+    for e in src.link_events():
+        if not include_private and (is_private(e["src"]) or is_private(e["dst"])):
+            continue
+        report["link_events"] += int(dst.put_link_event(e))
+    report["fast_forwarded"] = sorted(set(report["fast_forwarded"]))
+    report["conflicts"] = sorted(set(report["conflicts"]))
+    report["open_conflicts"] = len({c["id"] for c in dst.conflicts()})
+    return report
+
+
+def _merge_head(dst, mine: dict, theirs: str, at: str) -> str:
+    ours = mine["head"]
+    if theirs == ours or theirs in _ancestors(dst, ours):
+        return "unchanged"
+    if ours in _ancestors(dst, theirs):
+        dst.set_head(mine["id"], mine["kind"], mine["alias"], theirs)
+        # Conflicts the new head already includes are settled.
+        covered = _ancestors(dst, theirs)
+        if any(c["theirs"] in covered for c in dst.conflicts(mine["id"])):
+            remaining = [c for c in dst.conflicts(mine["id"]) if c["theirs"] not in covered]
+            dst.clear_conflicts(mine["id"])
+            for c in remaining:
+                dst.add_conflict(mine["id"], c["theirs"], c["detected_at"])
+        return "fast_forward"
+    dst.add_conflict(mine["id"], theirs, at)
+    return "conflict"
+
+
+def _check_version(v: dict) -> None:
+    from model import version_hash
+    if version_hash(v["id"], v["kind"], v["parents"], v["data"]) != v["hash"]:
+        raise ModelError("invalid", f"version {v['hash'][:12]} of {v['id']} fails its hash check")
+
+
+def resolve_conflict(db, ref: str, take: str | None = None, data: dict | None = None) -> dict:
+    """Write a version whose parents are our head and every conflicting head."""
+    ident = resolve(db, ref)
+    rec = db.get_record(ident)
+    open_ = db.conflicts(ident)
+    if not open_:
+        raise ModelError("invalid", f"{ident} has no merge conflicts")
+    heads = [rec["head"]] + [c["theirs"] for c in open_]
+    versions = [db.get_version(h) for h in heads]
+    if data is not None:
+        chosen = data
+    elif take == "ours":
+        chosen = versions[0]["data"]
+    elif take == "theirs":
+        if len(open_) > 1:
+            raise ModelError("invalid", "several conflicting versions; pass --data with the result")
+        chosen = versions[1]["data"]
+    else:
+        raise ModelError("invalid", "pass --take ours|theirs or --data")
+    clean = validate(rec["kind"], chosen)
+    v = make_version(ident, rec["kind"], heads, [x["rev"] for x in versions], clean, db.device_id())
+    db.put_version(v)
+    db.set_head(ident, rec["kind"], rec["alias"], v["hash"])
+    db.clear_conflicts(ident)
+    return {"resolved": True, "record": view(db, db.get_record(ident))}
+
+
+def conflict_details(db) -> list[dict]:
+    out = []
+    for c in db.conflicts():
+        rec = db.get_record(c["id"])
+        out.append({"id": c["id"], "alias": rec["alias"], "ours": head_version(db, rec),
+                    "theirs": db.get_version(c["theirs"]), "detected_at": c["detected_at"]})
+    return out
+
+
+# -- export / import ---------------------------------------------------------
+
+def export_lines(db, include_private: bool = False):
+    yield {"type": "meta", "schema": EXPORT_SCHEMA, "device": db.device_id(), "at": now()}
+    for rec in db.records():
+        if rec["kind"] in PRIVATE_KINDS and not include_private:
+            continue
+        for v in db.versions(rec["id"]):
+            yield {"type": "version", **v}
+        yield {"type": "head", "id": rec["id"], "kind": rec["kind"], "alias": rec["alias"],
+               "head": rec["head"]}
+        for c in db.conflicts(rec["id"]):
+            yield {"type": "conflict", **c}
+    for e in db.link_events():
+        if not include_private and (is_private(e["src"]) or is_private(e["dst"])):
+            continue
+        yield {"type": "link_event", **e}
+
+
+def load_lines(mem, lines) -> None:
+    """Load an export into an empty in-memory backend, to be used as a merge source."""
+    heads = []
+    first = True
+    for n, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError as exc:
+            raise ModelError("invalid", f"export line {n} is not JSON") from exc
+        t = item.pop("type", None)
+        if first:
+            if t != "meta" or item.get("schema") != EXPORT_SCHEMA:
+                raise ModelError("schema", "not a loome data export (schema 1)")
+            first = False
+            continue
+        if t == "version":
+            _check_version(item)
+            mem.put_version(item)
+        elif t == "head":
+            heads.append(item)
+        elif t == "conflict":
+            mem.add_conflict(item["id"], item["theirs"], item["detected_at"])
+        elif t == "link_event":
+            mem.put_link_event(item)
+        else:
+            raise ModelError("invalid", f"export line {n} has unknown type {t!r}")
+    if first:
+        raise ModelError("schema", "empty export")
+    for h in heads:
+        if not mem.get_version(h["head"]):
+            raise ModelError("invalid", f"export head of {h['id']} has no version")
+        mem.set_head(h["id"], h["kind"], h["alias"], h["head"])

@@ -14,3 +14,4 @@
 - `claude-code/`：skill 软链放进 `.claude/skills/`；向 `.claude/settings.json` 合并受管条目（doctor 放行、hook）。 The `transcripts/` port finds and counts session transcripts for `core/bench/`.
 - `codex/`：hook 写进 `hooks.json` 并在用户 config.toml 里写信任记录，MCP 服务写进 `config.toml` 的表，doctor 放行写成 `rules/loome.rules`；skill 走 `.agents/skills`。见 [codex/README.md](codex/README.md)。 The `transcripts/` port finds and counts rollouts for `core/bench/`.
 - `git/`：`hooks/` 端口提供提交前检查；仓库级安装时设置 `core.hooksPath`。
+- `sqlite/`: the `store/` port backs the first-version data store (`core/store/`), with one local database per machine. See [sqlite/README.md](sqlite/README.md).

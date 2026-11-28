@@ -1,0 +1,133 @@
+"""Record model of the loome data store: kinds, IDs, aliases, versions, checks.
+
+Tool-agnostic; Python standard library only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+
+# kind -> (ID prefix, alias letter(s), private)
+KINDS = {
+    "decision": ("dec", "D", False),
+    "iteration": ("it", "IT", False),
+    "task": ("task", "T", False),
+    "release": ("rel", "R", False),
+    "research": ("res", "RS", False),
+    "intake": ("in", "IN", True),
+    "note": ("note", "N", True),
+}
+PREFIX_KIND = {prefix: kind for kind, (prefix, _, _) in KINDS.items()}
+PRIVATE_KINDS = frozenset(k for k, (_, _, private) in KINDS.items() if private)
+
+WORK_STATES = ("draft", "ready", "in_progress", "verifying", "released", "done", "cancelled")
+STATES = {
+    "iteration": WORK_STATES,
+    "task": WORK_STATES,
+    "decision": ("proposed", "decided", "rejected"),
+}
+DEFAULT_STATE = {"iteration": "draft", "task": "draft", "decision": "proposed"}
+
+REL_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+
+
+class ModelError(Exception):
+    def __init__(self, code: str, message: str, **extra):
+        super().__init__(message)
+        self.code = code
+        self.extra = extra
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def canonical(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def uuid7() -> uuid.UUID:
+    """RFC 9562 UUIDv7: 48-bit Unix milliseconds, version 7, variant 10, random rest."""
+    ms = time.time_ns() // 1_000_000
+    rand = int.from_bytes(os.urandom(10), "big")
+    rand_a = rand >> 68 & 0xFFF
+    rand_b = rand & ((1 << 62) - 1)
+    value = (ms & ((1 << 48) - 1)) << 80 | 0x7 << 76 | rand_a << 64 | 0b10 << 62 | rand_b
+    return uuid.UUID(int=value)
+
+
+def new_id(kind: str) -> str:
+    return f"{KINDS[kind][0]}-{uuid7()}"
+
+
+def kind_of(ident: str) -> str | None:
+    return PREFIX_KIND.get(ident.split("-", 1)[0]) if "-" in ident else None
+
+
+def alias_of(ident: str) -> str:
+    kind = kind_of(ident)
+    if kind is None:
+        raise ModelError("invalid", f"not a loome record ID: {ident}")
+    return f"{KINDS[kind][1]}-{ident.replace('-', '')[-8:]}"
+
+
+def is_private(ident: str) -> bool:
+    return kind_of(ident) in PRIVATE_KINDS
+
+
+def version_hash(ident: str, kind: str, parents: list[str], data: dict) -> str:
+    body = canonical({"id": ident, "kind": kind, "parents": sorted(parents), "data": data})
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def make_version(ident: str, kind: str, parents: list[str], parent_revs: list[int],
+                 data: dict, device: str) -> dict:
+    canonical(data)  # rejects NaN and non-JSON values early
+    return {"hash": version_hash(ident, kind, parents, data), "id": ident, "kind": kind,
+            "parents": sorted(parents), "rev": 1 + max(parent_revs, default=0),
+            "data": data, "device": device, "at": now()}
+
+
+def validate(kind: str, data: dict) -> dict:
+    """Check and normalize a record's data; returns a new dict."""
+    if kind not in KINDS:
+        raise ModelError("invalid", f"unknown kind {kind!r}; known: {', '.join(KINDS)}")
+    if not isinstance(data, dict):
+        raise ModelError("invalid", "record data must be a JSON object")
+    out = dict(data)
+    title = out.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise ModelError("invalid", "record needs a non-empty title")
+    if kind in STATES:
+        out.setdefault("status", DEFAULT_STATE[kind])
+        if out["status"] not in STATES[kind]:
+            raise ModelError("invalid", f"{kind} status must be one of {', '.join(STATES[kind])}")
+    for key in ("projects", "scopes", "topics", "legacy"):
+        if key in out:
+            value = out[key]
+            if isinstance(value, str):
+                value = [value]
+            if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+                raise ModelError("invalid", f"{key} must be a list of strings")
+            out[key] = value
+    for scope in out.get("scopes", []):
+        if ":" not in scope:
+            raise ModelError("invalid", f"scope {scope!r} must be <repo>:<path glob>")
+    parent = out.get("parent")
+    if parent is not None:
+        if kind != "task":
+            raise ModelError("invalid", "only tasks have a parent iteration")
+        if not isinstance(parent, str) or kind_of(parent) != "iteration":
+            raise ModelError("invalid", "task parent must be an iteration ID")
+    return out
+
+
+def validate_rel(rel: str) -> None:
+    if not REL_RE.match(rel):
+        raise ModelError("invalid", f"link relation {rel!r} must be lower_snake_case")

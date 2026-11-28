@@ -139,6 +139,29 @@ The user's direction; to be surveyed, nothing decided yet.
 > This flow is quite similar with quite similar to the way we, to the way we build a field,
 > Build a feature so I thought it so maybe I think we should show this this bug and feature should sell workflow basically but they do have some separate requirements, yeah that's what I think and do you mean server survey on this topic and make some suggestions.
 
+## 2026-11-28 (first-version data store: decided by the agent)
+
+Decided by the agent after the user's "[No preference]" answers, following the user's own words in "store for the first version: local SQLite". The main session's earlier shared-store proposals (store-issued D-numbers, intake in a shared store, Supabase hosting, building a shared HTTPS service first) were never recorded as decided and are dropped.
+
+- **Local SQLite on each machine, behind a store port.** Agents use only the `loome data` CLI. A shared store (an HTTPS service, Postgres) can later be added as another adapter behind the same port, with no change to the commands. Store trials T1–T3 are deferred.
+- **Merging databases from different sources:** `loome data merge <other>` takes a database file or a JSONL export.
+  - Records are merged by ID. Each version carries a content hash and its parents, like git, so the merge can tell three cases apart:
+    - one side is simply ahead: fast-forward;
+    - both sides are the same: nothing to do;
+    - both sides changed the record: the record is kept as ours and listed as a conflict.
+  - A conflict is settled with `loome data resolve`, which writes a version with both parents.
+  - Links are add and remove events, merged as a set union, so they never conflict.
+- **Merging is offered two ways.** It can be run by hand, and it can run as a git merge driver (`loome data merge-driver %O %A %B`, exiting non-zero while conflicts remain). Which one is used when two branches merge waits for the user's answer about "generates a code".
+- **IDs are a kind prefix plus a UUIDv7** (`dec-…`, `it-…`, `task-…`, `rel-…`, `in-…`). The short alias is the kind letter plus the last 8 hex characters (`D-1a2b3c4d`). No central store hands out numbers, because databases are merged. Lookups accept the full ID, the alias or a unique prefix, and an ambiguous one is an error that lists the candidates. Old D-numbers go in `legacy` and can be looked up.
+- **Requirement and iteration are one level** (kind `iteration`), with `release` records as a light grouping (`ships_in` links). Iterations and tasks use the 7 work-item states. A task has at most one parent iteration at a time.
+- **Intake stays local.** Kinds `intake` and `note` are private: export and merge leave them out unless `--include-private` is given.
+- **Layout:**
+  - `core/store/` holds the port contract, IDs, the merge logic and the CLI, with no tool names in it.
+  - `adapters/sqlite/store/` holds the SQLite backend.
+  - The database lives at `<state root>/data/loome.db`. `--db` or `LOOME_DATA_DB` overrides that.
+  - The CLI only uses the Python standard library.
+  - `records.py`'s design is reused (versioned history, optimistic checks, canonical JSON), but each record has its own revision instead of one global store revision, so that two machines can merge.
+
 ## 2026-11-28 (store survey: "no preference" on the four follow-up questions)
 
 The main session relayed the user's answers to the four questions at the end of the store survey (workspace `M3-store-selection.md` §6.4):
