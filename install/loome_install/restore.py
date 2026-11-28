@@ -207,7 +207,8 @@ def teardown(source: Path, user: Scope, out) -> int:
             print(f"CONFLICT {c}", file=out)
         left += bool(conflicts)
         retention.remove(clone)
-        print(f"clone {clone}: loome connectors and retention pointers removed", file=out)
+        print(f"clone {clone}: retention pointers removed"
+              + ("" if conflicts else ", loome connectors removed"), file=out)
     return left
 
 

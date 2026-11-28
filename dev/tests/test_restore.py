@@ -337,6 +337,18 @@ class ReviewRegressionTests(RestoreTestCase):
         self.assertNotIn("loome", (plain / ".git/info/exclude").read_text())
         self.assertFalse((clone / ".gitignore").exists())
 
+    def test_uninstall_leaves_tracked_gitignore_byte_identical(self):
+        clone = self.git_init(self.tmp / "clone")
+        (clone / ".gitignore").write_text("node_modules\n\n")
+        self.write_json(clone / ".loome/config/connectors.json", {"servers": {}})
+        sh(clone, "git", "add", ".", env=self.env)
+        sh(clone, "git", "commit", "-qm", "init", env=self.env)
+        self.ok(self.restore("--env", "local", "--repo", str(clone)))
+        self.assertIn("# loome begin", (clone / ".gitignore").read_text())
+        self.ok(self.loome("uninstall"))
+        self.assertEqual((clone / ".gitignore").read_text(), "node_modules\n\n")
+        self.assertEqual(sh(clone, "git", "status", "--porcelain", env=self.env).stdout, "")
+
     def test_tracked_mcp_json_is_a_conflict(self):
         clone = self.make_clone(self.tmp / "clone")
         self.write_json(clone / ".mcp.json", {"mcpServers": {}})

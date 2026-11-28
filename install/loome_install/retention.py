@@ -163,12 +163,16 @@ def merge_hook_line(repo: Path, rel: str, command: str | None) -> None:
 
 
 def _marked(text: str, lines: list[str]) -> str:
-    """Replace the loome-marked section of a clone-local info file."""
-    text = re.sub(rf"(?:^|\n){re.escape(BEGIN)}\n.*?{re.escape(END)}\n?", "\n", text, flags=re.S).rstrip("\n")
-    parts = [text] if text.strip("\n") else []
-    if lines:
-        parts.append("\n".join([BEGIN, *lines, END]))
-    return "\n".join(parts) + "\n" if parts else ""
+    """Set (or, with no lines, cut out) the loome-marked section; every other byte stays as it is."""
+    block = "\n".join([BEGIN, *lines, END]) + "\n" if lines else ""
+    section = re.compile(rf"^{re.escape(BEGIN)}\n.*?^{re.escape(END)}(?:\n|$)", re.S | re.M)
+    if section.search(text):
+        return section.sub(lambda _m: block, text, count=1)
+    if not block:
+        return text
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text + block
 
 
 def _paths(kind: str, host_files) -> list[str]:
