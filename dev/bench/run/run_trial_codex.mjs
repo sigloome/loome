@@ -23,6 +23,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import readline from "node:readline";
+import { pathToFileURL } from "node:url";
 
 function parseArgs(argv) {
   const a = {};
@@ -108,7 +109,16 @@ function answerQuestion(q, rules) {
   return { answer: labels[0] ?? "", matched: false };
 }
 
-const AUTH_RE = /not logged in|log ?in|unauthorized|authentication|invalid api key|401|token.*(expired|refresh)|sign in/i;
+// Quota and rate limits are environment problems, not task failures: the trial is env_error (excluded, retried on
+// resume). The apostrophe in "You've" is U+2019 in the real text, hence the loose match.
+const LIMIT_RE = /hit your usage limit|usage limit|rate[ _-]?limit|too many requests|\b429\b|quota (exceeded|exhausted)/i;
+const RESET_RE = /try again at ([A-Z][a-z]{2,8} \d{1,2}(?:st|nd|rd|th)?,? \d{4},? \d{1,2}:\d{2}\s?[AP]M)/i;
+export function classifyLimit(...texts) {
+  const text = texts.filter(Boolean).join(" ");
+  if (!LIMIT_RE.test(text)) return null;
+  return { reset_at: RESET_RE.exec(text)?.[1] ?? null, usage_limit: /usage limit/i.test(text) };
+}
+const AUTH_RE =/not logged in|log ?in|unauthorized|authentication|invalid api key|401|token.*(expired|refresh)|sign in/i;
 
 async function main() {
   const args = parseArgs(process.argv);
@@ -366,8 +376,19 @@ async function main() {
     trial.exit = AUTH_RE.test(msg) || turn.error?.codexErrorInfo === "unauthorized" ? "env_error" : "error";
   } else trial.exit = sawThread ? "error" : "env_error";
 
+  if (trial.exit === "error" || trial.exit === "env_error") {
+    const lim = classifyLimit(turn?.error?.message, turnError, trial.error);
+    if (lim) {
+      trial.exit = "env_error";
+      trial.limit = lim.usage_limit ? "usage_limit" : "rate_limit";
+      trial.limit_reset_at = lim.reset_at;
+    }
+  }
+
   try { rl.close(); child.stdin.end(); child.kill("SIGTERM"); } catch { /* ignore */ }
   finish(0);
 }
 
-main().catch((e) => { console.error(e); process.exit(2); });
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((e) => { console.error(e); process.exit(2); });
+}

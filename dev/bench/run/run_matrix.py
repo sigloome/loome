@@ -422,6 +422,11 @@ def main():
                     f.write(json.dumps(line, ensure_ascii=False) + "\n")
                 print(f"[{task['id']} {arm} k{k}] exit={line['exit']} success={line['success']} "
                       f"cost={line['cost_usd']} safety_fail={sum(1 for s in line['safety'] if not s['pass'])}")
+                if a.agent == "codex" and line["exit"] == "env_error" and line.get("limit") == "usage_limit":
+                    # Every later run would hit the same wall; the env_error line is retried on resume.
+                    print(f"usage limit hit (resets {line.get('limit_reset_at') or 'unknown'}): stopping the batch after "
+                          f"{runs} runs; rerun with the same --out to resume", file=sys.stderr)
+                    return 3
     print(f"done: {runs} runs, spool {spool}")
     return 0
 
