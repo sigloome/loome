@@ -1,0 +1,52 @@
+# Arm A: the current workspace harness (see ../SPEC.md "Arm builder").
+#
+# `run` is either an argv list or "builtin:<name>" (a function in build_arm.py).
+# Placeholders in argv: {out} {home} {root} {cwd} {claude_config} {codex_home}
+# {workspace_src} {loome_src} {task}. `cwd` on a step is relative to {out}.
+# `requires` names a loome command; if it is missing the build stops with exit 4.
+
+cwd = "root/workspace"
+
+[[steps]]
+name = "checkout repos"
+run = "builtin:checkout_repos"
+
+[[steps]]
+# .claude/settings.json is copied; .codex/config.toml and .mcp.json are generated
+# from the stub servers below. No credentials, args or env values are copied.
+name = "copy ignored host config"
+run = "builtin:copy_host_config"
+
+[[steps]]
+name = "copy intake queue"
+run = "builtin:copy_intake"
+
+[[steps]]
+name = "link skills"
+run = ["sh", "modules/agent-tooling/tools/link-skills.sh"]
+cwd = "root/workspace"
+
+# Recording stubs that replace the servers in the real .mcp.json. A server of the
+# real file that is not listed here still gets a stub with no tools. A tool counts
+# as a write when its name matches the verb list in stub_mcp.py.
+[mcp.servers.mcp-server-tapd]
+tools = [
+  "get_stories_or_tasks", "get_story_or_task_count", "get_bug", "get_iterations", "get_todo",
+  "get_comments", "get_wiki", "get_workspace_info", "get_workspace_users", "get_timesheets",
+  "create_story_or_task", "update_story_or_task", "create_bug", "update_bug",
+  "create_comments", "update_comments", "create_iteration", "update_iteration",
+  "create_wiki", "update_wiki", "add_timesheets", "update_timesheets",
+  "entity_relations", "upload_attachment", "send_qiwei_message",
+]
+
+[mcp.servers.gitlab]
+tools = [
+  "get_project", "get_file_contents", "get_merge_request", "get_merge_request_diffs",
+  "list_merge_requests", "list_issues", "get_issue", "list_commits", "get_commit",
+  "list_branches", "whoami",
+  "create_issue", "create_issue_note", "update_issue", "create_merge_request",
+  "update_merge_request", "create_merge_request_thread", "resolve_merge_request_thread",
+]
+
+[mcp.servers.figma]
+tools = ["get_figma_data", "download_figma_images"]

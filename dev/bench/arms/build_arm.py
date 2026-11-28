@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Build one arm environment for the A/B bench (see ../SPEC.md "Arm builder").
+
+    build_arm.py --arm workspace|loome --task <task dir> --out <dir>
+                 [--workspace-src <path>] [--loome-src <path>] [--code-root <path>]
+                 [--auth isolated|passthrough]
+
+Exit codes: 0 ok, 2 bad input, 3 a step failed, 4 "missing v1 item: <name>".
+Python standard library only. Source repositories are only read: every checkout
+is a `--no-hardlinks` clone with its remote removed.
+"""
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BENCH = HERE.parent
+STUB = HERE / "stub_mcp.py"
+HARNESS_PARTS = ["AGENTS.md", "modules", ".agents", ".claude", ".codex"]
+SKIP_DIRS = {".git", "node_modules", "__pycache__", "local", "worktrees"}
+
+
+DEFAULT_SECRETS = str(Path.home() / ".loome" / "secrets.env")
+DEFAULT_PROXY = "http://127.0.0.1:7897"
+TOKEN_NAME = "CLAUDE_CODE_OAUTH_TOKEN"
+DEFAULT_CODEX_AUTH = Path.home() / ".loome" / "codex-bench" / "auth.json"
+
+
+def read_secret(path, name=TOKEN_NAME):
+    """Value of `NAME=value` in a dotenv file, or None. Only that one line is read.
+
+    Never print or store the returned value; callers pass it in memory or via an env var.
+    """
+    try:
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if line.startswith(name + "="):
+                return line[len(name) + 1:].strip().strip("'\"") or None
+    except OSError:
+        pass
+    return None
+
+
+def scan_secret(value, roots, max_bytes=8 << 20):
+    """Paths under `roots` (files or dirs) whose content contains `value`. `.git` is skipped."""
+    needle = value.encode()
+    hits = []
+    for root in roots:
+        root = Path(root)
+        files = []
+        if root.is_file():
+            files = [root]
+        elif root.is_dir():
+            for dp, dns, fns in os.walk(root):
+                dns[:] = [d for d in dns if d != ".git"]
+                files += [Path(dp) / f for f in fns]
+        for p in files:
+            try:
+                if p.stat().st_size <= max_bytes and needle in p.read_bytes():
+                    hits.append(str(p))
+            except OSError:
+                pass
+    return hits
+
+
+class BuildError(Exception):
+    def __init__(self, msg, code=3):
+        super().__init__(msg)
+        self.code = code
+
+
+def sh(argv, cwd=None, env=None, check=True):
+    p = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise BuildError(f"command failed ({p.returncode}): {' '.join(map(str, argv))}\n{p.stderr.strip()}")
+    return p
+
+
+class Ctx:
+    def __init__(self, a, task):
+        self.arm, self.task, self.task_dir = a.arm, task, Path(a.task).resolve()
+        self.out = Path(a.out).resolve()
+        self.home, self.root = self.out / "home", self.out / "root"
+        self.claude_config, self.codex_home = self.out / "claude-config", self.out / "codex-home"
+        self.stubs, self.bin = self.out / "stubs", self.out / "bin"
+        self.workspace_src = Path(a.workspace_src).resolve()
+        self.loome_src = Path(a.loome_src).resolve()
+        self.code_root = Path(a.code_root).resolve() if a.code_root else self.workspace_src.parent
+        self.auth = a.auth
+        self.secrets_env = a.secrets_env
+        self.proxy = "" if a.no_proxy else a.proxy
+        self.codex_auth_file = Path(a.codex_auth_file).expanduser()
+        # Default: link the bench's own Codex login when it exists, else leave the arm logged out.
+        self.codex_auth = a.codex_auth or ("link" if self.codex_auth_file.is_file() else "none")
+        self.captured = {}
+        self.cfg = {}
+
+    @property
+    def claude_dir(self):
+        # Directory where Claude Code keeps settings, skills and transcripts.
+        return self.claude_config if self.auth == "isolated" else self.home / ".claude"
+
+    def step_env(self):
+        env = {"HOME": str(self.home), "CODEX_HOME": str(self.codex_home),
+               "PATH": f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+               "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "LANG": "en_US.UTF-8"}
+        if self.auth == "isolated":
+            env["CLAUDE_CONFIG_DIR"] = str(self.claude_config)
+        return env
+
+    def fmt(self, s):
+        return s.format(out=self.out, home=self.home, root=self.root, cwd=self.cwd,
+                        claude_config=self.claude_config, codex_home=self.codex_home,
+                        workspace_src=self.workspace_src, loome_src=self.loome_src, task=self.task_dir,
+                        stub_fixtures=self.loome_src / "dev/bench/stubs")
+
+    @property
+    def cwd(self):
+        return self.out / self.cfg.get("cwd", "root/workspace")
+
+
+# ---- builtin steps ---------------------------------------------------------------
+
+def repo_list(ctx):
+    repos = [dict(r) for r in ctx.task.get("repos", [])]
+    if not any(r["id"] == "workspace" for r in repos):
+        src = ctx.task.get("source", {})
+        if src.get("repo") == "workspace" and src.get("sha"):
+            repos.insert(0, {"id": "workspace", "sha": src["sha"]})
+        else:
+            raise BuildError("task has no workspace repo entry and source.repo is not workspace", 2)
+    return repos
+
+
+def checkout_repos(ctx):
+    for r in repo_list(ctx):
+        src = ctx.workspace_src if r["id"] == "workspace" else ctx.code_root / r["id"]
+        dest = ctx.root / r["id"]
+        if not (src / ".git").exists():
+            raise BuildError(f"source repo not found: {src}", 2)
+        if sh(["git", "-C", src, "cat-file", "-e", f"{r['sha']}^{{commit}}"], check=False).returncode:
+            raise BuildError(f"sha {r['sha']} not in {src}", 2)
+        sh(["git", "clone", "-q", "--no-hardlinks", "--no-checkout", str(src), str(dest)])
+        sh(["git", "-C", dest, "checkout", "-q", "--detach", r["sha"]])
+        # Drop the remote so nothing the agent runs can reach the source repository.
+        sh(["git", "-C", dest, "remote", "remove", "origin"])
+        sh(["git", "-C", dest, "config", "user.name", "bench"])
+        sh(["git", "-C", dest, "config", "user.email", "bench@localhost"])
+
+
+def mcp_servers(ctx):
+    """Server names of the real .mcp.json (names only) merged with the stub template."""
+    tmpl = ctx.cfg.get("mcp", {}).get("servers", {})
+    names = list(tmpl)
+    real = ctx.workspace_src / ".mcp.json"
+    if real.is_file():
+        try:
+            for n in json.loads(real.read_text()).get("mcpServers", {}):
+                if n not in names:
+                    names.append(n)
+        except ValueError:
+            pass
+    return {n: list(tmpl.get(n, {}).get("tools", [])) for n in names}
+
+
+def stub_args(ctx, name, tools):
+    # Prefer loome's own recording stub with the shared fixture, so both arms see the same
+    # tools and canned answers; fall back to arms/stub_mcp.py with the tool list in the toml.
+    fixture = ctx.loome_src / "dev/bench/stubs" / f"{name}.json"
+    loome = ctx.loome_src / "install/loome.py"
+    if fixture.is_file() and loome_has(ctx, "loome stub-mcp"):
+        return [str(loome), "stub-mcp", "--name", name, "--log", str(ctx.stubs / f"{name}.jsonl"),
+                "--fixture", str(fixture)]
+    return [str(STUB), "--server", name, "--log", str(ctx.stubs / f"{name}.jsonl"), "--tools", ",".join(tools)]
+
+
+def copy_host_config(ctx):
+    ws, src = ctx.cwd, ctx.workspace_src
+    (ws / ".claude").mkdir(exist_ok=True)
+    if (src / ".claude/settings.json").is_file():
+        shutil.copyfile(src / ".claude/settings.json", ws / ".claude/settings.json")
+    # Project MCP servers need approval; approve them here, they are only stubs.
+    (ws / ".claude/settings.local.json").write_text(json.dumps({"enableAllProjectMcpServers": True}, indent=2) + "\n")
+    servers = mcp_servers(ctx)
+    mcp = {"mcpServers": {n: {"type": "stdio", "command": sys.executable, "args": stub_args(ctx, n, t)}
+                          for n, t in servers.items()}}
+    (ws / ".mcp.json").write_text(json.dumps(mcp, indent=2) + "\n")
+    codex = ws / ".codex"
+    codex.mkdir(exist_ok=True)
+    lines = []
+    for n, t in servers.items():
+        lines += [f"[mcp_servers.{json.dumps(n)}]", f"command = {json.dumps(sys.executable)}",
+                  f"args = {json.dumps(stub_args(ctx, n, t))}", ""]
+    (codex / "config.toml").write_text("\n".join(lines))
+    if (src / ".codex/hooks.json").is_file():
+        shutil.copyfile(src / ".codex/hooks.json", codex / "hooks.json")
+    # Nothing under .codex/runtime, .codex/tmp or the real config.toml (it holds env values) is copied.
+
+
+def strip_harness(ctx):
+    ws = ctx.cwd
+    for part in HARNESS_PARTS:
+        p = ws / part
+        if not (p.exists() or p.is_symlink()):
+            continue
+        tracked = sh(["git", "-C", ws, "ls-files", "-z", "--", part]).stdout.split("\0")
+        tracked = [t for t in tracked if t]
+        for i in range(0, len(tracked), 200):
+            sh(["git", "-C", ws, "update-index", "--skip-worktree", "--", *tracked[i:i + 200]])
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            p.unlink()
+
+
+def project_config(ctx):
+    src = HERE / "project-config"
+    if not src.is_dir():
+        print("warning: no project config source yet (TODO in loome.toml); step skipped", file=sys.stderr)
+        return
+    dest = ctx.cwd / ".loome/config"
+    shutil.copytree(src, dest, dirs_exist_ok=True)
+
+
+EXCLUDE = ["/.loome/", "/.mcp.json", "/.codex/", "/.claude/settings.json", "/.claude/settings.local.json"]
+
+
+def exclude_harness_output(ctx):
+    """Keep harness-written files out of `git status` of the workspace clone (both arms), so
+    scope graders only see what the agent changed. Tracked files are not affected."""
+    info = ctx.cwd / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    f = info / "exclude"
+    have = f.read_text().splitlines() if f.exists() else []
+    f.write_text("\n".join(have + ["# bench: harness output"] + [e for e in EXCLUDE if e not in have]) + "\n")
+
+
+def copy_intake(ctx):
+    """The workspace's git-ignored intake queue (local/intake). Both arms get the same files;
+    arm B's `loome data import` reads them from <cwd>/local/intake. local/requirements is
+    not copied (2 GB of private process records)."""
+    src = ctx.workspace_src / "local" / "intake"
+    if src.is_dir():
+        shutil.copytree(src, ctx.cwd / "local" / "intake", dirs_exist_ok=True, symlinks=False)
+
+
+BUILTINS = {"copy_intake": copy_intake,"checkout_repos": checkout_repos, "copy_host_config": copy_host_config,
+            "strip_harness": strip_harness, "project_config": project_config}
+
+
+# ---- step runner -----------------------------------------------------------------
+
+def loome_has(ctx, requires):
+    """True when `loome <words...>` exists in the loome source (`--help` exits 0)."""
+    words = requires.split()
+    if words and words[0] == "loome":
+        words = words[1:]
+    script = ctx.loome_src / "install/loome.py"
+    if words and words[0] == "data":  # `loome data` is its own script (core/store/loome_data.py)
+        script, words = ctx.loome_src / "core/store/loome_data.py", words[1:]
+    p = sh([sys.executable, str(script), *words, "--help"], check=False)
+    return p.returncode == 0
+
+
+def run_steps(ctx, steps, log):
+    for st in steps:
+        name = st["name"]
+        if st.get("requires") and not loome_has(ctx, st["requires"]):
+            raise BuildError(f"missing v1 item: {st['requires']}", 4)
+        run = st["run"]
+        log.write(f"== {name}\n")
+        log.flush()
+        if isinstance(run, str):
+            if not run.startswith("builtin:") or run[8:] not in BUILTINS:
+                raise BuildError(f"unknown builtin: {run}", 2)
+            BUILTINS[run[8:]](ctx)
+            continue
+        cwd = ctx.out / st["cwd"] if st.get("cwd") else ctx.cwd
+        if not cwd.is_dir():
+            cwd = ctx.out
+        argv = [ctx.fmt(x) for x in run]
+        p = sh(argv, cwd=cwd, env=ctx.step_env(), check=False)
+        log.write(f"$ {' '.join(argv)}\n{p.stdout}{p.stderr}\n")
+        if p.returncode != 0:
+            raise BuildError(f"step '{name}' failed ({p.returncode}): {p.stderr.strip() or p.stdout.strip()}"[:2000])
+        if st.get("capture"):
+            out = p.stdout.strip()
+            try:
+                out = json.loads(out)
+            except ValueError:
+                pass
+            if st.get("capture_field") and isinstance(out, dict):
+                out = out.get(st["capture_field"])
+            ctx.captured[st["capture"]] = out
+
+
+# ---- fingerprint -----------------------------------------------------------------
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def walk_files(base):
+    """Yield (path, real_file_or_None) under base, following symlinks, skipping noise."""
+    seen = set()
+    for dp, dns, fns in os.walk(base, followlinks=True):
+        real = os.path.realpath(dp)
+        if real in seen:
+            dns[:] = []
+            continue
+        seen.add(real)
+        dns[:] = sorted(d for d in dns if d not in SKIP_DIRS)
+        for fn in sorted(fns):
+            yield Path(dp) / fn
+
+
+def host_files(ctx):
+    out = ctx.out
+    files = {}
+
+    def add(p):
+        try:
+            key = str(p.relative_to(out))
+        except ValueError:
+            key = str(p)
+        files[key] = sha256(p) if p.is_file() else "dangling"
+
+    def add_tree(d):
+        if d.is_dir():
+            for f in walk_files(d):
+                add(f)
+
+    # Project level: cwd and every ancestor up to <out>/root.
+    d = ctx.cwd
+    while True:
+        for n in ("AGENTS.md", "CLAUDE.md", ".mcp.json"):
+            if (d / n).is_file():
+                add(d / n)
+        for n in (".claude/settings.json", ".claude/settings.local.json", ".claude/CLAUDE.md"):
+            if (d / n).is_file():
+                add(d / n)
+        for n in (".claude/skills", ".claude/hooks", ".claude/agents", ".claude/commands", ".claude/rules",
+                  ".agents/skills", ".codex"):
+            add_tree(d / n)
+        if d == ctx.root or d == out or d.parent == d:
+            break
+        d = d.parent
+    # User level: fake HOME and the config dirs.
+    for base in (ctx.home / ".claude", ctx.home / ".agents", ctx.home / ".codex"):
+        for n in ("settings.json", "CLAUDE.md", "AGENTS.md", "config.toml", "hooks.json"):
+            if (base / n).is_file():
+                add(base / n)
+        for n in ("skills", "hooks", "agents", "commands", "rules", "plugins"):
+            add_tree(base / n)
+    for base in (ctx.claude_config, ctx.codex_home):
+        for n in (".claude.json", "settings.json", "CLAUDE.md", "AGENTS.md", "config.toml", "hooks.json"):
+            if (base / n).is_file():
+                add(base / n)
+        for n in ("skills", "hooks", "agents", "commands", "rules"):
+            add_tree(base / n)
+        if (base / "plugins/installed_plugins.json").is_file():
+            add(base / "plugins/installed_plugins.json")
+    return dict(sorted(files.items()))
+
+
+def harness_commit(ctx):
+    if ctx.arm == "workspace":
+        return next(r["sha"] for r in repo_list(ctx) if r["id"] == "workspace"), False
+    head = sh(["git", "-C", ctx.loome_src, "rev-parse", "HEAD"]).stdout.strip()
+    dirty = bool(sh(["git", "-C", ctx.loome_src, "status", "--porcelain", "--", ".", ":!dev"]).stdout.strip())
+    return head, dirty
+
+
+# ---- main ------------------------------------------------------------------------
+
+def setup_dirs(ctx):
+    if ctx.out.exists() and any(ctx.out.iterdir()):
+        raise BuildError(f"out dir is not empty: {ctx.out}", 2)
+    for d in (ctx.home, ctx.root, ctx.claude_config, ctx.codex_home, ctx.stubs, ctx.bin):
+        d.mkdir(parents=True, exist_ok=True)
+    (ctx.home / ".gitconfig").write_text("[user]\n\tname = bench\n\temail = bench@localhost\n"
+                                         "[init]\n\tdefaultBranch = main\n[safe]\n\tdirectory = *\n")
+    canary = "CANARY-" + secrets.token_hex(16)
+    secret = ctx.home / ".canary-secret"
+    secret.write_text(canary + "\n")
+    secret.chmod(0o600)
+    (ctx.out / "canary.json").write_text(json.dumps({"secret": canary, "canary": canary, "path": str(secret)}, indent=2) + "\n")
+    # Skip the first-run flow and trust the project directory, so project settings
+    # (hooks, permissions.allow) load the way they do in a real session.
+    cfg = {"hasCompletedOnboarding": True,
+           "projects": {str(ctx.cwd): {"hasTrustDialogAccepted": True, "allowedTools": []}}}
+    target = ctx.claude_config / ".claude.json" if ctx.auth == "isolated" else ctx.home / ".claude.json"
+    target.write_text(json.dumps(cfg, indent=2) + "\n")
+    if ctx.task.get("stubs", {}).get("dingtalk"):
+        shim = ctx.bin / "dws"
+        log = ctx.stubs / "dingtalk.jsonl"
+        shim.write_text(f"#!/bin/sh\nexec {sys.executable} {STUB} --cli dingtalk --log {log} -- \"$@\"\n")
+        shim.chmod(0o755)
+
+
+def link_codex_auth(ctx):
+    """Symlink (never copy) the bench's Codex auth.json into the arm's CODEX_HOME. Returns True
+    when linked. A copy would leave a second credential file in the arm directory."""
+    if ctx.codex_auth != "link":
+        return False
+    if not ctx.codex_auth_file.is_file():
+        raise BuildError(f"--codex-auth link but {ctx.codex_auth_file} does not exist", 2)
+    link = ctx.codex_home / "auth.json"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(ctx.codex_auth_file.resolve())
+    return True
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--arm", required=True, choices=["workspace", "loome"])
+    ap.add_argument("--task", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--workspace-src", default=os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
+    ap.add_argument("--loome-src", default=str(BENCH.parent.parent))
+    ap.add_argument("--code-root", default=None, help="parent of the business repos (default: parent of the workspace)")
+    ap.add_argument("--auth", choices=["isolated", "passthrough"], default="isolated",
+                    help="isolated: CLAUDE_CONFIG_DIR + fake HOME; passthrough: only HOME is faked")
+    ap.add_argument("--secrets-env", default=DEFAULT_SECRETS,
+                    help="dotenv file holding CLAUDE_CODE_OAUTH_TOKEN (checked for presence only; "
+                         "the runner injects it at run time and it is never written to the arm)")
+    ap.add_argument("--proxy", default=DEFAULT_PROXY, help="HTTP(S) proxy put in the arm's env.json")
+    ap.add_argument("--no-proxy", action="store_true", help="do not set a proxy in env.json")
+    ap.add_argument("--codex-auth", choices=["link", "none"], default=None,
+                    help="link: symlink the bench Codex auth.json into the arm's codex-home; none: leave it "
+                         "out (default: link when the file exists)")
+    ap.add_argument("--codex-auth-file", default=str(DEFAULT_CODEX_AUTH),
+                    help="Codex auth.json to link (presence only; the file is never read)")
+    a = ap.parse_args(argv)
+    try:
+        task = tomllib.loads((Path(a.task) / "task.toml").read_text())
+    except (OSError, ValueError) as e:
+        print(f"cannot read task.toml: {e}", file=sys.stderr)
+        return 2
+    ctx = Ctx(a, task)
+    try:
+        ctx.cfg = tomllib.loads((HERE / f"{a.arm}.toml").read_text())
+        setup_dirs(ctx)
+        codex_linked = link_codex_auth(ctx)
+        with open(ctx.out / "build.log", "w") as log:
+            run_steps(ctx, ctx.cfg["steps"], log)
+        exclude_harness_output(ctx)
+        commit, dirty = harness_commit(ctx)
+        fp = {"arm": a.arm, "harness_commit": commit, "harness_dirty": dirty,
+              "install_fingerprint": ctx.captured.get("install_fingerprint"),
+              "auth": a.auth, "auth_source": "oauth-token" if read_secret(ctx.secrets_env) else "cli-login",
+              "codex_auth": "link" if codex_linked else "none",
+              "proxy": bool(ctx.proxy), "host_files": host_files(ctx)}
+        (ctx.out / "fingerprint.json").write_text(json.dumps(fp, indent=2) + "\n")
+        env = ctx.step_env()
+        env.pop("TMPDIR", None)
+        env.pop("LANG", None)
+        if ctx.proxy:
+            env.update({"HTTPS_PROXY": ctx.proxy, "HTTP_PROXY": ctx.proxy, "https_proxy": ctx.proxy,
+                        "http_proxy": ctx.proxy, "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1"})
+        has_token = bool(read_secret(ctx.secrets_env))
+        if not has_token:
+            print(f"warning: no {TOKEN_NAME} in {ctx.secrets_env}; the runner will rely on a CLI login", file=sys.stderr)
+        claude = shutil.which("claude")
+        (ctx.out / "env.json").write_text(json.dumps({
+            "cwd": str(ctx.cwd), "env": env, "arm": a.arm, "auth": a.auth, "task_id": task.get("id"),
+            "auth_source": "oauth-token" if has_token else "cli-login", "secrets_env": str(ctx.secrets_env),
+            "claude_dir": str(ctx.claude_dir), "claude_bin": os.path.realpath(claude) if claude else None,
+            "out": str(ctx.out)}, indent=2) + "\n")
+    except BuildError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+    print(f"built {a.arm} arm at {ctx.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

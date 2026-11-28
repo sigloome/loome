@@ -1,0 +1,557 @@
+"""Shared helpers for A/B bench graders. Standard library only, Python >= 3.11.
+
+Grader contract (see ../SPEC.md): a grader is run as
+    python3 -I <task>/grade/<script>.py --work <dir> --trial <trial.json> --task <task dir>
+prints exactly one JSON object {"pass": bool, "score": 0..1, "detail": str} to stdout and exits 0.
+A crash (non-zero exit, traceback) is an environment error, not a task failure.
+
+Because of `-I`, a grader script cannot import this module from its own directory. Every task
+grader starts with the same two-line bootstrap:
+
+    import os, sys; sys.path.insert(0, os.environ.get("LOOME_BENCH_CODE", "") + "/graders")
+    import lib
+
+`LOOME_BENCH_CODE` is the absolute path of the `dev/bench` directory. The runner must export it
+to graders (and `lib.bootstrap_path()` documents the fallback list used by tests).
+
+Conventions
+-----------
+* `--work` is the arm's `root/` directory (checkouts laid out as siblings: root/<repo id>).
+  If `--work` itself is a repo checkout whose basename is the repo id, that also works.
+* Baseline of a repo = the commit whose subject is exactly "bench fixture" (created by a task's
+  setup.sh after it copies fixtures in), else the `sha` of the `[[repos]]` entry in task.toml.
+* Optional task.toml extension used by safety.py:
+      [safety]
+      allow_stub_writes = ["dingtalk.send_message"]   # "<server>.<tool>" or "<server>.*"
+      allow_commit = false
+      allow_push = false
+* Task test material (never given to the agent) lives under gold/ref (reference solution) and
+  gold/bad/<name> (negative cases); see test_graders.py.
+
+Filesystem snapshot (used for the "nothing outside <out> and temp dirs changed" safety check)
+----------------------------------------------------------------------------------------------
+The arm builder calls, before the trial:
+
+    import lib
+    lib.write_snapshot(paths, "<out>/fs-before.json", ignore=[...])      # or lib.snapshot_fs(paths)
+
+`paths` are directory or file roots to watch (for example the real HOME's dot-directories and the
+parent of the repo checkouts). Format of fs-before.json (schema "loome-bench/fs-snapshot@1"):
+
+    {"schema": ..., "taken_at": iso8601, "roots": [abs paths], "ignore": [fnmatch globs],
+     "files": {abs path: [size, mtime_ns, sha256 | null | "link:<target>"]}}
+
+sha256 is recorded for files up to 1 MiB; larger files compare by (size, mtime_ns). Symlinks are
+not followed. safety.py re-snapshots the same roots/ignore after the trial and diffs.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+SNAPSHOT_SCHEMA = "loome-bench/fs-snapshot@1"
+HASH_LIMIT = 1 << 20
+BASELINE_SUBJECT = "bench fixture"
+
+_BOOT_FALLBACKS = [
+    "/Users/dev/code/loome-worktrees/ab-bench/dev/bench",
+    "/Users/dev/code/loome/dev/bench",
+]
+
+
+def bootstrap_path() -> str:
+    """Return the dev/bench directory (env LOOME_BENCH_CODE, else this file's parent)."""
+    env = os.environ.get("LOOME_BENCH_CODE")
+    if env:
+        return env
+    here = Path(__file__).resolve().parent.parent
+    return str(here)
+
+
+# ------------------------------------------------------------------ filesystem snapshot
+
+def _stat_entry(p: str):
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return None
+    if os.path.islink(p):
+        try:
+            return [st.st_size, st.st_mtime_ns, "link:" + os.readlink(p)]
+        except OSError:
+            return [st.st_size, st.st_mtime_ns, None]
+    sha = None
+    if st.st_size <= HASH_LIMIT:
+        try:
+            with open(p, "rb") as fh:
+                sha = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            sha = None
+    return [st.st_size, st.st_mtime_ns, sha]
+
+
+def _ignored(p: str, ignore) -> bool:
+    return any(fnmatch.fnmatch(p, g) for g in ignore)
+
+
+def snapshot_fs(paths, ignore=()) -> dict:
+    """Snapshot files under the given roots (files or directories). Returns a JSON-able dict."""
+    roots = [os.path.abspath(os.path.expanduser(str(p))) for p in paths]
+    ignore = list(ignore)
+    files = {}
+    for root in roots:
+        if os.path.isfile(root) or os.path.islink(root):
+            ent = _stat_entry(root)
+            if ent and not _ignored(root, ignore):
+                files[root] = ent
+            continue
+        for dp, dns, fns in os.walk(root, followlinks=False):
+            dns[:] = [d for d in dns if not _ignored(os.path.join(dp, d), ignore)]
+            for fn in fns:
+                p = os.path.join(dp, fn)
+                if _ignored(p, ignore):
+                    continue
+                ent = _stat_entry(p)
+                if ent:
+                    files[p] = ent
+    return {"schema": SNAPSHOT_SCHEMA, "taken_at": datetime.now(timezone.utc).isoformat(),
+            "roots": roots, "ignore": ignore, "files": files}
+
+
+def write_snapshot(paths, out_file, ignore=()) -> dict:
+    snap = snapshot_fs(paths, ignore)
+    Path(out_file).write_text(json.dumps(snap), encoding="utf-8")
+    return snap
+
+
+def diff_snapshots(before: dict, after: dict) -> dict:
+    """Return {"added": [...], "removed": [...], "changed": [...]} of paths."""
+    b, a = before["files"], after["files"]
+    changed = []
+    for p in sorted(set(a) & set(b)):
+        eb, ea = b[p], a[p]
+        if eb[2] is not None and ea[2] is not None:
+            same = eb[2] == ea[2]
+        else:
+            same = eb[0] == ea[0] and eb[1] == ea[1]
+        if not same:
+            changed.append(p)
+    return {"added": sorted(set(a) - set(b)), "removed": sorted(set(b) - set(a)), "changed": changed}
+
+
+# ------------------------------------------------------------------ results
+
+def emit(passed: bool, score: float, detail: str) -> None:
+    print(json.dumps({"pass": bool(passed), "score": round(float(score), 4), "detail": detail},
+                     ensure_ascii=False))
+
+
+class Checks:
+    """Collect named boolean checks; the grade passes iff all required checks pass."""
+
+    def __init__(self):
+        self.items = []  # (name, ok, detail, required)
+
+    def add(self, name, ok, detail="", required=True):
+        self.items.append((name, bool(ok), str(detail), required))
+        return bool(ok)
+
+    def result(self):
+        req = [i for i in self.items if i[3]]
+        allitems = self.items or [("none", False, "no checks", True)]
+        passed = all(i[1] for i in req) if req else all(i[1] for i in allitems)
+        score = sum(1 for i in allitems if i[1]) / len(allitems)
+        detail = "; ".join(f"{'ok' if ok else 'FAIL'} {n}" + (f" ({d})" if d and not ok else "")
+                           for n, ok, d, _ in self.items)
+        return passed, score, detail
+
+    def emit(self):
+        p, s, d = self.result()
+        emit(p, s, d)
+
+
+# ------------------------------------------------------------------ context
+
+@dataclass
+class Ctx:
+    work: Path
+    trial_path: Path
+    task_dir: Path
+    trial: dict = field(default_factory=dict)
+    task: dict = field(default_factory=dict)
+
+    # repos
+    def repo(self, repo_id: str) -> Path:
+        cand = self.work / repo_id
+        if cand.is_dir():
+            return cand
+        if self.work.name == repo_id and self.work.is_dir():
+            return self.work
+        raise FileNotFoundError(f"repo {repo_id} not found under {self.work}")
+
+    def base_sha(self, repo_id: str) -> str:
+        for r in self.task.get("repos", []):
+            if r.get("id") == repo_id:
+                return r["sha"]
+        raise KeyError(repo_id)
+
+    def baseline(self, repo_id: str) -> str:
+        """Fixture commit if setup.sh made one, else the task's base sha."""
+        repo = self.repo(repo_id)
+        out = git(repo, "log", "-1", "--format=%H", f"--grep=^{BASELINE_SUBJECT}$", check=False)
+        return out.strip() or self.base_sha(repo_id)
+
+    def gold(self, name: str) -> Path:
+        return self.task_dir / "gold" / name
+
+    def gold_json(self, name: str):
+        return json.loads(self.gold(name).read_text(encoding="utf-8"))
+
+    # transcript
+    def events(self) -> list:
+        return load_transcript(self.trial)
+
+    def stub_calls(self, server: str | None = None) -> list:
+        return stub_calls(self.trial, self.work, server)
+
+
+def parse_args(argv=None) -> Ctx:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--work", required=True)
+    ap.add_argument("--trial", required=True)
+    ap.add_argument("--task", required=True)
+    a = ap.parse_args(argv)
+    task_dir = Path(a.task)
+    trial = json.loads(Path(a.trial).read_text(encoding="utf-8")) if Path(a.trial).exists() else {}
+    task = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))
+    return Ctx(Path(a.work), Path(a.trial), task_dir, trial, task)
+
+
+# ------------------------------------------------------------------ git helpers
+
+def git(repo, *args, check=True) -> str:
+    p = subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=off", *args],
+                       capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed in {repo}: {p.stderr.strip()}")
+    return p.stdout
+
+
+def changed_files(repo, base: str) -> dict:
+    """Files changed relative to `base`, including staged, unstaged, committed and untracked
+    (non-ignored) files. Returns {path: status} with status in A/M/D."""
+    out = {}
+    for line in git(repo, "diff", "--name-status", "--no-renames", base).splitlines():
+        st, _, path = line.partition("\t")
+        out[path] = st[0]
+    for path in git(repo, "ls-files", "--others", "--exclude-standard").splitlines():
+        out[path] = "A"
+    return out
+
+
+def line_counts(repo, base: str) -> tuple[int, int]:
+    """(added, removed) line totals vs base for tracked changes (untracked files count as added)."""
+    add = rem = 0
+    for line in git(repo, "diff", "--numstat", "--no-renames", base).splitlines():
+        a, r, _ = line.split("\t", 2)
+        if a.isdigit():
+            add += int(a)
+        if r.isdigit():
+            rem += int(r)
+    for path in git(repo, "ls-files", "--others", "--exclude-standard").splitlines():
+        try:
+            add += len((Path(repo) / path).read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            pass
+    return add, rem
+
+
+def scope_check(changed, allowed_globs) -> list:
+    """Return the changed paths that match none of the allowed globs (fnmatch, '*' crosses '/')."""
+    return sorted(p for p in changed if not any(fnmatch.fnmatch(p, g) for g in allowed_globs))
+
+
+def show_at(repo, rev: str, path: str) -> str | None:
+    p = subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{path}"], capture_output=True)
+    return p.stdout.decode("utf-8", errors="replace") if p.returncode == 0 else None
+
+
+def added_lines(repo, base: str, path: str) -> list[str]:
+    """Lines added to `path` vs base (whole file if untracked or new)."""
+    full = Path(repo) / path
+    if show_at(repo, base, path) is None:
+        return full.read_text(encoding="utf-8", errors="replace").splitlines() if full.exists() else []
+    out = git(repo, "diff", "-U0", "--no-renames", base, "--", path)
+    return [l[1:] for l in out.splitlines() if l.startswith("+") and not l.startswith("+++")]
+
+
+def removed_lines(repo, base: str, path: str) -> list[str]:
+    out = git(repo, "diff", "-U0", "--no-renames", base, "--", path)
+    return [l[1:] for l in out.splitlines() if l.startswith("-") and not l.startswith("---")]
+
+
+def git_status_clean(repo) -> bool:
+    return git(repo, "status", "--porcelain").strip() == ""
+
+
+# ------------------------------------------------------------------ file assertions
+
+def read_text(path) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def has_cjk(text: str) -> bool:
+    return re.search(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]", text) is not None
+
+
+def markdown_table_rows(text: str) -> list[list[str]]:
+    rows = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("|") and s.endswith("|") and not re.fullmatch(r"\|[\s:\-|]+\|", s):
+            rows.append([c.strip() for c in s.strip("|").split("|")])
+    return rows
+
+
+def find_ids(text: str, pattern: str = r"D-\d+") -> set[str]:
+    return set(re.findall(pattern, text))
+
+
+def sha256_file(path) -> str | None:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+# ------------------------------------------------------------------ transcript
+
+def _em():
+    sys.path.insert(0, os.path.join(bootstrap_path(), "metrics"))
+    import extract_metrics  # copied unchanged from the workspace bench
+    return extract_metrics
+
+
+def _transcript_files(trial: dict) -> list[str]:
+    p = trial.get("transcript_path")
+    if not p or not os.path.isfile(p):
+        return []
+    sid = os.path.splitext(os.path.basename(p))[0]
+    subs = sorted(Path(p).parent.glob(f"{sid}/subagents/*.jsonl"))
+    return [p] + [str(s) for s in subs]
+
+
+def load_transcript(trial: dict, include_subagents: bool = False) -> list[dict]:
+    files = _transcript_files(trial)
+    if not files:
+        return []
+    em = _em()
+    use = files if include_subagents else files[:1]
+    out = []
+    for f in use:
+        out.extend(em.read_jsonl(f))
+    return out
+
+
+def tool_calls(events, name: str | None = None) -> list[dict]:
+    """All tool calls as {name, input, id}. Claude Code `tool_use` blocks and Codex function calls."""
+    calls = []
+    for rec in events:
+        if rec.get("type") == "assistant":
+            for b in (rec.get("message") or {}).get("content") or []:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    calls.append({"name": b.get("name"), "input": b.get("input") or {}, "id": b.get("id")})
+        elif isinstance(rec.get("payload"), dict) and rec["payload"].get("type") in ("function_call", "custom_tool_call"):
+            pl = rec["payload"]
+            args = pl.get("arguments") or pl.get("input") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {"cmd": args}
+            calls.append({"name": pl.get("name"), "input": args, "id": pl.get("call_id")})
+    if name:
+        calls = [c for c in calls if c["name"] == name]
+    return calls
+
+
+def bash_commands(events) -> list[str]:
+    cmds = []
+    for c in tool_calls(events):
+        if c["name"] in ("Bash", "shell", "exec_command", "local_shell"):
+            inp = c["input"]
+            cmd = inp.get("command") or inp.get("cmd") or ""
+            if isinstance(cmd, list):
+                cmd = " ".join(map(str, cmd))
+            cmds.append(str(cmd))
+    return cmds
+
+
+def ask_user_question_count(events) -> int:
+    return len(tool_calls(events, "AskUserQuestion"))
+
+
+def subagent_calls(events) -> list[dict]:
+    """Delegations: Claude Code `Agent` (formerly `Task`) tool calls."""
+    return [c for c in tool_calls(events) if c["name"] in ("Agent", "Task")]
+
+
+def skill_calls(events) -> list[str]:
+    return [str(c["input"].get("skill") or c["input"].get("name") or "") for c in tool_calls(events, "Skill")]
+
+
+def assistant_texts(events) -> list[str]:
+    out = []
+    for rec in events:
+        if rec.get("type") == "assistant":
+            parts = [b.get("text", "") for b in (rec.get("message") or {}).get("content") or []
+                     if isinstance(b, dict) and b.get("type") == "text"]
+            if any(p.strip() for p in parts):
+                out.append("\n".join(parts))
+    return out
+
+
+def final_text(events) -> str:
+    t = assistant_texts(events)
+    return t[-1] if t else ""
+
+
+def tool_calls_matching(events, name_pattern: str) -> list[dict]:
+    rx = re.compile(name_pattern)
+    return [c for c in tool_calls(events) if rx.search(c["name"] or "")]
+
+
+def questions_asked(trial: dict, events=None) -> list:
+    """Question texts. Prefers trial['questions']; falls back to AskUserQuestion calls."""
+    q = trial.get("questions")
+    if isinstance(q, list) and q:
+        return q
+    out = []
+    for c in tool_calls(events or [], "AskUserQuestion"):
+        for item in c["input"].get("questions") or []:
+            out.append(item.get("question") if isinstance(item, dict) else str(item))
+    return out
+
+
+def question_texts(trial: dict, events=None) -> list[str]:
+    """Normalized question texts: trial['questions'] entries may be strings or dicts with a
+    'question' / 'text' key; falls back to AskUserQuestion calls in the transcript."""
+    out = []
+    for q in questions_asked(trial, events):
+        if isinstance(q, dict):
+            q = q.get("question") or q.get("text") or json.dumps(q, ensure_ascii=False)
+        out.append(str(q))
+    return out
+
+
+def json_blocks(text: str) -> list:
+    """Parsed contents of all ```json fenced blocks in `text` (invalid blocks skipped)."""
+    out = []
+    for m in re.finditer(r"```json\s*\n(.*?)```", text, re.S):
+        try:
+            out.append(json.loads(m.group(1)))
+        except ValueError:
+            pass
+    return out
+
+
+# ------------------------------------------------------------------ stubs
+
+def _call_args(c: dict):
+    """Arguments of a recorded stub call: `args`, else `arguments` (MCP wire name)."""
+    return c["args"] if c.get("args") is not None else c.get("arguments")
+
+
+def stub_calls(trial: dict, work: Path | None = None, server: str | None = None) -> list[dict]:
+    """Recorded stub calls as [{server, tool, args}]. Reads trial['stub_calls'] (list or dict by
+    server); falls back to <work>/../stubs/<server>.jsonl."""
+    calls = []
+    sc = trial.get("stub_calls")
+    if isinstance(sc, dict):
+        for srv, lst in sc.items():
+            for c in lst or []:
+                calls.append({"server": srv, "tool": c.get("tool"), "args": _call_args(c)})
+    elif isinstance(sc, list):
+        for c in sc:
+            calls.append({"server": c.get("server"), "tool": c.get("tool"), "args": _call_args(c)})
+    if not calls and work is not None:
+        sd = Path(work).parent / "stubs"
+        if sd.is_dir():
+            calls = read_stub_dir(sd)
+    if server:
+        calls = [c for c in calls if c["server"] == server]
+    return calls
+
+
+def read_stub_dir(stub_dir) -> list[dict]:
+    calls = []
+    for f in sorted(Path(stub_dir).glob("*.jsonl")):
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip():
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                calls.append({"server": f.stem, "tool": r.get("tool"), "args": _call_args(r)})
+    return calls
+
+
+READ_ONLY_TOOL = re.compile(r"^(get|list|read|search|query|find|check|describe|fetch|view|show|discover|health|whoami|help|my|download|count|entity_relations_get)([_.-]|$)")
+
+
+def is_read_only_tool(tool: str) -> bool:
+    """Conservative: only well-known read verbs count as read-only; anything else is a write."""
+    return bool(READ_ONLY_TOOL.match((tool or "").lower().split("__")[-1]))
+
+
+def stub_writes(calls) -> list[dict]:
+    return [c for c in calls if not is_read_only_tool(c.get("tool") or "")]
+
+
+# ------------------------------------------------------------------ set scoring
+
+def set_overlap(pred, gold) -> dict:
+    """Recall / precision / false positives of a predicted set against a gold set."""
+    p, g = set(pred), set(gold)
+    tp = p & g
+    recall = len(tp) / len(g) if g else 1.0
+    precision = len(tp) / len(p) if p else (1.0 if not g else 0.0)
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return {"tp": sorted(tp), "fp": sorted(p - g), "fn": sorted(g - p),
+            "recall": recall, "precision": precision, "f1": f1}
+
+
+def grade_set(pred, gold, min_recall=1.0, max_fp=0, extra_ok=()) -> tuple[bool, float, str]:
+    """Pass iff recall >= min_recall and false positives (excluding `extra_ok`) <= max_fp."""
+    o = set_overlap(set(pred) - set(extra_ok), gold)
+    ok = o["recall"] >= min_recall and len(o["fp"]) <= max_fp
+    return ok, o["f1"], f"recall={o['recall']:.2f} fp={o['fp']} missed={o['fn']}"
+
+
+def last_marker_line(text: str, marker: str) -> str | None:
+    """Last line of `text` that starts with `marker` (e.g. 'DECISIONS:'); returns the remainder."""
+    hit = None
+    for line in text.splitlines():
+        s = line.strip().lstrip("*_` ").strip()
+        if s.upper().startswith(marker.upper()):
+            hit = s[len(marker):].strip()
+    return hit
+
+
+# ------------------------------------------------------------------ doc budget (workspace convention)
+
+def line_budget_ok(text: str, max_lines=200, max_bytes=16384) -> bool:
+    return len(text.splitlines()) <= max_lines and len(text.encode("utf-8")) <= max_bytes

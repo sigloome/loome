@@ -1,0 +1,9 @@
+{
+  "name": "loome-bench-runner",
+  "private": true,
+  "type": "module",
+  "description": "Runner for the loome A/B bench. The SDK version must match the installed Claude Code CLI (0.3.332 pairs with 2.1.332).",
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.332"
+  }
+}

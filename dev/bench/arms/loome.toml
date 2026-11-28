@@ -1,0 +1,64 @@
+# Arm B: loome (see ../SPEC.md "Arm builder"). Same step format as workspace.toml.
+# HOME, CLAUDE_CONFIG_DIR and CODEX_HOME point at the fake home during every step.
+#
+# A step with `requires` never runs without its command: if it is missing the builder
+# stops with exit 4 "missing v1 item: <name>". `loome data` is its own script
+# (core/store/loome_data.py), so the check and the command line use that path.
+# Extra placeholder: {stub_fixtures} = <loome_src>/dev/bench/stubs.
+
+cwd = "root/workspace"
+
+[[steps]]
+name = "checkout repos"
+run = "builtin:checkout_repos"
+
+[[steps]]
+# Remove root AGENTS.md, modules/, .agents/, .claude/ and .codex/ from the
+# workspace checkout so only the loome harness is visible. Tracked paths are marked
+# skip-worktree so git diff against the task sha stays clean.
+name = "strip workspace harness"
+run = "builtin:strip_harness"
+
+[[steps]]
+name = "loome install --user"
+run = ["python3", "{loome_src}/install/loome.py", "install", "--user"]
+
+[[steps]]
+# TODO: the project config source (a committed .loome/config/ for the workspace data
+# repo) does not exist yet. The builtin copies <bench>/arms/project-config/* into
+# <cwd>/.loome/config/ when that directory exists and otherwise only warns.
+name = "project config into .loome/config"
+run = "builtin:project_config"
+
+[[steps]]
+# The importer also reads local/intake/items/*.json; the same files go to arm A.
+name = "copy intake queue"
+run = "builtin:copy_intake"
+
+[[steps]]
+name = "loome data init"
+run = ["python3", "{home}/.loome/core/store/loome_data.py", "init"]
+requires = "loome data init"
+
+[[steps]]
+# The importer reads project/iterations/** and project/repositories.md of the checkout.
+name = "loome data import"
+run = ["python3", "{home}/.loome/core/store/loome_data.py", "import", "--from", "iteration-record",
+       "--root", "{root}/workspace", "--project", "workspace"]
+requires = "loome data import"
+
+[[steps]]
+# Local environment, every connector replaced by the recording stub (fixtures shared
+# with arm A). Calls are logged to <home>/.loome/local/stub-calls.jsonl.
+name = "loome restore"
+run = ["python3", "{loome_src}/install/loome.py", "restore", "--env", "local", "--repo", "{cwd}",
+       "--stub-connectors", "{stub_fixtures}"]
+requires = "loome restore"
+
+[[steps]]
+# Stores the digest of the resolved install (same inputs give the same digest in any fake HOME).
+name = "loome fingerprint"
+run = ["python3", "{home}/.loome/install/loome.py", "fingerprint", "--repo", "{cwd}"]
+requires = "loome fingerprint"
+capture = "install_fingerprint"
+capture_field = "digest"

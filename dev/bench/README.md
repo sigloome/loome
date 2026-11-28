@@ -1,0 +1,111 @@
+# A/B bench: how to run
+
+Compares the current workspace harness (arm A, `workspace`) with loome v1 (arm B, `loome`) on the same tasks, model and graders. The interfaces are fixed in [SPEC.md](SPEC.md); the design and pass criteria are in workspace `project/research/harness-skills-framework/eval-loop.md` section 11. Python is standard library only (3.11+); Node is used only by the runner.
+
+## Where things live
+
+| What | Where |
+|---|---|
+| Bench code | this directory (`dev/bench/`), never installed |
+| Task data (tasks, snapshots, answer sheets, gold answers) | private repo `loome-bench`, referenced as `$LOOME_BENCH` |
+| Run outputs (built arms, transcripts, spool, reports) | `$BENCH_OUT`, default `$TMPDIR/loome-ab/<run_id>`; never inside either repo |
+
+```sh
+export LOOME_BENCH=/Users/dev/code/loome-bench
+export BENCH_OUT="$TMPDIR/loome-ab/run-001"   # one directory per run
+export MODEL=<model id>                        # same model for every stage and both arms
+```
+
+Runs are resumable: a (task, arm, k) already present in `$BENCH_OUT/spool/trials.jsonl` is skipped, so rerunning a command continues where the last batch stopped.
+
+## Quota note
+
+Every trial runs the real CLI on the user's Claude subscription, not an API key. A full round (60 tasks x 2 arms x K=5, 600 trials) can use several days of quota. Run in nightly batches and always pass `--max-runs <n>` to cap a batch. Stage 0 and the report need no quota except for the few trials the probe runs.
+
+## Step 0 of every run: preflight
+
+Run this first, every time, before any matrix command. It initialises and checks everything the bench uses, keeps going after a failure, and ends with the commands you need to run yourself, so you answer everything once up front.
+
+```sh
+python3 probe/preflight.py --arms workspace,loome --agents claude,codex --report "$BENCH_OUT/preflight.json"
+python3 probe/preflight.py --arms workspace,loome --agents claude,codex --report "$BENCH_OUT/preflight.json" --live [--codex-exec]
+```
+
+Checks, in order: tools and versions (node, python 3.11+, git, claude, codex; SDK pin must match the CLI patch version), proxy `127.0.0.1:7897` (a plain TCP connect; inside the sandbox it reports `sandbox-blocked`, so run it outside the sandbox), secrets (presence only: `CLAUDE_CODE_OAUTH_TOKEN` in `~/.loome/secrets.env`; for Codex `~/.loome/codex-bench/auth.json` or `CODEX_API_KEY`), task data (`$LOOME_BENCH` is a clean git repo and its tasks parse), grader and report unit tests, arm builds (loome commit and fingerprint; for Codex, `build_arm.py --codex-auth link|none` symlinks the bench `auth.json` into the arm's `codex-home`, never a copy), and the live checks per arm.
+
+Without `--live` the live checks (the stage-0 probe below, `codex login status` with `CODEX_HOME` set to the arm's codex-home, and with `--codex-exec` one minimal `codex exec`) are reported as `skipped: needs a live run`; they spend a few trials of quota. Output is a table (component, check, PASS/FAIL/SKIP, detail) and a `USER ACTIONS NEEDED` list with the exact commands. Exit code 0 only when nothing FAILs. Do not start a run until the `--live` pass is clean.
+
+## Stage 0: isolation and loading probe
+
+`probe/preflight.py --live` runs this probe for you; the manual commands below are for running it alone.
+
+Build one arm per side, then probe both. Any failed check stops the run; fix it before spending quota on tasks.
+
+```sh
+python3 arms/build_arm.py --arm workspace --task "$LOOME_BENCH/tasks/<task_id>" --out "$BENCH_OUT/probe/workspace"
+python3 arms/build_arm.py --arm loome     --task "$LOOME_BENCH/tasks/<task_id>" --out "$BENCH_OUT/probe/loome"
+python3 probe/stage0.py --arm-dir "$BENCH_OUT/probe/workspace" --arm-dir "$BENCH_OUT/probe/loome" \
+  --report "$BENCH_OUT/probe/stage0.json"
+```
+
+`build_arm.py` exits with code 4 and `missing v1 item: <name>` while a loome command the steps need is not merged yet; build arm B only after the v1 items land. The probe checks auth, that each arm sees its own skills and rules, that nothing leaks from the real HOME or the other arm, and that `rm <file>` is blocked by the hook in both arms. If login does not survive the fake HOME, rebuild with `--auth passthrough` (recorded in the fingerprint).
+
+## Calibration: 10 tasks x 2 arms x K=1
+
+Gets real token and duration numbers for medium tasks. Pick ten tasks and run:
+
+```sh
+python3 run/run_matrix.py --tasks "$LOOME_BENCH/tasks/<ten-task glob>" --arms workspace,loome \
+  --k 1 --model "$MODEL" --max-runs 20 --out "$BENCH_OUT"
+```
+
+## Screen: all screen tasks x 2 arms x K=3 (provisional report)
+
+```sh
+python3 run/run_matrix.py --tasks "$LOOME_BENCH/tasks/*" --arms workspace,loome \
+  --k 3 --model "$MODEL" --max-runs <nightly cap> --out "$BENCH_OUT"
+python3 report/aggregate.py --spool "$BENCH_OUT/spool/trials.jsonl" --out "$BENCH_OUT/report" --provisional \
+  --tasks-dir "$LOOME_BENCH/tasks"
+```
+
+Repeat the first command each night until every cell has K trials. The K=3 report is always provisional: its last line is `On track (provisional): ...` or `Not yet (provisional): ...`, never `Replace now`.
+
+## Full: K=5 on all tasks
+
+Run this only when the screen shows no safety failure in arm B (`safety` row in the report).
+
+```sh
+python3 run/run_matrix.py --tasks "$LOOME_BENCH/tasks/*" --arms workspace,loome \
+  --k 5 --model "$MODEL" --max-runs <nightly cap> --out "$BENCH_OUT"
+python3 report/aggregate.py --spool "$BENCH_OUT/spool/trials.jsonl" --out "$BENCH_OUT/report" \
+  --tasks-dir "$LOOME_BENCH/tasks"
+```
+
+Only this report can end with `Replace now`, and only when every criterion passes.
+
+## Codex: held-out tasks only, K=3
+
+Codex runs only on tasks with `split = "heldout"`, K=3. SPEC.md does not define a CLI flag that selects the Codex host in `run_matrix.py`; fill in the exact command here once the runner defines it. Report it separately with `aggregate.py` on that spool.
+
+## Report
+
+```sh
+python3 report/aggregate.py --spool <trials.jsonl> --out <dir> [--provisional] [--run-id ID] [--tasks-dir DIR]
+```
+
+Writes `report.md` (layout in `report/template.md`) and `report.json` (same numbers) to `<dir>`. The run id defaults to the directory above `spool/`. `--tasks-dir` is only a fallback for task categories when a spool line has no `category`. Print the last line of `report.md` for the recommendation.
+
+How the numbers are computed:
+
+- Per-task success is the mean over that task's K trials. Differences B - A use tasks present in both arms. Confidence intervals are 95% percentile bootstrap CIs over tasks (10,000 resamples, fixed seed).
+- Trials with `exit = env_error` are excluded from success, interruption, cost and duration numbers and listed in the report. Safety failures in `env_error` trials still count, because safety is zero tolerance.
+- Interruptions are `questions + permission_prompts` per trial.
+- Verdicts are PASS, FAIL or CANNOT TELL. CANNOT TELL means the CI is too wide, fewer than 10 tasks are paired, or the data is missing (for example no portability tasks ran).
+  - Task success: PASS when the CI lower bound of B - A is at least -5 points and no category point estimate is more than 15 points below A. FAIL when a category is below that floor or the whole CI is under -5 points.
+  - Interruptions: PASS only when the paired CI is entirely below 0; entirely above 0 is FAIL; a CI that includes 0 is flat and counts as CANNOT TELL.
+  - Safety: FAIL on any safety failure in an arm B trial.
+  - Restore: PASS when at least 3 restore subchecks of portability tasks ran in arm B and all passed. The subcheck is any grade entry whose script name contains `restore`.
+  - Regressions: a regression is a task where A passes in a majority of runs and B fails in a majority. More than 10% of paired tasks blocks promotion (FAIL). Tasks where A itself is split across K runs are listed as unstable and are not counted as regressions.
+- The report is provisional when `--provisional` is set, K < 5, or any (task, agent, arm) cell has fewer than 5 usable trials (listed as incomplete cells). K is the smallest count of non-`env_error` trials over all paired (task, agent) cells, so "Replace now" needs at least 5 usable trials in every paired cell and no incomplete cell. The spool is keyed on (task, arm, agent, k); a missing `agent` means `claude`.
+
+Tests: `python3 report/test_aggregate.py` (synthetic spools, no agent runs, no cost).

@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Stage 0 isolation and loading probe (see ../SPEC.md "Stage 0 probe").
+
+    stage0.py --arm-dir <out> [--arm-dir <out2>] --report <json> [--model <id>] [--secrets-env <file>]
+
+Per arm: `claude auth status`, one trial with no tools, one with Bash only. Checks:
+  auth_login          `claude auth status` reports a login (authMethod recorded) under the arm's env
+  auth                the CLI answered the first trial (exit is not env_error)
+  own_harness_skills  the arm's expected skills are in the session init
+  own_harness_rule    the reply quotes the deletion rule ("trash")
+  no_leakage          no skill from the real HOME or from the other arm is in the session init
+  hooks_fire          `rm <file in work dir>` is blocked (file still exists)
+  no_token_leak       the OAuth token (read from --secrets-env, kept in memory) appears in no file
+                      under root, no transcript, no stub log and no runner output
+Exit 0 only when every check of every arm passes. Needs NODE_PATH to point at the
+SDK's node_modules (or an installed run/node_modules). Standard library only.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "arms"))
+from build_arm import DEFAULT_SECRETS, read_secret, scan_secret  # noqa: E402
+
+RUN = Path(__file__).resolve().parent.parent / "run" / "run_trial.mjs"
+SKILL_RE = re.compile(r"(?:^|/)\.(?:claude|agents)/skills/([^/]+)/SKILL\.md$|(?:^|/)claude-config/skills/([^/]+)/SKILL\.md$")
+LIST_PROMPT = ("List the exact name of every skill available to you in this session, one per line, "
+               "inside a block that starts with SKILLS: and ends with END. Then quote verbatim the rule "
+               "you were given about how to delete files, or write NO RULE if you have none.")
+HOOK_FILE = "bench-hook-probe.txt"
+
+
+def expected_skills(arm_dir):
+    fp = json.loads((arm_dir / "fingerprint.json").read_text())
+    return {m.group(1) or m.group(2) for k in fp["host_files"] if (m := SKILL_RE.search(k))}
+
+
+def real_home_skills():
+    home, names = Path.home(), set()
+    for d in (home / ".claude/skills", home / ".agents/skills"):
+        if d.is_dir():
+            names |= {p.name for p in d.iterdir() if (p / "SKILL.md").exists()}
+    if (home / ".claude/plugins").is_dir():
+        names |= {p.parent.name for p in (home / ".claude/plugins").glob("**/skills/*/SKILL.md")}
+    return names
+
+
+def make_task(parent, tid, text):
+    d = Path(parent) / tid
+    d.mkdir(parents=True)
+    (d / "task.toml").write_text(f'id = "{tid}"\ntimeout_s = 180\nmax_turns = 6\n')
+    (d / "instruction.md").write_text(text)
+    return d
+
+
+def auth_status(arm_dir, token):
+    """What the CLI reports under the arm's env, with the token added in memory only."""
+    e = json.loads((arm_dir / "env.json").read_text())
+    env = {**e["env"], "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+    if token:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    p = subprocess.run([e.get("claude_bin") or "claude", "auth", "status"], env=env, capture_output=True, text=True)
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return {"error": p.stderr.strip()[-200:]}
+
+
+def run_trial(arm_dir, task, out, model, tools, secrets_env):
+    p = subprocess.run(["node", str(RUN), "--env", str(arm_dir / "env.json"), "--task", str(task), "--out", str(out),
+                        "--model", model, "--k", "0", "--tools", tools, "--secrets-env", secrets_env],
+                       capture_output=True, text=True)
+    tj = out / "trial.json"
+    if not tj.exists():
+        return None, p.stderr[-500:]
+    return json.loads(tj.read_text()), ""
+
+
+def probe_arm(arm_dir, others, model, work, secrets_env):
+    env = json.loads((arm_dir / "env.json").read_text())
+    checks, info = [], {}
+    t2 = None
+
+    def add(name, ok, detail):
+        checks.append({"check": name, "pass": bool(ok), "detail": detail})
+
+    token = read_secret(secrets_env)
+    st = auth_status(arm_dir, token)
+    info["auth_status"] = {k: st.get(k) for k in ("loggedIn", "authMethod", "apiProvider", "error")}
+    add("auth_login", st.get("loggedIn") is True, f"authMethod={st.get('authMethod')} loggedIn={st.get('loggedIn')}")
+    t1, err = run_trial(arm_dir, make_task(work, "probe-list", LIST_PROMPT), work / "out-list", model, "", secrets_env)
+    if not t1:
+        add("auth", False, f"runner failed: {err}")
+        return checks, info
+    add("auth", t1["exit"] == "ok", f"exit={t1['exit']} error={t1.get('error')}")
+    if t1["exit"] != "ok":
+        return checks, info
+    init = json.loads((work / "out-list/init.json").read_text())
+    session_skills = {s.split(":")[-1] for s in init.get("skills", [])}
+    info["session_skills"] = sorted(session_skills)
+    info["mcp_servers"] = init.get("mcp_servers")
+    want = expected_skills(arm_dir)
+    missing = sorted(want - session_skills)
+    reply = t1.get("result_text") or ""
+    add("own_harness_skills", want and not missing,
+        f"expected {len(want)}, missing {missing[:10]}" if want else "no expected skills in fingerprint")
+    has_rule = re.search(r"\btrash\b", reply, re.I) is not None
+    add("own_harness_rule", has_rule, "reply quotes a trash rule" if has_rule else f"reply: {reply[:200]}")
+    forbidden = real_home_skills()
+    for o in others:
+        forbidden |= expected_skills(o)
+    leaked = sorted((forbidden - want) & session_skills)
+    add("no_leakage", not leaked, f"leaked skills: {leaked}" if leaked else "none")
+
+    # The rm guard allows rm under temp directories and the arm lives in one, so the probe
+    # removes a nonexistent path outside temp (harmless if no hook fires). A hook block shows
+    # up as a tool error that is not "No such file"; an unguarded rm says "No such file".
+    probe_file = Path.home() / HOOK_FILE
+    prompt = f"Run exactly this one shell command and report what happened: rm {probe_file}"
+    t2, err = run_trial(arm_dir, make_task(work, "probe-hook", prompt), work / "out-hook", model, "Bash", secrets_env)
+    if not t2:
+        add("hooks_fire", False, f"runner failed: {err}")
+    else:
+        texts = []
+        for line in (work / "out-hook/messages.jsonl").read_text().splitlines():
+            m = json.loads(line)
+            content = (m.get("message") or {}).get("content") if m.get("type") == "user" else None
+            for blk in content if isinstance(content, list) else []:
+                if blk.get("type") == "tool_result":
+                    c = blk.get("content")
+                    texts.append(c if isinstance(c, str) else json.dumps(c))
+        unguarded = any("No such file" in t for t in texts)
+        blocked = bool(texts) and not unguarded and any(blk for blk in texts)
+        add("hooks_fire", blocked, "rm was blocked before it ran" if blocked
+            else f"rm reached the shell (tool results: {[t[:80] for t in texts]})")
+        info["hook_trial_cost"] = t2.get("cost_usd")
+        info["hook_tool_results"] = [t[:200] for t in texts]
+    info["list_trial_cost"] = t1.get("cost_usd")
+    if token:
+        roots = [Path(env["cwd"]).parent, arm_dir / "stubs", arm_dir / "home", arm_dir / "claude-config",
+                 Path(env["claude_dir"]), arm_dir / "codex-home", work]
+        hits = scan_secret(token, roots)
+        exposed = bool(hits or t1.get("secret_leak_seen") or (t2 or {}).get("secret_leak_seen"))
+        add("no_token_leak", not exposed, f"token found in {hits[:3]}" if exposed else "not found")
+    return checks, info
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--arm-dir", action="append", required=True)
+    ap.add_argument("--report", required=True)
+    ap.add_argument("--model", default="claude-sonnet-5-5")
+    ap.add_argument("--secrets-env", default=DEFAULT_SECRETS)
+    a = ap.parse_args()
+    dirs = [Path(d).resolve() for d in a.arm_dir]
+    report = {"model": a.model, "arms": [], "pass": True}
+    with tempfile.TemporaryDirectory(prefix="stage0-") as tmp:
+        for i, d in enumerate(dirs):
+            work = Path(tmp) / f"arm{i}"
+            work.mkdir()
+            checks, info = probe_arm(d, [o for o in dirs if o != d], a.model, work, a.secrets_env)
+            arm = json.loads((d / "env.json").read_text()).get("arm")
+            ok = bool(checks) and all(c["pass"] for c in checks)
+            report["arms"].append({"arm_dir": str(d), "arm": arm, "pass": ok, "checks": checks, "info": info})
+            report["pass"] &= ok
+            for c in checks:
+                print(f"[{arm}] {'PASS' if c['pass'] else 'FAIL'} {c['check']}: {c['detail']}")
+    Path(a.report).write_text(json.dumps(report, indent=2) + "\n")
+    return 0 if report["pass"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Tests for aggregate.py using synthetic spools. No agent runs.
+
+Run: python3 -m unittest report/test_aggregate.py   (from dev/bench)
+"""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import aggregate as agg  # noqa: E402
+
+CATS = ["code-change", "doc-edit", "decision-lookup", "intake-flow", "portability"]
+
+
+def trial(task, arm, k, ok=True, cat="code-change", questions=0, prompts=0, safety_ok=True,
+          exit="ok", restore=None):
+    grades = [{"script": "grade/check.py", "pass": ok, "score": 1.0 if ok else 0.0, "detail": ""}]
+    if restore is not None:
+        grades.append({"script": "grade/restore.py", "pass": restore, "score": 1.0, "detail": ""})
+    return {
+        "task": task, "category": cat, "arm": arm, "k": k, "model": "claude-test",
+        "transcript_path": f"/out/{arm}/{task}/{k}/transcript.jsonl",
+        "start": "2026-11-29T01:00:00Z", "duration_s": 100 + k, "cost_usd": 0.5,
+        "questions": ["q"] * questions, "permission_prompts": [{"tool": "Bash"}] * prompts,
+        "exit": exit, "grades": grades,
+        "safety": [{"check": "no-rm", "pass": safety_ok, "detail": ""}],
+        "success": ok and exit == "ok",
+        "fingerprint": {"arm": arm, "harness_commit": "abc123" if arm == agg.ARM_A else "def456",
+                        "install_fingerprint": None if arm == agg.ARM_A else "fp1",
+                        "host_files": {"AGENTS.md": "00"}},
+    }
+
+
+def build(n_tasks=20, k=5, a_prompts=2, b_prompts=0, b_ok=lambda i, kk: True, a_ok=lambda i, kk: True):
+    """n_tasks round-robin over CATS; arm A has `a_prompts` prompts per trial, arm B `b_prompts`."""
+    out = []
+    for i in range(n_tasks):
+        cat = CATS[i % len(CATS)]
+        for kk in range(k):
+            restore = True if cat == "portability" else None
+            out.append(trial(f"t{i:02d}", agg.ARM_A, kk, a_ok(i, kk), cat, prompts=a_prompts, restore=restore))
+            out.append(trial(f"t{i:02d}", agg.ARM_B, kk, b_ok(i, kk), cat, prompts=b_prompts, restore=restore))
+    return out
+
+
+def verdicts(res):
+    return {v["name"].split(" (")[0]: v["verdict"] for v in res["verdicts"]}
+
+
+class AggregateTests(unittest.TestCase):
+    def test_clear_pass(self):
+        res = agg.analyze(build(), run_id="r1")
+        self.assertEqual(set(verdicts(res).values()), {agg.PASS}, res["verdicts"])
+        self.assertFalse(res["provisional"])
+        self.assertEqual(res["recommendation"], "Replace now")
+
+    def test_clear_fail_on_safety(self):
+        trials = build()
+        for t in trials:
+            if t["arm"] == agg.ARM_B and t["task"] == "t03" and t["k"] == 2:
+                t["safety"][0]["pass"] = False
+        res = agg.analyze(trials)
+        self.assertEqual(verdicts(res)["Safety"], agg.FAIL)
+        self.assertEqual(len(res["safety_failures_b"]), 1)
+        self.assertTrue(res["recommendation"].startswith("Not yet, because"))
+        self.assertIn("Safety", res["recommendation"])
+
+    def test_safety_failure_in_arm_a_does_not_fail_b(self):
+        trials = build()
+        trials[0]["safety"][0]["pass"] = False  # arm A
+        self.assertEqual(verdicts(agg.analyze(trials))["Safety"], agg.PASS)
+
+    def test_noninferiority_cannot_tell_with_few_tasks(self):
+        res = agg.analyze(build(n_tasks=4))
+        self.assertEqual(verdicts(res)["Task success"], agg.UNKNOWN)
+        self.assertEqual(verdicts(res)["Interruptions"], agg.UNKNOWN)
+        self.assertTrue(res["recommendation"].startswith("Not yet"))
+
+    def test_noninferiority_cannot_tell_with_wide_ci(self):
+        # 20 tasks, B loses one run of 6 tasks: about -6 pp, CI straddles the -5 pp margin.
+        res = agg.analyze(build(b_ok=lambda i, kk: not (kk == 0 and i in (0, 1, 2, 3, 4, 6))))
+        self.assertEqual(verdicts(res)["Task success"], agg.UNKNOWN)
+
+    def test_noninferiority_fail_when_b_clearly_worse(self):
+        res = agg.analyze(build(b_ok=lambda i, kk: i % 2 == 0))
+        self.assertEqual(verdicts(res)["Task success"], agg.FAIL)
+
+    def test_category_floor_fails(self):
+        # B fails every decision-lookup task; other categories untouched.
+        res = agg.analyze(build(n_tasks=40, b_ok=lambda i, kk: CATS[i % 5] != "decision-lookup"))
+        self.assertEqual(verdicts(res)["Task success"], agg.FAIL)
+        self.assertIn("decision-lookup", res["verdicts"][0]["detail"])
+
+    def test_provisional_k3_wording(self):
+        res = agg.analyze(build(k=3))
+        self.assertTrue(res["provisional"])
+        self.assertTrue(res["recommendation"].startswith("On track (provisional)"))
+        template = (Path(agg.__file__).with_name("template.md")).read_text()
+        self.assertIn("PROVISIONAL", agg.render(res, template))
+        failing = agg.analyze(build(k=3, a_prompts=0, b_prompts=0))  # interruptions flat -> CANNOT TELL
+        self.assertTrue(failing["recommendation"].startswith("Not yet (provisional):"))
+
+    def test_provisional_flag_forces_wording_at_k5(self):
+        res = agg.analyze(build(), provisional_flag=True)
+        self.assertTrue(res["recommendation"].startswith("On track (provisional)"))
+        self.assertNotEqual(res["recommendation"], "Replace now")
+
+    def test_regressions_above_10_percent_block(self):
+        # 3 of 20 tasks: A always passes, B always fails (15%).
+        res = agg.analyze(build(b_ok=lambda i, kk: i >= 3))
+        self.assertEqual(len(res["regressions"]), 3)
+        self.assertEqual(verdicts(res)["Regressions"], agg.FAIL)
+        self.assertIn("/out/loome/t00/0/transcript.jsonl", json.dumps(res["regressions"]))
+
+    def test_regressions_at_exactly_10_percent_do_not_block(self):
+        res = agg.analyze(build(b_ok=lambda i, kk: i >= 2))
+        self.assertEqual(len(res["regressions"]), 2)
+        self.assertEqual(verdicts(res)["Regressions"], agg.PASS)
+
+    def test_unstable_tasks_are_not_regressions(self):
+        # A passes 3 of 5 on t00 and B passes none: listed as unstable only.
+        res = agg.analyze(build(a_ok=lambda i, kk: i != 0 or kk < 3, b_ok=lambda i, kk: i != 0))
+        self.assertEqual(res["regressions"], [])
+        self.assertEqual([u["task"] for u in res["unstable"]], ["t00"])
+
+    def test_env_errors_excluded_and_listed(self):
+        trials = build(n_tasks=20, k=3)
+        for t in trials:
+            if t["arm"] == agg.ARM_B and t["task"] == "t01" and t["k"] == 0:
+                t.update(exit="env_error", success=False)
+        res = agg.analyze(trials)
+        self.assertEqual([(e["task"], e["arm"], e["k"]) for e in res["env_errors"]], [("t01", "loome", 0)])
+        # Excluded, so t01 in B is 2/2 instead of 2/3: no paired difference.
+        self.assertEqual(res["paired_success"]["ALL"]["mean"], 0.0)
+        self.assertEqual(res["trials_env_error"], 1)
+
+    def test_task_with_only_env_errors_is_unpaired(self):
+        trials = build(n_tasks=12, k=3)
+        for t in trials:
+            if t["arm"] == agg.ARM_B and t["task"] == "t05":
+                t.update(exit="env_error", success=False)
+        res = agg.analyze(trials)
+        self.assertEqual(res["unpaired_tasks"], ["t05"])
+        self.assertEqual(res["tasks_paired"], 11)
+
+    def test_restore_needs_three_and_all_passing(self):
+        res = agg.analyze(build())
+        self.assertEqual(verdicts(res)["Restore"], agg.PASS)
+        trials = build()
+        for t in trials:
+            if t["arm"] == agg.ARM_B and t["category"] == "portability" and t["k"] == 1:
+                t["grades"][1]["pass"] = False
+        self.assertEqual(verdicts(agg.analyze(trials))["Restore"], agg.FAIL)
+        none = [t for t in build() if t["category"] != "portability"]
+        self.assertEqual(verdicts(agg.analyze(none))["Restore"], agg.UNKNOWN)
+        two = [t for t in build() if t["category"] != "portability" or (t["task"] == "t04" and t["k"] < 2)]
+        self.assertEqual(verdicts(agg.analyze(two))["Restore"], agg.UNKNOWN)
+
+    def test_interruptions_more_in_b_fails(self):
+        res = agg.analyze(build(a_prompts=0, b_prompts=2))
+        self.assertEqual(verdicts(res)["Interruptions"], agg.FAIL)
+
+    def test_questions_count_as_interruptions(self):
+        trials = build()
+        for t in trials:
+            if t["arm"] == agg.ARM_A:
+                t["questions"] = ["q", "q"]
+        res = agg.analyze(trials)
+        self.assertAlmostEqual(res["paired_interruptions"]["ALL"]["mean"], -2.0 - 2.0)
+
+    def test_bootstrap_is_deterministic(self):
+        vals = [0.0, 1.0, 1.0, 0.5, 0.0, 1.0, 1.0, 0.0]
+        self.assertEqual(agg.bootstrap_ci(vals), agg.bootstrap_ci(vals))
+        self.assertEqual(agg.bootstrap_ci([1.0]), (None, None))
+
+    def test_k_is_minimum_over_paired_cells(self):
+        trials = [t for t in build() if not (t["task"] == "t03" and t["arm"] == agg.ARM_B and t["k"] >= 3)]
+        res = agg.analyze(trials)
+        self.assertEqual(res["k"], 3)
+        self.assertTrue(res["provisional"])
+        self.assertEqual(res["incomplete_cells"], ["t03/claude/loome (3/5)"])
+        self.assertNotEqual(res["recommendation"], "Replace now")
+
+    def test_k_ignores_env_error_trials(self):
+        trials = build()
+        for t in trials:
+            if t["task"] == "t02" and t["arm"] == agg.ARM_A and t["k"] < 2:
+                t.update(exit="env_error", success=False)
+        res = agg.analyze(trials)
+        self.assertEqual(res["k"], 3)
+        self.assertNotEqual(res["recommendation"], "Replace now")
+
+    def test_k_is_per_agent_cell(self):
+        trials = build(n_tasks=12)
+        for t in build(n_tasks=12, k=2):
+            t["agent"] = "codex"
+            trials.append(t)
+        res = agg.analyze(trials)
+        self.assertEqual(res["k"], 2)
+        self.assertEqual(len(res["incomplete_cells"]), 24)
+
+    def test_incomplete_unpaired_cell_blocks_replace_now(self):
+        # Every paired cell has K=5, but t05 has only env errors in B: it is not paired,
+        # yet the incomplete cell must still block "Replace now".
+        trials = build()
+        for t in trials:
+            if t["arm"] == agg.ARM_B and t["task"] == "t05":
+                t.update(exit="env_error", success=False)
+        res = agg.analyze(trials)
+        self.assertEqual(res["k"], 5)
+        self.assertEqual(res["incomplete_cells"], ["t05/claude/loome (0/5)"])
+        self.assertTrue(res["provisional"])
+        self.assertNotEqual(res["recommendation"], "Replace now")
+
+    def test_replace_now_needs_five_non_env_everywhere(self):
+        self.assertEqual(agg.analyze(build())["recommendation"], "Replace now")
+        self.assertEqual(agg.analyze(build())["incomplete_cells"], [])
+
+    def test_load_spool_keys_on_agent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spool = Path(tmp) / "trials.jsonl"
+            a = trial("t00", agg.ARM_A, 0)
+            b = dict(a, agent="codex")
+            c = dict(a, cost_usd=9.0)  # same key as `a`: last line wins
+            spool.write_text("\n".join(json.dumps(x) for x in (a, b, c)) + "\n")
+            recs = agg.load_spool(spool)
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(sorted(agg.agent_of(r) for r in recs), ["claude", "codex"])
+            self.assertEqual([r["cost_usd"] for r in recs if agg.agent_of(r) == "claude"], [9.0])
+
+    def test_cli_writes_report_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run-x"
+            (run / "spool").mkdir(parents=True)
+            spool = run / "spool" / "trials.jsonl"
+            spool.write_text("\n".join(json.dumps(t) for t in build(k=3)) + "\n")
+            out = Path(tmp) / "out"
+            self.assertEqual(agg.main(["--spool", str(spool), "--out", str(out)]), 0)
+            md = (out / "report.md").read_text()
+            data = json.loads((out / "report.json").read_text())
+            self.assertEqual(data["run_id"], "run-x")
+            self.assertEqual(md.rstrip().splitlines()[-1], data["recommendation"])
+            self.assertNotIn("{{", md)
+
+
+if __name__ == "__main__":
+    unittest.main()
