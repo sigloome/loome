@@ -9,6 +9,8 @@ Basis: decisions.md, "2026-11-28 (tests as the definition of done for project wo
 
 ## The flow
 
+The `development-workflow` skill carries this graph too, since that is what the agent reads while working ([SKILL.md](../../skills/development-workflow/SKILL.md)).
+
 ```mermaid
 flowchart TD
   A[Plan: one test per acceptance criterion, named alias.ACn] --> B[Write the test first]
@@ -87,7 +89,7 @@ Each repo sets `full_suite` in its test config:
 | `scheduled` | on `schedule` (a cron expression), run by the host's scheduler: `delivery.py test run --repo <r> --full --for <item> --trigger schedule` |
 | `never` | never; the reason belongs in the project's notes |
 
-`delivery.py test policy --repo <r> --trigger merge` answers whether a full run is required. When the full suite already fails on the base commit, record a full run there too. That run's failures are the baseline: list them in the merge report, and they don't block. Any new failure blocks.
+`delivery.py test policy --repo <r> --trigger merge` answers whether a full run is required. When the full suite already fails on the base commit, record a full run there too. That run's failures are the baseline: list them in the merge report, and they don't block. Any new failure blocks. The records keep counts and a short tail, so compare the failing test names in the two runs' full logs (`log`).
 
 ## Recording runs
 
@@ -99,15 +101,17 @@ The record holds:
 - commit and dirty flag, duration, the last 30 lines of output, the full log under `<requirements workdir>/test-runs/`;
 - `trigger`, `by`, and `transcript` (the session or transcript reference).
 
-A run passes only with exit code 0 and at least one non-skipped test. A run whose count can't be read is `no_tests`, which doesn't pass.
+A run passes only with exit code 0 and at least one non-skipped test. A run whose count can't be read is `no_tests`, which doesn't pass. A non-zero exit is `failed` when the count shows failing tests (or, with no failure count, any counted tests). It is `error` when no test failure was counted, such as a crash before the tests, a timeout, or only errored tests. A red run (`--expect fail`) meets its expectation only as `failed`, and, when the count has a failure figure, only with failures. `test record` stores a `passed` run with no counted tests as `no_tests`.
+
+`test run` exits 0 whenever the run was recorded, including when the tests failed. Read `outcome` and `met_expectation` in the envelope; a missed expectation also adds a warning.
 
 `delivery.py test record` records a run made elsewhere: CI, an E2E suite on the test environment, or a manual check. Pass `--env` and `--log` (a path or URL).
 
-`delivery.py test status <item> [--repo <r>]` reports:
+`delivery.py test status <item> --repo <r>` reports:
 - the item's test files;
 - each acceptance criterion and whether a test names it;
 - the runs, and red-then-green for bugs;
-- `missing`, the rubric items still failing, and `done`.
+- `missing` and `done`. `done` means TD-1, TD-2 (found by scanning), TD-5 and TD-6 hold mechanically: every criterion has a named test, and the latest item or full run passed on a clean HEAD. For bugs, a red run was followed by a green one. Without `--repo` the tests aren't scanned, so `done` stays false. TD-3, TD-4's cause of failure, TD-7 and the rest are for the agent and the reviewer to judge.
 
 ## Project config
 

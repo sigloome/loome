@@ -7,7 +7,7 @@
 These follow the user's request and answers in the two sections below. None of them matched an ask case, so the agent decided them; the user can overturn any of them. The survey is in the workspace's `local/research/harness-agnostic-core/T-tests-definition-of-done.md`.
 
 - **Where it lives.**
-  - The flow is `core/delivery-workflow/docs/tests.md`, with a mermaid flow graph like the one in `stages.md`.
+  - The flow is `core/delivery-workflow/docs/tests.md`. Its mermaid flow graph is also in the `development-workflow` skill, which the agent reads while working, as the user asked ("a graph to denote the flow").
   - The rubric is `core/delivery-workflow/docs/test-rubric.md`, checks TD-1 to TD-12. It is written as a review document, so the reviewer hands it to one independent review agent; the review trigger table and the dimensions index name it by path. It stays with the delivery workflow because the development flow applies the same checks.
   - The `development-workflow` and `following-development-process` skills, the bug workflow and `stages.md` point to it. Weakened, circular and zero-count tests stay in the review's TS-1 to TS-3 and are not repeated in the rubric.
 - **Selection is file-level and runner-neutral.**

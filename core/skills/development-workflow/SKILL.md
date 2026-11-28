@@ -29,7 +29,32 @@ Before advancing a phase run `delivery.py gate check --evidence <this direction'
 
 ## Tests are the definition of done
 
-A feature is ready, and a bug is fixed, exactly when the tests that encode it pass. Follow the flow in `<loome>/core/delivery-workflow/docs/tests.md` and check your work against its rubric (`<loome>/core/delivery-workflow/docs/test-rubric.md`) at each point it names.
+A feature is ready, and a bug is fixed, exactly when the tests that encode it pass. Follow this flow; the details are in `<loome>/core/delivery-workflow/docs/tests.md`. Check your work against the rubric (`<loome>/core/delivery-workflow/docs/test-rubric.md`) at each point it names.
+
+```mermaid
+flowchart TD
+  A[Plan: a test per acceptance criterion, named alias.ACn] --> B[Write the test first]
+  B --> C{Bug?}
+  C -- yes --> D[test run --item --expect fail]
+  D --> E{outcome failed, on its assertion?}
+  E -- "no: error, or passes" --> B
+  E -- yes --> F[Implement or fix]
+  C -- no --> F
+  F --> G[test run --item]
+  G --> H{passed, total > 0?}
+  H -- no --> F
+  H -- yes --> I[test run --diff base --for item]
+  I --> J{passed, unmapped covered?}
+  J -- no --> F
+  J -- yes --> K[commit; test run --item; test status: done]
+  K --> L[Review applies the rubric]
+  L --> M{Merging into a main branch?}
+  M -- yes --> N[test policy --trigger merge; full run when required]
+  N --> O{passed, or only baseline failures?}
+  O -- no --> F
+  O -- yes --> P[Merge]
+  P --> Q[Release verification: test record --env --trigger release]
+```
 
 1. **Plan.** Give each acceptance criterion a test named after the item: `[<alias>.AC<n>]` in the test's name, tag or marker.
 2. **Bugs: red run first.** Write the reproduction test first and record a red run: `delivery.py test run --repo <r> --item <bug> --expect fail`.

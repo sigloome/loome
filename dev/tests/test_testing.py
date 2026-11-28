@@ -114,22 +114,47 @@ class SelectionTests(TestsTestCase):
         self.assertEqual(sel["unmapped"], ["src/util.py"])
 
     def test_diff_uses_item_scopes_and_full_triggers(self):
+        it = self.item(scopes=["app:src/pay/**"])
+        done = self.item(title="Old work", scopes=["app:src/pay/**"], status="done")
         self.write("src/pay/gateway.py", "a = 1\n")
         self.write_test("tests/test_misc.py")
+        self.write_test("tests/test_checkout.py", tag=f"[{it['alias']}]")
+        self.write_test("tests/test_old.py", tag=f"[{done['alias']}]")
         self.commit("base")
         self.git("branch", "base")
-        it = self.item(scopes=["app:src/pay/**"])
-        self.write_test("tests/test_checkout.py", tag=f"[{it['alias']}]")
-        self.commit("tests")
         self.write("src/pay/gateway.py", "a = 2\n")
         sel = self.tcli("select", "--repo", "app", "--diff", "base")
-        self.assertIn("tests/test_checkout.py", sel["files"])
+        self.assertEqual(sel["files"], ["tests/test_checkout.py"])  # the done item's tests are not picked
+        self.assertEqual(sel["reasons"]["tests/test_checkout.py"],
+                         [f"names {it['alias']}, whose scope has the change"])
         self.assertEqual(sel["items"], [it["alias"]])
         self.assertEqual(sel["unmapped"], [])
         self.write("requirements.txt", "x\n")
         full = self.tcli("select", "--repo", "app", "--diff", "base")
         self.assertEqual((full["mode"], full["full_reason"]), ("full", ["requirements.txt"]))
         self.assertIn("discover", full["command"])
+
+    def test_deleted_files_need_no_test(self):
+        self.write("src/gone.py", "g = 1\n")
+        self.write("src/cart.py", "x = 1\n")
+        self.write_test("tests/test_cart.py")
+        self.write_test("tests/test_gone_too.py")
+        self.commit("base")
+        self.git("branch", "base")
+        (self.repo / "src/gone.py").unlink()
+        (self.repo / "tests/test_gone_too.py").unlink()
+        self.write("src/cart.py", "x = 2\n")
+        sel = self.tcli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual((sel["files"], sel["unmapped"]), (["tests/test_cart.py"], []))
+
+    def test_bad_regex_is_an_error_envelope(self):
+        it = self.item()
+        self.write_test("tests/test_a.py", tag=it["alias"])
+        self.write_config(count="(?P<total>")
+        self.assertIn("not a valid regex", self.fails("test", "select", "--repo", "app", "--item", it["alias"],
+                                                      code=1, error="invalid")["message"])
+        self.write_config(map=[{"from": r"src/(.*)\.py", "to": r"tests/\2.py"}])
+        self.fails("test", "select", "--repo", "app", "--item", it["alias"], code=1, error="invalid")
 
     def test_diff_with_nothing_mapped_fails(self):
         self.commit_empty_base()
@@ -151,7 +176,8 @@ class RunAndStatusTests(TestsTestCase):
         self.assertFalse(st["done"])
         self.assertIn(f"acceptance criterion AC2 has no test naming {it['alias']}.AC2", st["missing"])
         self.assertIn("no recorded run of this item's tests", st["missing"])
-        self.write_test("tests/test_buy.py", name="buy", tag=f"[{it['alias']}.AC2]")
+        self.write_test("tests/test_buy.py", name="buy", tag=f"[{it['alias'].lower()}.ac2]")
+        self.commit("tests")
         out = self.tcli("run", "--repo", "app", "--item", it["alias"], "--trigger", "dev", "--by", "agent",
                         "--transcript", "session-1")
         self.assertEqual((out["outcome"], out["counts"], out["met_expectation"]), ("passed", {"total": 2}, True))
@@ -159,7 +185,7 @@ class RunAndStatusTests(TestsTestCase):
         rec = self.data_cli("get", out["id"])
         self.assertEqual(rec["data"]["transcript"], "session-1")
         self.assertEqual(rec["data"]["files"], ["tests/test_browse.py", "tests/test_buy.py"])
-        self.assertEqual(len(rec["data"]["commit"] or ""), 0 if rec["data"]["commit"] is None else 40)
+        self.assertEqual((len(rec["data"]["commit"]), rec["data"]["dirty"]), (40, False))
         self.assertIn("verifies", json.dumps(rec["links"]))
         log = (self.repo / "local" / "requirements" / "test-runs")
         self.assertTrue(any(log.glob("*.log")))
@@ -167,6 +193,20 @@ class RunAndStatusTests(TestsTestCase):
         self.assertEqual(st["missing"], [], st)
         self.assertTrue(st["done"])
         self.assertEqual(st["criteria"], {"AC1": True, "AC2": True})
+        self.assertFalse(self.tcli("status", it["alias"])["done"])  # without --repo nothing is scanned
+        self.write("src/new.py", "n = 1\n")
+        self.commit("later")
+        st = self.tcli("status", it["alias"], "--repo", "app")
+        self.assertFalse(st["done"])
+        self.assertIn("not HEAD", " ".join(st["missing"]))
+
+    def test_one_criterion_needs_only_the_alias_and_dirty_runs_dont_count(self):
+        it = self.item(acceptance=["checkout works"])
+        self.write_test("tests/test_checkout.py", tag=f"[{it['alias']}]")
+        self.tcli("run", "--repo", "app", "--item", it["alias"])
+        st = self.tcli("status", it["alias"], "--repo", "app")
+        self.assertEqual(st["criteria"], {"AC1": True})
+        self.assertIn("uncommitted changes", " ".join(st["missing"]))
 
     def test_failing_and_zero_test_runs_are_not_done(self):
         it = self.item()
@@ -190,10 +230,22 @@ class RunAndStatusTests(TestsTestCase):
         self.assertFalse(st["red_then_green"])
         self.assertIn("no recorded run of this item's tests", st["missing"])
         self.write_test("tests/test_total.py", tag=f"[{bug['alias']}] repro")
+        self.commit("fix")
         self.tcli("run", "--repo", "app", "--item", bug["alias"])
-        st = self.tcli("status", bug["alias"])
+        st = self.tcli("status", bug["alias"], "--repo", "app")
         self.assertTrue(st["red_then_green"])
         self.assertTrue(st["done"], st)
+
+    def test_crash_or_timeout_is_an_error_not_a_reproduction(self):
+        bug = self.item(title="Crash", work_type="bug")
+        self.write_test("tests/test_crash.py", tag=bug["alias"])
+        self.write_config(commands={"files": "exit 3", "full": "exit 3"})
+        red = self.tcli("run", "--repo", "app", "--item", bug["alias"], "--expect", "fail")
+        self.assertEqual((red["outcome"], red["met_expectation"]), ("error", False))
+        self.write_config(commands={"files": f"{sys.executable} -c 'import time; time.sleep(30)'", "full": "x"})
+        slow = self.tcli("run", "--repo", "app", "--item", bug["alias"], "--expect", "fail", "--timeout", "1")
+        self.assertEqual(slow["outcome"], "error")
+        self.assertFalse(self.tcli("status", bug["alias"])["red_then_green"])
 
     def test_bug_without_red_run_is_not_done(self):
         bug = self.item(title="Crash", work_type="bug")
@@ -211,7 +263,10 @@ class RunAndStatusTests(TestsTestCase):
         rec = self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "e2e on staging",
                         "--outcome", "passed", "--total", "12", "--env", "test v1.2", "--trigger", "release")
         self.assertEqual(rec["counts"], {"total": 12})
-        self.assertEqual(len(self.tcli("status", it["alias"])["runs"]), 2)
+        uncounted = self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "by hand",
+                              "--outcome", "passed")
+        self.assertEqual(uncounted["outcome"], "no_tests")
+        self.assertEqual(len(self.tcli("status", it["alias"])["runs"]), 3)
         self.fails("test", "record", "--repo", "app", "--for", it["alias"], "--command", "x",
                    "--outcome", "maybe", code=2)
 
