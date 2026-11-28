@@ -54,9 +54,34 @@ class SourceInfoTests(LoomeTestCase):
         self.assertNotEqual(digest2, digest)
 
     def test_uncommitted_installed_change_is_dirty(self):
+        base = sh(self.source, "git", "rev-parse", "HEAD", env=self.env).stdout.strip()
         (self.source / "core/notes.md").write_text("draft\n")
         self.ok(self.install_user())
-        self.assertTrue(self.ledger(self.home / ".loome")["source"]["dirty"])
+        self.assertEqual(self.ledger(self.home / ".loome")["source"], {"commit": base, "dirty": True})
+
+    def test_files_install_never_copies_do_not_make_it_dirty(self):
+        (self.source / "core/.DS_Store").write_text("x\n")
+        self.ok(self.install_user())
+        self.assertFalse(self.ledger(self.home / ".loome")["source"]["dirty"])
+
+
+class SourceInfoEdgeTests(LoomeTestCase):
+    def info(self, path: Path) -> dict:
+        sys.path.insert(0, str(self.source / "install"))
+        self.addCleanup(sys.path.remove, str(self.source / "install"))
+        from loome_install.installer import source_info
+        return source_info(path)
+
+    def test_not_a_git_checkout(self):
+        self.assertEqual(self.info(self.outside), {"commit": None, "dirty": False})
+
+    def test_head_is_the_fallback_when_no_commit_touches_the_groups(self):
+        repo = self.git_init(self.tmp / "bare-history")
+        (repo / "README.md").write_text("x\n")
+        sh(repo, "git", "add", "-A", env=self.env)
+        sh(repo, "git", "commit", "-qm", "only a readme", env=self.env)
+        head = sh(repo, "git", "rev-parse", "HEAD", env=self.env).stdout.strip()
+        self.assertEqual(self.info(repo), {"commit": head, "dirty": False})
 
 
 if __name__ == "__main__":

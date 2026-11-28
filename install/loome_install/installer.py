@@ -96,15 +96,23 @@ def source_info(source: Path) -> dict:
     The commit is the last one touching an installed group, so commits that only
     change dev/, docs/ or other uninstalled paths leave the recorded source (and
     `loome fingerprint`) unchanged. HEAD is the fallback when no commit touches
-    them; outside a git checkout the commit is None.
+    them (or when `git log` fails); outside a git checkout the commit is None.
+    In a shallow clone whose history stops after that commit, the oldest fetched
+    commit counts as touching every path, so the recorded commit can differ from
+    a full clone's for the same tree; the installed-files hash still matches.
+    `dirty` counts only changed paths install would copy (not .DS_Store and
+    the like).
     """
     head = git(source, "rev-parse", "HEAD", check=False)
     if head.returncode != 0:
         return {"commit": None, "dirty": False}
     last = git(source, "log", "-1", "--format=%H", "--", *INSTALLED_GROUPS, check=False)
     commit = last.stdout.strip() if last.returncode == 0 else ""
-    status = git(source, "status", "--porcelain", "--", *INSTALLED_GROUPS, check=False)
-    return {"commit": commit or head.stdout.strip(), "dirty": bool(status.stdout.strip())}
+    status = git(source, "status", "--porcelain", "-z", "--", *INSTALLED_GROUPS, check=False)
+    # -z entries: "XY path", with a rename's original path as the next entry.
+    paths = [e[3:] for e in status.stdout.split("\0") if len(e) > 3]
+    dirty = any(not is_excluded(Path(p)) for p in paths)
+    return {"commit": commit or head.stdout.strip(), "dirty": dirty}
 
 
 # --- planning ---------------------------------------------------------------

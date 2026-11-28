@@ -46,7 +46,7 @@ The main session relayed the A/B screen's finding 2 (decision lookup over-report
 
 Lifted from the bench branch (`feat/ab-bench`, eca9e16) at the skill-system session's request.
 
-- **The recorded install source is the last commit that touches an installed group** (`core`, `profiles`, `practices`, `install`, `adapters`), not HEAD. Commits that only change `dev/`, `docs/` or the bench no longer change the ledger's source or the `loome fingerprint` digest, so bench arms built at different dev commits compare as the same harness. HEAD is the fallback when no commit touches those groups; `dirty` still reports uncommitted changes in them.
+- **The recorded install source is the last commit that touches an installed group** (`core`, `profiles`, `practices`, `install`, `adapters`), not HEAD. Commits that only change `dev/` (the bench harness in `dev/bench/` included; `core/bench/` is installed and still counts) or `docs/` no longer change the ledger's source or the `loome fingerprint` digest, so bench arms built at different dev commits compare as the same harness. HEAD is the fallback when no commit touches those groups; `dirty` still reports uncommitted changes in them, ignoring files install never copies (`.DS_Store`, caches). In a shallow clone that stops after the last such commit the recorded commit can differ from a full clone's (the installed-files hash still matches); bench arms are built from full checkouts.
 
 ## 2026-11-28 (K=5 waits for loome fixes: decided by the agent)
 
