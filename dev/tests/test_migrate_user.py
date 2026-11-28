@@ -80,7 +80,7 @@ class MigrateUserTests(LoomeTestCase):
         self.assertIn(["make", "release"], pol["commands"]["ask"])
         self.assertEqual(pol["commands"]["deny"], [["make", "wipe"]])
         self.assertEqual(pol["tools"]["allow"], [["gitlab", "get_merge_request"]])
-        self.assertIn(["python3"], pol["commands"]["allow"])  # loome's local profile, carried along
+        self.assertNotIn(["python3"], pol["commands"]["allow"])  # the local profile's own rule: not copied
         self.assertNotIn(["git", "status"], pol["commands"]["allow"])  # loome's own policy covers it
         servers = mcp_config.load_file(self.person / "connectors.json", "connectors.json")
         self.assertEqual(sorted(servers), ["docs", "gitlab", "search"])
@@ -91,6 +91,20 @@ class MigrateUserTests(LoomeTestCase):
         self.assertNotIn(FAKE_TOKEN, proc.stdout + proc.stderr)
         self.assertIn("permission_mode", proc.stdout)
         restore.check_person(self.person)  # the layer restore accepts
+
+    def test_a_new_machine_restores_the_captured_settings(self):
+        self.ok(self.migrate())
+        other = self.tmp / "machine2"
+        other.mkdir()
+        env2 = dict(self.env, HOME=str(other), CODEX_HOME=str(other / ".codex"))
+        self.ok(self.loome("install", env=env2))
+        proc = self.loome("restore", "--env", "local", "--person", str(self.person), env=env2)
+        self.assertIn(proc.returncode, (0, 3), proc.stdout + proc.stderr)  # 3: secrets not on it yet
+        settings = json.loads((other / ".claude/settings.json").read_text())
+        self.assertEqual(settings["permissions"]["defaultMode"], "bypassPermissions")
+        self.assertIn("Bash(make test:*)", settings["permissions"]["allow"])
+        self.assertIn("Bash(curl:*)", settings["permissions"]["allow"])  # the local profile's own
+        self.assertTrue((other / ".codex/local.config.toml").is_file())
 
     def test_second_run_is_byte_identical(self):
         self.ok(self.migrate())

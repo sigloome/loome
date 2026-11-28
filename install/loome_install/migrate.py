@@ -537,17 +537,10 @@ def build_user(source: Path) -> tuple[Migration, dict]:
         if posture:
             body["posture"] = posture
         if _has_rules(pol):
-            # The person's profile replaces the profile's whole `permissions` key, so loome's
-            # own local rules are carried along or restore would lose them.
-            local = source / permissions.ENV_DIR / "local.json"
-            base = json.loads(local.read_text(encoding="utf-8")).get("permissions") if local.is_file() else None
-            merged = permissions.merge(permissions.check(base or {}, "local.json"), pol)
-            body["permissions"] = {s: {d: merged[s][d] for d in permissions.DECISIONS if merged[s][d]}
-                                   for s in permissions.SECTIONS if any(merged[s].values())}
+            # restore adds these to the profile's own rules (a union), so only the user's go here.
+            body["permissions"] = {s: {d: pol[s][d] for d in permissions.DECISIONS if pol[s][d]}
+                                   for s in permissions.SECTIONS if any(pol[s].values())}
             permissions.check(body["permissions"], "environments/local.json permissions")
-            m.add("notes", "environments/local.json", "permissions",
-                  "restore replaces the profile's whole permissions key with this one, so the "
-                  "rules of loome's own local profile are copied in next to yours")
         files["environments/local.json"] = dump_json(body)
     _finish_secrets(m)
     hosts = sorted({first[n] for n in servers})
