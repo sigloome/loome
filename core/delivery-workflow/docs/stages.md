@@ -52,7 +52,7 @@ The evidence file `gate-evidence.json` is `{"requirement_id", "scope", "phase", 
 | `<iteration workdir>/<direction or sub-task>/gate-evidence.json` | that direction's or sub-task's own branch | that direction's development agent |
 | `<iteration workdir>/gate-evidence.json` | the integration branch | the main agent |
 
-A requirement that isn't split uses one file at the workdir root. Directions advance on their own evidence without blocking each other. The integration branch's evidence covers the whole after merging (full tests, whole-branch review, design comparison after merge); the main agent runs the check before and after merging sub-branches and before test deployment. The check validates content only, not git fingerprints. A pre-commit hook may run the same check on `git commit` in business repos; a merge commit made by plain `git merge` or `git merge --continue` doesn't pass through it, so the main agent still runs the check by hand before merging.
+A requirement that isn't split uses one file at the workdir root. Directions advance on their own evidence without blocking each other. The integration branch's evidence covers the whole after merging (full tests, whole-branch review, design comparison after merge); the main agent runs the check before and after merging sub-branches and before test deployment. The check validates content only, not git fingerprints. The commit-gate hook (`core/hooks/`) runs the same check on `git commit` in business repos, for evidence under `<state-root>/requirements/`; a merge commit made by plain `git merge` or `git merge --continue` doesn't pass through it, so the main agent still runs the check by hand before merging.
 
 ### Evidence items
 

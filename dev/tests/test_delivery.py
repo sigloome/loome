@@ -360,6 +360,20 @@ class GateTests(DeliveryTestCase):
         f = self.evidence("test_deployed", items)
         self.assertIn("cannot claim no UI", self.fails("gate", "check", "--evidence", str(f))["message"])
 
+    def test_commit_gate_hook_uses_this_checker(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("commit_gate", REPO / "core" / "hooks" / "commit_gate.py")
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        checker = hook.gate_checker()
+        self.assertEqual(checker, REPO / "core" / "skills" / "development-workflow" / "scripts" / "check_gate.py")
+        good = self.evidence("prepared", {"readiness": self.passed()})
+        self.assertEqual(hook.run_checker(checker, good)[0], True)
+        bad = self.evidence("verified", {"readiness": self.passed()}, name="bad.json")
+        ok, message = hook.run_checker(checker, bad)[:2]
+        self.assertIs(ok, False)
+        self.assertIn("BLOCK verified", message)
+
     def test_bug_gates(self):
         plan = {"plan": self.passed(), "ui_basis": self.passed(no_ui_reason="backend only")}
         f = self.evidence("planned", plan, kind="bug")
