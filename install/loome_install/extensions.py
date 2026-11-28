@@ -300,13 +300,12 @@ def rules_text(root: Path, cwd: str | None) -> str | None:
     """Personal rules for the session context, minus those the project denies."""
     parts, used = [], 0
     for name, path in rule_files(root, cwd):
-        e = {"path": path}
         try:
-            body = e["path"].read_text(encoding="utf-8").strip()
+            body = path.read_text(encoding="utf-8").strip()
         except OSError:
             continue
         if used + len(body) > RULE_LIMIT:
-            body = f"(too long to include; read {e['path'].as_posix()})"
+            body = f"(too long to include; read {path.as_posix()})"
         used += len(body)
         parts.append(f"### {name}\n\n{body}")
     if not parts:

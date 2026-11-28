@@ -133,8 +133,10 @@ class RegistrationTests(LoomeTestCase):
                 text = out["additionalContext"]
                 self.assertIn("trash <path>", text)
                 self.assertIn("When to ask", text)
-                self.assertIn(str(self.home / ".loome/core/router.md"), text)
-                self.assertIn(f"]({self.home}/.loome/core/rules/asking-the-user.md)", text)
+                self.assertIn(f"({self.home}/.loome)", text)
+                self.assertIn("`<loome>/core/router.md`", text)
+                self.assertIn("links below are relative to `<loome>/core/`", text)
+                self.assertIn("](rules/asking-the-user.md)", text)
                 self.assertNotIn("## Skills", text)
                 self.assertLess(len(text), 8000)  # small: the short form only
         # Malformed stdin still injects; a missing router injects nothing.

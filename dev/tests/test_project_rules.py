@@ -199,7 +199,7 @@ class SessionRulesTests(ProjectRulesTestCase):
         self.rules.unlink()
         text = self.session_context(self.dst)
         self.assertIn("Personal rules: the user's own rules are too long", text)
-        self.assertIn(str(self.home / ".loome/user/rules/r0.md"), text)
+        self.assertIn("~/.loome/user/rules/r0.md", text)
         self.assertTrue(session_rules.fits(text))
         for body in ("- 新增文件时同步更新目录索引。\n" * 300, "- keep the index current\n" * 2000,
                      "- 新增文件时同步更新目录索引。\n" * 5):
@@ -212,6 +212,32 @@ class SessionRulesTests(ProjectRulesTestCase):
             self.assertIn("Project rules", text)
         # A short file still goes in whole.
         self.assertIn("新增文件时同步更新目录索引", text)
+
+
+class LongHomeTests(ProjectRulesTestCase):
+    def test_a_long_home_path_still_leaves_room_for_both_pointers(self):
+        # The A/B arms run with a fake HOME deep in a worktree; paths repeat in the output.
+        long_home = self.tmp / ("a" * 60) / ("b" * 60) / "home"
+        long_home.mkdir(parents=True)
+        self.env["HOME"] = str(long_home)
+        self.env["CODEX_HOME"] = str(long_home / ".codex")
+        self.home = long_home
+        self.ok(self.install_user())
+        person = self.tmp / "bob-env"
+        (person / "rules").mkdir(parents=True)
+        for n in range(3):
+            (person / f"rules/r{n}.md").write_text(f"Rule {n}: always do the thing. " * 100)
+        self.ok(self.loome("restore", "--env", "local", "--person", str(person)))
+        self.ok(self.migrate())
+        self.rules.write_text("- 新增文件时同步更新目录索引。\n" * 300)
+        sys.path.insert(0, str(long_home / ".loome/core/hooks"))
+        self.addCleanup(sys.path.remove, str(long_home / ".loome/core/hooks"))
+        import session_rules  # noqa: PLC0415
+        text = self.session_context(self.dst)
+        self.assertTrue(session_rules.fits(text), (len(text), session_rules.estimated_tokens(text)))
+        self.assertIn("**Deleting files**", text)
+        self.assertIn(f"in {self.rules} (too long", text)
+        self.assertIn("Personal rules: the user's own rules are too long", text)
 
 
 class OwnCommandTests(LoomeTestCase):

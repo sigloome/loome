@@ -92,10 +92,12 @@ def rules_text(core: Path = CORE) -> str | None:
         return None
     body = text[start + len(SECTION) + 2:]
     end = body.find("\n## ")
-    body = _absolute_links((body if end < 0 else body[:end]).strip(), router.parent)
-    return (f"loome always-on rules (from {router.as_posix()}). {loome_name(core)} "
-            f"Read the router for the skill table and names; the full rules are in "
-            f"{(core / 'rules').as_posix()}/.\n\n{body}\n")
+    # Links stay relative to the router (stated once): repeating the install path in
+    # every link would spend the hosts' context budget on it.
+    body = (body if end < 0 else body[:end]).strip()
+    return (f"loome always-on rules. {loome_name(core)} They come from `<loome>/core/router.md` "
+            f"(read it for the skill table and names); links below are relative to "
+            f"`<loome>/core/`, and the full rules are in `<loome>/core/rules/`.\n\n{body}\n")
 
 
 def _toplevel(cwd: str | None) -> Path | None:
@@ -146,15 +148,20 @@ def personal_pointer(cwd: str | None) -> str | None:
     try:
         sys.path.insert(0, str(user_root / "install"))
         from loome_install import extensions  # noqa: PLC0415
-        files = [p.as_posix() for _, p in extensions.rule_files(user_root, cwd or os.getcwd())]
+        base = user_root.resolve()
+        files = []
+        for _, p in extensions.rule_files(user_root, cwd or os.getcwd()):
+            try:
+                files.append("~/.loome/" + p.resolve().relative_to(base).as_posix())
+            except ValueError:
+                files.append(p.as_posix())
     except Exception:  # noqa: BLE001 - a broken person layer must not block sessions
         return None
     finally:
         sys.path.pop(0)
     if not files:
         return None
-    shown = ", ".join(files[:8]) + (f" and {len(files) - 8} more in {user_root}/user/rules/"
-                                    if len(files) > 8 else "")
+    shown = ", ".join(files)
     return (f"Personal rules: the user's own rules are too long to include here. Read {shown} "
             f"before you start; they apply here.\n")
 
