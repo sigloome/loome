@@ -6,6 +6,7 @@ Environment profiles: where a harness runs (docs/decisions.md 2026-11-28, config
 | --- | --- |
 | `connectors.project` / `connectors.person` | Whether the project's and the person's connectors are on here |
 | `enabled` | `null` (all) or the list of connector names that are on |
+| `extensions.person` | Whether the person's own extensions (skills, hooks, rules, externals) are rendered here; off in `bot` |
 
 Only an environment profile may loosen the security posture. Posture settings (permission mode, sandbox, network) are not applied by restore yet.
 

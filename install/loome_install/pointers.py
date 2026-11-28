@@ -48,7 +48,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from . import mcp_config
+from . import extensions, mcp_config
 from .common import (
     CONFIG_FILE,
     INSTALLED_GROUPS,
@@ -192,28 +192,57 @@ def skills_in(tree: Path) -> list[str]:
 
 
 def user_skills(scope: Scope, loome_skills: list[str], base: Path | None = None) -> list[str]:
-    """The user's own skills in a user install (<root>/user/skills/<name>/SKILL.md).
+    """The user's own skills in a user install, relative to the install root.
 
-    `user/` is where restore lands the person layer (docs/decisions.md
-    2026-11-28, config layers); paths are relative to the install root.
+    Enabled `skill` extensions of the person layer (<root>/user/skills/<name>/)
+    and recovered `external` skills (<root>/local/external/<name>/...), see
+    extensions.py. `base` checks another person layer's skills dir instead
+    (restore validates before landing). The `hosts` of each is in
+    user_skill_hosts().
     """
     if scope.kind != "user":
         return []
-    base = base or scope.root / USER_NAME / "skills"
-    if not base.is_dir() or base.is_symlink():
-        return []
     taken = {Path(s).name for s in loome_skills}
+    if base is not None:
+        exts = {n: e for n, e in extensions.collect(base.parent, scope.root).items()
+                if e["kind"] == "skill"}
+    else:
+        exts = {n: e for n, e in extensions.active(scope).items()
+                if e["kind"] == "skill"
+                or (e["kind"] == "external" and e.get("of", "skill") == "skill")}
     found = []
-    for path in sorted(base.iterdir()):
-        if path.is_symlink() or not (path / "SKILL.md").is_file():
+    for name, e in sorted(exts.items()):
+        path = e["path"]
+        if e["kind"] == "skill" and not (path / "SKILL.md").is_file():
             continue
-        rel = f"{USER_NAME}/skills/{path.name}"
-        if _frontmatter_name(path / "SKILL.md") != path.name:
+        rel = (f"{USER_NAME}/skills/{name}" if base is not None
+               else path.relative_to(scope.root).as_posix())
+        if path.name != name:
+            raise LoomeError(f"{rel}: an external skill's directory must be named {name!r}")
+        if _frontmatter_name(path / "SKILL.md") != name:
             raise LoomeError(f"{rel}/SKILL.md: frontmatter name must equal the directory name")
-        if path.name in taken:
-            raise LoomeError(f"{rel}: a loome skill already has the name {path.name!r}")
+        if name in taken:
+            raise LoomeError(f"{rel}: a loome skill already has the name {name!r}")
         found.append(rel)
     return found
+
+
+def user_skill_hosts(scope: Scope) -> dict:
+    """Skill name -> the hosts a user skill is limited to (absent: all)."""
+    return {n: e["hosts"] for n, e in extensions.active(scope).items()
+            if e.get("hosts") is not None}
+
+
+def spec_hosts(spec: dict, specs: list[dict]) -> set:
+    """The host adapters a pointer spec serves: its own adapter, or for a shared
+    format every adapter that declares `uses-format` for it."""
+    parts = spec["declared_by"].split("/")
+    if parts[0] == "adapters" and len(parts) > 1:
+        return {parts[1]}
+    fmt = parts[-1]
+    return {s["declared_by"].split("/")[1] for s in specs
+            if s.get("kind") == "uses-format" and s.get("format") == fmt
+            and s["declared_by"].startswith("adapters/")}
 
 
 def _frontmatter_name(path: Path) -> str | None:
@@ -288,8 +317,16 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
     out = []
     skills = skills_in(tree)
     skills += user_skills(scope, skills)
+    limits = user_skill_hosts(scope)
     specs = load_specs(tree, scope)
     hooks = [s for s in specs if s.get("kind") == "hook"]
+    user_hooks = extensions.hook_specs(scope)
+    taken = {h.get("id") for h in hooks}
+    for h in user_hooks:
+        if h["id"].split(":", 1)[1] in taken:
+            raise LoomeError(f"user hook {h['id'].split(':', 1)[1]!r}: "
+                             "a loome hook already has this id")
+    hooks += user_hooks
     for spec in specs:
         kind = spec.get("kind")
         if kind == "hook":
@@ -300,11 +337,15 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
             if spec.get("id") and ids.count(spec["id"]) > 1:
                 raise LoomeError(f"{spec['declared_by']}: hook id {spec['id']!r} declared twice")
         elif kind == "hook-host":
-            out.extend(_hook_records(spec, hooks, scope))
+            host = spec_hosts(spec, specs)
+            out.extend(_hook_records(spec, [h for h in hooks if h.get("user_hosts") is None
+                                            or host & set(h["user_hosts"])], scope))
         elif kind == "mcp-host":
             out.extend(_mcp_records(tree, spec, scope))
         elif kind == "hook-trust":
             pass  # needs the hook records; computed below
+        elif kind == "uses-format":
+            pass  # read by spec_hosts()
         elif kind == "managed-file":
             out.append({"kind": kind, "file": host_file(spec, scope),
                         "content": _managed_content(spec, scope)})
@@ -314,7 +355,11 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
                 out.append(rec)
         elif kind == "skill-links":
             base = host_file(spec, scope, spec["dir"]).rstrip("/")
+            served = spec_hosts(spec, specs)
             for skill in skills:
+                hosts = limits.get(Path(skill).name)
+                if hosts is not None and not served & set(hosts):
+                    continue
                 link = f"{base}/{Path(skill).name}"
                 target = os.path.relpath(scope.root / skill, (scope.host / link).parent)
                 out.append({"kind": "symlink", "path": link, "target": target})

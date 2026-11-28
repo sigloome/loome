@@ -12,12 +12,17 @@ Inside a repo that has its own repo-level install, a user install's hook
 prints nothing: the repo install's hook injects that install's rules, so the
 session gets one copy and one <loome>.
 
+The user's own rule extensions (in the user install's person layer, minus
+those the project at cwd denies) follow as "Personal rules"; see
+install/loome_install/extensions.py.
+
 Never blocks: when the router or its section is missing, it exits 0 silently.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -68,6 +73,20 @@ def repo_install_elsewhere(cwd: str | None, core: Path = CORE) -> bool:
     return repo_root.resolve() != core.parent
 
 
+def personal_rules(cwd: str | None) -> str | None:
+    """The user's own rule extensions (in the user install, whichever install runs
+    this hook), minus those the project at cwd denies. Never raises."""
+    user_root = Path(os.path.expanduser("~")) / ".loome"
+    try:
+        sys.path.insert(0, str(user_root / "install"))
+        from loome_install import extensions  # noqa: PLC0415
+        return extensions.rules_text(user_root, cwd or os.getcwd())
+    except Exception:  # noqa: BLE001 - a broken person layer must not block sessions
+        return None
+    finally:
+        sys.path.pop(0)
+
+
 def main() -> int:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
@@ -79,6 +98,9 @@ def main() -> int:
     if repo_install_elsewhere(cwd):
         return 0
     text = rules_text()
+    own = personal_rules(cwd)
+    if own:
+        text = f"{text}\n{own}" if text else own
     if not text:
         return 0
     event = payload.get("hook_event_name")

@@ -129,7 +129,7 @@ python3 ~/.loome/install/loome.py retention apply|check --repo CLONE
 
 **restore** rebuilds the environment of the current `HOME` (and `CODEX_HOME`, `CLAUDE_CONFIG_DIR`) from its layers. It checks every input before writing; then:
 
-1. **Person layer.** `--person DIR` (a checkout of the private env repo) is copied to `~/.loome/user/`; it may hold `connectors.json`, `skills/<name>/SKILL.md`, `environments/<env>.json`, a README and git files, and no symlinks. Without `--person`, an existing `~/.loome/user/` is used.
+1. **Person layer.** `--person DIR` (a checkout of the private env repo) is copied to `~/.loome/user/`; it may hold `connectors.json`, `skills/<name>/SKILL.md`, `environments/<env>.json`, the user's extensions (`extensions.json`, `hooks/`, `rules/`; see "User extensions" below), a README and git files, and no symlinks. Without `--person`, an existing `~/.loome/user/` is used. Restore records what it landed (`local/person-landed.json`); if the landed copy was changed by hand since, it refuses and names the files, so they reach the env repo first. It also records the environment it applied and the env repo path in `local/environment.json`.
 2. **User level.** The person's connectors, filtered by the environment, are written to `~/.loome/config/connectors.json` with `"generated_by": "loome restore"` (a hand-written file there is refused, never overwritten). A user install then renders them (`~/.claude.json`, `$CODEX_HOME/config.toml`) and links the user's skills (`~/.loome/user/skills/*`) next to loome's.
 3. **Each clone.** Its committed `.loome/config/connectors.json` is the project layer; a person connector with the same name replaces the project's. The result is rendered into the clone's `.mcp.json` and `.codex/config.toml` with the user install's launcher, under the same ownership rules as install (anything else in the way, or a host file git tracks, is a conflict, and that clone is left as it was). When connectors were rendered, each adapter's `trust_project()` then trusts the clone (Claude: `hasTrustDialogAccepted` and `enabledMcpjsonServers` in `~/.claude.json`; Codex: `[projects."<clone>"] trust_level = "trusted"`; an entry the user set is left alone). Retention pointers are applied (see below). A clone with its own repo install is installed with `install --repo`, as committed.
 4. **Secrets.** The names the rendered connectors need are looked up through the configured resolvers; missing ones are listed by name.
@@ -151,6 +151,51 @@ Restored clones are listed in `~/.loome/local/restored-clones.json`. `uninstall 
 
 **stub-mcp** (`--name`, `--log`, optional `--fixture`) is a stdio MCP server that offers the fixture's tools, answers with their canned results and records every call.
 
+## User extensions
+
+Any user can add their own skills, hooks, rules, connectors and git-hosted add-ons. They are stored in their env repo (the person layer), rendered only into user-level host files, and travel with that repo. Colleagues restore their own env repo and never get them. Decisions: docs/decisions.md "2026-11-28 (user extensions …)". Code: `loome_install/extensions.py` (reading, rendering, checks) and `loome_install/ext_cli.py` (the `ext` command). The agent-facing how-to is the skill `managing-user-extensions`.
+
+```bash
+python3 install/loome.py ext add skill|hook|rule|connector|external NAME [...] [--person DIR] [--env ENV]
+python3 install/loome.py ext enable|disable|remove NAME
+python3 ~/.loome/install/loome.py ext list [--json]
+python3 ~/.loome/install/loome.py ext check [--repo CLONE]
+```
+
+Mutating commands edit the env repo (`--person`, or the one the last restore used), then run a restore of the last environment (default `local`) without clones, so the exit codes are restore's. Committing the env repo is left to the user or agent. `remove` moves files to `<state root>/ext-removed/<time>/`.
+
+**Manifest** `extensions.json` at the env repo root (optional; skills, rules and connectors without an entry load with the defaults):
+
+```json
+{"extensions": {
+  "bob-notes":  {"kind": "skill", "version": "1.2", "hosts": ["codex"]},
+  "bob-guard":  {"kind": "hook", "event": "pre_tool_use", "matcher": "Bash", "run": "guard.py",
+                 "requires": {"commands": ["jq"]}},
+  "bob-hi":     {"kind": "rule", "enabled": false},
+  "bob-mcp":    {"kind": "connector", "requires": {"secrets": ["BOB_TOKEN"]}},
+  "team-skill": {"kind": "external", "of": "skill",
+                 "source": {"git": "https://example.com/team.git", "ref": "<commit>", "path": "skills/team-skill"}}
+}}
+```
+
+| Kind | Content in the env repo | Rendered as |
+| --- | --- | --- |
+| `skill` | `skills/<name>/SKILL.md` (frontmatter `name` = `<name>`) | skill links, like loome's; `hosts` picks the link dirs (an adapter declares `uses-format` for a shared format such as `.agents/skills`) |
+| `hook` | `hooks/<name>/<run>` (`.py` runs with python3, `.sh` with sh, else executed) | a `hook` on a common event for every host in `hosts`, command `loome.py ext-hook <name>`; trusted like loome's own hooks (Codex trust records included) |
+| `rule` | `rules/<name>.md` | appended to the session-rules hook's context as "Personal rules" (at most 4000 characters in all; longer ones are named by path) |
+| `connector` | `servers.<name>` in `connectors.json` (secrets by name) | user-level connectors, as before |
+| `external` | nothing: only the manifest entry (`git`, `ref` commit, optional `path`, `of`) | once the agent has cloned it into `~/.loome/local/external/<name>/` at `ref`, linked like a skill (`of: skill`) or read like a rule (`of: rule`); until then doctor and `ext check` print the clone command |
+
+Rules:
+
+- Names are lower-case and unique: they may not be a loome skill name or hook id (`ext add` and restore refuse). There is no namespacing, since hosts match skill links by name.
+- `hosts` applies to skills and hooks; connectors and rules go to every host.
+- Manifest values that reach a shell are checked: `run` is a plain file name, an external's `git` has no spaces or shell characters and its `path` stays inside the checkout; the printed clone command is quoted.
+- `enabled: false` removes the pointers (the content stays). An environment profile with `extensions.person: false` (the `bot` profile) renders none of them.
+- `ext-hook` runs the script with the host's stdin, in its own directory, with `LOOME_EXT_STATE=<state root>/ext/<name>/` for state. It does nothing (exit 0) when the hook is disabled, gone, or denied by the project.
+- A project denies extensions in `.loome/config/loome.json`: `{"user_extensions": {"deny": ["<name>", "kind:hook"]}}`. Hooks and rules honour it at run time; skills and connectors are loaded by the hosts globally, so doctor warns about them in that project.
+- doctor (user install) adds: name clashes with loome (problem), missing content (problem), externals not recovered or off their `ref`, missing `requires.commands`, project denies, and project skills with the same name (warnings, for the repo at the current directory).
+
 ## 状态根
 
 `LOOME_STATE_ROOT` > 所用安装的 `config/loome.json` 中的 `state_root` > 所用安装的 `local/`。相对路径按该安装的宿主根解析（仓库根或 `$HOME`）。状态根在仓库内时，doctor 检查它是否被忽略。
@@ -163,6 +208,7 @@ Restored clones are listed in `~/.loome/local/restored-clones.json`. `uninstall 
 - 仓库级：`.loome/local/` 及仓库内状态根是否被 git 忽略。
 - 用户所有的文件缺失、两级安装同时存在，只给 WARN，不影响退出码。
 - 适配器模块的 `doctor_warnings()` 给出的提醒（如宿主还没信任的 hook），只给 WARN。
+- User extensions (user install): see "User extensions" above.
 
 ## 卸载
 

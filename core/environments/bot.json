@@ -4,5 +4,8 @@
     "project": true,
     "person": false
   },
-  "enabled": null
+  "enabled": null,
+  "extensions": {
+    "person": false
+  }
 }

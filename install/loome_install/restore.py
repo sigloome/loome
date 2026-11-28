@@ -8,7 +8,10 @@ environment < machine. What restore does, in order:
  1. Check every input first; nothing is written when one is invalid (exit 2).
  2. Person layer: copy DIR (a checkout of the private env repo) to ~/.loome/user/
     (no symlinks allowed); without --person an existing ~/.loome/user/ is used.
-    Its parts: connectors.json, skills/<name>/SKILL.md, environments/<env>.json.
+    Its parts: connectors.json, skills/<name>/SKILL.md, environments/<env>.json,
+    and the user's extensions (extensions.json, hooks/, rules/; extensions.py).
+    If the landed copy was changed by hand since the last restore, restore
+    refuses and names the files, so they reach the env repo first.
  3. User level: write ~/.loome/config/connectors.json from the person's
     connectors (marked "generated_by": "loome restore"; a hand-written file is
     never overwritten), then run a user install, which renders the host files and
@@ -41,15 +44,17 @@ import json
 import shutil
 from pathlib import Path
 
-from . import installer, mcp_config, pointers, retention, secrets
+from . import extensions, installer, mcp_config, pointers, retention, secrets
 from .common import (
     CONFIG_NAME,
     LEDGER_NAME,
+    LOCAL_NAME,
     LOOME_DIRNAME,
     USER_NAME,
     LoomeError,
     Scope,
     dump_json,
+    sha256_file,
     git,
     repo_root,
     resolve_state_root,
@@ -61,7 +66,45 @@ ENV_DIR = "core/environments"
 GENERATED = "loome restore"
 STUB_LOG = "stub-calls.jsonl"
 CLONES = "restored-clones.json"
-PERSON_PARTS = {"connectors.json", "skills", "environments", "README.md", ".git", ".gitignore"}
+PERSON_PARTS = {"connectors.json", "skills", "environments", "README.md", ".git", ".gitignore",
+                extensions.MANIFEST, "hooks", "rules"}
+LANDED = "person-landed.json"  # in the user install's local/: hashes of what restore landed
+
+
+def _hashes(tree: Path) -> dict:
+    return {p.relative_to(tree).as_posix(): sha256_file(p) for p in sorted(tree.rglob("*"))
+            if p.is_file() and ".git" not in p.relative_to(tree).parts}
+
+
+def landed_changes(user: Scope, person: Path) -> list[str]:
+    """Files in the landed person layer that were added or changed after restore
+    landed it. With no record (landed before this check existed) only files the
+    incoming copy does not have count, since the env repo may have moved on."""
+    landed = user.root / USER_NAME
+    if not landed.is_dir():
+        return []
+    now = _hashes(landed)
+    try:
+        before = json.loads((user.root / LOCAL_NAME / LANDED).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        incoming = _hashes(person)
+        return sorted(r for r in now if r not in incoming)
+    return sorted(r for r in now if now[r] != before.get(r))
+
+
+def _record(user: Scope, env: str, prof: dict, person: Path | None) -> None:
+    local = user.root / LOCAL_NAME
+    local.mkdir(parents=True, exist_ok=True)
+    landed = user.root / USER_NAME
+    if person is not None and landed.is_dir():
+        # Only what restore itself just landed counts as approved content.
+        (local / LANDED).write_bytes(dump_json(_hashes(landed)))
+    prev = extensions.environment(user.root)
+    data = {"env": env, "extensions": {"person": (prof.get("extensions") or {}).get("person", True)
+                                       is not False}}
+    if person is not None or prev.get("person_dir"):
+        data["person_dir"] = str(person) if person is not None else prev["person_dir"]
+    (local / extensions.ENVIRONMENT_FILE).write_bytes(dump_json(data))
 
 
 # --- inputs -------------------------------------------------------------------
@@ -89,6 +132,20 @@ def environment(source: Path, name: str, person: Path | None) -> dict:
                                     and all(isinstance(n, str) for n in enabled)):
         raise LoomeError(f"environment {name}: 'enabled' must be a list of connector names")
     return prof
+
+
+def check_extension_names(source: Path, user: Scope, layer: Path) -> None:
+    """Extension names may not take a loome skill name or a loome hook id."""
+    exts = extensions.collect(layer, user.root)
+    taken = {Path(s).name for s in pointers.skills_in(source)}
+    taken |= {s.get("id") for s in pointers.load_specs(source, user) if s.get("kind") == "hook"}
+    clash = sorted(n for n in exts if n in taken)
+    if clash:
+        raise LoomeError(f"person layer: {', '.join(clash)}: a loome skill or hook already "
+                         "has this name; rename the extension")
+    for name, e in exts.items():
+        if e["kind"] == "hook" and not e["path"].is_file():
+            raise LoomeError(f"person layer: hook {name}: hooks/{name}/{e['run']} is missing")
 
 
 def check_person(person: Path) -> None:
@@ -242,6 +299,14 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
     if layer is not None:
         # The checks install would make on the landed skills, made before anything is copied.
         pointers.user_skills(user, pointers.skills_in(source), base=layer / "skills")
+        check_extension_names(source, user, layer)
+    if person is not None:
+        changed = landed_changes(user, person)
+        if changed:
+            raise LoomeError(f"{user.root / USER_NAME} was changed after the last restore ("
+                             + ", ".join(changed[:10]) + (" …" if len(changed) > 10 else "")
+                             + "); copy those changes into the env repo (or `loome ext add`), "
+                             "then restore again")
     prof = environment(source, env, layer)
     if stubs is not None:
         stubs = stubs.resolve()
@@ -249,6 +314,11 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
             raise LoomeError(f"--stub-connectors {stubs}: not a directory")
     person_servers = (mcp_config.load_file(layer / "connectors.json", "person layer connectors.json")
                       if layer is not None else None)
+    if person_servers:
+        # Connectors the user turned off with `loome ext disable`.
+        off = {n for n, e in extensions.collect(layer, user.root).items()
+               if e["kind"] == "connector" and not e["enabled"]}
+        person_servers = {n: d for n, d in person_servers.items() if n not in off}
     targets = []
     for clone in clones:
         root = repo_root(clone)
@@ -270,6 +340,9 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         raise LoomeError(f"{conn_path} was not written by restore; move its servers to the "
                          "person layer's connectors.json, then delete it")
     log = resolve_state_root(user)[0] / STUB_LOG
+    ext_prof = prof.get("extensions", {})
+    if not isinstance(ext_prof, dict) or not isinstance(ext_prof.get("person", True), bool):
+        raise LoomeError(f"environment {env}: 'extensions' must be {{\"person\": true|false}}")
 
     print(f"loome restore: environment {env}, {user.label()}", file=out)
     # 2. Person layer.
@@ -280,6 +353,7 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         print(f"person layer: {person} -> {landed}", file=out)
     elif layer is None:
         print("person layer: none", file=out)
+    _record(user, env, prof, person)
 
     # 3. User level.
     rendered = {}

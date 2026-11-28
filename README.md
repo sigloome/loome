@@ -4,7 +4,7 @@
 
 核心原则见 [docs/principles.md](docs/principles.md)：随处运行、配置一次；能做的自己做完，只有需要人决定时才找人。
 
-状态：已有源码分组、`install`/`uninstall`/`doctor`（用户级和仓库级两种安装范围）、Claude Code 与 Codex 两个宿主适配器（skill、hook、MCP 服务、放行规则）、`restore`（按层恢复环境）、`fingerprint`、`retention`、连接器 stub、可选的 `AGENTS.md` 注入，以及从 workspace 移植的常驻规则（`core/rules/`）、路由文档（[core/router.md](core/router.md)）和核心 skill（开发流程、评审、技术选型、延后事项、MCP 自检、权限弹窗审计、`loome-doctor`）。 Benchmark transcript collection: `core/bench/` (see [core/bench/README.md](core/bench/README.md)). Delivery workflow: `core/delivery-workflow/` (skills `triaging-intake`, `requirements-management`, `development-workflow`).
+状态：已有源码分组、`install`/`uninstall`/`doctor`（用户级和仓库级两种安装范围）、Claude Code 与 Codex 两个宿主适配器（skill、hook、MCP 服务、放行规则）、`restore`（按层恢复环境）、`fingerprint`、`retention`、连接器 stub、可选的 `AGENTS.md` 注入，以及从 workspace 移植的常驻规则（`core/rules/`）、路由文档（[core/router.md](core/router.md)）和核心 skill（开发流程、评审、技术选型、延后事项、MCP 自检、权限弹窗审计、`loome-doctor`）。 Benchmark transcript collection: `core/bench/` (see [core/bench/README.md](core/bench/README.md)). Delivery workflow: `core/delivery-workflow/` (skills `triaging-intake`, `requirements-management`, `development-workflow`). User extensions: any user's own skills, hooks, rules, connectors and git-hosted add-ons, kept in their env repo and managed with `loome ext` (see [install/README.md](install/README.md), "User extensions").
 
 ## 目录
 
@@ -54,7 +54,7 @@ python3 ~/.loome/install/loome.py doctor
 - 迁移命令（布局变更，执行前备份并经人工批准）未实现。
 - 尚无 `loome` 命令行入口，暂用 `python3 install/loome.py`。
 - `AGENTS.md` 注入在仓库里应按 `strip` 保留模式处理（工作时在、提交时去掉），对应的 clean filter 归 restore，尚未实现。
-- restore does not yet apply environment posture (permission mode, sandbox, network), per-host limits for user skills (`skill_hosts`), or the hook-manager doctor line from the retention design.
+- restore does not yet apply environment posture (permission mode, sandbox, network), or the hook-manager doctor line from the retention design. Per-host limits for user skills are the extension manifest's `hosts` (see install/README.md, "User extensions").
 - 除 Claude Code、Codex、git 外的宿主适配器未写。
 
 决定记录见 [docs/decisions.md](docs/decisions.md)。

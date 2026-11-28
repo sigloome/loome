@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import ledger as ledger_mod
-from . import pointers
+from . import extensions, pointers
 from .common import (
     CONFIG_NAME,
     LEDGER_NAME,
@@ -81,6 +81,13 @@ def diagnose(scope: Scope) -> tuple[list[str], list[str]]:
             warnings.extend(mod.doctor_warnings(
                 pointers.adapter_context(scope),
                 lambda item: any(pattern.search(c) for c in pointers.commands_in(item))))
+
+    # The user's own extensions: clashes, missing content or externals, project denies.
+    ids = [sp.get("id") for sp in pointers.load_specs(root, scope) if sp.get("kind") == "hook"]
+    ext_problems, ext_warnings = extensions.check(
+        scope, pointers.skills_in(root), ids, extensions.git_toplevel(Path.cwd()))
+    problems.extend(ext_problems)
+    warnings.extend(ext_warnings)
 
     if scope.kind == "repo":
         if not is_ignored(scope.host, pointers.LOCAL_PROBE):

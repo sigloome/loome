@@ -18,6 +18,7 @@
       }
     },
     {"kind": "hook-trust"},
+    {"kind": "uses-format", "format": "agents-skills"},
     {"kind": "agents-md", "file": ".codex/AGENTS.md", "scopes": ["user"],
      "dir_env": {"CODEX_HOME": ".codex"}},
     {

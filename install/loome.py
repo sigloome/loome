@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """loome command line: install, uninstall, doctor, state-root, restore,
-fingerprint, retention, and the launch helpers host configs call:
+fingerprint, retention, ext (the user's own extensions), and the launch helpers host configs call:
 secret-exec / secret-headers deliver secrets at start-up (loome_install/
 secrets.py), stub-mcp stands in for a connector (loome_install/stub_mcp.py),
-retention-clean is the git clean filter (loome_install/retention.py).
+retention-clean is the git clean filter (loome_install/retention.py),
+ext-hook runs a user's own hook unless it is off here (loome_install/extensions.py).
 
 Install scopes: user (default, ~/.loome/, serves every repo) or repo
 (--repo <root>, <root>/.loome/). Inside a repo that has a repo install, that
@@ -30,6 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from loome_install import (  # noqa: E402
     doctor,
+    ext_cli,
+    extensions,
     fingerprint,
     installer,
     restore,
@@ -105,6 +108,12 @@ def main(argv: list[str] | None = None) -> int:
     helper = _launch_helper(argv)
     if helper is not None:
         return helper
+    if argv and argv[0] == "ext-hook":
+        # Host hook entry for a user's own hook: stdin is the host's hook JSON.
+        if len(argv) != 2:
+            print("usage: loome ext-hook NAME", file=sys.stderr)
+            return 2
+        return extensions.run_hook(SOURCE_ROOT, argv[1], sys.stdin.buffer.read())
     if argv and argv[0] == "retention-clean":
         # git runs this as `<cmd> %f` with the staged content on stdin.
         path = argv[1] if len(argv) > 1 else ""
@@ -136,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("retention", help="retention pointers of a clone")
     p.add_argument("action", choices=("apply", "check"))
     p.add_argument("--repo", type=Path, required=True)
+    ext_cli.add_parser(sub)
     p = sub.add_parser("stub-mcp", help="a recording stub MCP server (stdio)")
     p.add_argument("--name", required=True)
     p.add_argument("--log", required=True)
@@ -161,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
                                args.stub_connectors, out)
         if args.command == "fingerprint":
             return fingerprint.run(args.repo, out)
+        if args.command == "ext":
+            return ext_cli.run(SOURCE_ROOT, args, out)
         if args.command == "stub-mcp":
             return stub_mcp.serve(args.name, args.fixture, args.log)
         if args.command == "retention":

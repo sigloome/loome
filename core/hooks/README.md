@@ -4,7 +4,7 @@ loome's built-in agent hooks, ported from the workspace. Each is declared once i
 
 | id | event / matcher | script | blocks with exit 2 when |
 | --- | --- | --- | --- |
-| `session-rules` | `session_start` / (none) | [session_rules.py](session_rules.py) | never; prints the always-on rules of [core/router.md](../router.md) as `additionalContext` |
+| `session-rules` | `session_start` / (none) | [session_rules.py](session_rules.py) | never; prints the always-on rules of [core/router.md](../router.md), then the user's own rule extensions, as `additionalContext` |
 | `commit-gate` | `pre_tool_use` / `Bash` | [commit_gate.py](commit_gate.py) | a `git commit` would take a Markdown file over a BLOCK budget, or the branch's gate evidence fails |
 | `rm-guard` | `pre_tool_use` / `Bash` | [rm_guard.py](rm_guard.py) | `rm`, `unlink` or `find -delete` targets something outside a temporary directory (use `trash`) |
 | `doc-size` | `post_tool_use` / `Write\|Edit\|MultiEdit` | [doc_size.py](doc_size.py) `hook` | the edited Markdown file is over its budget (WARN or BLOCK), so the agent splits it now |
