@@ -110,7 +110,12 @@ def source_info(source: Path) -> dict:
     commit = last.stdout.strip() if last.returncode == 0 else ""
     status = git(source, "status", "--porcelain", "-z", "--", *INSTALLED_GROUPS, check=False)
     # -z entries: "XY path", with a rename's original path as the next entry.
-    paths = [e[3:] for e in status.stdout.split("\0") if len(e) > 3]
+    paths, entries = [], iter(status.stdout.split("\0"))
+    for entry in entries:
+        if len(entry) > 3:
+            paths.append(entry[3:])
+            if entry[0] in "RC":
+                next(entries, None)  # the original path of a rename or copy
     dirty = any(not is_excluded(Path(p)) for p in paths)
     return {"commit": commit or head.stdout.strip(), "dirty": dirty}
 
