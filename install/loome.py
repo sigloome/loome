@@ -147,10 +147,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("action", choices=("apply", "check"))
     p.add_argument("--repo", type=Path, required=True)
     ext_cli.add_parser(sub)
-    p = sub.add_parser("migrate", help="turn a repo's existing host config into .loome/config/")
-    p.add_argument("what", choices=("config",))
-    p.add_argument("--from", dest="src", type=Path, required=True, help="repo whose host config is read")
-    p.add_argument("--to", dest="dst", type=Path, help="repo that gets .loome/config/ (default: --from)")
+    p = sub.add_parser("migrate", help="turn existing host config into .loome/config/ (config) "
+                                       "or into the env repo (user)")
+    p.add_argument("what", choices=("config", "user"))
+    p.add_argument("--from", dest="src", type=Path, help="config: repo whose host config is read")
+    p.add_argument("--to", dest="dst", type=Path,
+                   help="config: repo that gets .loome/config/ (default: --from); "
+                        "user: the env repo checkout that gets the person layer files")
     p.add_argument("--dry-run", action="store_true", help="report only; write nothing")
     p.add_argument("--json", action="store_true", help="print the mapping report as JSON")
     p = sub.add_parser("stub-mcp", help="a recording stub MCP server (stdio)")
@@ -181,6 +184,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "ext":
             return ext_cli.run(SOURCE_ROOT, args, out)
         if args.command == "migrate":
+            if args.what == "user":
+                if args.src or not args.dst:
+                    raise LoomeError("migrate user takes --to DIR (the env repo checkout) and no --from")
+                return migrate.run_user(SOURCE_ROOT, args.dst.resolve(), args.dry_run, args.json, out)
+            if not args.src:
+                raise LoomeError("migrate config needs --from REPO")
             src = repo_root(args.src)
             dst = repo_root(args.dst) if args.dst else src
             return migrate.run(SOURCE_ROOT, src, dst, args.dry_run, args.json, out)

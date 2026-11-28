@@ -122,11 +122,12 @@ class MappingTests(MigrateTestCase):
         self.assertIn("mcp__claude-in-chrome__find", self.items(rep, "covered"))
         self.assertIn("server gitlab", self.items(rep, "covered"))  # Codex's copy, same declaration
         person = self.items(rep, "person")
-        for rule in ("Bash(ssh devbox *)", "mcp__other__read", "Bash(make bench *)"):
+        for rule in ("Bash(ssh devbox *)", "mcp__other__read", "Bash(make bench *)",
+                     "permissions.defaultMode"):  # the mode is the person's posture
             self.assertIn(rule, person)
         machine = self.items(rep, "machine")
         for item in ("Bash(/Users/someone/bin/tool *)", "mcp__0a1b2c3d-1111-2222-3333-444455556666__read",
-                     "Read(//Users/someone/notes/**)", "permissions.defaultMode", "enabledMcpjsonServers",
+                     "Read(//Users/someone/notes/**)", "enabledMcpjsonServers",
                      "approval_policy", "server figma: env PATH"):
             self.assertIn(item, machine)
         dropped = self.items(rep, "dropped")

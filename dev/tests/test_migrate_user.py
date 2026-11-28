@@ -1,0 +1,151 @@
+"""loome migrate user: the user-level host settings -> the person layer (env repo checkout).
+
+Synthetic host files only (fake HOME, CODEX_HOME in a temp dir); token values are made up.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_install import REPO, LoomeTestCase  # noqa: E402
+
+sys.path.insert(0, str(REPO / "install"))
+from loome_install import mcp_config, permissions, restore  # noqa: E402
+
+FAKE_TOKEN = "glpat-" + "FAKEFAKEFAKE1234"
+SETTINGS = {
+    "permissions": {"allow": ["Bash(make test *)", "Bash(ssh devbox *)", "mcp__gitlab__get_merge_request",
+                              "Bash(git status*)", "Bash(npm *)"],
+                    "deny": ["Bash(make wipe *)"], "defaultMode": "bypassPermissions"},
+    "skipDangerousModePermissionPrompt": True,
+    "sandbox": {"enabled": False},
+}
+CLAUDE_JSON = {"mcpServers": {
+    "gitlab": {"type": "stdio", "command": "npx", "args": ["-y", "gitlab-mcp"],
+               "env": {"GITLAB_PERSONAL_ACCESS_TOKEN": FAKE_TOKEN, "GITLAB_API_URL": "https://git.example.invalid"}},
+    "docs": {"type": "http", "url": "https://docs.example.invalid/mcp"},
+}, "projects": {}}
+CODEX = """
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+
+[sandbox_workspace_write]
+network_access = true
+
+[mcp_servers.search]
+command = "npx"
+args = ["-y", "search-mcp"]
+"""
+
+
+class MigrateUserTests(LoomeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.codex = self.tmp / "codex-home"
+        self.env["CODEX_HOME"] = str(self.codex)
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
+        self.write(self.home / ".claude/settings.json", SETTINGS)
+        self.write(self.home / ".claude.json", CLAUDE_JSON)
+        self.write(self.codex / "config.toml", CODEX)
+        self.write(self.codex / "rules/mine.rules",
+                   'prefix_rule(pattern=["make", "release"], decision="prompt")\n')
+        self.person = self.tmp / "env-repo"
+        self.person.mkdir()
+
+    def write(self, path: Path, data) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data if isinstance(data, str) else json.dumps(data, indent=2))
+
+    def migrate(self, *extra):
+        return self.loome("migrate", "user", "--to", str(self.person), *extra)
+
+    def files(self) -> dict:
+        return {p.relative_to(self.person).as_posix(): p.read_bytes()
+                for p in sorted(self.person.rglob("*")) if p.is_file()}
+
+    def test_writes_posture_rules_and_connectors(self):
+        proc = self.ok(self.migrate())
+        files = self.files()
+        self.assertEqual(sorted(files), ["connectors.json", "environments/local.json"])
+        profile = json.loads(files["environments/local.json"])
+        # Claude wins over Codex's "ask"; bypass is stored; sandbox and network come from each host.
+        self.assertEqual(profile["posture"], {"permission_mode": "bypass", "sandbox": False, "network": True})
+        pol = permissions.check(profile["permissions"], "p")
+        self.assertIn(["make", "test"], pol["commands"]["allow"])
+        self.assertIn(["ssh", "devbox"], pol["commands"]["allow"])  # the person's own, no host-alias split
+        self.assertIn(["make", "release"], pol["commands"]["ask"])
+        self.assertEqual(pol["commands"]["deny"], [["make", "wipe"]])
+        self.assertEqual(pol["tools"]["allow"], [["gitlab", "get_merge_request"]])
+        self.assertIn(["python3"], pol["commands"]["allow"])  # loome's local profile, carried along
+        self.assertNotIn(["git", "status"], pol["commands"]["allow"])  # loome's own policy covers it
+        servers = mcp_config.load_file(self.person / "connectors.json", "connectors.json")
+        self.assertEqual(sorted(servers), ["docs", "gitlab", "search"])
+        self.assertEqual(servers["gitlab"]["env"]["GITLAB_PERSONAL_ACCESS_TOKEN"],
+                         {"secret": "GITLAB_PERSONAL_ACCESS_TOKEN"})
+        self.assertEqual(servers["docs"], {"url": "https://docs.example.invalid/mcp"})
+        self.assertNotIn(FAKE_TOKEN.encode(), b"".join(files.values()))
+        self.assertNotIn(FAKE_TOKEN, proc.stdout + proc.stderr)
+        self.assertIn("permission_mode", proc.stdout)
+        restore.check_person(self.person)  # the layer restore accepts
+
+    def test_second_run_is_byte_identical(self):
+        self.ok(self.migrate())
+        first = self.files()
+        rep = json.loads(self.ok(self.migrate("--json")).stdout)
+        self.assertEqual(self.files(), first)
+        self.assertEqual({w["action"] for w in rep["written"]}, {"unchanged"})
+
+    def test_dry_run_writes_nothing(self):
+        proc = self.ok(self.migrate("--dry-run"))
+        self.assertEqual(self.files(), {})
+        self.assertIn("dry run", proc.stdout)
+        self.assertNotIn(FAKE_TOKEN, proc.stdout)
+
+    def test_hand_written_file_is_a_conflict(self):
+        mine = '{"servers": {}}\n'
+        self.write(self.person / "connectors.json", mine)
+        proc = self.migrate()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("CONFLICT", proc.stdout)
+        self.assertEqual((self.person / "connectors.json").read_text(), mine)
+        self.assertFalse((self.person / "environments").exists())  # nothing else written either
+
+    def test_unmapped_mode_is_reported_not_written(self):
+        self.write(self.home / ".claude/settings.json", {"permissions": {"defaultMode": "plan"}})
+        rep = json.loads(self.ok(self.migrate("--json")).stdout)
+        self.assertIn("permissions.defaultMode", [i["item"] for i in rep["dropped"]])
+        profile = json.loads((self.person / "environments/local.json").read_text())
+        self.assertEqual(profile["posture"]["permission_mode"], "ask")  # Codex's, Claude has none
+
+    def test_loome_rendered_entries_are_skipped(self):
+        root = self.home / ".loome"
+        helper = f"python3 {root}/install/loome.py secret-headers --bearer X"
+        data = json.loads((self.home / ".claude.json").read_text())
+        data["mcpServers"]["own-stdio"] = {"type": "stdio", "command": "python3", "env": {},
+                                           "args": [f"{root}/install/loome.py", "secret-exec", "--", "npx", "x"]}
+        data["mcpServers"]["own-http"] = {"type": "http", "url": "https://x.example.invalid",
+                                          "headers": {}, "headersHelper": helper}
+        self.write(self.home / ".claude.json", data)
+        settings = json.loads((self.home / ".claude/settings.json").read_text())
+        settings["permissions"]["deny"] += [f"Read(/{root}/secrets.env)", "Read(~/.loome/secrets.env)"]
+        settings["permissions"]["additionalDirectories"] = [str(root)]
+        self.write(self.home / ".claude/settings.json", settings)
+        rep = json.loads(self.ok(self.migrate("--json")).stdout)
+        servers = mcp_config.load_file(self.person / "connectors.json", "connectors.json")
+        self.assertEqual(sorted(servers), ["docs", "gitlab", "search"])
+        self.assertEqual(rep["dropped"], [])
+        self.assertFalse([i for i in rep["machine"] if "secrets.env" in i["item"]
+                          or "additionalDirectories" in i["item"]])
+
+    def test_user_needs_to_and_not_from(self):
+        self.assertEqual(self.loome("migrate", "user").returncode, 2)
+        self.assertEqual(self.loome("migrate", "user", "--to", str(self.person),
+                                    "--from", str(self.repo)).returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

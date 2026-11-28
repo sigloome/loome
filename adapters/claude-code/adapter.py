@@ -247,8 +247,14 @@ def migrate_read(repo: str) -> dict:
                     out["rules"].append(dict(_parse_rule(rule), source=rel, layer=layer,
                                              decision=decision, text=rule))
         for key in sorted(set(perms) - {"allow", "ask", "deny"}):
+            if key == "defaultMode":
+                # The person's own posture: it belongs in the env repo, not in the project.
+                out["notes"].append({"source": rel, "item": f"permissions.{key}", "layer": "person",
+                                     "why": "the permission mode belongs in your env repo's "
+                                            "environments/local.json posture (loome migrate user)"})
+                continue
             out["notes"].append({"source": rel, "item": f"permissions.{key}", "layer": "machine",
-                                 "why": "permission mode and extra directories belong to the "
+                                 "why": "extra directories and the like belong to the "
                                         "environment profile or the machine"})
         hooks = data.get("hooks") or {}
         if not isinstance(hooks, dict):
@@ -277,5 +283,86 @@ def migrate_read(repo: str) -> dict:
             decl = {k: s[k] for k in ("command", "args", "env", "url", "headers", "cwd") if k in s}
             decl["dropped_keys"] = sorted(set(s) - set(decl) - {"type"})
             decl["source"] = ".mcp.json"
+            out["servers"][name] = decl
+    return out
+
+
+# --- migrate user: read the user's own Claude Code config ----------------------------
+# ~/.claude/settings.json (or $CLAUDE_CONFIG_DIR/settings.json) and the user-level
+# "mcpServers" of ~/.claude.json. defaultMode, sandbox.enabled become posture keys
+# (see core/environments/README.md); loome's own rendered entries are skipped.
+
+_MODES = {"default": "ask", "acceptEdits": "accept-edits", "bypassPermissions": "bypass"}
+
+
+def _config_dir() -> Path:
+    value = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(value).expanduser().resolve() if value else Path.home().resolve() / ".claude"
+
+
+def migrate_read_user(ctx: dict) -> dict:
+    out = {"rules": [], "servers": {}, "hooks": [], "notes": [], "posture": {}, "posture_rank": 0}
+    label = "$CLAUDE_CONFIG_DIR" if os.environ.get("CLAUDE_CONFIG_DIR") else "~/.claude"
+    rel = f"{label}/settings.json"
+    path = _config_dir() / "settings.json"
+    if path.is_file():
+        data = _read_json(path)
+        perms = data.get("permissions") or {}
+        if not isinstance(perms, dict):
+            raise ValueError(f"{rel}: 'permissions' must be an object")
+        # What loome's own user install renders (render_permissions) is not the user's.
+        own = {f"Read(/{ctx['root']}/secrets.env)", f"Read({ctx['ref']}/secrets.env)"}
+        for decision in ("allow", "ask", "deny"):
+            rules = perms.get(decision) or []
+            if not isinstance(rules, list):
+                raise ValueError(f"{rel}: permissions.{decision} must be a list")
+            for rule in rules:
+                if isinstance(rule, str) and rule not in own:
+                    out["rules"].append(dict(_parse_rule(rule), source=rel, layer="user",
+                                             decision=decision, text=rule))
+        mode = perms.get("defaultMode")
+        if mode is not None:
+            if mode in _MODES:
+                out["posture"]["permission_mode"] = _MODES[mode]
+            else:
+                out["notes"].append({"source": rel, "item": "permissions.defaultMode",
+                                     "layer": "dropped", "why": "no loome posture for this mode"})
+        for key in sorted(set(perms) - {"allow", "ask", "deny", "defaultMode"}):
+            if key == "additionalDirectories" and perms[key] == [ctx["root"]]:
+                continue  # loome's own
+            out["notes"].append({"source": rel, "item": f"permissions.{key}", "layer": "machine",
+                                 "why": "paths and the like stay on this machine"})
+        sandbox = data.get("sandbox")
+        if sandbox is not None:
+            if not isinstance(sandbox, dict):
+                raise ValueError(f"{rel}: 'sandbox' must be an object")
+            if isinstance(sandbox.get("enabled"), bool):
+                out["posture"]["sandbox"] = sandbox["enabled"]
+            for key in sorted(set(sandbox) - {"enabled"}):
+                out["notes"].append({"source": rel, "item": f"sandbox.{key}", "layer": "machine",
+                                     "why": "no loome form; stays on this machine"})
+        for key in sorted(set(data) - {"permissions", "sandbox", "$schema"}):
+            if key == "hooks":
+                out["notes"].append({"source": rel, "item": key, "layer": "dropped",
+                                     "why": "loome registers its own hooks; port any other as an "
+                                            "extension (loome ext)"})
+            elif key == "skipDangerousModePermissionPrompt":
+                out["notes"].append({"source": rel, "item": key, "layer": "machine",
+                                     "why": "the host's own acknowledgement of its bypass warning; "
+                                            "stays on this machine"})
+            else:
+                out["notes"].append({"source": rel, "item": key, "layer": "machine",
+                                     "why": "machine or session setting"})
+    state = _state_file()
+    if state.is_file():
+        servers = _read_json(state).get("mcpServers") or {}
+        if not isinstance(servers, dict):
+            raise ValueError(f"{state.name}: 'mcpServers' must be an object")
+        for name, s in sorted(servers.items()):
+            if not isinstance(s, dict) or owns_mcp(s, ctx):
+                continue
+            decl = {k: s[k] for k in ("command", "args", "env", "url", "headers", "cwd") if k in s}
+            decl["dropped_keys"] = sorted(set(s) - set(decl) - {"type"})
+            decl["source"] = f"{state.name} (user)"
             out["servers"][name] = decl
     return out
