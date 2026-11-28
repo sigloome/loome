@@ -31,6 +31,36 @@ The user's direction; to be surveyed, nothing decided yet.
 > This flow is quite similar with quite similar to the way we, to the way we build a field,
 > Build a feature so I thought it so maybe I think we should show this this bug and feature should sell workflow basically but they do have some separate requirements, yeah that's what I think and do you mean server survey on this topic and make some suggestions.
 
+## 2026-11-28 (store selection: constraint answers)
+
+The user's answers to the store survey's constraint questions (workspace `local/research/harness-agnostic-core/M3-store-selection.md` §2.3), as relayed by the main session.
+
+- **Hosting:** no preference. Overseas SaaS and China or intranet hosting are both allowed. It is a trade-off to show, not a filter.
+- **Ops and budget:** no preference. The survey compares running each finalist on a company server, on a small budget the user maintains, and on a free or serverless tier.
+- **Reach and writers:** "all". Cloud sessions need the data, so the store must be reachable from the internet. Colleagues write, and so does the bot. 〔Agent's reading of "all" across the three sub-questions in that question.〕
+- **Tooling:** the user chose "Something else" and wrote nothing. 〔The main session's reading: installing trial tools on this Mac is not approved, so spikes use only what is already installed. Whether the loome CLI may add a DB driver stays open.〕
+- **Time cap:** no answer. 〔The main session's working assumption: report within the working day.〕
+
+### 用户原话
+
+Hosting:
+
+> [No preference]
+
+Ops and budget:
+
+> [No preference]
+
+Reach and writers:
+
+> all
+
+Tooling (option picked, no text given):
+
+> Something else
+
+Time cap: no answer.
+
 ## 2026-11-28 (store selection: a full database comparison first)
 
 - **The database choice gets a thorough comparison before any store is picked.** It shouldn't be limited to the options the user or the agent named: what the user stores today is not necessarily the best fit, so the requirements come from how the data is used, not from the current files. The survey's four open questions (where the store is hosted, IDs, merging requirement and iteration, intake in the shared store) stay open until this comparison is done. 〔Agent's reading: the "central Postgres" recommendation in workspace `M2-shared-store.md` is not accepted yet.〕
