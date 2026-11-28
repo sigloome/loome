@@ -16,6 +16,7 @@ Python standard library only.
 | --- | --- |
 | `delivery.py` | the agent CLI (below) |
 | `config.py`, `data.py`, `intake.py`, `gates.py` | config lookup, the `loome data` client, the intake queue, the stage gates |
+| `decision_check.py` | the decision recheck behind `decisions`, for review |
 | `testing.py` | tests as the definition of done: select, run, record and check an item's tests |
 | `pure.py` and its modules | pure helpers: daily allocation, sync intent, work summary, git snapshot, spec checks |
 | [docs/intake.md](docs/intake.md) | intake states, fields, priorities, rules |
@@ -80,6 +81,7 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | `config` | the config file and repo root, `project`, the resolved `paths` (intake rules, intake guide, requirements workdir, provider rules), `entrypoints`, the data CLI and the known intake sources |
 | `data <command> …` | runs `loome data <command> …` with its own envelope and exit codes |
 | `tasks <iteration>` | the iteration's tasks (records whose `parent` is it) |
+| `decisions <iteration> [--path repo:path …]` | review: the decisions binding the iteration and the changed paths, with superseded, revised, undecided and conflicting ones flagged ([stages.md](docs/stages.md), DV-11) |
 | `intake add/list/show/decide/edit/repro/start/apply-rules …` | the intake queue; see [docs/intake.md](docs/intake.md) |
 | `gate check --evidence FILE [--phase P]` | check a phase's gates against an evidence file; writes nothing |
 | `gate advance <iteration> --phase P --evidence FILE --by WHO [--rework-reason R]` | check, then record the phase and work-item status on the iteration |

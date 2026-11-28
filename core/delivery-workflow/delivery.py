@@ -19,6 +19,7 @@ sys.path.insert(0, str(HERE))
 
 import config as cfg  # noqa: E402
 import data as data_mod  # noqa: E402
+import decision_check  # noqa: E402
 import gates  # noqa: E402
 import intake  # noqa: E402
 import pure  # noqa: E402
@@ -127,6 +128,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("tasks", help="the tasks of an iteration (records whose parent is it)")
     s.add_argument("iteration")
+    s = sub.add_parser("decisions", help="review: the decisions binding an iteration and changed paths, "
+                                         "with replaced, revised, undecided and conflicting ones flagged")
+    s.add_argument("iteration")
+    s.add_argument("--path", action="append", metavar="REPO:PATH",
+                   help="a changed path; decisions whose scopes cover it are included (repeatable)")
     sub.add_parser("data", help="run `loome data`: delivery.py data <command> …")
 
     tp = sub.add_parser("test", help="a work item's tests: select, run, record, status (docs/tests.md)")
@@ -292,6 +298,8 @@ def run(a):
         tasks = [t for t in db.q(kind="task") if t["data"].get("parent") == it["id"]]
         return {"iteration": {"id": it["id"], "alias": it["alias"], "title": it["data"].get("title")},
                 "tasks": tasks}, warnings
+    if a.cmd == "decisions":
+        return decision_check.check(db, a.iteration, a.path), warnings
     rules_path = Path(a.rules) if a.rules else conf.rules_path
     rules = intake.load_rules(rules_path) if rules_path else None
     q = intake.Intake(db, conf.project, rules)
@@ -337,7 +345,7 @@ def main(argv=None) -> int:
     except testing.TestsError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
-    except (intake.IntakeError, gates.GateError, cfg.ConfigError) as exc:
+    except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError) as exc:
         code = getattr(exc, "code", "invalid")
         emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc)}})
         return EXIT_USAGE if code == "usage" else EXIT_ERROR

@@ -150,6 +150,14 @@ class TestRecords(DataStoreCase):
         self.assertEqual(len(self.cli("q", "--project", "repo-a", db=self.a)["data"]), 1)
         self.assertEqual(len(self.cli("q", "--text", "NEW", db=self.a)["data"]), 1)
 
+        # --repo: a record listing the repo in `repos`, or with a scope in it.
+        web = self.add(self.a, "research", "web only", "--set", 'repos=["web"]')
+        hits = {h["alias"] for h in self.cli("q", "--repo", "web", db=self.a)["data"]}
+        self.assertEqual(hits, {web["alias"]})
+        hits = {h["alias"] for h in self.cli("q", "--repo", "repo-a", db=self.a)["data"]}
+        self.assertEqual(hits, {new["alias"]})
+        self.assertEqual(self.cli("q", "--repo", "api", db=self.a)["data"], [])
+
         self.cli("unlink", new["alias"], "supersedes", old["alias"], db=self.a)
         hits = self.cli("q", "--kind", "decision", db=self.a)["data"]
         self.assertEqual(len(hits), 2)
@@ -817,6 +825,15 @@ class TestDecisionLookup(DataStoreCase):
         marked = {r["legacy"][0]: r["revised_by"] for r in rows}
         self.assertEqual(self.legacy_of(marked["9.9.8/D-190"]), ["9.9.8/D-417"])
         self.assertIsNone(marked["9.9.8/D-417"])
+
+    def test_text_searches_the_decision_fields(self):
+        # iteration-record.md keeps a decision's content in these fields, not in body.
+        for field in ("question", "recommendation", "decision", "user_words"):
+            with self.subTest(field=field):
+                word = f"zq{field.replace('_', '')}"
+                rec = self.add(self.a, "decision", "untitled", "--set", f"{field}=use {word} here")
+                rows = self.cli("q", "--kind", "decision", "--text", word, db=self.a)["data"]
+                self.assertEqual([r["alias"] for r in rows], [rec["alias"]])
 
     def test_router_carries_the_lookup_rule(self):
         # The screen's arm B never opened iteration-record.md, so the rule must be always-on.

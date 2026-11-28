@@ -49,7 +49,7 @@ The database is `<state root>/data/loome.db`, using the state root of the instal
 | `add <kind> --title … [--status/--project/--parent] [--data JSON\|-\|@file] [--set k=v] [--op-id ID] [--dry-run]` | add a record. Repeating the same `--op-id` returns the first result |
 | `update <ref> [--expect-rev N] [fields…] [--replace]` | write a new version. A stale `--expect-rev` fails with exit 3 |
 | `get <ref> [--fields a,b]` | one record with its links |
-| `q [--kind] [--project] [--status] [--linked REF [--rel R]] [--path repo:path] [--text T] [--include-superseded] [--fields]` | query records |
+| `q [--kind] [--project] [--status] [--linked REF [--rel R]] [--path repo:path] [--repo NAME] [--text T] [--include-superseded] [--fields]` | query records. `--repo` matches records that list the repo in `repos` or have a scope in it. `--text` searches `title`, `body`, `summary` and a decision's `question`, `recommendation`, `decision` and `user_words` |
 | `history <ref>` | every version of a record |
 | `link` / `unlink <src> <rel> <dst>` | add or remove a link |
 | `merge <file.db\|export.jsonl> [--include-private] [--dry-run]` | merge another store or export into this one |

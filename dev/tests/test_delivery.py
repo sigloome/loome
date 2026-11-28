@@ -381,6 +381,19 @@ class GateTests(DeliveryTestCase):
         plan.update(root_cause=self.passed(), fix_decision=self.passed(choice="A", candidates=["A"]))
         f = self.evidence("planned", plan, kind="bug")
         self.assertIn("two or more candidates", self.fails("gate", "check", "--evidence", str(f))["message"])
+        # Two names alone are not a comparison: each candidate carries its benchmark result.
+        plan["fix_decision"] = self.passed(choice="A", candidates=["A", "B"])
+        f = self.evidence("planned", plan, kind="bug")
+        self.assertIn("benchmark result", self.fails("gate", "check", "--evidence", str(f))["message"])
+        plan["fix_decision"] = self.passed(choice="A", candidates=[
+            {"name": "A", "result": "repro green in TR-1a2b3c4d, 2 ms"}, {"name": "B"}])
+        f = self.evidence("planned", plan, kind="bug")
+        self.assertIn("benchmark result", self.fails("gate", "check", "--evidence", str(f))["message"])
+        plan["fix_decision"] = self.passed(choice="A", candidates=[
+            {"name": "A", "result": "repro green in TR-1a2b3c4d, 2 ms"},
+            {"name": "B", "result": "repro green, 3 related tests fail"}])
+        f = self.evidence("planned", plan, kind="bug")
+        self.ok("gate", "check", "--evidence", str(f))
         plan["fix_decision"] = self.passed(choice="A", skip_reason="one obvious fix: off-by-one")
         f = self.evidence("planned", plan, kind="bug")
         self.ok("gate", "check", "--evidence", str(f))
@@ -414,7 +427,8 @@ class GateTests(DeliveryTestCase):
         plan = {"plan": self.passed(), "ui_basis": self.passed(no_ui_reason="x")}
         f = self.evidence("planned", plan)
         self.fails("gate", "advance", "r1", "--phase", "planned", "--evidence", str(f), "--by", "agent", error="gate")
-        plan.update(root_cause=self.passed(), fix_decision=self.passed(choice="A", candidates=["A", "B"]))
+        plan.update(root_cause=self.passed(), fix_decision=self.passed(choice="A", candidates=[
+            {"name": "A", "result": "repro green"}, {"name": "B", "result": "repro still red"}]))
         f = self.evidence("planned", plan)
         self.ok("gate", "advance", "r1", "--phase", "planned", "--evidence", str(f), "--by", "agent")
         self.ok("gate", "advance", "r1", "--phase", "implementing", "--evidence", str(f), "--by", "agent")
@@ -456,6 +470,63 @@ class DataTests(DeliveryTestCase):
         self.assertEqual([d["id"] for d in self.ok("data", "q", "--kind", "decision", "--path", "web:src/cache/a.py")],
                          [dec["id"]])
         self.assertEqual([d["id"] for d in self.ok("data", "q", "--kind", "decision", "--linked", "REQ-1")], [dec["id"]])
+
+
+class DecisionRecheckTests(DeliveryTestCase):
+    """`delivery.py decisions`: the mechanical half of review check DV-11."""
+
+    def decision(self, title, *extra):
+        return self.ok("data", "add", "decision", "--title", title, *extra)["record"]
+
+    def test_flags_replaced_revised_undecided_and_conflicting(self):
+        self.ok("data", "init")
+        self.ok("data", "add", "iteration", "--title", "req", "--set", "legacy=[\"REQ-9\"]")
+        q = "question=who sees unassigned leads"
+        old = self.decision("old rule", "--status", "decided", "--set", q, "--set", "decision=every campus")
+        new = self.decision("new rule", "--status", "decided", "--set", q, "--set", "decision=head office only")
+        narrowed = self.decision("teachers claim", "--status", "decided")
+        reviser = self.decision("no claiming in app", "--status", "decided")
+        open_q = self.decision("open question")
+        same_q = self.decision("other answer", "--status", "decided", "--set", q, "--set", "decision=nobody")
+        a = self.decision("cache on", "--status", "decided", "--set", "scopes=[\"web:src/cache/*\"]")
+        b = self.decision("cache off", "--status", "decided")
+        self.ok("data", "link", new["id"], "supersedes", old["id"])
+        self.ok("data", "link", reviser["id"], "revises", narrowed["id"])
+        self.ok("data", "link", a["id"], "conflicts_with", b["id"])
+        for d in (old, new, narrowed, open_q, same_q, b):
+            self.ok("data", "link", d["id"], "applies_to", "REQ-9")
+
+        out = self.ok("decisions", "REQ-9", "--path", "web:src/cache/a.py")
+        kinds = {(f["kind"], f["decision"]) for f in out["findings"]}
+        self.assertEqual(kinds, {("superseded", old["alias"]), ("revised", narrowed["alias"]),
+                                 ("not_decided", open_q["alias"])})
+        conflicts = sorted((c["kind"], sorted(c["decisions"])) for c in out["conflicts"])
+        self.assertEqual(conflicts, [("linked", sorted([a["alias"], b["alias"]])),
+                                     ("same_question", sorted([new["alias"], same_q["alias"]]))])
+        via = {d["alias"]: d["via"] for d in out["decisions"]}
+        self.assertEqual(via[a["alias"]], ["path web:src/cache/a.py"])
+        self.assertNotIn(reviser["alias"], via)  # not linked and no scope: not pulled in
+        self.assertFalse(out["clean"])
+
+    def test_clean_when_nothing_to_flag(self):
+        self.ok("data", "init")
+        it = self.ok("data", "add", "iteration", "--title", "req")["record"]
+        d = self.decision("one rule", "--status", "decided")
+        self.ok("data", "link", d["id"], "applies_to", it["id"])
+        out = self.ok("decisions", it["alias"])
+        self.assertTrue(out["clean"])
+        self.assertEqual([x["alias"] for x in out["decisions"]], [d["alias"]])
+        self.fails("decisions", d["alias"], error="usage")
+        self.fails("decisions", it["alias"], "--path", "no-colon", error="usage")
+
+    def test_review_documents_carry_the_check(self):
+        review = REPO / "core" / "skills" / "reviewing-changes" / "references"
+        dim = (review / "dimensions" / "verification.md").read_text(encoding="utf-8")
+        self.assertIn("| DV-11 |", dim)
+        self.assertIn("delivery.py decisions <iteration> --path <repo>:<path>", dim)
+        self.assertIn("recorded decisions", (review / "review-process.md").read_text(encoding="utf-8"))
+        stages = (REPO / "core" / "delivery-workflow" / "docs" / "stages.md").read_text(encoding="utf-8")
+        self.assertIn("delivery.py decisions", stages)
 
 
 class PureAndConfigTests(DeliveryTestCase):

@@ -11,8 +11,12 @@ import json
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
-from test_delivery import DeliveryTestCase, write_json
+# Run by module path too (python3 -m unittest dev.tests.test_testing), not only by discover.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from test_delivery import REPO, DeliveryTestCase, write_json  # noqa: E402
 
 PASSING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_{name}(self):\n        self.assertTrue({value})\n"
 
@@ -166,6 +170,25 @@ class SelectionTests(TestsTestCase):
         self.write(".gitkeep", "")
         self.commit("base")
         self.git("branch", "base")
+
+
+class LoomeOwnTestsConfig(TestsTestCase):
+    """loome's own work items select and run their tests through dev/loome-project.json."""
+
+    def test_item_tests_select_and_run_with_loomes_config(self):
+        conf = str(REPO / "dev" / "loome-project.json")
+        it = self.item()
+        # A loome test imports its siblings by bare name, as dev/tests does.
+        self.write("dev/tests/test_base.py", "VALUE = True\n")
+        self.write("dev/tests/test_mall.py", f"# [{it['alias']}]\nimport unittest\n\nfrom test_base import VALUE\n\n"
+                   "class T(unittest.TestCase):\n    def test_it(self):\n        self.assertTrue(VALUE)\n")
+        self.commit()
+        sel = self.ok("--config", conf, "test", "select", "--repo", "loome", "--item", it["alias"])
+        self.assertEqual(sel["files"], ["dev/tests/test_mall.py"])
+        run = self.ok("--config", conf, "test", "run", "--repo", "loome", "--item", it["alias"])
+        self.assertEqual((run["outcome"], run["counts"]["total"]), ("passed", 1), run)
+        policy = self.ok("--config", conf, "test", "policy", "--repo", "loome", "--trigger", "merge")
+        self.assertEqual((policy["full_suite"], policy["full_required"]), ("on_merge", True))
 
 
 class RunAndStatusTests(TestsTestCase):

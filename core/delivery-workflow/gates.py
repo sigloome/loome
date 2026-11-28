@@ -81,8 +81,12 @@ def check_gate_contents(phase: str, combined: dict, base_dir=None, work_type: st
         if gate == "fix_decision":
             require(item.get("choice"), "fix_decision must name the chosen fix")
             candidates = item.get("candidates")
-            require((isinstance(candidates, list) and len(candidates) >= 2) or item.get("skip_reason"),
-                    "fix_decision needs two or more candidates compared, or skip_reason when one fix is obvious")
+            if not item.get("skip_reason"):
+                require(isinstance(candidates, list) and len(candidates) >= 2,
+                        "fix_decision needs two or more candidates compared, or skip_reason when one fix is obvious")
+                # Each candidate carries what the comparison found, not just its name.
+                require(all(isinstance(c, dict) and c.get("name") and c.get("result") for c in candidates),
+                        "each fix_decision candidate needs a name and its benchmark result")
     check_ui_evidence(gates, combined, base_dir)
 
 

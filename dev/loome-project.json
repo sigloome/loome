@@ -1,0 +1,16 @@
+{
+  "delivery": {
+    "project": "loome",
+    "tests": {
+      "loome": {
+        "files": ["dev/tests/test_*.py"],
+        "commands": {
+          "files": "PYTHONPATH=dev/tests python3 -B -m unittest {files}",
+          "full": "sh dev/check.sh"
+        },
+        "count": "^Ran (?P<total>\\d+) tests?",
+        "full_suite": "on_merge"
+      }
+    }
+  }
+}

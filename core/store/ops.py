@@ -196,8 +196,13 @@ def superseded_ids(db) -> set[str]:
 
 # -- queries ---------------------------------------------------------------
 
+# Fields `q --text` searches: the title and body, plus the fields a decision record
+# keeps its content in (core/delivery-workflow/docs/iteration-record.md).
+TEXT_FIELDS = ("title", "body", "summary", "question", "recommendation", "decision", "user_words")
+
+
 def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=None,
-          text=None, include_superseded=False) -> list[dict]:
+          text=None, include_superseded=False, repo=None) -> list[dict]:
     # text: one word or a list of them; a record matches when it contains any.
     words = [w.lower() for w in ([text] if isinstance(text, str) else text or []) if w]
     links = present_links(db)
@@ -235,9 +240,12 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
             continue
         if path and not _matches_path(data.get("scopes", []), path):
             continue
-        if words and not any(w in (data.get("title", "") + "\n" + str(data.get("body", ""))).lower()
-                             for w in words):
+        if repo and not _in_repo(data, repo):
             continue
+        if words:
+            hay = "\n".join(str(data[k]) for k in TEXT_FIELDS if data.get(k) is not None).lower()
+            if not any(w in hay for w in words):
+                continue
         item = view(db, rec)
         for rel_name, key in (("revises", "revised_by"), ("supersedes", "superseded_by")):
             by = replaced_by.get((rec["id"], rel_name))
@@ -253,6 +261,12 @@ def _ref(db, ident: str) -> dict:
     if not rec:
         return {"id": ident}
     return {"alias": rec["alias"], "legacy": head_data(db, rec).get("legacy", [])}
+
+
+def _in_repo(data: dict, repo: str) -> bool:
+    """A record belongs to a repo when it lists it in `repos` or has a scope in it."""
+    return repo in data.get("repos", []) or any(
+        scope.partition(":")[0] == repo for scope in data.get("scopes", []))
 
 
 def _matches_path(scopes: list[str], path: str) -> bool:

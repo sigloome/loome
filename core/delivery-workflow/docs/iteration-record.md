@@ -42,7 +42,7 @@ python3 -B <loome>/core/delivery-workflow/delivery.py data update <decision> --e
   --data '{"decision": "…", "decided_by": "<username>", "decided_at": "2026-11-28", "user_words": "…"}'
 ```
 
-To find what constrains a change: `q --kind decision --linked <iteration>`, `q --kind decision --path <repo>:<path>`, or `q --kind decision --text <word>`. Superseded decisions drop out unless `--include-superseded`. A result with `revised_by` still matches but was narrowed later: read each reviser and keep only the part of the old decision it leaves standing.
+To find what constrains a change: `q --kind decision --linked <iteration>`, `q --kind decision --path <repo>:<path>`, `q --kind decision --repo <repo>`, or `q --kind decision --text <word>` (it searches the title, body, question, recommendation, decision and user_words). Superseded decisions drop out unless `--include-superseded`. A result with `revised_by` still matches but was narrowed later: read each reviser and keep only the part of the old decision it leaves standing.
 
 These queries find candidates, not the answer. When asked which decisions constrain a change, report only the ones still in force that the change has to obey: each one would make the proposed approach wrong or change how it is built. Leave out decisions that are merely on the same topic, explain the background, or constrain neighbouring work. Name each reported decision's effect in one line; if you mention a replaced or background decision for context, say so and keep it off the final list. The same applies when the record is still Markdown: follow "被 D-x 取代", "取代 D-x" and "修订 D-x" in the status column before reporting a row.
 

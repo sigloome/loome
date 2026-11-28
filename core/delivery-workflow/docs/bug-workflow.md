@@ -9,14 +9,14 @@ Bugs and features share one workflow: the same intake, the same phases, the same
 
 ## Flow
 
-1. **Report.** Whoever finds the problem (a person, a bot, the automatic feedback loop) writes a report with:
+1. **Report.** (Written by hand for now: the automatic collector that assembles the environment and routes the report is deferred, decisions.md, "2026-11-29 (conformance fixes: data store, review, bugs, tests)".) Whoever finds the problem (a person, a bot, the automatic feedback loop) writes a report with:
    - what happens, and what was expected;
    - steps to reproduce;
    - the environment: versions, host and its version, project and installed modules, a config summary, doctor output, recent errors.
 
    The report is sanitized first (no secrets, chat text or personal data) and confirmed by the reporter before it is sent. Automatic signals are grouped by fingerprint and become a report only past a threshold.
 2. **Route to the owner.** Each component registers its report channel and owner, so the reporter needn't know where to send it:
-   - problems in loome itself go to issues on the loome repository's mirror where colleagues can reach it (decisions.md);
+   - problems in loome itself go to issues on loome's GitLab mirror, the second push URL of the loome repository's `origin`, where colleagues can reach them (decisions.md, "2026-11-28 (bug workflow decisions)");
    - problems in a project go to the platform the project's config names.
 
    The owner takes the report into [intake](intake.md): `source` by channel, the original report's ID or link in `ref`, `kind` `bug`.
@@ -48,7 +48,7 @@ These keys add to the phase evidence in [stages.md](stages.md). `delivery.py gat
 | Point | Key | Content |
 | --- | --- | --- |
 | before intake accept | `repro` (on the intake item) | repro script or failing test, and its environment |
-| entering `planned` | `root_cause`, `fix_decision` | the root cause; `fix_decision.candidates` (two or more, with the benchmark result) or `fix_decision.skip_reason`; `fix_decision.choice` and why |
+| entering `planned` | `root_cause`, `fix_decision` | the root cause; `fix_decision.candidates` (two or more, each `{"name", "result"}`: the candidate and its benchmark result) or `fix_decision.skip_reason`; `fix_decision.choice` and why |
 | entering `verified` and later | `regression_test` | the repro test passes and stays in the suite; `runs` lists the red and the green `TR-…` aliases |
 | entering `completed` | `reporter_notified` | the record of telling the reporter |
 

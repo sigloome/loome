@@ -164,8 +164,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--linked", help="only records linked to this one")
     q.add_argument("--rel", help="with --linked: only this relation")
     q.add_argument("--path", help="<repo>:<path>; records whose scopes match")
+    q.add_argument("--repo", help="records that list this repo in `repos` or have a scope in it")
     q.add_argument("--text", action="append",
-                   help="title or body contains this text (repeatable: records matching any)")
+                   help="title, body or a decision's question, recommendation, decision or "
+                        "user_words contains this text (repeatable: records matching any)")
     q.add_argument("--include-superseded", action="store_true")
     q.add_argument("--fields")
 
@@ -343,7 +345,7 @@ def run(args, adapter) -> tuple[object, list[str], int]:
             out = select_fields(ops.query(
                 db, kind=args.kind, project=args.project, status=args.status, linked=args.linked,
                 rel=args.rel, path=args.path, text=args.text,
-                include_superseded=args.include_superseded), args.fields)
+                include_superseded=args.include_superseded, repo=args.repo), args.fields)
         elif args.cmd == "history":
             out = ops.history(db, ops.resolve(db, args.ref))
         elif args.cmd in ("link", "unlink"):

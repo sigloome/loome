@@ -2,6 +2,25 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-29 (conformance fixes: data store, review, bugs, tests)
+
+A read-only review of loome `967f62e` against the user's recorded words found gaps (workspace `local/research/loome-conformance/part-b-data-delivery-tests.md`). The user asked that loome be kept to what they said; the fixes below follow their earlier words, quoted under each item, and the details were decided by the agent.
+
+- **`q --text` finds a decision by its content.** It searched only `title` and `body`, but [iteration-record.md](../core/delivery-workflow/docs/iteration-record.md) tells agents to keep a decision in `question`, `recommendation`, `decision` and `user_words`, so a decision written that way was not found. It now searches `title`, `body`, `summary` and those four fields. User: "if it's not well organized, the agent will just fail to find them" (2026-11-28, data model).
+- **`q --repo NAME`.** Records list their repos in `repos`, but nothing could query by it. `--repo` matches a record that lists the repo in `repos` or has a scope in it. Recorded on 2026-11-28 from the eval session's reading of the user's dictation: "data must be queryable by repo"; the data-model section: "how a project gets all its related data, including data belonging to one or more repos".
+- **Review rechecks decisions against the code (review check DV-11).** `delivery.py decisions <iteration> --path <repo>:<path> …` pulls the decisions linked to the iteration and those whose scopes cover the changed files. It flags what can be found mechanically: a linked decision that was superseded, a revised one (read the reviser), one still `proposed` or `rejected`, and pairs in force that give different answers to the same `question` or that a `conflicts_with` link names. The reviewer judges the rest: conflicts in meaning, and whether the diff obeys each decision in force (must-fix, citing alias and file:line). A conflict between decisions goes to the user, since settling it is their decision. Wired into the `review` evidence in [stages.md](../core/delivery-workflow/docs/stages.md), the verification review document and its trigger. `conflicts_with` is a new link relation name; links already take any lower_snake name. User: "in our review phase, we should recheck the decisions with the code to make sure: First, the decision is okay and there are no conflicts. Second, the implementation fits into the decisions."
+- **The fix decision needs the benchmark result.** `fix_decision.candidates` now has to be two or more `{"name", "result"}` objects; bare names no longer pass (`skip_reason` still replaces the comparison when one fix is obvious). Basis: "2026-11-28 (bug workflow decisions)", item 4, accepted with "Go as what you recommended".
+- **loome's own tests run through the test workflow.** [dev/loome-project.json](../dev/loome-project.json) declares `delivery.tests.loome` (test files `dev/tests/test_*.py`, run with `dev/tests` on the import path; the full suite is `dev/check.sh`, `on_merge`). A loome work item's tests carry its alias like any project's, and `delivery.py --config dev/loome-project.json test select|run --repo loome --item <alias>` works on loome. The file sits in `dev/` because `.loome/` is install output. User (2026-11-28, bench preflight): "the development of the harness itself should also obey that workflow".
+- **Tests pass outside a git checkout.** `pure.py check-specs` reads every payload key before inspecting git, so a missing key fails the same way anywhere; `test_testing` puts its own folder on the import path, so it also runs by module path; the full suite passes from a plain `git archive` copy.
+- **The GitLab mirror is named.** [bug-workflow.md](../core/delivery-workflow/docs/bug-workflow.md) says bugs in loome go to issues on loome's GitLab mirror (the second push URL of `origin`), item 3 of the bug workflow decisions. The host isn't written into the docs.
+- **Deferred: the automatic bug-report collector.** The user asked to "collect the problem automatically including the environment, the necessary environment configuration, the way to reproduce it" and to route the report to a proper channel (2026-11-28, bug fixing as a workflow). No command assembles or routes the report yet; reports are written by hand, and bug-workflow.md says so. Trigger to build it: the feedback-loop work, or the first report from someone else using loome. Not in this change.
+
+### 用户原话
+
+（经 skill-system 会话转达）
+
+> review the result with respect to the things we talked about these days, and do a review and test to keep it identical to what I said
+
 ## 2026-11-29 (project rules and prompts on loome's own commands, after the final A/B run)
 
 The final A/B run (workspace `local/research/harness-skills-framework/ab-final-20261129.md`, "Why B fails") found two loome gaps. The skill-system session relayed the user's approval to fix them and re-run; the details below were decided by the agent under the recorded decisions, and the user can overturn them.

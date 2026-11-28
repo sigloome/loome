@@ -28,8 +28,10 @@ def run_pure(command: str, payload: dict) -> object:
         if command == "snapshot":
             return snapshot_repo(payload["repo_path"])
         if command == "check-specs":
-            snapshot = snapshot_repo(payload["repo_path"])
-            return check_specs(payload["profile"], snapshot, payload["attestations"])
+            # Read every key before inspecting git, so a bad payload fails the same way anywhere.
+            repo_path, profile, attestations = (payload["repo_path"], payload["profile"],
+                                                payload["attestations"])
+            return check_specs(profile, snapshot_repo(repo_path), attestations)
         if command == "summary":
             return summarize_work(payload["records"], payload["reporting_timezone"])
         if command == "allocate":

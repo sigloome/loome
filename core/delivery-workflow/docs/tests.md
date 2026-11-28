@@ -1,6 +1,6 @@
 # Tests as the definition of done
 
-A feature is ready, and a bug is fixed, exactly when the tests that encode it pass. This applies to every work item (iteration or task) and every bug, in every repo the project builds, and to loome itself.
+A feature is ready, and a bug is fixed, exactly when the tests that encode it pass. This applies to every work item (iteration or task) and every bug, in every repo the project builds, and to loome itself (its config is `dev/loome-project.json`: `delivery.py --config dev/loome-project.json test … --repo loome`).
 
 Basis: decisions.md, "2026-11-28 (tests as the definition of done for project work)" (the user's request) and "… the user's answers". The survey is kept in the workspace that asked for it.
 

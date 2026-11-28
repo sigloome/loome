@@ -34,6 +34,8 @@ flowchart TD
 
 The `tests` evidence is the item's own tests passing ([tests.md](tests.md)): list the passing runs' `TR-…` aliases in its `runs`. Before a merge into a main branch, the repo's full-suite policy applies. The reviewer applies [test-rubric.md](test-rubric.md).
 
+The `review` evidence includes the decision recheck (review check DV-11): `delivery.py decisions <iteration> --path <repo>:<path> …`, one `--path` per changed file. It pulls the decisions linked to the iteration and those whose scopes cover the changed files, and flags superseded, revised and undecided ones and conflicting pairs; the reviewer then checks that the decisions in force don't contradict each other and that the code obeys each one. A conflict between decisions goes to the user.
+
 Bugs add `root_cause` and `fix_decision` (planned on), `regression_test` (verified on) and `reporter_notified` (completed); see [bug-workflow.md](bug-workflow.md).
 
 ## Checking and advancing
@@ -69,7 +71,7 @@ UI evidence fields (checked):
 
 UI evidence is bound to fingerprints like tests: after new commits past `verified`, rerun `render` and update `design_check` before test deployment. See [tech-design-doc.md](tech-design-doc.md).
 
-`fix_decision` (bugs) needs `choice` and either `candidates` (two or more) or `skip_reason`.
+`fix_decision` (bugs) needs `choice` and either `candidates` (two or more, each `{"name", "result"}` with what the benchmark found) or `skip_reason`.
 
 The tool can't verify that a person really confirmed, or that a deployment really served the version. Take that evidence from the user's own messages and real tool results; never sign off human acceptance yourself.
 
