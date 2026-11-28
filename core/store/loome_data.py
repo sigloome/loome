@@ -213,15 +213,6 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-DB_MAGIC = b"SQLite format 3\x00"
-
-
-def is_database(path: Path) -> bool:
-    """git hands drivers temporary files without the original name, so sniff the content."""
-    with open(path, "rb") as fh:
-        return fh.read(len(DB_MAGIC)) == DB_MAGIC
-
-
 def load_export(adapter, path: Path):
     mem = adapter.open_memory()
     with open(path, encoding="utf-8") as fh:
@@ -234,9 +225,15 @@ def open_source(adapter, source: str):
     path = Path(source).expanduser()
     if not path.is_file():
         raise UsageError(f"merge source not found: {source}")
-    if is_database(path):
+    # git hands drivers temporary files without the original name, so the backend sniffs content.
+    if adapter.is_store_file(path):
         return adapter.open_store(path, readonly=True)
     return load_export(adapter, path)
+
+
+def write_export(db, path: Path) -> None:
+    lines = [json.dumps(x, ensure_ascii=False, sort_keys=True) for x in ops.export_lines(db, include_private=True)]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def load_importer(name: str):
@@ -296,22 +293,21 @@ def run(args, adapter) -> tuple[object, list[str], int]:
     warnings: list[str] = []
     if args.cmd == "merge-driver":
         ours, theirs = Path(args.ours), Path(args.theirs)
-        db_mode = is_database(ours)
-        if db_mode != is_database(theirs):
+        db_mode = adapter.is_store_file(ours)
+        if db_mode != adapter.is_store_file(theirs):
             raise UsageError("merge-driver: one side is a database and the other an export")
         dst = adapter.open_store(ours) if db_mode else load_export(adapter, ours)
         src = open_source(adapter, str(theirs))
         with dst.tx():
             report = ops.merge(dst, src, include_private=True)
         if not db_mode:
-            lines = [json.dumps(x, ensure_ascii=False, sort_keys=True)
-                     for x in ops.export_lines(dst, include_private=True)]
-            ours.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            write_export(dst, ours)
         report["report"] = str(write_report(dst, report, Path.cwd(), "git merge", "git-driver"))
         sys.stderr.write(summary_line(report, report["report"]) + "\n")
         for c in report["conflicts"]:
             sys.stderr.write(f"  conflict: {c} (run `loome data conflicts`, then `resolve`)\n")
-        return report, warnings, EXIT_ERROR if report["open_conflicts"] else EXIT_OK
+        # git shows the driver's stdout in its own output, so the driver prints only the stderr summary.
+        return None, warnings, EXIT_ERROR if report["open_conflicts"] else EXIT_OK
 
     if args.cmd == "setup-merge":
         driver = (f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} "
@@ -325,7 +321,13 @@ def run(args, adapter) -> tuple[object, list[str], int]:
         return {"db": str(db_path), "device": db.device_id()}, warnings, EXIT_OK
 
     readonly = args.cmd in ("get", "q", "history", "conflicts", "export")
-    db = adapter.open_store(db_path, readonly=readonly)
+    export_file = db_path if db_path.is_file() and not adapter.is_store_file(db_path) else None
+    if export_file:
+        # A JSONL export (e.g. one git left conflicted) works as a store: loaded in memory,
+        # written back after a successful write command.
+        db = load_export(adapter, export_file)
+    else:
+        db = adapter.open_store(db_path, readonly=readonly)
     dry = getattr(args, "dry_run", False)
     with db.tx(dry_run=dry or readonly):
         if args.cmd == "add":
@@ -356,7 +358,7 @@ def run(args, adapter) -> tuple[object, list[str], int]:
         elif args.cmd == "import":
             importer = load_importer(args.source_format)
             parsed = importer.read(Path(args.root).expanduser(), args.project)
-            out = ops.import_items(db, parsed)
+            out = ops.import_items(db, parsed, args.project)
             if out["issues"]:
                 warnings.append(f"{len(out['issues'])} item(s) could not be mapped cleanly; see data.issues")
         elif args.cmd == "conflicts":
@@ -373,6 +375,8 @@ def run(args, adapter) -> tuple[object, list[str], int]:
                 return "\n".join(lines), warnings, EXIT_OK
         else:  # pragma: no cover - argparse guards this
             raise UsageError(f"unknown command {args.cmd}")
+    if export_file and not (dry or readonly):
+        write_export(db, export_file)
     if dry:
         warnings.append("dry run: nothing was written")
     return out, warnings, EXIT_OK
@@ -399,6 +403,8 @@ def main(argv: list[str] | None = None) -> int:
         extra = getattr(exc, "extra", {})
         emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc), **extra}})
         return EXIT_CONFLICT if code == "conflict" else EXIT_ERROR
+    if out is None:  # merge-driver: summary already on stderr
+        return code
     if isinstance(out, str):  # raw JSONL export
         sys.stdout.write(out + "\n")
         return code

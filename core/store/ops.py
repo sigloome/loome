@@ -9,6 +9,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import uuid
 
 from model import (KINDS, PRIVATE_KINDS, ModelError, alias_of, canonical, is_private,
                    kind_of, make_version, new_id, now, uuid7, validate, validate_rel)
@@ -69,11 +70,15 @@ def _idempotent(db, op_id, payload, fn):
     return result
 
 
-def add(db, kind: str, data: dict, op_id: str | None = None) -> dict:
+def add(db, kind: str, data: dict, op_id: str | None = None, ident: str | None = None) -> dict:
     def run():
         clean = validate(kind, data)
         _check_parent(db, clean)
-        ident = new_id(kind)
+        nonlocal ident
+        if ident is None:
+            ident = new_id(kind)
+        elif db.get_record(ident):
+            raise ModelError("conflict", f"{ident} already exists")
         v = make_version(ident, kind, [], [], clean, db.device_id())
         db.put_version(v)
         db.set_head(ident, kind, alias_of(ident), v["hash"])
@@ -430,13 +435,24 @@ def load_lines(mem, lines) -> None:
 
 # -- import from another format ----------------------------------------------
 
-def import_items(db, parsed: dict) -> dict:
+IMPORT_NAMESPACE = uuid.UUID("5b1d3c2e-8f47-4a6e-9c1d-6f0e2a7b9d41")
+REVERSED = {"superseded_by": "supersedes", "revised_by": "revises"}
+
+
+def import_id(kind: str, project: str, key: str) -> str:
+    """Imported records get IDs derived from (project, import key), so imports on two machines converge."""
+    return f"{KINDS[kind][0]}-{uuid.uuid5(IMPORT_NAMESPACE, project + chr(0) + key)}"
+
+
+def import_items(db, parsed: dict, project: str) -> dict:
     """Upsert items read by an importer adapter. Idempotent: keyed by each item's import key.
 
-    A record is rewritten only when its imported fields changed since the last
-    import; fields edited in loome but not imported are kept.
+    - A record gets a new version only when its imported fields changed since the last import.
+    - Imported fields that disappeared from the source are cleared; fields edited in loome that the
+      importer doesn't own are kept; create_only fields (e.g. status) are set once and never reset.
+    - Links the import created are tracked per record and pruned when the source drops them.
     """
-    report = {"created": 0, "updated": 0, "unchanged": 0, "links_added": 0,
+    report = {"created": 0, "updated": 0, "unchanged": 0, "links_added": 0, "links_removed": 0,
               "issues": list(parsed.get("issues", []))}
     by_key = {}
     for rec in db.records():
@@ -461,39 +477,52 @@ def import_items(db, parsed: dict) -> dict:
                 continue
             fields["parent"] = by_key[parent_key]
         digest = hashlib.sha256(canonical(fields).encode("utf-8")).hexdigest()
-        fields["import_key"] = key
-        fields["import_hash"] = digest
+        owned = sorted(fields)
+        fields.update(import_key=key, import_hash=digest, import_fields=owned)
         ident = by_key.get(key)
         try:
             if ident is None:
-                out = add(db, kind, fields)
-                by_key[key] = out["record"]["id"]
+                ident = import_id(kind, project, key)
+                add(db, kind, {**item.get("create_only", {}), **fields}, ident=ident)
+                by_key[key] = ident
                 report["created"] += 1
-            elif head_data(db, db.get_record(ident)).get("import_hash") == digest:
+                continue
+            cur = head_data(db, db.get_record(ident))
+            if cur.get("import_hash") == digest:
                 report["unchanged"] += 1
-            else:
-                update(db, ident, fields, None)
-                report["updated"] += 1
+                continue
+            gone = {k: None for k in cur.get("import_fields", []) if k not in fields}
+            update(db, ident, {**gone, **fields}, None)
+            report["updated"] += 1
         except ModelError as exc:
             report["issues"].append({"key": key, "reason": f"{exc.code}: {exc}"})
     for item in parsed["items"]:
         src = by_key.get(item["key"])
         if src is None or item.get("merge_only"):
             continue
+        wanted = set()
         for lk in item.get("links", []):
             rel = lk["rel"]
             if "dst_key" in lk:
                 dst = by_key.get(lk["dst_key"])
                 if dst is None:
-                    if not lk.get("optional"):
-                        report["issues"].append({"key": item["key"],
-                                                 "reason": f"{rel} target {lk['dst_key']} not found"})
+                    report["issues"].append({"key": item["key"], "reason":
+                        f"{'optional ' if lk.get('optional') else ''}{rel} target {lk['dst_key']} not found; "
+                        "link skipped"})
                     continue
             else:
                 dst = lk["dst"]
-            a, r, b = (dst, "supersedes", src) if rel == "superseded_by" else (src, rel, dst)
-            if a == b:
-                continue
-            if link(db, a, r, b, external="dst_key" not in lk)["changed"]:
+            a, r, b = (dst, REVERSED[rel], src) if rel in REVERSED else (src, rel, dst)
+            if a != b:
+                wanted.add((a, r, b, "dst_key" not in lk and rel not in REVERSED))
+        before = {tuple(x) for x in head_data(db, db.get_record(src)).get("import_links", [])}
+        now_set = {(a, r, b) for a, r, b, _ in wanted}
+        for a, r, b, external in sorted(wanted):
+            if link(db, a, r, b, external=external)["changed"]:
                 report["links_added"] += 1
+        for a, r, b in sorted(before - now_set):
+            if link(db, a, r, b, remove=True, external=True)["changed"]:
+                report["links_removed"] += 1
+        if before != now_set:
+            update(db, src, {"import_links": sorted([list(x) for x in now_set])}, None)
     return report

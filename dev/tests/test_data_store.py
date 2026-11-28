@@ -82,10 +82,10 @@ class TestRecords(DataStoreCase):
         self.cli("init", db=self.a)
 
     def test_add_get_by_alias_and_prefix(self):
-        rec = self.add(self.a, "decision", "use SQLite", "--set", "legacy=1.1.2/D-501")
+        rec = self.add(self.a, "decision", "use SQLite", "--set", "legacy=9.9.9/D-501")
         self.assertEqual(rec["rev"], 1)
         self.assertEqual(rec["data"]["status"], "proposed")
-        for ref in (rec["id"], rec["alias"], rec["alias"].lower(), rec["id"][:12], "1.1.2/D-501"):
+        for ref in (rec["id"], rec["alias"], rec["alias"].lower(), rec["id"][:12], "9.9.9/D-501"):
             self.assertEqual(self.cli("get", ref, db=self.a)["data"]["id"], rec["id"], ref)
         err = self.cli("get", "D-zzzzzzzz", db=self.a, expect=1)
         self.assertEqual(err["error"]["code"], "not_found")
@@ -483,6 +483,27 @@ class TestSetupAndReports(GitRepoCase):
         ids = {r["id"] for r in self.cli("q", db=check)["data"]}
         self.assertEqual(ids, {self.base["id"], ours["id"], theirs["id"]})
 
+    def test_conflicted_jsonl_resolves_in_place(self):
+        self.setup_merge()
+        export = self.repo / "project.loome.jsonl"
+        self.cli("export", "--out", export, db=self.db)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "export")
+        self.git("checkout", "-qb", "other")
+        self.cli("update", self.base["alias"], "--status", "rejected", db=export)
+        self.git("commit", "-qam", "other")
+        self.git("checkout", "-q", "main")
+        self.cli("update", self.base["alias"], "--status", "decided", db=export)
+        self.git("commit", "-qam", "main")
+        proc = self.git("merge", "--no-edit", "other", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual([c["id"] for c in self.cli("conflicts", db=export)["data"]], [self.base["id"]])
+        self.cli("resolve", self.base["alias"], "--take", "theirs", db=export)
+        self.assertEqual(self.cli("conflicts", db=export)["data"], [])
+        self.assertEqual(self.cli("get", self.base["alias"], db=export)["data"]["data"]["status"], "rejected")
+        self.git("add", "project.loome.jsonl")
+        self.git("commit", "-qm", "merge")
+
     def test_manual_merge_report_outside_git(self):
         a, b = self.tmp / "x" / "a.db", self.tmp / "x" / "b.db"
         self.cli("init", db=a)
@@ -583,6 +604,9 @@ class TestImport(DataStoreCase):
             "| D-03 | 2026-01-02 | D-01 的含义 | “新答” | 已决定，取代 D-01 |\n"
             "| D-04 | 2026-01-02 | 同上 | “补充” | 已决定 |\n"
             "| D-05 | 2026-01-02 | 同上：另一个点 | “答” | 已决定 |\n"
+            "| D-07 | 2026-01-03 | 改主意 | “不要了” | 已决定，推翻 D-05 |\n"
+            "| D-08 | 2026-01-03 | 细化 | “部分改” | 已决定；取代 D-02 中“改”的范围 |\n"
+            "| D-09 | 2026-01-03 | 写法 | “换” | 已决定；原写法作废 |\n"
             "| D-06 | 坏行 | 只有四列 |\n",
             encoding="utf-8")
         intake = ws / "local" / "intake" / "items"
@@ -609,6 +633,7 @@ class TestImport(DataStoreCase):
         self.assertIn("同上 with no text", reasons)
         self.assertIn("同上 with its own text", reasons)
         self.assertIn("unknown status", reasons)
+        self.assertIn("推翻 or 作废 without a decision", reasons)
 
         it = self.cli("get", "9.9.9", db=self.a)["data"]
         self.assertEqual((it["kind"], it["data"]["tapd_story"], it["data"]["workdir"]),
@@ -617,10 +642,13 @@ class TestImport(DataStoreCase):
         self.assertEqual(sorted(t["data"]["title"] for t in tasks), ["T-01 第一项", "子需求乙", "子需求甲"])
         self.assertTrue(all(t["data"]["parent"] == it["id"] for t in tasks))
 
-        # D-01 is superseded by D-03, so only D-02..D-05 show by default.
+        # D-01 is superseded by D-03 and D-05 overturned by D-07; D-08 only revises D-02.
         active = self.cli("q", "--kind", "decision", db=self.a)["data"]
         self.assertEqual(sorted(d["data"]["legacy"][0] for d in active),
-                         ["9.9.9/D-02", "9.9.9/D-03", "9.9.9/D-04", "9.9.9/D-05"])
+                         ["9.9.9/D-02", "9.9.9/D-03", "9.9.9/D-04", "9.9.9/D-07", "9.9.9/D-08", "9.9.9/D-09"])
+        d8 = self.cli("get", "9.9.9/D-08", db=self.a)["data"]
+        d2_id = self.cli("get", "9.9.9/D-02", db=self.a)["data"]["id"]
+        self.assertIn({"rel": "revises", "dst": d2_id}, d8["links"]["out"])
         d4 = self.cli("get", "9.9.9/D-04", db=self.a)["data"]
         self.assertEqual(d4["data"]["title"], "D-01 的含义")  # copied from the previous row
         d2 = self.cli("get", "9.9.9/D-02", db=self.a)["data"]
@@ -642,12 +670,41 @@ class TestImport(DataStoreCase):
         again = self.run_import()["data"]
         self.assertEqual((again["created"], again["updated"], again["links_added"]), (0, 0, 0))
         self.assertEqual(again["unchanged"], first["created"])
+        rev = self.cli("get", "9.9.9/D-02", db=self.a)["data"]["rev"]
         f = next((self.ws / "project" / "iterations").glob("*/decisions/decided-D001-D200.md"))
-        f.write_text(f.read_text(encoding="utf-8").replace("“改”", "“改，并通知”"), encoding="utf-8")
+        f.write_text(f.read_text(encoding="utf-8").replace("| “改” |", "| “改，并通知” |"), encoding="utf-8")
         third = self.run_import()["data"]
         self.assertEqual((third["created"], third["updated"]), (0, 1))
         d2 = self.cli("get", "9.9.9/D-02", db=self.a)["data"]
-        self.assertEqual((d2["rev"], d2["data"]["words"]), (2, "“改，并通知”"))
+        self.assertEqual((d2["rev"], d2["data"]["words"]), (rev + 1, "“改，并通知”"))
+
+    def test_imports_on_two_machines_converge(self):
+        self.cli("init", db=self.b)
+        self.run_import()
+        self.cli("import", "--from", "iteration-record", "--root", self.ws, "--project", "proj-a", db=self.b)
+        report = self.cli("merge", self.b, db=self.a)["data"]
+        self.assertEqual((report["added"], report["conflicts"]), ([], []))
+
+    def test_source_changes_keep_loome_edits_and_prune_links(self):
+        self.run_import()
+        t01 = self.cli("get", "9.9.9/T-01", db=self.a)["data"]
+        self.cli("update", t01["id"], "--status", "in_progress", db=self.a)
+        idx = next((self.ws / "project" / "iterations").glob("*/index.md"))
+        idx.write_text(idx.read_text(encoding="utf-8").replace("| 第一项 | 要点 |", "| 第一项 | 新要点 |")
+                       .replace("card_view/5550001", "card_view/x"), encoding="utf-8")
+        f = next((self.ws / "project" / "iterations").glob("*/decisions/decided-D001-D200.md"))
+        f.write_text(f.read_text(encoding="utf-8").replace("已决定；T-01", "已决定"), encoding="utf-8")
+        report = self.run_import()["data"]
+        self.assertGreaterEqual(report["links_removed"], 1)
+        t01 = self.cli("get", "9.9.9/T-01", db=self.a)["data"]
+        self.assertEqual(t01["data"]["status"], "in_progress")  # loome edit kept
+        self.assertIn("新要点", t01["data"]["body"])
+        it = self.cli("get", "9.9.9", db=self.a)["data"]
+        self.assertNotIn("tapd_iteration", it["data"])  # gone from the source, so cleared
+        d2 = self.cli("get", "9.9.9/D-02", db=self.a)["data"]
+        self.assertNotIn(t01["id"], [l["dst"] for l in d2["links"]["out"]])
+        again = self.run_import()["data"]
+        self.assertEqual((again["updated"], again["links_added"], again["links_removed"]), (0, 0, 0))
 
     def test_unknown_importer(self):
         err = self.cli("import", "--from", "nope", "--root", self.ws, "--project", "p", db=self.a, expect=2)

@@ -217,6 +217,18 @@ def init(path: Path, device_id: str) -> Backend:
     return Backend(conn)
 
 
+MAGIC = b"SQLite format 3\x00"
+
+
+def is_store_file(path: Path) -> bool:
+    """True when the file is a database this backend can open (checked by content, not name)."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(len(MAGIC)) == MAGIC
+    except OSError:
+        return False
+
+
 def open_store(path: Path, readonly: bool = False) -> Backend:
     if not path.is_file():
         raise StoreError("uninitialized", f"no data store at {path}; run `loome data init`")

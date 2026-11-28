@@ -60,9 +60,12 @@ def setup(repo: Path, driver_cmd: str, patterns: list[str] | None = None, remove
     text = attrs.read_text(encoding="utf-8") if attrs.is_file() else ""
     kept = _strip_block(text)
     if remove:
-        _git(top, "config", "--local", "--remove-section", f"merge.{DRIVER}", check=False)
-        _write(attrs, kept)
-        return {"repo": str(top), "removed": True, "attributes": str(attrs)}
+        removed = _git(top, "config", "--local", "--remove-section", f"merge.{DRIVER}",
+                       check=False).returncode == 0
+        if kept != text:
+            _write(attrs, kept)
+            removed = True
+        return {"repo": str(top), "removed": removed, "attributes": str(attrs)}
     pats = list(patterns or DEFAULT_PATTERNS)
     lines = [BEGIN] + [f"{p} -diff -text merge={DRIVER}" for p in pats] + [END]
     block = "\n".join(lines) + "\n"

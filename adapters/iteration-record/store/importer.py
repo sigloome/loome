@@ -22,9 +22,12 @@ D_ROW = re.compile(r"^\|\s*(D-\d+)\s*\|")
 STORY_LINK = re.compile(r"\[([^\]]+)\]\(https://www\.tapd\.cn/\d+/prong/stories/view/(\d+)\)")
 ITER_LINK = re.compile(r"https://www\.tapd\.cn/\d+/prong/iterations/[^\s)]*?/(\d+)")
 T_ROW = re.compile(r"^\|\s*(T-\d+)\s*\|\s*([^|]+?)\s*\|")
-SUPERSEDED_BY = re.compile(r"被\s*(D-\d+)\s*取代")
-SUPERSEDES = re.compile(r"(?<!被)取代\s*((?:D-\d+(?:\s*[、,，和与及]\s*)?)+)")
+# "被 D-12 取代" / "被 D-496 推翻": the named decision replaces this one ("部分" makes it a revision).
+SUPERSEDED_BY = re.compile(r"被\s*(D-\d+)\s*(部分)?\s*(?:取代|推翻)")
+# "取代 D-03" / "推翻 D-494" replace the named decisions; "取代 D-144 中…" or "部分取代" only revise them.
+SUPERSEDES = re.compile(r"(部分)?(?:取代|推翻)\s*((?:D-\d+(?:\s*[、,，和与及]\s*)?)+)(\s*(?:中|里|的|第|前半|后半))?")
 REVISES = re.compile(r"修订\s*((?:D-\d+(?:\s*[、,，和与及]\s*)?)+)")
+OVERTURN_WORD = re.compile(r"推翻|作废")
 D_REF = re.compile(r"D-\d+")
 T_REF = re.compile(r"(?<![A-Za-z0-9])T-\d+")
 REPO_ROW = re.compile(r"^\|\s*\[([\w.-]+)/([\w.-]+)\]\(")
@@ -58,7 +61,7 @@ def repo_ids(root: Path) -> list[str]:
     out = []
     for line in reg.read_text(encoding="utf-8").splitlines():
         m = REPO_ROW.match(line)
-        if m:
+        if m and m.group(2) not in out:
             out.append(m.group(2))
     return out
 
@@ -66,7 +69,7 @@ def repo_ids(root: Path) -> list[str]:
 def _mentioned_repos(text: str, repos: list[str]) -> list[str]:
     found = []
     for r in repos:
-        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(r)}(?![A-Za-z0-9_])", text):
+        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(r)}(?![A-Za-z0-9_-])", text):
             found.append(r)
     return found
 
@@ -83,7 +86,7 @@ def read(root: Path, project: str) -> dict:
         index = d / "index.md"
         text = index.read_text(encoding="utf-8")
         it_key = f"iteration:{code}"
-        it_data = {"title": _title(index), "project": project, "status": "in_progress",
+        it_data = {"title": _title(index), "project": project,
                    "legacy": [code, d.name], "source": str(index.relative_to(root))}
         m = ITER_LINK.search(text)
         if m:
@@ -97,7 +100,11 @@ def read(root: Path, project: str) -> dict:
         if parent:
             it_data["tapd_story"] = parent
             iteration_by_story[parent] = it_key
-        items.append({"key": it_key, "kind": "iteration", "data": it_data, "links": []})
+        # Status is not in the source; it is only set when the record is first created.
+        items.append({"key": it_key, "kind": "iteration", "data": it_data, "links": [],
+                      "create_only": {"status": "in_progress"}})
+        issues.append({"source": str(index.relative_to(root)), "key": it_key,
+                       "reason": "iteration status is not in the source; set to in_progress on first import"})
         seen_story = set()
         for line in text.splitlines():
             if not line.startswith("| ["):
@@ -108,8 +115,8 @@ def read(root: Path, project: str) -> dict:
                 seen_story.add(sid)
                 items.append({"key": f"task:tapd:{sid}", "kind": "task",
                               "data": {"title": name, "project": project, "parent_key": it_key,
-                                       "legacy": [f"tapd:{sid}"], "tapd_story": sid, "status": "draft"},
-                              "links": []})
+                                       "legacy": [f"tapd:{sid}"], "tapd_story": sid},
+                              "links": [], "create_only": {"status": "draft"}})
         for line in text.splitlines():
             m = T_ROW.match(line)
             if m:
@@ -118,9 +125,8 @@ def read(root: Path, project: str) -> dict:
                 items.append({"key": tkey, "kind": "task",
                               "data": {"title": f"{m.group(1)} {m.group(2)}", "project": project,
                                        "parent_key": it_key, "legacy": [f"{code}/{m.group(1)}"],
-                                       "body": " | ".join(cells[2:]), "status": "draft",
-                                       "task_type": "tech-design"},
-                              "links": []})
+                                       "body": " | ".join(cells[2:]), "task_type": "tech-design"},
+                              "links": [], "create_only": {"status": "draft"}})
         items.extend(_decisions(root, d, code, it_key, project, repos, issues))
 
     items.extend(_intake(root, project, iteration_by_story, issues))
@@ -131,9 +137,9 @@ def read(root: Path, project: str) -> dict:
 def _decisions(root, d, code, it_key, project, repos, issues):
     out = []
     files = sorted((d / "decisions").glob("decided-*.md")) if (d / "decisions").is_dir() else []
-    previous_title = None
     for f in files:
         rel = str(f.relative_to(root))
+        previous_title = None  # "同上" refers to the row above in the same file
         for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
             if not D_ROW.match(line):
                 continue
@@ -171,12 +177,21 @@ def _decisions(root, d, code, it_key, project, repos, issues):
                 data["repos"] = mentioned
             links = [{"rel": "applies_to", "dst_key": it_key}]
             text = " ".join(cells[2:])
+            matched = False
             for m in SUPERSEDED_BY.finditer(status):
-                # Recorded on the newer decision's side: newer supersedes this one.
-                links.append({"rel": "superseded_by", "dst_key": f"decision:{code}/{_norm_d(m.group(1))}"})
+                matched = True
+                rel_by = "revised_by" if m.group(2) else "superseded_by"
+                links.append({"rel": rel_by, "dst_key": f"decision:{code}/{_norm_d(m.group(1))}"})
             for m in SUPERSEDES.finditer(status):
-                for r in D_REF.findall(m.group(1)):
-                    links.append({"rel": "supersedes", "dst_key": f"decision:{code}/{_norm_d(r)}"})
+                matched = True
+                partial = bool(m.group(1) or m.group(3))
+                for r in D_REF.findall(m.group(2)):
+                    links.append({"rel": "revises" if partial else "supersedes",
+                                  "dst_key": f"decision:{code}/{_norm_d(r)}"})
+            if OVERTURN_WORD.search(status) and not matched:
+                issues.append({"source": f"{rel}:{n}", "key": key,
+                               "reason": "status mentions 推翻 or 作废 without a decision it replaces; check by hand",
+                               "text": status[:80]})
             for m in REVISES.finditer(text):
                 for r in D_REF.findall(m.group(1)):
                     links.append({"rel": "revises", "dst_key": f"decision:{code}/{_norm_d(r)}"})

@@ -17,9 +17,9 @@ Python standard library only.
 | note | `note-` | `N-xxxxxxxx` | yes |
 
 - **IDs and aliases:**
-  - An ID is the kind prefix plus a UUIDv7.
+  - An ID is the kind prefix plus a UUIDv7. Imported records instead get a UUIDv5 derived from the project and the import key, so the same import on two machines produces the same records.
   - The alias is the kind letter plus the last 8 hex characters of the ID.
-  - A reference may be the full ID, the alias (any case), a `legacy` value such as `1.1.2/D-501`, or a unique ID prefix of at least 6 characters.
+  - A reference may be the full ID, the alias (any case), a `legacy` value such as `9.9.9/D-501`, or a unique ID prefix of at least 6 characters.
   - An ambiguous reference fails with `ambiguous` and lists the candidates.
 - **Data:** a JSON object with a required `title`.
   - Iterations and tasks have `status` in the 7 work-item states (`draft` by default). Decisions are `proposed`, `decided` or `rejected`.
@@ -38,7 +38,7 @@ Python standard library only.
 python3 <install>/core/store/loome_data.py [--db PATH] <command> …
 ```
 
-The database is `<state root>/data/loome.db`, using the state root of the install in use. `--db` or `LOOME_DATA_DB` overrides it.
+The database is `<state root>/data/loome.db`, using the state root of the install in use. `--db` or `LOOME_DATA_DB` overrides it. `--db` may also name a JSONL export, for example one git left conflicted. It is loaded in memory, and written back after a write command.
 
 | command | what it does |
 | --- | --- |
@@ -95,11 +95,16 @@ Tracked files are never edited. Running it again rewrites the same block, and `-
 
 The driver takes either a database or a JSONL export, and tells which by its content, since git passes temporary files. A tracked `.db` merges safely because both sides are opened with SQLite. A JSONL export is merged in memory and written back as an export. For data kept in git, prefer the JSONL export, because it diffs as text.
 
-A clean merge completes normally. If both sides changed a record, git stops with the file conflicted. Run `conflicts`, then `resolve` each record, then `git add` the file and commit.
+A clean merge completes normally. If both sides changed a record, git stops with the file conflicted. Run `loome data --db <that file> conflicts`, then `resolve` each record (this works the same for a `.db` and a `.jsonl`), then `git add` the file and commit. The driver prints only a summary, to stderr.
 
 ## Import
 
-`import` calls an importer adapter's `read(root, project)`. That function returns items and issues, and writes nothing. Core then upserts each item by its import key: new keys are added, and keys whose imported fields changed get a new version. Fields edited in loome that the importer doesn't set are kept. Links are added only once, so running the same import twice changes nothing.
+`import` calls an importer adapter's `read(root, project)`. That function returns items and issues, and writes nothing. Core then upserts each item by its import key:
+- New keys are added. `create_only` fields (such as a status the source doesn't hold) are set only then.
+- Keys whose imported fields changed get a new version. Imported fields that disappeared from the source are cleared.
+- Fields edited in loome that the importer doesn't own are kept.
+- Links the import created are tracked on each record and removed when the source stops naming them.
+- Running the same import twice changes nothing.
 
 Anything the importer can't map cleanly is returned in `data.issues` with its source line, and the command adds a warning.
 
@@ -110,12 +115,15 @@ Anything the importer can't map cleanly is returned in `data.issues` with its so
 | `project/iterations/<code>-*/index.md` | an iteration |
 | TAPD child stories listed in that index | tasks under the iteration |
 | `T-xx` design rows in that index | tasks under the iteration |
-| `decisions/decided-*.md` rows | decisions, linked `applies_to` the iteration and any `T-xx` they mention, plus `supersedes` and `revises` links, and `repos` tagged from repo names found in `project/repositories.md` |
+| `decisions/decided-*.md` rows | decisions, linked `applies_to` the iteration and any `T-xx` they mention, and tagged with `repos` from repo names found in `project/repositories.md`. Their status text gives the other links: "被 D-x 取代/推翻" and "取代/推翻 D-x" become `supersedes`; "取代 D-x 中/的…", "部分取代" and "修订 D-x" become `revises` |
 | `local/intake/items/*.json` | intake records (private) |
 | `local/requirements/<id>/` | metadata on the matching iteration; otherwise an iteration whose status isn't known |
 
 Issues it reports:
 - rows with the wrong column count;
+- statuses that mention 推翻 or 作废 without naming the decision they replace;
+- links to `T-xx` tasks that don't exist;
+- iterations whose status isn't in the source (set to `in_progress` on first import);
 - "同上" rows (the title is kept, or copied from the previous row);
 - requirement folders whose status is unknown.
 
