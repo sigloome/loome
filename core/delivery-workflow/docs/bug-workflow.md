@@ -1,0 +1,55 @@
+# Bug workflow
+
+Bugs and features share one workflow: the same intake, the same phases, the same 7 work-item states. Bugs add evidence at a few points. This applies to loome itself, its modules, and projects built with it.
+
+## Basis
+
+- decisions.md, "2026-11-28 (bug workflow decisions)": the user accepted the survey's four recommendations.
+- Mainstream trackers mostly add fields for bugs instead of separate states. Agent systems such as Agentless write a reproduction test first, then pick among candidate patches with it.
+
+## Flow
+
+1. **Report.** Whoever finds the problem (a person, a bot, the automatic feedback loop) writes a report with:
+   - what happens, and what was expected;
+   - steps to reproduce;
+   - the environment: versions, host and its version, project and installed modules, a config summary, doctor output, recent errors.
+
+   The report is sanitized first (no secrets, chat text or personal data) and confirmed by the reporter before it is sent. Automatic signals are grouped by fingerprint and become a report only past a threshold.
+2. **Route to the owner.** Each component registers its report channel and owner, so the reporter needn't know where to send it:
+   - problems in loome itself go to issues on the loome repository's mirror where colleagues can reach it (decisions.md);
+   - problems in a project go to the platform the project's config names.
+
+   The owner takes the report into [intake](intake.md): `source` by channel, the original report's ID or link in `ref`, `kind` `bug`.
+3. **Reproduce (before accepting).** Set up an environment from the report and reproduce the problem.
+   - Keep the evidence: a repro script or a failing test, plus the environment it ran in. Record it with `intake repro`.
+   - If it doesn't reproduce, ask the reporter for more: `decide … --decision needs_info --waiting-on <reporter>`. If it still doesn't reproduce, decline it with the reason "cannot reproduce".
+   - Mark repeated reports `duplicate`.
+   - Accept only after it reproduces. Starting it creates an iteration with `work_type: bug`.
+4. **Root cause, candidate fixes, decision (before work starts).**
+   - Write down why it happens.
+   - By default, list about two candidate fixes and run a small benchmark on the repro test and related tests, following the trial and benchmark steps of the technology-selection practice.
+   - When one fix is obvious you may skip the comparison, but write down why.
+   - Record the chosen fix and why.
+5. **Implement and verify.** As for features. Also: the repro test that failed now passes and stays in the test suite as a regression test.
+6. **Release and tell the reporter.** After release, notify the reporter and keep a record of it; only then is it done.
+
+## Relation to existing parts
+
+A project's own bug-reporting and bug-handover skills (named in its config or guide) still apply for reporting and status handover; this workflow adds the reproduction, root-cause and regression-test evidence.
+
+## Production incidents
+
+Stop the damage outside the workflow first (roll back, switch off a flag); don't wait for reproduction or research. The post-mortem then creates a bug item, which passes every gate above, none skipped.
+
+## Evidence
+
+These keys add to the phase evidence in [stages.md](stages.md). `delivery.py gate` checks them when the evidence file has `"kind": "bug"` or the iteration has `work_type: bug`.
+
+| Point | Key | Content |
+| --- | --- | --- |
+| before intake accept | `repro` (on the intake item) | repro script or failing test, and its environment |
+| entering `planned` | `root_cause`, `fix_decision` | the root cause; `fix_decision.candidates` (two or more, with the benchmark result) or `fix_decision.skip_reason`; `fix_decision.choice` and why |
+| entering `verified` and later | `regression_test` | the repro test passes and stays in the suite |
+| entering `completed` | `reporter_notified` | the record of telling the reporter |
+
+"Before work starts" in the decision means `planned`; "before release" means `verified`.

@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""delivery: the agent CLI of the loome delivery workflow (README.md).
+
+stdout carries one JSON envelope: {"schema": 1, "ok": true, "data": ..., "warnings": []}
+or {"schema": 1, "ok": false, "error": {"code", "message"}}.
+Exit codes: 0 ok, 1 error (including a blocked gate), 2 usage, 3 conflict (re-read and retry).
+Python standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import config as cfg  # noqa: E402
+import data as data_mod  # noqa: E402
+import gates  # noqa: E402
+import intake  # noqa: E402
+import pure  # noqa: E402
+
+EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        emit({"schema": 1, "ok": False, "error": {"code": "usage", "message": message}})
+        raise SystemExit(EXIT_USAGE)
+
+
+def emit(obj) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = Parser(prog="delivery", description=__doc__.splitlines()[0])
+    p.add_argument("--config", help="delivery config (default: <repo>/.loome/config/delivery.json)")
+    p.add_argument("--db", help="data store path, passed to `loome data --db`")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("config", help="show the resolved config and data CLI")
+
+    ip = sub.add_parser("intake", help="the intake queue (docs/intake.md)")
+    ip.add_argument("--rules", help="rules file (default: config intake.rules)")
+    isub = ip.add_subparsers(dest="icmd", required=True)
+
+    s = isub.add_parser("add", help="record an incoming request (deduplicated by source+ref)")
+    s.add_argument("--source", required=True, help=f"one of: {', '.join(intake.sources())}")
+    s.add_argument("--ref", required=True, help="stable id within the source")
+    s.add_argument("--title", required=True)
+    s.add_argument("--summary")
+    s.add_argument("--requester")
+    s.add_argument("--assignee")
+    s.add_argument("--kind", choices=intake.KINDS)
+    s.add_argument("--repo", action="append", help="logical repo or sub-project it touches (repeatable)")
+    s.add_argument("--priority", choices=intake.PRIORITIES, help="suggested priority")
+    s.add_argument("--link", action="append")
+    s.add_argument("--received-at", help="ISO time the request was made in its channel")
+    s.add_argument("--due", help="ISO date/time the requester or platform expects it done")
+    s.add_argument("--by", default="agent", help="who recorded it")
+
+    s = isub.add_parser("list", help="open items sorted by priority, due, received")
+    s.add_argument("--status", action="append", choices=intake.STATES)
+    s.add_argument("--assignee", action="append", help="only items assigned to this username (repeatable)")
+
+    s = isub.add_parser("show")
+    s.add_argument("id")
+
+    s = isub.add_parser("decide", help="human decision on an item")
+    s.add_argument("id")
+    s.add_argument("--decision", required=True, choices=list(intake.DECISIONS))
+    s.add_argument("--by", required=True, help="username of the decider")
+    s.add_argument("--priority", choices=intake.PRIORITIES)
+    s.add_argument("--reason")
+    s.add_argument("--duplicate-of", help="the kept intake item or work item")
+    s.add_argument("--auto-start", action="store_true", help="start development without asking again")
+    s.add_argument("--due", help="set or change the expected completion time (ISO)")
+    s.add_argument("--revisit-at", help="with defer or needs_info: when to look again (ISO)")
+    s.add_argument("--waiting-on", help="with needs_info: who has to answer")
+    s.add_argument("--repro", help="with accept: the reproduction (path to a script or test, plus environment)")
+
+    s = isub.add_parser("edit", help="change title, kind, repos, due, assignee or add a note; --review reopens")
+    s.add_argument("id")
+    s.add_argument("--by", required=True)
+    s.add_argument("--title")
+    s.add_argument("--kind", choices=intake.KINDS)
+    s.add_argument("--repo", action="append", help="given at least once: replaces the repo list")
+    s.add_argument("--due", help="ISO date/time")
+    s.add_argument("--assignee", help="username of who should handle it")
+    s.add_argument("--note", help="appended to the summary with a time and source stamp")
+    s.add_argument("--source-ref", help="where the edit came from, e.g. run:<id>")
+    s.add_argument("--review", action="store_true",
+                   help="an accepted, deferred or needs_info item goes back to new for a second decision")
+
+    s = isub.add_parser("repro", help="record a bug reproduction; matching rules then accept it")
+    s.add_argument("id")
+    s.add_argument("--evidence", required=True, help="repro script or failing test, and the environment")
+    s.add_argument("--by", required=True)
+
+    s = isub.add_parser("start", help="lead an accepted item to an iteration")
+    s.add_argument("id")
+    s.add_argument("--by", required=True)
+    s.add_argument("--key", help="requirement id for a new iteration (platform id or short name)")
+    s.add_argument("--iteration", help="an existing iteration to link instead")
+    s.add_argument("--title", help="new iteration title (default: the item's title)")
+    s.add_argument("--status", default="ready", choices=("ready", "draft"),
+                   help="new iteration status: draft when the requirement doc is still to be written")
+    s.add_argument("--external-ref", action="append", help="platform reference, e.g. <provider>:<ws>:story:<id>")
+
+    isub.add_parser("apply-rules", help="re-run rules over items still in new")
+
+    gp = sub.add_parser("gate", help="stage gates (docs/stages.md)")
+    gsub = gp.add_subparsers(dest="gcmd", required=True)
+    s = gsub.add_parser("check", help="check a phase's gates; writes nothing")
+    s.add_argument("--evidence", required=True)
+    s.add_argument("--phase", help="phase to enter (default: the file's phase)")
+    s = gsub.add_parser("advance", help="check, then record the phase and status on the iteration")
+    s.add_argument("iteration")
+    s.add_argument("--phase", required=True, choices=gates.PHASES)
+    s.add_argument("--evidence", help="gate-evidence.json (not needed for rework)")
+    s.add_argument("--by", required=True)
+    s.add_argument("--rework-reason")
+
+    s = sub.add_parser("tasks", help="the tasks of an iteration (records whose parent is it)")
+    s.add_argument("iteration")
+    sub.add_parser("data", help="run `loome data` (the store, or the shim until it is installed): "
+                                "delivery.py data <command> …")
+
+    for name in pure.COMMANDS:
+        s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
+        s.add_argument("--payload", help="JSON, '-' for stdin (default), or @file")
+    return p
+
+
+def read_payload(value):
+    text = sys.stdin.read() if value in (None, "-") else (
+        Path(value[1:]).read_text(encoding="utf-8") if value.startswith("@") else value)
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise intake.IntakeError(f"payload is not valid JSON: {exc}", "usage")
+
+
+def advance(conf, db, a):
+    store = db.get(a.iteration)
+    if store["kind"] != "iteration":
+        raise intake.IntakeError(f"{a.iteration} is a {store['kind']}, not an iteration", "usage")
+    d = store["data"]
+    if d.get("status") == "cancelled":
+        raise intake.IntakeError(f"{store['alias']} is cancelled", "state")
+    current = d.get("phase", "selected")
+    gates.next_state(current, a.phase, a.rework_reason)
+    rework = a.phase == "implementing" and gates.PHASES.index(current) > gates.PHASES.index("implementing")
+    message = None
+    if not rework:
+        if not a.evidence:
+            raise intake.IntakeError("--evidence is required to advance", "usage")
+        evidence = gates.read_evidence(a.evidence)
+        rid = evidence.get("requirement_id")
+        if rid not in set(d.get("legacy", [])) | {store["id"], store["alias"]}:
+            raise intake.IntakeError(f"{a.evidence} is for requirement {rid!r}, not {store['alias']} "
+                                     f"(legacy {d.get('legacy', [])})", "invalid")
+        ok, message, _ = gates.check(a.evidence, a.phase, d.get("work_type"))
+        if not ok:
+            raise gates.GateError("gate", message)
+    status, stage = gates.STATUS[a.phase]
+    entry = {"phase": a.phase, "at": intake.now(), "by": a.by}
+    if a.evidence:
+        entry["evidence"] = intake.portable(Path(a.evidence), conf.root)
+    if rework:
+        entry["rework_reason"] = a.rework_reason
+    changes = {"phase": a.phase, "status": status, "verifying_stage": stage,
+               "phase_history": list(d.get("phase_history", [])) + [entry]}
+    out = db.update(store["id"], changes, expect_rev=store["rev"])
+    rec = out["record"]
+    return {"id": rec["id"], "alias": rec["alias"], "phase": a.phase, "status": status,
+            "verifying_stage": stage, "check": message}
+
+
+def run(a):
+    warnings = []
+    if a.cmd in pure.COMMANDS:
+        return pure.run_pure(a.cmd, read_payload(a.payload)), warnings
+    if a.cmd == "gate" and a.gcmd == "check":
+        ok, message, _ = gates.check(a.evidence, a.phase)
+        sys.stderr.write(message + "\n")
+        if not ok:
+            raise gates.GateError("gate", message)
+        return {"pass": True, "message": message}, warnings
+    conf = cfg.load(a.config)
+    db = data_mod.Data(a.db)
+    if data_mod.is_shim():
+        warnings.append("loome data is not installed; using the JSON-file shim")
+    if a.cmd == "config":
+        return {**conf.summary(), "data_cli": str(db.cli), "shim": data_mod.is_shim(),
+                "sources": list(intake.sources())}, warnings
+    if a.cmd == "gate":
+        return advance(conf, db, a), warnings
+    if a.cmd == "tasks":
+        it = db.get(a.iteration)
+        if it["kind"] != "iteration":
+            raise intake.IntakeError(f"{a.iteration} is a {it['kind']}, not an iteration", "usage")
+        tasks = [t for t in db.q(kind="task") if t["data"].get("parent") == it["id"]]
+        return {"iteration": {"id": it["id"], "alias": it["alias"], "title": it["data"].get("title")},
+                "tasks": tasks}, warnings
+    rules_path = Path(a.rules) if a.rules else conf.rules_path
+    rules = intake.load_rules(rules_path) if rules_path else None
+    q = intake.Intake(db, conf.project, rules)
+    if a.icmd == "add":
+        return q.add(a), warnings
+    if a.icmd == "list":
+        return q.list(a.status, a.assignee), warnings
+    if a.icmd == "show":
+        return q.show(a.id), warnings
+    if a.icmd == "decide":
+        return q.decide(a), warnings
+    if a.icmd == "edit":
+        return q.edit(a), warnings
+    if a.icmd == "repro":
+        return q.repro(a), warnings
+    if a.icmd == "start":
+        return q.start(a, conf.workdir, conf.root), warnings
+    return q.apply_all(), warnings
+
+
+def passthrough(args) -> int:
+    """`delivery.py data …`: the same command line, envelope and exit code as `loome data`."""
+    import subprocess
+    proc = subprocess.run([sys.executable, "-B", str(data_mod.cli_path()), *args])
+    return proc.returncode
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    # `data` passes everything after it through; global flags before it still apply.
+    head, rest = [], list(argv)
+    while rest[:1] in (["--db"], ["--config"]) and len(rest) >= 2:
+        head, rest = head + rest[:2], rest[2:]
+    if rest[:1] == ["data"]:
+        db = head[head.index("--db") + 1] if "--db" in head else None
+        return passthrough((["--db", db] if db else []) + rest[1:])
+    a = build_parser().parse_args(argv)
+    try:
+        out, warnings = run(a)
+    except data_mod.DataError as exc:
+        emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
+        return EXIT_CONFLICT if exc.exit_code == 3 else EXIT_ERROR
+    except (intake.IntakeError, gates.GateError, cfg.ConfigError) as exc:
+        code = getattr(exc, "code", "invalid")
+        emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc)}})
+        return EXIT_USAGE if code == "usage" else EXIT_ERROR
+    except ValueError as exc:
+        emit({"schema": 1, "ok": False, "error": {"code": "invalid", "message": str(exc)}})
+        return EXIT_ERROR
+    emit({"schema": 1, "ok": True, "data": out, "warnings": warnings})
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

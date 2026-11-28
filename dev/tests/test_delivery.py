@@ -1,0 +1,490 @@
+"""End-to-end tests for the delivery workflow CLI (core/delivery-workflow/delivery.py).
+
+Each test gets a fake HOME, a throwaway git repo with a project delivery config,
+and its own data store, and drives the real CLI through subprocess.
+
+The data store is the JSON-file shim by default. Set LOOME_TEST_DATA_CLI to a
+`core/store/loome_data.py` (for example from the feat/data-store branch) to run
+the same tests against the real `loome data` CLI.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+DELIVERY = REPO / "core" / "delivery-workflow" / "delivery.py"
+REAL_CLI = os.environ.get("LOOME_TEST_DATA_CLI")
+
+RULES = {
+    "schema_version": 1, "owner": "alice", "default_priority": "P2",
+    "rules": [
+        {"id": "owner-bug", "when": {"requester": ["$owner"], "kind": ["bug"]},
+         "then": {"priority": "P1", "auto_start": True}},
+        {"id": "tapd-assigned-to-owner", "when": {"source": ["tapd"], "assignee": ["$owner"]},
+         "then": {"auto_start": False}},
+    ],
+}
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+class DeliveryTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="loome-delivery-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("LOOME_", "GIT_")) and k not in ("CODEX_HOME", "CLAUDE_CONFIG_DIR")}
+        db = self.tmp / ("data.db" if REAL_CLI else "data.json")
+        self.env.update(HOME=str(self.home), GIT_CONFIG_NOSYSTEM="1", LOOME_DATA_DB=str(db))
+        if REAL_CLI:
+            self.env["LOOME_DATA_CLI"] = REAL_CLI
+            self.env["LOOME_STORE_ADAPTER"] = "sqlite"
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, env=self.env, check=True)
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", RULES)
+        write_json(self.repo / ".loome" / "config" / "delivery.json", {
+            "schema_version": 1, "project": "demo",
+            "entrypoints": {"requirements": {"skill": "requirements-management", "provider": "local"},
+                            "development": {"skill": "development-workflow", "method": "plain"}},
+            "intake": {"rules": "project/delivery/intake-rules.json", "guide": "project/delivery/intake.md"},
+            "workdir": "local/requirements",
+        })
+
+    # -- helpers
+    def run_cli(self, *args, cwd=None, stdin=None, script=DELIVERY):
+        proc = subprocess.run([sys.executable, "-B", str(script), *args], cwd=cwd or self.repo,
+                              env=self.env, capture_output=True, text=True, input=stdin)
+        try:
+            env = json.loads(proc.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            self.fail(f"no envelope from {args}: {proc.stdout!r} {proc.stderr!r}")
+        return proc.returncode, env
+
+    def ok(self, *args, **kw):
+        code, env = self.run_cli(*args, **kw)
+        self.assertEqual(code, 0, env)
+        self.assertTrue(env["ok"], env)
+        return env["data"]
+
+    def fails(self, *args, code=None, error=None):
+        rc, env = self.run_cli(*args)
+        self.assertNotEqual(rc, 0, env)
+        self.assertFalse(env["ok"], env)
+        if code is not None:
+            self.assertEqual(rc, code, env)
+        if error is not None:
+            self.assertEqual(env["error"]["code"], error, env)
+        return env["error"]
+
+    def data_cli(self, *args, stdin=None):
+        cli = REAL_CLI or str(REPO / "core" / "delivery-workflow" / "data_shim.py")
+        return self.ok(*args, stdin=stdin, script=Path(cli))
+
+    def add(self, ref, title, source="chat", *extra):
+        return self.ok("intake", "add", "--source", source, "--ref", ref, "--title", title, *extra)
+
+
+class IntakeTests(DeliveryTestCase):
+    def test_add_dedups_by_source_and_ref(self):
+        first = self.add("m1", "export fails", "chat", "--summary", "first")
+        again = self.add("m1", "export fails", "chat", "--summary", "again")
+        self.assertEqual(first["id"], again["id"])
+        self.assertTrue(again["duplicate_ref"])
+        item = self.ok("intake", "show", first["alias"])
+        self.assertEqual(item["seen"][0]["note"], "again")
+        self.assertEqual(item["project"], "demo")
+        other = self.add("m1", "export fails", "manual")
+        self.assertNotEqual(other["id"], first["id"])
+
+    def test_concurrent_adds_make_one_item(self):
+        results = []
+
+        def worker():
+            results.append(self.run_cli("intake", "add", "--source", "chat", "--ref", "race",
+                                        "--title", "same request"))
+        self.ok("config")
+        self.data_cli("init")
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        ids = {env["data"]["id"] for code, env in results if code == 0}
+        self.assertEqual(len(ids), 1, results)
+        self.assertEqual(len(self.ok("intake", "list")), 1)
+
+    def test_sources_come_from_core_and_adapters(self):
+        self.assertIn("tapd", self.ok("config")["sources"])
+        err = self.fails("intake", "add", "--source", "pigeon", "--ref", "x", "--title", "t", error="usage")
+        self.assertIn("unknown source", err["message"])
+
+    def test_rule_accepts_platform_item_and_list_order(self):
+        tapd = self.add("story:1", "assigned story", "tapd", "--assignee", "alice", "--priority", "P1",
+                        "--received-at", "2026-11-20T10:00:00+08:00")
+        self.assertEqual(tapd["status"], "accepted")
+        self.assertEqual(tapd["rule"], "tapd-assigned-to-owner")
+        self.add("m2", "later due", "chat", "--priority", "P2", "--due", "2026-12-20",
+                 "--received-at", "2026-11-01")
+        self.add("m3", "earlier due", "chat", "--priority", "P2", "--due", "2026-12-10",
+                 "--received-at", "2026-11-02")
+        self.add("m4", "no priority", "chat", "--assignee", "bob")
+        titles = [i["title"] for i in self.ok("intake", "list")]
+        self.assertEqual(titles, ["assigned story", "earlier due", "later due", "no priority"])
+        self.assertEqual([i["title"] for i in self.ok("intake", "list", "--assignee", "bob")], ["no priority"])
+        item = [i for i in self.ok("intake", "list") if i["title"] == "earlier due"][0]
+        self.assertTrue(item["due"].startswith("2026-12-10T23:59:59"))
+
+    def test_bug_needs_reproduction_before_accept(self):
+        bug = self.add("m5", "login broken", "chat", "--requester", "alice", "--kind", "bug")
+        self.assertEqual(bug["status"], "new")
+        self.assertEqual(bug["rule_match"]["rule"], "owner-bug")
+        err = self.fails("intake", "decide", bug["alias"], "--decision", "accept", "--priority", "P1",
+                         "--by", "alice", error="gate")
+        self.assertIn("reproduction", err["message"])
+        out = self.ok("intake", "repro", bug["alias"], "--evidence", "tests/test_login.py fails on main", "--by", "agent")
+        self.assertEqual(out["status"], "accepted")
+        item = self.ok("intake", "show", bug["alias"])
+        self.assertEqual((item["priority"], item["auto_start"]), ("P1", True))
+        self.assertNotIn("rule_match", item)
+        other = self.add("m6", "crash", "chat", "--kind", "bug")
+        self.ok("intake", "decide", other["alias"], "--decision", "accept", "--priority", "P2",
+                "--repro", "script.sh", "--by", "alice")
+        self.assertEqual(self.ok("intake", "show", other["alias"])["repro"]["evidence"], "script.sh")
+
+    def test_decide_rules(self):
+        a = self.add("d1", "one")
+        self.fails("intake", "decide", a["alias"], "--decision", "accept", "--by", "alice", error="usage")
+        self.fails("intake", "decide", a["alias"], "--decision", "defer", "--by", "alice", error="usage")
+        self.fails("intake", "decide", a["alias"], "--decision", "decline", "--by", "alice", error="usage")
+        self.fails("intake", "decide", a["alias"], "--decision", "duplicate", "--reason", "same",
+                   "--by", "alice", error="usage")
+        self.fails("intake", "decide", a["alias"], "--decision", "needs_info", "--by", "alice", error="usage")
+        self.fails("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P2",
+                   "--revisit-at", "2026-12-01", "--by", "alice", error="usage")
+        self.fails("intake", "decide", a["alias"], "--decision", "duplicate", "--duplicate-of", a["alias"],
+                   "--reason", "x", "--by", "alice", error="usage")
+        out = self.ok("intake", "decide", a["alias"], "--decision", "needs_info", "--waiting-on", "bob",
+                      "--revisit-at", "2020-01-01", "--by", "alice")
+        self.assertEqual(out["status"], "needs_info")
+        listed = [i for i in self.ok("intake", "list") if i["id"] == a["id"]][0]
+        self.assertEqual(listed["waiting_on"], "bob")
+        self.assertTrue(listed["overdue"])
+        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        item = self.ok("intake", "show", a["alias"])
+        self.assertNotIn("waiting_on", item)
+        self.assertNotIn("revisit_at", item)
+        # Accepted items may be re-accepted or deferred, but not declined directly.
+        self.fails("intake", "decide", a["alias"], "--decision", "decline", "--reason", "no",
+                   "--by", "alice", error="state")
+        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P0", "--auto-start", "--by", "alice")
+        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        item = self.ok("intake", "show", a["alias"])
+        self.assertEqual((item["priority"], item["auto_start"]), ("P1", True))
+        states = [h["state"] for h in item["history"]]
+        self.assertEqual(states, ["new", "needs_info", "accepted", "accepted", "accepted"])
+
+    def test_revisit_survives_moves_between_waiting_states(self):
+        a = self.add("w1", "wait")
+        self.ok("intake", "decide", a["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        self.ok("intake", "decide", a["alias"], "--decision", "defer", "--reason", "later",
+                "--revisit-at", "2026-12-10", "--by", "alice")
+        item = self.ok("intake", "show", a["alias"])
+        self.assertTrue(item["revisit_at"].startswith("2026-12-10"))
+        self.assertNotIn("waiting_on", item)
+        self.ok("intake", "decide", a["alias"], "--decision", "needs_info", "--waiting-on", "carol",
+                "--revisit-at", "2026-12-20", "--by", "alice")
+        item = self.ok("intake", "show", a["alias"])
+        self.assertTrue(item["revisit_at"].startswith("2026-12-20"))
+        self.assertEqual(item["waiting_on"], "carol")
+
+    def test_duplicate_moves_source_to_kept_item(self):
+        kept = self.add("k1", "kept", "chat", "--link", "https://chat.example/k1")
+        dup = self.add("k2", "dup", "manual", "--link", "https://chat.example/k2")
+        self.ok("intake", "decide", dup["alias"], "--decision", "duplicate", "--duplicate-of", kept["alias"],
+                "--reason", "same request", "--by", "alice")
+        k = self.ok("intake", "show", kept["alias"])
+        self.assertEqual(k["merged"][0]["intake"], dup["id"])
+        self.assertIn("https://chat.example/k2", k["links"])
+        d = self.ok("intake", "show", dup["alias"])
+        self.assertEqual((d["status"], d["duplicate_of"]), ("duplicate", kept["id"]))
+        links = self.data_cli("get", dup["id"])["links"]["out"]
+        self.assertIn({"rel": "duplicate_of", "dst": kept["id"]}, links)
+
+    def test_edit_and_review(self):
+        a = self.add("e1", "old title", "chat", "--repo", "app")
+        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--auto-start", "--by", "alice")
+        self.fails("intake", "edit", a["alias"], "--by", "bot", error="usage")
+        out = self.ok("intake", "edit", a["alias"], "--by", "bot", "--title", "old title")
+        self.assertEqual(out["edited"], [])
+        out = self.ok("intake", "edit", a["alias"], "--by", "bot", "--title", "new title", "--note", "more detail",
+                      "--source-ref", "run:7", "--repo", "web", "--review")
+        self.assertEqual(out["status"], "new")
+        self.assertEqual(sorted(out["edited"]), ["repos", "summary", "title"])
+        item = self.ok("intake", "show", a["alias"])
+        self.assertFalse(item["auto_start"])
+        self.assertEqual(item["repos"], ["web"])
+        self.assertIn("run:7): more detail", item["summary"])
+        self.assertEqual(item["history"][-1]["from"], "accepted")
+        self.assertEqual(item["priority"], "P2")
+        self.ok("intake", "decide", a["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        self.fails("intake", "edit", a["alias"], "--by", "bot", "--title", "x", error="state")
+
+    def test_apply_rules_after_rule_change(self):
+        a = self.add("r1", "export to excel", "chat", "--requester", "carol")
+        self.assertEqual(a["status"], "new")
+        rules = dict(RULES)
+        rules["rules"] = RULES["rules"] + [{"id": "excel", "when": {"text_any": ["EXCEL"]}, "then": {"priority": "P3"}}]
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", rules)
+        changed = self.ok("intake", "apply-rules")
+        self.assertEqual([(c["alias"], c["priority"]) for c in changed], [(a["alias"], "P3")])
+        self.assertEqual(self.ok("intake", "apply-rules"), [])
+
+    def test_start_creates_and_links_iterations(self):
+        a = self.add("s1", "new report page", "chat", "--requester", "bob", "--repo", "web")
+        self.fails("intake", "start", a["alias"], "--key", "report", "--by", "alice", error="state")
+        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--reason", "needed",
+                "--by", "alice")
+        self.fails("intake", "start", a["alias"], "--by", "alice", error="usage")
+        out = self.ok("intake", "start", a["alias"], "--key", "report-page", "--by", "alice",
+                      "--external-ref", "tapd:1:story:99")
+        it = out["iteration"]
+        self.assertTrue(Path(it["workdir"]).is_dir())
+        self.assertEqual(Path(it["workdir"]), self.repo / "local" / "requirements" / "report-page")
+        rec = self.data_cli("get", "report-page")
+        d = rec["data"]
+        self.assertEqual((rec["kind"], d["status"], d["phase"], d["work_type"]), ("iteration", "ready", "selected", "feature"))
+        self.assertEqual(d["sources"], [a["id"]])
+        self.assertEqual(d["origin"]["accepted_by"], "alice")
+        self.assertEqual(d["origin"]["accept_reason"], "needed")
+        # The iteration is shared: no requester, chat words, refs or links, and no machine paths.
+        for key in ("requester", "summary", "ref", "links", "received_at"):
+            self.assertNotIn(key, d["origin"])
+        self.assertEqual(d["workdir"], "local/requirements/report-page")
+        self.assertEqual(d["external_refs"], ["tapd:1:story:99"])
+        self.assertIn({"rel": "led_to", "src": a["id"]}, rec["links"]["in"])
+        item = self.ok("intake", "show", a["alias"])
+        self.assertEqual((item["status"], item["work_items"]), ("linked", [rec["id"]]))
+        # A start that stopped after creating the iteration can be run again to finish.
+        c = self.add("s3", "resume me", "manual")
+        self.ok("intake", "decide", c["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        self.data_cli("add", "iteration", "--title", "half", "--data", "-",
+                      stdin=json.dumps({"legacy": ["half-done"], "sources": [c["id"]]}))
+        self.assertEqual(self.ok("intake", "start", c["alias"], "--key", "half-done", "--by", "alice")["status"], "linked")
+        self.assertEqual(len(self.data_cli("q", "--kind", "iteration", "--text", "half")), 1)
+        # The same item may lead to a second iteration; a used key is refused.
+        self.fails("intake", "start", a["alias"], "--key", "report-page", "--by", "alice", error="state")
+        self.ok("intake", "start", a["alias"], "--key", "report-export", "--status", "draft", "--by", "alice")
+        self.assertEqual(len(self.ok("intake", "show", a["alias"])["work_items"]), 2)
+        # Another item attaches to an existing iteration.
+        b = self.add("s2", "same page, other ask", "manual")
+        self.ok("intake", "decide", b["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        self.ok("intake", "start", b["alias"], "--iteration", "report-page", "--by", "alice")
+        self.assertEqual(self.data_cli("get", "report-page")["data"]["sources"], [a["id"], b["id"]])
+        self.assertEqual(self.ok("intake", "list"), [])
+        self.assertEqual(len(self.ok("intake", "list", "--status", "linked")), 2)
+
+    def test_imported_workspace_items_read_as_loome_items(self):
+        self.data_cli("init")
+        raw = {"title": "old item", "project": "demo", "source": "chat", "ref": "m9", "state": "started",
+               "priority": "P2", "legacy": ["IN-20261127-001"], "requirement": "1199999001000012345",
+               "intake_history": [{"at": "2026-11-27T10:00:00+08:00", "by": "agent", "state": "new"}]}
+        self.data_cli("add", "intake", "--data", "-", stdin=json.dumps(raw))
+        new = {**raw, "ref": "m10", "state": "new", "legacy": ["IN-20261127-002"]}
+        self.data_cli("add", "intake", "--data", "-", stdin=json.dumps(new))
+        self.assertEqual([i["title"] for i in self.ok("intake", "list", "--status", "linked")], ["old item"])
+        out = self.ok("intake", "decide", "IN-20261127-002", "--decision", "defer", "--reason", "later",
+                      "--by", "alice")
+        self.assertEqual(out["status"], "deferred")
+        item = self.ok("intake", "show", "IN-20261127-002")
+        self.assertNotIn("state", item)
+        self.assertNotIn("intake_history", item)
+        self.assertEqual([h["state"] for h in item["history"]], ["new", "deferred"])
+        dup = self.add("m10", "old item again", "chat")
+        self.assertTrue(dup["duplicate_ref"])
+
+
+class GateTests(DeliveryTestCase):
+    def evidence(self, phase, items, kind=None, name="gate-evidence.json"):
+        body = {"requirement_id": "r1", "phase": phase, "branches": ["feat/r1"], "evidence": items}
+        if kind:
+            body["kind"] = kind
+        path = self.repo / "local" / "requirements" / "r1" / name
+        write_json(path, body)
+        return path
+
+    @staticmethod
+    def passed(**extra):
+        return {"status": "passed", "evidence": "see log", **extra}
+
+    def test_check_pass_and_block(self):
+        f = self.evidence("prepared", {"readiness": self.passed()})
+        self.assertTrue(self.ok("gate", "check", "--evidence", str(f))["pass"])
+        err = self.fails("gate", "check", "--evidence", str(f), "--phase", "verified", code=1, error="gate")
+        self.assertIn("BLOCK verified: Missing evidence: tests", err["message"])
+        f = self.evidence("verified", {"tests": self.passed(test_count=0), "review": self.passed(),
+                                       "render": self.passed(no_ui_reason="no UI")})
+        self.assertIn("Zero tests", self.fails("gate", "check", "--evidence", str(f))["message"])
+
+    def test_ui_task_cards_and_proposals(self):
+        card = {"task": "F1", "frontend": True, "ui_section": "design.md#ui", "design_ref": "PRD SC-02",
+                "acceptance": "checks the drawer tabs"}
+        ui = self.passed(pages={"config": "PRD SC-02"}, task_cards=[card])
+        f = self.evidence("planned", {"plan": self.passed(), "ui_basis": ui})
+        self.assertIn("compare against", self.fails("gate", "check", "--evidence", str(f))["message"])
+        card["acceptance"] = "guards against regressions"
+        f = self.evidence("planned", {"plan": self.passed(), "ui_basis": ui})
+        self.assertIn("compare against", self.fails("gate", "check", "--evidence", str(f))["message"])
+        for words in ("Compare against the UI chapter", "对照 t14 界面章"):
+            card["acceptance"] = words
+            f = self.evidence("planned", {"plan": self.passed(), "ui_basis": ui})
+            self.ok("gate", "check", "--evidence", str(f))
+        items = {"tests": self.passed(test_count=3), "review": self.passed(), "specs": self.passed(),
+                 "render": self.passed(case_count=2), "ui_basis": ui, "test_deploy": self.passed(),
+                 "design_check": self.passed(complete=True, unresolved_omissions=0),
+                 "proposals": self.passed(path="proposals.md")}
+        f = self.evidence("test_deployed", items)
+        self.assertIn("Proposal table not found", self.fails("gate", "check", "--evidence", str(f))["message"])
+        (f.parent / "proposals.md").write_text("| UP-1 |\n")
+        self.ok("gate", "check", "--evidence", str(f))
+        items["render"] = self.passed(no_ui_reason="none")
+        f = self.evidence("test_deployed", items)
+        self.assertIn("cannot claim no UI", self.fails("gate", "check", "--evidence", str(f))["message"])
+
+    def test_bug_gates(self):
+        plan = {"plan": self.passed(), "ui_basis": self.passed(no_ui_reason="backend only")}
+        f = self.evidence("planned", plan, kind="bug")
+        self.assertIn("root_cause", self.fails("gate", "check", "--evidence", str(f))["message"])
+        plan.update(root_cause=self.passed(), fix_decision=self.passed(choice="A", candidates=["A"]))
+        f = self.evidence("planned", plan, kind="bug")
+        self.assertIn("two or more candidates", self.fails("gate", "check", "--evidence", str(f))["message"])
+        plan["fix_decision"] = self.passed(choice="A", skip_reason="one obvious fix: off-by-one")
+        f = self.evidence("planned", plan, kind="bug")
+        self.ok("gate", "check", "--evidence", str(f))
+        # The same file is fine for a feature without the bug keys.
+        f = self.evidence("planned", {"plan": self.passed(), "ui_basis": self.passed(no_ui_reason="x")})
+        self.ok("gate", "check", "--evidence", str(f))
+        v = {**plan, "tests": self.passed(test_count=1), "review": self.passed(), "render": self.passed(no_ui_reason="x")}
+        f = self.evidence("verified", v, kind="bug")
+        self.assertIn("regression_test", self.fails("gate", "check", "--evidence", str(f))["message"])
+
+    def test_advance_records_phase_and_status(self):
+        a = self.add("g1", "page", "chat", "--kind", "bug")
+        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--repro", "t.py",
+                "--by", "alice")
+        self.ok("intake", "start", a["alias"], "--key", "r1", "--by", "alice")
+        f = self.evidence("prepared", {"readiness": self.passed()})
+        out = self.ok("gate", "advance", "r1", "--phase", "prepared", "--evidence", str(f), "--by", "agent")
+        self.assertEqual((out["phase"], out["status"]), ("prepared", "in_progress"))
+        self.assertEqual(self.data_cli("get", "r1")["data"]["phase_history"][0]["evidence"],
+                         "local/requirements/r1/gate-evidence.json")
+        other = self.evidence("planned", {"plan": self.passed(), "ui_basis": self.passed(no_ui_reason="x")})
+        body = json.loads(other.read_text())
+        body["requirement_id"] = "someone-else"
+        write_json(other, body)
+        self.assertIn("not IT-", self.fails("gate", "advance", "r1", "--phase", "planned", "--evidence",
+                                            str(other), "--by", "agent", error="invalid")["message"])
+        f2 = self.evidence("verified", {"readiness": self.passed()})
+        self.assertIn("one at a time", self.fails("gate", "advance", "r1", "--phase", "verified", "--evidence",
+                                                  str(f2), "--by", "agent", error="state")["message"])
+        # The iteration's work_type makes the bug gates apply even if the file has no kind.
+        plan = {"plan": self.passed(), "ui_basis": self.passed(no_ui_reason="x")}
+        f = self.evidence("planned", plan)
+        self.fails("gate", "advance", "r1", "--phase", "planned", "--evidence", str(f), "--by", "agent", error="gate")
+        plan.update(root_cause=self.passed(), fix_decision=self.passed(choice="A", candidates=["A", "B"]))
+        f = self.evidence("planned", plan)
+        self.ok("gate", "advance", "r1", "--phase", "planned", "--evidence", str(f), "--by", "agent")
+        self.ok("gate", "advance", "r1", "--phase", "implementing", "--evidence", str(f), "--by", "agent")
+        v = {**plan, "tests": self.passed(test_count=2), "review": self.passed(),
+             "render": self.passed(no_ui_reason="x"), "regression_test": self.passed()}
+        f = self.evidence("verified", v)
+        out = self.ok("gate", "advance", "r1", "--phase", "verified", "--evidence", str(f), "--by", "agent")
+        self.assertEqual((out["status"], out["verifying_stage"]), ("verifying", "testing"))
+        self.fails("gate", "advance", "r1", "--phase", "implementing", "--by", "agent", error="usage")
+        out = self.ok("gate", "advance", "r1", "--phase", "implementing", "--rework-reason", "review found a bug",
+                      "--by", "agent")
+        self.assertEqual(out["status"], "in_progress")
+        d = self.data_cli("get", "r1")["data"]
+        self.assertEqual([h["phase"] for h in d["phase_history"]],
+                         ["prepared", "planned", "implementing", "verified", "implementing"])
+        self.assertEqual(d["phase_history"][-1]["rework_reason"], "review found a bug")
+
+
+class DataTests(DeliveryTestCase):
+    def test_data_passthrough_and_tasks(self):
+        self.ok("data", "init")
+        it = self.ok("data", "add", "iteration", "--title", "req", "--set", "legacy=[\"REQ-1\"]")["record"]
+        self.ok("data", "add", "task", "--title", "api", "--parent", it["id"], "--status", "ready")
+        self.ok("data", "add", "task", "--title", "ui", "--parent", it["id"])
+        other = self.ok("data", "add", "iteration", "--title", "other")["record"]
+        self.ok("data", "add", "task", "--title", "elsewhere", "--parent", other["id"])
+        out = self.ok("tasks", "REQ-1")
+        self.assertEqual(out["iteration"]["id"], it["id"])
+        self.assertEqual(sorted(t["data"]["title"] for t in out["tasks"]), ["api", "ui"])
+        self.assertEqual(self.ok("--db", self.env["LOOME_DATA_DB"], "data", "get", "REQ-1")["id"], it["id"])
+        # The passthrough keeps the data CLI's exit codes.
+        rc, env = self.run_cli("data", "update", "REQ-1", "--expect-rev", "9", "--set", "x=1")
+        self.assertEqual((rc, env["error"]["code"]), (3, "conflict"))
+        self.ok("data", "update", "REQ-1", "--expect-rev", "1", "--set", "x=1")
+        self.assertEqual([v["rev"] for v in self.ok("data", "history", "REQ-1")], [1, 2])
+        dec = self.ok("data", "add", "decision", "--title", "use cache",
+                      "--set", "scopes=[\"web:src/cache/*\"]")["record"]
+        self.ok("data", "link", dec["id"], "applies_to", "REQ-1")
+        self.assertEqual([d["id"] for d in self.ok("data", "q", "--kind", "decision", "--path", "web:src/cache/a.py")],
+                         [dec["id"]])
+        self.assertEqual([d["id"] for d in self.ok("data", "q", "--kind", "decision", "--linked", "REQ-1")], [dec["id"]])
+
+
+class PureAndConfigTests(DeliveryTestCase):
+    def test_pure_helper_through_cli(self):
+        out = self.ok("allocate", stdin=json.dumps({"daily_budget": "1", "requirement_weights": {"a": "3", "b": "1"}}))
+        self.assertEqual(out["allocations"], {"a": "0.75", "b": "0.25"})
+        self.fails("allocate", "--payload", "{}", error="invalid")
+
+    def test_config_resolution(self):
+        conf = self.ok("config")
+        self.assertEqual(conf["project"], "demo")
+        self.assertEqual(Path(conf["intake_rules"]), self.repo / "project" / "delivery" / "intake-rules.json")
+        sub = self.repo / "deep" / "dir"
+        sub.mkdir(parents=True)
+        self.assertEqual(self.ok("config", cwd=sub)["project"], "demo")
+        other = self.tmp / "other.json"
+        write_json(other, {"schema_version": 1, "project": "elsewhere"})
+        self.env["LOOME_DELIVERY_CONFIG"] = str(other)
+        self.assertEqual(self.ok("config")["project"], "elsewhere")
+        write_json(other, {"schema_version": 2})
+        self.fails("config", error="invalid")
+
+    def test_installed_copy_runs_and_skills_link(self):
+        proc = subprocess.run([sys.executable, "-B", str(REPO / "install" / "loome.py"), "install", "--repo",
+                               str(self.repo)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for skill in ("triaging-intake", "requirements-management", "development-workflow"):
+            link = self.repo / ".claude" / "skills" / skill
+            self.assertTrue(link.is_symlink(), skill)
+            self.assertTrue((link / "SKILL.md").is_file(), skill)
+            self.assertIn("loome-kind: loome", (link / "SKILL.md").read_text())
+        installed = self.repo / ".loome" / "core" / "delivery-workflow" / "delivery.py"
+        conf = self.ok("config", script=installed)
+        self.assertEqual(conf["project"], "demo")
+        if not REAL_CLI:
+            self.assertTrue(conf["shim"])
+        self.ok("intake", "add", "--source", "tapd", "--ref", "bug:1", "--title", "via install", script=installed)
+
+
+if __name__ == "__main__":
+    unittest.main()

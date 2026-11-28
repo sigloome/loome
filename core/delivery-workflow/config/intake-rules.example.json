@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "owner": "<username>",
+  "default_priority": "P2",
+  "rules": [
+    {
+      "id": "owner-bug",
+      "when": {"requester": ["$owner"], "kind": ["bug"]},
+      "then": {"priority": "P1", "auto_start": true}
+    },
+    {
+      "id": "platform-assigned-to-owner",
+      "when": {"source": ["<adapter source>"], "assignee": ["$owner"]},
+      "then": {"auto_start": false}
+    }
+  ]
+}

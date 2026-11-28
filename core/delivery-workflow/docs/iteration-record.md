@@ -1,0 +1,76 @@
+# Iterations and decisions as records
+
+How to keep a long-lived, traceable record of an iteration (one requirement, or a batch built together) and the business decisions made during it. In loome a requirement and an iteration are one record (kind `iteration`); decisions, open questions and checked assumptions are records linked to it. Read and write them only with `loome data` (`core/store/README.md`), run as `delivery.py data …`.
+
+## What goes where
+
+| Workspace iteration folder | loome |
+| --- | --- |
+| `index.md` overview: name, period, platform link, requirement, status, summary, next step, blockers | the `iteration` record: `title`, `status` (7 states), `phase`, `period`, `external_refs`, `summary`, `next_step`, `blockers` |
+| "requirement sources" rows | iteration `sources_of_truth`: a list of `{"kind": "prd" \| "design" \| …, "ref", "version", "date", "state"}`. A design row names the design file and node and whether it is final or an agent draft; a part with no design says so and why (for example "PRD does not require it") |
+| scope: in, out and why, dated changes | iteration `scope` (`in`, `out` with reasons, `changes` with dates) |
+| Q&A and decisions | `decision` records (below) |
+| assumptions and checks | `note` records with `note_type: verification` (`assumption`, `result`: holds / overturned, `evidence`, `checked_at`), linked `applies_to` the iteration. They stay on this machine; anything others need goes into a decision or the repo's spec |
+| dependencies and external constraints | iteration `dependencies` (with source and check date) |
+| technical design index | iteration `designs`: item → document link. Design text lives in the business repo |
+| release result and leftovers | iteration `release`: date, user-visible changes, leftovers and where each went; or a `release` record linked `ships_in` |
+| agent-drafted designs | registered in `sources_of_truth` like a final design (`state: agent draft`) and used as the comparison baseline for UI checks. Where a draft conflicts with an earlier decision, add a row to the improvement-proposal table of the design's UI chapter ([tech-design-doc.md](tech-design-doc.md)); it doesn't block development, and the user decides after the work whether to change the draft or the code |
+| per-requirement working files (`gate-evidence.json`, drafts) | the folder named by the iteration's `workdir` |
+
+Imported iterations keep their old folder name and decision numbers in `legacy`, so `delivery.py data get <iteration>/D-<number>` still resolves.
+
+## Decisions
+
+A decision is a `decision` record:
+
+| Field | Meaning |
+| --- | --- |
+| `title` | the question in one line |
+| `status` | `proposed` (asked, not answered), `decided`, `rejected` |
+| `question`, `recommendation` | what was asked and the agent's recommendation with its reason |
+| `decision`, `decided_by`, `decided_at` | the answer, one named decider (never "everyone agreed"), the date |
+| `user_words` | the decider's reply verbatim, when the decider is the user |
+| `repos`, `scopes` | the repos and `<repo>:<path glob>` it constrains, so reviews can find it by path |
+
+Links: `applies_to` the iteration and any task it constrains; `supersedes` an older decision it replaces; `revises` one it narrows.
+
+```bash
+python3 -B <loome>/core/delivery-workflow/delivery.py data add decision --title "…" --status proposed --project <slug> \
+  --data '{"question": "…", "recommendation": "…"}'
+python3 -B <loome>/core/delivery-workflow/delivery.py data link <decision> applies_to <iteration>
+python3 -B <loome>/core/delivery-workflow/delivery.py data update <decision> --expect-rev 1 --status decided \
+  --data '{"decision": "…", "decided_by": "<username>", "decided_at": "2026-11-28", "user_words": "…"}'
+```
+
+To find what constrains a change: `q --kind decision --linked <iteration>`, `q --kind decision --path <repo>:<path>`, or `q --kind decision --text <word>`. Superseded decisions drop out unless `--include-superseded`.
+
+## Rules
+
+1. **Never rewrite a decision's content.** A changed decision is a new record that `supersedes` the old one. Status moves (proposed → decided) are updates; the store keeps every version.
+2. **Each decision has a date and one decider.**
+3. **Keep open and decided apart.** The agent's recommendation is not a decision. Mark it `decided` only after the person answers, and keep their words.
+4. **IDs are never reused.** loome IDs are UUIDs with short aliases (`D-1a2b3c4d`); old `D-` and `Q-` numbers stay in `legacy`.
+5. **Only conclusions and where the evidence is.** Survey text, meeting or chat transcripts don't go in.
+6. Record questions, recommendations and the user's decisions when they happen during requirement work, not at the end of the iteration.
+
+## Questioning and domain-modeling practices
+
+When a questioning practice (such as `grilling`) or a domain-modeling practice runs during requirement work: each round's questions, recommendations and the user's decisions become `decision` records linked to the current iteration; facts a subagent checks become `verification` notes; settled terms go to the project glossary; ADRs go in the business repo they belong to, linked from the iteration's `designs`.
+
+## What doesn't go here
+
+- Current system behaviour, interfaces and acceptance criteria: the business repo's spec.
+- Task progress, effort, owners: the task platform (mirrored on `task` records).
+- Long-lived architecture decisions that outlast the iteration: an ADR in the business repo, linked from the iteration's `designs`.
+- Term definitions: the project glossary.
+
+## Sources
+
+Practices borrowed (checked 2026-11-11):
+- append-only, link the successor when replaced: Nygard's ADRs, MADR;
+- one decider: DACI;
+- what is out and why: Shape Up's no-gos;
+- questions and answers in pairs, dated: spec-kit Clarifications;
+- design separate from proposals: OpenSpec;
+- assumptions and dependencies logged separately: the RAID log;
+- release results as user-visible changes: Keep a Changelog.

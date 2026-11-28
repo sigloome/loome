@@ -9,6 +9,7 @@ Put here:
 - `formats/`: host formats several tools share.
 - `hooks/`: the built-in agent hooks (commit check, delete guard, doc size), each declared once and registered by the host adapters. See [hooks/README.md](hooks/README.md).
 - `environments/`: environment profiles (local, cloud, bot, colleague) that `loome restore --env` reads.
+- `delivery-workflow/`: the generic delivery workflow (intake, iterations, tasks, phases and gates) behind the `triaging-intake`, `requirements-management` and `development-workflow` skills. See [delivery-workflow/README.md](delivery-workflow/README.md).
 
 Not here:
 - Any specific tool name or tool-specific logic (goes in `adapters/<tool>/`, including skills that only work on one host: `adapters/<tool>/skills/`).

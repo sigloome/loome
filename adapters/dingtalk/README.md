@@ -1,0 +1,10 @@
+# dingtalk
+
+Adapter for DingTalk: chats as an intake channel, and DingTalk docs as the place reviewed documents are published.
+
+| Port | What it does |
+| --- | --- |
+| [`intake/`](intake/README.md) | DingTalk chats as an intake channel for `triaging-intake` (`source` `chat`) |
+| [`docs-sync/`](docs-sync/README.md) | publishing reviewed repo Markdown as DingTalk docs with the `dws` CLI, UI import as fallback |
+
+Skills: per decisions.md "2026-11-28 (skill placement: weekly report, Figma, DingTalk, humanizer)", `reading-dingtalk-chats` belongs in this adapter, and `manage-dingtalk-bot` and `grant-dingtalk-bot-access` belong in the bot environment profile. They are not added here yet.

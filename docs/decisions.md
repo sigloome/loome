@@ -2,6 +2,34 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (delivery workflow port: decided by the agent)
+
+Minimum-v1 item #1 for the A/B benchmark (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5): the workspace's `modules/delivery-workflow/` (skills `triaging-intake`, `development-workflow`, `requirements-management`, its docs and the intake tool) ported into loome. None of these matched an ask case (pause, framework-wide, irreversible, conflict with the user's words, database), so the agent decided them by the recorded decisions. The user can overturn any of them.
+
+- **Layout.**
+  - The generic workflow lives in `core/delivery-workflow/`: conventions in `docs/`, the agent CLI `delivery.py` with its modules, and config examples.
+  - The three skills live in `core/skills/` with `metadata.loome-kind: loome`.
+  - Tool specifics go in adapters: `adapters/tapd/` (requirements provider, intake channel, timesheet) and `adapters/dingtalk/` (chat intake channel, document sync).
+  - Project settings stay project config: `.loome/config/delivery.json` and an intake rules file in the project repo. Workspace `project/delivery/` is the worked example; its values are not copied into loome.
+- **Project data goes through the `loome data` contract** (`core/store/README.md` on `feat/data-store`).
+  - Intake items are `intake` records (private). Accepting and starting one creates or links an `iteration` with a `led_to` link; the intake keeps `work_items`, the iteration keeps `sources`. One intake item can lead to several iterations.
+  - Tasks are `task` records under their iteration. Decisions are `decision` records linked `applies_to` the iteration.
+  - Until `loome data` is on `main`, `delivery.py` falls back to a thin JSON-file shim with the same envelope for the commands the workflow uses. It prefers the real CLI as soon as one is installed.
+- **Intake follows the loome model, not the workspace's.**
+  - States: new / needs_info / accepted / deferred / declined / duplicate / linked; `linked` replaces the workspace's `started`.
+  - `needs_info` records who it waits on.
+  - Marking a duplicate needs a reason, and it may point to an intake item or a work item.
+  - A bug can't be accepted without a `repro`. When a rule matches a bug that has no `repro` yet, the match is kept and applied once the `repro` is recorded.
+  - Everything else (dedup by source and ref, rules that only accept, edit with `--review`, sort order, time handling) behaves as in the workspace.
+- **Stage gates keep the workspace's phases and evidence checks,** and add the bug evidence keys from "bug workflow decisions": `root_cause` and `fix_decision` for planned, `regression_test` from verified on, `reporter_notified` for completed.
+  - Advancing a phase also sets the iteration's work-item status: selected → ready; prepared to implementing → in_progress; verified to merged → verifying; released → released; completed → done.
+- **Other differences, all small:**
+  - Intake `--project` (the logical repos an item touches) is `--repo`, stored as `repos`, because a record's `project` is the project slug. Rules keep the `project` condition name, so workspace rule files work unchanged.
+  - The workspace wrote a source-record file into the requirement folder at start. loome keeps that on the iteration as `origin`, but only non-personal fields: the intake item, source channel, priority, due time, and who accepted and started it, when and why. The requester, their words, refs and links stay on the private intake item behind the `led_to` link, because iterations are shared and leave the machine on export.
+  - Agents read and write records through `delivery.py data …`, which passes the `loome data` command line through to whichever store is installed. `delivery.py tasks <iteration>` lists an iteration's tasks.
+  - `gate advance` checks that the evidence file's `requirement_id` belongs to the iteration, in place of the workspace ledger's scope and fingerprint check.
+- **Left to other v1 items:** the commit-time gate hook (`commit_gate_hook.py`) belongs to item #8, the hook port. It can call `gates.check`. The chat-reading skill that the DingTalk intake channel uses belongs to the skill-port items, per "skill placement".
+- **Not ported:** the workspace's binding-based run ledger (`workflow.py`, `records.py`, `install.py`). Its records map onto the data store, and it was never installed in the workspace (no binding), so arm A cannot use it either. Its pure helpers (allocation, sync intent, work summary, git snapshot, spec checks) are ported unchanged behind `delivery.py`.
 ## 2026-11-28 (built-in hooks: decided by the agent)
 
 Porting the workspace's three hooks (A/B v1 scope item 8). None of these matched an ask case in [principles.md](principles.md); the user can overturn any of them. Code and details: [core/hooks/README.md](../core/hooks/README.md).

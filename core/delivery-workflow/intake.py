@@ -1,0 +1,543 @@
+"""The intake queue: requests recorded before they become work (docs/intake.md).
+
+Items are private `intake` records in the loome data store. Rules may only
+auto-accept; declining, deferring, asking for information and marking duplicates
+are human decisions. A bug is accepted only with a reproduction on record.
+Python standard library only.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import random
+import time
+from pathlib import Path
+
+from data import Data, DataError
+
+HERE = Path(__file__).resolve().parent
+LOOME_ROOT = HERE.parents[1]
+
+CORE_SOURCES = ("bot", "chat", "manual", "other")
+KINDS = ("bug", "feature", "improvement", "chore")
+CONDITIONS = ("source", "requester", "assignee", "kind", "project", "text_any")
+PRIORITIES = ("P0", "P1", "P2", "P3")
+STATES = ("new", "needs_info", "accepted", "deferred", "declined", "duplicate", "linked")
+OPEN_STATES = ("new", "needs_info", "accepted", "deferred")
+DECISIONS = {"accept": "accepted", "decline": "declined", "defer": "deferred",
+             "duplicate": "duplicate", "needs_info": "needs_info"}
+# Decisions allowed from each state. Accepted items may be re-accepted (new priority or
+# auto_start) or deferred; declining or marking duplicate goes through deferred first.
+DECIDABLE = {"new": set(DECISIONS), "deferred": set(DECISIONS), "needs_info": set(DECISIONS),
+             "accepted": {"accept", "defer"}}
+EDITABLE = OPEN_STATES
+# Imported workspace items use `state` and `started`; loome uses `status` and `linked`.
+LEGACY_STATE = {"started": "linked"}
+RETRIES = 6
+
+
+class IntakeError(Exception):
+    def __init__(self, message: str, code: str = "invalid"):
+        super().__init__(message)
+        self.code = code
+
+
+def adapter_sources() -> tuple[str, ...]:
+    """Sources added by adapters, from adapters/*/intake/channel.json."""
+    found = []
+    for path in sorted((LOOME_ROOT / "adapters").glob("*/intake/channel.json")):
+        try:
+            source = json.loads(path.read_text(encoding="utf-8")).get("source")
+        except ValueError:
+            continue
+        if isinstance(source, str) and source and source not in found:
+            found.append(source)
+    return tuple(found)
+
+
+def sources() -> tuple[str, ...]:
+    return CORE_SOURCES + tuple(s for s in adapter_sources() if s not in CORE_SOURCES)
+
+
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def iso_time(value: str, flag: str, end_of_day: bool = False) -> str:
+    """Parse ISO input and store it in local time so stored strings sort correctly.
+
+    A date-only value means local midnight, or 23:59:59 when end_of_day (deadlines).
+    """
+    try:
+        t = dt.datetime.fromisoformat(value)
+    except ValueError:
+        raise IntakeError(f"{flag} is not an ISO time: {value!r}")
+    if end_of_day and len(value) == 10:
+        t = t.replace(hour=23, minute=59, second=59)
+    return t.astimezone().isoformat(timespec="seconds")
+
+
+# -- rules -------------------------------------------------------------------
+
+def load_rules(path: Path | None) -> dict | None:
+    if not path:
+        return None
+    try:
+        rules = json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise IntakeError(f"cannot read rules {path}: {exc}")
+    except ValueError as exc:
+        raise IntakeError(f"rules {path} is not valid JSON: {exc}")
+    if rules.get("schema_version") != 1:
+        raise IntakeError(f"unsupported rules schema_version in {path}")
+    for r in rules.get("rules", []):
+        when = r.get("when")
+        if "id" not in r or not isinstance(when, dict) or not when:
+            raise IntakeError(f"rule needs an id and a non-empty when: {r!r}")
+        for key, wanted in when.items():
+            if key not in CONDITIONS:
+                raise IntakeError(f"rule {r['id']}: unknown condition {key!r}")
+            if not isinstance(wanted, list) or not wanted or not all(isinstance(w, str) and w for w in wanted):
+                raise IntakeError(f"rule {r['id']}: condition {key!r} must be a non-empty list of strings")
+        p = r.get("then", {}).get("priority")
+        if p is not None and p not in PRIORITIES:
+            raise IntakeError(f"rule {r['id']}: bad priority {p!r}")
+    if rules.get("default_priority", "P2") not in PRIORITIES:
+        raise IntakeError(f"bad default_priority {rules.get('default_priority')!r}")
+    return rules
+
+
+def rule_matches(rule: dict, item: dict, owner: str | None) -> bool:
+    for key, wanted in rule["when"].items():
+        if key == "text_any":
+            text = f"{item.get('title', '')}\n{item.get('summary', '')}".lower()
+            if not any(w.lower() in text for w in wanted):
+                return False
+            continue
+        wanted = [owner if w == "$owner" else w for w in wanted]
+        # `project` in a rule matches the item's repos (kept for rule-file compatibility).
+        value = item.get("repos") if key == "project" else item.get(key)
+        values = value if isinstance(value, list) else [value]
+        if not any(v in wanted for v in values if v):
+            return False
+    return True
+
+
+def apply_rules(item: dict, rules: dict | None) -> str | None:
+    """Auto-accept a new item if a rule matches. Returns the matched rule id or None.
+
+    A bug without a reproduction is not accepted: the match is kept as `rule_match`
+    and applied when `repro` records one.
+    """
+    if not rules or item["status"] != "new":
+        return None
+    owner = rules.get("owner")
+    for rule in rules.get("rules", []):
+        if rule_matches(rule, item, owner):
+            then = rule.get("then", {})
+            priority = then.get("priority") or item.get("priority") or rules.get("default_priority", "P2")
+            auto = bool(then.get("auto_start", False))
+            if item.get("kind") == "bug" and not item.get("repro"):
+                pending = {"rule": rule["id"], "priority": priority, "auto_start": auto}
+                if item.get("rule_match") != pending:
+                    item["rule_match"] = pending
+                    item["history"].append({"at": now(), "by": f"rule:{rule['id']}", "state": "new",
+                                            "reason": f"matched rule {rule['id']}; waiting for a reproduction"})
+                return None
+            item.pop("rule_match", None)
+            transition(item, "accepted", f"rule:{rule['id']}", priority=priority, auto_start=auto,
+                       reason=f"matched rule {rule['id']}")
+            return rule["id"]
+    return None
+
+
+# -- item state ----------------------------------------------------------------
+
+def transition(item: dict, state: str, by: str, **fields) -> None:
+    entry = {"at": now(), "by": by, "state": state}
+    # Clear the old state's fields first, so values given for the new state survive.
+    if item["status"] in ("deferred", "needs_info") and state != item["status"]:
+        item.pop("revisit_at", None)
+    if item["status"] == "needs_info" and state != "needs_info":
+        item.pop("waiting_on", None)
+    for k, v in fields.items():
+        if v is not None:
+            entry[k] = v
+            if k != "reason":
+                item[k] = v
+    item["status"] = state
+    item["updated_at"] = entry["at"]
+    if state == "linked":
+        item["linked_at"] = entry["at"]
+    elif state != "new":
+        item["decided_at"] = entry["at"]
+    item["history"].append(entry)
+
+
+def normalize(rec: dict) -> tuple[dict, int]:
+    """Record view -> (item data with status and history, rev). Maps imported fields."""
+    item = dict(rec["data"])
+    state = item.pop("state", None)
+    item["status"] = LEGACY_STATE.get(item.get("status") or state, item.get("status") or state or "new")
+    if "history" not in item:
+        item["history"] = list(item.pop("intake_history", []))
+    else:
+        item.pop("intake_history", None)
+    item.setdefault("work_items", [])
+    item.setdefault("repos", [])
+    item.setdefault("links", [])
+    item["_id"], item["_alias"] = rec["id"], rec["alias"]
+    return item, rec["rev"]
+
+
+def portable(path: Path, root: Path | None) -> str:
+    """Paths kept in shared records: relative to the repo root when inside it, else `~/…`."""
+    p = Path(path).resolve()
+    for base, prefix in ((root, ""), (Path.home(), "~/")):
+        if base:
+            try:
+                return prefix + str(p.relative_to(Path(base).resolve()))
+            except ValueError:
+                pass
+    return str(p)
+
+
+def stored(item: dict) -> dict:
+    return {k: v for k, v in item.items() if not k.startswith("_")}
+
+
+def brief(item: dict) -> dict:
+    out = {"id": item["_id"], "alias": item["_alias"], "status": item["status"]}
+    for key in ("priority", "auto_start", "source", "ref", "kind", "title", "requester", "assignee",
+                "received_at", "due", "revisit_at", "waiting_on", "work_items", "rule_match"):
+        if item.get(key) not in (None, [], ""):
+            out[key] = item[key]
+    if item["status"] in ("deferred", "needs_info") and item.get("revisit_at") and item["revisit_at"] <= now():
+        out["overdue"] = True
+    return out
+
+
+def sort_key(item: dict):
+    # Same priority: earlier due first (items without due last), then earlier received.
+    return (item.get("priority") or "P9", item.get("due") or "9999", item.get("received_at") or "")
+
+
+class Intake:
+    def __init__(self, data: Data, project: str | None, rules: dict | None):
+        self.data, self.project, self.rules = data, project, rules
+
+    # -- reads
+    def all(self) -> list[dict]:
+        try:
+            recs = self.data.q(kind="intake")
+        except DataError as exc:
+            if exc.code == "uninitialized":
+                return []
+            raise
+        items = [normalize(r)[0] for r in recs]
+        if self.project:
+            items = [i for i in items if i.get("project") in (None, self.project)]
+        return items
+
+    def load(self, ref: str) -> tuple[dict, int]:
+        rec = self.data.get(ref)
+        if rec["kind"] != "intake":
+            raise IntakeError(f"{ref} is a {rec['kind']}, not an intake item")
+        return normalize(rec)
+
+    def save(self, item: dict, rev: int) -> None:
+        self.data.update(item["_id"], stored(item), expect_rev=rev, replace=True)
+
+    def mutate(self, ref: str, fn):
+        """Read, change and write with --expect-rev; retry when someone wrote in between."""
+        for attempt in range(RETRIES):
+            item, rev = self.load(ref)
+            result = fn(item)
+            if result is None or result.pop("_unchanged", False):
+                return result
+            try:
+                self.save(item, rev)
+                return result
+            except DataError as exc:
+                if exc.exit_code != 3 or attempt == RETRIES - 1:
+                    raise
+                time.sleep(random.uniform(0.02, 0.1) * (attempt + 1))
+        return None
+
+    # -- commands
+    def add(self, a) -> dict:
+        if a.source not in sources():
+            raise IntakeError(f"unknown source {a.source!r}; known: {', '.join(sources())}", "usage")
+        received = iso_time(a.received_at, "--received-at") if a.received_at else None
+        due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
+        self.data.ensure()
+        for item in self.all():
+            if item.get("source") == a.source and item.get("ref") == a.ref:
+                return self._seen(item["_id"], a.summary)
+        ts = now()
+        item = {
+            "title": a.title, "summary": a.summary or "", "project": self.project, "source": a.source,
+            "ref": a.ref, "requester": a.requester, "assignee": a.assignee, "kind": a.kind,
+            "repos": a.repo or [], "priority": a.priority, "links": a.link or [],
+            "received_at": received or ts, "created_at": ts, "due": due, "updated_at": ts,
+            "status": "new", "auto_start": False, "work_items": [],
+            "history": [{"at": ts, "by": a.by, "state": "new"}],
+        }
+        matched = apply_rules(item, self.rules)
+        # The same source+ref always gets the same op-id, so two concurrent adds make one record.
+        op = "intake-add-" + hashlib.sha256(f"{self.project}\0{a.source}\0{a.ref}".encode()).hexdigest()[:32]
+        clean = {k: v for k, v in item.items() if v is not None}
+        try:
+            out = self.data.add("intake", clean, op_id=op)
+        except DataError as exc:
+            if exc.code != "conflict":
+                raise
+            found = [i for i in self.all() if i.get("source") == a.source and i.get("ref") == a.ref]
+            if not found:
+                raise
+            return self._seen(found[0]["_id"], a.summary)
+        rec = out["record"]
+        if out.get("replayed"):
+            return self._seen(rec["id"], a.summary)
+        return {"id": rec["id"], "alias": rec["alias"], "status": rec["data"]["status"], "rule": matched,
+                **({"rule_match": rec["data"]["rule_match"]} if rec["data"].get("rule_match") else {})}
+
+    def _seen(self, ident: str, note: str | None) -> dict:
+        def fn(item):
+            ts = now()
+            item.setdefault("seen", []).append({"at": ts, **({"note": note} if note else {})})
+            item["updated_at"] = ts
+            return {"id": item["_id"], "alias": item["_alias"], "status": item["status"], "duplicate_ref": True}
+        return self.mutate(ident, fn)
+
+    def list(self, statuses, assignees) -> list[dict]:
+        states = statuses or list(OPEN_STATES)
+        items = [i for i in self.all() if i["status"] in states and (not assignees or i.get("assignee") in assignees)]
+        return [brief(i) for i in sorted(items, key=sort_key)]
+
+    def show(self, ref: str) -> dict:
+        item, rev = self.load(ref)
+        return {**stored(item), "id": item["_id"], "alias": item["_alias"], "rev": rev}
+
+    def decide(self, a) -> dict:
+        if a.decision == "accept" and not a.priority:
+            raise IntakeError("accept needs --priority", "usage")
+        if a.decision == "duplicate" and not a.duplicate_of:
+            raise IntakeError("duplicate needs --duplicate-of", "usage")
+        if a.duplicate_of and a.decision != "duplicate":
+            raise IntakeError("--duplicate-of only goes with --decision duplicate", "usage")
+        if a.decision in ("decline", "defer", "duplicate") and not a.reason:
+            raise IntakeError(f"{a.decision} needs --reason", "usage")
+        if a.decision == "needs_info" and not a.waiting_on:
+            raise IntakeError("needs_info needs --waiting-on (who has to answer)", "usage")
+        if a.waiting_on and a.decision != "needs_info":
+            raise IntakeError("--waiting-on only goes with --decision needs_info", "usage")
+        if a.revisit_at and a.decision not in ("defer", "needs_info"):
+            raise IntakeError("--revisit-at only goes with --decision defer or needs_info", "usage")
+        if a.repro and a.decision != "accept":
+            raise IntakeError("--repro only goes with --decision accept (or use `intake repro`)", "usage")
+        due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
+        revisit = iso_time(a.revisit_at, "--revisit-at") if a.revisit_at else None
+        target = None
+        if a.duplicate_of:
+            target = self.data.get(a.duplicate_of)
+
+        def fn(item):
+            if a.decision not in DECIDABLE.get(item["status"], ()):
+                raise IntakeError(f"{item['_alias']} is {item['status']}; cannot {a.decision}", "state")
+            if target and target["id"] == item["_id"]:
+                raise IntakeError("an item cannot duplicate itself", "usage")
+            if a.decision == "accept" and item.get("kind") == "bug" and not (a.repro or item.get("repro")):
+                raise IntakeError("a bug is accepted only with a reproduction: pass --repro, or record it "
+                                  "with `intake repro` (docs/bug-workflow.md)", "gate")
+            if a.repro:
+                item["repro"] = {"evidence": a.repro, "by": a.by, "at": now()}
+            fields = {"priority": a.priority, "reason": a.reason, "due": due, "revisit_at": revisit,
+                      "waiting_on": a.waiting_on, "duplicate_of": target["id"] if target else None}
+            if a.decision == "accept":
+                # Re-accepting to change priority keeps an earlier auto_start unless given again.
+                keep = item["status"] == "accepted" and item.get("auto_start", False)
+                fields["auto_start"] = bool(a.auto_start) or keep
+                item.pop("rule_match", None)
+            transition(item, DECISIONS[a.decision], a.by, **fields)
+            return {"id": item["_id"], "alias": item["_alias"], "status": item["status"]}
+
+        out = self.mutate(a.id, fn)
+        if target:
+            self._merge_into(out["id"], target, a.by)
+        return out
+
+    def _merge_into(self, dup_id: str, target: dict, by: str) -> None:
+        """The kept side gets the duplicate's source and links; work items get a link."""
+        dup, _ = self.load(dup_id)
+        if target["kind"] == "intake":
+            def fn(item):
+                entry = {"intake": dup_id, "source": dup.get("source"), "ref": dup.get("ref"),
+                         "links": dup.get("links", []), "at": now(), "by": by}
+                if any(m.get("intake") == dup_id for m in item.get("merged", [])):
+                    return {"_unchanged": True}
+                item.setdefault("merged", []).append(entry)
+                for url in dup.get("links", []):
+                    if url not in item["links"]:
+                        item["links"].append(url)
+                return {}
+            self.mutate(target["id"], fn)
+        self.data.link(dup_id, "duplicate_of", target["id"])
+
+    def edit(self, a) -> dict:
+        """Change descriptive fields; priority, decisions and work items stay. --review reopens."""
+        due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
+        if not any((a.title, a.kind, a.repo, due, a.assignee, a.note)):
+            raise IntakeError("edit needs at least one of --title, --kind, --repo, --due, --assignee, --note", "usage")
+
+        def fn(item):
+            if item["status"] not in EDITABLE:
+                raise IntakeError(f"{item['_alias']} is {item['status']}; only new, needs_info, accepted or "
+                                  "deferred items can be edited", "state")
+            ref = a.source_ref or "manual"
+            changed = []
+            for field, value in (("title", a.title), ("kind", a.kind), ("repos", a.repo), ("due", due),
+                                 ("assignee", a.assignee)):
+                if value and item.get(field) != value:
+                    item[field] = value
+                    changed.append(field)
+            if a.note:
+                stamp = dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+                item["summary"] = f"{item.get('summary') or ''}\n\nAdded ({stamp}, {ref}): {a.note}".lstrip("\n")
+                changed.append("summary")
+            if not changed:
+                return {"id": item["_id"], "alias": item["_alias"], "status": item["status"], "edited": [],
+                        "_unchanged": True}
+            ts = now()
+            item["updated_at"] = ts
+            entry = {"at": ts, "by": a.by, "edit": changed, "ref": ref}
+            if a.review and item["status"] in ("accepted", "deferred", "needs_info"):
+                # A decided item that changed goes back to the owner: priority stays as a suggestion only.
+                entry.update(state="new", reason="reopened after edit", **{"from": item["status"]})
+                item.update(status="new", auto_start=False)
+                # The earlier decision no longer applies; history keeps it.
+                for key in ("revisit_at", "decided_at", "duplicate_of", "waiting_on", "rule_match"):
+                    item.pop(key, None)
+            item["history"].append(entry)
+            return {"id": item["_id"], "alias": item["_alias"], "status": item["status"], "edited": changed}
+
+        out = self.mutate(a.id, fn)
+        out.pop("_unchanged", None)
+        return out
+
+    def repro(self, a) -> dict:
+        """Record a reproduction (a script, a failing test, the environment); re-apply rules."""
+        def fn(item):
+            if item["status"] not in OPEN_STATES:
+                raise IntakeError(f"{item['_alias']} is {item['status']}; it is no longer open", "state")
+            ts = now()
+            item["repro"] = {"evidence": a.evidence, "by": a.by, "at": ts}
+            item["history"].append({"at": ts, "by": a.by, "state": item["status"], "repro": a.evidence})
+            item["updated_at"] = ts
+            rule = None
+            if item["status"] == "new":
+                pending = item.get("rule_match")
+                rule = apply_rules(item, self.rules)
+                if rule is None and pending and not self.rules:
+                    # No rules file given now: apply the match recorded earlier.
+                    item.pop("rule_match", None)
+                    transition(item, "accepted", f"rule:{pending['rule']}", priority=pending["priority"],
+                               auto_start=pending["auto_start"], reason=f"matched rule {pending['rule']}")
+                    rule = pending["rule"]
+            return {"id": item["_id"], "alias": item["_alias"], "status": item["status"], "rule": rule}
+        return self.mutate(a.id, fn)
+
+    def start(self, a, workdir_root: Path | None, root: Path | None = None) -> dict:
+        """Lead an accepted item to an iteration: a new one (--key) or an existing one (--iteration)."""
+        if bool(a.iteration) == bool(a.key):
+            raise IntakeError("start needs exactly one of --iteration <ref> or --key <requirement id>", "usage")
+        item, _ = self.load(a.id)
+        if item["status"] not in ("accepted", "linked"):
+            raise IntakeError(f"{item['_alias']} is {item['status']}; only accepted items can start", "state")
+        if item.get("kind") == "bug" and not item.get("repro"):
+            raise IntakeError("a bug starts only with a reproduction on record", "gate")
+        ts = now()
+        accepted = next((h for h in reversed(item["history"]) if h.get("state") == "accepted"), {})
+        # The iteration is shared; the requester, their words, refs and links stay on the
+        # private intake item, reachable through the led_to link.
+        origin = {"intake": item["_id"], "source": item.get("source"),
+                  "due": item.get("due"), "priority": item.get("priority"),
+                  "accepted_by": accepted.get("by"), "accepted_at": accepted.get("at"),
+                  "accept_reason": accepted.get("reason"), "started_at": ts, "started_by": a.by}
+        origin = {k: v for k, v in origin.items() if v not in (None, [], "")}
+        if a.key:
+            if "/" in a.key or a.key.startswith(".") or not a.key.strip():
+                raise IntakeError(f"bad requirement id {a.key!r}", "usage")
+            existing = self.data.q(kind="iteration", text=None)
+            clash = [r for r in existing if a.key in r["data"].get("legacy", [])]
+            resumed = [r for r in clash if item["_id"] in r["data"].get("sources", [])]
+            if resumed and item["status"] == "accepted":
+                # An earlier start created the iteration but stopped before linking: finish it.
+                clash = []
+            if clash:
+                raise IntakeError(f"an iteration already uses {a.key!r} ({clash[0]['alias']}); "
+                                  f"use --iteration {clash[0]['alias']}", "state")
+            workdir = (workdir_root / a.key) if workdir_root else None
+            data = {"title": a.title or item["title"], "project": self.project, "status": a.status,
+                    "phase": "selected", "work_type": item.get("kind") or "feature", "legacy": [a.key],
+                    "sources": [item["_id"]], "origin": origin, "repos": item.get("repos", [])}
+            if workdir:
+                data["workdir"] = portable(workdir, root)
+            if a.external_ref:
+                data["external_refs"] = a.external_ref
+            if resumed and not clash:
+                it = resumed[0]
+            else:
+                it = self.data.add("iteration", {k: v for k, v in data.items() if v not in (None, [])})["record"]
+            if workdir:
+                workdir.mkdir(parents=True, exist_ok=True)
+        else:
+            it = self.data.get(a.iteration)
+            if it["kind"] != "iteration":
+                raise IntakeError(f"{a.iteration} is a {it['kind']}, not an iteration", "usage")
+            for attempt in range(RETRIES):
+                cur = self.data.get(it["id"])
+                sources = list(cur["data"].get("sources", []))
+                if item["_id"] in sources:
+                    break
+                try:
+                    self.data.update(it["id"], {"sources": sources + [item["_id"]]}, expect_rev=cur["rev"])
+                    break
+                except DataError as exc:
+                    if exc.exit_code != 3 or attempt == RETRIES - 1:
+                        raise
+        self.data.link(item["_id"], "led_to", it["id"])
+
+        def fn(cur):
+            if it["id"] in cur["work_items"] and cur["status"] == "linked":
+                return {"_unchanged": True}
+            if it["id"] not in cur["work_items"]:
+                cur["work_items"].append(it["id"])
+            transition(cur, "linked", a.by, reason=f"led to {it['alias']}")
+            return {}
+        self.mutate(item["_id"], fn)
+        return {"id": item["_id"], "alias": item["_alias"], "status": "linked",
+                "iteration": {"id": it["id"], "alias": it["alias"],
+                              "workdir": str(workdir) if a.key and workdir else it["data"].get("workdir")}}
+
+    def apply_all(self) -> list[dict]:
+        if not self.rules:
+            raise IntakeError("apply-rules needs a rules file (config intake.rules or --rules)", "usage")
+        changed = []
+        for item in self.all():
+            if item["status"] != "new":
+                continue
+
+            def fn(cur):
+                before = json.dumps(stored(cur), sort_keys=True, ensure_ascii=False)
+                rid = apply_rules(cur, self.rules)
+                if json.dumps(stored(cur), sort_keys=True, ensure_ascii=False) == before:
+                    return {"_unchanged": True}
+                return {"id": cur["_id"], "alias": cur["_alias"], "rule": rid, "priority": cur.get("priority"),
+                        "status": cur["status"]}
+            out = self.mutate(item["_id"], fn)
+            if out and out.get("rule"):
+                changed.append(out)
+        return changed

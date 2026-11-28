@@ -1,0 +1,36 @@
+---
+name: development-workflow
+description: Use when starting, continuing, integrating, or preparing delivery of a development requirement in one or more repositories, including "开发这个需求", "继续实现", "准备 MR", "implement this requirement", and checking an existing development run. Not for unrelated questions or a request that only lists backlog items.
+metadata:
+  loome-kind: loome
+---
+
+# Development workflow
+
+Moves authorized engineering work forward from natural-language requests. The project config chooses the requirements provider, the development method, the repos and how to verify; none of those is part of the generic protocol. The user never has to run phase commands.
+
+`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. The tool is `python3 -B <loome>/core/delivery-workflow/delivery.py …`; project records go through its `data` command (`delivery.py data <loome data command> …`, see `core/store/README.md`). Every command prints one JSON envelope.
+
+## Entry and scope
+
+1. Classify the request. Status only: read only. Requirement queries, breakdown and timesheets: the configured `requirements-management` skill. Only an explicit request to implement starts the engineering flow. Requirement discussion may be recorded locally under existing authorization, but never creates platform tasks.
+2. Run `delivery.py config` and read the project's delivery config (`.loome/config/delivery.json`): `entrypoints`, `repositories`, `policies`, `project_docs`, `workdir`. An unknown project or unsupported provider is a gap to report; never borrow another project's identity.
+3. Find the iteration: `delivery.py data get <requirement id>` (legacy IDs resolve), or `delivery.py data q --kind iteration --text …`. Read its tasks (`delivery.py tasks <iteration>`), its decisions (`delivery.py data q --kind decision --linked <iteration>`), `phase`, `workdir` and existing evidence. Then check reality in git and on the platform. Titles, same-name branches and same-name paths don't prove a link. A permission failure is not an empty result. Re-parenting changes the link going forward; it never rewrites where earlier work belonged. Read [the interaction protocol](../../delivery-workflow/docs/interaction-protocol.md) for identities and handover.
+
+## Keep going
+
+Follow [phases and evidence](../../delivery-workflow/docs/stages.md) and pick the next authorized, ready step yourself. First list the tasks, repos involved, file ownership, interfaces and dependencies; delegate in parallel only tasks whose contracts are clear. Platform task breakdown reuses the same TaskPlan; never split a second time.
+
+Use the configured development method and each repo's applicable skills for design, planning, implementation, review and verification. Confirmations and ways of working the user already gave stay in force; don't ask again at every phase. After the code is done and before the MR is ready, sync each repo's formal spec or requirement docs: read the actual worktree's rules and examples and keep that repo's format. Check mechanical conditions with `delivery.py check-specs`, then prove acceptance coverage with a semantic review at the current fingerprint (`delivery.py snapshot`). An accurate old spec may stay unchanged, with the reason given and the repo still linked. Untracked new docs don't count as delivered.
+
+Record work sessions for requirement discussion, research, design and engineering (see the interaction protocol, "How work leaves time evidence"). Start a session with the actual time and the task's revision when work on a task begins; end it on switching, pausing or waiting for the user; never back-fill from the chat's time span. Subagents report task, person, event, origin device, run, actor, times, completeness and evidence, plus new rows for the improvement-proposal table (deviations from the design, no design basis, contract not enough, marked "found during development"; "tentative" doesn't count as reported). The coordinator records them. Parallel agents on one requirement are not multiplied. Daily allocation and external writes belong to requirements management.
+
+Before advancing a phase run `delivery.py gate check --evidence <this direction's or the integration branch's gate-evidence.json>` and advance only on `PASS`, with `delivery.py gate advance <iteration> --phase <phase> --evidence … --by <you>`; include the output in your report. Requirements with pages need `ui_basis` (with front-end task cards) at `planned`, `render` at `verified`, and `design_check` and `proposals` before test deployment. For a bug, set `"kind": "bug"` in the evidence file so `gate check` applies the bug gates (`gate advance` also takes them from the iteration's `work_type`). Bugs need `root_cause` and `fix_decision` at `planned`, `regression_test` from `verified`, and `reporter_notified` at `completed` ([bug workflow](../../delivery-workflow/docs/bug-workflow.md)). Evidence belongs to the current requirement revision and every participating repo's fingerprint; when code, docs or scope change, redo the affected results. When a business decision, a required human acceptance, a permission or credential, or an unverifiable write result is missing, list the gap exactly and keep going with work that doesn't depend on it.
+
+Record decisions and open questions as you go ([iterations and decisions](../../delivery-workflow/docs/iteration-record.md)).
+
+## Done and boundaries
+
+Report separately and by real state: development done, MR created, test deployment, human acceptance, merge, release. A task is done by its own acceptance criteria and doesn't wait for production unless they say so; the whole delivery is judged on the project's full chain. Merge to main and release to production only after the matching test version has a person's confirmation, and only when authorized.
+
+This skill never edits business scaffolding, start commands or CI to force the process. Install, build, test, start and business integration each need their own evidence; a same-name worktree doesn't prove isolated ports, routes, databases or queues. Before starting, check shared dependencies by the repo's handbook; run evidence links commit → build → running version → scenario. External actions use existing tools, applicable rules and the user's authorization; the delivery tools never deploy or call external services themselves.

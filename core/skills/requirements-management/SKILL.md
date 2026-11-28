@@ -1,0 +1,30 @@
+---
+name: requirements-management
+description: Manages requirement and task queries, breakdown, linking, progress and daily person-day timesheets; for "我的未完成需求", "拆解并创建任务", "继续这个任务", "my open requirements", "break this down into tasks", "continue this task" and timesheet registration. Not for unrelated coding.
+metadata:
+  loome-kind: loome
+---
+
+# Requirements management
+
+Manages work items and their external records. The provider comes from the project config (`entrypoints.requirements.provider` in `.loome/config/delivery.json`, shown by `delivery.py config`); no platform or person is a generic default. For a provider adapter read `<loome>/adapters/<provider>/requirements/provider.md` and the project's provider rules (`project_docs.requirements_provider`). With no platform configured (`local`), use local records explicitly; never turn a permission failure into a silent local success.
+
+`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. The tool is `python3 -B <loome>/core/delivery-workflow/delivery.py`: records through `delivery.py data <loome data command> …` (see `core/store/README.md`), an iteration's tasks through `delivery.py tasks <iteration>`, pure computations through `delivery.py allocate | prepare-sync | summary`. Every command prints one JSON envelope.
+
+## Records
+
+- A requirement is an `iteration` record (requirement and iteration are one level); its tasks are `task` records with `parent` set to it. Look one up by its platform ID or short name: `delivery.py data get <id>` (legacy IDs resolve) or `delivery.py data q --kind iteration --text …`. List its tasks with `delivery.py tasks <iteration>` before adding any.
+- Mirror platform objects on the records: `external_refs` (provider, workspace, entity type, ID, as the adapter defines).
+- Break down a requirement into tasks once: `delivery.py data add task --parent <iteration id> --title … --status ready --data '{"acceptance": …, "repos": […], "external_refs": […]}'`. `--parent` takes the iteration's full ID (`it-…`, from `get`), not its alias. Reuse existing tasks; add only what is missing.
+- Update with `delivery.py data update <ref> --expect-rev <rev>`; on exit 3 read again and redo.
+- Work sessions, adjustments, allocations, sync intents and receipts are private `note` records with a `note_type` ([interaction protocol](../../delivery-workflow/docs/interaction-protocol.md)).
+
+## Use
+
+Queries, analysis, breakdown and timesheets work on their own. Only when the user asks for engineering work does this skill hand the RequirementContext and the same TaskPlan to the configured development skill. Responsibilities, phase sync and daily settlement are in the interaction protocol. The two entry points never split tasks separately or start each other in a loop.
+
+Read-only requests never create a store, tasks, timers or platform writes. Requirement discussion may record a local work session under existing authorization, kept apart from read-only external queries.
+
+Only this skill's coordinator writes the platform through the current tools; subagents only report facts. A failed query is not zero results; a timed-out result is unknown until checked; don't guess and retry. Installing the skill authorizes no online writes. Never store credentials or raw sensitive business data.
+
+Link requirements, tasks and people by the full external reference (provider, instance, workspace, entity) and stable internal IDs. Titles, branches and paths are never identity. Re-parenting writes a new task version; earlier work keeps its original link. When resuming, read reality and the saved receipts back; don't trust a chat summary alone.

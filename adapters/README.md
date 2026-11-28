@@ -17,3 +17,6 @@
 - `sqlite/`: the `store/` port backs the first-version data store (`core/store/`), with one local database per machine. See [sqlite/README.md](sqlite/README.md).
 - `iteration-record/`: the `store/` importer reads a workspace that follows the iteration-record convention into the data store. See [iteration-record/README.md](iteration-record/README.md).
 - `git/store_merge.py`: clone-local registration of the data store's merge driver, and where merge reports go inside a work tree.
+- `tapd/`: requirements provider, intake channel (`source` `tapd`) and timesheet notes for the delivery workflow. See [tapd/README.md](tapd/README.md).
+- `dingtalk/`: chat intake channel and document sync for the delivery workflow. See [dingtalk/README.md](dingtalk/README.md).
+- An adapter that adds an intake source declares it in `<tool>/intake/channel.json` (`{"source": "<name>"}`); `core/delivery-workflow/delivery.py` reads these.

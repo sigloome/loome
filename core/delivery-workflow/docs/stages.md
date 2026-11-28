@@ -1,0 +1,74 @@
+# Phases and evidence
+
+The engineering lifecycle the [`development-workflow`](../../skills/development-workflow/SKILL.md) skill follows. The project config chooses the entry points; this is the default lifecycle. `delivery.py gate` checks the evidence; whether a single task is done is judged by its own acceptance criteria in requirements management.
+
+```mermaid
+flowchart TD
+  A[Read the requirement and existing records] --> B[Map repos and same-name worktrees]
+  B --> C[Split tasks and define interfaces]
+  C --> D[Design, plan, and get needed confirmations]
+  D --> E[Implement and record discussion and engineering work]
+  E --> F[Test, review, sync each repo's spec]
+  F --> G{Evidence matches the current version?}
+  G -- no --> E
+  G -- yes --> H[MR ready and test deployment]
+  H --> I{A person confirmed this test version?}
+  I -- no --> E
+  I -- yes --> J[Merge to main and release, when authorized]
+  J --> K[Check delivered docs, platform records and leftovers]
+```
+
+| Phase | Evidence needed to enter it | Work-item status |
+| --- | --- | --- |
+| `selected` | the iteration and task identities and scope; it does not mean development started | `ready` |
+| `prepared` | `readiness`: repos, toolchain, isolated worktree and interface boundaries checked | `in_progress` |
+| `planned` | `plan`: task graph, acceptance, owned files and dependencies settled; needed design and plan confirmations obtained. `ui_basis`: each page's design basis | `in_progress` |
+| `implementing` | `plan`; actual work sessions are recorded per task | `in_progress` |
+| `verified` | `tests` (`test_count > 0`), `review`, `render` (automated functional rendering); actual changes, cross-repo scenarios, commands and limits | `verifying` (testing) |
+| `mr_ready` | `tests`, `review`, `specs`, `render`; each repo's check report and semantic review, in the repo's format | `verifying` (testing) |
+| `test_deployed` | the above plus `design_check`, `proposals`, `test_deploy`: actual test version, entry, pipeline, business scenario | `verifying` (testing) |
+| `accepted` | the above plus `human_acceptance`: `person`, `confirmed_at`, the version | `verifying` (awaiting release) |
+| `merged` | the above plus `merge`: the actual merge and its authorization; "mergeable" does not count | `verifying` (awaiting release) |
+| `released` | `production`: actual production version, release authorization and check | `released` |
+| `completed` | `production`, `documents_delivered`, `requirements_synced`; nothing unsynced may be reported as done | `done` |
+
+Bugs add `root_cause` and `fix_decision` (planned on), `regression_test` (verified on) and `reporter_notified` (completed); see [bug-workflow.md](bug-workflow.md).
+
+## Checking and advancing
+
+Before advancing a phase, and before reporting "reached phase X", run the check and include its output:
+
+```bash
+python3 -B <loome>/core/delivery-workflow/delivery.py gate check --evidence <gate-evidence.json> [--phase <phase>]
+python3 -B <loome>/core/delivery-workflow/delivery.py gate advance <iteration> --phase <phase> --evidence <gate-evidence.json> --by <who>
+```
+
+`check` writes nothing and prints `PASS …` or `BLOCK …` (what is missing). `advance` first checks that the file's `requirement_id` is the iteration (its requirement ID, alias or ID), runs the same check, then records `phase`, the work-item `status`, `verifying_stage` and a `phase_history` entry on the iteration. Phases advance one at a time; going back to `implementing` from later needs `--rework-reason` and no evidence. Advance only on `PASS`.
+
+The evidence file `gate-evidence.json` is `{"requirement_id", "scope", "phase", "kind", "branches": [business repo branch names], "evidence": {key: item}}`. **One branch belongs to exactly one evidence file:**
+
+| File | Branches | Kept by |
+| --- | --- | --- |
+| `<iteration workdir>/<direction or sub-task>/gate-evidence.json` | that direction's or sub-task's own branch | that direction's development agent |
+| `<iteration workdir>/gate-evidence.json` | the integration branch | the main agent |
+
+A requirement that isn't split uses one file at the workdir root. Directions advance on their own evidence without blocking each other. The integration branch's evidence covers the whole after merging (full tests, whole-branch review, design comparison after merge); the main agent runs the check before and after merging sub-branches and before test deployment. The check validates content only, not git fingerprints. A pre-commit hook may run the same check on `git commit` in business repos; a merge commit made by plain `git merge` or `git merge --continue` doesn't pass through it, so the main agent still runs the check by hand before merging.
+
+### Evidence items
+
+Every item has `status: "passed"`, `evidence` (a reviewable path or result summary), `scope_revision`, and `fingerprints` (repo id → full fingerprint from `delivery.py snapshot`). `specs.reports` holds each participating repo's `status` and `fingerprint`; read-only or runtime repos pass the mechanical check with an explicit not-applicable reason. When the run's repos or scope change, old evidence no longer counts; going back to `implementing` needs a rework reason. Never hand-write `passed` instead of running the tool or the review.
+
+UI evidence fields (checked):
+- `ui_basis.pages`: page → design node / UI chapter node. When it has pages, each names a design or PRD node, `task_cards` are required (see [frontend-task-card.md](frontend-task-card.md)), and `render`, `design_check`, `proposals` can't use `no_ui_reason`.
+- `render.case_count > 0` (render assertions or smoke cases, with screenshot paths).
+- `design_check.complete = true` and `unresolved_omissions = 0` (each page's differences classified from the render screenshots; an incomplete comparison doesn't pass).
+- `proposals.path`: the improvement-proposal table in the design's UI chapter, including "found during development" rows. The file must exist; a relative path resolves against the evidence file's folder.
+- With no UI change, all four give `no_ui_reason`, still with `status: "passed"`.
+
+UI evidence is bound to fingerprints like tests: after new commits past `verified`, rerun `render` and update `design_check` before test deployment. See [tech-design-doc.md](tech-design-doc.md).
+
+`fix_decision` (bugs) needs `choice` and either `candidates` (two or more) or `skip_reason`.
+
+The tool can't verify that a person really confirmed, or that a deployment really served the version. Take that evidence from the user's own messages and real tool results; never sign off human acceptance yourself.
+
+When the project only asks for local development or configuration, finish at the agreed milestone and report that phase; don't invent deployment or platform evidence to reach `completed`. The lifecycle table authorizes no merge or release that wasn't asked for.
