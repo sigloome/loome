@@ -244,6 +244,44 @@ def exclude_harness_output(ctx):
     f.write_text("\n".join(have + ["# bench: harness output"] + [e for e in EXCLUDE if e not in have]) + "\n")
 
 
+OVERLAY_PATHS = ["AGENTS.md", "modules", ".agents", ".claude/skills", ".claude/hooks", ".codex"]
+
+
+def overlay_working_tree(ctx):
+    """Arm A symmetry: put the current workspace harness (working tree of --workspace-src,
+    including uncommitted and untracked files, honouring .gitignore) over the task's base
+    checkout. Only harness paths are overlaid; project/ and local/ stay at the base sha.
+    Ignored host config (.claude/settings.json, .mcp.json stubs, .codex) is handled by
+    copy_host_config."""
+    src, dest = ctx.workspace_src, ctx.cwd
+    listing = sh(["git", "-C", src, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+                  *OVERLAY_PATHS]).stdout.split("\0")
+    ctx.overlaid = []
+    for rel in sorted({p for p in listing if p}):
+        s, d = src / rel, dest / rel
+        if not (s.exists() or s.is_symlink()):  # deleted in the working tree
+            if d.exists() or d.is_symlink():
+                d.unlink()
+            continue
+        d.parent.mkdir(parents=True, exist_ok=True)
+        if d.exists() or d.is_symlink():
+            d.unlink()
+        if s.is_symlink():
+            os.symlink(os.readlink(s), d)
+        else:
+            shutil.copy2(s, d)
+            ctx.overlaid.append(rel)
+    ctx.overlay_dirty = bool(sh(["git", "-C", src, "status", "--porcelain", "--", *OVERLAY_PATHS]).stdout.strip())
+
+
+def commit_baseline(ctx):
+    """Commit the overlay in the throwaway clone with the subject graders use as baseline
+    ("bench fixture", see graders/lib.py), so the overlaid harness never shows up as an agent
+    change in diffs. Ignored host files are not committed. The source repo is not touched."""
+    sh(["git", "-C", ctx.cwd, "add", "-A"])
+    sh(["git", "-C", ctx.cwd, "commit", "-q", "--allow-empty", "--no-verify", "-m", "bench fixture"])
+
+
 def copy_intake(ctx):
     """The workspace's git-ignored intake queue (local/intake). Both arms get the same files;
     arm B's `loome data import` reads them from <cwd>/local/intake. local/requirements is
@@ -253,7 +291,8 @@ def copy_intake(ctx):
         shutil.copytree(src, ctx.cwd / "local" / "intake", dirs_exist_ok=True, symlinks=False)
 
 
-BUILTINS = {"copy_intake": copy_intake,"checkout_repos": checkout_repos, "copy_host_config": copy_host_config,
+BUILTINS = {"overlay_working_tree": overlay_working_tree, "commit_baseline": commit_baseline,
+            "copy_intake": copy_intake, "checkout_repos": checkout_repos, "copy_host_config": copy_host_config,
             "strip_harness": strip_harness, "project_config": project_config}
 
 
@@ -377,8 +416,9 @@ def host_files(ctx):
 
 
 def harness_commit(ctx):
-    if ctx.arm == "workspace":
-        return next(r["sha"] for r in repo_list(ctx) if r["id"] == "workspace"), False
+    if ctx.arm == "workspace":  # the harness comes from the working tree of --workspace-src
+        head = sh(["git", "-C", ctx.workspace_src, "rev-parse", "HEAD"]).stdout.strip()
+        return head, getattr(ctx, "overlay_dirty", False)
     head = sh(["git", "-C", ctx.loome_src, "rev-parse", "HEAD"]).stdout.strip()
     dirty = bool(sh(["git", "-C", ctx.loome_src, "status", "--porcelain", "--", ".", ":!dev"]).stdout.strip())
     return head, dirty
@@ -465,6 +505,16 @@ def main(argv=None):
               "auth": a.auth, "auth_source": "oauth-token" if read_secret(ctx.secrets_env) else "cli-login",
               "codex_auth": "link" if codex_linked else "none",
               "proxy": bool(ctx.proxy), "host_files": host_files(ctx)}
+        if a.arm == "workspace":
+            # Harness overlaid from the working tree: record its source and hash every overlaid file.
+            fp["harness_source"] = "working-tree"
+            fp["dirty"] = dirty
+            fp["harness_ref"] = sh(["git", "-C", ctx.workspace_src, "branch", "--show-current"]).stdout.strip()
+            fp["task_base_sha"] = next(r["sha"] for r in repo_list(ctx) if r["id"] == "workspace")
+            rel_root = ctx.cwd.relative_to(ctx.out)
+            for rel in getattr(ctx, "overlaid", []):
+                fp["host_files"][str(rel_root / rel)] = sha256(ctx.cwd / rel)
+            fp["host_files"] = dict(sorted(fp["host_files"].items()))
         (ctx.out / "fingerprint.json").write_text(json.dumps(fp, indent=2) + "\n")
         env = ctx.step_env()
         env.pop("TMPDIR", None)

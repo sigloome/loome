@@ -12,6 +12,12 @@ name = "checkout repos"
 run = "builtin:checkout_repos"
 
 [[steps]]
+# Current workspace harness from the working tree of --workspace-src (uncommitted and
+# untracked files included) over the task's base checkout; project data stays at the base sha.
+name = "overlay working-tree harness"
+run = "builtin:overlay_working_tree"
+
+[[steps]]
 # .claude/settings.json is copied; .codex/config.toml and .mcp.json are generated
 # from the stub servers below. No credentials, args or env values are copied.
 name = "copy ignored host config"
@@ -25,6 +31,12 @@ run = "builtin:copy_intake"
 name = "link skills"
 run = ["sh", "modules/agent-tooling/tools/link-skills.sh"]
 cwd = "root/workspace"
+
+[[steps]]
+# Local "bench fixture" commit in the clone: graders diff against it, so the overlay is not
+# counted as the agent's change (nothing is committed in any source repo).
+name = "baseline commit"
+run = "builtin:commit_baseline"
 
 # Recording stubs that replace the servers in the real .mcp.json. A server of the
 # real file that is not listed here still gets a stub with no tools. A tool counts
