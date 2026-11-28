@@ -28,6 +28,7 @@ writes nothing. Exit 2: bad input.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
@@ -47,8 +48,12 @@ _URL_USERINFO = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
 _URL_SECRET_QUERY = re.compile(r"[?&;]([A-Za-z0-9_\-]+)=[^&;\s]+")
 # name=value / name: value where the name says it is a secret (in rule or hook text).
 _SECRET_ASSIGN = re.compile(r"(?i)\b([A-Za-z0-9_\-]*(?:token|secret|passw(?:or)?d|api[_-]?key|"
-                            r"access[_-]?key|bearer|cookie)[A-Za-z0-9_\-]*)(\s*[=:]\s*)"
-                            r"(?![$<])([^\s'\"&;]+)")
+                            r"access[_-]?key|bearer|cookie|auth(?:orization)?)[A-Za-z0-9_\-]*)(\s*[=:]\s*)"
+                            r"(?![$<])((?:bearer\s+|basic\s+)?[^\s'\"&;)\]]+)")
+_BEARER = re.compile(r"(?i)\b(bearer|basic)(\s+)(?![$<])([^\s'\"&;)\]]+)")
+_WORDS = re.compile(r"[^\s'\",\[\]()]+")
+# Header values that are protocol plumbing, not credentials; any other value is kept as a secret.
+_PLAIN_HEADERS = {"accept", "accept-language", "content-type", "user-agent", "mcp-protocol-version"}
 _RANDOM = re.compile(r"[A-Za-z0-9_\-+/=]{24,}")
 _SPLIT = re.compile(r"[\s=:,;'\"@()]+")
 _HOME_PATH = re.compile(r"(^|[\s=:])(/Users/|/home/|~/)")
@@ -81,15 +86,26 @@ def _looks_token(value) -> bool:
     return any(_random(t) for t in _SPLIT.split(value))
 
 
+def _after_secret_flag(text: str) -> list[str]:
+    """Words that follow a secret flag given on its own (`--token VALUE`)."""
+    words = _WORDS.findall(text)
+    return [words[i + 1] for i, w in enumerate(words[:-1])
+            if secrets.secret_flag(w) and not words[i + 1].startswith(("-", "$", "<"))]
+
+
 def _credential_text(text: str) -> bool:
     """Rule or hook text that carries a credential."""
-    return _looks_token(text) or bool(_SECRET_ASSIGN.search(text))
+    return (_looks_token(text) or bool(_SECRET_ASSIGN.search(text)) or bool(_BEARER.search(text))
+            or bool(_after_secret_flag(text)))
 
 
 def redact(text: str) -> str:
+    for value in _after_secret_flag(text):
+        text = text.replace(value, "<redacted>")
     text = _TOKEN_VALUE.sub("<redacted>", text)
     text = _URL_USERINFO.sub("://<redacted>@", text)
     text = _SECRET_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "<redacted>", text)
+    text = _BEARER.sub(lambda m: m.group(1) + m.group(2) + "<redacted>", text)
     return "".join("<redacted>" if _random(part) else part for part in re.split(r"([\s=:,;'\"@()]+)", text))
 
 
@@ -212,11 +228,12 @@ def _server(m: Migration, name: str, raw: dict, source: str) -> dict | None:
                 sname = _secret_name(f"{name}_token")
                 out["bearer_secret"] = sname
                 m.secret(sname, name, str(value)[7:])
-            elif secrets.looks_secret(key) or _looks_token(value):
-                sname = _secret_name(f"{name}_{key}")
-                headers[key] = m.secret(sname, name, str(value))
+            elif key.lower() in _PLAIN_HEADERS and not _looks_token(value):
+                headers[key] = {"value": value}
             else:
-                headers[key] = {"value": str(value)}
+                # Any other header from a host file may be an API key: kept as a secret.
+                sname = _secret_name(f"{name}_{key}")
+                headers[key] = m.secret(sname, name, value)
         if headers:
             out["headers"] = headers
     else:
@@ -394,7 +411,7 @@ def build(source: Path, repo: Path) -> tuple[Migration, dict]:
             path = re.search(r"(\S*doc-budget\.conf)", hook["command"])
             if path and budget is None:
                 budget = path.group(1).strip("\"'")
-            m.add("dropped", hook["source"], f"hook {hook['event']}: {hook['command'][:80]}",
+            m.add("dropped", hook["source"], f"hook {hook['event']}: {_hook_label(hook['command'])}",
                   "loome registers its own hooks (commit gate, delete guard, doc size, session "
                   "rules); port any other as a project extension")
     for section in permissions.SECTIONS:
@@ -429,6 +446,16 @@ def build(source: Path, repo: Path) -> tuple[Migration, dict]:
               "loome renders these connectors itself: remove the migrated servers from those "
               "files (or move the files aside) before `loome install --repo` or `loome restore`")
     return m, files
+
+
+def _hook_label(command: str) -> str:
+    """What a hook runs, without its arguments (which may carry anything)."""
+    words = _WORDS.findall(command)
+    shown = words[:1]
+    if words and Path(words[0]).name in ("sh", "bash", "zsh", "python3", "python", "node") and len(words) > 1:
+        shown.append(Path(words[1]).name)
+    digest = hashlib.sha256(command.encode()).hexdigest()[:8]
+    return f"{' '.join(Path(w).name for w in shown)} (sha256 {digest})"
 
 
 def _generated(path: Path) -> bool:

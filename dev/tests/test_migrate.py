@@ -210,6 +210,31 @@ class ReviewRegressionTests(MigrateTestCase):
         self.assertNotIn("oauth2", written)
         self.assertNotIn("GL_TOKEN", written)
 
+    def test_flag_then_value_and_auth_headers_never_leak(self):
+        settings = {"permissions": {"allow": ["Bash(mycli --token FAKEabc123:*)"],
+                                    "deny": ["Bash(curl -H Authorization:FAKEzzz9)"]},
+                    "hooks": {"PreToolUse": [{"hooks": [
+                        {"type": "command", "command": "curl -H 'Authorization: Bearer FAKEbearHook1' -H 'X-Key: FAKEhook2'"}]}]}}
+        self.write(".claude/settings.json", settings)
+        self.write(".codex/rules/team.rules",
+                   'prefix_rule(pattern=["deploy", "--password", "FAKEpw12"], decision="allow")\n')
+        self.write(".mcp.json", {"mcpServers": {"h": {"url": "https://h.example.invalid/mcp",
+                                                       "headers": {"X-Custom": "FAKEcustomhdr77",
+                                                                   "Accept": "application/json"}}}})
+        (self.repo / ".codex/config.toml").unlink()
+        values = ("FAKEabc123", "FAKEzzz9", "FAKEbearHook1", "FAKEhook2", "FAKEpw12", "FAKEcustomhdr77")
+        for flag in ("--json", None):
+            proc = self.migrate(*([flag] if flag else []))
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            for value in values:
+                self.assertNotIn(value, proc.stdout)
+        written = b"".join(p.read_bytes() for p in self.cfg.iterdir())
+        for value in values:
+            self.assertNotIn(value.encode(), written)
+        servers = json.loads((self.cfg / "connectors.json").read_text())["servers"]
+        self.assertEqual(servers["h"]["headers"]["Accept"], {"value": "application/json"})
+        self.assertEqual(servers["h"]["headers"]["X-Custom"], {"secret": "H_X_CUSTOM"})
+
     def test_codex_decision_after_other_arguments(self):
         self.write(".codex/rules/team.rules",
                    'prefix_rule(pattern=["git", "push"], justification="no pushes", decision="forbidden")\n'

@@ -341,6 +341,9 @@ def migrate_read(repo: str) -> dict:
             if not isinstance(s, dict):
                 continue
             decl = {k: s[k] for k in _SERVER_KEYS if k in s}
+            for key in ("http_headers", "env_http_headers"):
+                if not isinstance(s.get(key) or {}, dict):
+                    raise ValueError(f".codex/config.toml: mcp_servers.{name}.{key} must be a table")
             headers = dict(s.get("http_headers") or {})
             for header, var in (s.get("env_http_headers") or {}).items():
                 headers[header] = {"secret": var}
