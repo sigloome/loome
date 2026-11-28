@@ -2,6 +2,19 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (validating loome v1 against the current workspace)
+
+- **loome's first version is validated with a benchmark.** Once a first version exists, it is compared with the current workspace to check that it works as intended.
+- **The comparison is between two harnesses, not two versions of one:** loome against the current workspace. 〔Agent's reading: arm A is the current workspace setup and arm B is the same repo snapshots with loome installed, with the same tasks, graders, models and budget, so that only the harness differs.〕
+- **It uses the same benchmark as the harness benchmark.** 〔Agent's reading: "the highest" is probably a mistranscribed word; "the benchmark of the highest I have mentioned" is taken as the harness benchmark the user described for the eval loop on 2026-11-27, with tasks mined from sessions and merge requests, a focus on orchestration, skills, tools and code review, and runs on several models.〕
+- The comparison design is in workspace `project/research/harness-skills-framework/eval-loop.md`, §11.
+
+### 用户原话
+
+> What's the current situation? I think if we can have a first version and then compare it with our current workspace to validate if it can work as we want, you should actually test them with a benchmark. This should be the same as the benchmark of the highest I have mentioned.
+>
+> However, a subtle difference now is that we are currently comparing the harness loom to our current workspace, instead of comparing two versions.
+
 ## 2026-11-28 (bug workflow decisions)
 
 The user accepted the four recommendations of the bug-workflow survey (workspace `local/research/harness-agnostic-core/W2-bug-feature-workflow.md`). This settles the open question in "bug fixing as a workflow: report, reproduce, fix" below.
