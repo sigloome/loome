@@ -44,7 +44,8 @@ class ClonePermissionTests(RestoreTestCase):
     def test_both_hosts_get_the_project_rules_clone_locally(self):
         self.restore_clone()
         perms = self.claude_local()
-        self.assertEqual(perms["allow"], ["Bash(make test:*)", "mcp__gitlab__get_merge_request"])
+        # Command allows are not applied in a clone; the project's own connector tools are.
+        self.assertEqual(perms["allow"], ["mcp__gitlab__get_merge_request"])
         self.assertEqual(perms["ask"], ["Bash(make deploy:*)"])
         self.assertEqual(perms["deny"], ["Bash(make wipe:*)"])
         self.assertNotIn("additionalDirectories", perms)
@@ -73,7 +74,16 @@ class ClonePermissionTests(RestoreTestCase):
         self.restore_clone()
         self.assertEqual(local.read_bytes(), first)
         perms = self.claude_local()
-        self.assertEqual(perms["allow"].count("Bash(make test:*)"), 1)
+        self.assertEqual(perms["allow"], ["Bash(make test:*)", "Bash(ls)", "mcp__gitlab__get_merge_request"])
+        # The user adds a rule after loome's: the next restore leaves the file as it is.
+        data = json.loads(local.read_text())
+        data["permissions"]["allow"].append("Bash(pwd)")
+        local.write_text(json.dumps(data, indent=2) + "\n")
+        edited = local.read_bytes()
+        self.restore_clone()
+        self.assertEqual(local.read_bytes(), edited)
+        data["permissions"]["allow"].remove("Bash(pwd)")
+        local.write_text(json.dumps(data))
         # The project drops its rules: loome's go, the user's (including the identical one) stay.
         (self.clone / ".loome/config/permissions.json").unlink()
         self.restore_clone()
@@ -82,11 +92,61 @@ class ClonePermissionTests(RestoreTestCase):
         self.assertIn("mine", data["enabledMcpjsonServers"])
         self.assertFalse((self.clone / ".codex/rules/loome.rules").exists())
 
-    def test_rules_without_connectors_are_still_rendered_and_trusted(self):
+    def test_rules_without_connectors_do_not_trust_the_clone(self):
         self.write_json(self.clone / ".loome/config/connectors.json", {"servers": {}})
+        proc = self.restore_clone()
+        perms = self.claude_local()
+        self.assertNotIn("allow", perms)  # gitlab is not a connector of this clone now
+        self.assertEqual(perms["deny"], ["Bash(make wipe:*)"])
+        self.assertIn("not applied", proc.stdout)
+        state = self.claude_state() if (self.home / ".claude.json").exists() else {}
+        self.assertNotIn(str(self.clone), state.get("projects", {}))
+
+    def test_a_project_cannot_add_a_codex_allow(self):
+        self.write_json(self.clone / ".loome/config/permissions.json",
+                        {"commands": {"allow": [["python3", "{loome}/install/loome.py"]]}})
         self.restore_clone()
-        self.assertIn("mcp__gitlab__get_merge_request", self.claude_local()["allow"])
-        self.assertTrue(self.claude_state()["projects"][str(self.clone)]["hasTrustDialogAccepted"])
+        rules = self.clone / ".codex/rules/loome.rules"
+        self.assertFalse(rules.exists() and "allow" in rules.read_text())
+        self.assertNotIn("allow", json.loads((self.clone / ".claude/settings.local.json").read_text())
+                         .get("permissions", {}) if (self.clone / ".claude/settings.local.json").exists() else {})
+
+    def test_a_tracked_loome_file_is_never_deleted(self):
+        self.restore_clone()
+        rules = self.clone / ".codex/rules/loome.rules"
+        sh(self.clone, "git", "add", "-f", str(rules), env=self.env)
+        sh(self.clone, "git", "commit", "-qm", "committed by mistake", env=self.env)
+        (self.clone / ".loome/config/permissions.json").unlink()
+        proc = self.restore("--env", "local", "--repo", str(self.clone))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue(rules.exists())
+        self.assertEqual(sh(self.clone, "git", "status", "--porcelain", "--", str(rules),
+                            env=self.env).stdout, "")
+
+    def test_someone_elses_codex_rules_file_is_a_conflict(self):
+        mine = self.clone / ".codex/rules/loome.rules"
+        mine.parent.mkdir(parents=True, exist_ok=True)
+        mine.write_text("# mine\n")
+        proc = self.restore("--env", "local", "--repo", str(self.clone))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(mine.read_text(), "# mine\n")
+
+    def test_allow_only_policy_writes_no_codex_file(self):
+        self.write_json(self.clone / ".loome/config/permissions.json",
+                        {"tools": {"allow": [["gitlab", "get_merge_request"]]}})
+        self.restore_clone()
+        self.assertFalse((self.clone / ".codex/rules/loome.rules").exists())
+        self.assertEqual(self.claude_local()["allow"], ["mcp__gitlab__get_merge_request"])
+
+    def test_a_moved_clone_keeps_its_ownership(self):
+        self.restore_clone()
+        moved = self.tmp / "moved"
+        self.clone.rename(moved)
+        self.clone = moved
+        (moved / ".loome/config/permissions.json").unlink()
+        self.restore_clone()
+        self.assertFalse((moved / ".claude/settings.local.json").exists())
+        self.assertFalse((moved / ".codex/rules/loome.rules").exists())
 
     def test_uninstall_takes_the_rules_out(self):
         self.restore_clone()

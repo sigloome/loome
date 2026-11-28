@@ -53,7 +53,6 @@ the missing ones; uninstall removes every pointer it finds.
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import os
@@ -1569,15 +1568,17 @@ def toml_remove_table(text: str, path: list) -> str:
 # restore renders the project layer (.loome/config/permissions.json) into clone-local
 # host files: a permissions-host spec's `clone_file` when it has one (a host's
 # uncommitted settings file), else its usual file. The rules are owned through a
-# per-clone record kept in the user install's local/, so nothing about them is ever
-# committed, and a user's own identical rule in that file stays theirs.
+# record inside the clone's own git directory (.git/loome/), which is never
+# committed and moves with the clone; a user's own identical rule stays theirs.
 
 
 def clone_scope(user: Scope, clone: Path) -> Scope:
-    """The scope restore writes a clone's permission rules with (its record lives in
-    the user install's local/clones/<id>/)."""
-    digest = hashlib.sha256(str(clone).encode()).hexdigest()[:16]
-    return Scope("repo", clone, user.local / "clones" / digest)
+    """The scope restore writes a clone's permission rules with; its root (where the
+    ownership record lives) is <git dir>/loome of that clone or worktree."""
+    proc = git(clone, "rev-parse", "--absolute-git-dir", check=False)
+    git_dir = Path(proc.stdout.strip()) if proc.returncode == 0 and proc.stdout.strip() \
+        else clone / ".git"
+    return Scope("repo", clone, git_dir / "loome")
 
 
 def _clone_specs(tree: Path, scope: Scope) -> list[dict]:

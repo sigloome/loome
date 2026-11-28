@@ -212,7 +212,8 @@ def project_clone(source: Path, user: Scope, clone: Path, servers: dict,
     unchanged = {pointers.key(r) for r in found} & want_keys
     removes = [r for r in found if pointers.key(r) not in unchanged]
     writes = [r for r in want if pointers.key(r) not in unchanged]
-    pkeys = {pointers.key(r) for r in pwant} & {pointers.key(r) for r in pfound if r["kind"] == "managed-file"}
+    # Rules already in place stay where they are (a re-run leaves the files byte-identical).
+    pkeys = {pointers.key(r) for r in pwant} & {pointers.key(r) for r in pfound}
     premoves = [r for r in pfound if pointers.key(r) not in pkeys]
     pwrites = [r for r in pwant if pointers.key(r) not in pkeys]
     freed = pointers.freed_slots(removes)
@@ -220,9 +221,10 @@ def project_clone(source: Path, user: Scope, clone: Path, servers: dict,
     conflicts = [why for why in (pointers.blocker(scope, r, freed) for r in writes) if why]
     conflicts += [why for why in (pointers.blocker(pscope, r, pfreed) for r in pwrites) if why]
     tracked = set(git(clone, "ls-files", "-z", check=False).stdout.split("\0"))
+    # Neither written nor edited nor deleted: a tracked file would become a change to commit.
     conflicts += [f"{f} is tracked by git; loome writes machine-local entries into it, so it "
                   "must not be committed (untrack it first)"
-                  for f in sorted({r["file"] for r in writes + pwrites} & tracked)]
+                  for f in sorted({r["file"] for r in writes + pwrites + removes + premoves} & tracked)]
     conflicts += [why for why in (pointers.unremovable(scope, r) for r in removes) if why]
     wanted_at = {(r["file"], tuple(r["path"])): r for r in want}
     for rec in removes:
@@ -247,6 +249,24 @@ def project_clone(source: Path, user: Scope, clone: Path, servers: dict,
     if not pwant and pscope.root.is_dir() and not any(pscope.root.iterdir()):
         pscope.root.rmdir()
     return [], sorted(servers), len(pwant)
+
+
+def clone_policy(policy: dict, servers: dict) -> tuple[dict, list[str]]:
+    """The part of a project's permission policy restore renders into a clone.
+
+    Only an environment profile may loosen the security posture, and a clone is a
+    repo the user may not control: its ask and deny rules (stricter) and allows
+    for tools of the connectors restore rendered for it go in; its command allows
+    and other tool allows do not. Returns (policy, skipped rules as text).
+    """
+    out = permissions.empty()
+    for section in permissions.SECTIONS:
+        for decision in ("ask", "deny"):
+            out[section][decision] = list(policy[section][decision])
+    out["tools"]["allow"] = [t for t in policy["tools"]["allow"] if t[0] in servers]
+    skipped = [" ".join(w) for w in policy["commands"]["allow"]]
+    skipped += [f"{s}/{t}" for s, t in policy["tools"]["allow"] if s not in servers]
+    return out, skipped
 
 
 def clone_host_files(source: Path, user: Scope, clone: Path) -> list[str]:
@@ -414,6 +434,11 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
             servers = _filter(servers, prof, "project")
             if stubs is not None:
                 servers = stub_servers(servers, stubs, user.root, log, add_fixtures=False)
+            policy, skipped = clone_policy(policy, servers)
+            for rule in skipped:
+                print(f"NOTE    {root}: project allow rule {rule!r} not applied (only ask/deny "
+                      "rules and the project's own connector tools are; allow it in your "
+                      "environment or person layer if you want it)", file=out)
             conflicts, names, rules = project_clone(source, user, root, servers, policy)
             for c in conflicts:
                 print(f"CONFLICT {c}", file=out)
@@ -421,9 +446,10 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
                 blocked = True
                 continue
             rendered[str(root)] = servers
-        # Trust only clones loome rendered connectors or rules for: trusting also lets the
-        # host run whatever the clone's own committed host settings declare.
-        for note in trust_clone(source, user, root, names) if names or rules else []:
+        # Trust only clones loome rendered connectors for: trusting also lets the host run
+        # whatever the clone's own committed host settings declare. (Rules alone don't:
+        # ask/deny rules of an untrusted clone simply wait for the user's trust.)
+        for note in trust_clone(source, user, root, names) if names else []:
             print(f"NOTE    {note}", file=out)
         modes = retention.project_modes(root)
         if not has_install:

@@ -189,12 +189,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "retention":
             root = repo_root(args.repo)
             modes = retention.project_modes(root)
+            host_files = restore.clone_host_files(SOURCE_ROOT, user_scope(), root)
             if args.action == "apply":
-                res = retention.apply(root, modes, retention.filter_command(SOURCE_ROOT))
+                res = retention.apply(root, modes, retention.filter_command(SOURCE_ROOT),
+                                      host_files=host_files)
                 print(f"retention applied: strip {len(res['strip'])}, ignore {len(res['ignore'])}",
                       file=out)
                 return 0
-            problems = retention.check(root, modes)
+            problems = retention.check(root, modes, host_files=host_files)
             for prob in problems:
                 print(f"PROBLEM {prob}", file=out)
             return 1 if problems else 0

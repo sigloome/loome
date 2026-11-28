@@ -6,11 +6,13 @@
 
 The final A/B run found a gap: a project's `.loome/config/permissions.json` was rendered only by a repo install, so with the default user-level install the project's connector read tools still prompted. The skill-system session asked for this fix; the user can overturn it.
 
-- **`loome restore --repo CLONE` now renders the project's permission rules into clone-local files**, as it already did for the project's connectors. Claude gets `.claude/settings.local.json` (the host's own per-machine settings file). Codex gets `.codex/rules/loome.rules`, which holds only ask and deny rules, because a Codex allow runs outside the sandbox. Each restore regenerates them.
-- **Never committed:** the files are in the retention excludes, and if git already tracks one, that is a conflict and the clone is left as it was. Ownership is recorded per clone in the user install's `local/`, so the record isn't committed either, and a user's own identical rule stays theirs.
-- **Only the project layer goes into the clone.** loome's own and the environment's rules are already in the user install.
-- **Trust:** both hosts load project settings only in trusted folders. Restore now also trusts a clone it rendered rules for, not only one with connectors. A project's allow rules therefore apply only to clones the user restored by name with `--repo`.
-- **Teardown:** `uninstall --user` removes the rules again, as it does the connectors.
+- **`loome restore --repo CLONE` now renders part of the project's permission rules into clone-local files**, as it already did for the project's connectors. Claude gets `.claude/settings.local.json` (the host's own per-machine settings file). Codex gets `.codex/rules/loome.rules`, with ask and deny rules only, because a Codex allow runs outside the sandbox. Each restore regenerates them.
+- **What goes in:** the project's ask and deny rules (stricter), and allows for tools of the connectors restore rendered for that clone (the gap the A/B run found).
+  - A project's command allows and other tool allows are reported, not applied. A clone may be a repo the user doesn't control, and the recorded rule is that only an environment profile loosens the posture.
+  - This follows the independent review: the first version applied every allow, which let a project plant a Codex allow for its own committed code.
+- **Never committed, never touching tracked files:** the generated files are in the retention excludes (`loome retention apply/check` now include them too). A file git tracks is never written, edited or deleted; restore reports a conflict instead. Ownership is recorded in the clone's own git directory (`<git dir>/loome/`), so it is never committed and moves with the clone. A user's own identical rule stays theirs, and re-runs leave the files byte-identical.
+- **Trust is unchanged:** restore trusts a clone only when it rendered connectors for it. Ask and deny rules in an untrusted clone wait for the user's trust, so a project can't get its committed hooks loaded just by adding rules.
+- **Teardown:** `uninstall --user` removes the rules again, as it does the connectors, for the clones restore remembers. A clone moved since keeps its record but is not found by that path.
 
 ## 2026-11-28 (config migration: decided by the agent)
 
