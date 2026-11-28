@@ -2,6 +2,18 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (user extensions: any user can plug in their own add-ons)
+
+- **loome is extensible by every user, not only the owner.** Anyone can add their own skills and similar add-ons; those are stored in that user's own config, managed by loome and portable like the owner's.
+- **The work follows the development workflow:** check what works today, survey how comparable systems do it, decide what to support in detail, implement, test and record. Run it in its own session.
+- 〔Agent's reading: "extensive" is taken as "extensible"; "if they add these things from us" as "when they add these things through loome".〕 The design decisions follow in their own sections.
+
+### 用户原话
+
+> And there's another problem, the user.Some other users, except me, if they want to add some customized skills or something else, and I think our harness should be extensive and able to plug in something and make them able to be stored in the users config, if they add these things from us.
+>
+> So that you may check if we can do it now, and if not, survey how should we support it and what should we support in detail and implement it.That and test and record, you need to do it with respect to the workflow. Yeah, start it in a new session.
+
 ## 2026-11-28 (bench preflight, fresh-environment bootstrap, and testing loome itself)
 
 - **The bench initializes and checks every component it runs at the start.** Anything that needs the user is set up at that point, with the user's help.
