@@ -1,6 +1,7 @@
-"""Find and read the project's delivery config (.loome/config/delivery.json).
+"""Read the delivery settings from the project config (.loome/config/project.json).
 
-Python standard library only.
+Settings live in its `delivery` object; project docs and locations in `paths`
+(router.md, "Project config"). Python standard library only.
 """
 
 from __future__ import annotations
@@ -13,7 +14,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
-CONFIG_REL = Path(".loome") / "config" / "delivery.json"
+CONFIG_REL = Path(".loome") / "config" / "project.json"
+# paths.<name> keys this workflow reads; `requirements` defaults to <state-root>/requirements.
+PATH_KEYS = ("intake_rules", "intake_guide", "requirements", "requirements_provider_rules")
 
 
 class ConfigError(Exception):
@@ -41,13 +44,16 @@ def state_root() -> Path | None:
 
 class Config:
     def __init__(self, path: Path | None, data: dict, root: Path):
-        self.path, self.data, self.root = path, data, root
+        self.path, self.root = path, root
+        self.delivery = data.get("delivery") or {}
+        self.paths = data.get("paths") or {}
 
     @property
     def project(self) -> str | None:
-        return self.data.get("project") or self.data.get("project_id")
+        return self.delivery.get("project")
 
-    def resolve(self, value: str | None) -> Path | None:
+    def path_of(self, name: str) -> Path | None:
+        value = self.paths.get(name)
         if not value:
             return None
         p = Path(value).expanduser()
@@ -55,37 +61,36 @@ class Config:
 
     @property
     def rules_path(self) -> Path | None:
-        return self.resolve((self.data.get("intake") or {}).get("rules"))
+        return self.path_of("intake_rules")
 
     @property
     def workdir(self) -> Path | None:
-        value = self.data.get("workdir")
+        value = self.path_of("requirements")
         if value:
-            return self.resolve(value)
+            return value
         sr = state_root()
-        return sr / "work" if sr else None
+        return sr / "requirements" if sr else None
 
     def summary(self) -> dict:
+        paths = {name: str(self.path_of(name)) if self.path_of(name) else None for name in PATH_KEYS}
+        paths["requirements"] = str(self.workdir) if self.workdir else None
         return {"config": str(self.path) if self.path else None, "root": str(self.root),
-                "project": self.project, "intake_rules": str(self.rules_path) if self.rules_path else None,
-                "intake_guide": str(self.resolve((self.data.get("intake") or {}).get("guide")) or "") or None,
-                "workdir": str(self.workdir) if self.workdir else None,
-                "entrypoints": self.data.get("entrypoints", {}),
-                "project_docs": {k: str(self.resolve(v)) for k, v in (self.data.get("project_docs") or {}).items()}}
+                "project": self.project, "paths": paths,
+                "entrypoints": self.delivery.get("entrypoints", {})}
 
 
 def load(explicit: str | None = None) -> Config:
-    """--config, then LOOME_DELIVERY_CONFIG, then <git top level>/.loome/config/delivery.json.
+    """--config, then LOOME_PROJECT_CONFIG, then <git top level>/.loome/config/project.json.
 
-    Without any config file the workflow still runs with an empty config rooted at the
-    git top level (or the current directory), so intake works before a project is set up.
+    Without a config file the workflow still runs with empty settings rooted at the git
+    top level (or the current directory), so intake works before a project is set up.
     """
-    value = explicit or os.environ.get("LOOME_DELIVERY_CONFIG")
+    value = explicit or os.environ.get("LOOME_PROJECT_CONFIG")
     top = git_toplevel(Path.cwd())
     if value:
         path = Path(value).expanduser().resolve()
         if not path.is_file():
-            raise ConfigError(f"delivery config not found: {path}")
+            raise ConfigError(f"project config not found: {path}")
     else:
         path = (top / CONFIG_REL) if top else None
         if path is None or not path.is_file():
@@ -94,8 +99,11 @@ def load(explicit: str | None = None) -> Config:
         data = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise ConfigError(f"{path}: not valid JSON: {exc}") from exc
-    if not isinstance(data, dict) or data.get("schema_version") != 1:
-        raise ConfigError(f"{path}: schema_version must be 1")
-    # A config at <repo>/.loome/config/delivery.json resolves against <repo>.
-    root = path.parents[2] if path.parent.name == "config" and path.parent.parent.name == ".loome" else (top or path.parent)
-    return Config(path, data, root)
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: must be a JSON object")
+    for key in ("delivery", "paths"):
+        if key in data and not isinstance(data[key], dict):
+            raise ConfigError(f"{path}: `{key}` must be an object")
+    # A config at <repo>/.loome/config/project.json resolves against <repo>.
+    in_repo = path.parent.name == "config" and path.parent.parent.name == ".loome"
+    return Config(path, data, path.parents[2] if in_repo else (top or path.parent))

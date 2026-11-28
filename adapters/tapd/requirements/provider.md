@@ -1,10 +1,10 @@
 # TAPD requirements provider
 
-Read this when the project's `entrypoints.requirements.provider` is `tapd`. It implements the `requirements/` port for [`requirements-management`](../../../core/skills/requirements-management/SKILL.md); the generic rules are in [interaction-protocol.md](../../../core/delivery-workflow/docs/interaction-protocol.md).
+Read this when the project's `delivery.entrypoints.requirements.provider` is `tapd`. It implements the `requirements/` port for [`requirements-management`](../../../core/skills/requirements-management/SKILL.md); the generic rules are in [interaction-protocol.md](../../../core/delivery-workflow/docs/interaction-protocol.md).
 
 ## Defaults
 
-- The default workspace (project ID and name) and owner come from the project doc named by `project_docs.requirements_provider` in `.loome/config/delivery.json`, and the person from the current session. A value the user gives this time wins and doesn't change the defaults.
+- The default workspace (project ID and name) and owner come from the project doc named by `paths.requirements_provider_rules` in `.loome/config/project.json`, and the person from the current session. A value the user gives this time wins and doesn't change the defaults.
 - With no default and nothing specified, find it or ask. Never infer a person from the OS user name, a token or a record's creator.
 - A named project without an ID: call `get_user_participant_projects`, drop `category=organization`, and ask only if several match.
 - This provider does not hand its identities to other systems.

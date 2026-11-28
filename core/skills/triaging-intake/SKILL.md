@@ -7,13 +7,13 @@ metadata:
 
 # Triaging intake
 
-The step before development: collect requests, decide by rule or by a person, and lead accepted items to iterations. Read the [intake convention](../../delivery-workflow/docs/intake.md) first: states, fields, priorities, rules. Bugs also follow the [bug workflow](../../delivery-workflow/docs/bug-workflow.md).
+The step before development: collect requests, decide by rule or by a person, and lead accepted items to iterations. Read the intake convention (`<loome>/core/delivery-workflow/docs/intake.md`) first: states, fields, priorities, rules. Bugs also follow the bug workflow (`<loome>/core/delivery-workflow/docs/bug-workflow.md`).
 
 `<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. The tool is `python3 -B <loome>/core/delivery-workflow/delivery.py intake …`; its output is one JSON envelope.
 
 ## Prepare
 
-1. Run `delivery.py config`. It shows the project's delivery config (`.loome/config/delivery.json`), the rules file, the intake guide, the workdir and the data CLI in use. Read the intake guide: which channels to read and how, and how to fill `received_at` and `due` for each. With no config, ask the user where the project config is or create it with them; the workdir must be git-ignored.
+1. Run `delivery.py config`. It shows the project config (`.loome/config/project.json`) and its `paths`: the intake rules file, the intake guide, the requirements workdir, and the data CLI in use. Read the intake guide: which channels to read and how, and how to fill `received_at` and `due` for each. With no config, ask the user where the project config is or create it with them; the workdir must be git-ignored.
 2. All reads and writes go through `delivery.py intake`. Never edit intake records by hand or through `loome data` directly.
 3. For a channel provided by an adapter, read its guide: `<loome>/adapters/<tool>/intake/README.md` (for example the task platform or the chat tool the project uses).
 
@@ -43,7 +43,7 @@ Accepted items with `auto_start` start at once; for the others ask the user whet
 
 1. Pick the requirement ID by project convention (the platform ID when there is one, otherwise a short English name).
 2. `start <item> --key <requirement id> --by <username>` creates the iteration (`--status draft` when the requirement doc still needs writing), records who accepted it, when and why, the priority, due time and start time on the iteration (the requester's words stay on the private intake item), links it, and creates the iteration's workdir. Use `--iteration <ref>` instead to attach the item to an existing iteration. Pass `--external-ref` for a platform requirement.
-3. Hand over to the project's development skill (config `entrypoints.development.skill`). Each item gets its own session or worktree; this session does one.
+3. Hand over to the project's development skill (config `delivery.entrypoints.development.skill`). Each item gets its own session or worktree; this session does one.
 
 ## Boundaries
 

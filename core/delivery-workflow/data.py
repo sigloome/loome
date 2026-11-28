@@ -1,7 +1,6 @@
-"""Client for the `loome data` CLI: runs it and returns the envelope's data.
+"""Client for the `loome data` CLI (core/store/): runs it and returns the envelope's data.
 
-The CLI is, in order: LOOME_DATA_CLI, core/store/loome_data.py in this loome tree,
-or data_shim.py while the store is not installed. Python standard library only.
+LOOME_DATA_CLI may name another `loome_data.py`. Python standard library only.
 """
 
 from __future__ import annotations
@@ -24,14 +23,7 @@ class DataError(Exception):
 
 def cli_path() -> Path:
     env = os.environ.get("LOOME_DATA_CLI")
-    if env:
-        return Path(env).expanduser()
-    real = LOOME_ROOT / "core" / "store" / "loome_data.py"
-    return real if real.is_file() else HERE / "data_shim.py"
-
-
-def is_shim() -> bool:
-    return cli_path().resolve() == (HERE / "data_shim.py").resolve()
+    return Path(env).expanduser() if env else LOOME_ROOT / "core" / "store" / "loome_data.py"
 
 
 class Data:

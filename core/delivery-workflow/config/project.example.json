@@ -1,0 +1,48 @@
+{
+  "paths": {
+    "intake_rules": "<path to intake rules JSON, relative to the repo root>",
+    "intake_guide": "<path to the project's intake guide: channels, how to read them, time fields>",
+    "requirements": "<git-ignored folder for per-iteration working files; default <state-root>/requirements>",
+    "requirements_provider_rules": "<project rules for the provider: breakdown, status meanings, closing conditions, timesheets>"
+  },
+  "delivery": {
+    "project": "<project-slug>",
+    "entrypoints": {
+      "requirements": {
+        "skill": "requirements-management",
+        "provider": "<adapter name, or local>"
+      },
+      "development": {
+        "skill": "development-workflow",
+        "method": "<development method>"
+      },
+      "spec_review": {
+        "method": "repository-native"
+      }
+    },
+    "reporting_timezone": "UTC+08:00",
+    "daily_budget": null,
+    "precision": "0.01",
+    "policies": {
+      "worktree": "same-requirement-id",
+      "spec_before_mr": true,
+      "human_acceptance_before_merge": true,
+      "automatic_estimates": false,
+      "background_settlement": false
+    },
+    "repositories": {
+      "<logical repo>": {
+        "rules": [
+          "AGENTS.md"
+        ],
+        "spec_style": "<the repo's spec style, e.g. existing-markdown>",
+        "locations": [
+          "<spec locations>"
+        ],
+        "indexes": [],
+        "notes": []
+      }
+    },
+    "profile_rule": "The catalog is discovery guidance, not a completed task profile. Read the actual checkout's rules; list documents, headings, indexes and semantic attestations per task."
+  }
+}

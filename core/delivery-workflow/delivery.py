@@ -38,13 +38,13 @@ def emit(obj) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     p = Parser(prog="delivery", description=__doc__.splitlines()[0])
-    p.add_argument("--config", help="delivery config (default: <repo>/.loome/config/delivery.json)")
+    p.add_argument("--config", help="project config (default: <repo>/.loome/config/project.json)")
     p.add_argument("--db", help="data store path, passed to `loome data --db`")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("config", help="show the resolved config and data CLI")
 
     ip = sub.add_parser("intake", help="the intake queue (docs/intake.md)")
-    ip.add_argument("--rules", help="rules file (default: config intake.rules)")
+    ip.add_argument("--rules", help="rules file (default: config paths.intake_rules)")
     isub = ip.add_subparsers(dest="icmd", required=True)
 
     s = isub.add_parser("add", help="record an incoming request (deduplicated by source+ref)")
@@ -126,8 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("tasks", help="the tasks of an iteration (records whose parent is it)")
     s.add_argument("iteration")
-    sub.add_parser("data", help="run `loome data` (the store, or the shim until it is installed): "
-                                "delivery.py data <command> …")
+    sub.add_parser("data", help="run `loome data`: delivery.py data <command> …")
 
     for name in pure.COMMANDS:
         s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
@@ -192,10 +191,8 @@ def run(a):
         return {"pass": True, "message": message}, warnings
     conf = cfg.load(a.config)
     db = data_mod.Data(a.db)
-    if data_mod.is_shim():
-        warnings.append("loome data is not installed; using the JSON-file shim")
     if a.cmd == "config":
-        return {**conf.summary(), "data_cli": str(db.cli), "shim": data_mod.is_shim(),
+        return {**conf.summary(), "data_cli": str(db.cli),
                 "sources": list(intake.sources())}, warnings
     if a.cmd == "gate":
         return advance(conf, db, a), warnings

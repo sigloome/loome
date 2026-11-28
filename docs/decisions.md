@@ -10,11 +10,10 @@ Minimum-v1 item #1 for the A/B benchmark (workspace `project/research/harness-sk
   - The generic workflow lives in `core/delivery-workflow/`: conventions in `docs/`, the agent CLI `delivery.py` with its modules, and config examples.
   - The three skills live in `core/skills/` with `metadata.loome-kind: loome`.
   - Tool specifics go in adapters: `adapters/tapd/` (requirements provider, intake channel, timesheet) and `adapters/dingtalk/` (chat intake channel, document sync).
-  - Project settings stay project config: `.loome/config/delivery.json` and an intake rules file in the project repo. Workspace `project/delivery/` is the worked example; its values are not copied into loome.
+  - Project settings stay project config, in the project's `.loome/config/project.json`: workflow settings in a `delivery` object, docs and locations as `paths.intake_rules`, `paths.intake_guide`, `paths.requirements` (default `<state-root>/requirements`) and `paths.requirements_provider_rules`. This follows "porting the workspace rules and core skills". Workspace `project/delivery/` is the worked example; its values are not copied into loome.
 - **Project data goes through the `loome data` contract** (`core/store/README.md` on `feat/data-store`).
   - Intake items are `intake` records (private). Accepting and starting one creates or links an `iteration` with a `led_to` link; the intake keeps `work_items`, the iteration keeps `sources`. One intake item can lead to several iterations.
   - Tasks are `task` records under their iteration. Decisions are `decision` records linked `applies_to` the iteration.
-  - Until `loome data` is on `main`, `delivery.py` falls back to a thin JSON-file shim with the same envelope for the commands the workflow uses. It prefers the real CLI as soon as one is installed.
 - **Intake follows the loome model, not the workspace's.**
   - States: new / needs_info / accepted / deferred / declined / duplicate / linked; `linked` replaces the workspace's `started`.
   - `needs_info` records who it waits on.

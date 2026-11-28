@@ -31,6 +31,9 @@ Read this before starting a task in an environment that uses loome. It holds the
 | --- | --- |
 | Starting, continuing or handing off implementation; preparing a test deployment, merge or release; reporting whether work is built, tested, deployed or verified | `following-development-process` |
 | Reviewing code or a merge request, self-checking before committing, or the change touches frontend, UI layout, dialogs, pages with designs, or code comments | `reviewing-changes` |
+| Collecting requests from bots, chats or the task platform into intake; triaging intake (do it or not, priority); starting accepted items | `triaging-intake` |
+| Querying, breaking down, linking or progressing requirements and tasks; daily person-day timesheets | `requirements-management` |
+| Starting, continuing, integrating or preparing delivery of a requirement across repos, by engineering phases and gate evidence | `development-workflow` |
 | Choosing between libraries, frameworks or services; build vs buy vs open source; comparing or benchmarking candidates; competitor studies | `surveying-technology-options` |
 | The user postpones work, asks what is deferred, or finished work leaves follow-ups to record | `tracking-deferred-work` |
 | MCP tools are missing or failing to connect, or before relying on project MCP servers after a config change | `checking-mcp-servers` |

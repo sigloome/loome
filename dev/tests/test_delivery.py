@@ -3,9 +3,8 @@
 Each test gets a fake HOME, a throwaway git repo with a project delivery config,
 and its own data store, and drives the real CLI through subprocess.
 
-The data store is the JSON-file shim by default. Set LOOME_TEST_DATA_CLI to a
-`core/store/loome_data.py` (for example from the feat/data-store branch) to run
-the same tests against the real `loome data` CLI.
+The data store is this tree's `loome data` (core/store/). Set LOOME_TEST_DATA_CLI
+to another `loome_data.py` to run the same tests against it.
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 DELIVERY = REPO / "core" / "delivery-workflow" / "delivery.py"
-REAL_CLI = os.environ.get("LOOME_TEST_DATA_CLI")
+DATA_CLI = os.environ.get("LOOME_TEST_DATA_CLI") or str(REPO / "core" / "store" / "loome_data.py")
 
 RULES = {
     "schema_version": 1, "owner": "alice", "default_priority": "P2",
@@ -48,21 +47,18 @@ class DeliveryTestCase(unittest.TestCase):
         self.home.mkdir()
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("LOOME_", "GIT_")) and k not in ("CODEX_HOME", "CLAUDE_CONFIG_DIR")}
-        db = self.tmp / ("data.db" if REAL_CLI else "data.json")
-        self.env.update(HOME=str(self.home), GIT_CONFIG_NOSYSTEM="1", LOOME_DATA_DB=str(db))
-        if REAL_CLI:
-            self.env["LOOME_DATA_CLI"] = REAL_CLI
-            self.env["LOOME_STORE_ADAPTER"] = "sqlite"
+        self.env.update(HOME=str(self.home), GIT_CONFIG_NOSYSTEM="1", LOOME_DATA_DB=str(self.tmp / "data.db"),
+                        LOOME_DATA_CLI=DATA_CLI)
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=self.repo, env=self.env, check=True)
         write_json(self.repo / "project" / "delivery" / "intake-rules.json", RULES)
-        write_json(self.repo / ".loome" / "config" / "delivery.json", {
-            "schema_version": 1, "project": "demo",
-            "entrypoints": {"requirements": {"skill": "requirements-management", "provider": "local"},
-                            "development": {"skill": "development-workflow", "method": "plain"}},
-            "intake": {"rules": "project/delivery/intake-rules.json", "guide": "project/delivery/intake.md"},
-            "workdir": "local/requirements",
+        write_json(self.repo / ".loome" / "config" / "project.json", {
+            "paths": {"intake_rules": "project/delivery/intake-rules.json",
+                      "intake_guide": "project/delivery/intake.md", "requirements": "local/requirements"},
+            "delivery": {"project": "demo",
+                         "entrypoints": {"requirements": {"skill": "requirements-management", "provider": "local"},
+                                         "development": {"skill": "development-workflow", "method": "plain"}}},
         })
 
     # -- helpers
@@ -92,8 +88,7 @@ class DeliveryTestCase(unittest.TestCase):
         return env["error"]
 
     def data_cli(self, *args, stdin=None):
-        cli = REAL_CLI or str(REPO / "core" / "delivery-workflow" / "data_shim.py")
-        return self.ok(*args, stdin=stdin, script=Path(cli))
+        return self.ok(*args, stdin=stdin, script=Path(DATA_CLI))
 
     def add(self, ref, title, source="chat", *extra):
         return self.ok("intake", "add", "--source", source, "--ref", ref, "--title", title, *extra)
@@ -296,7 +291,7 @@ class IntakeTests(DeliveryTestCase):
         self.ok("intake", "start", b["alias"], "--iteration", "report-page", "--by", "alice")
         self.assertEqual(self.data_cli("get", "report-page")["data"]["sources"], [a["id"], b["id"]])
         self.assertEqual(self.ok("intake", "list"), [])
-        self.assertEqual(len(self.ok("intake", "list", "--status", "linked")), 2)
+        self.assertEqual(len(self.ok("intake", "list", "--status", "linked")), 3)
 
     def test_imported_workspace_items_read_as_loome_items(self):
         self.data_cli("init")
@@ -458,15 +453,15 @@ class PureAndConfigTests(DeliveryTestCase):
     def test_config_resolution(self):
         conf = self.ok("config")
         self.assertEqual(conf["project"], "demo")
-        self.assertEqual(Path(conf["intake_rules"]), self.repo / "project" / "delivery" / "intake-rules.json")
+        self.assertEqual(Path(conf["paths"]["intake_rules"]), self.repo / "project" / "delivery" / "intake-rules.json")
         sub = self.repo / "deep" / "dir"
         sub.mkdir(parents=True)
         self.assertEqual(self.ok("config", cwd=sub)["project"], "demo")
         other = self.tmp / "other.json"
-        write_json(other, {"schema_version": 1, "project": "elsewhere"})
-        self.env["LOOME_DELIVERY_CONFIG"] = str(other)
+        write_json(other, {"delivery": {"project": "elsewhere"}})
+        self.env["LOOME_PROJECT_CONFIG"] = str(other)
         self.assertEqual(self.ok("config")["project"], "elsewhere")
-        write_json(other, {"schema_version": 2})
+        write_json(other, {"delivery": []})
         self.fails("config", error="invalid")
 
     def test_installed_copy_runs_and_skills_link(self):
@@ -479,10 +474,10 @@ class PureAndConfigTests(DeliveryTestCase):
             self.assertTrue((link / "SKILL.md").is_file(), skill)
             self.assertIn("loome-kind: loome", (link / "SKILL.md").read_text())
         installed = self.repo / ".loome" / "core" / "delivery-workflow" / "delivery.py"
+        self.env.pop("LOOME_DATA_CLI")  # the installed copy must find its own store
         conf = self.ok("config", script=installed)
         self.assertEqual(conf["project"], "demo")
-        if not REAL_CLI:
-            self.assertTrue(conf["shim"])
+        self.assertEqual(Path(conf["data_cli"]), self.repo / ".loome" / "core" / "store" / "loome_data.py")
         self.ok("intake", "add", "--source", "tapd", "--ref", "bug:1", "--title", "via install", script=installed)
 
 

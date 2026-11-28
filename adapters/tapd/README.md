@@ -1,6 +1,6 @@
 # tapd
 
-Adapter for TAPD, a task platform. A project uses it by setting `entrypoints.requirements.provider` to `tapd`. All calls go through the TAPD MCP tools; no credentials are kept here.
+Adapter for TAPD, a task platform. A project uses it by setting `delivery.entrypoints.requirements.provider` to `tapd`. All calls go through the TAPD MCP tools; no credentials are kept here.
 
 | Port | What it provides |
 | --- | --- |

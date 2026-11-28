@@ -19,7 +19,7 @@ Collecting never writes to TAPD.
 
 ## Priority
 
-Default conversion. A project may override it in its intake guide (`intake.guide`).
+Default conversion. A project may override it in its intake guide (`paths.intake_guide`).
 
 | TAPD | Priority |
 | --- | --- |

@@ -65,7 +65,7 @@ Within a level, earlier `due` first, then earlier `received_at`. Compare impact 
 
 ## Rules
 
-The project gives a JSON rules file (config `intake.rules`). Rules are tried in order on `add` and `apply-rules`; the first match wins.
+The project gives a JSON rules file (config `paths.intake_rules`). Rules are tried in order on `add` and `apply-rules`; the first match wins.
 
 ```json
 {

@@ -524,7 +524,7 @@ class Intake:
 
     def apply_all(self) -> list[dict]:
         if not self.rules:
-            raise IntakeError("apply-rules needs a rules file (config intake.rules or --rules)", "usage")
+            raise IntakeError("apply-rules needs a rules file (config paths.intake_rules or --rules)", "usage")
         changed = []
         for item in self.all():
             if item["status"] != "new":

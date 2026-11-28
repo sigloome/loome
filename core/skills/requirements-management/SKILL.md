@@ -7,7 +7,7 @@ metadata:
 
 # Requirements management
 
-Manages work items and their external records. The provider comes from the project config (`entrypoints.requirements.provider` in `.loome/config/delivery.json`, shown by `delivery.py config`); no platform or person is a generic default. For a provider adapter read `<loome>/adapters/<provider>/requirements/provider.md` and the project's provider rules (`project_docs.requirements_provider`). With no platform configured (`local`), use local records explicitly; never turn a permission failure into a silent local success.
+Manages work items and their external records. The provider comes from the project config (`delivery.entrypoints.requirements.provider` in `.loome/config/project.json`, shown by `delivery.py config`); no platform or person is a generic default. For a provider adapter read `<loome>/adapters/<provider>/requirements/provider.md` and the project's provider rules (`paths.requirements_provider_rules`). With no platform configured (`local`), use local records explicitly; never turn a permission failure into a silent local success.
 
 `<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. The tool is `python3 -B <loome>/core/delivery-workflow/delivery.py`: records through `delivery.py data <loome data command> …` (see `core/store/README.md`), an iteration's tasks through `delivery.py tasks <iteration>`, pure computations through `delivery.py allocate | prepare-sync | summary`. Every command prints one JSON envelope.
 
@@ -17,7 +17,7 @@ Manages work items and their external records. The provider comes from the proje
 - Mirror platform objects on the records: `external_refs` (provider, workspace, entity type, ID, as the adapter defines).
 - Break down a requirement into tasks once: `delivery.py data add task --parent <iteration id> --title … --status ready --data '{"acceptance": …, "repos": […], "external_refs": […]}'`. `--parent` takes the iteration's full ID (`it-…`, from `get`), not its alias. Reuse existing tasks; add only what is missing.
 - Update with `delivery.py data update <ref> --expect-rev <rev>`; on exit 3 read again and redo.
-- Work sessions, adjustments, allocations, sync intents and receipts are private `note` records with a `note_type` ([interaction protocol](../../delivery-workflow/docs/interaction-protocol.md)).
+- Work sessions, adjustments, allocations, sync intents and receipts are private `note` records with a `note_type` (interaction protocol (`<loome>/core/delivery-workflow/docs/interaction-protocol.md`)).
 
 ## Use
 

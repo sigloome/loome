@@ -20,4 +20,4 @@ The `intake/` port for DingTalk chats, used by the [`triaging-intake`](../../../
 
 ## Not in this adapter
 
-The DingTalk bot channel (`source` `bot`) is a deployment of the project, not part of this adapter. The project's `intake.guide` documents how to read it.
+The DingTalk bot channel (`source` `bot`) is a deployment of the project, not part of this adapter. The project's intake guide (`paths.intake_guide`) documents how to read it.
