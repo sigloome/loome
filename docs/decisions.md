@@ -2,6 +2,29 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (tests as the definition of done: the user's answers)
+
+The four framework-wide questions of the tests-as-done design, each asked with a recommendation.
+
+- **A test names the work item it proves, in the test itself.** The test's name or tag carries the item's alias, e.g. `[T-1a2b3c4d]`, and loome finds an item's tests by scanning for it.
+- **No mechanical gate on test runs; follow Superpowers' way.** The workflow is drawn as a flow graph in the skill and the agent follows it in natural language, as Superpowers' TDD skill does. 〔Agent's reading: the stage gate is not changed to require recorded runs; the rubric and the flow graph carry the rule, and the reviewer applies the rubric.〕
+- **The full suite runs by a per-repo policy.** By default it runs when merging to main. A repo can set it to never, manual only, or scheduled, because a large repo's suite can be very long.
+- **Test runs are a new shared kind in the data store** (`testrun`, alias `TR-…`), linked to the item they verify.
+
+### 用户原话
+
+On how a test is linked to its work item: "ID in test (Recommended)".
+
+On whether the stage gate blocks without a recorded passing run:
+
+> I think you may refer to what Superpowers does. I remember it just using a graph to denote the flow and a natural agent to follow the flow. I remember it works really well
+
+On when the full suite runs:
+
+> I think that depends especially on the amount of tests. When the repository gets large, some tests would be really a lot. So, by default, it runs when merging to main, but it can be configured as never, manually only, or scheduled
+
+On where test-run records live: "New store kind (Recommended)".
+
 ## 2026-11-28 (tests as the definition of done for project work)
 
 The user's direction. The design decisions follow in their own sections.
