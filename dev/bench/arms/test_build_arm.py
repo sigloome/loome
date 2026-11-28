@@ -1,0 +1,92 @@
+"""Fingerprint tests for build_arm.py. No agent runs, no cost.
+
+The fingerprint digest must not depend on where an arm is built: two builds of the same arm, task and
+harness commit in different directories give the same `host_files_digest`, the same per-file hashes and
+(arm B) the same install fingerprint. The build tests need the real workspace checkout and the task data
+(`$LOOME_BENCH`); they are skipped when those are missing. Run: python3 -I dev/bench/arms/test_build_arm.py
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import build_arm  # noqa: E402
+
+BENCH = Path(os.environ.get("LOOME_BENCH", "/Users/dev/code/loome-bench"))
+WORKSPACE = Path(os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
+TASK = BENCH / "tasks" / "portability-01"
+
+
+class Normalization(unittest.TestCase):
+    def test_paths_replaced(self):
+        with tempfile.TemporaryDirectory() as t:
+            a, b = Path(t) / "arm-one", Path(t) / "deeper" / "arm-two"
+            files = []
+            for d in (a, b):
+                d.mkdir(parents=True)
+                f = d / "cfg.json"
+                f.write_text(json.dumps({"projects": {f"{d}/root/workspace": {"trusted": True}}, "cmd": f"{d}/home/x.py"}))
+                files.append(f)
+            pa = [(str(a), build_arm.ARM_TOKEN)]
+            pb = [(str(b), build_arm.ARM_TOKEN)]
+            self.assertEqual(build_arm.normalized_sha256(files[0], pa), build_arm.normalized_sha256(files[1], pb))
+            self.assertNotEqual(build_arm.sha256(files[0]), build_arm.sha256(files[1]))
+
+    def test_binary_file_hashed_raw(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "x.bin"
+            f.write_bytes(b"\xff\xfe\x00\x01")
+            self.assertEqual(build_arm.normalized_sha256(f, [(t, "<ARM_ROOT>")]), build_arm.sha256(f))
+
+    def test_volatile_patterns(self):
+        for key in ("home/.canary-secret", "canary.json", "home/.loome/local/stub-calls.jsonl",
+                    "claude-config/.claude/projects/p/s.jsonl", "codex-home/.codex/sessions/2026/x.jsonl"):
+            self.assertTrue(build_arm.is_volatile(key), key)
+        for key in ("root/workspace/AGENTS.md", "claude-config/settings.json", "claude-config/.claude.json",
+                    "root/workspace/.claude/skills/x/SKILL.md"):
+            self.assertFalse(build_arm.is_volatile(key), key)
+
+
+@unittest.skipUnless((WORKSPACE / ".git").exists() and (TASK / "task.toml").exists(),
+                     "needs the workspace checkout and the loome-bench task data")
+class BuildTwice(unittest.TestCase):
+    def build(self, arm, out):
+        p = subprocess.run([sys.executable, str(HERE / "build_arm.py"), "--arm", arm, "--task", str(TASK),
+                            "--out", str(out), "--workspace-src", str(WORKSPACE), "--no-proxy",
+                            "--codex-auth", "none"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads((out / "fingerprint.json").read_text())
+
+    def check(self, arm):
+        with tempfile.TemporaryDirectory() as t:
+            one = self.build(arm, Path(t) / "first" / "arm")
+            two = self.build(arm, Path(t) / "second-longer-name" / "nested" / "arm")
+        self.assertEqual(one["harness_commit"], two["harness_commit"])
+        self.assertEqual(one["install_fingerprint"], two["install_fingerprint"])
+        self.assertEqual(one["host_files"], two["host_files"])
+        self.assertEqual(one["host_files_digest"], two["host_files_digest"])
+        self.assertEqual(one["volatile_excluded"], two["volatile_excluded"])
+        self.assertTrue(one["host_files"], "no host files hashed")
+        return one
+
+    def test_workspace_arm(self):
+        fp = self.check("workspace")
+        self.assertIn("volatile_patterns", fp)
+
+    def test_loome_arm(self):
+        fp = self.check("loome")
+        self.assertTrue(fp["install_fingerprint"])
+        # Arm B records the commit of the installed tree, not the repository HEAD.
+        loome = HERE.parent.parent.parent
+        last = subprocess.run(["git", "-C", str(loome), "log", "-1", "--format=%H", "--", ".", ":!dev"],
+                              capture_output=True, text=True).stdout.strip()
+        self.assertEqual(fp["harness_commit"], last)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

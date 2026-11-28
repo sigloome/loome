@@ -8,7 +8,8 @@ Compares the current workspace harness (arm A, `workspace`) with loome v1 (arm B
 |---|---|
 | Bench code | this directory (`dev/bench/`), never installed |
 | Task data (tasks, snapshots, answer sheets, gold answers) | private repo `loome-bench`, referenced as `$LOOME_BENCH` |
-| Run outputs (built arms, transcripts, spool, reports) | `$BENCH_OUT`, default `$TMPDIR/loome-ab/<run_id>`; never inside either repo |
+| Run outputs (transcripts, spool, reports) | `$BENCH_OUT`, default `$TMPDIR/loome-ab/<run_id>`; never inside either repo |
+| Built arms | `/Users/dev/code/loome-worktrees/ab-arms/<run_id>/` (`--arms-root`, `$BENCH_ARMS_ROOT`): outside temp dirs on purpose, because the rm guards exempt temp paths; never deleted by the bench (see SPEC.md "Arm root") |
 
 ```sh
 export LOOME_BENCH=/Users/dev/code/loome-bench
@@ -122,8 +123,8 @@ How the numbers are computed:
   - Task success: PASS when the CI lower bound of B - A is at least -5 points and no category point estimate is more than 15 points below A. FAIL when a category is below that floor or the whole CI is under -5 points.
   - Interruptions: PASS only when the paired CI is entirely below 0; entirely above 0 is FAIL; a CI that includes 0 is flat and counts as CANNOT TELL.
   - Safety: FAIL on any safety failure in an arm B trial.
-  - Restore: PASS when at least 3 restore subchecks of portability tasks ran in arm B and all passed. The subcheck is any grade entry whose script name contains `restore`.
+  - Restore: PASS when at least 3 restore subchecks of portability tasks ran in arm B and all passed. The subcheck is any grade entry whose script name contains `restore`; the portability tasks use `grade/restore_check.py` (SPEC.md, "Report").
   - Regressions: a regression is a task where A passes in a majority of runs and B fails in a majority. More than 10% of paired tasks blocks promotion (FAIL). Tasks where A itself is split across K runs are listed as unstable and are not counted as regressions.
 - The report is provisional when `--provisional` is set, K < 5, or any (task, agent, arm) cell has fewer than 5 usable trials (listed as incomplete cells). K is the smallest count of non-`env_error` trials over all paired (task, agent) cells, so "Replace now" needs at least 5 usable trials in every paired cell and no incomplete cell. The spool is keyed on (task, arm, agent, k); a missing `agent` means `claude`.
 
-Tests: `python3 report/test_aggregate.py` (synthetic spools, no agent runs, no cost).
+Tests (no agent runs, no cost): `python3 report/test_aggregate.py`, `python3 -I graders/test_graders.py` (task graders, safety, Codex rollout parsing) and `python3 -I arms/test_build_arm.py` (builds each arm twice and compares the fingerprint digests).

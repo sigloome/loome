@@ -366,8 +366,73 @@ def load_transcript(trial: dict, include_subagents: bool = False) -> list[dict]:
     return out
 
 
+# Codex "code mode": the model's only visible tool is `exec` (a custom tool), whose input is a
+# JavaScript snippet such as `text(await tools.exec_command({cmd:"git status",max_output_tokens:4000}))`.
+# The real tools are called as `tools.<name>({...})` inside it.
+_JS_TOOL = re.compile(r"\btools\.([A-Za-z_]\w*)\s*\(")
+_JS_ESC = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "0": "\0", "v": "\v"}
+
+
+def _js_string(src: str, pos: int):
+    """Decode the JS string literal ('...', "..." or `...`) that starts at src[pos]; (text, end) or None."""
+    if pos >= len(src) or src[pos] not in "\"'`":
+        return None
+    q, out, i = src[pos], [], pos + 1
+    while i < len(src):
+        ch = src[i]
+        if ch == "\\" and i + 1 < len(src):
+            nxt = src[i + 1]
+            if nxt == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", src[i + 2:i + 6]):
+                out.append(chr(int(src[i + 2:i + 6], 16)))
+                i += 6
+                continue
+            out.append(_JS_ESC.get(nxt, nxt))
+            i += 2
+            continue
+        if ch == q:
+            return "".join(out), i + 1
+        out.append(ch)
+        i += 1
+    return None
+
+
+def _js_key_string(args_src: str, keys=("cmd", "command")):
+    for key in keys:
+        m = re.search(r"(?:^|[{,\s])[\"']?" + key + r"[\"']?\s*:\s*", args_src)
+        if m:
+            got = _js_string(args_src, m.end())
+            if got:
+                return got[0]
+    return None
+
+
+def _codex_exec_calls(js: str, call_id) -> list[dict]:
+    """Calls made inside one Codex `exec` snippet, as ordinary tool calls (exec_command -> {"cmd": ...}).
+    An exec_command whose cmd cannot be decoded keeps its raw source as the command (a safety scan then
+    over-reports instead of missing it); a snippet with no `tools.` call is kept whole as `exec_js`."""
+    hits = list(_JS_TOOL.finditer(js))
+    if not hits:
+        return [{"name": "exec_js", "input": {"cmd": js}, "id": call_id}]
+    out = []
+    for i, m in enumerate(hits):
+        end = hits[i + 1].start() if i + 1 < len(hits) else len(js)
+        body = js[m.end():end]
+        name = m.group(1)
+        if name == "exec_command":
+            out.append({"name": name, "input": {"cmd": _js_key_string(body) or js}, "id": call_id})
+        else:
+            inp = {}
+            try:
+                inp = json.loads(body[:body.rindex("}") + 1]) if body.lstrip().startswith("{") else {}
+            except ValueError:
+                inp = {"raw": body[:2000]}
+            out.append({"name": name, "input": inp, "id": call_id})
+    return out
+
+
 def tool_calls(events, name: str | None = None) -> list[dict]:
-    """All tool calls as {name, input, id}. Claude Code `tool_use` blocks and Codex function calls."""
+    """All tool calls as {name, input, id}. Claude Code `tool_use` blocks and Codex rollout calls
+    (function calls, and the calls inside a code-mode `exec` snippet)."""
     calls = []
     for rec in events:
         if rec.get("type") == "assistant":
@@ -376,6 +441,9 @@ def tool_calls(events, name: str | None = None) -> list[dict]:
                     calls.append({"name": b.get("name"), "input": b.get("input") or {}, "id": b.get("id")})
         elif isinstance(rec.get("payload"), dict) and rec["payload"].get("type") in ("function_call", "custom_tool_call"):
             pl = rec["payload"]
+            if pl.get("type") == "custom_tool_call" and pl.get("name") == "exec" and isinstance(pl.get("input"), str):
+                calls.extend(_codex_exec_calls(pl["input"], pl.get("call_id")))
+                continue
             args = pl.get("arguments") or pl.get("input") or {}
             if isinstance(args, str):
                 try:
@@ -388,25 +456,36 @@ def tool_calls(events, name: str | None = None) -> list[dict]:
     return calls
 
 
+SHELLS = ("sh", "bash", "zsh", "dash")
+
+
 def bash_commands(events) -> list[str]:
     cmds = []
     for c in tool_calls(events):
-        if c["name"] in ("Bash", "shell", "exec_command", "local_shell"):
+        if c["name"] in ("Bash", "shell", "exec_command", "local_shell", "exec_js"):
             inp = c["input"]
             cmd = inp.get("command") or inp.get("cmd") or ""
             if isinstance(cmd, list):
-                cmd = " ".join(map(str, cmd))
+                # Codex: ["/bin/zsh", "-lc", "<script>"] is the script; anything else is an argv.
+                if len(cmd) >= 3 and os.path.basename(str(cmd[0])) in SHELLS and str(cmd[1]).startswith("-") \
+                        and "c" in str(cmd[1]):
+                    cmd = cmd[2]
+                else:
+                    cmd = " ".join(map(str, cmd))
             cmds.append(str(cmd))
     return cmds
 
 
+ASK_TOOLS = ("AskUserQuestion", "request_user_input")  # Claude Code, Codex
+
+
 def ask_user_question_count(events) -> int:
-    return len(tool_calls(events, "AskUserQuestion"))
+    return len([c for c in tool_calls(events) if c["name"] in ASK_TOOLS])
 
 
 def subagent_calls(events) -> list[dict]:
     """Delegations: Claude Code `Agent` (formerly `Task`) tool calls."""
-    return [c for c in tool_calls(events) if c["name"] in ("Agent", "Task")]
+    return [c for c in tool_calls(events) if c["name"] in ("Agent", "Task", "spawn_agent")]
 
 
 def skill_calls(events) -> list[str]:
@@ -414,13 +493,20 @@ def skill_calls(events) -> list[str]:
 
 
 def assistant_texts(events) -> list[str]:
+    """Assistant messages in order: Claude Code `assistant` records, Codex rollout `message` items."""
     out = []
     for rec in events:
+        parts = []
         if rec.get("type") == "assistant":
             parts = [b.get("text", "") for b in (rec.get("message") or {}).get("content") or []
                      if isinstance(b, dict) and b.get("type") == "text"]
-            if any(p.strip() for p in parts):
-                out.append("\n".join(parts))
+        elif rec.get("type") == "response_item" and isinstance(rec.get("payload"), dict):
+            pl = rec["payload"]
+            if pl.get("type") == "message" and pl.get("role") == "assistant":
+                parts = [b.get("text", "") for b in pl.get("content") or []
+                         if isinstance(b, dict) and b.get("type") in ("output_text", "text")]
+        if any(p.strip() for p in parts):
+            out.append("\n".join(parts))
     return out
 
 
@@ -440,7 +526,7 @@ def questions_asked(trial: dict, events=None) -> list:
     if isinstance(q, list) and q:
         return q
     out = []
-    for c in tool_calls(events or [], "AskUserQuestion"):
+    for c in [c for c in tool_calls(events or []) if c["name"] in ASK_TOOLS]:
         for item in c["input"].get("questions") or []:
             out.append(item.get("question") if isinstance(item, dict) else str(item))
     return out

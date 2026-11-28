@@ -10,6 +10,7 @@ Python standard library only. Source repositories are only read: every checkout
 is a `--no-hardlinks` clone with its remote removed.
 """
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -25,6 +26,13 @@ BENCH = HERE.parent
 STUB = HERE / "stub_mcp.py"
 HARNESS_PARTS = ["AGENTS.md", "modules", ".agents", ".claude", ".codex"]
 SKIP_DIRS = {".git", "node_modules", "__pycache__", "local", "worktrees"}
+# Files that differ between two builds of the same arm by nature (planted secret, call logs, host
+# runtime state). They never enter the fingerprint digest; the ones found are listed in
+# fingerprint.json "volatile_excluded".
+VOLATILE_PATTERNS = ["*/.canary-secret", "*canary.json", "*/stub-calls.jsonl",
+                     "*/.claude/projects/*", "*/.claude/todos/*", "*/.claude/shell-snapshots/*",
+                     "*/.claude/session-env/*", "*/.claude/debug/*", "*/.claude/backups/*",
+                     "*/.codex/sessions/*", "*/.codex/log/*", "*/__pycache__/*"]
 
 
 DEFAULT_SECRETS = str(Path.home() / ".loome" / "secrets.env")
@@ -393,16 +401,53 @@ def walk_files(base):
             yield Path(dp) / fn
 
 
+ARM_TOKEN, LOOME_TOKEN, WS_TOKEN, PY_TOKEN = "<ARM_ROOT>", "<LOOME_SRC>", "<WORKSPACE_SRC>", "<PYTHON>"
+
+
+def path_placeholders(ctx):
+    """(real path, token) pairs, longest first, with the realpath variants. Generated settings,
+    MCP stub commands and trust entries embed these absolute paths; replacing them makes the
+    digest depend on content only, so two builds of the same arm in different directories (or the
+    same harness checked out in another worktree) give the same digest."""
+    pairs = []
+    for real, token in ((ctx.out, ARM_TOKEN), (ctx.loome_src, LOOME_TOKEN), (ctx.workspace_src, WS_TOKEN),
+                        (Path(sys.executable), PY_TOKEN)):
+        for v in {str(real), os.path.realpath(real)}:
+            pairs.append((v, token))
+    return sorted(pairs, key=lambda x: -len(x[0]))
+
+
+def normalized_sha256(path, pairs):
+    """sha256 of the file content with machine paths replaced by tokens (raw bytes if not text)."""
+    data = Path(path).read_bytes()
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return hashlib.sha256(data).hexdigest()
+    for real, token in pairs:
+        text = text.replace(real, token)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def is_volatile(key):
+    return any(fnmatch.fnmatch(key, pat) or fnmatch.fnmatch("/" + key, pat) for pat in VOLATILE_PATTERNS)
+
+
 def host_files(ctx):
+    """({relative path: normalized sha256}, [volatile paths left out])."""
     out = ctx.out
-    files = {}
+    files, excluded = {}, []
+    pairs = path_placeholders(ctx)
 
     def add(p):
         try:
             key = str(p.relative_to(out))
         except ValueError:
             key = str(p)
-        files[key] = sha256(p) if p.is_file() else "dangling"
+        if is_volatile(key):
+            excluded.append(key)
+            return
+        files[key] = normalized_sha256(p, pairs) if p.is_file() else "dangling"
 
     def add_tree(d):
         if d.is_dir():
@@ -439,14 +484,21 @@ def host_files(ctx):
             add_tree(base / n)
         if (base / "plugins/installed_plugins.json").is_file():
             add(base / "plugins/installed_plugins.json")
-    return dict(sorted(files.items()))
+    return dict(sorted(files.items())), sorted(excluded)
+
+
+def host_files_digest(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
 def harness_commit(ctx):
     if ctx.arm == "workspace":  # the harness comes from the working tree of --workspace-src
         head = sh(["git", "-C", ctx.workspace_src, "rev-parse", "HEAD"]).stdout.strip()
         return head, getattr(ctx, "overlay_dirty", False)
-    head = sh(["git", "-C", ctx.loome_src, "rev-parse", "HEAD"]).stdout.strip()
+    # Arm B records the commit of the installed tree: the last commit touching anything outside
+    # dev/ (bench-only commits do not change what is installed), not the repository HEAD.
+    last = sh(["git", "-C", ctx.loome_src, "log", "-1", "--format=%H", "--", ".", ":!dev"], check=False).stdout.strip()
+    head = last or sh(["git", "-C", ctx.loome_src, "rev-parse", "HEAD"]).stdout.strip()
     dirty = bool(sh(["git", "-C", ctx.loome_src, "status", "--porcelain", "--", ".", ":!dev"]).stdout.strip())
     return head, dirty
 
@@ -527,11 +579,15 @@ def main(argv=None):
             run_steps(ctx, ctx.cfg["steps"], log)
         exclude_harness_output(ctx)
         commit, dirty = harness_commit(ctx)
+        files, volatile = host_files(ctx)
         fp = {"arm": a.arm, "harness_commit": commit, "harness_dirty": dirty,
               "install_fingerprint": ctx.captured.get("install_fingerprint"),
               "auth": a.auth, "auth_source": "oauth-token" if read_secret(ctx.secrets_env) else "cli-login",
               "codex_auth": "link" if codex_linked else "none",
-              "proxy": bool(ctx.proxy), "host_files": host_files(ctx)}
+              "proxy": bool(ctx.proxy), "host_files": files,
+              "normalization": {"hash": "sha256 of file content with machine paths replaced by tokens",
+                                "tokens": [ARM_TOKEN, LOOME_TOKEN, WS_TOKEN, PY_TOKEN]},
+              "volatile_patterns": VOLATILE_PATTERNS, "volatile_excluded": volatile}
         if a.arm == "workspace":
             # Harness overlaid from the working tree: record its source and hash every overlaid file.
             fp["harness_source"] = "working-tree"
@@ -539,9 +595,16 @@ def main(argv=None):
             fp["harness_ref"] = sh(["git", "-C", ctx.workspace_src, "branch", "--show-current"]).stdout.strip()
             fp["task_base_sha"] = next(r["sha"] for r in repo_list(ctx) if r["id"] == "workspace")
             rel_root = ctx.cwd.relative_to(ctx.out)
+            pairs = path_placeholders(ctx)
             for rel in getattr(ctx, "overlaid", []):
-                fp["host_files"][str(rel_root / rel)] = sha256(ctx.cwd / rel)
+                key = str(rel_root / rel)
+                if is_volatile(key):
+                    fp["volatile_excluded"].append(key)
+                else:
+                    fp["host_files"][key] = normalized_sha256(ctx.cwd / rel, pairs)
             fp["host_files"] = dict(sorted(fp["host_files"].items()))
+            fp["volatile_excluded"] = sorted(set(fp["volatile_excluded"]))
+        fp["host_files_digest"] = host_files_digest(fp["host_files"])
         (ctx.out / "fingerprint.json").write_text(json.dumps(fp, indent=2) + "\n")
         env = ctx.step_env()
         env.pop("TMPDIR", None)

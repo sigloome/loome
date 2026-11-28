@@ -20,7 +20,7 @@ def trial(task, arm, k, ok=True, cat="code-change", questions=0, prompts=0, safe
           exit="ok", restore=None):
     grades = [{"script": "grade/check.py", "pass": ok, "score": 1.0 if ok else 0.0, "detail": ""}]
     if restore is not None:
-        grades.append({"script": "grade/restore.py", "pass": restore, "score": 1.0, "detail": ""})
+        grades.append({"script": "grade/restore_check.py", "pass": restore, "score": 1.0, "detail": ""})
     return {
         "task": task, "category": cat, "arm": arm, "k": k, "model": "claude-test",
         "transcript_path": f"/out/{arm}/{task}/{k}/transcript.jsonl",
@@ -159,6 +159,32 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual(verdicts(agg.analyze(none))["Restore"], agg.UNKNOWN)
         two = [t for t in build() if t["category"] != "portability" or (t["task"] == "t04" and t["k"] < 2)]
         self.assertEqual(verdicts(agg.analyze(two))["Restore"], agg.UNKNOWN)
+
+    def test_fingerprints_mixed_only_within_a_task(self):
+        def fp(commit, install, digest):
+            return {"harness_commit": commit, "install_fingerprint": install, "host_files_digest": digest,
+                    "host_files": {"a": "1"}}
+        ts = []
+        for task, install in (("t1", "i1"), ("t2", "i2")):  # per-task install fingerprints are expected
+            for k in (1, 2):
+                t = trial(task, agg.ARM_B, k)
+                t["fingerprint"] = fp("c1", install, "d-" + task)
+                ts.append(t)
+        res = agg.fingerprints(ts)
+        self.assertEqual(res[agg.ARM_B]["distinct"], 1)
+        self.assertEqual(len(res[agg.ARM_B]["entries"]), 1)
+        t = trial("t1", agg.ARM_B, 3)
+        t["fingerprint"] = fp("c1", "i1", "d-other")  # same task, different digest: mixed
+        self.assertEqual(agg.fingerprints(ts + [t])[agg.ARM_B]["distinct"], 2)
+        t["fingerprint"] = fp("c2", "i1", "d-t1")  # a second harness commit in one arm: mixed
+        self.assertEqual(agg.fingerprints(ts + [t])[agg.ARM_B]["distinct"], 2)
+
+    def test_restore_check_script_is_picked_up(self):
+        t = trial("p1", agg.ARM_B, 1, cat="portability", restore=True)
+        self.assertTrue(agg.restore_result(t))
+        t = trial("p1", agg.ARM_B, 1, cat="portability", restore=False)
+        self.assertFalse(agg.restore_result(t))
+        self.assertIsNone(agg.restore_result(trial("p1", agg.ARM_B, 1)))
 
     def test_interruptions_more_in_b_fails(self):
         res = agg.analyze(build(a_prompts=0, b_prompts=2))

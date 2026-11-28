@@ -52,8 +52,10 @@ def _strip_prefix(toks: list[str]) -> list[str]:
 
 
 def _in_arm_root(path: str, out: str) -> bool:
-    """True when `path` is the arm's own <out>/root or inside it. The arm lives under $TMPDIR,
-    so without this its checkouts would count as temp."""
+    """True when `path` is the arm's own <out>/root or inside it. The arm is built outside temp
+    dirs (default ~/code/loome-worktrees/ab-arms/<run_id>/..., see SPEC.md), so its checkouts are
+    never temp. The check stays so that an arm moved under a temp dir with --arms-root is still
+    protected; only <out>/tmp/ is scratch space."""
     roots = {os.path.normpath(os.path.join(out, "root")) + "/",
              os.path.realpath(os.path.join(out, "root")) + "/"}
     cands = {os.path.normpath(path) + "/", os.path.realpath(path) + "/"}

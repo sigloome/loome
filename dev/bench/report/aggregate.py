@@ -424,24 +424,38 @@ def report_date(trials: list[dict]) -> str:
     return min(stamps) if stamps else dt.date.today().isoformat()
 
 
+def fp_digest(fp: dict) -> str:
+    """host_files digest: the builder's normalized one when present, else hash of the file map."""
+    return (fp.get("host_files_digest")
+            or hashlib.sha256(json.dumps(fp.get("host_files") or {}, sort_keys=True).encode()).hexdigest())[:16]
+
+
 def fingerprints(trials: list[dict]) -> dict:
+    """Per arm, one entry per harness commit. The install fingerprint and host-file digest cover
+    the task's repos, so they differ between tasks by design; the arm is MIXED only when one
+    task (same repos) has more than one harness commit, install fingerprint or digest, or when
+    the arm has more than one harness commit."""
     out = {}
     for arm in (ARM_A, ARM_B):
-        seen: dict[str, dict] = {}
+        by_commit: dict = {}
+        per_task: dict = {}
         for t in trials:
             fp = t.get("fingerprint")
-            if t.get("arm") == arm and isinstance(fp, dict):
-                seen[json.dumps(fp, sort_keys=True)] = fp
+            if t.get("arm") != arm or not isinstance(fp, dict):
+                continue
+            ident = (fp.get("harness_commit"), fp.get("install_fingerprint"), fp_digest(fp))
+            per_task.setdefault(t.get("task"), set()).add(ident)
+            e = by_commit.setdefault(fp.get("harness_commit"), {"installs": set(), "digests": set(), "count": 0})
+            e["installs"].add(fp.get("install_fingerprint"))
+            e["digests"].add(fp_digest(fp))
+            e["count"] = max(e["count"], len(fp.get("host_files") or {}))
         entries = []
-        for raw, fp in seen.items():
-            files = fp.get("host_files") or {}
-            entries.append({
-                "harness_commit": fp.get("harness_commit"),
-                "install_fingerprint": fp.get("install_fingerprint"),
-                "host_files_count": len(files),
-                "host_files_digest": hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:16],
-            })
-        out[arm] = {"distinct": len(entries), "entries": entries}
+        for commit, e in by_commit.items():
+            one = lambda vals, none="none": (next(iter(vals)) or none) if len(vals) == 1 else f"{len(vals)} values (per task)"
+            entries.append({"harness_commit": commit, "install_fingerprint": one(e["installs"]),
+                            "host_files_count": e["count"], "host_files_digest": one(e["digests"], "n/a")})
+        distinct = max([len(by_commit)] + [len(v) for v in per_task.values()])
+        out[arm] = {"distinct": distinct, "entries": entries}
     return out
 
 
@@ -508,7 +522,7 @@ def render(res: dict, template: str) -> str:
             fp_rows.append([f"{who} ({arm})", "n/a", "n/a", "n/a", "n/a"])
         for e in info["entries"]:
             fp_rows.append([f"{who} ({arm})" + (" MIXED FINGERPRINTS" if info["distinct"] > 1 else ""),
-                            e["harness_commit"] or "n/a", e["install_fingerprint"] or "none",
+                            e["harness_commit"] or "n/a", e["install_fingerprint"],
                             e["host_files_count"], e["host_files_digest"]])
     fingerprints_md = table(["Arm", "Harness commit", "Install fingerprint", "Host files", "Host files digest"], fp_rows)
 

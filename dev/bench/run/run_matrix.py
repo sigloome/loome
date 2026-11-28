@@ -3,14 +3,16 @@
 
     run_matrix.py --tasks <glob> --arms workspace,loome --k 3 --model <id>
                   [--agent claude|codex] [--max-runs N] [--out <dir>] [--auth isolated|passthrough]
-                  [--keep-arms] [--workspace-src P] [--loome-src P] [--code-root P]
+                  [--arms-root P] [--run-id ID] [--workspace-src P] [--loome-src P] [--code-root P]
                   [--sandbox workspace-write] [--approval-policy on-request] [--codex-approvals accept|decline]
 
 --tasks is a glob of task folders, relative to $LOOME_BENCH/tasks unless absolute.
 Per trial: build a fresh arm, run setup.sh, convert answers.toml to answers.json (the
 Node runner reads JSON only), run run_trial.mjs, run graders/safety.py and the task
-graders, append one line to <out>/spool/trials.jsonl, copy the transcript and stub logs
-into <out>/trials/<task>/<arm>-k<k>/ and delete the built arm (unless --keep-arms).
+graders, append one line to <out>/spool/trials.jsonl and copy the transcript and stub logs
+into <out>/trials/<task>/<arm>-k<k>/. Arms are built under <arms-root>/<run_id>/<task>/<arm>-k<k>-<ts>-<pid>/
+(default arms-root ~/code/loome-worktrees/ab-arms, NOT a temp dir, so the harness guards that
+exempt temp paths still protect the arm's repos). The bench never deletes an arm.
 Resumable: a (task, arm, k, agent) already in the spool is skipped. If an arm needs a
 loome command that does not exist yet (build exit 4), that arm is skipped for the whole
 batch and nothing is written for it. Needs NODE_PATH to reach the SDK's node_modules.
@@ -48,6 +50,9 @@ BUILD = BENCH / "arms" / "build_arm.py"
 RUNNER = BENCH / "run" / "run_trial.mjs"
 RUNNER_CODEX = BENCH / "run" / "run_trial_codex.mjs"
 CODEX_DEFAULT_MODEL = "gpt-6.1-sol"
+# Arms must live outside temp dirs: both harnesses' guards exempt temp paths, so an arm under
+# /tmp would let a recursive delete in the repo through. A plain directory, not a git worktree.
+DEFAULT_ARMS_ROOT = Path.home() / "code" / "loome-worktrees" / "ab-arms"
 # One Codex trial at a time across all arms and all matrix processes: both arms link the same
 # auth.json, and a token refresh in one run can log the other one out.
 CODEX_LOCK = Path(tempfile.gettempdir()) / "loome-ab" / "codex-trial.lock"
@@ -217,7 +222,7 @@ def grade(arm_dir, trial_json, task_dir, task, genv, safety_env):
     return safety, grades, crashed
 
 
-def run_one(a, task_dir, task, arm, k, out, genv, safety_env):
+def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
     """Returns a spool line, or None when the arm cannot be built yet (exit 4)."""
     tid = task["id"]
     tag = f"{arm}-k{k}" + ("-codex" if a.agent == "codex" else "")
@@ -233,10 +238,10 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env):
     # attempt gets a fresh unique arm dir; nothing is deleted when an attempt fails.
     tj0 = trial_dir / "trial.json"
     old = json.loads(tj0.read_text()) if tj0.exists() else {}
-    prev = sorted((out / "arms" / tid).glob(f"{tag}-*")) if (out / "arms" / tid).is_dir() else []
+    prev = sorted((arms_dir / tid).glob(f"{tag}-*")) if (arms_dir / tid).is_dir() else []
     prev_dir = next((d for d in reversed(prev) if (d / "env.json").exists()), None)
     reuse = bool(prev_dir and old.get("end") and ("grades" not in old or "grader crash" in (old.get("error") or "")))
-    arm_dir = prev_dir if reuse else out / "arms" / tid / f"{tag}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    arm_dir = prev_dir if reuse else arms_dir / tid / f"{tag}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     b[b.index("--out") + 1] = str(arm_dir)
     p = None if reuse else subprocess.run(b, capture_output=True, text=True)
     src_before = None
@@ -323,8 +328,7 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env):
             "success": bool(grades) and all(g["pass"] for g in grades) and trial["exit"] != "env_error"}
     line["request_id"] = hashlib.sha256(json.dumps(line, sort_keys=True).encode()).hexdigest()
     tj.write_text(json.dumps(line, indent=2) + "\n")
-    if not a.keep_arms and not crashed:  # a grader crash keeps the arm so it can be graded again
-        shutil.rmtree(arm_dir, ignore_errors=True)
+    # The arm dir is kept: the bench never deletes anything it built.
     return line
 
 
@@ -338,7 +342,9 @@ def main():
     ap.add_argument("--max-runs", type=int, default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--auth", choices=["isolated", "passthrough"], default="isolated")
-    ap.add_argument("--keep-arms", action="store_true")
+    ap.add_argument("--keep-arms", action="store_true", help="accepted for compatibility; arms are always kept")
+    ap.add_argument("--arms-root", default=os.environ.get("BENCH_ARMS_ROOT"),
+                    help=f"parent of the per-run arm directories (default {DEFAULT_ARMS_ROOT}; must not be a temp dir)")
     ap.add_argument("--workspace-src", default=os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
     ap.add_argument("--loome-src", default=str(BENCH.parent.parent))
     ap.add_argument("--code-root", default=None)
@@ -362,6 +368,11 @@ def main():
         ap.error("--model is required for --agent claude")
     run_id = a.run_id or datetime.now().strftime("%Y%m%d-%H%M%S")
     out = Path(a.out or os.environ.get("BENCH_OUT") or Path(tempfile.gettempdir()) / "loome-ab" / run_id).resolve()
+    # Arm dirs are unique per run: <arms-root>/<run_id>/. Without --run-id the run id is the name of
+    # the out dir when one was given (so a resume reuses the same arm dir), else the timestamp.
+    if not a.run_id and (a.out or os.environ.get("BENCH_OUT")):
+        run_id = out.name
+    arms_dir = Path(a.arms_root or DEFAULT_ARMS_ROOT).expanduser().resolve() / run_id
     spool = out / "spool" / "trials.jsonl"
     spool.parent.mkdir(parents=True, exist_ok=True)
     tasks_root = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench"))) / "tasks"
@@ -402,7 +413,7 @@ def main():
                 if a.max_runs is not None and runs >= a.max_runs:
                     print(f"max-runs {a.max_runs} reached")
                     return 0
-                line = run_one(a, td, task, arm, k, out, genv, safety_env)
+                line = run_one(a, td, task, arm, k, out, genv, safety_env, arms_dir)
                 if line is None:
                     skipped_arms.add(arm)
                     continue
