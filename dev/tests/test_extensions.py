@@ -310,10 +310,12 @@ class PortabilityTests(ExtensionsTestCase):
         self.assertIn("skills/quick/SKILL.md", proc.stderr)
         self.assertTrue((hand / "SKILL.md").is_file())  # nothing was replaced
 
-    def test_bot_environment_leaves_person_extensions_out(self):
+    def test_bot_environment_keeps_person_skills_for_owner_runs_only(self):
         self.ok(self.ext("add", "skill", "bob-notes", "--from", str(self.skill_src("bob-notes"))))
         self.ok(self.loome("restore", "--env", "bot", "--person", str(self.person)))
         self.assertNotIn("bob-notes", self.links()[0] | self.links()[1])
+        owner = json.loads((self.home / ".loome/local/owner-run.json").read_text())
+        self.assertIn("bob-notes", owner["skills"])
         self.ok(self.loome("restore", "--env", "local", "--person", str(self.person)))
         self.assertIn("bob-notes", self.links()[0])
 

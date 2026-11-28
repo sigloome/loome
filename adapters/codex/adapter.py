@@ -291,6 +291,27 @@ def doctor_warnings(ctx: dict, is_ours) -> list[str]:
     return out
 
 
+# --- environment posture (posture-host) -------------------------------------------
+# install/loome_install/posture.py has the neutral form. Codex takes an
+# environment as a profile file, $CODEX_HOME/<env>.config.toml, chosen with
+# `codex -p <env>` (docs/decisions.md 2026-11-28: a [profiles.x] table failed to
+# load in 0.163.0). accept-edits has no Codex mode of its own: inside the
+# workspace sandbox Codex edits without asking, so it maps to on-request.
+
+
+def render_posture(posture: dict, env: str, ctx: dict) -> list[str]:
+    """The lines of <env>.config.toml (no lines: no file)."""
+    lines = []
+    mode = posture.get("permission_mode")
+    if mode:
+        lines.append(f'approval_policy = "{"never" if mode == "bypass" else "on-request"}"')
+    if "sandbox" in posture:
+        lines.append(f'sandbox_mode = "{"workspace-write" if posture["sandbox"] else "danger-full-access"}"')
+    if "network" in posture:
+        lines += ["", "[sandbox_workspace_write]", f"network_access = {str(posture['network']).lower()}"]
+    return lines
+
+
 # --- restore: project trust (machine layer) ------------------------------------
 
 

@@ -46,6 +46,14 @@ Some declarations expand into those records instead of naming one directly:
                   value: a user's identical rule is left alone. Only when the
                   record is missing from an existing install are rules that
                   match the current policy taken back as loome's
+  posture-host    where a host keeps its permission mode, sandbox and network
+                  settings (user scope); the adapter's render_posture()
+                  turns the posture of the environment the last restore
+                  applied (see posture.py) into json-members of a .json file,
+                  recognised by the install's record of the values it wrote
+                  (posture-values.json next to the ledger), or the lines of
+                  a managed-file whose name holds `{env}` (one file per
+                  environment, any of which is found by its header)
 
 Install removes the pointers it finds that are no longer desired and writes
 the missing ones; uninstall removes every pointer it finds.
@@ -233,6 +241,11 @@ def user_skills(scope: Scope, loome_skills: list[str], base: Path | None = None)
             raise LoomeError(f"{rel}: an external skill's directory must be named {name!r}")
         if _frontmatter_name(path / "SKILL.md") != name:
             raise LoomeError(f"{rel}/SKILL.md: frontmatter name must equal the directory name")
+        kind = _frontmatter_kind(path / "SKILL.md")
+        if e["kind"] == "skill" and kind not in (None, "user"):
+            # Where a skill lives is its kind; the tag must not say otherwise.
+            raise LoomeError(f"{rel}/SKILL.md: metadata.loome-kind is {kind!r}, but a skill in "
+                             "the person layer is a user skill (set it to user or leave it out)")
         if name in taken:
             raise LoomeError(f"{rel}: a loome skill already has the name {name!r}")
         found.append(rel)
@@ -265,6 +278,20 @@ def _frontmatter_name(path: Path) -> str | None:
         if line.strip() == "---":
             break
         m = re.match(r"name:\s*(.*?)\s*$", line)
+        if m:
+            return m.group(1).strip("'\"")
+    return None
+
+
+def _frontmatter_kind(path: Path) -> str | None:
+    """metadata.loome-kind in a SKILL.md frontmatter, or None."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        m = re.match(r"\s+loome-kind:\s*(.*?)\s*$", line)
         if m:
             return m.group(1).strip("'\"")
     return None
@@ -362,6 +389,8 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
                         and _on_disk(scope, rec):
                     continue  # the user's own identical rule: already in effect, stays theirs
                 out.append(rec)
+        elif kind == "posture-host":
+            out.extend(posture_records(tree, spec, scope))
         elif kind == "hook-trust":
             pass  # needs the hook records; computed below
         elif kind == "uses-format":
@@ -618,26 +647,80 @@ def permission_records(tree: Path, spec: dict, scope: Scope, policy: dict | None
 
 
 PERMISSION_RECORD = "permission-rules.json"  # in the install root, next to the ledger
+POSTURE_RECORD = "posture-values.json"  # the posture values this install wrote, same place
+
+
+def posture_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
+    """The host settings the adapter renders from the recorded environment posture."""
+    env = extensions.environment(scope.root) if scope.kind == "user" else {}
+    posture = env.get("posture")
+    if not posture or not env.get("env"):
+        return []
+    mod = load_module(tree, spec)
+    if mod is None or not hasattr(mod, "render_posture"):
+        raise LoomeError(f"{spec['declared_by']}: posture-host needs a module with render_posture()")
+    rendered = mod.render_posture(dict(posture), env["env"], adapter_context(scope, spec))
+    file = host_file(spec, scope).replace("{env}", env["env"])
+    if file.endswith(".json"):
+        return [{"kind": "json-member", "file": file, "path": list(path), "value": value,
+                 "owned": True} for path, value in rendered]
+    if not rendered:
+        return []
+    lines = [f"{spec.get('comment', '#')} {MANAGED_HEADER}", *rendered]
+    return [{"kind": "managed-file", "file": file, "content": "\n".join(lines) + "\n"}]
+
+
+def _posture_found(spec: dict, scope: Scope) -> list[dict]:
+    """loome's posture settings on disk: recorded json values that still hold
+    the value loome wrote, or generated per-environment files."""
+    file = host_file(spec, scope)
+    out = []
+    if file.endswith(".json"):
+        for raw in sorted(_owned(scope, POSTURE_RECORD)):
+            f, path, value = json.loads(raw)
+            if f != file:
+                continue
+            try:
+                node = _read_json(scope.host / f)
+            except ValueError:
+                continue
+            for part in path:
+                node = node.get(part) if isinstance(node, dict) else None
+            if node is not None and json.dumps(node) == json.dumps(value):
+                out.append({"kind": "json-member", "file": f, "path": path, "value": value,
+                            "owned": True})
+        return out
+    pattern = Path(file.replace("{env}", "*"))
+    base = scope.host / pattern.parent
+    if not base.is_dir():
+        return out
+    for entry in sorted(base.glob(pattern.name)):
+        if entry.is_file() and not entry.is_symlink():
+            text = entry.read_text(encoding="utf-8")
+            if text.split("\n", 1)[0].endswith(MANAGED_HEADER):
+                out.append({"kind": "managed-file", "file": str(pattern.parent / entry.name),
+                            "content": text})
+    return out
 
 
 def _rule_id(rec: dict) -> str:
     return json.dumps([rec["file"], list(rec["path"]), rec["value"]], sort_keys=True)
 
 
-def _owned(scope: Scope) -> set:
-    """The permission rules this install wrote into host files (by _rule_id)."""
+def _owned(scope: Scope, name: str = PERMISSION_RECORD) -> set:
+    """The rules (or posture values) this install wrote into host files (by _rule_id)."""
     try:
-        data = json.loads((scope.root / PERMISSION_RECORD).read_text(encoding="utf-8"))
+        data = json.loads((scope.root / name).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return set()
     rules = data.get("rules") if isinstance(data, dict) else None
     return {json.dumps(r, sort_keys=True) for r in rules or [] if isinstance(r, list) and len(r) == 3}
 
 
-def _set_owned(scope: Scope, rec: dict, owned: bool) -> None:
-    rules = _owned(scope)
+def _set_owned(scope: Scope, rec: dict, owned: bool, name: str = PERMISSION_RECORD) -> None:
+    rules = _owned(scope, name)
     rules.add(_rule_id(rec)) if owned else rules.discard(_rule_id(rec))
-    path = scope.root / PERMISSION_RECORD
+    path = scope.root / name
     if not rules:
         if path.is_file():
             path.unlink()
@@ -791,6 +874,9 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
                 raise LoomeError(f"{s['declared_by']}: unknown match {s['match']!r}")
         elif s.get("kind") == "permissions-host" and host_file(s, scope).endswith(".json"):
             for rec in _permission_found(s, scope):
+                add(rec)
+        elif s.get("kind") == "posture-host" and scope.kind == "user":
+            for rec in _posture_found(s, scope):
                 add(rec)
         elif s.get("kind") == "hook-host":
             # Hook entries are recognised by command path, under every mapped event.
@@ -1076,6 +1162,8 @@ def apply(scope: Scope, rec: dict) -> None:
         # A user-scope host file may later hold the host's login state: create it private.
         mode = _mode(file) or (0o600 if scope.kind == "user" else None)
         write_atomic(file, dump_json(data), mode=mode)
+        if rec.get("owned"):
+            _set_owned(scope, rec, True, POSTURE_RECORD)
     elif kind == "managed-file":
         write_atomic(host / rec["file"], rec["content"].encode("utf-8"))
     elif kind == "agents-md":
@@ -1145,6 +1233,8 @@ def remove(scope: Scope, rec: dict) -> None:
             else:
                 file.unlink()
                 rmdir_empty(file.parent, host)
+        if rec.get("owned"):
+            _set_owned(scope, rec, False, POSTURE_RECORD)
     elif kind == "managed-file":
         file = host / rec["file"]
         if file.is_file():

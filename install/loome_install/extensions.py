@@ -185,7 +185,9 @@ def environment(root: Path) -> dict:
 
 
 def person_on(root: Path) -> bool:
-    return (environment(root).get("extensions") or {}).get("person", True) is not False
+    """Whether every run gets the person's extensions. "owner" (the bot) is not:
+    only the runs the owner triggers get the person's skills (restore.OWNER_RUN)."""
+    return (environment(root).get("extensions") or {}).get("person", True) is True
 
 
 def project_deny(repo: Path | None) -> list[str]:

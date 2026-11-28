@@ -112,6 +112,29 @@ def render_permissions(policy: dict, ctx: dict) -> dict:
     return out
 
 
+# --- environment posture (posture-host) -------------------------------------------
+# install/loome_install/posture.py has the neutral form. Claude Code has no
+# per-environment settings file, so the posture of the environment the last
+# restore applied goes into the user's settings.json. Its sandbox has no single
+# network switch (it allows domains one by one), so `network` is not rendered.
+
+_MODE = {"ask": "default", "accept-edits": "acceptEdits", "bypass": "bypassPermissions"}
+
+
+def render_posture(posture: dict, env: str, ctx: dict) -> list:
+    """(path, value) pairs for settings.json."""
+    out = []
+    mode = posture.get("permission_mode")
+    if mode:
+        out.append((["permissions", "defaultMode"], _MODE[mode]))
+        if mode == "bypass":
+            # The mode is chosen on purpose here: no warning dialog at every start.
+            out.append((["skipDangerousModePermissionPrompt"], True))
+    if "sandbox" in posture:
+        out.append((["sandbox", "enabled"], posture["sandbox"]))
+    return out
+
+
 # --- restore: project trust (machine layer) ------------------------------------
 
 

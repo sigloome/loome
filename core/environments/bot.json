@@ -6,6 +6,6 @@
   },
   "enabled": null,
   "extensions": {
-    "person": false
+    "person": "owner"
   }
 }

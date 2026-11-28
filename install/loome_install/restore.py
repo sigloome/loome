@@ -25,7 +25,11 @@ environment < machine. What restore does, in order:
     never read out); missing names are listed.
 
 The environment profile (core/environments/<env>.json, overridden by the person's
-environments/<env>.json) chooses which connectors are on. --stub-connectors
+environments/<env>.json) chooses which connectors are on, adds permission rules
+(merged with the profile's own) and sets the security posture (posture.py; the
+user install renders it). With "extensions": {"person": "owner"} (the bot) the
+person's skills are not rendered for every run; restore lists them in
+<user install>/local/owner-run.json for the runs the owner triggers. --stub-connectors
 replaces every connector loome renders by the stub server (stub_mcp.py) and adds
 one per fixture DIR/<name>.json; servers loome does not manage (the user's own
 entries in a host file) are left as they are.
@@ -44,7 +48,7 @@ import json
 import shutil
 from pathlib import Path
 
-from . import extensions, installer, mcp_config, permissions, pointers, retention, secrets
+from . import extensions, installer, mcp_config, permissions, pointers, posture, retention, secrets
 from .common import (
     CONFIG_NAME,
     LEDGER_NAME,
@@ -69,6 +73,8 @@ CLONES = "restored-clones.json"
 PERSON_PARTS = {"connectors.json", "skills", "environments", "README.md", ".git", ".gitignore",
                 extensions.MANIFEST, "hooks", "rules"}
 LANDED = "person-landed.json"  # in the user install's local/: hashes of what restore landed
+OWNER_RUN = "owner-run.json"  # in the user install's local/: the owner's skills, for owner runs
+PERSON_MODES = (True, False, "owner")
 
 
 def _hashes(tree: Path) -> dict:
@@ -100,11 +106,23 @@ def _record(user: Scope, env: str, prof: dict, person: Path | None) -> None:
         # Only what restore itself just landed counts as approved content.
         (local / LANDED).write_bytes(dump_json(_hashes(landed)))
     prev = extensions.environment(user.root)
-    data = {"env": env, "extensions": {"person": (prof.get("extensions") or {}).get("person", True)
-                                       is not False}}
+    mode = (prof.get("extensions") or {}).get("person", True)
+    data = {"env": env, "extensions": {"person": mode}}
     if prof.get("permissions"):
         # Read by the user install's permission rendering (permissions.environment_policy).
         data["permissions"] = prof["permissions"]
+    if prof.get("posture"):
+        # Read by the user install's posture rendering (pointers.posture_records).
+        data["posture"] = prof["posture"]
+    owner = local / OWNER_RUN
+    if mode == "owner":
+        skills = {n: str(e["path"]) for n, e in sorted(extensions.collect(landed, user.root).items())
+                  if e["kind"] == "skill" and e["enabled"] and (e["path"] / "SKILL.md").is_file()} \
+            if landed.is_dir() else {}
+        # The deployment adds these to the runs the owner triggers, and to no others.
+        owner.write_bytes(dump_json({"skills": skills}))
+    elif owner.is_file():
+        owner.unlink()
     if person is not None or prev.get("person_dir"):
         data["person_dir"] = str(person) if person is not None else prev["person_dir"]
     (local / extensions.ENVIRONMENT_FILE).write_bytes(dump_json(data))
@@ -129,9 +147,19 @@ def environment(source: Path, name: str, person: Path | None) -> dict:
                 raise LoomeError(f"{own}: invalid JSON ({exc})") from None
             if not isinstance(extra, dict):
                 raise LoomeError(f"{own}: must be an object")
-            prof.update(extra)
+            for k, v in extra.items():
+                if k == "permissions" and prof.get(k) is not None and v is not None:
+                    # Rules add to the profile's own (lists are a union; deny still wins).
+                    prof[k] = permissions.merge(
+                        permissions.check(prof[k], f"environment {name} permissions"),
+                        permissions.check(v, f"{own} permissions"))
+                elif k == "posture" and isinstance(prof.get(k), dict) and isinstance(v, dict):
+                    prof[k] = {**prof[k], **v}
+                else:
+                    prof[k] = v  # any other key replaces the profile's whole key
     if prof.get("permissions") is not None:
         permissions.check(prof["permissions"], f"environment {name} permissions")
+    prof["posture"] = posture.check(prof.get("posture"), name)
     enabled = prof.get("enabled")
     if enabled is not None and not (isinstance(enabled, list)
                                     and all(isinstance(n, str) for n in enabled)):
@@ -391,8 +419,10 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
                          "person layer's connectors.json, then delete it")
     log = resolve_state_root(user)[0] / STUB_LOG
     ext_prof = prof.get("extensions", {})
-    if not isinstance(ext_prof, dict) or not isinstance(ext_prof.get("person", True), bool):
-        raise LoomeError(f"environment {env}: 'extensions' must be {{\"person\": true|false}}")
+    if not isinstance(ext_prof, dict) or ext_prof.get("person", True) not in PERSON_MODES \
+            or not isinstance(ext_prof.get("person", True), (bool, str)):
+        raise LoomeError(f"environment {env}: 'extensions' must be "
+                         "{\"person\": true|false|\"owner\"}")
 
     print(f"loome restore: environment {env}, {user.label()}", file=out)
     # 2. Person layer.

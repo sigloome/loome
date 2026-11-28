@@ -202,7 +202,10 @@ def listing(root: Path, as_json: bool, out) -> int:
                          indent=2), file=out)
         return EXIT_OK
     if not extensions.person_on(root):
-        print("note: this environment leaves the person layer out; nothing is rendered", file=out)
+        owner = (extensions.environment(root).get("extensions") or {}).get("person") == "owner"
+        print("note: this environment renders the person layer for no run"
+              + ("; your skills load only in runs you trigger (local/owner-run.json)" if owner
+                 else "; nothing is rendered"), file=out)
     for r in rows:
         hosts = r["hosts"] if r["hosts"] == "all" else ",".join(r["hosts"])
         print(f"{r['name']}\t{r['kind']}\t{r['state']}\thosts={hosts}", file=out)
