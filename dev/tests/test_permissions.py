@@ -181,6 +181,27 @@ class LayerTests(PermissionTestCase):
         self.ok(self.loome("uninstall", "--user"))
         self.assertFalse((self.home / ".claude/settings.json").exists())
 
+    def test_upgrade_from_an_install_without_a_record_keeps_user_rules(self):
+        # An install made before the record existed: no ledger flag, no record file.
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"permissions": {"allow": ["Bash(git status:*)"]}}))
+        self.ok(self.install_user())
+        root = self.home / ".loome"
+        led = json.loads((root / "install-ledger.json").read_text())
+        led.pop("permission_record")
+        (root / "install-ledger.json").write_text(json.dumps(led))
+        (root / "permission-rules.json").unlink()
+        # What such an install wrote: the user's rule plus the older doctor rule only.
+        doc = json.loads(settings.read_text())
+        doc["permissions"] = {"allow": ["Bash(git status:*)",
+                                        "Bash(python3 ~/.loome/install/loome.py doctor:*)"]}
+        settings.write_text(json.dumps(doc))
+        self.ok(self.install_user())
+        self.ok(self.loome("uninstall", "--user"))
+        self.assertEqual(json.loads(settings.read_text()),
+                         {"permissions": {"allow": ["Bash(git status:*)"]}})
+
     def test_broken_policy_does_not_block_uninstall(self):
         self.ok(self.install_user())
         self.write_json(self.home / ".loome/config/permissions.json",

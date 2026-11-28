@@ -108,6 +108,8 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
 
     p = Plan()
     p.ledger["source"] = old.get("source") if uninstall else source_info(source)
+    if not uninstall:
+        p.ledger["permission_record"] = True
     new_files = p.ledger["files"]
     root = scope.root
 

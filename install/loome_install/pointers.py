@@ -60,7 +60,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from . import extensions, mcp_config, permissions
+from . import extensions, ledger, mcp_config, permissions
 from .common import (
     CONFIG_FILE,
     INSTALLED_GROUPS,
@@ -676,10 +676,17 @@ def _permission_found(spec: dict, scope: Scope) -> list[dict]:
 
 
 def _record_lost(scope: Scope) -> bool:
-    """The install exists but its record of written rules does not (deleted, or an
-    install from before the record). Rules matching the current policy are then
-    taken back as loome's: they would otherwise stay forever."""
-    return scope.ledger.is_file() and not (scope.root / PERMISSION_RECORD).is_file()
+    """The ledger says this install keeps a record of its rules, but the record is
+    gone (deleted by hand). Rules matching the current policy are then taken back
+    as loome's, or they would stay forever; a user's identical rule is claimed
+    too. An install from before the record has no such ledger flag: only the
+    `legacy_values` an older loome wrote are claimed there."""
+    try:
+        led = ledger.load(scope)
+    except LoomeError:
+        return False
+    return bool(led and led.get("permission_record")) and \
+        not (scope.root / PERMISSION_RECORD).is_file()
 
 
 def _legacy_records(spec: dict, scope: Scope) -> list[dict]:

@@ -30,10 +30,16 @@ def load(scope: Scope) -> dict | None:
     if raw.get("schema") != SCHEMA or "pointers" in raw:
         raise LoomeError(f"{path}: unsupported ledger format")
     files = {e["path"]: {k: v for k, v in e.items() if k != "path"} for e in raw.get("files", [])}
-    return {"schema": SCHEMA, "source": raw.get("source"), "files": files}
+    out = {"schema": SCHEMA, "source": raw.get("source"), "files": files}
+    if raw.get("permission_record"):
+        out["permission_record"] = True
+    return out
 
 
 def save(scope: Scope, ledger: dict) -> None:
     files = [dict(path=p, **ledger["files"][p]) for p in sorted(ledger["files"])]
     out = {"schema": SCHEMA, "source": ledger.get("source"), "files": files}
+    if ledger.get("permission_record"):
+        # This install keeps a record of the permission rules it wrote (pointers.py).
+        out["permission_record"] = True
     write_atomic(scope.ledger, dump_json(out))
