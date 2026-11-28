@@ -824,3 +824,7 @@ class TestDecisionLookup(DataStoreCase):
         always_on = router.split("## Always-on rules", 1)[1].split("\n## ", 1)[0]
         self.assertIn("Looking up recorded decisions", always_on)
         self.assertIn("revised_by", always_on)
+        # There is no `loome` command on PATH; the rule must name a command that runs.
+        cmd = "python3 -B <loome>/core/delivery-workflow/delivery.py data q"
+        self.assertIn(cmd, always_on)
+        self.assertTrue((REPO / "core" / "delivery-workflow" / "delivery.py").is_file())
