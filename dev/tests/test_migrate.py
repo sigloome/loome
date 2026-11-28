@@ -95,7 +95,8 @@ class MappingTests(MigrateTestCase):
     def test_layers_files_and_secrets(self):
         rep = self.report()
         pol = permissions.check(json.loads((self.cfg / "permissions.json").read_text()), "p")
-        self.assertEqual(pol["commands"]["allow"], [["make", "check"], ["make", "lint"], ["make", "test"]])
+        # The exact `Bash(make lint)` is not widened into a prefix.
+        self.assertEqual(pol["commands"]["allow"], [["make", "check"], ["make", "test"]])
         self.assertEqual(pol["commands"]["ask"], [["make", "deploy"], ["make", "release"]])
         self.assertEqual(pol["commands"]["deny"], [["make", "wipe"]])
         self.assertEqual(pol["tools"]["allow"], [["gitlab", "get_merge_request"]])
@@ -185,6 +186,94 @@ class MappingTests(MigrateTestCase):
         allow = json.loads((self.repo / ".claude/settings.json").read_text())["permissions"]["allow"]
         self.assertIn("Bash(make test:*)", allow)
         self.assertIn("mcp__gitlab__get_merge_request", allow)
+
+
+class ReviewRegressionTests(MigrateTestCase):
+    def setUp(self):
+        super().setUp()
+        for rel in (".claude/settings.local.json", ".codex/rules/team.rules", "project/doc-budget.conf"):
+            (self.repo / rel).unlink()
+
+    def test_credentials_in_rules_and_hooks_are_never_written_or_printed(self):
+        settings = json.loads(json.dumps(SETTINGS))
+        settings["permissions"]["allow"] += [f"Bash(git clone https://oauth2:{FAKE_PAT}@host/x.git:*)",
+                                             "Bash(export GL_TOKEN=FAKEsecret12:*)"]
+        settings["hooks"]["PreToolUse"] = [{"hooks": [
+            {"type": "command", "command": "curl -H 'X-Key: Zk3q9VtP2wX8rL5mN1bC7dQ4' https://h"}]}]
+        self.write(".claude/settings.json", settings)
+        for flag in ("--json", None):
+            proc = self.migrate(*([flag] if flag else []))
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            for value in (FAKE_PAT, "FAKEsecret12", "Zk3q9VtP2wX8rL5mN1bC7dQ4"):
+                self.assertNotIn(value, proc.stdout)
+        written = (self.cfg / "permissions.json").read_text()
+        self.assertNotIn("oauth2", written)
+        self.assertNotIn("GL_TOKEN", written)
+
+    def test_codex_decision_after_other_arguments(self):
+        self.write(".codex/rules/team.rules",
+                   'prefix_rule(pattern=["git", "push"], justification="no pushes", decision="forbidden")\n'
+                   'prefix_rule(pattern=["make", "x"], decision = "bogus")\n')
+        rep = self.report()
+        pol = json.loads((self.cfg / "permissions.json").read_text())
+        self.assertNotIn(["git", "push"], pol.get("commands", {}).get("allow", []))
+        self.assertNotIn(["make", "x"], pol.get("commands", {}).get("allow", []))
+        self.assertIn(["git", "push"], pol["commands"]["deny"])
+        self.assertTrue(any("bogus" in i for i in self.items(rep, "dropped")))
+
+    def test_malformed_input_is_exit_2_without_values(self):
+        cases = [
+            (".mcp.json", {"mcpServers": {"g": {"command": "npx", "args": f"x {FAKE_PAT}"}}}),
+            (".mcp.json", {"mcpServers": {"g": {"command": "npx", "env": {"N": 5}}}}),
+            (".mcp.json", {"mcpServers": {"g": {"command": "npx", "args": ["a", 3]}}}),
+            (".mcp.json", {"mcpServers": ["g"]}),
+            (".claude/settings.json", {"permissions": ["Bash(ls)"]}),
+        ]
+        for rel, data in cases:
+            with self.subTest(rel=rel, data=data):
+                self.setUp()
+                for f in (".codex/config.toml",):
+                    (self.repo / f).unlink(missing_ok=True)
+                self.write(rel, data)
+                proc = self.migrate()
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertNotIn(FAKE_PAT, proc.stdout + proc.stderr)
+                self.assertFalse((self.repo / ".loome").exists())
+
+    def test_lost_ask_and_deny_rules_are_a_warning(self):
+        settings = {"permissions": {"deny": ["Read(./.env)", "Bash(git push * --force)"],
+                                    "ask": ["mcp__other__write"]}}
+        self.write(".claude/settings.json", settings)
+        rep = self.report()
+        lost = self.items(rep, "posture_loss")
+        for rule in ("Read(./.env)", "Bash(git push * --force)", "mcp__other__write"):
+            self.assertIn(rule, lost)
+        self.assertIn("WARNING", self.ok(self.migrate("--dry-run")).stdout)
+
+    def test_secret_names_do_not_merge_two_credentials(self):
+        self.write(".mcp.json", {"mcpServers": {
+            "gl": {"command": "a", "args": ["--token", "FAKEone1"], "env": {"API_KEY": "FAKEkeyA1"}},
+            "fig": {"command": "b", "args": ["--token=FAKEtwo2"], "env": {"API_KEY": "FAKEkeyB2"}},
+            "ok": {"command": "c", "args": ["--author", "bob"]}}})
+        (self.repo / ".codex/config.toml").unlink()
+        rep = self.report()
+        names = sorted(rep["secrets"])
+        self.assertIn("GL_TOKEN", names)
+        self.assertIn("FIG_TOKEN", names)
+        self.assertEqual(len([n for n in names if n.endswith("API_KEY")]), 2)
+        servers = json.loads((self.cfg / "connectors.json").read_text())["servers"]
+        self.assertEqual(servers["ok"]["args"], ["--author", "bob"])
+
+    def test_credentials_under_plain_keys_become_secrets(self):
+        self.write(".mcp.json", {"mcpServers": {
+            "g": {"command": "a", "env": {"GITLAB_URL": "https://u:FAKEpw99@host"}},
+            "h": {"url": "https://h.example.invalid/mcp", "headers": {"X-Custom": "Zk3q9VtP2wX8rL5mN1bC7dQ4"}}}})
+        (self.repo / ".codex/config.toml").unlink()
+        self.ok(self.migrate())
+        written = (self.cfg / "connectors.json").read_text()
+        self.assertNotIn("FAKEpw99", written)
+        self.assertNotIn("Zk3q9VtP2wX8rL5mN1bC7dQ4", written)
 
 
 class SecretFlagTests(unittest.TestCase):

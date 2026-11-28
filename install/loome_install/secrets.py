@@ -53,6 +53,11 @@ def valid_name(name: str) -> bool:
     return bool(_NAME.match(name))
 
 
+def secret_flag(flag: str) -> bool:
+    """A command-line flag that takes a credential (--token, --api-key, --figma-api-key)."""
+    return bool(_SECRET_FLAG.match(flag))
+
+
 def looks_secret(key: str) -> bool:
     return bool(_SECRET_KEY.search(key.replace("-", "_")))
 

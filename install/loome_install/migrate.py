@@ -28,6 +28,7 @@ writes nothing. Exit 2: bad input.
 
 from __future__ import annotations
 
+import io
 import json
 import re
 from pathlib import Path
@@ -42,6 +43,14 @@ EXIT_OK, EXIT_CONFLICT, EXIT_INPUT, EXIT_SECRET = 0, 1, 2, 3
 # Literal values that are credentials whatever their key is called.
 _TOKEN_VALUE = re.compile(
     r"(glpat-|gh[pousr]_|github_pat_|sk-|xox[abpr]-|figd_|AKIA|ya29\.)[A-Za-z0-9_\-.]{8,}")
+_URL_USERINFO = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_URL_SECRET_QUERY = re.compile(r"[?&;]([A-Za-z0-9_\-]+)=[^&;\s]+")
+# name=value / name: value where the name says it is a secret (in rule or hook text).
+_SECRET_ASSIGN = re.compile(r"(?i)\b([A-Za-z0-9_\-]*(?:token|secret|passw(?:or)?d|api[_-]?key|"
+                            r"access[_-]?key|bearer|cookie)[A-Za-z0-9_\-]*)(\s*[=:]\s*)"
+                            r"(?![$<])([^\s'\"&;]+)")
+_RANDOM = re.compile(r"[A-Za-z0-9_\-+/=]{24,}")
+_SPLIT = re.compile(r"[\s=:,;'\"@()]+")
 _HOME_PATH = re.compile(r"(^|[\s=:])(/Users/|/home/|~/)")
 _UNSAFE = re.compile(r"[$;|&`()<>\\\"'*?\[\]{}]")
 # Account- or install-specific server names (an id rather than a name).
@@ -50,8 +59,42 @@ _MACHINE_ENV = {"PATH", "HOME", "USER", "SHELL", "TMPDIR"}
 _PERSON_COMMANDS = {"ssh", "scp", "rsync", "sftp"}  # their next word is usually a host alias
 
 
-def _looks_token(value: str) -> bool:
-    return bool(_TOKEN_VALUE.search(value))
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _random(tok: str) -> bool:
+    # Long, mixed letters and digits, not a path or an id: an API key or token more often than not.
+    tok = _UUID.sub("", tok)
+    return bool(_RANDOM.fullmatch(tok)) and "/" not in tok.strip("/") and bool(re.search(r"\d", tok)) \
+        and bool(re.search(r"[A-Za-z]", tok))
+
+
+def _looks_token(value) -> bool:
+    """A literal that is a credential whatever its key is called."""
+    if not isinstance(value, str):
+        return False
+    if _TOKEN_VALUE.search(value) or _URL_USERINFO.search(value):
+        return True
+    if any(secrets.looks_secret(k) or mcp_config.URL_SECRET_PARAM.match(k)
+           for k in _URL_SECRET_QUERY.findall(value)) and "://" in value:
+        return True
+    return any(_random(t) for t in _SPLIT.split(value))
+
+
+def _credential_text(text: str) -> bool:
+    """Rule or hook text that carries a credential."""
+    return _looks_token(text) or bool(_SECRET_ASSIGN.search(text))
+
+
+def redact(text: str) -> str:
+    text = _TOKEN_VALUE.sub("<redacted>", text)
+    text = _URL_USERINFO.sub("://<redacted>@", text)
+    text = _SECRET_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "<redacted>", text)
+    return "".join("<redacted>" if _random(part) else part for part in re.split(r"([\s=:,;'\"@()]+)", text))
+
+
+class _BadInput(Exception):
+    pass
 
 
 def _home_path(value: str) -> bool:
@@ -65,15 +108,21 @@ def _secret_name(flag: str) -> str:
 class Migration:
     def __init__(self):
         self.report = {"written": [], "project": [], "covered": [], "person": [], "machine": [],
-                       "dropped": [], "secrets": {}, "notes": []}
+                       "dropped": [], "posture_loss": [], "secrets": {}, "notes": []}
         self.secret_values: set[str] = set()
+        self._values: dict[str, str] = {}  # secret name -> the value it stands for
 
     def add(self, section: str, source: str, item: str, why: str = "") -> None:
-        self.report[section].append({"source": source, "item": item, "why": why})
+        # Report text never carries a credential, whatever was read.
+        self.report[section].append({"source": source, "item": redact(item), "why": redact(why)})
 
     def secret(self, name: str, server: str, value: str | None) -> dict:
         if value:
             self.secret_values.add(value)
+            if self._values.get(name, value) != value:
+                # Another server's different credential already has this name.
+                name = _secret_name(f"{server}_{name}")
+            self._values.setdefault(name, value)
         self.report["secrets"].setdefault(name, [])
         if server not in self.report["secrets"][name]:
             self.report["secrets"][name].append(server)
@@ -91,6 +140,7 @@ def _server(m: Migration, name: str, raw: dict, source: str) -> dict | None:
     if any(str(a).endswith("/install/loome.py") for a in raw.get("args") or []):
         m.add("covered", source, f"server {name}", "rendered by loome itself (its launcher)")
         return None
+    _check_types(where, raw)
     for key in raw.get("dropped_keys", []):
         m.add("dropped", source, f"server {name}: {key}", "no connectors.json form (host-only setting)")
     out: dict = {}
@@ -109,9 +159,11 @@ def _server(m: Migration, name: str, raw: dict, source: str) -> dict | None:
             flag, eq, value = arg.partition("=")
             is_flag = flag.startswith("-")
             nxt = items[i + 1] if i + 1 < len(items) else None
-            if is_flag and (secrets.looks_secret(flag) or (eq and _looks_token(value))):
+            if is_flag and (secrets.secret_flag(flag) or (eq and _looks_token(value))):
                 val = value if eq else nxt
                 sname = _secret_name(flag)
+                if _secret_name(name) not in sname:
+                    sname = _secret_name(f"{name}_{flag}")  # --token -> GITLAB_TOKEN
                 env[sname] = m.secret(sname, name, val)
                 m.add("project", source, f"server {name}: secret flag {flag} -> env {sname}",
                       "the value is not written; check that the server also reads it from env")
@@ -137,7 +189,7 @@ def _server(m: Migration, name: str, raw: dict, source: str) -> dict | None:
         for key, value in sorted((raw.get("env") or {}).items()):
             if key in _MACHINE_ENV:
                 m.add("machine", source, f"server {name}: env {key}", "machine environment; dropped")
-            elif secrets.looks_secret(key) or _looks_token(value or ""):
+            elif secrets.looks_secret(key) or _looks_token(value):
                 env[key] = m.secret(key, name, value)
             elif _home_path(value or ""):
                 m.add("machine", source, f"server {name}: env {key}", "home path; dropped")
@@ -160,7 +212,7 @@ def _server(m: Migration, name: str, raw: dict, source: str) -> dict | None:
                 sname = _secret_name(f"{name}_token")
                 out["bearer_secret"] = sname
                 m.secret(sname, name, str(value)[7:])
-            elif secrets.looks_secret(key) or _looks_token(str(value)):
+            elif secrets.looks_secret(key) or _looks_token(value):
                 sname = _secret_name(f"{name}_{key}")
                 headers[key] = m.secret(sname, name, str(value))
             else:
@@ -183,6 +235,24 @@ class _SecretInArgs(Exception):
     pass
 
 
+def _check_types(where: str, raw: dict) -> None:
+    if not isinstance(raw, dict):
+        raise _BadInput(f"{where}: must be an object")
+    for key in ("command", "url", "cwd", "bearer_secret"):
+        if key in raw and not isinstance(raw[key], str):
+            raise _BadInput(f"{where}: '{key}' must be a string")
+    args = raw.get("args", [])
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise _BadInput(f"{where}: 'args' must be a list of strings")
+    for table in ("env", "headers"):
+        values = raw.get(table, {})
+        if not isinstance(values, dict) or not all(
+                isinstance(k, str) and (isinstance(v, str) or (
+                    table == "headers" and isinstance(v, dict) and isinstance(v.get("secret"), str)))
+                for k, v in values.items()):
+            raise _BadInput(f"{where}: '{table}' must map names to strings")
+
+
 # --- permissions --------------------------------------------------------------------
 
 
@@ -194,6 +264,19 @@ def _rule(m: Migration, rule: dict, servers: set[str], loome: dict, local_env: d
           out: dict) -> None:
     source, decision, text = rule["source"], rule["decision"], rule["text"]
     personal = rule.get("layer") == "local"
+    if decision != "allow":
+        # An ask or deny rule that does not reach the project loosens the posture: say so.
+        add = m.add
+
+        def lost(section, src, item, why=""):
+            add(section, src, item, why)
+            if section not in ("project", "covered"):
+                add("posture_loss", src, item, f"a {decision} rule that is not migrated ({section})")
+        m = _Proxy(m, lost)
+    if rule["kind"] != "tool" and _credential_text(text):
+        m.add("dropped", source, text, "holds a credential; never written - remove it from the "
+              "host file and pass the secret by name")
+        return
     if rule["kind"] == "tool":
         server, tool = rule["server"], rule["tool"]
         if _ID_NAME.match(server):
@@ -230,9 +313,23 @@ def _rule(m: Migration, rule: dict, servers: set[str], loome: dict, local_env: d
     if personal or words[0] in _PERSON_COMMANDS:
         m.add("person", source, text, "personal settings" if personal else "names a host alias")
         return
+    if decision == "allow" and not rule.get("prefix", True):
+        m.add("dropped", source, text, "an exact allow rule; loome rules are prefixes and would "
+              "allow any arguments after it - add it as a prefix by hand if that is fine")
+        return
     out["commands"][decision].append(words)
-    m.add("project", source, text, "" if rule.get("prefix") else
-          "an exact rule; loome rules are prefixes, so arguments after it are allowed too")
+    m.add("project", source, text, "" if rule.get("prefix", True) else
+          "an exact rule, kept as a prefix (stricter for ask and deny)")
+
+
+class _Proxy:
+    """A Migration whose add() also records lost ask/deny rules."""
+
+    def __init__(self, inner, add):
+        self._inner, self.add = inner, add
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
 
 
 # --- the command --------------------------------------------------------------------
@@ -261,6 +358,7 @@ def build(source: Path, repo: Path) -> tuple[Migration, dict]:
         for name, raw in sorted(r.get("servers", {}).items()):
             src = raw.get("source", r["adapter"])
             one = Migration()  # this declaration's report, merged unless it repeats one already read
+            one._values = m._values  # secret names are unique across all servers
             decl = _server(one, name, raw, src)
             m.secret_values |= one.secret_values
             if decl is not None and name in servers:
@@ -295,7 +393,7 @@ def build(source: Path, repo: Path) -> tuple[Migration, dict]:
         for hook in r.get("hooks", []):
             path = re.search(r"(\S*doc-budget\.conf)", hook["command"])
             if path and budget is None:
-                budget = path.group(1).strip("\"'").replace("$CLAUDE_PROJECT_DIR/", "")
+                budget = path.group(1).strip("\"'")
             m.add("dropped", hook["source"], f"hook {hook['event']}: {hook['command'][:80]}",
                   "loome registers its own hooks (commit gate, delete guard, doc size, session "
                   "rules); port any other as a project extension")
@@ -346,18 +444,24 @@ def _generated(path: Path) -> bool:
         return False
 
 
+def _leaks(values: set[str], blobs: list[bytes]) -> bool:
+    forms = set()
+    for v in values:
+        if len(v) >= 4:
+            forms |= {v.encode(), json.dumps(v)[1:-1].encode(), json.dumps(v, ensure_ascii=False)[1:-1].encode()}
+    return any(f in b for f in forms for b in blobs)
+
+
 def run(source: Path, src_repo: Path, dst_repo: Path, dry_run: bool, as_json: bool, out) -> int:
     try:
         m, files = build(source, src_repo)
     except _SecretInArgs as exc:
         print(f"loome migrate: refused: {exc}", file=out)
         return EXIT_SECRET
-    leaked = [n for n, data in files.items()
-              for v in m.secret_values if len(v) >= 4 and v.encode() in data]
-    if leaked:
-        print(f"loome migrate: refused: a secret value would be written to {', '.join(sorted(set(leaked)))}",
-              file=out)
-        return EXIT_SECRET
+    except (_BadInput, TypeError, AttributeError) as exc:
+        msg = str(exc) if isinstance(exc, _BadInput) else "unexpected structure in a host config file"
+        print(f"loome migrate: {redact(msg)}", file=out)
+        return EXIT_INPUT
     target = dst_repo / LOOME_DIRNAME / CONFIG_NAME
     plan, conflicts = [], []
     for name in ("permissions.json", "connectors.json", "doc-budget.conf"):
@@ -375,17 +479,25 @@ def run(source: Path, src_repo: Path, dst_repo: Path, dry_run: bool, as_json: bo
             plan.append((name, "update" if path.exists() else "create", data))
     for name, action, data in plan:
         m.report["written"].append({"file": f"{LOOME_DIRNAME}/{CONFIG_NAME}/{name}", "action": action})
+    if as_json:
+        text = json.dumps(dict(m.report, conflicts=conflicts, dry_run=dry_run),
+                          indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+    else:
+        buf = io.StringIO()
+        _print(m.report, conflicts, dry_run, buf)
+        text = buf.getvalue()
+    # Backstop: no secret value read from the source may reach a file or the report.
+    if _leaks(m.secret_values, list(files.values()) + [text.encode()]):
+        print("loome migrate: refused: a secret value would reach the output; nothing written",
+              file=out)
+        return EXIT_SECRET
     if not dry_run and not conflicts:
         for name, action, data in plan:
             if action in ("create", "update"):
                 write_atomic(target / name, data)
             elif action == "remove":
                 (target / name).unlink()
-    if as_json:
-        out.write(json.dumps(dict(m.report, conflicts=conflicts, dry_run=dry_run),
-                             indent=2, ensure_ascii=False, sort_keys=True) + "\n")
-    else:
-        _print(m.report, conflicts, dry_run, out)
+    out.write(text)
     return EXIT_CONFLICT if conflicts else EXIT_OK
 
 
@@ -393,6 +505,7 @@ _TITLES = [("written", "Files"), ("project", "Project layer (written)"),
            ("covered", "Already covered (not written)"),
            ("person", "Person layer: add to your env repo if you want them"),
            ("machine", "Machine layer (stays on this machine)"), ("dropped", "Dropped"),
+           ("posture_loss", "WARNING: ask/deny rules not migrated (the project is looser without them)"),
            ("notes", "Notes")]
 
 

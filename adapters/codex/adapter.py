@@ -319,8 +319,8 @@ def trust_record(clone: str) -> dict:
 # --- migrate config: read a repo's existing Codex config ----------------------------
 # Neutral items for install/loome_install/migrate.py; values pass through as read.
 
-_RULE_LINE = re.compile(r'^\s*prefix_rule\(\s*pattern\s*=\s*\[(.*?)\]\s*(?:,\s*decision\s*=\s*"(\w+)")?'
-                        r'[^)]*\)\s*$')
+_RULE_PATTERN = re.compile(r'\bpattern\s*=\s*\[(.*?)\]\s*[,)]')
+_RULE_DECISION_ARG = re.compile(r'\bdecision\s*=\s*"(\w+)"')
 _RULE_DECISION = {"allow": "allow", "prompt": "ask", "forbidden": "deny", None: "allow"}
 _SERVER_KEYS = ("command", "args", "env", "url", "cwd")
 
@@ -334,7 +334,10 @@ def migrate_read(repo: str) -> dict:
             data = tomllib.loads(cfg.read_text(encoding="utf-8"))
         except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
             raise ValueError(f".codex/config.toml: invalid TOML ({exc})") from None
-        for name, s in sorted((data.get("mcp_servers") or {}).items()):
+        servers = data.get("mcp_servers") or {}
+        if not isinstance(servers, dict):
+            raise ValueError(".codex/config.toml: 'mcp_servers' must be a table")
+        for name, s in sorted(servers.items()):
             if not isinstance(s, dict):
                 continue
             decl = {k: s[k] for k in _SERVER_KEYS if k in s}
@@ -362,20 +365,23 @@ def migrate_read(repo: str) -> dict:
         for line in lines:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
-            m = _RULE_LINE.match(line)
+            pat = _RULE_PATTERN.search(line)
+            dec = _RULE_DECISION_ARG.search(line)
+            decision = dec.group(1) if dec else None
             words = None
-            if m:
+            if pat and line.strip().startswith("prefix_rule("):
                 try:
-                    words = json.loads(f"[{m.group(1)}]")
+                    words = json.loads(f"[{pat.group(1)}]")
                 except ValueError:
                     words = None
-            if not (m and isinstance(words, list) and all(isinstance(w, str) for w in words)
-                    and m.group(2) in _RULE_DECISION):
+            # A decision we could not read is never taken as the default (allow).
+            if not (isinstance(words, list) and words and all(isinstance(w, str) for w in words)
+                    and decision in _RULE_DECISION and (dec or "decision" not in line)):
                 out["rules"].append({"kind": "other", "source": rel, "layer": "project",
                                      "decision": "allow", "text": line.strip()})
                 continue
             out["rules"].append({"kind": "command", "words": words, "prefix": True, "source": rel,
-                                 "layer": "project", "decision": _RULE_DECISION[m.group(2)],
+                                 "layer": "project", "decision": _RULE_DECISION[decision],
                                  "text": line.strip()})
     hooks = base / "hooks.json"
     if hooks.is_file():

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 from pathlib import Path
 
@@ -211,8 +212,13 @@ def migrate_read(repo: str) -> dict:
             continue
         data = _read_json(path)
         perms = data.get("permissions") or {}
+        if not isinstance(perms, dict):
+            raise ValueError(f"{rel}: 'permissions' must be an object")
         for decision in ("allow", "ask", "deny"):
-            for rule in perms.get(decision) or []:
+            rules = perms.get(decision) or []
+            if not isinstance(rules, list):
+                raise ValueError(f"{rel}: permissions.{decision} must be a list")
+            for rule in rules:
                 if isinstance(rule, str):
                     out["rules"].append(dict(_parse_rule(rule), source=rel, layer=layer,
                                              decision=decision, text=rule))
@@ -220,11 +226,16 @@ def migrate_read(repo: str) -> dict:
             out["notes"].append({"source": rel, "item": f"permissions.{key}", "layer": "machine",
                                  "why": "permission mode and extra directories belong to the "
                                         "environment profile or the machine"})
-        for event, groups in sorted((data.get("hooks") or {}).items()):
+        hooks = data.get("hooks") or {}
+        if not isinstance(hooks, dict):
+            raise ValueError(f"{rel}: 'hooks' must be an object")
+        for event, groups in sorted(hooks.items()):
             for group in groups if isinstance(groups, list) else []:
-                for hook in (group or {}).get("hooks") or []:
+                for hook in (group.get("hooks") or []) if isinstance(group, dict) else []:
                     if isinstance(hook, dict) and isinstance(hook.get("command"), str):
-                        out["hooks"].append({"source": rel, "event": event, "command": hook["command"]})
+                        # Paths relative to the repo: Claude's project-dir variable dropped.
+                        command = re.sub(r'"?\$\{?CLAUDE_PROJECT_DIR\}?/', '"', hook["command"])
+                        out["hooks"].append({"source": rel, "event": event, "command": command})
         for key in sorted(set(data) - {"permissions", "hooks", "$schema"}):
             machine = key in _MACHINE_KEYS or layer == "local"
             out["notes"].append({"source": rel, "item": key,
@@ -233,7 +244,10 @@ def migrate_read(repo: str) -> dict:
                                  else "no loome form for this host setting"})
     mcp = base / ".mcp.json"
     if mcp.is_file():
-        for name, s in sorted((_read_json(mcp).get("mcpServers") or {}).items()):
+        servers = _read_json(mcp).get("mcpServers") or {}
+        if not isinstance(servers, dict):
+            raise ValueError(".mcp.json: 'mcpServers' must be an object")
+        for name, s in sorted(servers.items()):
             if not isinstance(s, dict):
                 continue
             decl = {k: s[k] for k in ("command", "args", "env", "url", "headers", "cwd") if k in s}
