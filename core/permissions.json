@@ -18,8 +18,9 @@
       ["git", "push"],
       ["git", "reset", "--hard"],
       ["git", "checkout", "--"], ["git", "checkout", "."], ["git", "checkout", "-f"],
-      ["git", "switch", "--discard-changes"], ["git", "switch", "-f"],
-      ["git", "branch", "-D"], ["git", "worktree", "remove"],
+      ["git", "checkout", "-B"],
+      ["git", "switch", "--discard-changes"], ["git", "switch", "-f"], ["git", "switch", "-C"],
+      ["git", "branch", "-D"], ["git", "branch", "--delete"], ["git", "worktree", "remove"],
       ["rm", "-rf"], ["rm", "-fr"]
     ],
     "deny": [

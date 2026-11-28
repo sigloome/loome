@@ -158,6 +158,29 @@ class LayerTests(PermissionTestCase):
         self.ok(self.install_user())
         self.assertNotIn("Bash(make test:*)", self.claude_permissions()["allow"])
 
+    def test_another_clone_cleans_up_committed_repo_rules(self):
+        cfg = self.write_json(self.repo / ".loome/config/permissions.json",
+                              {"commands": {"allow": [["make", "test"]]}})
+        self.ok(self.install_repo())
+        self.assertIn("Bash(make test:*)", self.claude_permissions(self.repo)["allow"])
+        self.git("add", "-A")
+        self.git("commit", "-qm", "install loome")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(other)], check=True, env=self.env)
+        self.write_json(other / cfg.relative_to(self.repo), {})
+        self.ok(self.loome("install", "--repo", str(other)))
+        self.assertNotIn("Bash(make test:*)", self.claude_permissions(other)["allow"])
+        self.ok(self.loome("uninstall", "--repo", str(other)))
+        self.assertFalse((other / ".claude/settings.json").exists())
+
+    def test_a_lost_record_does_not_make_rules_permanent(self):
+        self.ok(self.install_user())
+        (self.home / ".loome/permission-rules.json").unlink()
+        self.ok(self.install_user())
+        self.assertEqual(self.claude_permissions()["allow"].count("Bash(git status:*)"), 1)
+        self.ok(self.loome("uninstall", "--user"))
+        self.assertFalse((self.home / ".claude/settings.json").exists())
+
     def test_broken_policy_does_not_block_uninstall(self):
         self.ok(self.install_user())
         self.write_json(self.home / ".loome/config/permissions.json",

@@ -41,8 +41,11 @@ Some declarations expand into those records instead of naming one directly:
                   file) or the lines of one managed-file (any other file).
                   Rules are short strings users often write themselves, so
                   these items are recognised by the install's record of the
-                  rules it wrote (local/permission-rules.json), never by
-                  value: a user's identical rule is left alone
+                  rules it wrote (permission-rules.json next to the ledger,
+                  so a repo install commits it with its host files), not by
+                  value: a user's identical rule is left alone. Only when the
+                  record is missing from an existing install are rules that
+                  match the current policy taken back as loome's
 
 Install removes the pointers it finds that are no longer desired and writes
 the missing ones; uninstall removes every pointer it finds.
@@ -353,9 +356,10 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
             out.extend(_mcp_records(tree, spec, scope))
         elif kind == "permissions-host":
             owned = _owned(scope) | {_rule_id(r) for r in _legacy_records(spec, scope)}
+            adopt = _record_lost(scope)
             for rec in permission_records(tree, spec, scope):
-                if rec["kind"] == "json-list-item" and _rule_id(rec) not in owned and \
-                        _on_disk(scope, rec):
+                if rec["kind"] == "json-list-item" and not adopt and _rule_id(rec) not in owned \
+                        and _on_disk(scope, rec):
                     continue  # the user's own identical rule: already in effect, stays theirs
                 out.append(rec)
         elif kind == "hook-trust":
@@ -613,7 +617,7 @@ def permission_records(tree: Path, spec: dict, scope: Scope, policy: dict | None
     return out
 
 
-PERMISSION_RECORD = "permission-rules.json"  # in the install's local/
+PERMISSION_RECORD = "permission-rules.json"  # in the install root, next to the ledger
 
 
 def _rule_id(rec: dict) -> str:
@@ -623,7 +627,7 @@ def _rule_id(rec: dict) -> str:
 def _owned(scope: Scope) -> set:
     """The permission rules this install wrote into host files (by _rule_id)."""
     try:
-        data = json.loads((scope.local / PERMISSION_RECORD).read_text(encoding="utf-8"))
+        data = json.loads((scope.root / PERMISSION_RECORD).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return set()
     rules = data.get("rules") if isinstance(data, dict) else None
@@ -633,14 +637,13 @@ def _owned(scope: Scope) -> set:
 def _set_owned(scope: Scope, rec: dict, owned: bool) -> None:
     rules = _owned(scope)
     rules.add(_rule_id(rec)) if owned else rules.discard(_rule_id(rec))
-    path = scope.local / PERMISSION_RECORD
+    path = scope.root / PERMISSION_RECORD
     if not rules:
         if path.is_file():
             path.unlink()
         return
     if not scope.root.is_dir():
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(path, dump_json({"rules": [json.loads(r) for r in sorted(rules)]}))
 
 
@@ -663,7 +666,20 @@ def _permission_found(spec: dict, scope: Scope) -> list[dict]:
         if f == file and _on_disk(scope, rec):
             out.append(rec)
     out += [r for r in _legacy_records(spec, scope) if _on_disk(scope, r)]
+    if _record_lost(scope) and spec.get("tree"):
+        try:
+            out += [r for r in permission_records(Path(spec["tree"]), spec, scope)
+                    if r["kind"] == "json-list-item" and _on_disk(scope, r)]
+        except LoomeError:
+            pass  # a broken policy must not block uninstall
     return out
+
+
+def _record_lost(scope: Scope) -> bool:
+    """The install exists but its record of written rules does not (deleted, or an
+    install from before the record). Rules matching the current policy are then
+    taken back as loome's: they would otherwise stay forever."""
+    return scope.ledger.is_file() and not (scope.root / PERMISSION_RECORD).is_file()
 
 
 def _legacy_records(spec: dict, scope: Scope) -> list[dict]:
