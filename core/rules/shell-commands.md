@@ -1,6 +1,6 @@
 # Shell commands, permission prompts, deleting files and temp folders
 
-Sources: workspace root `AGENTS.md` (the rules on calls that trigger permission prompts, writing commands, and deleting files; 2026-11-28) and `modules/agent-tooling/docs/temp-folders.md` (2026-11-26).
+Sources: workspace root `AGENTS.md` (the rules on calls that trigger permission prompts, writing commands, and deleting files; 2026-11-28), `modules/agent-tooling/README.md` (avoiding prompts for temporary work, user decision 2026-11-25) and `modules/agent-tooling/docs/temp-folders.md` (2026-11-26).
 
 ## Calls that trigger a permission prompt
 

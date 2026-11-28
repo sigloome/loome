@@ -33,3 +33,6 @@ Behaviour:
 - Removing the block also drops the blank line before it; a file left empty is deleted.
 - A symlinked rules file, or one with an unmatched marker, is a conflict: install changes nothing there.
 - Retention: in a repo the block is a `strip` side effect (present while working, never committed; `docs/decisions.md` 2026-11-28 retention modes). The clean filter that enforces this belongs to restore and is not written by install yet.
+- Line endings are kept: a CRLF file gets a CRLF block. A file that is not UTF-8 is never read while the block is off; with it on, install reports a conflict and leaves the file alone.
+- Several copies of the block are reported by doctor and merged into one; a stale block next to a current one is removed alone.
+- Known limits: a user install writes `$CODEX_HOME/AGENTS.md` for the `CODEX_HOME` set at install time, so after changing it, reinstall or uninstall under the old value (as for every Codex pointer). Uninstall adds back a final newline the file lacked, and deletes a file that held nothing but whitespace before the block was added.

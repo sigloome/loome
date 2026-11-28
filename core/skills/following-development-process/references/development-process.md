@@ -21,7 +21,7 @@ Default order: **view and pick the requirement → map the repositories involved
 
 Once a branch is complete and verified (tests pass, independent-review must-fix items cleared), it is merged automatically with no per-time asking:
 
-- A repository whose main branch you control (such as the harness repo itself) is merged straight into main.
+- A repository whose main branch you control (such as the project's coordination repo and the harness repo itself; the project rules, `paths.project_rules`, may list them) is merged straight into main.
 - A repository whose main is controlled by others and needs MR and permission approval is merged by default into the personal main branch `<username>/master` (the username is derived as `paths.project_rules` defines), where it is integrated and tested together; actually entering the repository main still goes through the human confirmation and MR flow below. How the personal main branch is kept in sync with upstream main: see the provenance design, if the project has one.
 - Pushing is still judged by `<loome>/core/rules/asking-the-user.md`; merging is not pushing.
 

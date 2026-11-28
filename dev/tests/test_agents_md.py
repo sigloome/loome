@@ -164,6 +164,60 @@ class AgentsMdTests(LoomeTestCase):
         self.ok(self.install_repo())  # config/ was kept, so the block comes back
         self.assertEqual((self.repo / "AGENTS.md").read_bytes(), before)
 
+    def test_stale_block_next_to_current_one(self):
+        self.ok(self.install_repo())
+        self.enable(self.repo / ".loome")
+        path = self.repo / "AGENTS.md"
+        path.write_text("# R\n\n<!-- loome -->\nold\n<!-- /loome -->\n\n" + REPO_BLOCK)
+        self.ok(self.install_repo())
+        self.assertEqual(path.read_text(), "# R\n\n" + REPO_BLOCK)
+        before = path.read_bytes()
+        self.ok(self.install_repo())
+        self.assertEqual(path.read_bytes(), before)
+        self.ok(self.loome("doctor", cwd=self.repo))
+
+    def test_duplicate_blocks_are_reported_and_merged(self):
+        self.ok(self.install_repo())
+        self.enable(self.repo / ".loome")
+        path = self.repo / "AGENTS.md"
+        path.write_text(REPO_BLOCK + "\nx\n\n" + REPO_BLOCK)
+        d = self.loome("doctor", cwd=self.repo)
+        self.assertEqual(d.returncode, 1, d.stdout)
+        self.ok(self.install_repo())
+        self.assertEqual(path.read_text(), "\nx\n\n" + REPO_BLOCK)
+
+    def test_crlf_file_keeps_its_line_endings(self):
+        path = self.repo / "AGENTS.md"
+        path.write_bytes(b"# R\r\nline\r\n")
+        self.ok(self.install_repo())
+        self.enable(self.repo / ".loome")
+        self.ok(self.install_repo())
+        data = path.read_bytes()
+        self.assertEqual(data, b"# R\r\nline\r\n\r\n" + REPO_BLOCK.replace("\n", "\r\n").encode())
+        self.assertIn("0 change(s)", self.ok(self.install_repo()).stdout)
+        self.ok(self.loome("doctor", cwd=self.repo))
+        self.ok(self.loome("uninstall", "--repo", str(self.repo)))
+        self.assertEqual(path.read_bytes(), b"# R\r\nline\r\n")
+
+    def test_non_utf8_rules_file(self):
+        (self.home / ".claude").mkdir()
+        gbk = b"# \xc4\xe3\xba\xc3\n"
+        (self.home / ".claude/CLAUDE.md").write_bytes(gbk)
+        self.ok(self.install_user())  # off: the file is never read
+        self.enable(self.home / ".loome")
+        r = self.install_user()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("is not UTF-8", r.stdout + r.stderr)
+        self.assertEqual((self.home / ".claude/CLAUDE.md").read_bytes(), gbk)
+
+    def test_inline_marker_mention_is_not_a_conflict(self):
+        path = self.repo / "AGENTS.md"
+        path.write_text("Markers are `<!-- loome -->` and `<!-- /loome -->`.\n")
+        self.ok(self.install_repo())
+        self.enable(self.repo / ".loome")
+        self.ok(self.install_repo())
+        self.assertTrue(path.read_text().endswith(REPO_BLOCK))
+
     def test_bad_config_value_stops(self):
         self.ok(self.install_repo())
         (self.repo / ".loome/config/loome.json").write_text('{"schema": 1, "agents_md": "yes"}\n')

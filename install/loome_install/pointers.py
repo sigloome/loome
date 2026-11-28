@@ -71,7 +71,8 @@ COMMON_EVENTS = ("session_start", "pre_tool_use", "post_tool_use",
 # to use loome plus a link to the router, between these markers.
 BLOCK_BEGIN = "<!-- loome -->"
 BLOCK_END = "<!-- /loome -->"
-BLOCK_RE = re.compile(r"^<!-- loome -->\n.*?^<!-- /loome -->(?:\n|\Z)", re.M | re.S)
+BLOCK_RE = re.compile(r"^<!-- loome -->\r?\n.*?^<!-- /loome -->(?:\r?\n|\Z)", re.M | re.S)
+MARKER_RE = re.compile(r"^<!-- /?loome -->", re.M)
 BLOCK_TEXT = ("This environment uses loome. Before starting a task, read `{router}` and follow "
               "it: it holds the always-on rules and says which skill to use for what.")
 ROUTER = "{loome}/core/router.md"
@@ -509,8 +510,13 @@ def _agents_md_record(spec: dict, scope: Scope) -> dict | None:
     if spec.get("only_if_exists") and (path.is_symlink() or not path.is_file()):
         return None
     skip = spec.get("skip_if_contains")
-    if skip and path.is_file() and skip in path.read_text(encoding="utf-8"):
-        return None
+    if skip and path.is_file():
+        try:
+            if skip in _read_rules(path):
+                return None
+        except UnicodeDecodeError:
+            pass  # blocker() reports it
+
     return {"kind": "agents-md", "file": file, "content": block_content(scope)}
 
 
@@ -634,11 +640,17 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
 
     for file in sorted({host_file(s, scope) for s in specs if s.get("kind") == "agents-md"}):
         path = scope.host / file
-        if path.is_file() and not path.is_symlink():
-            for m in BLOCK_RE.finditer(path.read_text(encoding="utf-8")):
-                block = m.group(0)
-                add({"kind": "agents-md", "file": file,
-                     "content": block if block.endswith("\n") else block + "\n"})
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            blocks = [_normal_block(m.group(0)) for m in BLOCK_RE.finditer(_read_rules(path))]
+        except UnicodeDecodeError:
+            continue  # not UTF-8: loome never wrote a block there
+        for block in dict.fromkeys(blocks):
+            rec = {"kind": "agents-md", "file": file, "content": block}
+            if blocks.count(block) > 1:
+                rec["copies"] = blocks.count(block)  # never desired, so reported and rewritten
+            add(rec)
 
     if scope.kind == "repo" and _has_ignore_block(scope.host / ".gitignore"):
         add({"kind": "gitignore-line", "file": ".gitignore", "line": LOCAL_IGNORE_LINE})
@@ -725,9 +737,12 @@ def blocker(scope: Scope, rec: dict, freed: set) -> str | None:
             return f"{rec['file']}: is a symlink; loome does not write through it"
         if path.exists() and not path.is_file():
             return f"{rec['file']}: exists and is not a regular file"
-        if path.is_file() and ("agents-md", rec["file"]) not in freed:
-            text = path.read_text(encoding="utf-8")
-            if BLOCK_BEGIN in text or BLOCK_END in text:
+        if path.is_file():
+            try:
+                text = _read_rules(path)
+            except UnicodeDecodeError:
+                return f"{rec['file']}: is not UTF-8; loome does not edit it"
+            if MARKER_RE.search(BLOCK_RE.sub("", text)):
                 return f"{rec['file']}: has an unmatched {BLOCK_BEGIN} or {BLOCK_END} marker"
         return None
     if kind == "git-config":
@@ -768,12 +783,13 @@ def apply(scope: Scope, rec: dict) -> None:
         write_atomic(host / rec["file"], rec["content"].encode("utf-8"))
     elif kind == "agents-md":
         file = host / rec["file"]
-        text = file.read_text(encoding="utf-8") if file.exists() else ""
+        text = _read_rules(file) if file.exists() else ""
+        eol = "\r\n" if "\r\n" in text else "\n"
         if text and not text.endswith("\n"):
-            text += "\n"
+            text += eol
         if text:
-            text += "\n"
-        write_atomic(file, (text + rec["content"]).encode("utf-8"))
+            text += eol
+        write_atomic(file, (text + rec["content"].replace("\n", eol)).encode("utf-8"))
     elif kind == "gitignore-line":
         file = host / rec["file"]
         text = file.read_text(encoding="utf-8") if file.exists() else ""
@@ -824,7 +840,7 @@ def remove(scope: Scope, rec: dict) -> None:
     elif kind == "agents-md":
         file = host / rec["file"]
         if file.is_file() and not file.is_symlink():
-            text = _strip_blocks(file.read_text(encoding="utf-8"))
+            text = _strip_blocks(_read_rules(file), rec["content"])
             if text.strip():
                 write_atomic(file, text.encode("utf-8"))
             else:
@@ -867,13 +883,30 @@ def describe(rec: dict) -> str:
     return kind
 
 
-def _strip_blocks(text: str) -> str:
-    """Text without loome blocks, also dropping the blank line apply() put before each."""
+def _read_rules(path: Path) -> str:
+    """A rules file's text with its line endings kept (CRLF stays CRLF)."""
+    with open(path, encoding="utf-8", newline="") as fh:
+        return fh.read()
+
+
+def _normal_block(block: str) -> str:
+    block = block.replace("\r\n", "\n")
+    return block if block.endswith("\n") else block + "\n"
+
+
+def _strip_blocks(text: str, content: str) -> str:
+    """Text without the blocks equal to content, also dropping the blank line
+    apply() put before each. Other blocks (a current one next to a stale one)
+    stay where they are."""
     out, pos = [], 0
     for m in BLOCK_RE.finditer(text):
+        if _normal_block(m.group(0)) != content:
+            continue
         before = text[pos:m.start()]
-        if before.endswith("\n\n"):
-            before = before[:-1]
+        for eol in ("\r\n", "\n"):
+            if before.endswith(eol + eol):
+                before = before[:-len(eol)]
+                break
         out.append(before)
         pos = m.end()
     out.append(text[pos:])

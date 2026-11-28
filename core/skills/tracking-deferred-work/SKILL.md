@@ -18,7 +18,7 @@ Terms used below:
 ## File location
 
 1. Read `paths.deferred_work` in `.loome/config/project.json` of the project repo (relative to the repo root unless absolute) and use the declared location.
-2. When it is not declared, default to `<state-root>/todo.md`, provided the location is not committable (it is under `<state-root>`, or `git check-ignore -q <path>` succeeds); otherwise ask the user where to put it first, and do not create a committable file on your own.
+2. When it is not declared, default to `<state-root>/todo.md`, provided the location is not committable (outside any git repo, or `git check-ignore -q <path>` succeeds when it is inside one); otherwise ask the user where to put it first, and do not create a committable file on your own.
 3. When the content is useful to the team and needs to be assigned, suggest using the task platform instead; the user decides.
 
 For the placement principle see `<loome>/core/rules/artifact-placement.md`: deferred work is an artifact that is "inside the project, local to this machine only, and must persist across sessions"; this skill's directory holds no data.

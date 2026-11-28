@@ -30,7 +30,7 @@ In bypass mode, a Bash prompt has only two sources: the user's ask rules, and th
 1. **Run the script.** The result directory defaults to `paths.permission_audit` in the project config, else `<state-root>/permission-audit/<date>/`; the environment variable `PERMISSION_AUDIT_DIR` overrides it:
 
    ```bash
-   python3 "${CLAUDE_SKILL_DIR}/scripts/audit.py" <result directory> --days 14
+   python3 "${CLAUDE_SKILL_DIR:-<this skill's directory>}/scripts/audit.py" <result directory> --days 14
    ```
 
    The script classifies "path outside the project" against a project root, which defaults to the git top-level of the current directory (else the current directory); pass `--project-root <path>` to change it. It writes `permissions.json`, `nudges.json` and a terminal summary (by day, tool, mechanism, decision, risk, kind); the saved commands are all redacted. When the match rate is below 90%, find out why before drawing conclusions.
