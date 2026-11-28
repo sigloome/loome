@@ -389,9 +389,14 @@ class GateTests(DeliveryTestCase):
             {"name": "A", "result": "repro green in TR-1a2b3c4d, 2 ms"}, {"name": "B"}])
         f = self.evidence("planned", plan, kind="bug")
         self.assertIn("benchmark result", self.fails("gate", "check", "--evidence", str(f))["message"])
+        for empty in ([], {}, False, ""):
+            plan["fix_decision"] = self.passed(choice="A", candidates=[
+                {"name": "A", "result": "repro green"}, {"name": "B", "result": empty}])
+            f = self.evidence("planned", plan, kind="bug")
+            self.assertIn("benchmark result", self.fails("gate", "check", "--evidence", str(f))["message"])
         plan["fix_decision"] = self.passed(choice="A", candidates=[
             {"name": "A", "result": "repro green in TR-1a2b3c4d, 2 ms"},
-            {"name": "B", "result": "repro green, 3 related tests fail"}])
+            {"name": "B", "result": 0}])
         f = self.evidence("planned", plan, kind="bug")
         self.ok("gate", "check", "--evidence", str(f))
         plan["fix_decision"] = self.passed(choice="A", skip_reason="one obvious fix: off-by-one")
