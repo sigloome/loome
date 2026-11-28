@@ -176,7 +176,8 @@ _PERSON_RANK = {False: 0, "owner": 1, True: 2}  # how much of the person layer a
 def _only_tightens(prof: dict, extra: dict, own: Path) -> None:
     """Outside `local` the person's profile may only tighten (docs/decisions.md 2026-11-28:
     only an environment profile loosens the posture, and only `local`; other layers tighten)."""
-    why = []
+    why = [k for k in ("permissions", "posture", "connectors", "extensions")
+           if k in extra and not isinstance(extra[k], dict)]  # null would drop the base's key
     rules = extra.get("permissions")
     if isinstance(rules, dict):
         why += [f"{s}.allow" for s in permissions.SECTIONS
@@ -184,13 +185,14 @@ def _only_tightens(prof: dict, extra: dict, own: Path) -> None:
     if "extensions" in extra:
         base = (prof.get("extensions") or {}).get("person", True)
         new = extra["extensions"].get("person", True) if isinstance(extra["extensions"], dict) else None
-        if new not in _PERSON_RANK or not isinstance(new, (bool, str)) \
+        if not isinstance(new, (bool, str)) or new not in _PERSON_RANK \
                 or _PERSON_RANK[new] > _PERSON_RANK.get(base, 2):
             why.append("extensions.person")
-    if "connectors" in extra:
-        conn = extra["connectors"] if isinstance(extra["connectors"], dict) else {}
-        base = prof.get("connectors") or {}
-        why += [f"connectors.{k}" for k, v in conn.items() if v is not False and base.get(k, True) is False]
+    if isinstance(extra.get("connectors"), dict):
+        # The person's key replaces the base's, and a missing flag means on: check every base flag.
+        conn, base = extra["connectors"], prof.get("connectors") or {}
+        why += [f"connectors.{k}" for k, v in base.items()
+                if v is False and conn.get(k, True) is not False]
     base_on = prof.get("enabled")
     if "enabled" in extra and base_on is not None and (
             extra["enabled"] is None or not set(extra["enabled"] or []) <= set(base_on)):

@@ -494,7 +494,14 @@ def migrate_read_user(ctx: dict) -> dict:
         wsw = data.get("sandbox_workspace_write") or {}
         if not isinstance(wsw, dict):
             raise ValueError(f"{src}: 'sandbox_workspace_write' must be a table")
-        if isinstance(wsw.get("network_access"), bool):
+        if isinstance(wsw.get("network_access"), bool) and "sandbox_mode" in data \
+                and posture.get("sandbox") is None:
+            # The sandbox value was dropped (read-only): its network switch had no effect there,
+            # and stored alone it would open the network under workspace-write.
+            out["notes"].append({"source": src, "item": "sandbox_workspace_write.network_access",
+                                 "layer": "dropped", "why": "belongs to a sandbox mode loome "
+                                                           "does not store"})
+        elif isinstance(wsw.get("network_access"), bool):
             posture["network"] = wsw["network_access"]
         for key in sorted(set(wsw) - {"network_access"}):
             out["notes"].append({"source": src, "item": f"sandbox_workspace_write.{key}",

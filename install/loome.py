@@ -212,7 +212,14 @@ def main(argv: list[str] | None = None) -> int:
             return stub_mcp.serve(args.name, args.fixture, args.log)
         if args.command == "retention":
             root = repo_root(args.repo)
-            override = restore.retention_override(SOURCE_ROOT, user_scope())
+            try:
+                override = restore.retention_override(SOURCE_ROOT, user_scope())
+            except LoomeError as exc:
+                if args.action == "check" and args.staged:
+                    # The hook line: a check that cannot run allows the commit (doctor reports it).
+                    print(f"NOTE    retention check not run: {exc}", file=sys.stderr)
+                    return 0
+                raise
             modes = retention.project_modes(root, override)
             host_files = restore.clone_host_files(SOURCE_ROOT, user_scope(), root)
             if args.action == "apply":

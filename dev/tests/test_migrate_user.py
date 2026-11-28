@@ -95,7 +95,8 @@ class MigrateUserTests(LoomeTestCase):
 
     def test_lossy_codex_values_are_dropped_not_loosened(self):
         self.write(self.home / ".claude/settings.json", {"permissions": {"allow": []}})
-        self.write(self.codex / "config.toml", 'approval_policy = "untrusted"\nsandbox_mode = "read-only"\n')
+        self.write(self.codex / "config.toml", 'approval_policy = "untrusted"\nsandbox_mode = "read-only"\n'
+                   '[sandbox_workspace_write]\nnetwork_access = true\n')
         proc = self.ok(self.migrate())
         self.assertNotIn("posture", json.loads((self.person / "environments/local.json").read_text()))
         self.assertIn("untrusted", proc.stdout)

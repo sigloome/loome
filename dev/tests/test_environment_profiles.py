@@ -157,7 +157,9 @@ class PermissionLayerTests(ProfileTestCase):
     def test_outside_local_the_person_layer_only_tightens(self):
         for bad in ({"extensions": {"person": True}},
                     {"permissions": {"commands": {"allow": [["curl"]]}}},
-                    {"connectors": {"project": True, "person": True}}):
+                    {"connectors": {"project": True, "person": True}},
+                    {"connectors": {"project": True}}, {"connectors": {}}, {"connectors": None},
+                    {"permissions": None}, {"extensions": {"person": []}}):
             self.profile("bot", bad)
             before = self.snapshot(self.home)
             proc = self.restore("bot")
