@@ -111,7 +111,7 @@ A run passes only with exit code 0 and at least one non-skipped test. A run whos
 - the item's test files;
 - each acceptance criterion and whether a test names it;
 - the runs, and red-then-green for bugs;
-- `missing` and `done`. `done` means TD-1, TD-2 (found by scanning), TD-5 and TD-6 hold mechanically: every criterion has a named test, and the latest item or full run passed on a clean HEAD. For bugs, a red run was followed by a green one. Without `--repo` the tests aren't scanned, so `done` stays false. TD-3, TD-4's cause of failure, TD-7 and the rest are for the agent and the reviewer to judge.
+- `missing` and `done`. `done` means TD-1, TD-2 (found by scanning), TD-5 and TD-6 hold mechanically: every criterion has a named test, and the latest item or full run passed on a clean, named commit that is HEAD (a `test record` without `--commit` can't make an item done). For bugs, a red run was followed by a green one. Without `--repo` the tests aren't scanned, so `done` stays false. TD-3, TD-4's cause of failure, TD-7 and the rest are for the agent and the reviewer to judge.
 
 ## Project config
 

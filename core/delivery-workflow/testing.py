@@ -438,6 +438,8 @@ def status(conf, db, ref: str, repo: str | None = None, root: Path | None = None
         last = green[-1]
         if not met(last["data"]):
             out["missing"].append(f"latest run {last['alias']} did not pass ({last['data'].get('outcome')})")
+        if not last["data"].get("commit"):
+            out["missing"].append(f"latest run {last['alias']} names no commit; record it with --commit")
         if last["data"].get("dirty"):
             out["missing"].append(f"latest run {last['alias']} was on uncommitted changes; rerun after committing")
         if repo and last["data"].get("repo") == repo and last["data"].get("commit"):

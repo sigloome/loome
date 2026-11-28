@@ -263,10 +263,13 @@ class RunAndStatusTests(TestsTestCase):
         rec = self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "e2e on staging",
                         "--outcome", "passed", "--total", "12", "--env", "test v1.2", "--trigger", "release")
         self.assertEqual(rec["counts"], {"total": 12})
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "by hand", "--outcome", "passed",
+                  "--total", "1")
+        self.assertIn("names no commit", " ".join(self.tcli("status", it["alias"])["missing"]))
         uncounted = self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "by hand",
                               "--outcome", "passed")
         self.assertEqual(uncounted["outcome"], "no_tests")
-        self.assertEqual(len(self.tcli("status", it["alias"])["runs"]), 3)
+        self.assertEqual(len(self.tcli("status", it["alias"])["runs"]), 4)
         self.fails("test", "record", "--repo", "app", "--for", it["alias"], "--command", "x",
                    "--outcome", "maybe", code=2)
 
