@@ -193,8 +193,14 @@ class SessionRulesTests(ProjectRulesTestCase):
         self.assertTrue(session_rules.fits(alone))
         person = self.tmp / "bob-env"
         (person / "rules").mkdir(parents=True)
-        (person / "rules/long.md").write_text("Always do the thing. " * 600)
+        for n in range(3):  # each under the per-rule limit, together too long
+            (person / f"rules/r{n}.md").write_text(f"Rule {n}: always do the thing. " * 100)
         self.ok(self.loome("restore", "--env", "local", "--person", str(person)))
+        self.rules.unlink()
+        text = self.session_context(self.dst)
+        self.assertIn("Personal rules: the user's own rules are too long", text)
+        self.assertIn(str(self.home / ".loome/user/rules/r0.md"), text)
+        self.assertTrue(session_rules.fits(text))
         for body in ("- 新增文件时同步更新目录索引。\n" * 300, "- keep the index current\n" * 2000,
                      "- 新增文件时同步更新目录索引。\n" * 5):
             self.rules.write_text(body)

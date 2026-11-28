@@ -284,15 +284,23 @@ def hook_specs(scope: Scope) -> list[dict]:
     return out
 
 
-def rules_text(root: Path, cwd: str | None) -> str | None:
-    """Personal rules for the session context, minus those the project denies."""
+def rule_files(root: Path, cwd: str | None) -> list[tuple[str, Path]]:
+    """(name, path) of the personal rules in force at cwd: active, not denied there."""
     exts = active(Scope("user", root.parent, root))
     deny = project_deny(git_toplevel(cwd)) if cwd else []
-    parts, used = [], 0
+    out = []
     for name, e in sorted(exts.items()):
         kind = e.get("of", "skill") if e["kind"] == "external" else e["kind"]
-        if kind != "rule" or denied(name, e, deny):
-            continue
+        if kind == "rule" and not denied(name, e, deny):
+            out.append((name, e["path"]))
+    return out
+
+
+def rules_text(root: Path, cwd: str | None) -> str | None:
+    """Personal rules for the session context, minus those the project denies."""
+    parts, used = [], 0
+    for name, path in rule_files(root, cwd):
+        e = {"path": path}
         try:
             body = e["path"].read_text(encoding="utf-8").strip()
         except OSError:

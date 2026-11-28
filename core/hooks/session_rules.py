@@ -18,6 +18,12 @@ follow as "Project rules". The user's own rule extensions (in the user
 install's person layer, minus those the project at cwd denies) follow as
 "Personal rules"; see install/loome_install/extensions.py.
 
+The whole output has a budget (BUDGET characters, TOKEN_BUDGET estimated
+tokens), because the hosts show the model only a preview of longer hook
+context. loome's rules go in whole; project and personal rules that don't fit
+become a pointer to their files, and a pointer that still doesn't fit is left
+out.
+
 Never blocks: when the router or its section is missing, it exits 0 silently.
 """
 
@@ -45,9 +51,9 @@ TOKEN_BUDGET = 2300
 
 
 def estimated_tokens(text: str) -> int:
-    """High estimate: about 3.5 ASCII characters per token, one token per other character."""
+    """High estimate: 3 ASCII characters per token (paths and Markdown are dense), one per other character."""
     ascii_chars = sum(1 for c in text if ord(c) < 128)
-    return int(ascii_chars / 3.5) + (len(text) - ascii_chars) + 1
+    return ascii_chars // 3 + (len(text) - ascii_chars) + 1
 
 
 def fits(text: str) -> bool:
@@ -134,9 +140,23 @@ def project_pointer(cwd: str | None) -> str:
             f"its rules apply together with loome's.\n")
 
 
-PERSONAL_POINTER = ("Personal rules: the user's own loome rule extensions are on but too long to "
-                    "include here. List them with `python3 ~/.loome/install/loome.py ext list` "
-                    "and read each rule file before you start.\n")
+def personal_pointer(cwd: str | None) -> str | None:
+    """The personal rules in force at cwd, as files to read (denied ones left out)."""
+    user_root = Path(os.path.expanduser("~")) / ".loome"
+    try:
+        sys.path.insert(0, str(user_root / "install"))
+        from loome_install import extensions  # noqa: PLC0415
+        files = [p.as_posix() for _, p in extensions.rule_files(user_root, cwd or os.getcwd())]
+    except Exception:  # noqa: BLE001 - a broken person layer must not block sessions
+        return None
+    finally:
+        sys.path.pop(0)
+    if not files:
+        return None
+    shown = ", ".join(files[:8]) + (f" and {len(files) - 8} more in {user_root}/user/rules/"
+                                    if len(files) > 8 else "")
+    return (f"Personal rules: the user's own rules are too long to include here. Read {shown} "
+            f"before you start; they apply here.\n")
 
 
 def repo_install_elsewhere(cwd: str | None, core: Path = CORE) -> bool:
@@ -169,15 +189,17 @@ def personal_rules(cwd: str | None) -> str | None:
 
 
 def combined(rules: str | None, project: str | None, personal: str | None,
-             project_ptr) -> str | None:
+             project_ptr, personal_ptr) -> str | None:
     """loome's rules whole, then project and personal rules in full if they fit
     (fits()), else as pointers (project rules keep priority over personal ones)."""
     text = rules or ""
-    for part, pointer in ((project, project_ptr), (personal, lambda: PERSONAL_POINTER)):
+    for part, pointer in ((project, project_ptr), (personal, personal_ptr)):
         if not part:
             continue
         if not fits(f"{text}\n{part}"):
             part = pointer()
+            if not part or not fits(f"{text}\n{part}"):
+                continue  # not even the pointer fits: loome's rules keep the room
         text = f"{text}\n{part}" if text else part
     return text or None
 
@@ -193,7 +215,7 @@ def main() -> int:
     if repo_install_elsewhere(cwd):
         return 0
     text = combined(rules_text(), project_rules(cwd), personal_rules(cwd),
-                    lambda: project_pointer(cwd))
+                    lambda: project_pointer(cwd), lambda: personal_pointer(cwd))
     if not text:
         return 0
     event = payload.get("hook_event_name")
