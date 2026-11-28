@@ -5,7 +5,7 @@ scopes cover a changed path. It then flags what can be found mechanically:
 
 - a linked decision that has been superseded (the iteration follows a replaced rule);
 - a revised decision (read the reviser before applying the old text);
-- a linked decision that is not `decided` (proposed or rejected);
+- a decision that is not `decided` (proposed or rejected);
 - two decisions in force that answer the same question differently, or that a
   `conflicts_with` link names.
 
@@ -83,15 +83,20 @@ def check(db, iteration: str, paths: list[str] | None = None) -> dict:
         if q:
             by_question.setdefault(q, []).append(rec)
     for recs in by_question.values():
+        # A decision with no answer text can't be compared, so it is left out here.
+        recs = [r for r in recs if _norm(r["data"].get("decision"))]
         answers = {_norm(r["data"].get("decision")) for r in recs}
-        if len(recs) > 1 and len(answers) > 1:
+        if len(answers) > 1:
             conflicts.append({"kind": "same_question", "decisions": [r["alias"] for r in recs],
                               "question": recs[0]["data"].get("question")})
     ids = {r["id"] for r in in_force}
     alias = {r["id"]: r["alias"] for r in in_force}
+    seen = set()
     for rec in in_force:
         for link in db.get(rec["id"])["links"]["out"]:
-            if link["rel"] == "conflicts_with" and link["dst"] in ids:
+            pair = frozenset((rec["id"], link["dst"]))
+            if link["rel"] == "conflicts_with" and link["dst"] in ids and pair not in seen:
+                seen.add(pair)
                 conflicts.append({"kind": "linked", "decisions": [rec["alias"], alias[link["dst"]]]})
 
     return {

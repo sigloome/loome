@@ -493,7 +493,9 @@ class DecisionRecheckTests(DeliveryTestCase):
         self.ok("data", "link", new["id"], "supersedes", old["id"])
         self.ok("data", "link", reviser["id"], "revises", narrowed["id"])
         self.ok("data", "link", a["id"], "conflicts_with", b["id"])
-        for d in (old, new, narrowed, open_q, same_q, b):
+        self.ok("data", "link", b["id"], "conflicts_with", a["id"])  # both ways: still one conflict
+        blank = self.decision("no answer text", "--status", "decided", "--set", q)
+        for d in (old, new, narrowed, open_q, same_q, b, blank):
             self.ok("data", "link", d["id"], "applies_to", "REQ-9")
 
         out = self.ok("decisions", "REQ-9", "--path", "web:src/cache/a.py")

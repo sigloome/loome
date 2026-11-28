@@ -166,7 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--path", help="<repo>:<path>; records whose scopes match")
     q.add_argument("--repo", help="records that list this repo in `repos` or have a scope in it")
     q.add_argument("--text", action="append",
-                   help="title, body or a decision's question, recommendation, decision or "
+                   help="title, body, summary or a decision's question, recommendation, decision or "
                         "user_words contains this text (repeatable: records matching any)")
     q.add_argument("--include-superseded", action="store_true")
     q.add_argument("--fields")

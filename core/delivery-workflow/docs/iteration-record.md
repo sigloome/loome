@@ -32,7 +32,7 @@ A decision is a `decision` record:
 | `user_words` | the decider's reply verbatim, when the decider is the user |
 | `repos`, `scopes` | the repos and `<repo>:<path glob>` it constrains, so reviews can find it by path |
 
-Links: `applies_to` the iteration and any task it constrains; `supersedes` an older decision it replaces; `revises` one it narrows.
+Links: `applies_to` the iteration and any task it constrains; `supersedes` an older decision it replaces; `revises` one it narrows; `conflicts_with` one in force that it contradicts, until the user settles it (`delivery.py decisions` flags the pair).
 
 ```bash
 python3 -B <loome>/core/delivery-workflow/delivery.py data add decision --title "…" --status proposed --project <slug> \

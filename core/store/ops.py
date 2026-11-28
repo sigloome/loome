@@ -196,8 +196,8 @@ def superseded_ids(db) -> set[str]:
 
 # -- queries ---------------------------------------------------------------
 
-# Fields `q --text` searches: the title and body, plus the fields a decision record
-# keeps its content in (core/delivery-workflow/docs/iteration-record.md).
+# Fields `q --text` searches: the title and body, an intake item's summary, plus the
+# fields a decision record keeps its content in (core/delivery-workflow/docs/iteration-record.md).
 TEXT_FIELDS = ("title", "body", "summary", "question", "recommendation", "decision", "user_words")
 
 

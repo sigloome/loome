@@ -563,8 +563,11 @@ class RunPureTests(unittest.TestCase):
             self.assertEqual(out["status"], "passed")
 
     def test_missing_key_is_value_error(self):
+        # Not a git checkout, so check-specs must report the missing key before inspecting git.
+        not_git = tempfile.mkdtemp(prefix="loome-not-git-")
+        self.addCleanup(shutil.rmtree, not_git, True)
         cases = {"allocate": {"daily_budget": "1"}, "prepare-sync": {"allocation": {}},
-                 "summary": {"records": []}, "snapshot": {}, "check-specs": {"repo_path": "."}}
+                 "summary": {"records": []}, "snapshot": {}, "check-specs": {"repo_path": not_git}}
         for command, payload in cases.items():
             with self.subTest(command=command):
                 with self.assertRaisesRegex(ValueError, "missing payload key"):

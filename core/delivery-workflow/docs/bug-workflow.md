@@ -16,7 +16,7 @@ Bugs and features share one workflow: the same intake, the same phases, the same
 
    The report is sanitized first (no secrets, chat text or personal data) and confirmed by the reporter before it is sent. Automatic signals are grouped by fingerprint and become a report only past a threshold.
 2. **Route to the owner.** Each component registers its report channel and owner, so the reporter needn't know where to send it:
-   - problems in loome itself go to issues on loome's GitLab mirror, the second push URL of the loome repository's `origin`, where colleagues can reach them (decisions.md, "2026-11-28 (bug workflow decisions)");
+   - problems in loome itself go to issues on loome's GitLab mirror (the GitLab copy of the loome repository, which loome's `main` is pushed to), where colleagues can reach them (decisions.md, "2026-11-28 (bug workflow decisions)");
    - problems in a project go to the platform the project's config names.
 
    The owner takes the report into [intake](intake.md): `source` by channel, the original report's ID or link in `ref`, `kind` `bug`.

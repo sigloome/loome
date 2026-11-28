@@ -96,7 +96,7 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | task | `task` | `parent`, `status`, `external_refs`, `acceptance`, `repos` |
 | decision | `decision` | `status`, `question`, `recommendation`, `decision`, `decided_by`, `user_words`; linked `applies_to` |
 
-Links: intake `led_to` iteration; decision `applies_to` iteration or task; `supersedes`; `duplicate_of`.
+Links: intake `led_to` iteration; decision `applies_to` iteration or task; `supersedes`; `revises`; decision `conflicts_with` decision; `duplicate_of`.
 
 ## Data access
 
