@@ -63,6 +63,24 @@ The user's direction; to be surveyed, nothing decided yet.
 > This flow is quite similar with quite similar to the way we, to the way we build a field,
 > Build a feature so I thought it so maybe I think we should show this this bug and feature should sell workflow basically but they do have some separate requirements, yeah that's what I think and do you mean server survey on this topic and make some suggestions.
 
+## 2026-11-28 (store survey: "no preference" on the four follow-up questions)
+
+The main session relayed the user's answers to the four questions at the end of the store survey (workspace `M3-store-selection.md` §6.4):
+1. approving trials T1 to T3;
+2. hosting test data abroad on Supabase;
+3. the data-model choices (IDs, merging requirement and iteration);
+4. intake in the shared store.
+
+The user gave "[No preference]" to all four.
+
+〔The main session proposed that the agent decide by recommendation: shared-store IDs issued by the store, intake in the shared store, Supabase hosting, and building a shared HTTPS service. Those are **not recorded as decided**, because they conflict with the user's direct words in "store for the first version: local SQLite" below: the first version is local SQLite, and a CLI merges databases from different sources, so short numbers can't come from one central store. They wait for the conflict to be reconciled with the user.〕
+
+### 用户原话
+
+> [No preference]
+
+(the same answer to each of the four questions)
+
 ## 2026-11-28 (store for the first version: local SQLite)
 
 - **The first version stores project data locally in SQLite.** Optimizing the store, including a shared online one, comes later. 〔Agent's reading: "circle" is dictation for SQLite.〕
