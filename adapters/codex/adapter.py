@@ -115,9 +115,12 @@ def owns_mcp(table: dict, ctx: dict) -> bool:
 
 _CODEX_DECISION = {"allow": "allow", "ask": "prompt", "deny": "forbidden"}
 # The store CLI's subcommands that only read or write loome's own records. Any
-# other (test run executes project commands; data merge/import read arbitrary
-# paths; --db/--config before the subcommand) is never a Codex allow, whichever
-# layer asks for it: a repo install's project layer is committed by the project.
+# other (test run executes project commands; data merge/import write records
+# from arbitrary files; --db/--config before the subcommand pick another store or
+# config) is never a Codex allow, whichever layer asks for it: a repo install's
+# project layer is committed by the project. (`data add --data @file` reads a
+# file, which the sandbox allows anyway.) Known gap: a repo install's project
+# layer can still allow the record writes listed here.
 _STORE_COMMANDS = {("config",), ("tasks",), ("test", "status"), ("test", "policy"),
                    ("data", "q"), ("data", "get"), ("data", "history"), ("data", "add"),
                    ("data", "update"), ("data", "link"), ("data", "unlink"),
