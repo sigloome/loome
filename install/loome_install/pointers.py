@@ -53,6 +53,7 @@ the missing ones; uninstall removes every pointer it finds.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -1562,3 +1563,53 @@ def toml_remove_table(text: str, path: list) -> str:
         keep_trailing_comments()
     body = "".join(out).rstrip()
     return body + nl if body else ""
+
+
+# --- a project's permissions in a clone without a repo install --------------------
+# restore renders the project layer (.loome/config/permissions.json) into clone-local
+# host files: a permissions-host spec's `clone_file` when it has one (a host's
+# uncommitted settings file), else its usual file. The rules are owned through a
+# per-clone record kept in the user install's local/, so nothing about them is ever
+# committed, and a user's own identical rule in that file stays theirs.
+
+
+def clone_scope(user: Scope, clone: Path) -> Scope:
+    """The scope restore writes a clone's permission rules with (its record lives in
+    the user install's local/clones/<id>/)."""
+    digest = hashlib.sha256(str(clone).encode()).hexdigest()[:16]
+    return Scope("repo", clone, user.local / "clones" / digest)
+
+
+def _clone_specs(tree: Path, scope: Scope) -> list[dict]:
+    return [dict(s, file=s.get("clone_file", s["file"])) for s in load_specs(tree, scope)
+            if s.get("kind") == "permissions-host"]
+
+
+def clone_permission_files(tree: Path, scope: Scope) -> list[str]:
+    return sorted({host_file(s, scope) for s in _clone_specs(tree, scope)})
+
+
+def clone_permissions(tree: Path, scope: Scope, policy: dict) -> tuple[list, list]:
+    """(wanted, found) permission records of a clone for the project's policy."""
+    want, found = [], []
+    empty = not any(policy[s][d] for s in permissions.SECTIONS for d in permissions.DECISIONS)
+    owned = _owned(scope)
+    for spec in _clone_specs(tree, scope):
+        file = host_file(spec, scope)
+        if file.endswith(".json"):
+            found += _permission_found(spec, scope)
+        else:
+            path = scope.host / file
+            if path.is_file() and not path.is_symlink():
+                text = path.read_text(encoding="utf-8")
+                if text.split("\n", 1)[0].endswith(MANAGED_HEADER):
+                    found.append({"kind": "managed-file", "file": file, "content": text})
+        if empty:
+            continue
+        for rec in permission_records(tree, spec, scope, policy):
+            if rec["kind"] == "json-list-item" and _rule_id(rec) not in owned and _on_disk(scope, rec):
+                continue  # the user's own identical rule
+            if rec["kind"] == "managed-file" and rec["content"].count("\n") <= 1:
+                continue  # nothing this host can express (e.g. only allow rules for Codex)
+            want.append(rec)
+    return want, found

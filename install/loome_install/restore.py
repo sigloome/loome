@@ -194,26 +194,35 @@ def stub_servers(servers: dict, stubs: Path, root: Path, log: Path, add_fixtures
 # --- clone projection -----------------------------------------------------------
 
 
-def project_clone(source: Path, user: Scope, clone: Path, servers: dict) -> tuple[list, list]:
-    """Render a clone's connectors with the user install's launcher.
+def project_clone(source: Path, user: Scope, clone: Path, servers: dict,
+                  policy: dict | None = None) -> tuple[list, list, int]:
+    """Render a clone's connectors (with the user install's launcher) and its project
+    permission rules (into clone-local host files, see pointers.clone_permissions).
 
-    Returns (conflicts, rendered names). Same rules as install: loome's own
-    entries are recognised by their launcher and rewritten; anything else in the
-    way is a conflict, and then nothing in this clone is changed.
+    Returns (conflicts, rendered connector names, rendered permission records). Same
+    rules as install: loome's own entries are recognised and rewritten; anything
+    else in the way is a conflict, and then nothing in this clone is changed.
     """
     scope = Scope("repo", clone, user.root)
+    pscope = pointers.clone_scope(user, clone)
+    pwant, pfound = pointers.clone_permissions(source, pscope, policy or permissions.empty())
     found = pointers.connector_records(scope, [source, user.root])
     want = pointers.connector_desired(source, scope, servers)
     want_keys = {pointers.key(r) for r in want}
     unchanged = {pointers.key(r) for r in found} & want_keys
     removes = [r for r in found if pointers.key(r) not in unchanged]
     writes = [r for r in want if pointers.key(r) not in unchanged]
+    pkeys = {pointers.key(r) for r in pwant} & {pointers.key(r) for r in pfound if r["kind"] == "managed-file"}
+    premoves = [r for r in pfound if pointers.key(r) not in pkeys]
+    pwrites = [r for r in pwant if pointers.key(r) not in pkeys]
     freed = pointers.freed_slots(removes)
+    pfreed = pointers.freed_slots(premoves)
     conflicts = [why for why in (pointers.blocker(scope, r, freed) for r in writes) if why]
+    conflicts += [why for why in (pointers.blocker(pscope, r, pfreed) for r in pwrites) if why]
     tracked = set(git(clone, "ls-files", "-z", check=False).stdout.split("\0"))
-    conflicts += [f"{f} is tracked by git; loome writes machine paths into it, so it must not "
-                  "be committed (untrack it first)"
-                  for f in sorted({r["file"] for r in writes} & tracked)]
+    conflicts += [f"{f} is tracked by git; loome writes machine-local entries into it, so it "
+                  "must not be committed (untrack it first)"
+                  for f in sorted({r["file"] for r in writes + pwrites} & tracked)]
     conflicts += [why for why in (pointers.unremovable(scope, r) for r in removes) if why]
     wanted_at = {(r["file"], tuple(r["path"])): r for r in want}
     for rec in removes:
@@ -224,12 +233,26 @@ def project_clone(source: Path, user: Scope, clone: Path, servers: dict) -> tupl
                              f"does not write ({', '.join(extra)})")
     conflicts += [why for _f, why in pointers.toml_result_problems(scope, removes, writes)]
     if conflicts:
-        return [f"{clone}: {c}" for c in conflicts], []
+        return [f"{clone}: {c}" for c in conflicts], [], 0
     for rec in removes:
         pointers.remove(scope, rec)
     for rec in writes:
         pointers.apply(scope, rec)
-    return [], sorted(servers)
+    if pwant or premoves:
+        pscope.root.mkdir(parents=True, exist_ok=True)
+    for rec in premoves:
+        pointers.remove(pscope, rec)
+    for rec in pwrites:
+        pointers.apply(pscope, rec)
+    if not pwant and pscope.root.is_dir() and not any(pscope.root.iterdir()):
+        pscope.root.rmdir()
+    return [], sorted(servers), len(pwant)
+
+
+def clone_host_files(source: Path, user: Scope, clone: Path) -> list[str]:
+    """Every host file restore may generate in a clone (kept out of commits by retention)."""
+    return sorted(set(pointers.connector_files(source, Scope("repo", clone, user.root)))
+                  | set(pointers.clone_permission_files(source, pointers.clone_scope(user, clone))))
 
 
 def trust_clone(source: Path, user: Scope, clone: Path, names: list[str]) -> list[str]:
@@ -264,7 +287,7 @@ def teardown(source: Path, user: Scope, out) -> int:
         clone = Path(name)
         if not (clone / ".git").exists() or (clone / LOOME_DIRNAME / LEDGER_NAME).is_file():
             continue
-        conflicts, _names = project_clone(source, user, clone, {})
+        conflicts, _names, _rules = project_clone(source, user, clone, {})
         for c in conflicts:
             print(f"CONFLICT {c}", file=out)
         left += bool(conflicts)
@@ -336,7 +359,9 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         project = mcp_config.load_file(root / LOOME_DIRNAME / CONFIG_NAME / "connectors.json",
                                        f"{root.name}/.loome/config/connectors.json")
         retention.project_modes(root)  # validates the project's retention settings
-        targets.append((root, has_install, project))
+        # The project's permission rules (validated now, rendered clone-locally below).
+        policy = permissions.config_policy(Scope("repo", root, root / LOOME_DIRNAME))
+        targets.append((root, has_install, project, policy))
     if stubs is not None and person_servers is None:
         person_servers = {}  # the stubs are rendered at user level
     conn_path, conn_data = _user_connectors(user)
@@ -377,7 +402,8 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
 
     # 4. Clones.
     by_name = _filter(person_servers or {}, prof, "person")
-    for root, has_install, project in targets:
+    for root, has_install, project, policy in targets:
+        rules = 0
         if has_install:
             code = installer.run(source, Scope("repo", root, root / LOOME_DIRNAME),
                                  skip_conflicts=False, dry_run=False, uninstall=False, out=out)
@@ -388,23 +414,23 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
             servers = _filter(servers, prof, "project")
             if stubs is not None:
                 servers = stub_servers(servers, stubs, user.root, log, add_fixtures=False)
-            conflicts, names = project_clone(source, user, root, servers)
+            conflicts, names, rules = project_clone(source, user, root, servers, policy)
             for c in conflicts:
                 print(f"CONFLICT {c}", file=out)
             if conflicts:
                 blocked = True
                 continue
             rendered[str(root)] = servers
-        # Trust only clones loome rendered connectors for: trusting also lets the host run
-        # whatever the clone's own committed host settings declare.
-        for note in trust_clone(source, user, root, names) if names else []:
+        # Trust only clones loome rendered connectors or rules for: trusting also lets the
+        # host run whatever the clone's own committed host settings declare.
+        for note in trust_clone(source, user, root, names) if names or rules else []:
             print(f"NOTE    {note}", file=out)
         modes = retention.project_modes(root)
         if not has_install:
             _remember(user, root)
         res = retention.apply(root, modes, retention.filter_command(user.root),
-                              host_files=pointers.connector_files(source, Scope("repo", root, user.root)))
-        print(f"clone {root}: connectors {', '.join(names) or 'none'}; "
+                              host_files=clone_host_files(source, user, root))
+        print(f"clone {root}: connectors {', '.join(names) or 'none'}; permission rules {rules}; "
               f"retention strip {len(res['strip'])}, ignore {len(res['ignore'])}", file=out)
 
     # 5. Secrets: names only.

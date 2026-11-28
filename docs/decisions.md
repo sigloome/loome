@@ -2,6 +2,16 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (project permissions with a user-level install: decided by the agent)
+
+The final A/B run found a gap: a project's `.loome/config/permissions.json` was rendered only by a repo install, so with the default user-level install the project's connector read tools still prompted. The skill-system session asked for this fix; the user can overturn it.
+
+- **`loome restore --repo CLONE` now renders the project's permission rules into clone-local files**, as it already did for the project's connectors. Claude gets `.claude/settings.local.json` (the host's own per-machine settings file). Codex gets `.codex/rules/loome.rules`, which holds only ask and deny rules, because a Codex allow runs outside the sandbox. Each restore regenerates them.
+- **Never committed:** the files are in the retention excludes, and if git already tracks one, that is a conflict and the clone is left as it was. Ownership is recorded per clone in the user install's `local/`, so the record isn't committed either, and a user's own identical rule stays theirs.
+- **Only the project layer goes into the clone.** loome's own and the environment's rules are already in the user install.
+- **Trust:** both hosts load project settings only in trusted folders. Restore now also trusts a clone it rendered rules for, not only one with connectors. A project's allow rules therefore apply only to clones the user restored by name with `--repo`.
+- **Teardown:** `uninstall --user` removes the rules again, as it does the connectors.
+
 ## 2026-11-28 (config migration: decided by the agent)
 
 The skill-system session asked for the config half of the workspace→loome migration (v1; the data half is `loome data import`). The A/B arm B builder runs this command, so its project config comes from loome's migration rather than hand-written files. The user can overturn any of it.
