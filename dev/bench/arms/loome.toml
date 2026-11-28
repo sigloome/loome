@@ -28,11 +28,13 @@ run = ["python3", "{loome_src}/install/loome.py", "install", "--user"]
 # budget) comes from loome's own migration of the workspace host config, never from
 # hand-written bench files (decision 2026-11-28). It reads the real workspace working
 # tree read-only and writes into the arm's checkout.
-# TODO when the command lands: confirm the target flag (`--repo` assumed) and keep the
-# mapping report it prints in build.log.
+# Runs before `loome restore`, which then projects the migrated connectors into the clone.
+# The mapping report goes to build.log. Known loome gap (2026-11-28): the project
+# permissions.json renders only through a repo install, so a user-level install does not
+# apply the project's connector tool rules; the report counts the resulting prompts.
 name = "loome migrate config"
 run = ["python3", "{loome_src}/install/loome.py", "migrate", "config", "--from", "{workspace_src}",
-       "--repo", "{cwd}"]
+       "--to", "{cwd}"]
 requires = "loome migrate config"
 
 [[steps]]
