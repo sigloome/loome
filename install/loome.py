@@ -35,6 +35,7 @@ from loome_install import (  # noqa: E402
     extensions,
     fingerprint,
     installer,
+    migrate,
     restore,
     retention,
     secrets,
@@ -146,6 +147,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("action", choices=("apply", "check"))
     p.add_argument("--repo", type=Path, required=True)
     ext_cli.add_parser(sub)
+    p = sub.add_parser("migrate", help="turn a repo's existing host config into .loome/config/")
+    p.add_argument("what", choices=("config",))
+    p.add_argument("--from", dest="src", type=Path, required=True, help="repo whose host config is read")
+    p.add_argument("--to", dest="dst", type=Path, help="repo that gets .loome/config/ (default: --from)")
+    p.add_argument("--dry-run", action="store_true", help="report only; write nothing")
+    p.add_argument("--json", action="store_true", help="print the mapping report as JSON")
     p = sub.add_parser("stub-mcp", help="a recording stub MCP server (stdio)")
     p.add_argument("--name", required=True)
     p.add_argument("--log", required=True)
@@ -173,6 +180,10 @@ def main(argv: list[str] | None = None) -> int:
             return fingerprint.run(args.repo, out)
         if args.command == "ext":
             return ext_cli.run(SOURCE_ROOT, args, out)
+        if args.command == "migrate":
+            src = repo_root(args.src)
+            dst = repo_root(args.dst) if args.dst else src
+            return migrate.run(SOURCE_ROOT, src, dst, args.dry_run, args.json, out)
         if args.command == "stub-mcp":
             return stub_mcp.serve(args.name, args.fixture, args.log)
         if args.command == "retention":

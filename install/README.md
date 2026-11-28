@@ -109,7 +109,7 @@ Limits and side effects:
 其他字段：
 - `dir_env`：如 `{"CODEX_HOME": ".codex"}`，用户级安装时，若该环境变量有值，`.codex/` 下的路径改到它下面。值也可以是前缀表，如 Claude 的 `{"CLAUDE_CONFIG_DIR": {".claude": "", ".claude.json": ".claude.json"}}`。
 - `ref`：按范围给出宿主命令里指向安装目录的写法（如仓库级的 `$CLAUDE_PROJECT_DIR/.loome`），同时加入“指向安装目录”的识别。
-- 包的 `pointers.json` 顶层 `module`：适配器自带的 Python 模块（只用标准库，不 import 其他包），提供 `render_mcp(servers, ctx)`、`owns_mcp(table, ctx)`、`render_permissions(policy, ctx)`、hook 信任用的 `trust_config`、`trust_entry`、`parse_trust_key`，可选的 `doctor_warnings(ctx, is_ours)`，以及 restore 用的可选 `trust_project(clone, servers, ctx)`（在机器层信任一个 clone）。
+- 包的 `pointers.json` 顶层 `module`：适配器自带的 Python 模块（只用标准库，不 import 其他包），提供 `render_mcp(servers, ctx)`、`owns_mcp(table, ctx)`、`render_permissions(policy, ctx)`、`migrate_read(repo)`（`loome migrate config` 读本宿主的配置）、hook 信任用的 `trust_config`、`trust_entry`、`parse_trust_key`，可选的 `doctor_warnings(ctx, is_ours)`，以及 restore 用的可选 `trust_project(clone, servers, ctx)`（在机器层信任一个 clone）。
 
 `value` 可以是字符串或 JSON 对象，`{loome}` 在其中任何字符串里展开。以后按配置生成的指针（如 `loome repos sync` 的 PreToolUse 钩子）也在“应有的一组”里算出：同一位置上按命令路径认出、但不在应有一组里的条目算过期，安装时删掉，doctor 报出，卸载全部删除。
 
@@ -168,6 +168,22 @@ Restored clones are listed in `~/.loome/local/restored-clones.json`. `uninstall 
 **retention** applies or checks the clone-local retention pointers (moved from the `dev/research/config_layers` prototype): `.git/info/exclude` and `info/attributes` sections, the required `filter.loome` clean filter (`loome.py retention-clean`), and in repos with a committed `.loome/config/` a marked `.gitignore` block. Modes come from `retention` in the project's `.loome/config/loome.json`. Repos without a committed `.loome/config/` get `strip` only, and their tracked files are never edited.
 
 **stub-mcp** (`--name`, `--log`, optional `--fixture`) is a stdio MCP server that offers the fixture's tools, answers with their canned results and records every call.
+
+## Migrating a repo's host config (English)
+
+`loome migrate config --from REPO [--to REPO] [--dry-run] [--json]` reads a repository's existing host config and writes the project layer into `<to>/.loome/config/`. `--to` defaults to `--from`. Each host adapter's `migrate_read(repo)` reads its own files: Claude Code reads `.claude/settings.json`, `.claude/settings.local.json` and `.mcp.json`; Codex reads `.codex/config.toml`, `.codex/rules/*.rules` and `.codex/hooks.json`. `loome_install/migrate.py` sorts what they find:
+
+| Layer | What | Where it goes |
+| --- | --- | --- |
+| project | command prefixes and rules for tools of connectors the repo declares; the connectors; the doc budget a hook names | `permissions.json`, `connectors.json`, `doc-budget.conf`, written |
+| covered | rules already in loome's own policy, or in the `local` environment profile (broad rules belong there) | not written |
+| person | rules from `settings.local.json`, host aliases (`ssh`, `scp` …), tools of connectors the repo doesn't declare | reported, for the user's env repo |
+| machine | absolute home paths, account-specific connector ids, permission modes, trust and approval settings, `PATH` | reported only |
+| dropped | other tool rules (`Read(…)`, `WebFetch(…)`), wildcards or shell syntax inside a command, whole-server rules, host-only server keys, hooks (loome has its own) | reported with the reason |
+
+Secrets: a value is never written. Env keys and flags that look like secrets become `{"secret": NAME}` (a secret flag in `args`, such as `--figma-api-key=…`, moves to env `FIGMA_API_KEY`). A bearer header becomes `bearer_secret`. The report lists the names to place in `~/.loome/secrets.env` or a store. A credential-looking argument with no flag name refuses the migration (exit 3), and so does any source secret value found in what would be written. Other exit codes: 1, a file in the way was not written by migrate (`"generated_by": "loome migrate"`, or the budget's first-line marker); 2, bad input. Same input gives the same bytes, so a second run reports `unchanged`; a generated file the source no longer produces is removed. Exact Claude rules become prefixes (noted in the report). The same server read from two hosts is written once.
+
+After migrating, remove the migrated servers from the host files (the report says which): loome renders them itself on `install --repo` or `restore`, and treats existing entries as conflicts.
 
 ## User extensions
 

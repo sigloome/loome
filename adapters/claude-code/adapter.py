@@ -165,3 +165,79 @@ def trust_record(clone: str) -> dict:
         return {}
     keys = ("hasTrustDialogAccepted", "enabledMcpjsonServers", "disabledMcpjsonServers")
     return {k: project[k] for k in keys if k in project} if isinstance(project, dict) else {}
+
+
+# --- migrate config: read a repo's existing Claude Code config ---------------------
+# Neutral items for install/loome_install/migrate.py. Values are passed through as
+# read; migrate decides what is a secret and never writes one.
+
+_SETTINGS = ((".claude/settings.json", "project"), (".claude/settings.local.json", "local"))
+# settings.json keys that are the machine's or the session's, not the project's.
+_MACHINE_KEYS = {"enabledMcpjsonServers", "disabledMcpjsonServers", "enableAllProjectMcpServers",
+                 "env", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "model",
+                 "outputStyle", "statusLine", "sandbox"}
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{path.name}: invalid JSON ({exc})") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name}: must be an object")
+    return data
+
+
+def _parse_rule(rule: str) -> dict:
+    if rule.startswith("Bash(") and rule.endswith(")"):
+        body, prefix = rule[5:-1].strip(), False
+        for tail in (":*", " *", "*"):
+            if body.endswith(tail):
+                body, prefix = body[: -len(tail)].rstrip(), True
+                break
+        return {"kind": "command", "words": body.split(), "prefix": prefix}
+    parts = rule.split("__")
+    if parts[0] == "mcp" and len(parts) in (2, 3) and all(parts[1:]):
+        return {"kind": "tool", "server": parts[1], "tool": parts[2] if len(parts) == 3 else "*"}
+    return {"kind": "other"}
+
+
+def migrate_read(repo: str) -> dict:
+    base = Path(repo)
+    out = {"rules": [], "servers": {}, "hooks": [], "notes": []}
+    for rel, layer in _SETTINGS:
+        path = base / rel
+        if not path.is_file():
+            continue
+        data = _read_json(path)
+        perms = data.get("permissions") or {}
+        for decision in ("allow", "ask", "deny"):
+            for rule in perms.get(decision) or []:
+                if isinstance(rule, str):
+                    out["rules"].append(dict(_parse_rule(rule), source=rel, layer=layer,
+                                             decision=decision, text=rule))
+        for key in sorted(set(perms) - {"allow", "ask", "deny"}):
+            out["notes"].append({"source": rel, "item": f"permissions.{key}", "layer": "machine",
+                                 "why": "permission mode and extra directories belong to the "
+                                        "environment profile or the machine"})
+        for event, groups in sorted((data.get("hooks") or {}).items()):
+            for group in groups if isinstance(groups, list) else []:
+                for hook in (group or {}).get("hooks") or []:
+                    if isinstance(hook, dict) and isinstance(hook.get("command"), str):
+                        out["hooks"].append({"source": rel, "event": event, "command": hook["command"]})
+        for key in sorted(set(data) - {"permissions", "hooks", "$schema"}):
+            machine = key in _MACHINE_KEYS or layer == "local"
+            out["notes"].append({"source": rel, "item": key,
+                                 "layer": "machine" if machine else "dropped",
+                                 "why": "machine or session setting" if machine
+                                 else "no loome form for this host setting"})
+    mcp = base / ".mcp.json"
+    if mcp.is_file():
+        for name, s in sorted((_read_json(mcp).get("mcpServers") or {}).items()):
+            if not isinstance(s, dict):
+                continue
+            decl = {k: s[k] for k in ("command", "args", "env", "url", "headers", "cwd") if k in s}
+            decl["dropped_keys"] = sorted(set(s) - set(decl) - {"type"})
+            decl["source"] = ".mcp.json"
+            out["servers"][name] = decl
+    return out

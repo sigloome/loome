@@ -2,6 +2,16 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (config migration: decided by the agent)
+
+The skill-system session asked for the config half of the workspace→loome migration (v1; the data half is `loome data import`). The A/B arm B builder runs this command, so its project config comes from loome's migration rather than hand-written files. The user can overturn any of it.
+
+- **`loome migrate config --from REPO [--to REPO]`** writes the project layer (`permissions.json`, `connectors.json`, `doc-budget.conf`) and reports everything else by layer: covered, person, machine, dropped. Reading host files is host-specific, so each adapter has a `migrate_read()`; classification and secrets are host-neutral code in `install/`.
+- **Rules already in loome's policy or in the `local` profile are not copied into the project.** Broad rules belong to the environment profile (recorded decision), and copying covered rules would only duplicate them.
+- **Secrets are names only, in loome's own format.** The request named `${NAME}`. loome's connectors.json writes `{"secret": NAME}`, resolved at start by `secret-exec`, and the migration keeps that format. A secret passed as a flag in `args` moves to an env variable named after the flag; the report asks to check that the server reads it. The output is checked against every secret value read, and is refused if one appears.
+- **Found on the way and fixed:** `secrets.literal_in_args` caught only exact flags such as `--token`, so a literal `--figma-api-key=<value>` passed loome's connector validation. It now catches any flag whose last word is a secret word.
+- **Not done:** migrate doesn't edit host files. It tells the user to remove the migrated servers before installing, because loome renders them and treats existing entries as conflicts.
+
 ## 2026-11-28 (permission parity with the workspace: decided by the agent)
 
 The skill-system session asked for this after the A/B screen: arm B prompted 206 times for Bash to arm A's 139. The work was done under the "does the work; asks only for decisions" principle; the user can overturn any of it.

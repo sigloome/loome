@@ -41,8 +41,9 @@ _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SECRET_KEY = re.compile(
     r"TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE|CREDENTIAL|COOKIE|AUTH|"
     r"BEARER|SESSION|(^|_)PAT($|_)", re.IGNORECASE)
-_SECRET_FLAG = re.compile(r"^--?(token|api[-_]?key|access[-_]?key|password|passwd|secret|"
-                          r"auth|bearer|pat|cookie)$", re.IGNORECASE)
+# The flag itself or its last word: --token, --api-key, --figma-api-key, --gitlab-token.
+_SECRET_FLAG = re.compile(r"^--?([a-z0-9]+[-_])*(token|api[-_]?key|access[-_]?key|password|passwd|"
+                          r"secret|auth|bearer|pat|cookie)$", re.IGNORECASE)
 DEFAULT_RESOLVERS = ["dotenv", "env"]
 DEFAULT_DOTENV = "~/.loome/secrets.env"
 COMMAND_TIMEOUT = 10
