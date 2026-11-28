@@ -83,8 +83,8 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 
 | 声明 | 由谁声明 | 展开成 |
 | --- | --- | --- |
-| `hook`（`event`、`command`，可选 `matcher`、`timeout`） | 任何包 | 每个 `hook-host` 一条 `json-list-item`（按命令路径识别）；`event` 必须是通用事件之一：`session_start`、`pre_tool_use`、`post_tool_use`、`user_prompt_submit`、`stop`、`session_end` |
-| `hook-host`（`file`、`path`、`events`、`ref`） | 宿主适配器 | `events` 把通用事件映射到宿主事件名；宿主没有的事件不写。`command` 里的 `{loome}` 换成该宿主 shell 里指向安装目录的写法（`ref`） |
+| `hook`（`event`、`command`，可选 `id`、`matcher`、`timeout`） | 任何包 | 每个 `hook-host` 一条 `json-list-item`（按命令路径识别）；`event` 必须是通用事件之一：`session_start`、`pre_tool_use`、`post_tool_use`、`user_prompt_submit`、`stop`、`session_end` |
+| `hook-host`（`file`、`path`、`events`、`ref`，可选 `skip_hooks`） | 宿主适配器 | `events` 把通用事件映射到宿主事件名；宿主没有的事件不写；`skip_hooks` 列出的 hook `id` 不登记。`command` 里的 `{loome}` 换成该宿主 shell 里指向安装目录的写法（`ref`） |
 | `hook-trust` | 宿主适配器 | 宿主只运行信任过的 hook 时，适配器模块为 loome 自己的每个 hook 写信任记录（`toml-table`），序号按安装后的位置算 |
 | `mcp-host`（`file`、`table`、`ref`） | 宿主适配器 | 适配器模块的 `render_mcp()` 把 `config/connectors.json` 里的服务渲染成 `toml-table`（`.json` 文件为 `json-member`），`owns_mcp()` 只按启动命令认领。`file` 可以按范围写成 `{"user": …, "repo": …}` |
 

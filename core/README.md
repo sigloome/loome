@@ -7,6 +7,7 @@ Put here:
 - `rules/`: the always-on working rules in full (when to ask, change scope, delegation, shell commands, artifact placement). See [rules/README.md](rules/README.md).
 - General skills (`skills/<name>/SKILL.md`), contracts, port definitions, and port-level common logic (access control, confirming external writes, and so on).
 - `formats/`: host formats several tools share.
+- `hooks/`: the built-in agent hooks (commit check, delete guard, doc size), each declared once and registered by the host adapters. See [hooks/README.md](hooks/README.md).
 - `environments/`: environment profiles (local, cloud, bot, colleague) that `loome restore --env` reads.
 
 Not here:

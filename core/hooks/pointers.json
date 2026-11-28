@@ -1,0 +1,25 @@
+{
+  "pointers": [
+    {
+      "kind": "hook",
+      "id": "commit-gate",
+      "event": "pre_tool_use",
+      "matcher": "Bash",
+      "command": "f=\"{loome}/core/hooks/commit_gate.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\""
+    },
+    {
+      "kind": "hook",
+      "id": "rm-guard",
+      "event": "pre_tool_use",
+      "matcher": "Bash",
+      "command": "f=\"{loome}/core/hooks/rm_guard.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\""
+    },
+    {
+      "kind": "hook",
+      "id": "doc-size",
+      "event": "post_tool_use",
+      "matcher": "Write|Edit|MultiEdit",
+      "command": "f=\"{loome}/core/hooks/doc_size.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" hook"
+    }
+  ]
+}

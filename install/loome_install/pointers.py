@@ -296,6 +296,9 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
             if spec.get("event") not in COMMON_EVENTS:
                 raise LoomeError(f"{spec['declared_by']}: unknown hook event {spec.get('event')!r}"
                                  f" (common events: {', '.join(COMMON_EVENTS)})")
+            ids = [h.get("id") for h in hooks if h.get("id")]
+            if spec.get("id") and ids.count(spec["id"]) > 1:
+                raise LoomeError(f"{spec['declared_by']}: hook id {spec['id']!r} declared twice")
         elif kind == "hook-host":
             out.extend(_hook_records(spec, hooks, scope))
         elif kind == "mcp-host":
@@ -343,12 +346,14 @@ def _hook_records(host: dict, hooks: list[dict], scope: Scope) -> list[dict]:
     """One host list entry per hook whose common event the host maps.
 
     Events the host has no counterpart for are skipped (see the adapter README).
+    A host's "skip_hooks" lists hook ids it does not register (see its README).
     """
     out = []
     ref = shell_ref(host, scope)
+    skip = set(host.get("skip_hooks") or ())
     for hook in hooks:
         event = host["events"].get(hook["event"])
-        if not event:
+        if not event or hook.get("id") in skip:
             continue
         handler = {"type": "command", "command": hook["command"].replace("{loome}", ref)}
         if "timeout" in hook:

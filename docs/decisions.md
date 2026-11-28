@@ -2,6 +2,16 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (built-in hooks: decided by the agent)
+
+Porting the workspace's three hooks (A/B v1 scope item 8). None of these matched an ask case in [principles.md](principles.md); the user can overturn any of them. Code and details: [core/hooks/README.md](../core/hooks/README.md).
+
+- **The hooks live in `core/hooks/`, declared once with an `id`.** Hosts register all of them unless their `hook-host` lists the id in `skip_hooks`. Codex skips `rm-guard` and `doc-size` and registers only `commit-gate`, trusted at install, following "Codex's only hard enforcement is the pre-commit check" above; Claude Code registers all three.
+- **One doc-size implementation** (`doc_size.py`) replaces the workspace's shell checker, its post-edit wrapper and the bot's Python copy. Its output is byte-identical to the workspace scripts on the workspace's Markdown, tested with the real budget and a tightened one. The budget file is `<repo>/.loome/config/doc-budget.conf`, else the install's `config/doc-budget.conf`.
+- **The commit gate also checks doc budgets of the files a commit takes.** User installs set no git hook, so without this the commit-time budget check would exist only in repo installs. The git `pre-commit` of repo installs runs the same check.
+- **Gate evidence is read from `<state root>/requirements/`** in the workspace layout, and checked by the delivery workflow's `scripts/check_gate.py` found in the install. Without a checker the commit is allowed with a note, so the hook can land before the delivery workflow port.
+- **Hooks only read.** They write nothing into the repositories they check, so they need no retention handling of their own. Registration follows the install scope: a user install writes only user-level host files.
+- **A missing script is inert.** Host commands are `f=…; [ -f "$f" ] || exit 0; exec python3 "$f"`, as "a pointer whose target is gone exits 0" requires.
 ## 2026-11-28 (restore, Claude MCP rendering and fingerprint)
 
 Agent-decided under the "when to ask" rubric, for items 5, 6 and 8 of the benchmark's minimum loome v1 (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5). They follow "2026-11-28（配置分层与密钥的落地）" and the retention decisions; commands and file layouts are in `install/README.md`.

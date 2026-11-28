@@ -1,0 +1,465 @@
+"""Tests for the built-in hooks in core/hooks and their registration.
+
+Registration tests drive the real install with a fake HOME and a fake
+CODEX_HOME (see test_install.py). Hook logic is tested by importing the
+scripts from this source tree, or by running the installed command strings
+through sh, the way the hosts run them.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from test_install import REPO, LoomeTestCase, sh
+
+sys.path.insert(0, str(REPO / "core/hooks"))
+import commit_gate  # noqa: E402
+import doc_size  # noqa: E402
+import rm_guard  # noqa: E402
+
+GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
+                          check=True, env=dict(os.environ, **GIT_ENV)).stdout
+
+
+def make_repo(path: Path, branch: str = "main") -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", branch)
+    return path
+
+
+class TempDirCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="loome-hooks-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+
+# --- registration -------------------------------------------------------------
+
+
+class RegistrationTests(LoomeTestCase):
+    WITH_CORE_HOOKS = True
+
+    def setUp(self):
+        super().setUp()
+        self.codex_home = self.tmp / "codex-home"
+        self.env["CODEX_HOME"] = str(self.codex_home)
+
+    def claude_hooks(self, base=None):
+        return json.loads(((base or self.home) / ".claude/settings.json").read_text())["hooks"]
+
+    def commands(self, entries):
+        return [e["hooks"][0]["command"] for e in entries]
+
+    def test_user_install_registers_all_on_claude_and_commit_gate_on_codex(self):
+        self.ok(self.install_user())
+        claude = self.claude_hooks()
+        self.assertEqual(sorted(claude), ["PostToolUse", "PreToolUse"])
+        self.assertEqual([e["matcher"] for e in claude["PreToolUse"]], ["Bash", "Bash"])
+        self.assertEqual(self.commands(claude["PreToolUse"]), [
+            'f="$HOME/.loome/core/hooks/commit_gate.py"; [ -f "$f" ] || exit 0; exec python3 "$f"',
+            'f="$HOME/.loome/core/hooks/rm_guard.py"; [ -f "$f" ] || exit 0; exec python3 "$f"'])
+        self.assertEqual(claude["PostToolUse"][0]["matcher"], "Write|Edit|MultiEdit")
+        self.assertIn('exec python3 "$f" hook', self.commands(claude["PostToolUse"])[0])
+        codex = json.loads((self.codex_home / "hooks.json").read_text())["hooks"]
+        self.assertEqual(list(codex), ["PreToolUse"])
+        self.assertEqual(self.commands(codex["PreToolUse"]), [self.commands(claude["PreToolUse"])[0]])
+        # Codex runs only trusted hooks: install trusts the commit gate.
+        state = tomllib.loads((self.codex_home / "config.toml").read_text())["hooks"]["state"]
+        self.assertEqual(len(state), 1)
+        (key, value), = state.items()
+        self.assertTrue(key.endswith(":pre_tool_use:0:0"), key)
+        self.assertTrue(value["trusted_hash"].startswith("sha256:"))
+        self.ok(self.loome("doctor", script=self.home / ".loome/install/loome.py"))
+        before = self.snapshot(self.home), self.snapshot(self.codex_home)
+        self.ok(self.install_user())
+        self.assertEqual((self.snapshot(self.home), self.snapshot(self.codex_home)), before)
+        self.ok(self.loome("uninstall"))
+        self.assertFalse((self.codex_home / "hooks.json").exists())
+        settings = self.home / ".claude/settings.json"
+        self.assertNotIn("hooks", json.loads(settings.read_text()) if settings.exists() else {})
+
+    def test_repo_install_uses_project_refs(self):
+        self.ok(self.install_repo())
+        claude = self.commands(self.claude_hooks(self.repo)["PreToolUse"])
+        self.assertTrue(all(c.startswith('f="$CLAUDE_PROJECT_DIR/.loome/core/hooks/') for c in claude))
+        codex = json.loads((self.repo / ".codex/hooks.json").read_text())["hooks"]
+        self.assertEqual(self.commands(codex["PreToolUse"]), [
+            'f="$(git rev-parse --show-toplevel)/.loome/core/hooks/commit_gate.py"; '
+            '[ -f "$f" ] || exit 0; exec python3 "$f"'])
+
+    def test_host_skip_list_filters_by_id(self):
+        path = self.source / "adapters/codex/pointers.json"
+        data = json.loads(path.read_text())
+        next(p for p in data["pointers"] if p["kind"] == "hook-host")["skip_hooks"] = ["commit-gate", "doc-size", "nope"]
+        path.write_text(json.dumps(data))
+        self.ok(self.install_user())
+        codex = json.loads((self.codex_home / "hooks.json").read_text())["hooks"]
+        self.assertEqual(len(codex["PreToolUse"]), 1)
+        self.assertIn("rm_guard.py", self.commands(codex["PreToolUse"])[0])
+
+    def run_hook(self, command, payload, cwd):
+        return subprocess.run(["sh", "-c", command], input=json.dumps(payload), text=True,
+                              capture_output=True, cwd=cwd, env=self.env)
+
+    def test_installed_commands_run_and_are_inert_once_removed(self):
+        self.ok(self.install_user())
+        claude = self.claude_hooks()
+        rm_cmd = self.commands(claude["PreToolUse"])[1]
+        # The test repo lives under a temp dir, where rm is allowed; aim outside it.
+        payload = {"tool_name": "Bash", "cwd": str(self.repo),
+                   "tool_input": {"command": "rm -rf /Users/nobody/src"}}
+        r = self.run_hook(rm_cmd, payload, self.repo)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("rm-guard:", r.stderr)
+        payload["tool_input"]["command"] = "trash src"
+        self.assertEqual(self.run_hook(rm_cmd, payload, self.repo).returncode, 0)
+        gate = self.commands(claude["PreToolUse"])[0]
+        payload["tool_input"]["command"] = "git commit -m x"
+        r = self.run_hook(gate, payload, self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no gate-evidence.json", json.loads(r.stdout)["systemMessage"])
+        # A pointer whose target is gone does nothing (exit 0, no output).
+        (self.home / ".loome/core/hooks/rm_guard.py").unlink()
+        payload["tool_input"]["command"] = "rm -rf /Users/nobody/src"
+        r = self.run_hook(rm_cmd, payload, self.repo)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def test_repo_pre_commit_enforces_doc_budget(self):
+        self.ok(self.install_repo())
+        cfg = self.repo / ".loome/config/doc-budget.conf"
+        cfg.write_text("block 3 0 0 big.md\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "install")
+        (self.repo / "big.md").write_text("1\n2\n3\n4\n")
+        self.git("add", "big.md")
+        r = self.git("commit", "-q", "-m", "big", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("doc-size: BLOCK big.md: 4 lines", r.stderr)
+        (self.repo / "big.md").write_text("1\n2\n")
+        self.git("add", "big.md")
+        self.git("commit", "-q", "-m", "small")
+
+
+# --- rm guard (ported workspace tests) ------------------------------------------
+
+SCRATCH = '/private/tmp/claude-501/proj/session/scratchpad'
+
+
+def run_rm(command, tool='Bash', raw=None):
+    payload = raw if raw is not None else json.dumps({'tool_name': tool, 'cwd': '/work/repo',
+                                                      'tool_input': {'command': command}})
+    with mock.patch('sys.stdin', io.StringIO(payload)), mock.patch('sys.stderr', io.StringIO()):
+        return rm_guard.main()
+
+
+class RmGuardTests(unittest.TestCase):
+    def test_blocked(self):
+        for cmd in ("rm -rf src", "sh -c 'rm -rf src'", "bash -c 'rm -rf src'", "zsh -c 'rm -rf src'",
+                    "bash -lc 'rm src'", "eval rm src", "env rm src", "nice rm src", "timeout 5 rm src",
+                    "sudo -u bob rm src", "find . -exec rm {} \\;", "find . -execdir rm {} +",
+                    "echo `rm src`", "echo $(rm src)", 'echo "$(rm src)"', "echo it's && rm src",
+                    "rm -rf /tmp", "rm -rf /tmp/../etc", "unlink src", "find . -delete",
+                    "find /tmp/a src -delete", "xargs rm", "ls; rm src"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_rm(cmd), 2)
+
+    def test_allowed(self):
+        for cmd in (f'rm -rf "{SCRATCH}/x"', "rm -rf /tmp/x", "git rm x", "npm run rm-x", "trash x",
+                    "find /tmp/x -delete", "find /tmp/x -exec rm {} \\;", f"sh -c 'rm -rf {SCRATCH}/y'",
+                    "echo hello", "echo it's fine"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_rm(cmd), 0)
+
+    def test_tmpdir_variable(self):
+        with mock.patch.dict(os.environ, {'TMPDIR': '/var/folders/ab/T/'}):
+            self.assertEqual(run_rm('rm -rf "$TMPDIR/x"'), 0)
+            self.assertEqual(run_rm('rm -rf "$OTHER/x"'), 2)
+
+    def test_shell_keywords_and_wrappers(self):
+        for cmd in ("for f in a b; do rm $f; done", "if true; then rm a; fi", "{ rm a; }", "! rm a",
+                    "while x; do rm a; done", "if x; then :; else rm a; fi", "env -- rm a",
+                    "busybox rm a", "doas rm a", "stdbuf -oL rm a", 'r""m a', "r\\m a"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_rm(cmd), 2)
+
+    def test_tmpdir_assigned_in_command(self):
+        with mock.patch.dict(os.environ, {'TMPDIR': '/var/folders/ab/T/'}):
+            for cmd in ("export TMPDIR=/Users/x; rm -rf $TMPDIR/proj", "TMPDIR=/Users/x rm -rf $TMPDIR/proj",
+                        "declare -x TMPDIR=/Users/x; rm -rf ${TMPDIR}/proj"):
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(run_rm(cmd), 2)
+
+    def test_workspace_local_tmp(self):
+        for cmd in ("rm -rf /work/repo/local/tmp/agent-20261126-x", "rm -rf local/tmp/agent-1/sub",
+                    "rm -rf local/tmp/a/../b"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_rm(cmd), 0)
+        for cmd in ("rm -rf local/tmp", "rm -rf local/tmp/..", "rm -rf local/tmp/../x", "rm -rf local/other"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_rm(cmd), 2)
+
+    def test_local_tmp_falls_back_to_process_cwd(self):
+        # Workspace version: $CLAUDE_PROJECT_DIR. loome: the cwd the host starts the hook in.
+        raw = json.dumps({'tool_name': 'Bash', 'tool_input': {'command': 'rm -rf /proj/local/tmp/agent-x'}})
+        with mock.patch('os.getcwd', return_value='/proj'):
+            self.assertEqual(run_rm(None, raw=raw), 0)
+
+    def test_malformed_input_is_allowed(self):
+        self.assertEqual(run_rm(None, raw='not json'), 0)
+        self.assertEqual(run_rm(None), 0)
+        self.assertEqual(run_rm('rm x', tool='Read'), 0)
+        self.assertEqual(run_rm(None, raw=json.dumps({'tool_name': 'Bash', 'tool_input': None})), 0)
+
+
+# --- commit gate (ported workspace tests plus doc-size at commit) --------------------
+
+FAKE_CHECKER = '''import json, sys
+data = json.load(open(sys.argv[2]))
+missing = [g for g in ("tests", "review") if (data.get("evidence") or {}).get(g, {}).get("status") != "passed"]
+if missing:
+    print(f"BLOCK {data['phase']}: Missing evidence: {missing[0]}")
+    sys.exit(1)
+print(f"PASS {data['phase']}: tests, review")
+'''
+
+
+class CommitGateTests(TempDirCase):
+    def setUp(self):
+        super().setUp()
+        self.ws = make_repo(self.tmp / "ws", "master")
+        self.reqs = self.ws / "local/requirements"
+        (self.reqs / "R1").mkdir(parents=True)
+        self.repo = make_repo(self.tmp / "biz", "feature/x")
+        checker = self.tmp / "check_gate.py"
+        checker.write_text(FAKE_CHECKER)
+        for p in (mock.patch.dict(os.environ, {"LOOME_STATE_ROOT": str(self.ws / "local")}),
+                  mock.patch.object(commit_gate, "gate_checker", return_value=checker)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def write_evidence(self, evidence, sub=None, branches=("feature/x",), phase="verified"):
+        d = self.reqs / "R1" / sub if sub else self.reqs / "R1"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "gate-evidence.json").write_text(json.dumps(
+            {"phase": phase, "branches": list(branches), "evidence": evidence}), encoding="utf-8")
+
+    def test_non_commit_and_state_repo_commits_pass(self):
+        self.assertEqual(commit_gate.decide('git status', str(self.repo)), (0, ''))
+        self.assertEqual(commit_gate.decide('git commit -m x', str(self.ws))[0], 0)
+
+    def test_business_commit_without_evidence_is_allowed_with_hint(self):
+        code, message = commit_gate.decide(f'cd {self.repo} && git commit -m x', str(self.ws))
+        self.assertEqual(code, 0)
+        self.assertIn('no gate-evidence.json', message)
+
+    def test_business_commit_blocked_on_missing_evidence(self):
+        self.write_evidence({})
+        code, message = commit_gate.decide(f'git -C {self.repo} commit -m x', str(self.ws))
+        self.assertEqual(code, 2)
+        self.assertIn('Missing evidence', message)
+        self.assertIn('requirements/R1/gate-evidence.json', message)
+
+    def test_only_real_commits_are_checked(self):
+        self.write_evidence({})
+        for cmd in ('git log --grep commit', 'git show commit', f'git -C {self.repo} branch commit',
+                    'echo "git commit"'):
+            self.assertEqual(commit_gate.decide(cmd, str(self.repo))[0], 0, cmd)
+        for cmd in (f'(cd {self.repo} && git commit -m x)', f'{{ cd {self.repo}; git commit; }}',
+                    'FOO=1 git commit -m x', 'git -c user.name=a commit -m "a; cd /tmp"'):
+            self.assertEqual(commit_gate.decide(cmd, str(self.repo))[0], 2, cmd)
+
+    def test_direction_file_is_used_and_other_branches_unaffected(self):
+        self.write_evidence({}, sub="dev-direction3")
+        code, message = commit_gate.decide('git commit -m x', str(self.repo))
+        self.assertEqual(code, 2)
+        self.assertIn('dev-direction3', message)
+        git(self.repo, 'checkout', '-q', '-b', 'feature/other')
+        self.assertEqual(commit_gate.decide('git commit -m x', str(self.repo))[0], 0)
+
+    def test_branch_claimed_twice_is_blocked(self):
+        item = {'status': 'passed', 'evidence': 'ok'}
+        for sub in ('dev-direction1', 'dev-direction2'):
+            self.write_evidence({'tests': item, 'review': item}, sub=sub, phase='implementing')
+        code, message = commit_gate.decide('git commit -m x', str(self.repo))
+        self.assertEqual(code, 2)
+        self.assertIn('claimed by several', message)
+
+    def test_business_commit_passes_with_complete_evidence(self):
+        item = {'status': 'passed', 'evidence': 'ok'}
+        self.write_evidence({'tests': item, 'review': item})
+        self.assertEqual(commit_gate.decide('git commit -m x', str(self.repo)), (0, ''))
+
+    def test_missing_or_broken_checker_allows_with_a_note(self):
+        self.write_evidence({})
+        with mock.patch.object(commit_gate, "gate_checker", return_value=None):
+            code, message = commit_gate.decide('git commit -m x', str(self.repo))
+        self.assertEqual(code, 0)
+        self.assertIn('no gate checker', message)
+        broken = self.tmp / "broken.py"
+        broken.write_text("raise SystemExit(3)\n")
+        with mock.patch.object(commit_gate, "gate_checker", return_value=broken):
+            code, message = commit_gate.decide('git commit -m x', str(self.repo))
+        self.assertEqual(code, 0)
+        self.assertIn('gate checker failed', message)
+
+    def test_doc_budget_blocks_at_commit(self):
+        cfg = self.repo / ".loome/config"
+        cfg.mkdir(parents=True)
+        (cfg / "doc-budget.conf").write_text("warn 2 0 0 notes/*\nblock 3 0 0 *.md\n")
+        (self.repo / "a.md").write_text("1\n")
+        git(self.repo, "add", "a.md")
+        git(self.repo, "commit", "-q", "-m", "a")
+        (self.repo / "notes").mkdir()
+        (self.repo / "notes/w.md").write_text("1\n2\n3\n4\n")
+        git(self.repo, "add", "notes/w.md")
+        self.assertEqual(commit_gate.decide('git commit -m x', str(self.repo))[0], 0)  # warn only
+        (self.repo / "a.md").write_text("1\n2\n3\n4\n")  # modified, not staged
+        self.assertEqual(commit_gate.decide('git commit -m x', str(self.repo))[0], 0)
+        for cmd in ('git commit -am x', 'git commit --all -m x', 'git commit -a -m x'):
+            code, message = commit_gate.decide(cmd, str(self.repo))
+            self.assertEqual(code, 2, cmd)
+            self.assertIn('doc-size: BLOCK a.md: 4 lines', message)
+        self.assertEqual(commit_gate.decide('git commit -m -a', str(self.repo))[0], 0)
+        git(self.repo, "add", "a.md")
+        self.assertEqual(commit_gate.decide('git commit -m x', str(self.repo))[0], 2)
+        # The state-root repository is exempt from the gate, not from doc budgets.
+        self.assertEqual(commit_gate.decide(f'git -C {self.repo} commit -m x', str(self.ws))[0], 2)
+
+    def test_main_output(self):
+        payload = json.dumps({"tool_name": "Bash", "cwd": str(self.repo),
+                              "tool_input": {"command": "git commit -m x"}})
+        out = io.StringIO()
+        with mock.patch('sys.stdin', io.StringIO(payload)), mock.patch('sys.stdout', out):
+            self.assertEqual(commit_gate.main(), 0)
+        self.assertIn('systemMessage', json.loads(out.getvalue()))
+        for raw in ('not json', json.dumps({"tool_name": "Read"}), json.dumps([1])):
+            with mock.patch('sys.stdin', io.StringIO(raw)):
+                self.assertEqual(commit_gate.main(), 0)
+
+
+# --- doc size -------------------------------------------------------------------
+
+CONFIG = """# comment
+skip   0    0      0      local/*
+block  200  0      100    AGENTS.md
+block  3    0      0      */index.md
+warn   0    10     0      docs/*
+warn   2    0      0      *
+"""
+
+
+class DocSizeTests(TempDirCase):
+    def setUp(self):
+        super().setUp()
+        self.repo = make_repo(self.tmp / "repo")
+        (self.repo / ".loome/config").mkdir(parents=True)
+        (self.repo / ".loome/config/doc-budget.conf").write_text(CONFIG)
+
+    def write(self, rel, text):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def check(self, *args, cwd=None):
+        return subprocess.run([sys.executable, str(REPO / "core/hooks/doc_size.py"), "check", *args],
+                              cwd=cwd or self.repo, capture_output=True, text=True)
+
+    def hook(self, payload, cwd=None):
+        return subprocess.run([sys.executable, str(REPO / "core/hooks/doc_size.py"), "hook"],
+                              cwd=cwd or self.repo, input=json.dumps(payload),
+                              capture_output=True, text=True)
+
+    def test_rules_first_match_and_star_crosses_slash(self):
+        self.write("a/b/index.md", "1\n2\n3\n4\n")       # block via */index.md
+        self.write("docs/x.md", "中文中文中文中文中文中文")  # 12 chars, 36 bytes: warn on chars
+        self.write("local/big.md", "x\n" * 50)           # skip
+        self.write("ok.md", "1\n")
+        git(self.repo, "add", "-A")
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("doc-size: BLOCK a/b/index.md: 4 lines, 8 chars, 8 bytes (limit 3/0/0; 0 = none)",
+                      r.stderr)
+        self.assertIn("doc-size: WARN docs/x.md: 0 lines, 12 chars, 36 bytes (limit 0/10/0; 0 = none)",
+                      r.stderr)
+        self.assertNotIn("local/big.md", r.stderr)
+        self.assertTrue(r.stderr.rstrip().endswith("(section on splitting)."))
+
+    def test_staged_checks_the_index(self):
+        path = self.write("a/index.md", "1\n")
+        git(self.repo, "add", "-A")
+        path.write_text("1\n2\n3\n4\n")
+        self.assertEqual(self.check("--staged").returncode, 0)
+        git(self.repo, "add", "-A")
+        self.assertEqual(self.check("--staged").returncode, 1)
+        self.assertEqual(self.check("--staged", cwd=self.repo / "a").returncode, 1)
+
+    def test_files_and_explicit_config(self):
+        self.write("x.md", "1\n2\n3\n")
+        r = self.check("x.md", "missing.md", "/etc/hosts")
+        self.assertEqual(r.returncode, 0)  # warn only
+        self.assertIn("WARN x.md", r.stderr)
+        self.assertIn("no such file: missing.md", r.stderr)
+        self.assertIn("outside repository: /etc/hosts", r.stderr)
+        alt = self.write("alt.conf", "block 1 0 0 *\n")
+        self.assertEqual(self.check("--config", str(alt), "x.md").returncode, 1)
+        self.assertEqual(self.check("--config", "nope.conf", "x.md").returncode, 2)
+        self.assertEqual(self.check("--bogus").returncode, 2)
+
+    def test_without_config_nothing_is_checked(self):
+        (self.repo / ".loome/config/doc-budget.conf").unlink()
+        self.write("x.md", "x\n" * 999)
+        with mock.patch.object(doc_size, "INSTALL_ROOT", self.tmp / "no-install"):
+            self.assertIsNone(doc_size.find_config(self.repo, None))
+        self.assertEqual(self.check("x.md").returncode, 0)
+
+    def test_hook_reports_with_hints(self):
+        block = self.write("a/index.md", "1\n2\n3\n4\n")
+        r = self.hook({"cwd": str(self.repo), "tool_input": {"file_path": str(block)}})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("BLOCK a/index.md", r.stderr)
+        self.assertIn("the commit will fail", r.stderr)
+        warn = self.write("w.md", "1\n2\n3\n")
+        r = self.hook({"tool_input": {"file_path": str(warn)}})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("Over a WARN budget", r.stderr)
+        ok = self.write("o.md", "1\n")
+        for payload in ({"tool_input": {"file_path": str(ok)}},
+                        {"tool_input": {"file_path": str(self.write("x.txt", "1\n2\n3\n"))}},
+                        {"tool_input": {"file_path": str(self.repo / "gone.md")}},
+                        {"tool_input": None}, {}):
+            self.assertEqual(self.hook(payload).returncode, 0, payload)
+        r = subprocess.run([sys.executable, str(REPO / "core/hooks/doc_size.py"), "hook"],
+                           input="not json", capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+
+    def test_hook_without_git_uses_payload_cwd(self):
+        plain = self.tmp / "plain"
+        (plain / ".loome/config").mkdir(parents=True)
+        (plain / ".loome/config/doc-budget.conf").write_text(CONFIG)
+        (plain / "d").mkdir()
+        f = plain / "d/index.md"
+        f.write_text("1\n2\n3\n4\n")
+        r = self.hook({"cwd": str(plain), "tool_input": {"file_path": str(f)}}, cwd=plain)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("BLOCK d/index.md", r.stderr)
+        self.assertEqual(self.hook({"tool_input": {"file_path": str(f)}}, cwd=plain).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

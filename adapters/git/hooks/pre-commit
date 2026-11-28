@@ -1,10 +1,15 @@
 #!/bin/sh
 # Pre-commit check installed by loome: refuse the commit when the loome
-# installation is broken (missing/modified managed files, broken pointers).
+# installation is broken (missing/modified managed files, broken pointers)
+# or when a staged Markdown file is over a BLOCK size budget.
 root=$(git rev-parse --show-toplevel) || exit 1
 script="$root/.loome/install/loome.py"
 if [ ! -f "$script" ]; then
   echo "loome pre-commit: $script not found; reinstall loome or unset core.hooksPath" >&2
   exit 1
 fi
-exec python3 "$script" doctor --repo "$root" --quiet
+python3 "$script" doctor --repo "$root" --quiet || exit 1
+# Doc-size budgets (no-op without a doc-budget.conf); warnings print but do not block.
+docs="$root/.loome/core/hooks/doc_size.py"
+[ -f "$docs" ] || exit 0
+exec python3 "$docs" check --staged

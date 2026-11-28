@@ -1,0 +1,34 @@
+# hooks
+
+loome's built-in agent hooks, ported from the workspace. Each is declared once in [pointers.json](pointers.json) as a `hook` on a common event, with an `id`; every host adapter maps it into its own hook file (see [install/README.md](../../install/README.md)). The scripts use only the Python standard library, read the host's hook JSON on stdin, and treat malformed input as "allow". They never write into the repository they check.
+
+| id | event / matcher | script | blocks with exit 2 when |
+| --- | --- | --- | --- |
+| `commit-gate` | `pre_tool_use` / `Bash` | [commit_gate.py](commit_gate.py) | a `git commit` would take a Markdown file over a BLOCK budget, or the branch's gate evidence fails |
+| `rm-guard` | `pre_tool_use` / `Bash` | [rm_guard.py](rm_guard.py) | `rm`, `unlink` or `find -delete` targets something outside a temporary directory (use `trash`) |
+| `doc-size` | `post_tool_use` / `Write\|Edit\|MultiEdit` | [doc_size.py](doc_size.py) `hook` | the edited Markdown file is over its budget (WARN or BLOCK), so the agent splits it now |
+
+Host commands are `f="{loome}/core/hooks/<script>"; [ -f "$f" ] || exit 0; exec python3 "$f"`: once the install is gone the pointer does nothing instead of blocking every tool call.
+
+## Which hosts register which
+
+A host adapter registers every hook unless its `hook-host` lists the id in `skip_hooks`; each adapter's README says which it skips and why. The version-control adapter's commit hook (repo installs only) also runs `doc_size.py check --staged`.
+
+## Commit gate
+
+- **Gate evidence** lives in the state root of the active install: `<state root>/requirements/<id>/gate-evidence.json` for the integration branch and `<state root>/requirements/<id>/<direction>/gate-evidence.json` for each direction. The file whose `branches` lists the current branch is checked by the delivery workflow's gate checker, found in the install as `*/skills/*/scripts/check_gate.py` (CLI `--evidence <file>`: exit 0 pass, 1 block with the reason on stdout). With no checker installed, or if it crashes, the commit is allowed with a note. Two files claiming one branch block. No file: allowed, with a hint.
+- Commits in the repository that holds the state root (and a repo install's own repository) are not gate-checked, like the workspace's own commits.
+- **Doc budgets at commit.** The staged Markdown files (plus modified tracked files for `-a` / `--all`) are checked against the repo's budget; a BLOCK overrun blocks. This gives user installs, which set no commit hook in version control, the commit-time check the workspace got from its own pre-commit hook.
+
+## Doc-size budgets
+
+One implementation for the commit check, the post-edit hook and the CLI (`doc_size.py check [--config FILE] [--staged | FILE...]`, exit 0/1/2 as the workspace's `check-doc-size.sh`). It replaces the workspace's `check-doc-size.sh`, its post-edit hook wrapper and the bot's `doc_size_hook.py`, which repeated the same rules.
+
+- Budget file: `<repo>/.loome/config/doc-budget.conf`, else the active install's `config/doc-budget.conf`; none means nothing is checked. Format unchanged from the workspace (`<mode> <max_lines> <max_chars> <max_bytes> <pattern>`, first match wins, `*` also matches `/`).
+- The hook does not need git: when git cannot read the repository (a sandbox), the root is the hook input's `cwd`.
+
+## Differences from the workspace versions
+
+- rm guard: a payload without `cwd` falls back to the process cwd, not a host-specific project-dir variable. `<cwd>/local/tmp` stays an allowed temporary root.
+- commit gate: evidence is under the state root's `requirements/` instead of `<workspace>/local/requirements/` (the same place when `LOOME_STATE_ROOT` is the workspace's `local/`); the checker is found in the install instead of imported from the workspace; the doc-budget check at commit is new; messages name evidence relative to the state root.
+- doc size: no `--config` means auto-locating the budget (the workspace script required it); the hook also accepts an absolute `--config`.

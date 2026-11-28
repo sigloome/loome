@@ -37,6 +37,10 @@ loome 的通用事件（Spec Kit 的 6 个）在两个宿主上都有同名事�
 | `stop` | Stop | Stop |
 | `session_end` | SessionEnd | SessionEnd |
 
+## 内置 hook
+
+`core/hooks` 的三个 hook 里，Codex 只登记 `commit-gate`（`pointers.json` 里 hook-host 的 `skip_hooks` 跳过 `rm-guard`、`doc-size`），安装时同样写信任记录。原因：Codex 唯一的硬性强制是提交检查（decisions 2026-11-28）；`apply_patch` 的输入没有 `file_path`，文档体积要另写 patch 解析，提交时的检查已覆盖；删除交给 Codex 自己的审批和沙箱。实测未做：Codex 下 `PreToolUse` 真正拦截一次 `git commit`（本机 Codex 跑不了模型）。
+
 ## Codex 缺的或不同的
 
 - hook 需要信任记录才运行（Claude 不需要）；loome 自己写，算法依赖 Codex 内部实现。hook 的 cwd 是会话 cwd，没有项目目录变量。

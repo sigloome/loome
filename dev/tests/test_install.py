@@ -19,6 +19,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SOURCE_ITEMS = ("core", "profiles", "practices", "install", "adapters")
 SKILL = "core/skills/loome-doctor"
+CORE_HOOKS = "core/hooks"
 HOST_HOME_VARS = ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
 
 
@@ -30,6 +31,8 @@ def sh(cwd, *args, env=None, check=True):
 
 
 class LoomeTestCase(unittest.TestCase):
+    WITH_CORE_HOOKS = False
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="loome-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -46,6 +49,10 @@ class LoomeTestCase(unittest.TestCase):
         for item in SOURCE_ITEMS:
             shutil.copytree(REPO / item, self.source / item,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        # The built-in hooks (core/hooks) would add entries to every host file;
+        # tests about install mechanics run without them, test_hooks.py with them.
+        if not self.WITH_CORE_HOOKS:
+            shutil.rmtree(self.source / CORE_HOOKS)
         self.repo = self.git_init(self.tmp / "repo")
         (self.repo / "README.md").write_text("repo\n")
         self.outside = self.tmp / "outside"
