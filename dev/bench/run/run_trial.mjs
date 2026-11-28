@@ -211,7 +211,17 @@ async function main() {
 
   try {
     const q = query({ prompt: input(), options });
-    for await (const m of q) {
+    const it = q[Symbol.asyncIterator]();
+    let grace = false;  // all background subagents reported: allow a short wait for the turn their last notification starts
+    for (;;) {
+      let nx;
+      if (grace) {
+        nx = await Promise.race([it.next(), new Promise((r) => setTimeout(() => r(null), 25000))]);
+        if (nx === null) break;
+      } else nx = await it.next();
+      if (nx.done) break;
+      const m = nx.value;
+      if (m.type === "assistant") grace = false;
       const line = JSON.stringify(m);
       if (token && line.includes(token)) trial.secret_leak_seen = true;
       log.write(scrub(line) + "\n");
@@ -230,6 +240,7 @@ async function main() {
         const pending = (st.started_in_background ?? 0) - (st.completed ?? 0) - (st.failed ?? 0)
           - (k.parent ?? 0) - (k.user ?? 0) - (k.system ?? 0);
         if (pending > 0) continue;
+        if ((st.started_in_background ?? 0) > 0) { grace = true; continue; }
         release(); break;
       }
     }
