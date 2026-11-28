@@ -72,7 +72,7 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 
 | Command | What it does |
 | --- | --- |
-| `config` | the resolved config, rules file, workdir and data CLI in use |
+| `config` | the config file and repo root, `project`, the resolved `paths` (intake rules, intake guide, requirements workdir, provider rules), `entrypoints`, the data CLI and the known intake sources |
 | `data <command> …` | runs `loome data <command> …` with its own envelope and exit codes |
 | `tasks <iteration>` | the iteration's tasks (records whose `parent` is it) |
 | `intake add/list/show/decide/edit/repro/start/apply-rules …` | the intake queue; see [docs/intake.md](docs/intake.md) |
