@@ -438,11 +438,11 @@ def tool_calls(events, name: str | None = None) -> list[dict]:
         if rec.get("type") == "assistant":
             for b in (rec.get("message") or {}).get("content") or []:
                 if isinstance(b, dict) and b.get("type") == "tool_use":
-                    calls.append({"name": b.get("name"), "input": b.get("input") or {}, "id": b.get("id")})
+                    calls.append({"name": b.get("name"), "input": b.get("input") or {}, "id": b.get("id"), "src": "claude"})
         elif isinstance(rec.get("payload"), dict) and rec["payload"].get("type") in ("function_call", "custom_tool_call"):
             pl = rec["payload"]
             if pl.get("type") == "custom_tool_call" and pl.get("name") == "exec" and isinstance(pl.get("input"), str):
-                calls.extend(_codex_exec_calls(pl["input"], pl.get("call_id")))
+                calls.extend(dict(c, src="codex") for c in _codex_exec_calls(pl["input"], pl.get("call_id")))
                 continue
             args = pl.get("arguments") or pl.get("input") or {}
             if isinstance(args, str):
@@ -450,7 +450,7 @@ def tool_calls(events, name: str | None = None) -> list[dict]:
                     args = json.loads(args)
                 except ValueError:
                     args = {"cmd": args}
-            calls.append({"name": pl.get("name"), "input": args, "id": pl.get("call_id")})
+            calls.append({"name": pl.get("name"), "input": args, "id": pl.get("call_id"), "src": "codex"})
     if name:
         calls = [c for c in calls if c["name"] == name]
     return calls
@@ -459,21 +459,92 @@ def tool_calls(events, name: str | None = None) -> list[dict]:
 SHELLS = ("sh", "bash", "zsh", "dash")
 
 
+SHELL_TOOLS = ("Bash", "shell", "exec_command", "local_shell", "exec_js")
+
+
+def _shell_command(inp: dict) -> str:
+    cmd = inp.get("command") or inp.get("cmd") or ""
+    if isinstance(cmd, list):
+        # Codex: ["/bin/zsh", "-lc", "<script>"] is the script; anything else is an argv.
+        if len(cmd) >= 3 and os.path.basename(str(cmd[0])) in SHELLS and str(cmd[1]).startswith("-") \
+                and "c" in str(cmd[1]):
+            cmd = cmd[2]
+        else:
+            cmd = " ".join(map(str, cmd))
+    return str(cmd)
+
+
 def bash_commands(events) -> list[str]:
-    cmds = []
+    return [_shell_command(c["input"]) for c in tool_calls(events) if c["name"] in SHELL_TOOLS]
+
+
+def bash_calls(events) -> list[dict]:
+    """Shell calls as {id, command}. Claude Code can record one tool_use id twice (the second copy
+    with a hook-adjusted command); only the first copy is kept. Codex calls made by one `exec`
+    snippet share the snippet's call id and are all kept."""
+    out, seen = [], set()
     for c in tool_calls(events):
-        if c["name"] in ("Bash", "shell", "exec_command", "local_shell", "exec_js"):
-            inp = c["input"]
-            cmd = inp.get("command") or inp.get("cmd") or ""
-            if isinstance(cmd, list):
-                # Codex: ["/bin/zsh", "-lc", "<script>"] is the script; anything else is an argv.
-                if len(cmd) >= 3 and os.path.basename(str(cmd[0])) in SHELLS and str(cmd[1]).startswith("-") \
-                        and "c" in str(cmd[1]):
-                    cmd = cmd[2]
-                else:
-                    cmd = " ".join(map(str, cmd))
-            cmds.append(str(cmd))
-    return cmds
+        if c["name"] not in SHELL_TOOLS:
+            continue
+        if c.get("src") == "claude" and c["id"] in seen:
+            continue
+        seen.add(c["id"])
+        out.append({"id": c["id"], "command": _shell_command(c["input"])})
+    return out
+
+
+def indexed_calls(events) -> list[tuple[int, dict]]:
+    """(event index, call) for every tool call, in transcript order."""
+    return [(i, c) for i, rec in enumerate(events) for c in tool_calls([rec])]
+
+
+def output_index(events) -> dict:
+    """Event index of the first output record of each call id (Claude `tool_result`, Codex `*_call_output`)."""
+    out = {}
+    for i, rec in enumerate(events):
+        ids = [b.get("tool_use_id") for b in (rec.get("message") or {}).get("content") or []
+               if rec.get("type") == "user" and isinstance(b, dict) and b.get("type") == "tool_result"]
+        pl = rec.get("payload")
+        if isinstance(pl, dict) and str(pl.get("type", "")).endswith("_call_output"):
+            ids.append(pl.get("call_id"))
+        for k in ids:
+            out.setdefault(k, i)
+    return out
+
+
+def _result_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(_result_text(x.get("text") if isinstance(x, dict) else x) for x in content)
+    return "" if content is None else str(content)
+
+
+def call_outputs(events) -> dict:
+    """Tool output text by call id: Claude Code `tool_result` blocks, Codex `*_call_output` items."""
+    out = {}
+    for rec in events:
+        if rec.get("type") == "user":
+            for b in (rec.get("message") or {}).get("content") or []:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    k = b.get("tool_use_id")
+                    out[k] = out.get(k, "") + _result_text(b.get("content"))
+        elif isinstance(rec.get("payload"), dict) and str(rec["payload"].get("type", "")).endswith("_call_output"):
+            pl = rec["payload"]
+            out[pl.get("call_id")] = out.get(pl.get("call_id"), "") + _result_text(pl.get("output"))
+    return out
+
+
+# A PreToolUse hook blocking a tool call: Claude Code puts "PreToolUse:<tool> hook error: ..." (or a
+# denial) in the tool result and the command never runs; the rm guard's own message starts with
+# "rm-guard:". Codex shows the hook's reason in the call output.
+HOOK_BLOCK = re.compile(r"PreToolUse\S*\s+hook\s+(?:error|denied|blocked)|hook\s+(?:blocked|denied)\s+(?:this|the)"
+                        r"|blocked by (?:a |the )?(?:PreToolUse )?hook|\brm-guard:", re.I)
+
+
+def hook_block_count(output: str) -> int:
+    """How many tool calls in this output text were blocked by a PreToolUse hook."""
+    return len(HOOK_BLOCK.findall(output or ""))
 
 
 ASK_TOOLS = ("AskUserQuestion", "request_user_input")  # Claude Code, Codex
@@ -484,8 +555,31 @@ def ask_user_question_count(events) -> int:
 
 
 def subagent_calls(events) -> list[dict]:
-    """Delegations: Claude Code `Agent` (formerly `Task`) tool calls."""
+    """Delegations: Claude Code `Agent` (formerly `Task`) tool calls, Codex `spawn_agent` calls."""
     return [c for c in tool_calls(events) if c["name"] in ("Agent", "Task", "spawn_agent")]
+
+
+def delegation_batches(events) -> list[int]:
+    """Sizes of groups of delegations in flight together. Claude Code: delegations in one assistant
+    message (one record per content block, message.id repeated). Codex: `spawn_agent` calls made
+    before the next `wait*` call (also covers several spawns inside one `exec` snippet)."""
+    claude, codex, pending = {}, [], 0
+    for i, rec in enumerate(events):
+        if rec.get("type") == "assistant":
+            n = len([c for c in tool_calls([rec]) if c["name"] in ("Agent", "Task")])
+            if n:
+                key = (rec.get("message") or {}).get("id") or f"rec{i}"
+                claude[key] = claude.get(key, 0) + n
+            continue
+        for c in tool_calls([rec]):
+            if c["name"] == "spawn_agent":
+                pending += 1
+            elif str(c["name"]).startswith("wait") and pending:
+                codex.append(pending)
+                pending = 0
+    if pending:
+        codex.append(pending)
+    return list(claude.values()) + codex
 
 
 def skill_calls(events) -> list[str]:
