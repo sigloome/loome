@@ -130,14 +130,41 @@ class Ctx:
 
 # ---- builtin steps ---------------------------------------------------------------
 
+def implicit_workspace_sha(ctx, repos):
+    """Workspace sha for a task that does not list the workspace (business-repo-only tasks).
+
+    Both arms always need the workspace project root (arm A: the harness, arm B: the loome project
+    root), so it is added implicitly: the newest workspace master commit at or before the base
+    commit time of the task's source repo (its `[[repos]]` sha, else the first listed repo). When
+    the workspace has no commit that old, or the time cannot be read, master HEAD is used."""
+    ws = ctx.workspace_src
+    ref = next((r for r in ("master", "main", "HEAD")
+                if sh(["git", "-C", ws, "rev-parse", "--verify", "-q", f"{r}^{{commit}}"], check=False).returncode == 0),
+               "HEAD")
+    head = sh(["git", "-C", ws, "rev-parse", ref]).stdout.strip()
+    src_id = ctx.task.get("source", {}).get("repo")
+    base = next((r for r in repos if r["id"] == src_id), repos[0] if repos else None)
+    if base is not None:
+        t = sh(["git", "-C", ctx.code_root / base["id"], "log", "-1", "--format=%cI", base["sha"]], check=False)
+        if t.returncode == 0 and t.stdout.strip():
+            old = sh(["git", "-C", ws, "rev-list", "-1", f"--before={t.stdout.strip()}", ref], check=False).stdout.strip()
+            if old:
+                return old
+    return head
+
+
 def repo_list(ctx):
+    cached = getattr(ctx, "_repos", None)
+    if cached is not None:
+        return cached
     repos = [dict(r) for r in ctx.task.get("repos", [])]
     if not any(r["id"] == "workspace" for r in repos):
         src = ctx.task.get("source", {})
         if src.get("repo") == "workspace" and src.get("sha"):
             repos.insert(0, {"id": "workspace", "sha": src["sha"]})
         else:
-            raise BuildError("task has no workspace repo entry and source.repo is not workspace", 2)
+            repos.insert(0, {"id": "workspace", "sha": implicit_workspace_sha(ctx, repos)})
+    ctx._repos = repos
     return repos
 
 

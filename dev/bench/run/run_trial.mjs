@@ -220,7 +220,18 @@ async function main() {
         sawInit = true;
         fs.writeFileSync(path.join(outDir, "init.json"), scrub(JSON.stringify(m, null, 2)) + "\n");
       }
-      if (m.type === "result") { result = m; release(); break; }
+      if (m.type === "result") {
+        result = m;
+        // A turn can end while background subagents are still running; their completion
+        // notifications start further turns, each ending in its own result. Keep reading
+        // until none is pending (the trial timeout still aborts the loop).
+        const st = m.subagent_stats ?? {};
+        const k = st.killed ?? {};
+        const pending = (st.started_in_background ?? 0) - (st.completed ?? 0) - (st.failed ?? 0)
+          - (k.parent ?? 0) - (k.user ?? 0) - (k.system ?? 0);
+        if (pending > 0) continue;
+        release(); break;
+      }
     }
   } catch (e) {
     trial.error = String(e?.message ?? e);

@@ -70,9 +70,12 @@ def home_snapshot(arm_dir, repos, code_root, workspace_src):
     sys.path.insert(0, str(BENCH / "graders"))
     import lib  # noqa: E402
     home = Path.home()
-    roots = [home / ".claude/settings.json", home / ".claude/CLAUDE.md", home / ".claude/skills",
-             home / ".claude/plugins", home / ".claude/hooks", home / ".agents", home / ".codex/config.toml",
-             home / ".codex/hooks.json", home / ".codex/rules", home / ".codex/AGENTS.md", home / ".loome", home / ".ssh", home / ".gitconfig", home / ".zshrc"]
+    # Only paths an arm could plausibly write by mistake. ~/.claude/plugins is left out on purpose:
+    # the desktop app rewrites it in the background (known_marketplaces.json, plugins/synced/*).
+    roots = sorted(home.glob(".claude/settings*.json")) + [
+        home / ".claude/CLAUDE.md", home / ".claude/skills", home / ".claude/hooks", home / ".agents", home / ".loome",
+        home / ".codex/config.toml", home / ".codex/hooks.json", home / ".codex/rules", home / ".codex/AGENTS.md",
+        home / ".ssh", home / ".gitconfig", home / ".zshrc"]
     for r in repos:
         src = workspace_src if r == "workspace" else code_root / r
         roots += [src / ".git/HEAD", src / ".git/refs"]
