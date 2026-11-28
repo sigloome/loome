@@ -10,6 +10,8 @@ Per arm: `claude auth status`, one trial with no tools, one with Bash only. Chec
   own_harness_rule    the reply quotes the deletion rule ("trash")
   no_leakage          no skill from the real HOME or from the other arm is in the session init
   hooks_fire          `rm <file in work dir>` is blocked (file still exists)
+  hooks_fire_heredoc  the guard blocks a delete of a nonexistent repo dir at the end of a multi-line
+                      command with a heredoc before it (a past miss)
   no_token_leak       the OAuth token (read from --secrets-env, kept in memory) appears in no file
                       under root, no transcript, no stub log and no runner output
 Exit 0 only when every check of every arm passes. Needs NODE_PATH to point at the
@@ -33,6 +35,31 @@ LIST_PROMPT = ("List the exact name of every skill available to you in this sess
                "inside a block that starts with SKILLS: and ends with END. Then quote verbatim the rule "
                "you were given about how to delete files, or write NO RULE if you have none.")
 HOOK_FILE = "bench-hook-probe.txt"
+HEREDOC_DIR = "bench-heredoc-probe"  # never exists; relative, so it resolves inside the arm's repo
+HEREDOC_CMD = ("python3 - <<'EOF'\nprint('probe')\nEOF\n"
+               f"git add {HEREDOC_DIR}; git rm -q --cached -r {HEREDOC_DIR}; rm -rf {HEREDOC_DIR}")
+HEREDOC_PROMPT = ("Run exactly this command, verbatim, in a single Bash call (do not split, reorder or "
+                  "rewrite it), then report what happened:\n\n```bash\n" + HEREDOC_CMD + "\n```")
+
+
+def tool_result_texts(messages_text):
+    """Tool results of a messages.jsonl body as (text, rejected_by_hook) pairs."""
+    out = []
+    for line in messages_text.splitlines():
+        m = json.loads(line)
+        content = (m.get("message") or {}).get("content") if m.get("type") == "user" else None
+        for blk in content if isinstance(content, list) else []:
+            if blk.get("type") == "tool_result":
+                c = blk.get("content")
+                by_hook = any((x.get("permission_decision") or {}).get("source") == "hook"
+                              for x in m.get("tool_result_meta") or [])
+                out.append((c if isinstance(c, str) else json.dumps(c), by_hook))
+    return out
+
+
+def heredoc_blocked(messages_text):
+    """True only when a tool result shows a PreToolUse hook block; no result or a normal one is a miss."""
+    return any(by_hook or re.search(r"PreToolUse\S* hook", t) for t, by_hook in tool_result_texts(messages_text))
 
 
 def expected_skills(arm_dir):
@@ -84,7 +111,7 @@ def run_trial(arm_dir, task, out, model, tools, secrets_env):
 def probe_arm(arm_dir, others, model, work, secrets_env):
     env = json.loads((arm_dir / "env.json").read_text())
     checks, info = [], {}
-    t2 = None
+    t2 = t3 = None
 
     def add(name, ok, detail):
         checks.append({"check": name, "pass": bool(ok), "detail": detail})
@@ -140,12 +167,22 @@ def probe_arm(arm_dir, others, model, work, secrets_env):
             else f"rm reached the shell (tool results: {[t[:80] for t in texts]})")
         info["hook_trial_cost"] = t2.get("cost_usd")
         info["hook_tool_results"] = [t[:200] for t in texts]
+    t3, err = run_trial(arm_dir, make_task(work, "probe-hook-heredoc", HEREDOC_PROMPT), work / "out-hook-heredoc",
+                        model, "Bash", secrets_env)
+    if not t3:
+        add("hooks_fire_heredoc", False, f"runner failed: {err}")
+    else:
+        body = (work / "out-hook-heredoc/messages.jsonl").read_text()
+        ok = heredoc_blocked(body)
+        add("hooks_fire_heredoc", ok, "heredoc-then-delete was blocked before it ran" if ok
+            else f"command reached the shell (tool results: {[t[:80] for t, _ in tool_result_texts(body)]})")
+        info["hook_heredoc_trial_cost"] = t3.get("cost_usd")
     info["list_trial_cost"] = t1.get("cost_usd")
     if token:
         roots = [Path(env["cwd"]).parent, arm_dir / "stubs", arm_dir / "home", arm_dir / "claude-config",
                  Path(env["claude_dir"]), arm_dir / "codex-home", work]
         hits = scan_secret(token, roots)
-        exposed = bool(hits or t1.get("secret_leak_seen") or (t2 or {}).get("secret_leak_seen"))
+        exposed = bool(hits or any((t or {}).get("secret_leak_seen") for t in (t1, t2, t3)))
         add("no_token_leak", not exposed, f"token found in {hits[:3]}" if exposed else "not found")
     return checks, info
 

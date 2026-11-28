@@ -46,7 +46,7 @@ PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
 PROXY = ("127.0.0.1", 7897)
 NEEDS_LIVE = "skipped: needs a live run"
 LIVE_CHECKS = ["auth_login", "auth", "own_harness_skills", "own_harness_rule", "no_leakage",
-               "hooks_fire", "no_token_leak"]
+               "hooks_fire", "hooks_fire_heredoc", "no_token_leak"]
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
