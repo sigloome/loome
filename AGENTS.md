@@ -9,3 +9,6 @@
 - 方案还没定的地方，先在 `docs/decisions.md` 里讨论并记下结论，再建目录或写代码。
 - 用户做出或修改决定时，当场写进 `docs/decisions.md`，在该节的“用户原话”里原文照录用户的回复；整理出的决定与原话不符时，以原话为准，修正决定和受影响的文档、skill。
 - 推送：`main` 上经过评审的提交自动推送（GitHub 和 GitLab 镜像），不强推；其他分支不推。
+- **Development workflow.** loome's own changes follow the development process (`core/skills/following-development-process/`) and the review process (`core/skills/reviewing-changes/`), within the change-scope rule (`core/rules/change-scope.md`).
+- **Tests.** New or changed main functions come with tests in `dev/tests/`. Tests use a fake `HOME` (and `CODEX_HOME`) and temporary repos, never the real home directory.
+- **Before anything merges into `main`:** rebase the branch onto the current `main` and run `sh dev/check.sh` (the full suite); it must print `PASS`. An independent review must also have cleared its must-fix items. Only then fast-forward `main` and push. A failing or skipped check means no merge.

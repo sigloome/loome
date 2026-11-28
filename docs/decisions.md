@@ -2,6 +2,17 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-28 (loome's own pre-merge check: decided by the agent)
+
+This puts the user's direction "loome's own development follows the development workflow, and testing is part of it" (2026-11-28, bench preflight section below) into practice. The main session asked for it. It conflicts with nothing the user said, and the user can overturn it.
+
+- **Rule in `AGENTS.md`.** Main functions that are new or changed come with tests in `dev/tests/`. Before a merge into `main`, the full suite must pass on the branch rebased onto current `main`, and an independent review must clear its must-fix items. The rule links to the ported development-process and review skills and the change-scope rule; it does not repeat them.
+- **Enforcement: `dev/check.sh`, which the merge step must run.** The script runs the full suite and prints `PASS` or `FAIL … do not merge`. It is lighter than the alternative of the self-installed commit gate running the suite in the loome repo:
+  - the suite takes about 2–3 minutes, which would block every commit, not only merges;
+  - `main` advances by fast-forward, which runs no git hook, so a hook could not guard the merge itself;
+  - the commit gate is shared by every repo install, and loome-only logic does not belong in it.
+- **No CI for now.** No GitHub Actions. The check is a step of the merge procedure in `AGENTS.md`, not something a machine forces.
+
 ## 2026-11-28 (always-on rules through a session-start hook: decided by the agent)
 
 The main session decided this. The reason: the A/B stage-0 check found that rules were not reaching arm B. loome's rules live in `core/router.md` and `core/rules/`, but the `AGENTS.md` block is off by default. So the loome-arm agent could not quote the "use trash" deletion rule, which the workspace arm could. The decision follows the recorded ones: `AGENTS.md` is left alone by default, and hooks are stateless pointers. It conflicts with nothing the user said, and the user can overturn it.
