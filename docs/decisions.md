@@ -63,6 +63,19 @@ The user's direction; to be surveyed, nothing decided yet.
 > This flow is quite similar with quite similar to the way we, to the way we build a field,
 > Build a feature so I thought it so maybe I think we should show this this bug and feature should sell workflow basically but they do have some separate requirements, yeah that's what I think and do you mean server survey on this topic and make some suggestions.
 
+## 2026-11-28 (store for the first version: local SQLite)
+
+- **The first version stores project data locally in SQLite.** Optimizing the store, including a shared online one, comes later. 〔Agent's reading: "circle" is dictation for SQLite.〕
+- 〔Agent's reading of the consequences, not the user's words:〕
+  - This defers the survey's provisional direction (workspace `M3-store-selection.md`: Postgres with PostgREST and row-level security, tried on Supabase) and its trials T1 to T4.
+  - Cloud-session access and colleagues writing, both confirmed as needs in "store selection: constraint answers", are not met in the first version.
+  - The loome CLI should keep the store behind its own interface, so that a shared store can replace it later without changing the commands agents use.
+  - The ID scheme, merging the requirement and iteration levels, and whether intake goes into a shared store stay open.
+
+### 用户原话
+
+> I think we should go with circle and store information data locally in the first version, and we will optimize it later
+
 ## 2026-11-28 (store selection: constraint answers)
 
 The user's answers to the store survey's constraint questions (workspace `local/research/harness-agnostic-core/M3-store-selection.md` §2.3), as relayed by the main session.
