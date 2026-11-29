@@ -122,7 +122,9 @@ _UNTRACK = " (untrack it with `git rm --cached <path>`, then ignore it)"
 
 def _tracked(repo: Path, prefix: str = "") -> list[str]:
     try:
-        proc = git(repo, "ls-files", "-z", "--", prefix or ".", check=False)
+        # No fsmonitor: a repo's own config must not make doctor run its command.
+        proc = git(repo, "-c", "core.fsmonitor=false", "ls-files", "-z", "--", prefix or ".",
+                   check=False)
     except OSError:  # no git on this machine: nothing to report
         return []
     return [f for f in proc.stdout.split("\0") if f] if proc.returncode == 0 else []
