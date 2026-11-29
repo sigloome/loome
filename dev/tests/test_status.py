@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_install import LoomeTestCase  # noqa: E402
 
-READ_ONLY = ("status", "--help", "install --dry-run", "install --user --dry-run")
+READ_ONLY = ("status", "--help")
 
 
 class StatusTests(LoomeTestCase):

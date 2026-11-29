@@ -34,7 +34,7 @@ python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 python3 ~/.loome/install/loome.py status [--user | --repo <仓库根>]
 ```
 
-`status` is read-only and always exits 0. It prints the install in use, the source commit it came from, the state root, the environment the last restore applied (person extensions and posture), the person layer, the restored clones, and the exact commands to copy. Agents run it instead of exploring the install with shell listings, which ask for permission. loome's core policy allows `status`, `--help`, and `install --dry-run` (also `install --user --dry-run`), like `doctor` and `state-root`.
+`status` is read-only and exits 0 when an install is in use. It prints the install in use, the source commit it came from, the state root, the environment the last restore applied (person extensions and posture), the person layer, the restored clones, and the exact commands to copy. Agents run it instead of exploring the install with shell listings, which ask for permission. loome's core policy allows `status` and `--help`, like `doctor` and `state-root`. `install --dry-run` is not allowed: it runs only from a source checkout, which no `{loome}` rule names.
 
 | 命令 | 0 | 1 | 2 | 3 |
 | --- | --- | --- | --- | --- |

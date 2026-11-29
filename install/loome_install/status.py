@@ -32,10 +32,11 @@ def run(scope: Scope, out) -> int:
     try:
         led = ledger.load(scope)
     except LoomeError:
-        led = None
+        print("installed: ledger unreadable (run doctor)", file=out)
+        led = False
     if led is None:
         print("installed: no (run `install` from a loome source checkout)", file=out)
-    else:
+    elif led:
         src = led.get("source") or {}
         commit = (src.get("commit") or "unknown")[:12]
         print(f"installed: yes, from source commit {commit}"
@@ -60,7 +61,6 @@ def run(scope: Scope, out) -> int:
         ("check this install", f"{launcher} doctor"),
         ("this summary", f"{launcher} status"),
         ("all commands and options", f"{launcher} --help"),
-        ("what an install would change", f"{launcher} install --dry-run"),
         ("rebuild an environment (writes)", f"{launcher} restore --env local|cloud|bot|colleague "
                                             "[--person DIR] [--repo CLONE]"),
         ("retention of a clone", f"{launcher} retention check --repo CLONE"),
