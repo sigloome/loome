@@ -4,6 +4,8 @@
     "allow": [
       ["python3", "{loome}/install/loome.py", "doctor"], ["python3", "{loome}/install/loome.py", "state-root"],
       ["python3", "{loome}/install/loome.py", "status"], ["python3", "{loome}/install/loome.py", "--help"],
+      ["python3", "{loome}/install/loome.py", "retention", "check"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "--help"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "--help"],
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "config"],
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "q"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "get"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "history"],
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "list"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "show"],

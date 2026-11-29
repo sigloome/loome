@@ -105,6 +105,28 @@ def _launch_helper(argv: list[str]) -> int | None:
     return secrets.secret_headers(SOURCE_ROOT, bearer, headers)
 
 
+# Without --all, doctor lists a long result as at most this many problems of each kind (for
+# pointers, of each kind and target), so its
+# output needs no `head` or `tail` and a rare problem is never hidden behind a common one.
+DOCTOR_FULL_UP_TO = 25
+DOCTOR_PER_KIND = 5
+
+
+def _shorten(problems: list[str]) -> list[str]:
+    if len(problems) <= DOCTOR_FULL_UP_TO:
+        return problems
+    seen: dict[str, int] = {}
+    out = []
+    for prob in problems:
+        group = status.kind_of(prob)
+        if group.startswith("pointer "):  # a missing git config differs from a missing allow rule
+            group += " " + (prob.partition(": ")[2].split() or [""])[0]
+        seen[group] = seen.get(group, 0) + 1
+        if seen[group] <= DOCTOR_PER_KIND:
+            out.append(prob)
+    return out
+
+
 def _retention_problems() -> list[str]:
     """Retention problems of the repo around the cwd, when loome manages it (see restore.managed_clone)."""
     try:
@@ -116,6 +138,26 @@ def _retention_problems() -> list[str]:
     except LoomeError as exc:  # e.g. a broken person profile: one problem, not a crash
         return [f"retention {root}: cannot check ({exc})"]
     return [f"retention {root}: {p}" for p in found or []]
+
+
+def _status(scope, out) -> int:
+    """status with the facts that need this launcher: doctor's checks and the cwd's repo."""
+    try:
+        problems, _warnings = doctor.diagnose(scope)
+        health = (problems + _retention_problems(), "")
+    except Exception as exc:  # noqa: BLE001 - status must still print when a check cannot run
+        health = (None, str(exc))
+    try:
+        root = repo_root(Path.cwd())
+    except LoomeError:
+        root = None
+    retention = None
+    if root is not None:
+        try:
+            retention = restore.retention_problems(SOURCE_ROOT, user_scope(), root)
+        except Exception as exc:  # noqa: BLE001
+            retention = [f"cannot check ({exc})"]
+    return status.run(scope, out, health, repo=root, retention=retention)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -150,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
         _scope_args(p)
         if name == "doctor":
             p.add_argument("--quiet", action="store_true", help="print only problems")
+            p.add_argument("--all", action="store_true",
+                           help=f"list every problem (default for a long result: {DOCTOR_PER_KIND} of each kind)")
     p = sub.add_parser("restore", help="rebuild this HOME's environment from its layers")
     p.add_argument("--env", required=True, help="environment profile (core/environments/)")
     p.add_argument("--person", type=Path, help="person layer dir (the private env repo checkout)")
@@ -240,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if problems else 0
         scope = _pick_scope(args, default_active=True)
         if args.command == "status":
-            return status.run(scope, out)
+            return _status(scope, out)
         if args.command == "state-root":
             root, origin = resolve_state_root(scope)
             print(f"{root}\t({origin}; {scope.kind} install)", file=out)
@@ -252,10 +296,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"loome doctor: {scope.label()}", file=out)
             for w in warnings:
                 print(f"WARN    {w}", file=out)
-        for prob in problems:
+        # --quiet is what hooks and scripts read, so it stays complete.
+        shown = problems if args.quiet or args.all else _shorten(problems)
+        for prob in shown:
             print(f"PROBLEM {prob}", file=err)
+        if len(shown) < len(problems):
+            print(f"... {len(problems) - len(shown)} more not shown (doctor --all lists them)", file=err)
         if problems:
-            print(f"loome doctor: {len(problems)} problem(s)", file=err)
+            kinds = f": {status.kinds_line(problems)}" if len(shown) < len(problems) else ""
+            print(f"loome doctor: {len(problems)} problem(s){kinds}", file=err)
+            if not args.quiet:
+                print(f"to repair (writes): {status.repair_command(scope)}", file=out)
             return doctor.EXIT_PROBLEMS
         if not args.quiet:
             print("loome doctor: ok", file=out)

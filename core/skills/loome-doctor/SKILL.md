@@ -7,6 +7,8 @@ metadata:
 
 # loome-doctor
 
+Run each command alone, without pipes or a trailing `echo`: the output ends with its own verdict. To see the install, its source checkout, its health and the current clone in one call, run `python3 <loome>/install/loome.py status`.
+
 When the repo has a repo-level install (`.loome/install-ledger.json` exists), run inside the repo:
 
 ```bash
@@ -20,7 +22,7 @@ python3 ~/.loome/install/loome.py doctor
 ```
 
 - Exit code 0: the install is intact.
-- Exit code 1: problems, listed one per line (missing, modified or unregistered files; missing or stale pointers; `.loome/local/` not ignored).
+- Exit code 1: problems, listed one per line (missing, modified or unregistered files; missing or stale pointers; `.loome/local/` not ignored). A long result shows a few of each kind and a count; `doctor --all` lists them all. The last line is the command that repairs the install.
 - Exit code 2: cannot check (no install ledger, and so on).
 
 Do not edit managed files under the install directory. To change one, change the loome source repo and reinstall.

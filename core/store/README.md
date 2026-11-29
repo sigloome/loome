@@ -48,8 +48,8 @@ The database is `<state root>/data/loome.db`, using the state root of the instal
 | `init` | create the store (an existing one is left as it is) |
 | `add <kind> --title … [--status/--project/--parent] [--data JSON\|-\|@file] [--set k=v] [--op-id ID] [--dry-run]` | add a record. Repeating the same `--op-id` returns the first result |
 | `update <ref> [--expect-rev N] [fields…] [--replace]` | write a new version. A stale `--expect-rev` fails with exit 3 |
-| `get <ref> [--fields a,b]` | one record with its links |
-| `q [--kind] [--project] [--status] [--linked REF [--rel R]] [--path repo:path] [--repo NAME] [--text T] [--include-superseded] [--fields]` | query records. `--repo` matches records that list the repo in `repos` or have a scope in it. `--text` searches `title`, `body`, `summary` and a decision's `question`, `recommendation`, `decision` and `user_words` |
+| `get <ref> [<ref> …] [--brief] [--clip N] [--fields a,b]` | one record with its links; several refs give a list, and a ref that matches nothing becomes an error entry plus a warning. `--brief` keeps `alias`, `rev`, `legacy`, `status`, `date`, `title`, `text` (the decision, else the next text field), `revised_by`, `superseded_by` and `conflicts`; `--clip N` implies it and cuts `title` and `text` (default 100, `0` keeps them whole) |
+| `q [--kind] [--project] [--status] [--linked REF [--rel R]] [--path repo:path] [--repo NAME] [--text T] [--include-superseded] [--limit N] [--offset N] [--brief] [--clip N] [--fields]` | query records; `--brief` and `--clip` work as for `get`, and a limited result warns how many matched. `--repo` matches records that list the repo in `repos` or have a scope in it. `--text` searches `title`, `body`, `summary` and a decision's `question`, `recommendation`, `decision` and `user_words` |
 | `history <ref>` | every version of a record |
 | `link` / `unlink <src> <rel> <dst>` | add or remove a link |
 | `merge <file.db\|export.jsonl> [--include-private] [--dry-run]` | merge another store or export into this one |

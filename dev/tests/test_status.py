@@ -9,9 +9,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_install import LoomeTestCase  # noqa: E402
+from test_install import LoomeTestCase, sh  # noqa: E402
 
-READ_ONLY = ("status", "--help")
+READ_ONLY = ("status", "--help", "retention check")
+READ_ONLY_DELIVERY = ("--help", "data --help")
 
 
 class StatusTests(LoomeTestCase):
@@ -48,6 +49,68 @@ class StatusTests(LoomeTestCase):
             self.assertIn(f"pattern=[{words}]", rules)
         self.assertNotIn("Bash(python3 ~/.loome/install/loome.py install:*)", allow)
         self.assertNotIn("Bash(python3 ~/.loome/install/loome.py restore:*)", allow)
+        self.assertNotIn("Bash(python3 ~/.loome/install/loome.py retention:*)", allow)
+        for cmd in READ_ONLY_DELIVERY:
+            self.assertIn(f"Bash(python3 -B ~/.loome/core/delivery-workflow/delivery.py {cmd}:*)", allow)
+
+    def test_status_reports_health_and_a_source_it_can_run(self):
+        self.ok(self.install_user())
+        proc = self.ok(self.loome("status"))
+        launcher = f"python3 {self.source.resolve() / 'install/loome.py'}"
+        self.assertIn(f"source checkout: {self.source.resolve()}", proc.stdout)
+        self.assertIn("health: ok", proc.stdout)
+        self.assertIn(f"{launcher} install --user", proc.stdout)
+        # restore refuses to run from an installed copy, so status names the checkout's launcher.
+        self.assertIn(f"{launcher} restore --env", proc.stdout)
+        self.assertNotIn("~/.loome/install/loome.py restore", proc.stdout)
+        (self.home / ".claude/settings.json").write_text("{}\n")
+        proc = self.ok(self.loome("status", script=self.home / ".loome/install/loome.py"))
+        self.assertRegex(proc.stdout, r"health: \d+ problem\(s\): \d+ pointer missing")
+        (self.home / ".loome/local/install-source.json").unlink()
+        proc = self.ok(self.loome("status", script=self.home / ".loome/install/loome.py"))
+        self.assertIn("source checkout: not recorded", proc.stdout)
+        self.assertIn("python3 <loome source checkout>/install/loome.py install --user", proc.stdout)
+
+    def test_status_reports_the_clone_around_the_cwd(self):
+        self.ok(self.install_user())
+        clone = self.tmp / "clone"
+        (clone / ".loome/config").mkdir(parents=True)
+        (clone / ".loome/config/rules.md").write_text("rules\n")
+        sh(clone, "git", "init", "-q", env=self.env)
+        hook = clone / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\n")
+        before = self.snapshot(clone)
+        proc = self.ok(self.loome("status", cwd=clone))
+        self.assertEqual(before, self.snapshot(clone))  # reads only
+        self.assertIn(f"this repository: {clone.resolve()}", proc.stdout)
+        self.assertIn("restored: no", proc.stdout)
+        self.assertIn("project config (.loome/config/): rules.md", proc.stdout)
+        self.assertIn("git hooks: pre-commit (core.hooksPath: unset)", proc.stdout)
+        self.assertIn("retention: not managed by loome", proc.stdout)
+
+    def test_a_long_doctor_result_is_shortened_without_hiding_a_kind(self):
+        self.ok(self.install_user())
+        (self.home / ".claude/settings.json").write_text("{}\n")
+        (self.home / ".loome/stray.txt").write_text("x\n")
+        short = self.loome("doctor")
+        full = self.loome("doctor", "--all")
+        quiet = self.loome("doctor", "--quiet")
+        self.assertEqual((short.returncode, full.returncode), (1, 1))
+        total = full.stdout.count("PROBLEM ")
+        self.assertGreater(total, 25)
+        self.assertEqual(quiet.stderr.count("PROBLEM "), total)  # hooks still get everything
+        self.assertLess(short.stdout.count("PROBLEM "), total)
+        self.assertIn("PROBLEM unmanaged: stray.txt", short.stdout)
+        self.assertIn("more not shown (doctor --all lists them)", short.stdout)
+        self.assertNotIn("more not shown", full.stdout)
+        self.assertIn("to repair (writes): python3 ", short.stdout)
+
+    def test_uninstall_removes_the_source_record(self):
+        self.ok(self.install_user())
+        record = self.home / ".loome/local/install-source.json"
+        self.assertTrue(record.is_file())
+        self.ok(self.loome("uninstall", "--user"))
+        self.assertFalse(record.exists())
 
     def test_router_tells_agents_to_run_loome_commands_alone(self):
         router = (self.source / "core/router.md").read_text()

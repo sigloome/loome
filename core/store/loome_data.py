@@ -122,6 +122,80 @@ def select_fields(obj, fields):
     return [pick(x) for x in obj] if isinstance(obj, list) else pick(obj)
 
 
+BRIEF_CLIP = 100
+
+
+def non_negative(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
+def output_args(p) -> None:
+    """Flags that shape the output, so that callers never need a pipe or a script."""
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--fields", help="comma-separated keys to keep")
+    g.add_argument("--brief", action="store_true",
+                   help="compact records: alias, legacy, status, date, title, text, revised_by")
+    p.add_argument("--clip", type=non_negative, metavar="N",
+                   help=f"brief form with title and text cut to N characters "
+                        f"(default {BRIEF_CLIP}; 0: whole)")
+
+
+def brief_clip(args) -> int | None:
+    """The clip length when the brief form was asked for (--brief or --clip), else None."""
+    if not args.brief and args.clip is None:
+        return None
+    if args.fields:
+        raise UsageError("--fields cannot be combined with --brief or --clip")
+    return BRIEF_CLIP if args.clip is None else args.clip
+
+
+def get_one(db, ref: str, args) -> dict:
+    ident = ops.resolve(db, ref)
+    clip = brief_clip(args)
+    if clip is not None:
+        return ops.brief(ops.view_marked(db, ident), clip)
+    rec = ops.view(db, db.get_record(ident))
+    return select_fields(rec, args.fields) if args.fields else {**rec, "links": ops.links_of(db, ident)}
+
+
+def get_records(db, args, warnings: list[str]):
+    """One ref: that record. Several: a list in the order given; a ref that matches
+    nothing becomes an error entry, so one typo does not lose the other records."""
+    if len(args.refs) == 1:
+        return get_one(db, args.refs[0], args)
+    out, failures = [], []
+    for ref in args.refs:
+        try:
+            out.append(get_one(db, ref, args))
+        except model.ModelError as exc:
+            failures.append(exc)
+            out.append({"ref": ref, "error": exc.code, "message": str(exc)})
+            warnings.append(str(exc))
+    if len(failures) == len(args.refs):
+        raise failures[0]
+    return out
+
+
+def query_records(db, args, warnings: list[str]):
+    out = ops.query(db, kind=args.kind, project=args.project, status=args.status, linked=args.linked,
+                    rel=args.rel, path=args.path, text=args.text,
+                    include_superseded=args.include_superseded, repo=args.repo)
+    total = len(out)
+    out = out[args.offset:]
+    if args.limit:
+        out = out[:args.limit]
+    if len(out) < total:
+        warnings.append(f"showing {len(out)} of {total} matching records "
+                        "(--offset and --limit page through them)")
+    clip = brief_clip(args)
+    if clip is not None:
+        return [ops.brief(item, clip) for item in out]
+    return select_fields(out, args.fields)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = EnvelopeParser(prog="loome data", description="Query and write loome project data.")
     p.add_argument("--db", help="database path (default: <state root>/data/loome.db)")
@@ -153,9 +227,10 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--op-id")
     u.add_argument("--dry-run", action="store_true")
 
-    g = sub.add_parser("get", help="one record with its links")
-    g.add_argument("ref")
-    g.add_argument("--fields")
+    g = sub.add_parser("get", help="one record with its links, or several records")
+    g.add_argument("refs", nargs="+", metavar="ref",
+                   help="several give a list; no loop needed")
+    output_args(g)
 
     q = sub.add_parser("q", help="query records")
     q.add_argument("--kind", choices=sorted(model.KINDS))
@@ -169,7 +244,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="title, body, summary or a decision's question, recommendation, decision or "
                         "user_words contains this text (repeatable: records matching any)")
     q.add_argument("--include-superseded", action="store_true")
-    q.add_argument("--fields")
+    q.add_argument("--limit", type=non_negative, default=0, help="at most N records (0: all)")
+    q.add_argument("--offset", type=non_negative, default=0, help="skip the first N records")
+    output_args(q)
 
     h = sub.add_parser("history", help="all versions of a record")
     h.add_argument("ref")
@@ -338,14 +415,9 @@ def run(args, adapter) -> tuple[object, list[str], int]:
         elif args.cmd == "update":
             out = ops.update(db, args.ref, fields_from(args), args.expect_rev, args.replace, args.op_id)
         elif args.cmd == "get":
-            ident = ops.resolve(db, args.ref)
-            rec = ops.view(db, db.get_record(ident))
-            out = select_fields(rec, args.fields) if args.fields else {**rec, "links": ops.links_of(db, ident)}
+            out = get_records(db, args, warnings)
         elif args.cmd == "q":
-            out = select_fields(ops.query(
-                db, kind=args.kind, project=args.project, status=args.status, linked=args.linked,
-                rel=args.rel, path=args.path, text=args.text,
-                include_superseded=args.include_superseded, repo=args.repo), args.fields)
+            out = query_records(db, args, warnings)
         elif args.cmd == "history":
             out = ops.history(db, ops.resolve(db, args.ref))
         elif args.cmd in ("link", "unlink"):

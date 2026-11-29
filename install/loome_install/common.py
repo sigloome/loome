@@ -13,6 +13,9 @@ from pathlib import Path
 LOOME_DIRNAME = ".loome"
 LEDGER_NAME = "install-ledger.json"
 LOCAL_NAME = "local"
+# In an install's local/: the checkout the install was last run from (machine-local, so
+# it is not in the ledger, which a repo install commits).
+SOURCE_RECORD = "install-source.json"
 CONFIG_NAME = "config"
 # Where restore lands the person layer (a checkout of the private env repo).
 USER_NAME = "user"

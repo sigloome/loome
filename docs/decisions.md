@@ -2,6 +2,17 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-29 (fewer prompts on loome's own files, second round)
+
+The A/B benchmark on 35db613 (workspace eval session, `loome-ab/k5-20261129c`) counted 79 prompts on loome's own files in 120 Claude trials. The skill-system session asked for the remaining compound commands to be removed; the details were decided by the agent. These runs predate `loome status` and the router wording of the first round, so part of what they show was already addressed.
+
+- **What caused them.** About 55 were portability tasks exploring the install and the clone, often to find a source checkout (`find /`) or to cut doctor's 135-problem result (`| tail`, `; echo $?`). 13 were store queries followed by a script, `head` or a loop over refs. 3 were batches of store writes. The rest chained a store query or `--help` with reads of the project.
+- **`status` answers the setup questions.** It adds the source checkout, doctor's verdict and the current clone's state. It had also printed `restore` with the installed launcher, which refuses to run; it now names the checkout. The checkout path is machine-local, so it goes to `local/install-source.json`, not the ledger that a repo install commits.
+- **`doctor`** shortens a long result per kind, so a rare problem stays visible, and prints the repair command.
+- **Store output flags.** `get` takes several refs; `get` and `q` take `--brief` and `--clip`; `q` takes `--limit` and `--offset`. Output without these flags is unchanged.
+- **No batch write command.** The `local` profile already allows each plain write, so the three batches only needed the wording "one command per record".
+- **New read-only allows:** `retention check`, `delivery.py --help`, `delivery.py data --help`.
+
 ## 2026-11-29 (Codex: the local profile is the default)
 
 - **On the owner's machine the `local` Codex profile applies without `-p local`.** This settles the question recorded under "fewer prompts on loome's own files" below: Codex record writes failed inside the sandbox and then asked for escalation.

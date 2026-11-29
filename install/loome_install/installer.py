@@ -23,9 +23,11 @@ from . import pointers
 from .common import (
     INSTALLED_GROUPS,
     LEDGER_NAME,
+    SOURCE_RECORD,
     TEMPLATES_DIR,
     LoomeError,
     Scope,
+    dump_json,
     git,
     is_excluded,
     is_executable,
@@ -281,7 +283,11 @@ def apply_plan(source: Path, scope: Scope, p: Plan, uninstall: bool = False) -> 
     for rec in p.ptr_write:
         pointers.apply(scope, rec)
 
+    record = scope.local / SOURCE_RECORD
     if uninstall:
+        record.unlink(missing_ok=True)
+        if scope.local.is_dir():
+            rmdir_empty(scope.local, root)
         leftovers = [r for r, e in p.ledger["files"].items() if e.get("owner") == "loome"]
         if not leftovers:
             if scope.ledger.exists():
@@ -290,6 +296,7 @@ def apply_plan(source: Path, scope: Scope, p: Plan, uninstall: bool = False) -> 
             return
     else:
         scope.local.mkdir(parents=True, exist_ok=True)
+        write_atomic(record, dump_json({"path": str(source.resolve())}))
     ledger_mod.save(scope, p.ledger)
 
 

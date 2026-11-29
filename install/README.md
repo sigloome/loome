@@ -29,12 +29,12 @@ python3 install/loome.py uninstall [--user | --repo <仓库根>] [--dry-run] [--
 用安装后的副本检查（不带范围参数时检查当前目录所用的那份安装）：
 
 ```bash
-python3 ~/.loome/install/loome.py doctor [--user | --repo <仓库根>] [--quiet]
+python3 ~/.loome/install/loome.py doctor [--user | --repo <仓库根>] [--quiet | --all]
 python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
 python3 ~/.loome/install/loome.py status [--user | --repo <仓库根>]
 ```
 
-`status` is read-only and exits 0 when an install is in use. It prints the install in use, the source commit it came from, the state root, the environment the last restore applied (person extensions and posture), the person layer, the restored clones, and the exact commands to copy. Agents run it instead of exploring the install with shell listings, which ask for permission. loome's core policy allows `status` and `--help`, like `doctor` and `state-root`. `install --dry-run` is not allowed: it runs only from a source checkout, which no `{loome}` rule names.
+`status` is read-only and exits 0 when an install is in use. It prints the install in use, the source commit it came from, the state root, the environment the last restore applied (person extensions and posture), the person layer, the restored clones, the source checkout the install was last run from (recorded in `local/install-source.json`; `install` and `restore` run only from a checkout, so the printed commands name it), a health line from doctor's checks, the git repo around the current directory (restored or not, project config files, git hooks, retention), and the exact commands to copy. Agents run it instead of exploring the install with shell listings, which ask for permission. loome's core policy allows `status`, `--help` and `retention check`, like `doctor` and `state-root`, plus `delivery.py --help` and `delivery.py data --help`. `doctor` shows a long result as a few problems of each kind with a count (`--all` lists them all; `--quiet`, which hooks use, is always complete) and ends with the repair command. `install --dry-run` is not allowed: it runs only from a source checkout, which no `{loome}` rule names.
 
 | 命令 | 0 | 1 | 2 | 3 |
 | --- | --- | --- | --- | --- |

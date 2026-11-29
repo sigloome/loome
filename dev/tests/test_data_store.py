@@ -176,6 +176,66 @@ class TestRecords(DataStoreCase):
         self.assertEqual(len(self.cli("q", "--text", "计费", db=self.a)["data"]), 1)
 
 
+class TestCompactOutput(DataStoreCase):
+    """get/q flags that replace the pipes, scripts and loops agents wrapped around them."""
+
+    def setUp(self):
+        super().setUp()
+        self.cli("init", db=self.a)
+        long = "long answer " * 40
+        self.old = self.add(self.a, "decision", "Old rule", "--status", "decided",
+                            "--set", f"decision={long}", "--set", "decided_at=2026-11-20",
+                            "--set", 'legacy=["x/D-1"]')
+        self.new = self.add(self.a, "decision", "Narrower rule", "--status", "proposed",
+                            "--set", "question=Which one?")
+
+    def test_brief_keeps_what_a_lookup_reads_and_clips(self):
+        self.cli("link", self.new["alias"], "revises", self.old["alias"], db=self.a)
+        rows = self.cli("q", "--kind", "decision", "--brief", db=self.a)["data"]
+        row = next(r for r in rows if r["alias"] == self.old["alias"])
+        self.assertEqual((row["legacy"], row["status"], row["date"]), (["x/D-1"], "decided", "2026-11-20"))
+        self.assertEqual(len(row["text"]), 101)
+        self.assertTrue(row["text"].endswith("…"))
+        self.assertEqual(row["revised_by"][0]["alias"], self.new["alias"])
+        self.assertNotIn("data", row)
+        self.assertNotIn("superseded_by", row)  # empty keys are left out
+        other = next(r for r in rows if r["alias"] == self.new["alias"])
+        self.assertEqual(other["text"], "Which one?")
+
+    def test_get_several_refs_and_clip(self):
+        self.cli("link", self.new["alias"], "revises", self.old["alias"], db=self.a)
+        out = self.cli("get", "x/D-1", self.new["alias"], "--clip", "0", db=self.a)
+        self.assertEqual([r["alias"] for r in out["data"]], [self.old["alias"], self.new["alias"]])
+        self.assertEqual(out["data"][0]["text"], "long answer " * 40)
+        self.assertEqual(out["data"][0]["revised_by"][0]["alias"], self.new["alias"])
+        self.assertEqual(len(self.cli("get", "x/D-1", "--clip", "10", db=self.a)["data"]["text"]), 11)
+        full = self.cli("get", "x/D-1", db=self.a)["data"]  # one ref, no flag: unchanged
+        self.assertIn("links", full)
+        self.assertIn("data", full)
+        both = self.cli("get", "x/D-1", self.new["alias"], db=self.a)["data"]
+        self.assertTrue(all("links" in r for r in both))
+
+    def test_get_keeps_the_found_records_when_one_ref_is_wrong(self):
+        out = self.cli("get", "x/D-1", "x/D-999", "--brief", db=self.a)
+        self.assertEqual(out["data"][1]["error"], "not_found")
+        self.assertEqual(out["data"][0]["alias"], self.old["alias"])
+        self.assertIn("x/D-999", out["warnings"][0])
+        err = self.cli("get", "x/D-998", "x/D-999", db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "not_found")
+
+    def test_limit_offset_and_flag_clashes(self):
+        out = self.cli("q", "--kind", "decision", "--limit", "1", "--brief", db=self.a)
+        self.assertEqual(len(out["data"]), 1)
+        self.assertIn("showing 1 of 2", out["warnings"][0])
+        rest = self.cli("q", "--kind", "decision", "--offset", "1", "--brief", db=self.a)
+        self.assertEqual(len(rest["data"]), 1)
+        self.assertNotEqual(rest["data"][0]["alias"], out["data"][0]["alias"])
+        self.assertEqual(self.cli("q", "--kind", "decision", db=self.a)["warnings"], [])
+        self.cli("q", "--brief", "--fields", "title", db=self.a, expect=2)
+        self.cli("q", "--clip", "5", "--fields", "title", db=self.a, expect=2)
+        self.cli("q", "--limit", "-1", db=self.a, expect=2)
+
+
 class TestMerge(DataStoreCase):
     def setUp(self):
         super().setUp()

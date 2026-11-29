@@ -209,12 +209,7 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
     superseded = set() if include_superseded else superseded_ids(db)
     # A revised record still matches, but carries who narrowed it, so a reader
     # checks the reviser before treating the old text as the current rule.
-    replaced_by: dict[tuple[str, str], list[str]] = {}
-    for e in links:
-        if e["rel"] in ("revises", "supersedes"):
-            by = replaced_by.setdefault((e["dst"], e["rel"]), [])
-            if e["src"] not in by:
-                by.append(e["src"])
+    replaced_by = _replaced_by(links)
     linked_ids = None
     if linked:
         target = resolve(db, linked)
@@ -247,12 +242,62 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
             if not any(w in hay for w in words):
                 continue
         item = view(db, rec)
-        for rel_name, key in (("revises", "revised_by"), ("supersedes", "superseded_by")):
-            by = replaced_by.get((rec["id"], rel_name))
-            if by:
-                item[key] = [_ref(db, s) for s in by]
+        _mark_replaced(db, item, replaced_by)
         out.append(item)
     return out
+
+
+def _replaced_by(links: list[dict]) -> dict[tuple[str, str], list[str]]:
+    out: dict[tuple[str, str], list[str]] = {}
+    for e in links:
+        if e["rel"] in ("revises", "supersedes"):
+            by = out.setdefault((e["dst"], e["rel"]), [])
+            if e["src"] not in by:
+                by.append(e["src"])
+    return out
+
+
+def _mark_replaced(db, item: dict, replaced_by: dict) -> None:
+    for rel_name, key in (("revises", "revised_by"), ("supersedes", "superseded_by")):
+        by = replaced_by.get((item["id"], rel_name))
+        if by:
+            item[key] = [_ref(db, s) for s in by]
+
+
+# The field shown as a record's text in the brief form: the first one it has.
+BRIEF_TEXT_FIELDS = ("decision", "status_text", "summary", "question", "body", "next_step")
+
+
+def brief(item: dict, clip: int) -> dict:
+    """A record cut down to what a lookup reads, so the output needs no post-processing.
+
+    `clip` limits `title` and `text` to that many characters (0 keeps them whole);
+    empty keys are left out.
+    """
+    data = item.get("data", {})
+
+    def cut(value) -> str:
+        text = value if isinstance(value, str) else canonical(value)
+        if not clip:
+            return text
+        text = " ".join(text.split())
+        return text if len(text) <= clip else text[:clip] + "…"
+
+    out = {"alias": item["alias"], "rev": item["rev"],
+           "legacy": data.get("legacy"), "status": data.get("status"),
+           "date": data.get("date") or data.get("decided_at"),
+           "title": cut(data.get("title") or ""),
+           "text": next((cut(data[k]) for k in BRIEF_TEXT_FIELDS if data.get(k)), ""),
+           "revised_by": item.get("revised_by"), "superseded_by": item.get("superseded_by"),
+           "conflicts": item.get("conflicts")}
+    return {k: v for k, v in out.items() if v not in (None, "", [])}
+
+
+def view_marked(db, ident: str) -> dict:
+    """`view` plus who revised or superseded the record."""
+    item = view(db, db.get_record(ident))
+    _mark_replaced(db, item, _replaced_by(present_links(db)))
+    return item
 
 
 def _ref(db, ident: str) -> dict:
