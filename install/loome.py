@@ -141,23 +141,37 @@ def _retention_problems() -> list[str]:
 
 
 def _status(scope, out) -> int:
-    """status with the facts that need this launcher: doctor's checks and the cwd's repo."""
-    try:
-        problems, _warnings = doctor.diagnose(scope)
-        health = (problems + _retention_problems(), "")
-    except Exception as exc:  # noqa: BLE001 - status must still print when a check cannot run
-        health = (None, str(exc))
+    """status with the facts that need this launcher: doctor's checks and the cwd's repo.
+
+    status is allowed without a prompt and runs first in a fresh clone, so it must not run
+    anything a repo brings along: doctor imports the checked install's adapter modules, and
+    the retention check runs git commands that obey the repo's config (core.fsmonitor).
+    """
     try:
         root = repo_root(Path.cwd())
     except LoomeError:
         root = None
-    retention = None
+    retention, retention_note = None, None
     if root is not None:
+        if str(root) in status.restored_clones(user_scope()):
+            try:
+                retention = restore.retention_problems(SOURCE_ROOT, user_scope(), root)
+            except Exception as exc:  # noqa: BLE001
+                retention = [f"cannot check ({exc})"]
+        else:
+            retention_note = "not checked (only restored clones are checked here)"
+    if scope.kind == "repo" and scope.root.resolve() != SOURCE_ROOT.resolve():
+        health = (None, "checking a repo install runs code from the repo; `doctor` does that")
+        warned = 0
+    else:
         try:
-            retention = restore.retention_problems(SOURCE_ROOT, user_scope(), root)
-        except Exception as exc:  # noqa: BLE001
-            retention = [f"cannot check ({exc})"]
-    return status.run(scope, out, health, repo=root, retention=retention)
+            problems, warnings = doctor.diagnose(scope)
+            problems += [f"retention {root}: {p}" for p in retention or []]
+            health, warned = (problems, ""), len(warnings)
+        except Exception as exc:  # noqa: BLE001 - status must still print when a check cannot run
+            health, warned = (None, str(exc)), 0
+    return status.run(scope, out, health, repo=root, retention=retention,
+                      retention_note=retention_note, warnings=warned)
 
 
 def main(argv: list[str] | None = None) -> int:

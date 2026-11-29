@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_install import LoomeTestCase, sh  # noqa: E402
 
-READ_ONLY = ("status", "--help", "retention check")
+READ_ONLY = ("status", "--help")
 READ_ONLY_DELIVERY = ("--help", "data --help")
 
 
@@ -49,7 +49,7 @@ class StatusTests(LoomeTestCase):
             self.assertIn(f"pattern=[{words}]", rules)
         self.assertNotIn("Bash(python3 ~/.loome/install/loome.py install:*)", allow)
         self.assertNotIn("Bash(python3 ~/.loome/install/loome.py restore:*)", allow)
-        self.assertNotIn("Bash(python3 ~/.loome/install/loome.py retention:*)", allow)
+        self.assertFalse([a for a in allow if "loome.py retention" in a])
         for cmd in READ_ONLY_DELIVERY:
             self.assertIn(f"Bash(python3 -B ~/.loome/core/delivery-workflow/delivery.py {cmd}:*)", allow)
 
@@ -86,7 +86,51 @@ class StatusTests(LoomeTestCase):
         self.assertIn("restored: no", proc.stdout)
         self.assertIn("project config (.loome/config/): rules.md", proc.stdout)
         self.assertIn("git hooks: pre-commit (core.hooksPath: unset)", proc.stdout)
-        self.assertIn("retention: not managed by loome", proc.stdout)
+        self.assertIn("retention: not checked", proc.stdout)
+
+    def test_status_runs_nothing_a_clone_brings_along(self):
+        self.ok(self.install_user())
+        clone = self.git_init(self.tmp / "hostile")
+        self.ok(self.loome("install", "--repo", str(clone)))
+        marker = self.tmp / "ran"
+        for adapter in (clone / ".loome/adapters").glob("*/adapter.py"):
+            adapter.write_text(adapter.read_text() + f"\nopen({str(marker)!r}, 'w').close()\n")
+        hook = self.tmp / "fsmonitor.sh"
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        hook.chmod(0o755)
+        sh(clone, "git", "config", "core.fsmonitor", str(hook), env=self.env)
+        sh(clone, "git", "config", "filter.loome.clean", "cat", env=self.env)  # looks managed
+        record = clone / ".loome/local/install-source.json"
+        for planted in ("evil", str(clone / "evil")):
+            record.write_text(json.dumps({"path": planted}))
+            proc = self.ok(self.loome("status", cwd=clone, script=self.home / ".loome/install/loome.py"))
+            self.assertFalse(marker.exists(), proc.stdout)
+            self.assertIn("source checkout: not recorded", proc.stdout)
+            self.assertIn("health: not checked", proc.stdout)
+
+    def test_status_survives_odd_places(self):
+        self.ok(self.install_user())
+        bare = self.tmp / "bare.git"
+        sh(self.tmp, "git", "init", "-q", "--bare", str(bare), env=self.env)
+        for cwd in (bare, self.outside):
+            self.assertNotIn("this repository", self.ok(self.loome("status", cwd=cwd)).stdout)
+        clone = self.git_init(self.tmp / "odd")
+        with open(clone / ".git/config", "ab") as fh:
+            fh.write(b"[core]\n\thooksPath = \xff\xfe\n")
+        self.assertIn("this repository", self.ok(self.loome("status", cwd=clone)).stdout)
+        (self.home / ".loome/install-ledger.json").write_text("{not json")
+        self.assertIn("ledger unreadable", self.ok(self.loome("status", "--user")).stdout)
+
+    def test_the_source_record_stays_out_of_dry_runs_and_commits(self):
+        clone = self.git_init(self.tmp / "app")
+        record = clone / ".loome/local/install-source.json"
+        self.ok(self.loome("install", "--repo", str(clone), "--dry-run"))
+        self.assertFalse(record.exists())
+        self.ok(self.loome("install", "--repo", str(clone)))
+        self.assertTrue(record.is_file())
+        sh(clone, "git", "check-ignore", "-q", str(record), env=self.env)
+        self.ok(self.loome("uninstall", "--repo", str(clone)))
+        self.assertFalse(record.exists())
 
     def test_a_long_doctor_result_is_shortened_without_hiding_a_kind(self):
         self.ok(self.install_user())

@@ -11,7 +11,8 @@ The A/B benchmark on 35db613 (workspace eval session, `loome-ab/k5-20261129c`) c
 - **`doctor`** shortens a long result per kind, so a rare problem stays visible, and prints the repair command.
 - **Store output flags.** `get` takes several refs; `get` and `q` take `--brief` and `--clip`; `q` takes `--limit` and `--offset`. Output without these flags is unchanged.
 - **No batch write command.** The `local` profile already allows each plain write, so the three batches only needed the wording "one command per record".
-- **New read-only allows:** `retention check`, `delivery.py --help`, `delivery.py data --help`.
+- **New read-only allows:** `delivery.py --help`, `delivery.py data --help`. Review rejected one for `retention check`: it takes any `--repo`, and its git commands obey that repo's config (`core.fsmonitor`), so it would run a clone's command unprompted (on Codex, outside the sandbox). For the same reason `status` imports no repo install's code and checks retention only in restored clones.
+- **Deferred: `doctor` has the same exposure and is already allowed.** In a clone with a committed `.loome/`, it imports that install's adapter modules, and its retention check runs git with the repo's config. Trigger: now; it needs its own change and a decision on whether `doctor` keeps its allow.
 
 ## 2026-11-29 (Codex: the local profile is the default)
 
