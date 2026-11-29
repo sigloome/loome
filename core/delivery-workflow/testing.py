@@ -291,7 +291,7 @@ def select(conf, db, repo: str, root: Path, item: str | None = None, base: str |
     if not out["files"]:
         raise TestsError("no tests selected: write the item's tests first, or run the full suite"
                          if item else "no tests selected for this diff; see unmapped", "empty_selection",
-                         unmapped=out["unmapped"], items=out["items"])
+                         unmapped=out["unmapped"], items=out["items"], item_names=out.get("item_names", []))
     out["command"] = render(rc["commands"]["files"], out["files"])
     return out
 
@@ -396,7 +396,8 @@ def record(conf, db, data: dict, *, verifies: list[str], by: str | None, transcr
         db.link(rec["id"], "verifies", t["id"])
     return {"id": rec["id"], "alias": rec["alias"], **{k: rec["data"].get(k) for k in
             ("repo", "mode", "outcome", "expect", "counts", "exit_code", "commit", "dirty", "files",
-             "verifies", "log")}, "met_expectation": met(rec["data"])}
+             "verifies", "log")}, "item_names": item_names(targets),  # who `verifies` names
+            "met_expectation": met(rec["data"])}
 
 
 def met(run_data: dict) -> bool:

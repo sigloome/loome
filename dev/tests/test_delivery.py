@@ -559,6 +559,33 @@ class UserNumberTests(DeliveryTestCase):
         self.assertEqual([n.get("number") for n in status["item_names"]], ["9.9.9", "T-01"])
         self.assertEqual(list(status["item_names"][0])[:2], ["number", "alias"])
 
+    def test_test_outputs_map_every_alias_to_the_users_number(self):
+        self.ok("data", "init")
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True, capture_output=True)
+        it = self.ok("data", "add", "iteration", "--title", "req", "--set", 'legacy=["9.9.9"]')["record"]
+        task = self.ok("data", "add", "task", "--title", "t", "--parent", it["id"],
+                       "--set", 'legacy=["9.9.9/T-01"]')["record"]
+        config = self.tmp / "tests-config.json"
+        write_json(config, {"project": "demo", "delivery": {"tests": {"app": {
+            "files": ["tests/test_*.py"], "commands": {"full": "true", "files": "true {files}"}}}}})
+        run = lambda *args: self.run_cli("--config", str(config), "test", *args)
+        wanted = [("9.9.9", it["alias"]), ("T-01", task["alias"])]
+        names = lambda rows: [(r["number"], r["alias"]) for r in rows]
+        code, env = run("select", "--repo", "app", "--root", str(self.repo), "--item", "9.9.9")
+        self.assertEqual((code != 0, env["error"]["code"]), (True, "empty_selection"), env)
+        self.assertEqual(names(env["error"]["item_names"]), wanted)
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests/test_a.py").write_text(f"# [{task['alias']}]\n")
+        code, env = run("run", "--repo", "app", "--root", str(self.repo), "--item", "9.9.9")
+        self.assertEqual(code, 0, env)
+        self.assertEqual(names(env["data"]["selection"]["item_names"]), wanted)
+        self.assertEqual(names(env["data"]["item_names"]), wanted[:1])  # the verified item
+        code, env = run("record", "--repo", "app", "--for", "9.9.9/T-01", "--command", "ci",
+                        "--outcome", "passed", "--total", "1")
+        self.assertEqual(code, 0, env)
+        self.assertEqual(names(env["data"]["item_names"]), wanted[1:])
+        self.assertEqual(env["data"]["verifies"], [task["alias"]])  # stored tokens unchanged
+
     def test_errors_name_records_by_the_users_number(self):
         self.ok("data", "init")
         raw = {"title": "old", "project": "demo", "source": "chat", "ref": "m1", "state": "declined",

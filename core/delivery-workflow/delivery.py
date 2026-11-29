@@ -266,7 +266,7 @@ def test_command(conf, db, a):
     log_dir = conf.workdir / "test-runs" if conf.workdir else None
     out = testing.run(conf, db, sel, verifies=verifies, expect=a.expect, by=a.by,
                       transcript=a.transcript, trigger=a.trigger, timeout=a.timeout, log_dir=log_dir)
-    out["selection"] = {k: sel.get(k) for k in ("mode", "items", "base", "reasons", "unmapped", "full_reason")
+    out["selection"] = {k: sel.get(k) for k in ("mode", "items", "item_names", "base", "reasons", "unmapped", "full_reason")
                         if sel.get(k)}
     return out
 
