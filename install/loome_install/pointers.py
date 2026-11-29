@@ -70,6 +70,7 @@ from pathlib import Path
 
 from . import extensions, ledger, mcp_config, permissions
 from .common import (
+    resolve_state_root,
     CONFIG_FILE,
     INSTALLED_GROUPS,
     USER_NAME,
@@ -392,8 +393,10 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
         elif kind == "posture-host":
             owned = _owned(scope, POSTURE_RECORD)
             for rec in posture_records(tree, spec, scope):
-                if rec["kind"] == "json-member" and _rule_id(rec) not in owned \
-                        and _json_value(scope, rec["file"], rec["path"]) == json.dumps(rec["value"]):
+                current = (_json_value if rec["kind"] == "json-member" else _toml_value)(
+                    scope, rec["file"], rec["path"]) if rec["kind"] in ("json-member", "toml-key") else None
+                if current is not None and _rule_id(rec) not in owned \
+                        and current == json.dumps(rec["value"]):
                     continue  # the user's own identical setting: already in effect, stays theirs
                 out.append(rec)
         elif kind == "hook-trust":
@@ -658,23 +661,53 @@ POSTURE_RECORD = "posture-values.json"  # the posture values this install wrote,
 def posture_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
     """The host settings the adapter renders from the recorded environment posture."""
     env = extensions.environment(scope.root) if scope.kind == "user" else {}
-    posture = env.get("posture")
-    if not posture or not env.get("env"):
+    if not env.get("env"):
         return []
     from . import posture as posture_mod  # noqa: PLC0415 - posture imports nothing of ours
-    posture = posture_mod.check(posture, env["env"])  # a hand-edited record never loosens bot
+    # A hand-edited record never loosens bot.
+    posture = posture_mod.check(env.get("posture") or {}, env["env"])
     mod = load_module(tree, spec)
     if mod is None or not hasattr(mod, "render_posture"):
         raise LoomeError(f"{spec['declared_by']}: posture-host needs a module with render_posture()")
-    rendered = mod.render_posture(dict(posture), env["env"], adapter_context(scope, spec))
+    loosen = env["env"] == posture_mod.LOOSEN_ENV
+    ctx = dict(adapter_context(scope, spec), may_loosen=loosen,
+               state_dir=str(resolve_state_root(scope)[0]))
+    rendered = mod.render_posture(dict(posture), env["env"], ctx)
     file = host_file(spec, scope).replace("{env}", env["env"])
     if file.endswith(".json"):
         return [{"kind": "json-member", "file": file, "path": list(path), "value": value,
                  "owned": True} for path, value in rendered]
     if not rendered:
         return []
-    lines = [f"{spec.get('comment', '#')} {MANAGED_HEADER}", *rendered]
-    return [{"kind": "managed-file", "file": file, "content": "\n".join(lines) + "\n"}]
+    top = {k: v for k, v in rendered.items() if not isinstance(v, dict)}
+    text = "".join(f"{_toml_key(k)} = {_toml_scalar(v)}\n" for k, v in top.items())
+    for k, v in rendered.items():
+        if isinstance(v, dict):
+            text += ("\n" if text else "") + toml_dump_table([k], v)
+    out = [{"kind": "managed-file", "file": file,
+            "content": f"{spec.get('comment', '#')} {MANAGED_HEADER}\n{text}"}]
+    if spec.get("default_file") and loosen:
+        # The local profile is the default on the owner's machine (用户原话 "Local profile
+        # as default"): the host has no default-profile setting, so its values go into
+        # the base file too, while local is the environment restored.
+        base = host_file(spec, scope, spec["default_file"])
+        for k, v in rendered.items():
+            for path, value in ([([k, s], x) for s, x in v.items()] if isinstance(v, dict)
+                                else [([k], v)]):
+                out.append({"kind": "toml-key", "file": base, "path": path, "value": value,
+                            "owned": True})
+    return out
+
+
+def _toml_value(scope: Scope, file: str, path: list) -> str | None:
+    """The JSON text of the value at path in a host TOML file, or None."""
+    try:
+        node = toml_load(scope.host / file)
+    except ValueError:
+        return None
+    for part in path:
+        node = node.get(part) if isinstance(node, dict) else None
+    return None if node is None else json.dumps(node)
 
 
 def _json_value(scope: Scope, file: str, path: list) -> str | None:
@@ -693,6 +726,13 @@ def _posture_found(spec: dict, scope: Scope) -> list[dict]:
     the value loome wrote, or generated per-environment files."""
     file = host_file(spec, scope)
     out = []
+    if spec.get("default_file"):
+        base = host_file(spec, scope, spec["default_file"])
+        for raw in sorted(_owned(scope, POSTURE_RECORD)):
+            f, path, value = json.loads(raw)
+            if f == base and _toml_value(scope, f, path) == json.dumps(value):
+                out.append({"kind": "toml-key", "file": f, "path": path, "value": value,
+                            "owned": True})
     if file.endswith(".json"):
         for raw in sorted(_owned(scope, POSTURE_RECORD)):
             f, path, value = json.loads(raw)
@@ -1052,6 +1092,8 @@ def freed_slots(removes: list[dict]) -> set:
             out.add((r["kind"], r["file"], tuple(r["path"])))
         elif r["kind"] == "managed-file":
             out.add(("managed-file", r["file"]))
+        elif r["kind"] == "toml-key":
+            out.add(("toml-key", r["file"], tuple(r["path"])))
         elif r["kind"] == "agents-md":
             out.add(("agents-md", r["file"]))
     return out
@@ -1108,6 +1150,23 @@ def blocker(scope: Scope, rec: dict, freed: set) -> str | None:
                 return f"{rec['file']}: {where} is not an object ({type(node).__name__})"
         if node is not None and ("json-member", rec["file"], tuple(rec["path"])) not in freed:
             return f"{rec['file']}: {'.'.join(rec['path'])} already exists (not loome's)"
+        return None
+    if kind == "toml-key":
+        try:
+            data = toml_load(host / rec["file"])
+        except ValueError as exc:
+            return f"{rec['file']}: {exc}"
+        node = data
+        for depth, part in enumerate(rec["path"][:-1]):
+            node = node.get(part)
+            if node is None:
+                break
+            if not isinstance(node, dict):
+                return f"{rec['file']}: {'.'.join(rec['path'][:depth + 1])} is not a table"
+        here = node.get(rec["path"][-1]) if isinstance(node, dict) else None
+        if here is not None and ("toml-key", rec["file"], tuple(rec["path"])) not in freed:
+            return (f"{rec['file']}: {'.'.join(rec['path'])} is already set to {json.dumps(here)} "
+                    "(not loome's; remove it or put it in your env repo's posture)")
         return None
     if kind == "managed-file":
         path = host / rec["file"]
@@ -1174,6 +1233,12 @@ def apply(scope: Scope, rec: dict) -> None:
         # A user-scope host file may later hold the host's login state: create it private.
         mode = _mode(file) or (0o600 if scope.kind == "user" else None)
         write_atomic(file, dump_json(data), mode=mode)
+        if rec.get("owned"):
+            _set_owned(scope, rec, True, POSTURE_RECORD)
+    elif kind == "toml-key":
+        file = host / rec["file"]
+        write_atomic(file, toml_set_key(_read_text(file), rec["path"], rec["value"]).encode("utf-8"),
+                     mode=_mode(file) or 0o600)
         if rec.get("owned"):
             _set_owned(scope, rec, True, POSTURE_RECORD)
     elif kind == "managed-file":
@@ -1247,6 +1312,17 @@ def remove(scope: Scope, rec: dict) -> None:
                 rmdir_empty(file.parent, host)
         if rec.get("owned"):
             _set_owned(scope, rec, False, POSTURE_RECORD)
+    elif kind == "toml-key":
+        file = host / rec["file"]
+        if file.is_file():
+            text = toml_remove_key(_read_text(file), rec["path"])
+            if text.strip():
+                write_atomic(file, text.encode("utf-8"), mode=_mode(file))
+            else:
+                file.unlink()
+                rmdir_empty(file.parent, host)
+        if rec.get("owned"):
+            _set_owned(scope, rec, False, POSTURE_RECORD)
     elif kind == "managed-file":
         file = host / rec["file"]
         if file.is_file():
@@ -1295,6 +1371,8 @@ def describe(rec: dict) -> str:
         return f"{rec['file']} {'.'.join(rec['path'])}"
     if kind == "managed-file":
         return f"{rec['file']} (generated file)"
+    if kind == "toml-key":
+        return f"{rec['file']} {'.'.join(rec['path'])} = {json.dumps(rec['value'])}"
     if kind == "agents-md":
         return f"{rec['file']}: {BLOCK_BEGIN} block"
     return kind
@@ -1332,6 +1410,16 @@ def _strip_blocks(text: str, content: str) -> str:
 
 def unremovable(scope: Scope, rec: dict) -> str | None:
     """Why removing rec would not take effect (checked before anything is written)."""
+    if rec["kind"] == "toml-key":
+        try:
+            data = tomllib.loads(toml_remove_key(_read_text(scope.host / rec["file"]), rec["path"]))
+        except (OSError, ValueError) as exc:
+            return f"{rec['file']}: removing {'.'.join(rec['path'])} leaves invalid TOML ({exc})"
+        node = data
+        for part in rec["path"]:
+            node = node.get(part) if isinstance(node, dict) else None
+        return (f"{rec['file']}: {'.'.join(rec['path'])} is not on one line loome can remove; "
+                "remove it by hand") if node is not None else None
     if rec["kind"] != "toml-table":
         return None
     path = scope.host / rec["file"]
@@ -1632,6 +1720,68 @@ def _header_path(line: str) -> list | None:
 def _is_trivia(line: str) -> bool:
     stripped = line.strip()
     return not stripped or stripped.startswith("#")
+
+
+def _key_line(line: str, key: str) -> bool:
+    """A one-line `key = value` assignment of exactly this (bare or quoted) key."""
+    return re.match(rf"^\s*(?:{re.escape(key)}|\"{re.escape(key)}\")\s*=", line) is not None
+
+
+def toml_set_key(text: str, path: list, value) -> str:
+    """Set a top-level key (path [k]) or a key of a top-level table (path [t, k]) on
+    one line: under the table's header when it has one, else as a dotted key before
+    the first header. The key must not be set yet (blocker() checks)."""
+    nl = _newline(text)
+    if len(path) == 2:
+        lines = list(_scan(text))
+        for i, (line, head) in enumerate(lines):
+            if head == [path[0]] and not line.lstrip().startswith("[["):
+                new = f"{_toml_key(path[1])} = {_toml_scalar(value)}{nl}"
+                return "".join(l for l, _ in lines[:i + 1]) + new + "".join(l for l, _ in lines[i + 1:])
+    if len(path) not in (1, 2):
+        raise ValueError(f"toml-key path {path!r}: one or two parts only")
+    new = f"{'.'.join(_toml_key(p) for p in path)} = {_toml_scalar(value)}{nl}"
+    lines = list(_scan(text))
+    for i, (_line, head) in enumerate(lines):
+        if head is not None:
+            # Top-level keys must come before the first table header.
+            before = "".join(l for l, _ in lines[:i])
+            return before + new + (nl if not before else "") + "".join(l for l, _ in lines[i:])
+    body = text if not text or text.endswith(("\n", "\r\n")) else text + nl
+    return body + new
+
+
+def toml_remove_key(text: str, path: list) -> str:
+    """Drop the one-line assignment toml_set_key() writes (or the same key under its
+    table's header); anything else is left as it is."""
+    out, table, removed, first = [], None, False, False
+    dotted = ".".join(path) if len(path) == 2 else None
+    for line, head in _scan(text):
+        if head is not None:
+            table = head
+        elif not removed and (
+                (table is None and len(path) == 1 and _key_line(line, path[0]))
+                or (table is None and dotted and re.match(
+                    rf"^\s*{re.escape(path[0])}\s*\.\s*{re.escape(path[1])}\s*=", line))
+                or (len(path) == 2 and table == [path[0]] and _key_line(line, path[1]))):
+            removed = True
+            if not out:
+                first = True  # the key led the file: the blank line written after it goes too
+            continue
+        if first and not line.strip():
+            first = False
+            continue
+        first = False
+        out.append(line)
+    result = "".join(out)
+    # A table loome's key was the last thing in becomes an empty section: drop it.
+    if len(path) == 2:
+        try:
+            if tomllib.loads(result).get(path[0]) == {}:
+                result = toml_remove_table(result, [path[0]])
+        except tomllib.TOMLDecodeError:
+            pass
+    return result
 
 
 def toml_remove_table(text: str, path: list) -> str:

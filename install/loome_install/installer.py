@@ -202,7 +202,8 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
     # A TOML table or AGENTS.md block that is already exactly right stays
     # where it is: rewriting it would move it to the end of its file.
     unchanged = {pointers.key(r) for r in found
-                 if r["kind"] in ("toml-table", "agents-md", "json-member") and pointers.key(r) in want_keys}
+                 if r["kind"] in ("toml-table", "agents-md", "json-member", "toml-key")
+                 and pointers.key(r) in want_keys}
     stuck = set()
     for rec in found:
         why = None if pointers.key(rec) in unchanged else pointers.unremovable(scope, rec)

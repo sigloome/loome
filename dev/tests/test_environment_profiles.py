@@ -144,6 +144,72 @@ class PostureTests(ProfileTestCase):
         self.assertNotIn("sandbox_mode", tomllib.loads(self.codex_profile("local").read_text()))
 
 
+class CodexDefaultProfileTests(ProfileTestCase):
+    """用户原话 "Local profile as default": Codex has no default-profile setting (a top-level
+    `profile` is refused as legacy), so the local profile's values also go into config.toml."""
+
+    def base(self) -> dict:
+        path = self.codex / "config.toml"
+        return tomllib.loads(path.read_text()) if path.is_file() else {}
+
+    def test_local_is_the_default_with_the_store_writable(self):
+        self.profile("local", {"posture": {"permission_mode": "bypass", "network": True}})
+        self.ok(self.restore("local"))
+        data = str(self.home / ".loome/local/data")
+        base = self.base()
+        self.assertNotIn("profile", base)  # Codex 0.163 refuses the legacy key
+        self.assertEqual(base["approval_policy"], "never")
+        self.assertEqual(base["sandbox_workspace_write"]["writable_roots"], [data])
+        self.assertIs(base["sandbox_workspace_write"]["network_access"], True)
+        prof = tomllib.loads(self.codex_profile("local").read_text())
+        self.assertEqual(prof["sandbox_workspace_write"]["writable_roots"], [data])
+        before = (self.codex / "config.toml").read_bytes()
+        self.ok(self.restore("local"))
+        self.assertEqual(before, (self.codex / "config.toml").read_bytes())
+        self.ok(self.loome("doctor"))
+
+        for env in ("cloud", "bot"):
+            self.ok(self.restore(env))
+            base = self.base()
+            self.assertNotIn("approval_policy", base, env)
+            self.assertNotIn("sandbox_workspace_write", base, env)
+            self.assertEqual(sorted(self.codex.glob("*.config.toml")), [], env)
+        self.ok(self.restore("local"))
+        self.ok(self.loome("uninstall", "--user"))
+        self.assertNotIn("sandbox_workspace_write", self.base())
+        self.assertNotIn("approval_policy", self.base())
+
+    def test_local_without_posture_still_gets_the_writable_root(self):
+        self.ok(self.restore("local"))
+        self.assertEqual(self.base()["sandbox_workspace_write"]["writable_roots"],
+                         [str(self.home / ".loome/local/data")])
+        self.assertNotIn("approval_policy", self.base())
+
+    def test_the_users_own_table_and_values_are_kept(self):
+        path = self.codex / "config.toml"
+        path.write_text(path.read_text() + '\n[sandbox_workspace_write]\nnetwork_access = true\n'
+                        if path.is_file() else '[sandbox_workspace_write]\nnetwork_access = true\n')
+        mine = 'approval_policy = "never"\n' + path.read_text()
+        path.write_text(mine)
+        self.profile("local", {"posture": {"permission_mode": "bypass", "network": True}})
+        self.ok(self.restore("local"))
+        base = self.base()
+        self.assertEqual(base["sandbox_workspace_write"]["writable_roots"],
+                         [str(self.home / ".loome/local/data")])
+        self.ok(self.restore("cloud"))
+        # loome's writable root goes; the user's own identical values stay theirs.
+        self.assertEqual(path.read_text(), mine)
+
+    def test_a_different_value_of_the_user_is_a_conflict(self):
+        path = self.codex / "config.toml"
+        path.write_text('approval_policy = "on-request"\n' + (path.read_text() if path.is_file() else ""))
+        self.profile("local", {"posture": {"permission_mode": "bypass"}})
+        proc = self.restore("local")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("approval_policy is already set", proc.stdout)
+        self.assertIn('approval_policy = "on-request"', path.read_text())
+
+
 class PermissionLayerTests(ProfileTestCase):
     def test_person_rules_add_to_the_profile_rules(self):
         self.profile("local", {"permissions": {"commands": {"allow": [["make", "test"]],

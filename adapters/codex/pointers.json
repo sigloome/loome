@@ -30,6 +30,7 @@
     {
       "kind": "posture-host",
       "file": ".codex/{env}.config.toml",
+      "default_file": ".codex/config.toml",
       "dir_env": {"CODEX_HOME": ".codex"},
       "scopes": ["user"]
     },

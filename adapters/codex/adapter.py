@@ -299,17 +299,28 @@ def doctor_warnings(ctx: dict, is_ours) -> list[str]:
 # workspace sandbox Codex edits without asking, so it maps to on-request.
 
 
-def render_posture(posture: dict, env: str, ctx: dict) -> list[str]:
-    """The lines of <env>.config.toml (no lines: no file)."""
-    lines = []
+def render_posture(posture: dict, env: str, ctx: dict) -> dict:
+    """The settings of <env>.config.toml, as TOML values (empty: no file).
+
+    Where the environment may loosen (ctx["may_loosen"], the `local` one), loome's
+    state directory is a writable root of the workspace sandbox: an allow rule does
+    not take a command out of Codex's sandbox, so record writes to the store under
+    it would otherwise fail and ask for escalation (docs/decisions.md 2026-11-29).
+    """
+    out: dict = {}
     mode = posture.get("permission_mode")
     if mode:
-        lines.append(f'approval_policy = "{"never" if mode == "bypass" else "on-request"}"')
+        out["approval_policy"] = "never" if mode == "bypass" else "on-request"
     if "sandbox" in posture:
-        lines.append(f'sandbox_mode = "{"workspace-write" if posture["sandbox"] else "danger-full-access"}"')
+        out["sandbox_mode"] = "workspace-write" if posture["sandbox"] else "danger-full-access"
+    table: dict = {}
+    if ctx.get("may_loosen") and ctx.get("state_dir"):
+        table["writable_roots"] = [f"{ctx['state_dir']}/data"]
     if "network" in posture:
-        lines += ["", "[sandbox_workspace_write]", f"network_access = {str(posture['network']).lower()}"]
-    return lines
+        table["network_access"] = posture["network"]
+    if table:
+        out["sandbox_workspace_write"] = table
+    return out
 
 
 # --- restore: project trust (machine layer) ------------------------------------
