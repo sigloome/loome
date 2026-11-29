@@ -30,7 +30,9 @@ CODEX_TOKEN_CAP = 2_500
 def always_on_bullets(router: Path) -> list[str]:
     text = router.read_text(encoding="utf-8")
     section = text.split("\n## Always-on rules", 1)[1].split("\n## ", 1)[0]
-    return [line[2:].strip() for line in section.splitlines() if line.startswith("- ")]
+    # Top-level bullets and their sub-bullets (e.g. the cases under "When to ask").
+    return [line.strip()[2:].strip() for line in section.splitlines()
+            if re.match(r"^ {0,4}- ", line)]
 
 
 class AlwaysOnRulesTests(ExtensionsTestCase):

@@ -14,7 +14,7 @@ The conformance review (workspace `local/research/loome-conformance/part-c-rules
 - **`reading-dingtalk-chats` isn't shipped.** The DingTalk intake and docs-sync guides now say so: use the skill where the environment has it, otherwise read with the `dws` CLI only, and send or publish nothing without the user's explicit yes. Trigger to port it: the first loome-only environment that reads DingTalk chats.
 - **Every always-on rule reaches the session, tested.** `dev/tests/test_always_on_rules.py` runs the SessionStart command each host registers, at startup and after compaction, and checks three things: every top-level bullet of the router's always-on section appears, the output stays within Claude's 10,000 characters, and it stays within Codex's 2,500 estimated tokens. It also runs with a 50 KB project `rules.md` and three personal rules.
 - **doctor flags machine-only data** (2026-11-28: "doctor flags it as not recoverable"). A project data store with no JSONL export at least as new next to it is a warning, with the export command. Machine-only files that git tracks where they would be committed (a repo install's `local/` or secrets file) or synced (the env repo the person layer comes from) are a problem.
-- `docs/principles.md` points to `core/rules/asking-the-user.md` for when to ask. The closed `research/config-layers` note is marked done.
+- `docs/principles.md` points to `core/rules/asking-the-user.md` for when to ask. The stale `research/config-layers` note is marked done, its text kept.
 
 ## 2026-11-29 (conformance fixes: install, config and retention match the recorded decisions)
 

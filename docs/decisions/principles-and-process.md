@@ -50,7 +50,7 @@ These matched none of the ask cases (pause, framework-wide, irreversible, confli
 - Pitfall notes about repos the user doesn't control go into the separate project store, tagged with the repo, not into that repo (follows "where project data lives").
 - 〔Superseded: this conflicts with the user's accepted decision in "the bot is a channel, a workflow and an environment". There, humanizer is a loome skill that the bot's outbound workflow invokes as an explicit step (`/humanizer-zh <draft>`), and the bot-prompt style section was rejected ("Actually, I think we have made it wrong here…", then "Accept all three").〕 Humanizer: loome owns the style rules as a practice; the user gets an invoke-only skill; the bot prompt gets a short outbound style section.
 - The architecture Claude Doc is archived with a banner pointing to this file and the README; it is no longer maintained.
-- 〔Done, so this note is closed (2026-11-29): the prototype is in `dev/research/config_layers/`, and retention landed in `install/loome_install/retention.py`.〕
+- `research/config-layers` is not merged yet; it lands together with the retention-mode design. 〔Done 2026-11-29: the prototype is in `dev/research/config_layers/`, and retention landed in `install/loome_install/retention.py`.〕
 - The bot migration-plan session starts after the storage and retention designs are settled.
 
 Still for the user: storage option B (framework-wide, after the survey), the eval budget and API key (money and credentials), auto-pushing loome main (changes the push rule), pushing the workspace (shared remote).

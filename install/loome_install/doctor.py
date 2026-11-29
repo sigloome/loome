@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from . import ledger as ledger_mod
@@ -120,7 +121,10 @@ _UNTRACK = " (untrack it with `git rm --cached <path>`, then ignore it)"
 
 
 def _tracked(repo: Path, prefix: str = "") -> list[str]:
-    proc = git(repo, "ls-files", "-z", "--", prefix or ".", check=False)
+    try:
+        proc = git(repo, "ls-files", "-z", "--", prefix or ".", check=False)
+    except OSError:  # no git on this machine: nothing to report
+        return []
     return [f for f in proc.stdout.split("\0") if f] if proc.returncode == 0 else []
 
 
@@ -130,10 +134,10 @@ def _listed(hits: list[str]) -> str:
 
 def machine_data_shared(scope: Scope) -> list[str]:
     """Machine-only files git tracks where they would be committed or synced: a repo
-    install's local/ (and its secrets file), or the env repo the person layer comes from."""
+    install's local/, or the env repo the person layer comes from."""
     if scope.kind == "repo":
         rel = scope.root.relative_to(scope.host).as_posix()
-        hits = _tracked(scope.host, f"{rel}/{LOCAL_NAME}/") + _tracked(scope.host, f"{rel}/secrets.env")
+        hits = _tracked(scope.host, f"{rel}/{LOCAL_NAME}/")
         return ([f"machine-only data is tracked by git and would be committed: {_listed(hits)}"
                  + _UNTRACK] if hits else [])
     person = extensions.environment(scope.root).get("person_dir")
@@ -148,10 +152,14 @@ def machine_data_shared(scope: Scope) -> list[str]:
 def machine_only_data(scope: Scope) -> list[str]:
     """The project data store when nothing else holds a copy of it."""
     state, _origin = resolve_state_root(scope)
-    db = state / "data" / "loome.db"
-    if not db.is_file() or db.stat().st_size == 0:
+    override = os.environ.get("LOOME_DATA_DB")  # the store's own override (core/store)
+    db = Path(override).expanduser() if override else state / "data" / "loome.db"
+    if not db.is_file() or db.stat().st_size == 0 or db.suffix == ".jsonl":
         return []
-    if any(e.stat().st_mtime >= db.stat().st_mtime for e in db.parent.glob("*.jsonl")):
+    # Writes may still sit in the write-ahead log next to the database.
+    changed = max(p.stat().st_mtime for p in (db, db.with_name(db.name + "-wal"))
+                  if p.is_file())
+    if any(e.stat().st_mtime >= changed for e in db.parent.glob("*.jsonl")):
         return []  # an export at least as new: the user decides where it is kept
     return [f"the project data store {db} exists only on this machine and cannot be recovered "
             f"if it is lost; export it with `python3 -B {scope.ref}/core/delivery-workflow/"

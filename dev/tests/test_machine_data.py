@@ -33,6 +33,10 @@ class MachineDataTests(LoomeTestCase):
         later = time.time() + 5
         os.utime(export, (later, later))
         self.assertNotIn("cannot be recovered", self.ok(self.loome("doctor")).stdout)
+        wal = db.with_name("loome.db-wal")  # newer writes still in the log: flagged again
+        wal.write_bytes(b"x")
+        os.utime(wal, (later + 5, later + 5))
+        self.assertIn("cannot be recovered", self.ok(self.loome("doctor")).stdout)
 
     def test_tracked_local_data_in_a_repo_install_is_a_problem(self):
         self.ok(self.install_repo())
