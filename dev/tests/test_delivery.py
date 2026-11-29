@@ -429,7 +429,7 @@ class GateTests(DeliveryTestCase):
         body = json.loads(other.read_text())
         body["requirement_id"] = "someone-else"
         write_json(other, body)
-        self.assertIn("not IT-", self.fails("gate", "advance", "r1", "--phase", "planned", "--evidence",
+        self.assertIn("not r1 (", self.fails("gate", "advance", "r1", "--phase", "planned", "--evidence",
                                             str(other), "--by", "agent", error="invalid")["message"])
         f2 = self.evidence("verified", {"readiness": self.passed()})
         self.assertIn("one at a time", self.fails("gate", "advance", "r1", "--phase", "verified", "--evidence",
@@ -555,6 +555,21 @@ class UserNumberTests(DeliveryTestCase):
         check = self.ok("decisions", "9.9.9")
         self.assertEqual(list(check["decisions"][0])[:3], ["number", "full_number", "alias"])
         self.assertEqual([f["decision"] for f in check["findings"]], ["9.9.9/D-7"])  # still proposed
+        status = self.ok("test", "status", "9.9.9")
+        self.assertEqual([n.get("number") for n in status["item_names"]], ["9.9.9", "T-01"])
+        self.assertEqual(list(status["item_names"][0])[:2], ["number", "alias"])
+
+    def test_errors_name_records_by_the_users_number(self):
+        self.ok("data", "init")
+        raw = {"title": "old", "project": "demo", "source": "chat", "ref": "m1", "state": "declined",
+               "legacy": ["IN-20261128-001"]}
+        self.data_cli("add", "intake", "--data", "-", stdin=json.dumps(raw))
+        self.ok("data", "add", "iteration", "--title", "req", "--set", 'legacy=["9.9.9"]', "--set", "status=cancelled")
+        for args, start in ((("intake", "start", "IN-20261128-001", "--by", "a", "--key", "K"), "IN-20261128-001 is "),
+                            (("gate", "advance", "9.9.9", "--phase", "implementing", "--by", "a"), "9.9.9 is cancelled")):
+            code, env = self.run_cli(*args)
+            self.assertNotEqual(code, 0)
+            self.assertTrue(env["error"]["message"].startswith(start), env["error"]["message"])
 
 
 class PureAndConfigTests(DeliveryTestCase):

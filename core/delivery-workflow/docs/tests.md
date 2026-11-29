@@ -53,7 +53,7 @@ The `tests` gate evidence keeps its current check (`test_count > 0`). Also list 
 
 ## Naming tests after work items
 
-A test names the item it proves **in the test itself**: the item's alias in the test's name, tag or marker.
+A test names the item it proves **in the test itself**: the item's alias in the test's name, tag or marker. The alias is only that token: reports name the item by the user's number, which `test select` and `test status` list beside each alias in `item_names`.
 - `[T-1a2b3c4d]` names a task, and `[IT-1a2b3c4d]` an iteration or bug.
 - `[IT-1a2b3c4d.AC2]` names acceptance criterion AC2 of that item.
 

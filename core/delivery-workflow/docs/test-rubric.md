@@ -44,4 +44,4 @@ When: P plan, D development, R review, M before merge into a main branch, V rele
 
 ## How to report
 
-Cite the clause ID, the item alias, the run aliases read, and `test status`'s `missing` lines. "Rubric passed" is written only with that evidence.
+Cite the clause ID, the item by its `number` (with the alias its tests name; the alias alone when it has no number), the run aliases read, and `test status`'s `missing` lines. "Rubric passed" is written only with that evidence.

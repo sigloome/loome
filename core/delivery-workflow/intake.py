@@ -353,7 +353,7 @@ class Intake:
 
         def fn(item):
             if a.decision not in DECIDABLE.get(item["status"], ()):
-                raise IntakeError(f"{item['_alias']} is {item['status']}; cannot {a.decision}", "state")
+                raise IntakeError(f"{label(ident(item))} is {item['status']}; cannot {a.decision}", "state")
             if target and target["id"] == item["_id"]:
                 raise IntakeError("an item cannot duplicate itself", "usage")
             if a.decision == "accept" and item.get("kind") == "bug" and not (a.repro or item.get("repro")):
@@ -401,7 +401,7 @@ class Intake:
 
         def fn(item):
             if item["status"] not in EDITABLE:
-                raise IntakeError(f"{item['_alias']} is {item['status']}; only new, needs_info, accepted or "
+                raise IntakeError(f"{label(ident(item))} is {item['status']}; only new, needs_info, accepted or "
                                   "deferred items can be edited", "state")
             ref = a.source_ref or "manual"
             changed = []
@@ -438,7 +438,7 @@ class Intake:
         """Record a reproduction (a script, a failing test, the environment); re-apply rules."""
         def fn(item):
             if item["status"] not in OPEN_STATES:
-                raise IntakeError(f"{item['_alias']} is {item['status']}; it is no longer open", "state")
+                raise IntakeError(f"{label(ident(item))} is {item['status']}; it is no longer open", "state")
             ts = now()
             item["repro"] = {"evidence": a.evidence, "by": a.by, "at": ts}
             item["history"].append({"at": ts, "by": a.by, "state": item["status"], "repro": a.evidence})
@@ -462,7 +462,7 @@ class Intake:
             raise IntakeError("start needs exactly one of --iteration <ref> or --key <requirement id>", "usage")
         item, _ = self.load(a.id)
         if item["status"] not in ("accepted", "linked"):
-            raise IntakeError(f"{item['_alias']} is {item['status']}; only accepted items can start", "state")
+            raise IntakeError(f"{label(ident(item))} is {item['status']}; only accepted items can start", "state")
         if item.get("kind") == "bug" and not item.get("repro"):
             raise IntakeError("a bug starts only with a reproduction on record", "gate")
         ts = now()
@@ -484,8 +484,8 @@ class Intake:
                 # An earlier start created the iteration but stopped before linking: finish it.
                 clash = []
             if clash:
-                raise IntakeError(f"an iteration already uses {a.key!r} ({clash[0]['alias']}); "
-                                  f"use --iteration {clash[0]['alias']}", "state")
+                raise IntakeError(f"an iteration already uses {a.key!r} ({label(clash[0])}); "
+                                  f"use --iteration {label(clash[0])}", "state")
             workdir = (workdir_root / a.key) if workdir_root else None
             data = {"title": a.title or item["title"], "project": self.project, "status": a.status,
                     "phase": "selected", "work_type": item.get("kind") or "feature", "legacy": [a.key],

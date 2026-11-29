@@ -204,7 +204,7 @@ def advance(conf, db, a):
         raise intake.IntakeError(f"{a.iteration} is a {store['kind']}, not an iteration", "usage")
     d = store["data"]
     if d.get("status") == "cancelled":
-        raise intake.IntakeError(f"{store['alias']} is cancelled", "state")
+        raise intake.IntakeError(f"{data_mod.label(store)} is cancelled", "state")
     current = d.get("phase", "selected")
     gates.next_state(current, a.phase, a.rework_reason)
     rework = a.phase == "implementing" and gates.PHASES.index(current) > gates.PHASES.index("implementing")
@@ -215,7 +215,7 @@ def advance(conf, db, a):
         evidence = gates.read_evidence(a.evidence)
         rid = evidence.get("requirement_id")
         if rid not in set(d.get("legacy", [])) | {store["id"], store["alias"]}:
-            raise intake.IntakeError(f"{a.evidence} is for requirement {rid!r}, not {store['alias']} "
+            raise intake.IntakeError(f"{a.evidence} is for requirement {rid!r}, not {data_mod.label(store)} "
                                      f"(legacy {d.get('legacy', [])})", "invalid")
         ok, message, _ = gates.check(a.evidence, a.phase, d.get("work_type"))
         if not ok:

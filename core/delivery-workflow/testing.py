@@ -21,6 +21,8 @@ import time
 import uuid
 from pathlib import Path
 
+from data import label, numbers
+
 FULL_SUITE_POLICIES = ("on_merge", "manual", "scheduled", "never")
 OUTCOMES = ("passed", "failed", "no_tests", "error")
 TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,3}-[0-9a-fA-F]{8})(?:\.([Aa][Cc]\d+))?(?![0-9a-fA-F])")
@@ -162,13 +164,27 @@ def item_tokens(db, ref: str) -> tuple[dict, dict]:
     """The item and {ALIAS (upper case): record} for it and, for an iteration, its tasks."""
     rec = db.get(ref)
     if rec["kind"] not in ("iteration", "task"):
-        raise TestsError(f"{rec['alias']} is a {rec['kind']}; tests prove iterations and tasks", "usage")
+        raise TestsError(f"{label(rec)} is a {rec['kind']}; tests prove iterations and tasks", "usage")
     found = {rec["alias"].upper(): rec}
     if rec["kind"] == "iteration":
         for task in db.q(kind="task"):
             if task["data"].get("parent") == rec["id"]:
                 found[task["alias"].upper()] = task
     return rec, found
+
+
+# Tests name items by alias (it is unique and outlives imports), so outputs keep aliases as
+# the tokens and say beside them which of the user's numbers each one is.
+
+def item_names(records) -> list[dict]:
+    """{number, full_number, alias} per item, the user's number first (alias only without one)."""
+    return sorted(({**numbers(r), "alias": r["alias"]} for r in records),
+                  key=lambda r: (r.get("full_number") or r.get("number") or "", r["alias"]))
+
+
+def spoken(rec: dict) -> str:
+    """An item in a message: the user's number, with the alias its tests use."""
+    return f"{label(rec)} (alias {rec['alias']})" if numbers(rec) else rec["alias"]
 
 
 def scan(root: Path, files: list[str]) -> dict:
@@ -190,7 +206,7 @@ def scan(root: Path, files: list[str]) -> dict:
 
 
 def scope_aliases(db, repo: str, paths: list[str]) -> dict:
-    """{ALIAS: (alias, [paths])} for open iterations and tasks whose scopes (`<repo>:<glob>`) match a path."""
+    """{ALIAS: (record, [paths])} for open iterations and tasks whose scopes (`<repo>:<glob>`) match a path."""
     out: dict[str, list] = {}
     for kind in ("iteration", "task"):
         for rec in db.q(kind=kind):
@@ -199,7 +215,7 @@ def scope_aliases(db, repo: str, paths: list[str]) -> dict:
             globs = [s.partition(":")[2] for s in rec["data"].get("scopes", []) if s.partition(":")[0] == repo]
             hit = [p for p in paths if any(g in ("", "**") or glob_re(g).match(p) for g in globs)]
             if hit:
-                out[rec["alias"].upper()] = (rec["alias"], hit)
+                out[rec["alias"].upper()] = (rec, hit)
     return out
 
 
@@ -220,11 +236,12 @@ def select(conf, db, repo: str, root: Path, item: str | None = None, base: str |
     reasons: dict[str, list] = {}
     if item:
         rec, tokens = item_tokens(db, item)
-        out.update(mode="item", items=sorted(r["alias"] for r in tokens.values()))
+        out.update(mode="item", items=sorted(r["alias"] for r in tokens.values()),
+                   item_names=item_names(tokens.values()))
         for path, hits in scan(root, test_files).items():
             for key in sorted(set(hits) & set(tokens)):
                 alias = tokens[key]["alias"]
-                reasons.setdefault(path, []).append(f"names {alias}")
+                reasons.setdefault(path, []).append(f"names {spoken(tokens[key])}")
                 for c in hits[key]:
                     out["criteria"].setdefault(f"{alias}.{c}", []).append(path)
     else:
@@ -260,12 +277,13 @@ def select(conf, db, repo: str, root: Path, item: str | None = None, base: str |
                 out["unmapped"].append(path)
         scoped = scope_aliases(db, repo, sources)
         if scoped:
-            out["items"] = sorted(alias for alias, _ in scoped.values())
+            out["items"] = sorted(rec["alias"] for rec, _ in scoped.values())
+            out["item_names"] = item_names(rec for rec, _ in scoped.values())
             covered = set()
             for path, hits in scan(root, test_files).items():
                 for key in sorted(set(hits) & set(scoped)):
-                    alias, paths = scoped[key]
-                    reasons.setdefault(path, []).append(f"names {alias}, whose scope has the change")
+                    rec, paths = scoped[key]
+                    reasons.setdefault(path, []).append(f"names {spoken(rec)}, whose scope has the change")
                     covered.update(paths)
             out["unmapped"] = [p for p in out["unmapped"] if p not in covered]
     out["files"] = sorted(reasons)
@@ -357,7 +375,7 @@ def record(conf, db, data: dict, *, verifies: list[str], by: str | None, transcr
     targets = [db.get(ref) for ref in verifies]
     for t in targets:
         if t["kind"] not in ("iteration", "task"):
-            raise TestsError(f"{t['alias']} is a {t['kind']}; a run verifies iterations or tasks", "usage")
+            raise TestsError(f"{label(t)} is a {t['kind']}; a run verifies iterations or tasks", "usage")
     total = data.get("counts", {}).get("total")
     data = {**data, "title": f"{data['mode']} tests of {data['repo']}: {data['outcome']}"
                              + (f" ({total})" if total is not None else ""),
@@ -404,10 +422,10 @@ def status(conf, db, ref: str, repo: str | None = None, root: Path | None = None
     runs = sorted((r for r in db.q(kind="testrun")
                    if {v.upper() for v in r["data"].get("verifies", [])} & set(tokens)),
                   key=lambda r: r["id"])
-    named = {k: rec[k] for k in ("number", "full_number") if k in rec}
-    out = {"item": {**named, "id": rec["id"], "alias": rec["alias"], "kind": rec["kind"], "title": d.get("title"),
+    out = {"item": {**numbers(rec), "id": rec["id"], "alias": rec["alias"], "kind": rec["kind"], "title": d.get("title"),
                     "work_type": d.get("work_type")},
-           "aliases": sorted(r["alias"] for r in tokens.values()), "runs": [summary(r) for r in runs], "missing": []}
+           "aliases": sorted(r["alias"] for r in tokens.values()),
+           "item_names": item_names(tokens.values()), "runs": [summary(r) for r in runs], "missing": []}
     # Criteria are numbered by position; a {"id": "ACn"} entry names its own number.
     criteria = []
     for i, c in enumerate(x for x in d.get("acceptance", []) if isinstance(x, (str, dict))):
@@ -427,7 +445,8 @@ def status(conf, db, ref: str, repo: str | None = None, root: Path | None = None
         out["criteria"] = {c: c in named for c in criteria}
         if not files:
             out["missing"].append("no test names this item or its tasks")
-        out["missing"] += [f"acceptance criterion {c} has no test naming {rec['alias']}.{c}"
+        owner = f" of {label(rec)}" if numbers(rec) else ""
+        out["missing"] += [f"acceptance criterion {c}{owner} has no test naming {rec['alias']}.{c}"
                            for c, ok in out["criteria"].items() if not ok]
     else:
         out["missing"].append("tests not scanned: pass --repo to check the item's tests and criteria")
