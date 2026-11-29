@@ -1,16 +1,16 @@
 # dev
 
-loome 自身的开发工具与测试，永远不安装进目标仓库。
+loome's own development tools and tests; never installed into a target repository.
 
-放这里：测试（`tests/`）、开发辅助脚本、评测配置（`bench/stubs/`: connector stub fixtures for the benchmark）。
+Put here: tests (`tests/`), development helper scripts, evaluation config (`bench/stubs/`: connector stub fixtures for the benchmark）。
 
 `loome-project.json` is loome's own test config for the delivery workflow (`delivery.tests.loome`): `python3 -B core/delivery-workflow/delivery.py --config dev/loome-project.json test select --repo loome --item <alias>`.
 
-不放这里：任何目标仓库运行时需要的东西（按性质放 `core/`、`profiles/`、`practices/`、`install/`、`adapters/`）。
+Not here: anything a target repository needs at runtime (by nature it goes in `core/`, `profiles/`, `practices/`, `install/` or `adapters/`).
 
-合并进 `main` 之前运行 `sh dev/check.sh`（完整测试套件，必须 PASS，见根目录 `AGENTS.md`）。
+Before merging into `main`, run `sh dev/check.sh` (the full test suite; it must print PASS; see the root `AGENTS.md`).
 
-运行测试：
+Run the tests:
 
 ```bash
 python3 -m unittest discover -s dev/tests -v

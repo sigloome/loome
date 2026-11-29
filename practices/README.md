@@ -1,9 +1,9 @@
 # practices
 
-从外部引入的实践（方法、清单、skill 等），每项单独标注来源（出处、版本或提交、许可）。
+Practices brought in from outside (methods, checklists, skills and so on), each with its source noted separately (origin, version or commit, license).
 
-放这里：第三方实践及其来源标注；为接入 loome 所做的最小改写。
+Put here: third-party practices and their source notes; the minimal rewrites made to fit them into loome.
 
-不放这里：loome 自己定义的通用内容（放 `core/`）；工具专属逻辑（放 `adapters/`）。
+Not here: generic content that loome defines itself (goes in `core/`); tool-specific logic (goes in `adapters/`).
 
-现状：暂无。
+Current state: none yet.

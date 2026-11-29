@@ -1,14 +1,14 @@
-# loome 开发规则
+# loome development rules
 
-- 先读 [docs/principles.md](docs/principles.md)（两条核心原则，设计冲突时以它为准）、[README.md](README.md) 和 [docs/decisions.md](docs/decisions.md)。
-- 只改源码。`.loome/` 是本仓库的自安装结果，被 Git 忽略；要改它，就改源码后重新安装，不要直接编辑。
-- 仓库里不放任何项目数据、凭据、Token、Cookie 或真实用户数据。
-- 核心概念层不写具体工具名；工具相关的内容只放在对应的适配器里。
-- 新增目录、类型或组件前先做归类检查：已有的分类能否容纳，名字是否与已有的分类重复。
-- 代码注释使用英语。文档和 skill 默认用英语写；已有的中文文档不必专门翻译，改到时再换。
-- 方案还没定的地方，先在 `docs/decisions.md` 里讨论并记下结论，再建目录或写代码。
-- 用户做出或修改决定时，当场写进 `docs/decisions.md`，在该节的“用户原话”里原文照录用户的回复；整理出的决定与原话不符时，以原话为准，修正决定和受影响的文档、skill。
-- 推送：`main` 上经过评审的提交自动推送（GitHub 和 GitLab 镜像），不强推；其他分支不推。
+- Read [docs/principles.md](docs/principles.md) (the two core principles; it wins when designs conflict), [README.md](README.md) and [docs/decisions.md](docs/decisions.md) first.
+- Change source only. `.loome/` is this repository's self-install result and is git-ignored; to change it, change the source and reinstall, and do not edit it directly.
+- Keep no project data, credentials, tokens, cookies or real user data in the repository.
+- The core concept layer names no specific tool; tool-specific content lives only in the matching adapter.
+- Before adding a directory, type or component, run a classification check: can an existing category hold it, and does its name duplicate an existing category.
+- Write code comments in English. Write docs and skills in English by default; existing Chinese docs need no dedicated translation, and are converted when they are next edited.
+- Where the design is not settled, discuss it in `docs/decisions.md` and record the conclusion before creating directories or writing code.
+- When the user makes or changes a decision, write it on the spot into the matching topic file under `docs/decisions/` (with its line in the index, `docs/decisions.md`) and record the user's reply verbatim under that section's "用户原话" (user's own words); when a written-up decision disagrees with the user's own words, the user's words win, and the decision and the affected docs and skills are corrected.
+- Pushing: reviewed commits on `main` are pushed automatically (GitHub and the GitLab mirror), never force-pushed; other branches are not pushed.
 - **Development workflow.** loome's own changes follow the [development process](core/skills/following-development-process/SKILL.md) and the [review process](core/skills/reviewing-changes/SKILL.md), within the [change-scope rule](core/rules/change-scope.md).
 - **Tests.** New or changed main functions come with tests in `dev/tests/`. A loome work item's tests carry its alias and run through the test workflow with `delivery.py --config dev/loome-project.json test … --repo loome`. Tests use a fake `HOME` (and `CODEX_HOME`) and temporary repos, never the real home directory.
 - **Before anything merges into `main`:** rebase the branch onto the current `main` and run `sh dev/check.sh` (the full suite); it must print `PASS`, and skipped tests in its count are named in the merge report. An independent review must also have cleared its must-fix items. Only then fast-forward `main` and push. A failing or skipped check means no merge.

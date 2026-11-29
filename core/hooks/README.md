@@ -21,7 +21,7 @@ loome's always-on rules reach every session through this hook, not through `AGEN
 
 - The script prints `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": …}}`. The context is the "Always-on rules" section of the installed `core/router.md`, with its relative links made absolute, after one line naming the router, the install root (`<loome>`) and `core/rules/`. It is about 4.6k characters. The skill table and the full rules stay in the files, and the context points to them.
 - No matcher, so Claude Code runs it for every SessionStart source: `startup`, `resume`, `clear` and `compact`. After compaction the rules come back.
-- Codex maps the common `session_start` event to its SessionStart; its SessionStart `additionalContext` reaches the session (tested; `adapters/codex/capability-map.md`, "hook 输出" row). Re-injection after compaction on Codex is not verified: see the codex adapter README.
+- Codex maps the common `session_start` event to its SessionStart; its SessionStart `additionalContext` reaches the session (tested; `adapters/codex/capability-map.md`, "hook output" row). Re-injection after compaction on Codex is not verified: see the codex adapter README.
 - With both a user and a repo install, inside that repo only the repo install's hook injects (the user install's hook sees `<repo>/.loome/install-ledger.json` and prints nothing), so the session gets one copy and the `<loome>` the router defines.
 - A missing router, or a router without the section, prints nothing and exits 0. Stdin that is not JSON is ignored.
 

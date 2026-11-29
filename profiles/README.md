@@ -1,9 +1,9 @@
 # profiles
 
-配置档：在核心交付模型上的特化（业务软件、agent harness、bot harness）。继承只有一层，形式为“基础 + 配置档”；特化只能比基础更严，不能放宽。
+Profiles: specializations of the core delivery model (business software, agent harness, bot harness). Inheritance is one level only, in the form "base + profile"; a specialization can only be stricter than the base, never looser.
 
-放这里：某类项目专有的规则、额外检查、默认配置。
+Put here: rules, extra checks and default config specific to one kind of project.
 
-不放这里：所有项目通用的内容（放 `core/`）；工具专属逻辑（放 `adapters/`）；第三方实践（放 `practices/`）。
+Not here: content common to all projects (goes in `core/`); tool-specific logic (goes in `adapters/`); third-party practices (go in `practices/`).
 
-现状：暂无配置档。
+Current state: no profiles yet.

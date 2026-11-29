@@ -1,0 +1,77 @@
+# Decisions: Rules, skills and hooks
+
+Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
+
+## 2026-11-28 (always-on rules through a session-start hook: decided by the agent)
+
+The main session decided this. The reason: the A/B stage-0 check found that rules were not reaching arm B. loome's rules live in `core/router.md` and `core/rules/`, but the `AGENTS.md` block is off by default. So the loome-arm agent could not quote the "use trash" deletion rule, which the workspace arm could. The decision follows the recorded ones: `AGENTS.md` is left alone by default, and hooks are stateless pointers. It conflicts with nothing the user said, and the user can overturn it.
+
+- **A `session-rules` hook delivers the always-on rules on loome's common `session_start` event, for every session.**
+  - The hook is `core/hooks/session_rules.py`.
+  - It prints the "Always-on rules" section of `core/router.md` as `additionalContext`, about 4.6k characters, with absolute links.
+  - A one-line pointer to the router and `core/rules/` comes before it.
+  - The skill table and the full rules are not injected; the agent reads those files.
+- **Claude Code runs it at startup, resume, clear and after compaction.** It is registered under `SessionStart` with no matcher, which includes the `compact` source.
+- **Codex maps it to its SessionStart event.** Codex's SessionStart `additionalContext` reaches the session (tested; `adapters/codex/capability-map.md`, "hook output" row). Whether Codex runs SessionStart again after compaction is not verified. Its `PostCompact` is not a common event and is not mapped. The codex adapter README records the gap.
+- **The hook is installed like every other hook.** Install registers it as a stateless pointer through the hook hosts, and Codex trusts it. Doctor reports it when missing or stale, and uninstall removes it. A missing script or router makes it a no-op.
+- **The `AGENTS.md` block stays optional and off by default.**
+
+## 2026-11-28 (built-in hooks: decided by the agent)
+
+Porting the workspace's three hooks (A/B v1 scope item 8). None of these matched an ask case in [principles.md](../principles.md); the user can overturn any of them. Code and details: [core/hooks/README.md](../../core/hooks/README.md).
+
+- **The hooks live in `core/hooks/`, declared once with an `id`.** Hosts register all of them unless their `hook-host` lists the id in `skip_hooks`. Codex skips `rm-guard` and `doc-size` and registers only `commit-gate`, trusted at install, following "Codex's only hard enforcement is the pre-commit check" above; Claude Code registers all three. 〔Since "always-on rules through a session-start hook" above, both hosts also register `session-rules`.〕
+- **One doc-size implementation** (`doc_size.py`) replaces the workspace's shell checker, its post-edit wrapper and the bot's Python copy. Its output is byte-identical to the workspace scripts on the workspace's Markdown, tested with the real budget and a tightened one. The budget file is the repository's own `.loome/config/doc-budget.conf`; there is no install-wide fallback, so repositories without a budget (including ones the user doesn't control) are not checked.
+- **The commit gate also checks doc budgets of the files a commit takes.** User installs set no git hook, so without this the commit-time budget check would exist only in repo installs. The git `pre-commit` of repo installs runs the same check.
+- **Gate evidence is read from `<state root>/requirements/`** in the workspace layout, and checked by the delivery workflow's `scripts/check_gate.py` found in the install. Without a checker the commit is allowed with a note, so the hook can land before the delivery workflow port.
+- **Hooks only read.** They write nothing into the repositories they check, so they need no retention handling of their own. Registration follows the install scope: a user install writes only user-level host files.
+- **A missing script is inert.** Host commands are `f=…; [ -f "$f" ] || exit 0; exec python3 "$f"`, as "a pointer whose target is gone exits 0" requires.
+
+## 2026-11-28 (porting the workspace rules and core skills: decided by the agent)
+
+Minimum-v1 items 2–4 of the A/B design (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5). The port session decided these under the "does the work; asks only for decisions" principle. They follow the recorded decisions on skill types, the `AGENTS.md` block and English docs, and none conflicts with anything the user said. The user can overturn any of them.
+
+- **Rules go in `core/rules/`, with the router at `core/router.md`.** The always-on rules are loome's own, not third-party practices, and not skills because they apply to every task: when to ask, change scope, delegation, shell commands (permission-prompt explanation, fewer prompts, `trash`, agent temp folders) and artifact placement. Classification check: `core/` already holds general content that names no tool, and the name `rules` clashes with nothing. The router holds the short form of each rule, the skill table and the names skills use (`<loome>`, `<state-root>`, project config `paths`). A test keeps the table complete.
+- **The `AGENTS.md` block is a pointer kind, `agents-md`.** It is written only when the install's `config/loome.json` sets `"agents_md": true`; the template now says `false`. The text is one sentence naming the router. The repo scope writes `AGENTS.md`, and also `CLAUDE.md` when that file exists on its own and does not import `@AGENTS.md`. The user scope writes `~/.claude/CLAUDE.md` and `$CODEX_HOME/AGENTS.md`. A block that is already right stays in place. A symlinked file or an unmatched marker is a conflict. Details are in `core/formats/agents-md/README.md`.
+- **Ported skills are the loome type, placed by host-neutrality.** `following-development-process`, `reviewing-changes`, `surveying-technology-options`, `tracking-deferred-work` and `checking-mcp-servers` go in `core/skills/`. `auditing-permission-prompts` goes in `adapters/claude-code/skills/`, because it reads Claude desktop logs. Each skill carries `metadata.loome-kind: loome` and `metadata.source`. Long docs move into the owning skill's `references/`. Links stay inside the skill, because hosts load skills through symlinks. Other files are referred to by `<loome>/…` path or skill name.
+- **Project-specific parts become project config.** They are referenced through `paths.<name>` in the project's `.loome/config/project.json`, each with a default. Examples are `project_rules`, `release_handbook`, `deferred_work`, `research`, `process_records`, `permission_audit`, `test_hosts`, `test_accounts`, `data_changes` and `agent_tmp`. The text they replace (TAPD commit keyword, SQL registry, test hosts, username, Figma draft tabs, browser preference) belongs in the project's own rules doc. It is not stored in loome, because the repo holds no project data. Defaults that were `local/…` in the workspace are now under the state root.
+- **Behaviour is kept, not improved.** Translations keep the steps, gates, thresholds and "never" lists, and skill descriptions keep the source triggers. Known differences are listed in the session report:
+  - `check_mcp.py` also reads loome's `connectors.json` (through `secret-exec`) and skips URL servers instead of crashing;
+  - `audit.py` takes the project root as a parameter instead of a hard-coded workspace path.
+- **Not ported here:**
+  - `summarizing-requirement-mrs` and `drafting-weekly-report` are project and user skills;
+  - `link-skills.sh` is replaced by install's skill links;
+  - the rm guard hook is owned by the hook port;
+  - the Codex compatibility review doc is host-specific and left for the Codex adapter;
+  - the delivery-workflow skills belong to their own port.
+- **Open:**
+  - 〔Superseded by "always-on rules through a session-start hook" above.〕 With the block off (the default), nothing makes an agent read the router, so the always-on rules reach agents only through skills that link them. The benchmark's loome arm turns the block on.
+  - Retention `strip` for the block in repos (the clean filter) belongs to restore.
+
+## 2026-11-28 (skill placement: weekly report, Figma, DingTalk, humanizer)
+
+Background: workspace `local/research/harness-agnostic-core/C-config-layers.md` §4.5.
+
+- `drafting-weekly-report` is a **user** skill. Its source is the personal env repo; the weekly pages it writes stay in the project's iteration `weekly/` folder. 〔Agent's reading: where the output pages go was not discussed.〕
+- The Figma and DingTalk skills go into loome **adapters**. 〔Agent's reading: they remain the loome type; "adapter" is a place inside loome, not a fifth skill type. The placement is:
+  - `figma-use`, `figma-generate-design`, `figma-generate-library` → `adapters/figma/`;
+  - `reading-dingtalk-chats` → `adapters/dingtalk/`, as the intake collector and messaging port;
+  - `manage-dingtalk-bot` and `grant-dingtalk-bot-access` → the bot environment profile.〕
+- 〔Superseded by "the bot is a channel, a workflow and an environment" above.〕 humanizer: **not decided yet.** The user sees it as a personal tool, but wants the bot to apply it to DingTalk messages before sending. The agent's suggestion is waiting for an answer:
+  - the rules (`humanizer-zh/patterns/`) become a source-tagged loome practice;
+  - the skill stays invoke-only for personal editing;
+  - the DingTalk adapter condenses the rules into a short outbound style section in the bot's system prompt, because bot `ro`/`qa` runs have no Skill tool;
+  - a second rewrite pass before sending waits until an eval shows it helps.
+
+### 用户原话
+
+> A weekly report is personal, and I think Figma and DingTalk should be an adapter or collector. As for the humanizer, I doubt it because, first, it is for personal usage.
+>
+> But what I want is to apply it to DingTalk, which will let the bot improve its speech before sending messages. So, what's your suggestion?
+
+## 2026-11-27 (loading sibling repos' rules)
+
+- Sibling repos' rules (AGENTS.md, CLAUDE.md) are delivered by a PreToolUse hook that `loome repos sync` generates from the repo registry: the first time a tool touches a registered repo, that repo's rules file is injected as additionalContext. Files are chosen the way the host does it (CLAUDE.md with its imports expanded when it exists, otherwise AGENTS.md); each is injected once per session, reset after compaction; when a file is too large, only its path and a summary are injected, and the agent is told to read the whole file. additionalDirectories only handles file access. Basis: tested on Claude Code 2.1.332, `--add-dir`, external `@` imports, symlinks and nested AGENTS.md all fail to deliver the rules; hard links break silently on checkout or atomic save, so they are not used. Survey in the workspace's `local/research/agents-md-loading/`.
+- The hook script, rule table, dedup state and injection log live under the `.loome/` of the install in use, and host config holds only a pointer. The pointer is recognised by its `…/.loome/…` command path; uninstall removes only that entry, and doctor can repair it. When the pointer's target is gone, the hook exits 0 with no output. Each install handles only the repos in its own registry.
+- Pointers follow the install scope: a user-level install registers in user-level host config (`~/.claude/settings.json`, `~/.codex/hooks.json`), a repo-level install in that repo's `.claude/settings.local.json` (per machine, not committed). 〔The survey session originally registered it in the workspace's settings.local.json by default; aligned with the same day's decision to install at user level by default.〕
+- Not verified: Codex hooks (this machine's Codex account can't run models); whether subagents trigger the parent session's hooks.

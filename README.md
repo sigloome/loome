@@ -1,59 +1,59 @@
 # loome
 
-一个以 skills 为基础、与具体 Agent 工具无关的 harness。仓库本身是干净、无状态的 skills 与工具集合；副作用收在所用那份安装里（默认用户级 `~/.loome/`，可选仓库级 `.loome/`），宿主位置只放可重算的指针。
+A skills-based harness that does not depend on any one agent tool. The repository itself is a clean, stateless collection of skills and tools. Side effects stay inside the installation in use (user-level `~/.loome/` by default, or repo-level `.loome/`), and host locations hold only pointers that can be recomputed.
 
-核心原则见 [docs/principles.md](docs/principles.md)：随处运行、配置一次；能做的自己做完，只有需要人决定时才找人。
+The core principles are in [docs/principles.md](docs/principles.md): run anywhere, configure once; do whatever can be done yourself, and ask a person only when a human decision is needed.
 
-状态：已有源码分组、`install`/`uninstall`/`doctor`（用户级和仓库级两种安装范围）、Claude Code 与 Codex 两个宿主适配器（skill、hook、MCP 服务、放行规则）、`restore`（按层恢复环境）、`fingerprint`、`retention`、连接器 stub、可选的 `AGENTS.md` 注入，以及从 workspace 移植的常驻规则（`core/rules/`）、路由文档（[core/router.md](core/router.md)）和核心 skill（开发流程、评审、技术选型、延后事项、MCP 自检、权限弹窗审计、`loome-doctor`）。 Benchmark transcript collection: `core/bench/` (see [core/bench/README.md](core/bench/README.md)). Delivery workflow: `core/delivery-workflow/` (skills `triaging-intake`, `requirements-management`, `development-workflow`). User extensions: any user's own skills, hooks, rules, connectors and git-hosted add-ons, kept in their env repo and managed with `loome ext` (see [install/README.md](install/README.md), "User extensions").
+Status: in place are the source groups, `install`/`uninstall`/`doctor` (user-level and repo-level install scopes), two host adapters for Claude Code and Codex (skills, hooks, MCP servers, allow rules), `restore` (restores the environment by layer), `fingerprint`, `retention`, connector stubs, optional `AGENTS.md` injection, the always-on rules ported from the workspace (`core/rules/`), the routing doc ([core/router.md](core/router.md)), and the core skills (development process, review, technology selection, deferred work, MCP self-check, permission-prompt audit, `loome-doctor`). Benchmark transcript collection: `core/bench/` (see [core/bench/README.md](core/bench/README.md)). Delivery workflow: `core/delivery-workflow/` (skills `triaging-intake`, `requirements-management`, `development-workflow`). User extensions: any user's own skills, hooks, rules, connectors and git-hosted add-ons, kept in their env repo and managed with `loome ext` (see [install/README.md](install/README.md), "User extensions").
 
-## 目录
+## Directories
 
-| 目录 | 内容 | 是否安装 |
+| Directory | Contents | Installed |
 | --- | --- | --- |
-| [core/](core/README.md) | 通用交付模型；`formats/` 放多个工具共用的宿主格式 | 是 |
-| [profiles/](profiles/README.md) | 配置档（特化） | 是 |
-| [practices/](practices/README.md) | 引入的第三方实践，标注来源 | 是 |
-| [install/](install/README.md) | 安装、升级、卸载、体检 | 是 |
-| [adapters/](adapters/README.md) | 按工具分包的适配器 | 是 |
-| [dev/](dev/README.md) | loome 自身的开发工具与测试 | 否 |
+| [core/](core/README.md) | Generic delivery model; `formats/` holds host formats shared by several tools | Yes |
+| [profiles/](profiles/README.md) | Profiles (specializations) | Yes |
+| [practices/](practices/README.md) | Third-party practices brought in, with sources noted | Yes |
+| [install/](install/README.md) | Install, upgrade, uninstall, health check | Yes |
+| [adapters/](adapters/README.md) | Adapters, one package per tool | Yes |
+| [dev/](dev/README.md) | loome's own development tools and tests | No |
 
-## 使用
+## Usage
 
-在 loome 源码仓库里安装（默认用户级，装到 `~/.loome/`）：
+Install from the loome source repository (user-level by default, into `~/.loome/`):
 
 ```bash
 python3 install/loome.py install
 ```
 
-装进某个仓库（固定版本或入库）：
+Install into a repository (to pin a version or commit it):
 
 ```bash
-python3 install/loome.py install --repo <仓库根目录>
+python3 install/loome.py install --repo <repo-root>
 ```
 
-检查当前使用的安装：
+Check the installation in use:
 
 ```bash
 python3 ~/.loome/install/loome.py doctor
 ```
 
-本仓库自安装：`python3 install/loome.py install --repo .`（结果被忽略）。测试：`python3 -m unittest discover -s dev/tests -v`。命令行为、退出码和账本格式见 [install/README.md](install/README.md)。
+Self-install of this repository: `python3 install/loome.py install --repo .` (the result is git-ignored). Tests: `python3 -m unittest discover -s dev/tests -v`. Command behavior, exit codes and the ledger format are in [install/README.md](install/README.md).
 
-## 约定（已确认）
+## Conventions (confirmed)
 
-- **安装范围**：默认装在用户级 `~/.loome/`；可选装进工作目录的 `.loome/`。记录等本机状态放在所用那份安装的 `local/` 下。
-- **仓库级安装**：安装结果复制进目标仓库并提交，`.loome/local/` 不入库。
-- **宿主位置只放指针，指针无状态**：`.agents/skills`、`.claude/skills` 里的软链，宿主设置里的受管条目（用户级安装写 `~/.claude/settings.json`，仓库级安装写仓库的 `.claude/settings.json`；restore 给没有仓库级安装的 clone 写本机的 `.claude/settings.local.json`），Codex 的 `hooks.json` 条目及其信任记录、`config.toml` 里的 MCP 表和 `rules/loome.rules`，仓库级安装的 `core.hooksPath` 和忽略规则。每次安装从源码加配置重新算出、删掉旧的再写；卸载按标记或链接目标找到它们，不靠账本。`AGENTS.md` 注入默认关闭，在所用安装的 `config/loome.json` 里设 `"agents_md": true` 后重新安装才写（见 [core/formats/agents-md/README.md](core/formats/agents-md/README.md)）。
-- **升级**：复制进安装目录的文件按 hash 账本判断归属，只改写未被改动过的；有改动就阻断，或者保留并列出来。布局变更走单独的迁移命令。
-- **状态根**：`LOOME_STATE_ROOT` > 所用安装的 `config/loome.json` 中的 `state_root` > 所用安装的 `local/`。在有仓库级安装的仓库里用仓库级安装，其他地方用用户级安装。
-- **自用**：本仓库开发时，也从源码把自己安装进 `.loome/`。这份安装结果只是打包输出，在本仓库里被 Git 忽略。
-- **构建产物**：不入库。
+- **Install scope**: user-level `~/.loome/` by default; optionally `.loome/` in the working directory. Records and other machine-local state live under `local/` of the installation in use.
+- **Repo-level install**: the installed files are copied into the target repository and committed; `.loome/local/` is not committed.
+- **Host locations hold only pointers, and pointers are stateless**: the symlinks in `.agents/skills` and `.claude/skills`; managed entries in host settings (user-level installs write `~/.claude/settings.json`, repo-level installs write the repository's `.claude/settings.json`, and restore writes the machine-local `.claude/settings.local.json` for a clone that has no repo-level install); Codex's `hooks.json` entries and their trust records, the MCP tables and `rules/loome.rules` in `config.toml`; and, for repo-level installs, `core.hooksPath` and the ignore rules. Each install recomputes them from the source plus config, deleting the old ones before writing. Uninstall finds them by marker or link target, not through the ledger. `AGENTS.md` injection is off by default; it is written only after setting `"agents_md": true` in the installation's `config/loome.json` and reinstalling (see [core/formats/agents-md/README.md](core/formats/agents-md/README.md)).
+- **Upgrade**: files copied into the install directory are attributed by the hash ledger, and only files that have not been modified are rewritten; a modified file blocks the upgrade, or is kept and listed. Layout changes go through a separate migration command.
+- **State root**: `LOOME_STATE_ROOT` > `state_root` in the installation's `config/loome.json` > the installation's `local/`. In a repository with a repo-level install, the repo-level install is used; everywhere else, the user-level install.
+- **Self-use**: when developing this repository, it also installs itself from source into `.loome/`. That installation is only packaged output and is git-ignored in this repository.
+- **Build output**: not committed.
 
-## 待定
+## Open items
 
-- 迁移命令（布局变更，执行前备份并经人工批准）未实现。
-- 尚无 `loome` 命令行入口，暂用 `python3 install/loome.py`。
+- The migration command (for layout changes; backs up first and needs human approval before it runs) is not implemented.
+- There is no `loome` command-line entry point yet; use `python3 install/loome.py` for now.
 - The hook-manager doctor line is merged for husky only; lefthook and pre-commit configs get a NOTE to add the line by hand. Per-host limits for user skills are the extension manifest's `hosts` (see install/README.md, "User extensions").
-- 除 Claude Code、Codex、git 外的宿主适配器未写。
+- Host adapters other than Claude Code, Codex and git are not written.
 
-决定记录见 [docs/decisions.md](docs/decisions.md)。
+Decisions are recorded in [docs/decisions.md](docs/decisions.md).

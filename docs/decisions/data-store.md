@@ -1,0 +1,211 @@
+# Decisions: Project data and the data store
+
+Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
+
+## 2026-11-28 (first-version data store: decided by the agent)
+
+Decided by the agent after the user's "[No preference]" answers, following the user's own words in "store for the first version: local SQLite". The main session's earlier shared-store proposals (store-issued D-numbers, intake in a shared store, Supabase hosting, building a shared HTTPS service first) were never recorded as decided and are dropped.
+
+- **Local SQLite on each machine, behind a store port.** Agents use only the `loome data` CLI. A shared store (an HTTPS service, Postgres) can later be added as another adapter behind the same port, with no change to the commands. Store trials T1–T3 are deferred.
+- **Merging databases from different sources:** `loome data merge <other>` takes a database file or a JSONL export.
+  - Records are merged by ID. Each version carries a content hash and its parents, like git, so the merge can tell three cases apart:
+    - one side is simply ahead: fast-forward;
+    - both sides are the same: nothing to do;
+    - both sides changed the record: the record is kept as ours and listed as a conflict.
+  - A conflict is settled with `loome data resolve`, which writes a version with both parents.
+  - Links are add and remove events, merged as a set union, so they never conflict.
+- **Merging is offered two ways, and the user wants both.**
+  - It can be run by hand.
+  - It can run as a git merge driver (`loome data merge-driver %O %A %B`), so that merging two branches merges their data automatically. The driver exits non-zero while conflicts remain.
+  - Every merge, by hand or from git, writes a report the user can review: a summary plus each conflict, showing both versions.
+  - 〔Agent's decisions on how:〕
+    - The driver takes either a database file or a JSONL export, and tells which by its content, because git hands drivers temporary files without the original name.
+    - A tracked binary `.db` merges safely, because the driver opens both sides with SQLite (tested). A JSONL export is the better choice for files kept in git, since it diffs as text; the driver merges it in memory and writes the export back.
+    - Reports go to `<git dir>/loome/merge-reports/` when the database is inside a git work tree, so nothing untracked lands in the repo. Otherwise they go to a `merge-reports/` directory next to the database.
+    - `loome data setup-merge` registers the driver clone-locally: in `.git/config` and in a marked block in `.git/info/attributes`, never in tracked files. This follows the retention rule for repos the user doesn't control.
+- **IDs are a kind prefix plus a UUIDv7** (`dec-…`, `it-…`, `task-…`, `rel-…`, `in-…`). The short alias is the kind letter plus the last 8 hex characters (`D-1a2b3c4d`). No central store hands out numbers, because databases are merged. Lookups accept the full ID, the alias or a unique prefix, and an ambiguous one is an error that lists the candidates. Old D-numbers go in `legacy` and can be looked up.
+- **Requirement and iteration are one level** (kind `iteration`), with `release` records as a light grouping (`ships_in` links). Iterations and tasks use the 7 work-item states. A task has at most one parent iteration at a time.
+- **Intake stays local.** Kinds `intake` and `note` are private: export and merge leave them out unless `--include-private` is given.
+- **Importing the workspace** (for the eval's minimum v1, item 4): `loome data import --from iteration-record --root <workspace> --project <slug>`. 〔Agent's decisions:〕
+  - The parsing lives in an importer adapter (`adapters/iteration-record/store/importer.py`), because the iteration-record layout is one workspace's convention, not a core concept. Core does the writes.
+  - The import is idempotent, keyed by each item's import key. Changed source rows get a new version; fields edited in loome that the importer doesn't set are kept.
+  - TAPD child stories and `T-xx` design items become tasks under the iteration. Decisions link `applies_to` the iteration and any `T-xx` they mention, and get `supersedes` and `revises` links parsed from their status text, plus `repos` from repo names in `project/repositories.md`.
+  - Rows it can't map cleanly are reported, not guessed silently: wrong column counts, "同上" rows, and requirement folders whose status is unknown.
+- **Layout:**
+  - `core/store/` holds the port contract, IDs, the merge logic and the CLI, with no tool names in it.
+  - `adapters/sqlite/store/` holds the SQLite backend.
+  - The database lives at `<state root>/data/loome.db`. `--db` or `LOOME_DATA_DB` overrides that.
+  - The CLI only uses the Python standard library.
+  - `records.py`'s design is reused (versioned history, optimistic checks, canonical JSON), but each record has its own revision instead of one global store revision, so that two machines can merge.
+
+### 用户原话
+
+On whether merging two branches runs the data merge automatically, or produces a report:
+
+> Both
+
+## 2026-11-28 (store survey: "no preference" on the four follow-up questions)
+
+The main session relayed the user's answers to the four questions at the end of the store survey (workspace `M3-store-selection.md` §6.4):
+1. approving trials T1 to T3;
+2. hosting test data abroad on Supabase;
+3. the data-model choices (IDs, merging requirement and iteration);
+4. intake in the shared store.
+
+The user gave "[No preference]" to all four.
+
+〔The main session proposed that the agent decide by recommendation: shared-store IDs issued by the store, intake in the shared store, Supabase hosting, and building a shared HTTPS service. Those are **not recorded as decided**, because they conflict with the user's direct words in "store for the first version: local SQLite" below: the first version is local SQLite, and a CLI merges databases from different sources, so short numbers can't come from one central store. They wait for the conflict to be reconciled with the user.〕
+
+### 用户原话
+
+> [No preference]
+
+(the same answer to each of the four questions)
+
+## 2026-11-28 (store for the first version: local SQLite)
+
+- **The first version stores project data locally in SQLite.** Optimizing the store, including a shared online one, comes later. 〔Agent's reading: "circle" is dictation for SQLite.〕
+- 〔Agent's reading of the consequences, not the user's words:〕
+  - This defers the survey's provisional direction (workspace `M3-store-selection.md`: Postgres with PostgREST and row-level security, tried on Supabase) and its trials T1 to T4.
+  - Cloud-session access and colleagues writing, both confirmed as needs in "store selection: constraint answers", are not met in the first version.
+  - The loome CLI should keep the store behind its own interface, so that a shared store can replace it later without changing the commands agents use.
+  - The ID scheme, merging the requirement and iteration levels, and whether intake goes into a shared store stay open.
+
+- **A CLI command merges two databases from different sources,** and it is tied to merging two branches. 〔The user's phrase "generates a code when merging two branches" is unclear; the agent's guesses are below, and the user is asked which one is meant.〕 〔Agent's reading of the consequences, not the user's words:〕
+  - Guess (a): merging two git branches runs the database merge automatically, for example as a git merge driver or hook.
+  - Guess (b): the merge produces a code or report, such as a conflict list.
+  - Records then need IDs that stay unique across machines, so short numbers can't be handed out in order by one central store.
+  - A record changed on both sides must show up as a conflict, not be overwritten silently. The per-record revision and history in `records.py` fit this.
+
+### 用户原话
+
+> I think we should go with circle and store information data locally in the first version, and we will optimize it later
+
+> There should also be a command line that merges two databases from different sources, which generates a code when merging two branches
+
+## 2026-11-28 (store selection: constraint answers)
+
+The user's answers to the store survey's constraint questions (workspace `local/research/harness-agnostic-core/M3-store-selection.md` §2.3), as relayed by the main session.
+
+- **Hosting:** no preference. Overseas SaaS and China or intranet hosting are both allowed. It is a trade-off to show, not a filter.
+- **Ops and budget:** no preference. The survey compares running each finalist on a company server, on a small budget the user maintains, and on a free or serverless tier.
+- **Reach and writers:** "all". Cloud sessions need the data, so the store must be reachable from the internet. Colleagues write, and so does the bot. 〔Agent's reading of "all" across the three sub-questions in that question.〕
+- **Tooling:** the user chose "Something else" and wrote nothing. 〔The main session's reading: installing trial tools on this Mac is not approved, so spikes use only what is already installed. Whether the loome CLI may add a DB driver stays open.〕
+- **Time cap:** no answer. 〔The main session's working assumption: report within the working day.〕
+
+### 用户原话
+
+Hosting:
+
+> [No preference]
+
+Ops and budget:
+
+> [No preference]
+
+Reach and writers:
+
+> all
+
+Tooling (option picked, no text given):
+
+> Something else
+
+Time cap: no answer.
+
+## 2026-11-28 (store selection: a full database comparison first)
+
+- **The database choice gets a thorough comparison before any store is picked.** It shouldn't be limited to the options the user or the agent named: what the user stores today is not necessarily the best fit, so the requirements come from how the data is used, not from the current files. The survey's four open questions (where the store is hosted, IDs, merging requirement and iteration, intake in the shared store) stay open until this comparison is done. 〔Agent's reading: the "central Postgres" recommendation in workspace `M2-shared-store.md` is not accepted yet.〕
+
+### 用户原话
+
+> I need a thorough comparison of dbs for our project, and they could be different from what I said, because the data I store now is not necessarily the best choice for my situation
+
+## 2026-11-28 (data model answers: CLI-first, one shared store)
+
+The user's answers to the four questions in the data-model survey (workspace `local/research/harness-agnostic-core/M-project-data-model.md`). The storage type is being surveyed next.
+
+- **Agents use a CLI, not the storage.** Agents are expected to query and write project data through loome CLI commands; how records are stored underneath doesn't matter to them.
+- **The storage type is to be surveyed, not assumed.** The user worries that one file per decision, plus the link indexes it needs, costs too much extra storage. So the survey's "one file per decision with generated indexes" proposal is not adopted for now; the storage type is surveyed first.
+- **One store shared by all projects.** Much of the data is shared by several projects, so the user prefers keeping all projects' data together where possible, for example mixed in one online database, rather than split into standalone per-project git repos. The user doesn't consider the survey's recommendation ("one private git data repo per project", with the one-file-per-decision format) the best way, so it is not adopted. It partly revises "where project data lives" below: data still goes into a project's own repo where possible, but data that can't, including data shared across projects, goes into one common store, not per-project stores.
+- **Intake stays a separate record from iterations and tasks.** An intake item can lead to one or more iterations, an iteration can split into several tasks, and tasks can be appended to an iteration later. The relationships still need to be worked out to fit these requirements. 〔Refines "project data model" below: the records stay separate, and an accepted intake item leads to its iterations rather than becoming one.〕
+- **ID scheme is deferred** until the storage type is chosen. 〔The survey's proposals, ULID with an 8-character alias, are not decided.〕
+
+### 用户原话
+
+On one file per decision:
+
+> I think maybe you should survey for the proper storage type. Actually, for the agent, we may just need to provide certain CLI for query and write, but it doesn't matter what we store them in detail.
+>
+> If we just use one for decision, I think it will take too much extra storage to make the link index or something else, which would cost too much. And so, maybe you need to do a survey on it.
+
+On ULID IDs:
+
+> I think we need to decide it later，After we define the type of storage
+
+On keeping intake separate:
+
+> Yes, it's okay to make them separate. Moreover, I think for example, intake may have one or more iterations, and an iteration can be split into multiple tasks. We may append tasks to iterations.
+>
+> I just want to figure out their relationship and how we should construct it to fit our requirements.
+
+On the per-project data repo plus option B:
+
+> Actually, I don't think it's the best way because much of the storage is shared among multiple projects. If we can store them together, it would be easier to manage. For example, if we use a database to store them online, they should be mixed together. So, I prefer to keep them together instead of just splitting them into a standalone Git
+
+## 2026-11-28 (project data model: decisions, iterations, intake, IDs)
+
+〔Partly revised by "2026-11-28 (data model answers: CLI-first, one shared store)": intake stays a separate record that leads to iterations, and the ID scheme waits for the storage type.〕
+
+The direction the user asked for; the design is still being surveyed (workspace `local/research/harness-agnostic-core/D-storage-adapters.md` and its data-model follow-up).
+
+- **Decisions are managed, structured records**, so agents can find them even when there are many. The same goes for iterations.
+- **Decisions are managed as they grow.** Past a size limit they are reorganized, split and indexed so agents can find them. The user wants the same for most documents and thinks a skill or doc already covers it. 〔Agent's reading: that is the workspace's doc-size convention in `modules/doc-conventions`.〕
+- **Decisions are combined with iterations in some way, and one decision may relate to many iterations.** A review can then gather the decisions a piece of work made and review by them.
+- **The review phase rechecks decisions against the code:** first, that the decisions are sound and don't conflict with each other; second, that the implementation fits them.
+- **Intake and iterations should be combined to some extent and be more alike:** an accepted intake item should count as an iteration.
+- **How requirements differ from iterations is open;** the user sees them as similar. Requirements relate to research. A way is needed to say how these kinds of data connect and are indexed, and how a project gets all its related data, including data belonging to one or more repos, plus skills and docs.
+- **Auto-incremented decision numbers are dropped,** because several developers writing the same repo would collide. Whether a number is still needed for indexing is open; the user suggests randomly generated IDs that suit a distributed setup, such as Snowflake or UUID. 〔Agent's test, not the user's words: in the storage survey, a `merge=union` merge of two machines' appends kept both rows, and both were numbered `D-2`.〕
+- 〔Agent's reading: "report" in the user's words means repo, and "dogs" means docs.〕
+
+### 用户原话
+
+On "Markdown in the workspace git repo: decisions and iterations":
+
+> Actually, I'd like them to be more structured. I think I will make a lot of decisions, and if it's not well organized, the agent will just fail to find them, which is the same as an iteration.
+>
+> I also think iterations and intakes should be combined to some extent, because an intake should count as an iteration if it's accepted.So they are related, and I think they should be more similar.
+>
+> As for the decisions, I think you should design a way to manage them. When we are making decisions, it just keeps growing, but maybe when it exceeds a certain limitation, we should reorganize it, split them, and create an index so that the agent can go there.I think that should also be applied to most documents. I think I have written a skill or docs for it.
+>
+> So, I want it also to be applied to decisions. I think maybe decisions should be combined with iterations in some way, so that when we review, we can easily get the decisions it made and review by the decisions.Yeah, I think in our review phase, we should recheck the decisions with the code to make sure:
+> First, the decision is okay and there are no conflicts.
+> Second, the implementation fits into the decisions.
+>
+> Yes, that's right. But the decisions may relate to a lot of iterations and there may be many of them, so maybe you should find a way to manage them. I think they should be managed.
+
+On "Local files only: requirements and research":
+
+> I don't know how the requirements here differ from the iterations. I think they are kind of similar concepts.
+>
+> I know the requirements should relate to research, so I think we have some concept of how this data connects to each other, how we should index one to one, and moreover, how a project should get its related data, because these data belong to certain reports—sometimes one, sometimes...more than one, and also skills and some dogs, and how to manage this relationship is also a problem.
+
+On decision numbering:
+
+> Also, the names of decisions are auto-incremented in numbers, which may conflict if we have multiple developers managing the same report. So that should be discarded, but I don't know if we still need a type of number. Oh yeah, maybe because we need to get indexation.
+>
+> Would it be better if we just have some randomly generated numbers, which should suit a distributed environment like Snowflake or uuid?
+
+## 2026-11-28 (where project data lives)
+
+〔Partly revised by "2026-11-28 (data model answers: CLI-first, one shared store)": data that can't go into a project repo goes into one store shared by all projects.〕
+
+- Keeping project data in the project's own repo is preferred where possible. Some repos can't take these files (the user can't freely add harness data to them), so only some data goes into project repos, and the rest needs separate storage — possibly a database, possibly in the cloud. To be surveyed.
+- Every stored skill, decision and doc is tagged with its project, requirement and repos; one item can link to several repos, and data must be queryable by repo. 〔Relayed from the eval session's reading of the user's dictation; the tagging itself was not contradicted.〕
+- 〔Agent's reading: "almost never reproduce" is likely dictation for repos the user doesn't control (business repos owned by other teams).〕
+
+### 用户原话
+
+> Actually, I think it's very good if it stays in the project report. But Nielsen has a problem that I almost never reproduce, so I can't just decide to add such files into them.
+>
+> I think we can put data into some of them, but not all, so we need another storage to store them. I think it may be a database, and it could be something in the cloud. Maybe you can You can survey  it.

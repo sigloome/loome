@@ -1,11 +1,11 @@
 # hooks-json
 
-Claude 式 hook JSON，Claude Code（`settings.json` 的 `hooks`）和 Codex（`hooks.json` 的 `hooks`）都用：
+Claude-style hook JSON, used by both Claude Code (`hooks` in `settings.json`) and Codex (`hooks` in `hooks.json`):
 
 ```json
-{"hooks": {"<宿主事件>": [{"matcher": "<正则，可省>", "hooks": [{"type": "command", "command": "…", "timeout": 10}]}]}}
+{"hooks": {"<host-event>": [{"matcher": "<regex, optional>", "hooks": [{"type": "command", "command": "…", "timeout": 10}]}]}}
 ```
 
-loome 每个 hook 写一个组（一个 handler），放在列表末尾，按 `command` 是否指向安装目录识别。宿主写在各自适配器的 `pointers.json`（`hook-host`），通用事件到宿主事件名的映射也在那里。
+loome writes one group (one handler) per hook, at the end of the list, and recognizes it by whether its `command` points into the install directory. The host is declared in each adapter's `pointers.json` (`hook-host`), which also holds the mapping from generic events to host event names.
 
-本目录只有说明，没有指针声明：同一格式落在哪个文件、哪些事件可用，由适配器决定。
+This directory holds only this description and no pointer declaration: which file the format lands in and which events are available is up to the adapter.

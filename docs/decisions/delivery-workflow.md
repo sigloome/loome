@@ -1,0 +1,150 @@
+# Decisions: Delivery workflow, tests and bugs
+
+Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
+
+## 2026-11-28 (decision lookup over-reports: decided by the agent)
+
+The main session relayed the A/B screen's finding 2 (decision lookup over-reports, `decision-lookup-02`; workspace `local/research/harness-skills-framework/ab-screen-20261128-report.md`). The agent decided the fix; the user can overturn it.
+
+- **Cause.** In every arm B trial the agent grepped the Markdown archive, like arm A, and never used the store. Arm B's always-on rules said nothing about decision lookups, and the guidance in `iteration-record.md` was never reached. The extra decisions it reported were on the same topic, not replaced ones: background (a share counted as a parent's), neighbouring rules (transfer to purchase) and App scope. The import and the scope matching were not involved.
+- **A store gap found on the way.** `q` dropped superseded records but returned revised ones unmarked. In the real archive, D-190 is revised by D-417 and D-440 by D-442, and a `--text 待分配` query returned D-190 as if it still held.
+- **Fix.**
+  - An always-on router line: report only the decisions still in force that the change must obey, each with its effect; follow supersede and revise chains; leave related or background decisions off.
+  - The same guidance, in full, in `iteration-record.md`.
+  - `q` results carry `revised_by` (and `superseded_by` with `--include-superseded`).
+- **Not fixed.** A later decision that overrides an earlier one without naming it can't be linked by the importer. For example, D-370 sets aside "分享老师优先" (D-51, D-300). The agent has to read the reviser's text.
+
+## 2026-11-28 (tests as the definition of done: decided by the agent)
+
+These follow the user's request and answers in the two sections below. None of them matched an ask case, so the agent decided them; the user can overturn any of them. The survey is in the workspace's `local/research/harness-agnostic-core/T-tests-definition-of-done.md`.
+
+- **Where it lives.**
+  - The flow is `core/delivery-workflow/docs/tests.md`. Its mermaid flow graph is also in the `development-workflow` skill, which the agent reads while working, as the user asked ("a graph to denote the flow").
+  - The rubric is `core/delivery-workflow/docs/test-rubric.md`, checks TD-1 to TD-12. It is written as a review document, so the reviewer hands it to one independent review agent; the review trigger table and the dimensions index name it by path. It stays with the delivery workflow because the development flow applies the same checks.
+  - The `development-workflow` and `following-development-process` skills, the bug workflow and `stages.md` point to it. Weakened, circular and zero-count tests stay in the review's TS-1 to TS-3 and are not repeated in the rubric.
+- **Selection is file-level and runner-neutral.**
+  - `delivery.py test select|run|record|status|policy` reads `delivery.tests.<logical repo>` from the project config: test-file globs, command templates (`{files}`, `{names}`), a count regex, `map` rules, `full_triggers`, `ignore` and the full-suite policy.
+  - By item, it picks test files whose text names the item's or its tasks' aliases. By diff, it picks changed tests, tests that `map` rules derive from changed files, and tests of open items whose `scopes` cover the change. A change to a `full_triggers` file switches to the full suite, the fall-back of test impact analysis.
+  - An empty selection is an error, never a pass, and files nothing covers are listed as `unmapped`.
+  - Import-graph or coverage-based selection is left to the runners (Jest and Vitest `related`), because each needs runner-specific code.
+- **Runner recipes are config, in `adapters/test-runners/README.md`.** That covers Maven with JUnit 5, Vitest, Jest, Playwright, `node --test`, pytest and unittest. It is one package for several tools because the recipes are a few lines each with no code; core names no runner.
+- **Counting.** A run passes only with exit code 0 and at least one non-skipped test counted by the repo's `count` pattern. A run with no readable count is `no_tests`, which doesn't pass. This keeps the existing rule that zero tests don't count.
+- **`testrun` records** (`tr-`, `TR-…`, shared) hold the selection, command, counts, outcome, `expect` (`fail` for a bug's red run), commit and dirty flag, output tail, log path, trigger, `by` and transcript reference. They link `verifies` to items. Full logs go to `<requirements workdir>/test-runs/`, not the store.
+- **Acceptance criteria** are an item's `acceptance` list, numbered `AC1`… in order. Tests name them as `<alias>.AC<n>`.
+- **No gate change** (the user's answer). `test status` reports the rubric's mechanical checks (`missing`, `done`, `red_then_green`), and the `tests` gate evidence lists run aliases in `runs`.
+- **Full suite.** `full_suite` is `on_merge` (default), `manual`, `scheduled` (with `schedule`, run by the host's scheduler) or `never`. Failures already present in a recorded full run on the base commit are baseline and don't block. No nightly job is set up now, because the repos' CI mostly runs no tests.
+- **Task platform.** No test-case writes are added. A project may later mirror acceptance-level cases and one result per release, after the user confirms each write.
+
+## 2026-11-28 (tests as the definition of done: the user's answers)
+
+The four framework-wide questions of the tests-as-done design, each asked with a recommendation.
+
+- **A test names the work item it proves, in the test itself.** The test's name or tag carries the item's alias, e.g. `[T-1a2b3c4d]`, and loome finds an item's tests by scanning for it.
+- **No mechanical gate on test runs; follow Superpowers' way.** The workflow is drawn as a flow graph in the skill and the agent follows it in natural language, as Superpowers' TDD skill does. 〔Agent's reading: the stage gate is not changed to require recorded runs; the rubric and the flow graph carry the rule, and the reviewer applies the rubric.〕
+- **The full suite runs by a per-repo policy.** By default it runs when merging to main. A repo can set it to never, manual only, or scheduled, because a large repo's suite can be very long.
+- **Test runs are a new shared kind in the data store** (`testrun`, alias `TR-…`), linked to the item they verify.
+
+### 用户原话
+
+On how a test is linked to its work item: "ID in test (Recommended)".
+
+On whether the stage gate blocks without a recorded passing run:
+
+> I think you may refer to what Superpowers does. I remember it just using a graph to denote the flow and a natural agent to follow the flow. I remember it works really well
+
+On when the full suite runs:
+
+> I think that depends especially on the amount of tests. When the repository gets large, some tests would be really a lot. So, by default, it runs when merging to main, but it can be configured as never, manually only, or scheduled
+
+On where test-run records live: "New store kind (Recommended)".
+
+## 2026-11-28 (tests as the definition of done for project work)
+
+The user's direction. The design decisions follow in their own sections.
+
+- **Tests are created and stored with the work.** Building a feature or fixing a bug creates or updates the project's tests (unit, E2E and so on), so they can check that every functionality has been met.
+- **Passing tests are the definition of done.** When a feature's tests pass, the feature is ready; when a bug's tests pass, the bug is fixed.
+- **Test cases are organized so a part can run alone.** Agents run only the tests for the feature at hand instead of the whole suite every time, since the suite may grow too large to run on every turn.
+- **Survey how to write this into the workflow, and write it as a rubric.**
+- 〔Agent's reading: "On your floor" is taken as "in your flow", meaning loome's development workflow. "run the four tests" is taken as "run the full tests", and "in each term" as "in each turn".〕
+
+### 用户原话
+
+> Oh, I remember something. On your floor, we should create and store tests (unit tests, E2E tests, etc.) for the project, so that we can check if all functionalities have been met. This should be done when we are building new features and fixing bugs.We shall get into a situation that the feature pass, the tests are passed means that our features is ready and the bugs is totally fixed.
+>
+> Moreover, we should organize the cases, so that we can run the part of the feature test only instead of run the four tests all the time, because the test, the tests may be a lot, maybe too many to run in each term.Yeah, that's very important, and a survey about how to write this in workflow and write it in a rubric way.
+
+## 2026-11-28 (delivery workflow port: decided by the agent)
+
+Minimum-v1 item #1 for the A/B benchmark (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5): the workspace's `modules/delivery-workflow/` (skills `triaging-intake`, `development-workflow`, `requirements-management`, its docs and the intake tool) ported into loome. None of these matched an ask case (pause, framework-wide, irreversible, conflict with the user's words, database), so the agent decided them by the recorded decisions. The user can overturn any of them.
+
+- **Layout.**
+  - The generic workflow lives in `core/delivery-workflow/`: conventions in `docs/`, the agent CLI `delivery.py` with its modules, and config examples.
+  - The three skills live in `core/skills/` with `metadata.loome-kind: loome`.
+  - Tool specifics go in adapters: `adapters/tapd/` (requirements provider, intake channel, timesheet) and `adapters/dingtalk/` (chat intake channel, document sync).
+  - Project settings stay project config, in the project's `.loome/config/project.json`: workflow settings in a `delivery` object, docs and locations as `paths.intake_rules`, `paths.intake_guide`, `paths.requirements` (default `<state-root>/requirements`) and `paths.requirements_provider_rules`. This follows "porting the workspace rules and core skills". Workspace `project/delivery/` is the worked example; its values are not copied into loome.
+- **Project data goes through the `loome data` contract** (`core/store/README.md` on `feat/data-store`).
+  - Intake items are `intake` records (private). Accepting and starting one creates or links an `iteration` with a `led_to` link; the intake keeps `work_items`, the iteration keeps `sources`. One intake item can lead to several iterations.
+  - Tasks are `task` records under their iteration. Decisions are `decision` records linked `applies_to` the iteration.
+- **Intake follows the loome model, not the workspace's.**
+  - States: new / needs_info / accepted / deferred / declined / duplicate / linked; `linked` replaces the workspace's `started`.
+  - `needs_info` records who it waits on.
+  - Marking a duplicate needs a reason, and it may point to an intake item or a work item.
+  - A bug can't be accepted without a `repro`. When a rule matches a bug that has no `repro` yet, the match is kept and applied once the `repro` is recorded.
+  - Everything else (dedup by source and ref, rules that only accept, edit with `--review`, sort order, time handling) behaves as in the workspace.
+- **Stage gates keep the workspace's phases and evidence checks,** and add the bug evidence keys from "bug workflow decisions": `root_cause` and `fix_decision` for planned, `regression_test` from verified on, `reporter_notified` for completed.
+  - Advancing a phase also sets the iteration's work-item status: selected → ready; prepared to implementing → in_progress; verified to merged → verifying; released → released; completed → done.
+- **Other differences, all small:**
+  - Intake `--project` (the logical repos an item touches) is `--repo`, stored as `repos`, because a record's `project` is the project slug. Rules keep the `project` condition name, so workspace rule files work unchanged.
+  - The workspace wrote a source-record file into the requirement folder at start. loome keeps that on the iteration as `origin`, but only non-personal fields: the intake item, source channel, priority, due time, and who accepted and started it, when and why. The requester, their words, refs and links stay on the private intake item behind the `led_to` link, because iterations are shared and leave the machine on export.
+  - Agents read and write records through `delivery.py data …`, which passes the `loome data` command line through to whichever store is installed. `delivery.py tasks <iteration>` lists an iteration's tasks.
+  - `gate advance` checks that the evidence file's `requirement_id` belongs to the iteration, in place of the workspace ledger's scope and fingerprint check.
+- **The commit-time gate** is the hook port's `core/hooks/commit_gate.py`. It finds `core/skills/development-workflow/scripts/check_gate.py`, a thin entry over `gates.check` with the workspace checker's interface. The hook reads evidence only from `<state-root>/requirements/`, which is the default of `paths.requirements`. A project that moves `paths.requirements` elsewhere loses the commit-time check until the hook reads the project config.
+- **Left to other v1 items:** the chat-reading skill that the DingTalk intake channel uses belongs to the skill-port items, per "skill placement".
+- **Not ported:** the workspace's binding-based run ledger (`workflow.py`, `records.py`, `install.py`). Its records map onto the data store, and it was never installed in the workspace (no binding), so arm A cannot use it either. Its pure helpers (allocation, sync intent, work summary, git snapshot, spec checks) are ported unchanged behind `delivery.py`.
+
+## 2026-11-28 (bug workflow decisions)
+
+The user accepted the four recommendations of the bug-workflow survey (workspace `local/research/harness-agnostic-core/W2-bug-feature-workflow.md`). This settles the open question in "bug fixing as a workflow: report, reproduce, fix" below.
+
+1. **Bugs and features share one workflow.** Bugs use the same 7 work-item states and add evidence gates:
+   - reproduction, required before intake accept;
+   - root cause, candidate fixes, a small benchmark and the fix decision, required before work starts;
+   - a regression test, required before release;
+   - notifying the reporter, required before done.
+2. **Reproduction is a hard gate for accepting a bug.** It happens in an environment set up from the report. A bug that can't be reproduced gets `needs_info`, then `declined` ("cannot reproduce"). Production incidents are first stopped outside the work-item flow; the bug item created afterwards passes every gate.
+3. **Bugs in loome itself are reported as issues on the GitLab mirror,** where colleagues can reach them.
+4. **A small benchmark of candidate fixes is the default.** It compares about two candidates on the repro test. It may be skipped only when one fix is obvious, and the reason must be written down.
+
+### 用户原话
+
+> Go as what you recommended
+
+## 2026-11-28 (bug fixing as a workflow: report, reproduce, fix)
+
+The user's direction; to be surveyed, nothing decided yet.
+
+- **One common way to fix problems,** whether they come from the harness, a harness submodule or a project built with it, since the harness is used to build any software.
+- **The proposed flow:**
+  1. collect the problem automatically, including the environment, its configuration and how to reproduce it;
+  2. check and reproduce it;
+  3. survey for the cause and for ways to resolve it;
+  4. test the candidate solutions, usually with a small benchmark;
+  5. decide on a solution;
+  6. apply it.
+- **Problems may need reporting to someone else.** For example, a person using the harness reports to the user. A report is generated and sent to a proper channel (issues, TAPD, chat, etc.). The receiver takes it in as intake, fixes it in a running runtime environment, and releases it.
+- **Open question:** should bugs have a separate workflow, or bug-specific nodes in the feature workflow? The user thinks the two flows are similar and should probably share one workflow, while bugs have some separate requirements (how to report and how to reproduce).
+- **Rule and skill changes should probably go in sub-docs,** not in `AGENTS.md` itself. 〔Agent's reading of "a sub doc instead of agents MD itself".〕
+
+### 用户原话
+
+> What's the update config and should it all of them go to go into agents markdown I think it may be a sub doc instead of agents MD itself. Moreover,
+> In the we are building, I think now should a common way that to fix the issues of the harness itself or a sub module of the of the harness or a project, we are using the harness to build basically anything of the software or engineering. So is that we should if we me we first we shall try to collect the problem automatically including the environment, the necessary environment configuration, the way to reproduce it, then we shall to check it first,
+> Reproduce the situation and survey on it to find find the reason it occurs and find some ways to resolve it. Then test the solutions and generally a small benchmark and then decide a solution and then apply it.
+> Also since something may since of example, we may not just resolve the issues ourselves, we may need to report it, For example, if something someone else is using the harness and he or she should report the situation to me, so he so a report should be generated and put report to a proper,
+> 嗯，A proper way for example issues TAPD or charting ETC and then the receiver receive it as a intake and do it run do it in a running runtime environment, and then release it. So what I'm saying is that this is a common way to,
+> For a workflow and to fix a bug. Yeah, so I'm wondering if we should have a separate workflow or some, some work, some nodes in the workflow to, for the bug,
+> Bug fix problem only, which means the, the,
+> How to report them and how to reproduce them, but I think its this,
+> This flow is quite similar with quite similar to the way we, to the way we build a field,
+> Build a feature so I thought it so maybe I think we should show this this bug and feature should sell workflow basically but they do have some separate requirements, yeah that's what I think and do you mean server survey on this topic and make some suggestions.

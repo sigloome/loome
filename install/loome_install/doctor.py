@@ -16,6 +16,7 @@ from .common import (
     is_excluded,
     is_ignored,
     resolve_state_root,
+    git,
     sha256_file,
     user_scope,
 )
@@ -107,4 +108,52 @@ def diagnose(scope: Scope) -> tuple[list[str], list[str]]:
         if user_scope().ledger.is_file():
             warnings.append("a user-level install also exists; inside this repo the repo "
                             "install is in use (records go to its local/)")
+    problems.extend(machine_data_shared(scope))
+    warnings.extend(machine_only_data(scope))
     return problems, warnings
+
+
+# Machine-only data (docs/decisions.md 2026-11-28: data that exists only on this machine
+# stays local for now; doctor flags it as not recoverable).
+_MACHINE_ONLY = ("secrets.env", ".db", ".db-wal", ".db-shm", ".sqlite")
+_UNTRACK = " (untrack it with `git rm --cached <path>`, then ignore it)"
+
+
+def _tracked(repo: Path, prefix: str = "") -> list[str]:
+    proc = git(repo, "ls-files", "-z", "--", prefix or ".", check=False)
+    return [f for f in proc.stdout.split("\0") if f] if proc.returncode == 0 else []
+
+
+def _listed(hits: list[str]) -> str:
+    return ", ".join(hits[:5]) + (" …" if len(hits) > 5 else "")
+
+
+def machine_data_shared(scope: Scope) -> list[str]:
+    """Machine-only files git tracks where they would be committed or synced: a repo
+    install's local/ (and its secrets file), or the env repo the person layer comes from."""
+    if scope.kind == "repo":
+        rel = scope.root.relative_to(scope.host).as_posix()
+        hits = _tracked(scope.host, f"{rel}/{LOCAL_NAME}/") + _tracked(scope.host, f"{rel}/secrets.env")
+        return ([f"machine-only data is tracked by git and would be committed: {_listed(hits)}"
+                 + _UNTRACK] if hits else [])
+    person = extensions.environment(scope.root).get("person_dir")
+    if not person or not (Path(person) / ".git").exists():
+        return []
+    hits = [f for f in _tracked(Path(person))
+            if f.endswith(_MACHINE_ONLY) or f.split("/", 1)[0] in (LOCAL_NAME, "data")]
+    return ([f"the env repo {person} tracks machine-only data, which syncing would copy to "
+             f"other machines: {_listed(hits)}" + _UNTRACK] if hits else [])
+
+
+def machine_only_data(scope: Scope) -> list[str]:
+    """The project data store when nothing else holds a copy of it."""
+    state, _origin = resolve_state_root(scope)
+    db = state / "data" / "loome.db"
+    if not db.is_file() or db.stat().st_size == 0:
+        return []
+    if any(e.stat().st_mtime >= db.stat().st_mtime for e in db.parent.glob("*.jsonl")):
+        return []  # an export at least as new: the user decides where it is kept
+    return [f"the project data store {db} exists only on this machine and cannot be recovered "
+            f"if it is lost; export it with `python3 -B {scope.ref}/core/delivery-workflow/"
+            f"delivery.py data export --include-private --out {db.parent}/loome.jsonl` and keep "
+            "a copy where it is backed up"]

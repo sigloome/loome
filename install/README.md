@@ -1,95 +1,95 @@
 # install
 
-安装生命周期：install、uninstall、doctor、状态根解析。只用 Python 标准库。
+Install lifecycle: install, uninstall, doctor and state-root resolution. Python standard library only.
 
-放这里：把源码装进安装目录、维护文件账本、写和找宿主指针、检查安装状态的代码；安装时写给用户的初始文件（`templates/`）。
+Goes here: code that copies the source into the install directory, keeps the file ledger, writes and finds host pointers, and checks the install state; the initial files written for the user at install time (`templates/`).
 
-不放这里：具体工具的宿主指针声明（放对应适配器或 `core/formats/` 的 `pointers.json`）；loome 自身的测试（放 `dev/tests/`）。仓库级安装可以假定目标是 git 仓库；其他工具名不出现在这里。
+Does not go here: a specific tool's host pointer declarations (they go in the matching adapter's or `core/formats/`'s `pointers.json`); loome's own tests (they go in `dev/tests/`). A repo install may assume the target is a git repository. Other tools' names do not appear here.
 
-## 安装范围
+## Install scopes
 
-| 范围 | 安装目录 | 宿主指针写在 | 用途 |
+| Scope | Install directory | Host pointers are written to | Purpose |
 | --- | --- | --- | --- |
-| 用户级（默认） | `~/.loome/` | `$HOME` 下：`~/.claude/skills/`、`~/.agents/skills/`、`~/.claude/settings.json`、`~/.claude.json` 的 `mcpServers`（设了 `CLAUDE_CONFIG_DIR` 时 Claude 的这几项都在它下面）；`$CODEX_HOME`（默认 `~/.codex`）下：`hooks.json`、`config.toml`、`rules/loome.rules` | 对所有仓库生效 |
-| 仓库级（`--repo`） | `<仓库>/.loome/` | 仓库根下：`.claude/skills/`、`.agents/skills/`、`.claude/settings.json`、`.mcp.json`、`.codex/hooks.json`、`.codex/config.toml`、`.codex/rules/loome.rules`、本机 `core.hooksPath`、`.gitignore` | 固定版本、入库 |
+| User (default) | `~/.loome/` | Under `$HOME`: `~/.claude/skills/`, `~/.agents/skills/`, `~/.claude/settings.json`, `mcpServers` in `~/.claude.json` (with `CLAUDE_CONFIG_DIR` set, these Claude items are all under it). Under `$CODEX_HOME` (default `~/.codex`): `hooks.json`, `config.toml`, `rules/loome.rules` | Applies to every repository |
+| Repo (`--repo`) | `<repo>/.loome/` | Under the repo root: `.claude/skills/`, `.agents/skills/`, `.claude/settings.json`, `.mcp.json`, `.codex/hooks.json`, `.codex/config.toml`, `.codex/rules/loome.rules`, the local `core.hooksPath`, `.gitignore` | Pinned version, committed |
 
-两份同时存在时：在有仓库级安装的仓库里（`<仓库>/.loome/install-ledger.json` 存在），用仓库级安装，记录写进它的 `local/`；其他地方用用户级安装。两份的配置互不合并。宿主会同时看到两级的 skill 软链，doctor 对此给出 WARN。
+When both exist: in a repo that has a repo install (`<repo>/.loome/install-ledger.json` exists), the repo install is used and records go to its `local/`; everywhere else the user install is used. The two configs are not merged. The host sees the skill symlinks of both scopes, and doctor gives a WARN for that.
 
-用户级安装不设全局 git hook：全局 `core.hooksPath` 会让每个仓库自己的 hook 失效。提交前检查只随仓库级安装生效。
+A user install sets no global git hook: a global `core.hooksPath` would disable every repository's own hooks. The pre-commit check only applies with a repo install.
 
-## 命令
+## Commands
 
-在 loome 源码仓库里运行（install 和 uninstall 只能从源码运行）：
+Run in the loome source repository (install and uninstall run only from source):
 
 ```bash
-python3 install/loome.py install [--user | --repo <仓库根>] [--dry-run] [--skip-conflicts]
-python3 install/loome.py uninstall [--user | --repo <仓库根>] [--dry-run] [--skip-conflicts]
+python3 install/loome.py install [--user | --repo <repo root>] [--dry-run] [--skip-conflicts]
+python3 install/loome.py uninstall [--user | --repo <repo root>] [--dry-run] [--skip-conflicts]
 ```
 
-用安装后的副本检查（不带范围参数时检查当前目录所用的那份安装）：
+Check with the installed copy (without a scope argument, it checks the install used by the current directory):
 
 ```bash
-python3 ~/.loome/install/loome.py doctor [--user | --repo <仓库根>] [--quiet | --all]
-python3 ~/.loome/install/loome.py state-root [--user | --repo <仓库根>]
-python3 ~/.loome/install/loome.py status [--user | --repo <仓库根>]
+python3 ~/.loome/install/loome.py doctor [--user | --repo <repo root>] [--quiet | --all]
+python3 ~/.loome/install/loome.py state-root [--user | --repo <repo root>]
+python3 ~/.loome/install/loome.py status [--user | --repo <repo root>]
 ```
 
 `status` is read-only and exits 0 when an install is in use. It prints the install in use, the source commit it came from, the state root, the environment the last restore applied (person extensions and posture), the person layer, the restored clones, the source checkout the install was last run from (recorded in `local/install-source.json`; `install` and `restore` run only from a checkout, so the printed commands name it), a health line from doctor's checks, the git repo around the current directory (restored or not, project config files, git hooks, and retention for a restored clone), and the exact commands to copy. Because it runs without a prompt, it runs nothing a repo brings along: it skips health for a repo install other than the one running it (checking one imports its code) and checks retention only in restored clones. Agents run it instead of exploring the install with shell listings, which ask for permission. loome's core policy allows `status` and `--help`, like `doctor` and `state-root`, plus `delivery.py --help` and `delivery.py data --help`. `doctor` shows a long result as a few problems of each kind with a count (`--all` lists them all; `--quiet`, which hooks use, is always complete) and ends with the repair command. `install --dry-run` is not allowed: it runs only from a source checkout, which no `{loome}` rule names.
 
-| 命令 | 0 | 1 | 2 | 3 |
+| Command | 0 | 1 | 2 | 3 |
 | --- | --- | --- | --- | --- |
-| install / uninstall | 完成 | 有冲突，已阻断，未做任何改动 | 无法运行（`--repo` 不是仓库根、源码不对等） | 用了 `--skip-conflicts`：其余已完成，冲突项原样保留并列出 |
-| doctor | 安装完好 | 有问题，逐条列出 | 无法检查（没有账本等） | — |
+| install / uninstall | done | conflicts, blocked, nothing changed | cannot run (`--repo` is not a repo root, wrong source, etc.) | `--skip-conflicts` was used: the rest is done, conflicting items are left as they were and listed |
+| doctor | install is healthy | problems, listed one by one | cannot check (no ledger, etc.) | — |
 
-## 安装做什么
+## What install does
 
-1. 把 `core/`、`profiles/`、`practices/`、`install/`、`adapters/` 复制到安装目录下同名目录。`dev/` 不安装。
-2. `install/templates/<相对路径>` 复制到 `<安装目录>/<相对路径>`，登记为用户所有：缺失时创建，之后不改写，卸载时保留。目前只有 `config/loome.json`。
-3. 找出磁盘上现有的 loome 指针，全部删掉，再按源码和范围写入应有的一组（见下）。建 `local/`。
-4. 写账本 `<安装目录>/install-ledger.json`（仓库级安装随结果入库）。
+1. Copy `core/`, `profiles/`, `practices/`, `install/` and `adapters/` to the same-named directories under the install directory. `dev/` is not installed.
+2. Copy `install/templates/<relative path>` to `<install directory>/<relative path>` and register it as user-owned: created when missing, never rewritten afterwards, kept on uninstall. Currently only `config/loome.json`.
+3. Find every loome pointer on disk, delete them all, then write the set that should exist for the source and scope (see below). Create `local/`.
+4. Write the ledger `<install directory>/install-ledger.json` (a repo install commits it with the result).
 
-先做完整的计划，有冲突就整体阻断；没有冲突才动手。
+Make the full plan first. If there is any conflict, block as a whole; act only when there is none.
 
-### 文件归属（按 hash，不做三方合并）
+### File ownership (by hash, no three-way merge)
 
-账本只记复制进安装目录的文件，路径相对安装目录。
+The ledger records only files copied into the install directory, with paths relative to the install directory.
 
-| 磁盘状态 | 结果 |
+| State on disk | Result |
 | --- | --- |
-| 不存在 | 写入（账本里有则为恢复） |
-| 与新版本相同 | 不动，登记 |
-| 与账本记录的 hash 相同（未被改动） | 改写为新版本 |
-| 与账本不同（被改动） | 冲突 |
-| 账本里没有、内容不同 | 冲突（未登记文件挡路） |
-| 已不再发布且未改动 | 删除 |
-| 已不再发布但被改动 | 冲突 |
+| Missing | Write (a restore if the ledger has it) |
+| Same as the new version | Leave, register |
+| Same as the hash in the ledger (unmodified) | Rewrite to the new version |
+| Differs from the ledger (modified) | Conflict |
+| Not in the ledger, different content | Conflict (an unregistered file is in the way) |
+| No longer shipped and unmodified | Delete |
+| No longer shipped but modified | Conflict |
 
-`--skip-conflicts` 时冲突文件保持原样，账本保留旧 hash，doctor 会继续报出。
+With `--skip-conflicts`, conflicting files stay as they are, the ledger keeps the old hash, and doctor keeps reporting them.
 
-### 宿主指针（无状态）
+### Host pointers (stateless)
 
-指针不进账本。适配器包根目录或 `core/formats/<格式>/` 下的 `pointers.json` 声明指针，可用 `scopes` 限定范围；值里的 `{loome}` 展开为 `~/.loome`（用户级）或 `.loome`（仓库级）。
+Pointers are not in the ledger. A `pointers.json` in an adapter package root or in `core/formats/<format>/` declares them, and `scopes` can limit the scope. `{loome}` in a value expands to `~/.loome` (user install) or `.loome` (repo install).
 
-| 声明 | 磁盘上怎么认出是 loome 的 |
+| Declaration | How a loome pointer is recognised on disk |
 | --- | --- |
-| `skill-links`（`dir`） | `dir` 下的软链，目标落在安装目录内 |
-| `json-list-item`（`file`、`path`、`value`） | JSON 列表里等于声明值的条目 |
-| `json-list-item` 加 `"match": "command"` | 该列表里任何 `command` 字符串指向安装目录内（`~/.loome/…`、`$HOME/.loome/…`、仓库内的 `.loome/…` 或安装目录绝对路径）的条目，用于 hook 这类条目 |
-| `git-config`（`key`、`value`，仅仓库级） | 本机 git config 的值等于声明值 |
-| `toml-table`（由 `mcp-host` 展开） | TOML 文件里某个表（如 `[mcp_servers.<名>]`），由适配器的 `owns_mcp()` 按启动命令认出；表里别处提到安装目录不算。内容完全没变的表原地不动 |
-| `json-member`（由 `mcp-host` 展开，宿主文件是 `.json` 时） | JSON 对象里的一个成员（如 `mcpServers.<名>`），同样由 `owns_mcp()` 认出；文件里其他键不动，改写时保留文件权限，用户级新建的文件为 0600 |
-| `managed-file`（`file`、`lines`、可选 `comment`） | 整个文件由 loome 生成，首行是 loome 标记注释 |
-| `agents-md`（`file`，可选 `only_if_exists`、`skip_if_contains`、`dir_env`） | 文件里 `<!-- loome -->` 到 `<!-- /loome -->` 的区块。只有所用安装的 `config/loome.json` 设了 `"agents_md": true` 才写；内容不变的区块原地不动。见 [core/formats/agents-md/README.md](../core/formats/agents-md/README.md) |
-| 安装自带：`.loome/local/` 忽略规则（仅仓库级） | `.gitignore` 里紧跟在 `# loome` 标记下的 `/.loome/local/` 一行；仓库已有别的规则忽略它时不写 |
+| `skill-links` (`dir`) | A symlink under `dir` whose target is inside the install directory |
+| `json-list-item` (`file`, `path`, `value`) | A JSON list item equal to the declared value |
+| `json-list-item` with `"match": "command"` | Any item in that list whose `command` string points inside the install directory (`~/.loome/…`, `$HOME/.loome/…`, `.loome/…` inside the repo, or the absolute install path); used for hook-style items |
+| `git-config` (`key`, `value`, repo install only) | The local git config value equals the declared value |
+| `toml-table` (expanded from `mcp-host`) | A table in a TOML file (such as `[mcp_servers.<name>]`), recognised by the adapter's `owns_mcp()` from the launch command; a mention of the install directory elsewhere in the table does not count. A table whose content is unchanged is left in place |
+| `json-member` (expanded from `mcp-host` when the host file is `.json`) | A member of a JSON object (such as `mcpServers.<name>`), likewise recognised by `owns_mcp()`; other keys in the file are untouched, file permissions are kept on rewrite, and a newly created user-level file is 0600 |
+| `managed-file` (`file`, `lines`, optional `comment`) | The whole file is generated by loome, and the first line is a loome marker comment |
+| `agents-md` (`file`, optional `only_if_exists`, `skip_if_contains`, `dir_env`) | The block in the file from `<!-- loome -->` to `<!-- /loome -->`. Written only when the `config/loome.json` of the install in use sets `"agents_md": true`; a block with unchanged content is left in place. See [core/formats/agents-md/README.md](../core/formats/agents-md/README.md) |
+| Built into install: `.loome/local/` ignore rule (repo install only) | The line `/.loome/local/` in `.gitignore` right under the `# loome` marker; not written when the repo already has another rule that ignores it |
 
-几种声明不直接对应一条指针，而是展开成上面的记录：
+Some declarations do not map to one pointer directly. They expand into the records above:
 
-| 声明 | 由谁声明 | 展开成 |
+| Declaration | Declared by | Expands to |
 | --- | --- | --- |
-| `hook`（`event`、`command`，可选 `id`、`matcher`、`timeout`） | 任何包 | 每个 `hook-host` 一条 `json-list-item`（按命令路径识别）；`event` 必须是通用事件之一：`session_start`、`pre_tool_use`、`post_tool_use`、`user_prompt_submit`、`stop`、`session_end` |
-| `hook-host`（`file`、`path`、`events`、`ref`，可选 `skip_hooks`） | 宿主适配器 | `events` 把通用事件映射到宿主事件名；宿主没有的事件不写；`skip_hooks` 列出的 hook `id` 不登记。`command` 里的 `{loome}` 换成该宿主 shell 里指向安装目录的写法（`ref`） |
-| `hook-trust` | 宿主适配器 | 宿主只运行信任过的 hook 时，适配器模块为 loome 自己的每个 hook 写信任记录（`toml-table`），序号按安装后的位置算 |
-| `mcp-host`（`file`、`table`、`ref`） | 宿主适配器 | 适配器模块的 `render_mcp()` 把 `config/connectors.json` 里的服务渲染成 `toml-table`（`.json` 文件为 `json-member`），`owns_mcp()` 只按启动命令认领。`file` 可以按范围写成 `{"user": …, "repo": …}` |
+| `hook` (`event`, `command`, optional `id`, `matcher`, `timeout`) | Any package | One `json-list-item` per `hook-host` (recognised by command path); `event` must be one of the common events: `session_start`, `pre_tool_use`, `post_tool_use`, `user_prompt_submit`, `stop`, `session_end` |
+| `hook-host` (`file`, `path`, `events`, `ref`, optional `skip_hooks`) | Host adapter | `events` maps common events to host event names; events the host lacks are not written; hook `id`s listed in `skip_hooks` are not registered. `{loome}` in `command` is replaced by the way that host's shell refers to the install directory (`ref`) |
+| `hook-trust` | Host adapter | When the host runs only trusted hooks, the adapter module writes a trust record (`toml-table`) for each of loome's own hooks, numbered by position after install |
+| `mcp-host` (`file`, `table`, `ref`) | Host adapter | The adapter module's `render_mcp()` renders the servers in `config/connectors.json` as `toml-table` (`json-member` for a `.json` file), and `owns_mcp()` claims only by launch command. `file` can be given per scope as `{"user": …, "repo": …}` |
 | `permissions-host` (`file`, and `path` for a `.json` file) | host adapter | The module's `render_permissions(policy, ctx)` turns the merged permission policy (below) into host rules: for a `.json` file, a `json-list-item` per rule under `path` + `allow`/`ask`/`deny`/…; for any other file, the lines of one `managed-file`. The rules are recognised by the install's record of what it wrote (`permission-rules.json` next to the ledger, so a repo install commits it with the settings file), not by value. A rule the user already has stays the user's, and a rule that drops out of the policy (environment switch, a smaller config) is removed. If the ledger says the install keeps a record (`"permission_record": true`) but the record was deleted, rules matching the current policy are taken back as loome's; a user's identical rule is then claimed too. An install from before the record only had the doctor rule, so on upgrade only that one is taken over. The record changes only when the rendered policy changes, so a repo install's committed copy stays put across clones with the same config. `legacy_values` names rules an older loome wrote before the record existed |
 
 **Permission policy.** Which commands and connector tools run without asking is a host-neutral policy (format and layers in `loome_install/permissions.py`). A command entry is a word prefix (`["git", "status"]` covers it with any arguments), and a tool entry is `[server, tool]`. Each layer adds rules, and the host's own order decides conflicts: deny, then ask, then allow.
@@ -109,20 +109,20 @@ Limits and side effects:
 - `additionalDirectories` makes the whole user install readable without asking, `local/` (the state root) included. Reading `secrets.env` there stays denied by a `Read(//…/secrets.env)` rule the user install adds.
 - A repo install writes the whole policy into the repo's `.claude/settings.json`, which a project usually commits.
 
-其他字段：
-- `dir_env`：如 `{"CODEX_HOME": ".codex"}`，用户级安装时，若该环境变量有值，`.codex/` 下的路径改到它下面。值也可以是前缀表，如 Claude 的 `{"CLAUDE_CONFIG_DIR": {".claude": "", ".claude.json": ".claude.json"}}`。
-- `ref`：按范围给出宿主命令里指向安装目录的写法（如仓库级的 `$CLAUDE_PROJECT_DIR/.loome`），同时加入“指向安装目录”的识别。
-- 包的 `pointers.json` 顶层 `module`：适配器自带的 Python 模块（只用标准库，不 import 其他包），提供 `render_mcp(servers, ctx)`、`owns_mcp(table, ctx)`、`render_permissions(policy, ctx)`、`migrate_read(repo)`（`loome migrate config` 读本宿主的配置）、hook 信任用的 `trust_config`、`trust_entry`、`parse_trust_key`，可选的 `doctor_warnings(ctx, is_ours)`，以及 restore 用的可选 `trust_project(clone, servers, ctx)`（在机器层信任一个 clone）。
+Other fields:
+- `dir_env`: for example `{"CODEX_HOME": ".codex"}`. In a user install, if that environment variable has a value, paths under `.codex/` move under it. The value can also be a prefix table, such as Claude's `{"CLAUDE_CONFIG_DIR": {".claude": "", ".claude.json": ".claude.json"}}`.
+- `ref`: gives, per scope, how a host command refers to the install directory (such as `$CLAUDE_PROJECT_DIR/.loome` for a repo install). It is also added to the "points into the install directory" recognition.
+- `module` at the top level of a package's `pointers.json`: a Python module shipped with the adapter (standard library only, imports no other package). It provides `render_mcp(servers, ctx)`, `owns_mcp(table, ctx)`, `render_permissions(policy, ctx)`, `migrate_read(repo)` (`loome migrate config` reads this host's config), `trust_config`, `trust_entry` and `parse_trust_key` for hook trust, an optional `doctor_warnings(ctx, is_ours)`, and for restore an optional `trust_project(clone, servers, ctx)` (trusts a clone at the machine layer).
 
-`value` 可以是字符串或 JSON 对象，`{loome}` 在其中任何字符串里展开。以后按配置生成的指针（如 `loome repos sync` 的 PreToolUse 钩子）也在“应有的一组”里算出：同一位置上按命令路径认出、但不在应有一组里的条目算过期，安装时删掉，doctor 报出，卸载全部删除。
+`value` can be a string or a JSON object, and `{loome}` expands in any string inside it. Pointers generated later from config (such as the PreToolUse hook of `loome repos sync`) are also computed into the "set that should exist": an item at the same location that is recognised by command path but is not in that set counts as stale. Install deletes it, doctor reports it, and uninstall deletes all of them.
 
-声明从源码和已安装副本两处读，所以源码里删掉的 skill，其旧软链也能被找到并删除。删掉重写的结果只取决于源码和范围：重复安装、卸载后再装，宿主文件字节不变；JSON 文件统一按 2 空格缩进写出，loome 的条目排在列表末尾。
+Declarations are read from both the source and the installed copy, so the old symlink of a skill deleted from the source can still be found and deleted. The result of delete and rewrite depends only on the source and the scope: installing again, or uninstalling and installing, leaves host file bytes unchanged. JSON files are written with 2-space indentation, and loome's items go at the end of the list.
 
-代价：JSON 条目、git config 按值识别，用户自己写的同值条目会被当成 loome 的，卸载时一并删除。宿主位置已被别的东西占着（同名的非 loome 文件或软链、别的 `core.hooksPath`、`.git/hooks` 里已有的 hook）算冲突，不覆盖。
+Cost: JSON items and git config are recognised by value, so a same-valued item the user wrote is taken as loome's and deleted on uninstall. A host location already taken by something else (a non-loome file or symlink of the same name, another `core.hooksPath`, an existing hook in `.git/hooks`) is a conflict and is not overwritten.
 
-## 连接器（MCP 服务）与密钥
+## Connectors (MCP servers) and secrets
 
-连接器声明在所用那份安装的 `config/connectors.json`（不存在就没有服务），格式与宿主无关，按 2026-11-28 配置分层的决定，密钥只写名字：
+Connectors are declared in `config/connectors.json` of the install in use (no file means no servers). The format is host-neutral and, per the 2026-11-28 config layers decision, secrets are written as names only:
 
 ```json
 {"servers": {
@@ -133,10 +133,10 @@ Limits and side effects:
 }}
 ```
 
-- `env`、`headers` 的每一项是 `{"value": …}` 或 `{"secret": 名字}`。名字像密钥（TOKEN、SECRET、PASSWORD、API_KEY、PAT、AUTH、COOKIE 等，`-` 与 `_` 等同）的项写成 `value`，或 `--token x` 这类参数带了字面值，安装报错，什么都不写。`args` 里不能放密钥。
-- 值在服务启动时才取：宿主配置调用 `loome.py secret-exec [名字 …] [--env 变量=名字 …] -- 命令 …`（只给这个服务它自己的密钥，再 exec），或 `loome.py secret-headers [--bearer 名字] [--header 头=名字 …]`（输出 JSON 头）。
-- 解析器按 `config/loome.json` 的 `secrets.resolvers` 依次尝试，默认 `["dotenv", "env"]`：`dotenv` 读 0600 的 `~/.loome/secrets.env`（权限更宽时拒绝），`{"dotenv": 路径}` 换文件，`env` 读进程环境（退路），`{"command": [argv…]}` 运行 `argv + [名字]` 取值，用来接 Keychain、1Password 等。值不写盘、不打印；取不到时只报名字。
-- 项目、个人、环境三层合并成这份文件是 restore 的事，install 不做（见下面的 restore）。各宿主怎么接见对应适配器的 README。
+- Each item of `env` and `headers` is `{"value": …}` or `{"secret": name}`. An item whose name looks like a secret (TOKEN, SECRET, PASSWORD, API_KEY, PAT, AUTH, COOKIE, etc.; `-` and `_` are equal) written as `value`, or an argument such as `--token x` carrying a literal value, makes install fail and write nothing. `args` cannot hold secrets.
+- Values are fetched only when the server starts. The host config calls `loome.py secret-exec [name …] [--env VAR=name …] -- command …` (gives the server only its own secrets, then execs), or `loome.py secret-headers [--bearer name] [--header Header=name …]` (prints JSON headers).
+- The resolver tries the entries of `secrets.resolvers` in `config/loome.json` in order, default `["dotenv", "env"]`: `dotenv` reads the 0600 file `~/.loome/secrets.env` (refused if the permissions are wider), `{"dotenv": path}` swaps the file, `env` reads the process environment (fallback), and `{"command": [argv…]}` runs `argv + [name]` to get the value, for connecting Keychain, 1Password and the like. Values are not written to disk or printed; when one cannot be found, only the name is reported.
+- Merging the project, person and environment layers into this file is restore's job, not install's (see restore below). See each adapter's README for how each host connects.
 
 ## Restore, fingerprint, retention (English)
 
@@ -248,24 +248,24 @@ Rules:
 - A project denies extensions in `.loome/config/loome.json`: `{"user_extensions": {"deny": ["<name>", "kind:hook"]}}`. Hooks and rules honour it at run time; skills and connectors are loaded by the hosts globally, so doctor warns about them in that project.
 - doctor (user install) adds: name clashes with loome (problem), missing content (problem), externals not recovered or off their `ref`, missing `requires.commands`, project denies, and project skills with the same name (warnings, for the repo at the current directory).
 
-## 状态根
+## State root
 
-`LOOME_STATE_ROOT` > 所用安装的 `config/loome.json` 中的 `state_root` > 所用安装的 `local/`。相对路径按该安装的宿主根解析（仓库根或 `$HOME`）。状态根在仓库内时，doctor 检查它是否被忽略。
+`LOOME_STATE_ROOT` > `state_root` in the `config/loome.json` of the install in use > `local/` of the install in use. A relative path resolves against that install's host root (the repo root or `$HOME`). When the state root is inside a repo, doctor checks that it is ignored.
 
-## doctor 检查什么
+## What doctor checks
 
-- 账本中的受管文件：缺失、hash 不符（被改动）。
-- 安装目录下未登记的文件（`local/`、`config/`、`user/`、`secrets.env`、账本本身除外）。
-- 指针：按已安装副本重新算出应有的一组，与磁盘上找到的比较，报缺失、过期（应删未删）、悬空软链。
-- 仓库级：`.loome/local/` 及仓库内状态根是否被 git 忽略。
-- 用户所有的文件缺失、两级安装同时存在，只给 WARN，不影响退出码。
-- 适配器模块的 `doctor_warnings()` 给出的提醒（如宿主还没信任的 hook），只给 WARN。
+- Managed files in the ledger: missing, hash mismatch (modified).
+- Unregistered files under the install directory (except `local/`, `config/`, `user/`, `secrets.env` and the ledger itself).
+- Pointers: recompute the set that should exist from the installed copy, compare it with what is found on disk, and report missing, stale (should be deleted but is not) and dangling symlinks.
+- Repo install: whether `.loome/local/` and a state root inside the repo are ignored by git.
+- Missing user-owned files and both scopes existing at once give only a WARN and do not affect the exit code.
+- Reminders from the adapter module's `doctor_warnings()` (such as a hook the host does not trust yet) give only a WARN.
 - User extensions (user install): see "User extensions" above.
 
-## 卸载
+## Uninstall
 
-删除未改动的受管文件和找到的全部指针；被改动的文件按冲突处理。`config/`、`local/` 保留；仓库级安装的 `local/` 仍存在时，`.gitignore` 里对它的忽略规则也保留。没有剩余受管文件时删除账本。
+Delete unmodified managed files and every pointer found; modified files are treated as conflicts. `config/` and `local/` are kept. When a repo install's `local/` still exists, the ignore rule for it in `.gitignore` is kept too. When no managed files are left, the ledger is deleted.
 
-## 测试
+## Tests
 
-`dev/tests/` 的测试为每个用例建临时的假 `HOME` 和临时 git 仓库，不碰真实的家目录。
+The tests in `dev/tests/` create a temporary fake `HOME` and a temporary git repository for each case, and do not touch the real home directory.

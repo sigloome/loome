@@ -1,0 +1,151 @@
+# Decisions: Config layers, retention and restore
+
+Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
+
+## 2026-11-28 (config migration: decided by the agent)
+
+The skill-system session asked for the config half of the workspace→loome migration (v1; the data half is `loome data import`). The A/B arm B builder runs this command, so its project config comes from loome's migration rather than hand-written files. The user can overturn any of it.
+
+- **`loome migrate config --from REPO [--to REPO]`** writes the project layer (`permissions.json`, `connectors.json`, `doc-budget.conf`) and reports everything else by layer: covered, person, machine, dropped. Reading host files is host-specific, so each adapter has a `migrate_read()`; classification and secrets are host-neutral code in `install/`.
+- **Rules already in loome's policy or in the `local` profile are not copied into the project.** Broad rules belong to the environment profile (recorded decision), and copying covered rules would only duplicate them.
+- **Secrets are names only, in loome's own format.** The request named `${NAME}`. loome's connectors.json writes `{"secret": NAME}`, resolved at start by `secret-exec`, and the migration keeps that format. A secret passed as a flag in `args` moves to an env variable named after the flag; the report asks to check that the server reads it. The output is checked against every secret value read, and is refused if one appears.
+- **Found on the way and fixed:** `secrets.literal_in_args` caught only exact flags such as `--token`, so a literal `--figma-api-key=<value>` passed loome's connector validation. It now catches any flag whose last word is a secret word.
+- **After the independent review:** credentials inside permission rules and hook commands are dropped and redacted in the report, and the leak backstop scans the report too. A Codex rule's decision is read wherever it stands among the arguments (a `forbidden` rule had become `allow`). Malformed types exit 2. Exact allow rules are not widened. Lost ask and deny rules get a warning section. Secret names carry the server's name when needed and never merge two credentials.
+- **Not done:** migrate doesn't edit host files. It tells the user to remove the migrated servers before installing, because loome renders them and treats existing entries as conflicts.
+
+## 2026-11-28 (restore, Claude MCP rendering and fingerprint)
+
+Agent-decided under the "when to ask" rubric, for items 5, 6 and 8 of the benchmark's minimum loome v1 (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5). They follow "2026-11-28 (config layers and secrets in practice)" and the retention decisions; commands and file layouts are in `install/README.md`.
+
+- **Claude Code connectors are rendered like Codex's.** User install: `mcpServers` in `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json` when set); repo install and restored clones: `.mcp.json`. Each entry is a JSON member that loome recognises only by its launcher (`secret-exec`, or `secret-headers` as `headersHelper`), so the rest of Claude's state file is never touched. No `${NAME}` is written: secret-exec already falls back to the environment. This supersedes "Rendering connectors for Claude Code waits" in the Codex adapter section.
+- **`CLAUDE_CONFIG_DIR` relocates every Claude user pointer** (skills, settings, `.claude.json`), as `CODEX_HOME` does for Codex, so a benchmark arm can isolate config directories without a fake HOME.
+- **restore is one command over the layers**, run from a loome source checkout: person layer to `~/.loome/user/`, person connectors to the user install's `config/connectors.json` (marked as generated; a hand-written file is refused), a user install, then per clone the project connectors rendered with the user install's launcher, project trust and retention. A clone with its own repo install keeps its committed connectors.
+- **A person connector replaces the project's of the same name** in the clone's files (the merge rule "connectors are replaced whole by name"); person-only connectors stay at user level.
+- **Environment profiles are `core/environments/<env>.json`,** not `profiles/`: `profiles/` may only tighten, while an environment profile is the one layer that may loosen. v1 profiles only switch connectors (`connectors.project`, `connectors.person`, `enabled`); `bot` leaves person connectors off. Posture is not applied yet.
+- **Project trust is the machine layer, written by restore through adapter hooks** (`trust_project()`), never by install: Claude's `hasTrustDialogAccepted` and `enabledMcpjsonServers`, Codex's `trust_level = "trusted"`. Settings the user made are left alone.
+- **Stub connectors replace real ones in a restore** (`--stub-connectors DIR`): a standard-library stdio MCP server offers the fixture's tools and records every call with a `write` flag. Fixtures for the benchmark's external systems live in `dev/bench/stubs/`, because they name specific tools.
+- **The fingerprint hashes loome's own entries, not whole host files.** Hosts rewrite their state files between runs, so `digest` is computed from loome's records with machine paths replaced by placeholders; whole-file hashes are reported but left out of it. Same inputs give the same digest in any fake HOME (tested three times).
+- **Retention moved from the dev prototype into `install/`** so restore can apply it; its clean filter is `loome.py retention-clean`.
+- **`~/.loome/secrets.env` is not an unmanaged file** for doctor (it is the machine layer's default store).
+- **After review:** restore trusts a clone only when it rendered connectors there (trust also lets the host run the clone's own committed settings); a host file git tracks is a conflict, not overwritten; restored clones are recorded so a user uninstall removes their connectors and retention filter first (the filter is `required` and would otherwise break `git add`); the per-clone host files retention ignores come from the adapters' `mcp-host` declarations, not a list in `install/`.
+
+## 2026-11-28 (retention modes: declaration and enforcement)
+
+Background: workspace `local/research/harness-agnostic-core/C-config-layers.md` §4.6 (tested with git in temp repos, including a linked worktree).
+
+- **Three modes per side-effect kind:**
+  - `commit`: kept in the repo.
+  - `strip`: present while working, never committed, leaves no trace in the repo. Whole files go in the clone's `.git/info/exclude`. A block inside a file (such as the `<!-- loome -->` section of `AGENTS.md`, or loome's own entries in a project `settings.json`) is removed by a clean filter declared in `.git/info/attributes`, with `filter.loome.required=true`.
+  - `ignore`: marked `# loome` lines in the repo's `.gitignore`.
+- **Where modes are set and how overrides work.** loome declares each kind's default and allowed modes. The project sets modes in `.loome/config/loome.json`; person and machine layers may override.
+  - Overrides may only lower retention (commit → strip), never raise it.
+  - Project items marked `required: commit` (such as `.loome/config/`) cannot be removed.
+  - Items holding secrets or personal data are locked out of the repo.
+- **Repos without a committed `.loome/config/` count as repos you don't control.** There, loome never edits tracked files: `ignore` becomes `strip`, and everything stays clone-local. This confirms and widens the earlier reading about `.git/info/exclude`.
+- **Enforcement does not depend on hooks.** install and restore write the exclude lines, attributes and filter config as stateless clone-local pointers. Tested results:
+  - The filter holds under `git commit -a`. A missing filter command fails the commit when `required` is set.
+  - Info files apply to all linked worktrees, because they live in the common `.git` directory.
+  - A `.git/hooks` pre-commit is bypassed once husky sets `core.hooksPath`.
+  - `--skip-worktree` is not used, since the git FAQ says not to use it this way.
+- **Checks.** doctor gains a `retention` check:
+  - forbidden items in the index or HEAD → error;
+  - missing or stale pointers → fixable error;
+  - items already committed → reported only; a migration with `git rm --cached` runs after approval, and history is never rewritten.
+
+  The agent-side commit hook runs doctor before agent commits.
+- **Repos with their own hook manager (husky, lefthook, pre-commit).** loome uses the repo's configuration and does not take over `core.hooksPath`. loome's check is merged into their hook file while working (a `# loome`-marked `loome doctor` line) and removed when committing, as a `strip` block. 〔Agent's reading of the user's answer. Not yet tested on a real husky repo.〕 Repos with no hook manager keep loome's own `core.hooksPath` pre-commit (2026-11-27).
+- **New clones need a restore before work.** This applies to cloud setup scripts and bot worktree preparation, because clone-local settings don't travel with the repo.
+
+### 用户原话
+
+Asked whether, in repos without a committed `.loome/config/`, loome should never edit tracked files and keep every side effect clone-local, the user chose:
+
+> Yes, clone-local only (Recommended)
+
+Asked whether loome should stop taking over `core.hooksPath` when a repo already uses husky, lefthook or the pre-commit framework:
+
+> I think we should use configuration instead of ours, but we can just merge them in the working steps and maybe remove them when committing
+
+## 2026-11-28 (per-side-effect retention in repos)
+
+- Each side effect loome produces in a repo gets a configurable retention mode: kept and committed in the repo; created while working but removed before committing; or ignored through git ignore rules. Design to be folded into the config-layers work.
+- 〔Agent's reading: for repos the user doesn't control, "ignored" should use the clone-local `.git/info/exclude` rather than editing the repo's `.gitignore`.〕
+
+### 用户原话
+
+> Also, we should be able to set which side effects we can keep in the repo, and which ones we just create when we are working, but remove when committing them, or just set the side effects in gitignore
+
+## 2026-11-28 (decisions after the env comparison)
+
+Based on comparing the env export prototype with the workspace's actual environment (workspace `local/research/harness-agnostic-core/E-env-export-compare.md`).
+
+- **User-level host settings are stored, so they are portable and the environment can be restored at any time.** This covers permissions, hooks and MCP settings; defaults that bypass permissions, such as `bypassPermissions`, are stored too.
+- **Things installed from elsewhere are recorded by source only, not installed by loome.** For example an MCP server or skill installed from a git repo: for any kind, only the source and other basic information are recorded, and the agent restores it at run time (possibly just as a note in the agent's prompt); loome runs no heavy install flow.
+- **Things changed locally and not stored in any repo have their content stored.** For example a skill edited directly on this machine: it is no longer installed from elsewhere but something new, so it is stored. It must also be convertible into "installed from a remote": for example, a forked and modified bot pushed to GitHub becomes a new source with its own install method.
+- **The project layer uses git for storage and versioning for now, laid out the way the workspace does it today; the storage design must be extensible.** Features, decisions and other data may later be stored as Markdown, SQLite, a remote database or some memory software, so the storage will change. It plugs in through connectors or adapters and only has to be recoverable. Not implemented now; the design only leaves room for it.
+- **No registry of external installers; keep it simple.** Record only basic information and let the agent restore it automatically. loome checks that it was installed as expected and gives what is wanted (for example, ext-suite can be checked with its own query or search tools).
+- **ext-suite is one of the storage sources of project data, made an adapter.** A project will have many data stores and ext-suite is only one of them; ext-suite gets one adapter, and other sources each get their own. This direction is to be surveyed. 〔Inference: the user's "I don't want to do an external repo" is read as not building a separate registry or repo for external installers; to be confirmed.〕
+- **The user's decisions and words are saved on the spot.** Research, state and context are easy to reproduce; what the user said and decided is the hardest to replay, so the user's replies are recorded during each discussion. See the convention at the top of [the decision record](../decisions.md).
+
+### 用户原话
+
+关于是否搬运用户级的权限、hook、MCP 设置：
+
+> I think it's better that we store it so that it is portable, and we can recover the environment whenever we want. Also, I think bypass permissions still need to be stored.But I don't know what hooks need an external installer.
+>
+> If you mean, for example, we install some MCP or skills from a git repo, I think we can just record it in any type. We don't need to make it; we can just record it and let the agent recover it at runtime. Maybe we just add it to a prompt, but don't do it.In a heavy way, but if some skills are customized directly in the dock and it's not stored in a repo, I think we should record it because it's no longer installed from somewhere else.It's a new skill, but we should also make it be able to convert to a remote installer anyway. Because for example, for the bots functionality, it was just the Discord bot, but we forked it and add something new. So if we just put it into GitHub or somewhere else, it's something new and with an installer I think.
+
+关于项目层是否入 git：
+
+> Yeah, I think git is a good way to store it and version it, but what I'm curious about is we will store some features,
+> Some decisions and a lot of things, and that could be a markdown files or database like SQLite or something else and maybe they should be a storage, which is supported by some other kind of software like some memory storage or something else. And the problem is the, the the thing we have varies. So all this maybe can be done with some type of connector or adapter. For example, currently we knocked some decisions, in the future we may support to write down the decisions in a SQLite or a remote database. Was something else, but we put it in a way that is recoverable, that would be fine. I think, yeah, this, I think this is what we would be, but not currently, so we shall just put it as what we have now in the workspace folder, but the design should be extensive to that situation
+
+关于是否登记外部安装器（如 ext-suite）：
+
+> I think I don't want to do an external repo. Our software is very heavy in our project. I think we should keep it simple and just record some basic things, and let agents do it automatically. But what we do is to verify if it's installed in the right way so that we can get what we want.For example, if it's Team Hub, we can use some tools to get the information or search for it.
+>
+> Basically, I think it should be a kind of storage where we store a lot of data for our projects, and Team Hub is only one of those ways. So, I think we can have an adapter for Team Hub, and we can have some other adapters too.
+>
+> I think this is what I want, and you may survey it.
+
+关于记录方式：
+
+> Moreover, I think there is a very important thing for each feature: since we are in the middle of this, you should just gather my decisions and include what I'm telling you, such as my replies in the current response.That would be very important because I think the survey, the state, and the context would be easy to reproduce. But what I said and what I decided would be more important and hard to replay, because it will consume a lot of effort.
+>
+> That's what I think about the decision. You may check the decision right now; if it's not the way I thought it is, you need to tweak the skills or the docs.
+
+## 2026-11-28 (config layers and secrets in practice)
+
+Based on the survey in workspace `local/research/harness-agnostic-core/C-config-layers.md`; the prototype is on branch `research/config-layers`.
+
+- **Ownership has five layers: loome, organization, project, person, machine.** The organization layer only has a reserved place for now; it is created when two projects share something. Two kinds of projection are not ownership:
+  - Host adapters (Claude Code, Codex): only format translation and the host's own capabilities.
+  - Environment profiles (local, cloud, bot, a colleague's machine): they decide the permission posture, which connectors are on, and where secrets come from. loome ships defaults for each environment; a deployment's own authorization (such as the bot's `policy/routing.json`) stays in the deployment, and loome provides only the schema and a doctor check.
+- **Merge rules:** in the order loome < organization < project < person < environment < machine, a later scalar overrides an earlier one; permission lists are a union, and deny always applies; connectors are replaced whole by name.
+- **Host files are all generated and never committed.** `.mcp.json`, `.codex/config.toml`, `settings.local.json` and Codex's profile files are deleted and rewritten by every restore.
+- **The project layer is committed in the project repo.** What is committed:
+  - `.loome/config/connectors.json`: neutral connector definitions, with secret names only;
+  - `.loome/config/externals.json`; 〔Superseded by "decided by the agent under the 'when to ask' rubric": no `externals.json`. Each external source is one line naming its origin and how to check it.〕
+  - `.claude/settings.json`: only project permissions and hooks. Permissions for host connectors and personal devices move out, to the adapter's local defaults and to the person layer respectively.
+
+  The workspace migrates accordingly: `.claude/settings.json` is no longer ignored; `.mcp.json` and `.codex/config.toml` stay ignored and become generated files. The bot's MCP gateway also switches to reading the project's connectors and taking values from the owner's secret store outside the sandbox, instead of reading literal tokens in `.mcp.json`.
+- **The person layer is a separate private GitHub env repo.** It holds personal preferences, personal skills (optionally limited to some hosts), personal connectors, personal external installers and the list of secret names. `~/.loome/user/` in the active install is only where restore lands it; the source is the env repo. Whether cloud setup can clone this repo has to be tested first.
+- **Secret values live only in the machine layer.** By default they are in the 0600 `~/.loome/secrets.env`, which is kept on uninstall; macOS Keychain and 1Password are optional backends. By default values are injected per service with `loome secret-exec NAME… -- <command>`: each service gets only its own secrets, and they never appear in the environment of the host process or the agent. Host environment variables are only a fallback: Claude uses `${NAME}`, Codex uses `env_vars` or `bearer_token_env_var`. Claude's http servers can use `headersHelper`. Basis: tested on Claude Code 2.1.332, `${NAME}` in MCP fields is expanded and stdio servers inherit the host's whole environment; tested on codex-cli 0.163.0, nothing is expanded and the parent process's environment is not passed to MCP servers.
+- **Only environment profiles loosen the security posture.** `bypassPermissions`, turning off the dangerous-mode prompt, and the sandbox and network settings appear only in the `local` profile; cloud, bot and colleague machines don't inherit them by default. Other layers may only tighten. (Original wording, quoted by later sections: "安全姿态只由环境配置档放宽。`bypassPermissions`、关闭危险模式提示、沙箱和联网设置都只出现在 `local` 配置档；云端、bot、同事机器默认不继承。其他层只能收紧。")
+- **Codex environment profiles are generated as `$CODEX_HOME/<env>.config.toml` and chosen with `-p`.** Tested on 0.163.0, a `[profiles.x]` table makes loading fail. Codex's project trust and Claude's folder trust belong to the machine layer and are recomputed by restore from the clone's actual location. (Original wording, quoted by later sections: "Codex 的环境配置档生成为 `$CODEX_HOME/<env>.config.toml`，用 `-p` 选用。")
+
+### 用户原话
+
+用户看过 C-config-layers 报告第 6 节的四项建议（项目层入库并同步改 bot 网关、个人层单独建私有 env 仓库、密钥默认用 `secret-exec` 按服务注入、只有本机配置档能放宽安全姿态）以及其余按建议走的项后回复：
+
+> 按建议，四项都同意
+
+## 2026-11-28 (portable environments and config layers)
+
+- **All configuration is portable and stored apart by ownership.** At least project and person: skills, docs, permissions, feature switches and so on that only matter to one project go with the project and are cloned into the environments that use it; personal ones (such as the weekly-report skill) belong to the person and are managed by the harness as personal side effects. They are stored apart and combined as needed in a new environment. Whether there is a better classification is to be surveyed.
+- **Target environments:** the local workspace, cloud environments, the bot (with its sandbox), and colleagues' computers. The bot and its sandbox are just one environment, with their own permissions, connectors and so on.
+- **Every setting gets an "intended owner":** the project, the person, or a host adapter (for example, cloud-related settings go in the cloud adapter). Where the current state differs from the intended one, it is listed, and then the whole is saved as a snapshot or in another form. When an environment is initialized with a chosen project, it is restored to the same state, so it stays consistent across environments.
+- **Secrets belong to the person and are stored apart and kept secret (for example in a dotfile), never written directly into `.mcp.json` or other config.** They are put where they belong after the environment is initialized.
+- **Everything is portable by default, and external installers (such as ext-suite) are listed in the manifest too,** so apply and doctor can assemble the environment and check that it is complete. 〔How "listed in the manifest" works is refined by "decisions after the env comparison": only basic information is recorded, the agent restores it at run time, and loome only checks; no registry of external installers.〕
+- **Both Claude Code and Codex get adapters; Codex comes into use next week.** Where the two have the same capabilities they behave the same; a host lacking a few hooks or the like is acceptable. loome must be able to generate Codex's `config.toml`.
+- **Where the environment manifest lives, and how the bot and sandbox take it over, is surveyed and tested first, then decided.**

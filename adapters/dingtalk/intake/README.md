@@ -14,7 +14,7 @@ The `intake/` port for DingTalk chats, used by the [`triaging-intake`](../../../
 
 ## Collecting
 
-- Read chats with the `reading-dingtalk-chats` skill (an adapter skill). Collecting is read only: do not reply to the requester at the intake stage.
+- Read chats with the `reading-dingtalk-chats` skill, which loome does not ship yet (see [the adapter README](../README.md)); use it where the environment has it, otherwise the `dws` CLI's read commands only (`dws <command> --help` lists them). Collecting is read only: do not reply to the requester at the intake stage.
 - Collect only explicit development requests. Skip small talk and requests already handled on the spot.
 - Before adding, `list` the existing items so the same `ref` is not collected twice.
 

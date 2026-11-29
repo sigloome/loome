@@ -1,0 +1,113 @@
+# Decisions: Principles and process
+
+Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
+
+## 2026-11-28 (loome's own pre-merge check: decided by the agent)
+
+This puts the user's direction "loome's own development follows the development workflow, and testing is part of it" (2026-11-28, bench preflight section below) into practice. The main session asked for it. It conflicts with nothing the user said, and the user can overturn it.
+
+- **Rule in `AGENTS.md`.** Main functions that are new or changed come with tests in `dev/tests/`. Before a merge into `main`, the full suite must pass on the branch rebased onto current `main`, and an independent review must clear its must-fix items. The rule links to the ported development-process and review skills and the change-scope rule; it does not repeat them.
+- **Enforcement: `dev/check.sh`, which the merge step must run.** The script runs the full suite and prints `PASS` with the test and skip counts, or `FAIL … do not merge`. A run with zero tests fails on any Python version. It is lighter than the alternative of the self-installed commit gate running the suite in the loome repo:
+  - the suite took 2–3 minutes in this session's runs, which would block every commit, not only merges;
+  - `main` advances by fast-forward, which runs no git hook, so a hook could not guard the merge itself;
+  - the commit gate is shared by every repo install, and loome-only logic does not belong in it.
+- **No CI for now.** No GitHub Actions. The check is a step of the merge procedure in `AGENTS.md`, not something a machine forces.
+
+## 2026-11-28 (core principles)
+
+- Two principles are the basic idea of loome and take precedence in design conflicts; they are written out in [principles.md](../principles.md):
+  1. Runs anywhere, configured once: it runs in the user's environment, in the cloud and as a bot, and its configuration is easy to share and portable.
+  2. Does the work; asks only for decisions: it handles what it can automatically to cut human-in-the-loop time, comes to a human only for problems that need a decision, and otherwise continues.
+- 〔Agent's reading: "It shall continue if the problem is that hard" is taken as "keep going even when the problem is hard, unless it needs a human decision".〕
+
+### 用户原话
+
+> I think I'd like to add award to the harness when we design it, which should be the basic idea of the harness.
+>
+> The harness should run in our environment, local cloud, or as a bot, etc., so that it shall be able to share the configuration easily, be portable, and it should do things.It can handle what it can handle automatically and reduce the time to reduce human-in-the-loop. If the agent meets a problem that needs a decision, it shall come to a human; otherwise, it shall continue.It shall continue if the problem is that hard.
+>
+> I think basically these two points, I'd like you to write them down in some docs in the harness repo. They are kind of decisions which are really important.
+
+## 2026-11-28 (pushing and eval budget)
+
+- loome `main` is pushed automatically after each reviewed commit (private repo; pushes go to GitHub and the GitLab mirror). Never force-push.
+- The workspace is not pushed now; workspace pushes still need the user's go-ahead.
+- Evals run on the user's subscription, not a separate API key, so they count against the daily quota.
+
+### 用户原话
+
+On pushing (choices picked): "Auto-push loome main" (and not "Push workspace now").
+
+On the eval budget (choice picked): "Use my subscription".
+
+## 2026-11-28 (decided by the agent under the "when to ask" rubric)
+
+These matched none of the ask cases (pause, framework-wide, irreversible, conflict with the user's words, database), so the agent decided them per its recommendation. The user can overturn any of them.
+
+- No `externals.json`: each external source is one line naming its origin and how to check it (follows the user's "no registry").
+- Data that exists only on this machine stays local for now; `doctor` flags it as not recoverable, and an export is added. Its final home follows the project-data storage survey.
+- Codex's only hard enforcement is the pre-commit check; the doc-cleanup job never pushes on its own; the bot's Claude version is pinned at deploy, like its manifest.
+- Pitfall notes about repos the user doesn't control go into the separate project store, tagged with the repo, not into that repo (follows "where project data lives").
+- 〔Superseded: this conflicts with the user's accepted decision in "the bot is a channel, a workflow and an environment". There, humanizer is a loome skill that the bot's outbound workflow invokes as an explicit step (`/humanizer-zh <draft>`), and the bot-prompt style section was rejected ("Actually, I think we have made it wrong here…", then "Accept all three").〕 Humanizer: loome owns the style rules as a practice; the user gets an invoke-only skill; the bot prompt gets a short outbound style section.
+- The architecture Claude Doc is archived with a banner pointing to this file and the README; it is no longer maintained.
+- 〔Done, so this note is closed (2026-11-29): the prototype is in `dev/research/config_layers/`, and retention landed in `install/loome_install/retention.py`.〕
+- The bot migration-plan session starts after the storage and retention designs are settled.
+
+Still for the user: storage option B (framework-wide, after the survey), the eval budget and API key (money and credentials), auto-pushing loome main (changes the push rule), pushing the workspace (shared remote).
+
+### 用户原话
+
+> Which of them do you think are not able to be decided by yourself automatically with respect to the rules? I told you to do things automatically
+
+## 2026-11-28 (language of docs and skills)
+
+- loome docs and skills are written in English by default. Workspace docs stay as they are; the workspace will be replaced by the harness soon, and its docs will be in English then.
+- Existing Chinese docs in loome are not translated in bulk; switch them when they are next edited. 〔Agent's reading, not stated by the user.〕
+
+### 用户原话
+
+> In the harness, we shall write docs skills in English by default, but I don't think we should change the docs in the workspace. Currently, we just started in the harness ripple, which means noon and noon we will replace the workspace with the harness, and these docs would be in English at that time
+
+## 2026-11-27
+
+- Adapters are packaged per tool, with one subdirectory per port inside a package. Formats shared by several tools (such as `.agents/skills` and Claude-style hook JSON) go in `core/formats/`. Code involving two tools belongs to the side that holds the credentials or the policy, and the other side only provides data through a core contract. Adapter packages don't import each other. The generic logic of a port (access control, confirming external writes and so on) goes in core.
+- Source groups: `core/`, `profiles/`, `practices/`, `install/` (formerly called lifecycle), `adapters/`, plus `dev/`, which is not installed; there is no `tools` group.
+- Config lives in two places: config that machines read goes in `.loome/config/`, registered in the install ledger as user-owned and kept on uninstall; project docs for people stay in `project/`.
+- K's side questions go as recommended: the bot service later becomes its own repo; timesheets become a core port plus a TAPD adapter; third-party practices that are brought in are tagged with their source.
+- Standard work-item state set: draft → ready → in_progress → verifying → released → done, plus cancelled; blocked is a flag, not a state. Extra fields: `resolution` (done, won't do, duplicate, cannot reproduce and so on), `duplicate_of`, `blocked_reason`, and verifying's sub-stages (testing; tested and waiting for release). Each project names in its config which platform state counts as released; a project without a release step can skip released. Based on comparing TAPD, Linear and Jira.
+- The core includes an intake stage, which records requirements, bugs and so on raised internally or externally, before deciding whether to do them. Intake items are a separate entity, not a work item's initial state, and are stored only locally.
+  - States: new / needs_info / accepted / deferred / declined / duplicate / linked. needs_info records who it waits on and when to recheck; deferred records the recheck time.
+  - Declining and marking a duplicate are decided by a person and need a reason; they don't have to go through deferred first.
+  - duplicate can point to another intake item or an existing work item; the sources and attachments of the merged item move to the kept one.
+  - Starting work creates a work item (initially ready; draft when a requirement doc still has to be written), or links an existing one. Both sides record it: the intake item writes `work_item`, the work item writes `sources[]`.
+  - When a platform has an inbox state (such as Linear Triage), an adapter may mirror intake items there; the core model doesn't depend on it.
+
+## 2026-11-26
+
+- Remotes: both a self-hosted GitLab and GitHub; GitHub first.
+- The delivery core keeps the name `delivery-workflow` for now.
+- A specialization may only be stricter than the base, never loosen its requirements.
+- The classification registry is a separate section of the glossary; a common parent class is extracted once 2 shared instances appear.
+- The internal work-item ID format is `wi-<ulid>`. Existing requirement folders named by TAPD ID keep their names, and an alias index is added.
+- Hook event names follow Spec Kit's 6 common events (session_start, pre_tool_use, post_tool_use, user_prompt_submit, stop, session_end); each host adapter maps them to its own event names.
+- Adapters are written by hand first; generating them is considered once there are 2 or more adapters of the same kind with obvious duplication.
+- Asking directly in the session counts as the second real implementation of the human-interaction port, alongside DingTalk.
+- Evals use promptfoo first, without depending on Docker. The first batch to land is the session ledger and commit trailers.
+- The distribution repo's directory is `loome/`; once installed into a target repo, the install directory is `.loome/`.
+- The harness is developed only in this repo. Work repos that use it install and upgrade it once features are developed, and don't double as places to develop it.
+- 〔Superseded by the 2026-11-27 install scope〕 Don't create `~/.loome` for now. The harness's results and side effects go under the `.loome/` of the repo they are in, unless stated otherwise or truly necessary. Machine state (record store, ledger, run records, local repo paths) goes in `.loome/local/`.
+- Whether install results are committed depends on the repo: this repo's self-installed `.loome/` is ignored, because it is only a packaging result; in work repos the install result is committed, while `.loome/local/` is still ignored. Nothing necessary in this repo may be ignored.
+- Upgrades do no three-way merge. File ownership is judged by hash or fingerprint, and only managed files that have not been changed are rewritten; a change blocks, or the file is kept and listed. User content produced by the old flow is not touched; layout changes go through a separate migration command, which backs up first and needs a person's approval.
+- Build products are not committed.
+- The member repos of a multi-repo project can be cloned anywhere on the machine, without symlinks. The shared repo registry is committed; each repo's local path is recorded in a separate layer under `.loome/local/`, and agents find paths through the registry.
+- When migrating an existing workspace: design first, then simulate the migration, and apply it for real only when that shows no problems.
+
+## 2026-11-25
+
+- The harness is a separate repo, installed by "copying into the target repo and committing" 〔an optional way since 2026-11-27; the default is a user-level install〕. Distribution as a host plugin comes later.
+- It is named loome: dot directory `.loome/`, command line `loome`, environment variable prefix `LOOME_`. `loome` on PyPI is taken, so the package gets another name when it is published; check trademarks before going public.
+- Host directories hold only pointers; the managed `AGENTS.md` block is optional and is asked about at init and doctor.
+- Hooks target Claude Code first and other hosts second. The baseline of enforced checks is the pre-commit check and the evidence check before an MR; agent hooks only find problems earlier.
+- The core layer is a generic delivery model with three specializations below it: business software, agent harness, bot harness. Inheritance has only one level, in the form "base + profile".
+- Work items use internal IDs; platform IDs are only aliases.
+- Both single-project and multi-project modes are supported. Cross-repo work is supported by default; across projects, records can be queried together, but each work item belongs to one project.

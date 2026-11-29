@@ -10,7 +10,7 @@ The CLI route is preferred and has been run end to end. UI import is a fallback 
 2. **The user explicitly agrees to this sync and names the target** (which space, which folder). Do not guess the location or default to a space's root.
 3. **The repo Markdown is the only source of truth; the DingTalk doc is a read-only copy.** Edit the body only in the repo, then sync. Do not edit the body in DingTalk.
 4. **Feedback in DingTalk flows back to the repo.** The agent reads comments and relays them to the user. Once the user decides, change the repo source (business decisions go in the iteration record per the project's convention) and sync again. The agent does not reply to or resolve comments in DingTalk unless the user asks.
-5. Channels and forbidden actions for DingTalk follow the `reading-dingtalk-chats` skill; where this guide conflicts with it, the skill wins.
+5. Channels and forbidden actions for DingTalk follow the `reading-dingtalk-chats` skill, which loome does not ship yet (see [the adapter README](../README.md)); use it where the environment has it; where this guide conflicts with it, the skill wins. Without it, this guide's rules apply on their own: read only, nothing sent or published without the user's explicit yes.
 
 ## Sync with the CLI (preferred)
 
@@ -137,6 +137,6 @@ Confirmation is per occasion and per doc; an earlier consent does not carry over
 ## Sources
 
 - CLI commands and options: `dws doc --help` and each subcommand's `--help` (checked and run 2026-11-20).
-- UI import entry, the file dialog problem, drag-and-drop not converting to an online doc, allowed and forbidden actions: the `reading-dingtalk-chats` skill (tested 2026-10-27).
+- UI import entry, the file dialog problem, drag-and-drop not converting to an online doc, allowed and forbidden actions: the workspace's `reading-dingtalk-chats` skill (tested 2026-10-27; not shipped in loome yet).
 - The DingTalk open platform docs only describe APIs to insert or overwrite doc content as Markdown, and overwriting clears the old content: [Documentation FAQ](https://help.dingtalk.io/zh/open/development/documentation-faq.md) (checked 2026-11-16).
 - The DingTalk help center has no official notes on UI import formats, table and image handling, Mermaid, relative links or size limits (searched 2026-11-16); all are treated as unverified.

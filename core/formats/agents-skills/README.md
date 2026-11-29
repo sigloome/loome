@@ -1,5 +1,5 @@
 # agents-skills
 
-约定：宿主从 `.agents/skills/<name>/SKILL.md` 读取 skill。安装时为安装目录中的每个 skill 在 `.agents/skills/` 下建一个相对软链：用户级安装放 `~/.agents/skills/`，仓库级放 `<仓库>/.agents/skills/`。软链不记入账本，按“目标在安装目录内”识别。
+Convention: the host reads skills from `.agents/skills/<name>/SKILL.md`. At install time, each skill in the install directory gets a relative symlink under `.agents/skills/`: user-level installs put it in `~/.agents/skills/`, repo-level installs in `<repo>/.agents/skills/`. Symlinks are not recorded in the ledger; they are recognized by "the target is inside the install directory".
 
-skill 的 frontmatter `name` 必须等于目录名（软链名）：Codex 按链接名匹配，不一致时安装报错。
+A skill's frontmatter `name` must equal the directory name (the symlink name): Codex matches by link name, and the install fails on a mismatch.

@@ -15,6 +15,6 @@ loome runs the same way wherever work happens: on the user's machine, in cloud a
 loome should get things done on its own and keep human-in-the-loop time as low as possible.
 
 - Whatever the agent can handle, it handles automatically and keeps going, even when the problem is hard.
-- It comes to a human only when it meets something that needs the human's decision. The cases are listed in the workspace `AGENTS.md` "何时问用户" rule: the user asked to pause; the decision is important (including anything framework-wide) or irreversible; it conflicts with what the user said before; or it is a risky database operation.
+- It comes to a human only when it meets something that needs the human's decision. The cases are listed in [core/rules/asking-the-user.md](../core/rules/asking-the-user.md) (ported from the workspace `AGENTS.md` "何时问用户" rule): the user asked to pause; the decision is important (including anything framework-wide) or irreversible; it conflicts with what the user said before; or it is a risky database operation.
 - Anything else it decides by the recorded decisions or its own recommendation, does it, and reports what it did when that is useful.
 - A rejected permission prompt is not a request to stop: find a way that needs no approval and continue.

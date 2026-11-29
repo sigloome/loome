@@ -57,7 +57,7 @@ These queries find candidates, not the answer. When asked which decisions constr
 
 ## Questioning and domain-modeling practices
 
-When a questioning practice (such as `grilling`) or a domain-modeling practice runs during requirement work: each round's questions, recommendations and the user's decisions become `decision` records linked to the current iteration; facts a subagent checks become `verification` notes; settled terms go to the project glossary; ADRs go in the business repo they belong to, linked from the iteration's `designs`.
+When a questioning practice (such as the workspace's `grilling`, not shipped in loome yet) or a domain-modeling practice runs during requirement work: each round's questions, recommendations and the user's decisions become `decision` records linked to the current iteration; facts a subagent checks become `verification` notes; settled terms go to the project glossary; ADRs go in the business repo they belong to, linked from the iteration's `designs`.
 
 ## What doesn't go here
 
