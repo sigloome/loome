@@ -20,6 +20,7 @@ Python standard library only.
 - **IDs and aliases:**
   - An ID is the kind prefix plus a UUIDv7. Imported records instead get a UUIDv5 derived from the project and the import key, so the same import on two machines produces the same records.
   - The alias is the kind letter plus the last 8 hex characters of the ID.
+  - **The user's number comes first.** A record that has the user's own number (the first `legacy` value) is printed with `number` (`D-258`, `IN-20261128-001`, an iteration's `9.9.9`) and, when the stored value is qualified, `full_number` (`9.9.9/D-501`). They lead every record in `loome data` and `delivery` output, before `alias`. People and documents are given the `number`; the alias names only a record without one (such as one created in loome). A bare `number` taken from a qualified one is not a ref: pass `full_number`.
   - A reference may be the full ID, the alias (any case), a `legacy` value such as `9.9.9/D-501`, or a unique ID prefix of at least 6 characters.
   - An ambiguous reference fails with `ambiguous` and lists the candidates.
 - **Data:** a JSON object with a required `title`.
@@ -32,7 +33,7 @@ Python standard library only.
   - They are stored as add and remove events, and a link is present unless a remove event names it.
   - `dst` may also be an external reference (a URL or `repo:…`).
   - A record that is the target of a present `supersedes` link drops out of queries unless `--include-superseded` is given; with it, the record carries `superseded_by`.
-  - A record that is the target of a `revises` link stays in queries and carries `revised_by`: the revising records' aliases and `legacy` numbers (just the `id` when the reviser isn't in this store). Its old text holds only where the revisers leave it standing.
+  - A record that is the target of a `revises` link stays in queries and carries `revised_by`: the revising records' numbers (in the full form also their aliases and `legacy` values) (just the `id` when the reviser isn't in this store). Its old text holds only where the revisers leave it standing.
 - **Private kinds** (`intake`, `note`) stay on the machine. Export and merge leave them out, and their links too, unless `--include-private` is given.
 
 ## CLI
@@ -48,7 +49,7 @@ The database is `<state root>/data/loome.db`, using the state root of the instal
 | `init` | create the store (an existing one is left as it is) |
 | `add <kind> --title … [--status/--project/--parent] [--data JSON\|-\|@file] [--set k=v] [--op-id ID] [--dry-run]` | add a record. Repeating the same `--op-id` returns the first result |
 | `update <ref> [--expect-rev N] [fields…] [--replace]` | write a new version. A stale `--expect-rev` fails with exit 3 |
-| `get <ref> [<ref> …] [--brief] [--clip N] [--fields a,b]` | one record with its links; several refs give a list, and a ref that matches nothing becomes an error entry plus a warning. `--brief` keeps `alias`, `rev`, `legacy`, `status`, `date`, `title`, `text` (the decision, else the next text field), `revised_by`, `superseded_by` and `conflicts`; `--clip N` implies it and cuts `title` and `text` (default 100, `0` keeps them whole) |
+| `get <ref> [<ref> …] [--brief] [--clip N] [--fields a,b]` | one record with its links; several refs give a list, and a ref that matches nothing becomes an error entry plus a warning. `--brief` keeps `number` and `full_number` (`alias` only for a record without a number), `rev`, `status`, `date`, `title`, `text` (the decision, else the next text field), `revised_by`, `superseded_by` and `conflicts`; `--clip N` implies it and cuts `title` and `text` (default 100, `0` keeps them whole) |
 | `q [--kind] [--project] [--status] [--linked REF [--rel R]] [--path repo:path] [--repo NAME] [--text T] [--include-superseded] [--limit N] [--offset N] [--brief] [--clip N] [--fields]` | query records; `--brief` and `--clip` work as for `get`, and a limited result warns how many matched. `--repo` matches records that list the repo in `repos` or have a scope in it. `--text` searches `title`, `body`, `summary` and a decision's `question`, `recommendation`, `decision` and `user_words` |
 | `history <ref>` | every version of a record |
 | `link` / `unlink <src> <rel> <dst>` | add or remove a link |

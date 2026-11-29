@@ -16,6 +16,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.append(str(HERE.parent / "store"))
 
 import config as cfg  # noqa: E402
 import data as data_mod  # noqa: E402
@@ -24,6 +25,7 @@ import gates  # noqa: E402
 import intake  # noqa: E402
 import pure  # noqa: E402
 import testing  # noqa: E402
+from model import lead  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
 
@@ -35,7 +37,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def emit(obj) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False, sort_keys=True) + "\n")
+    sys.stdout.write(json.dumps(lead(obj), ensure_ascii=False) + "\n")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -228,7 +230,8 @@ def advance(conf, db, a):
                "phase_history": list(d.get("phase_history", [])) + [entry]}
     out = db.update(store["id"], changes, expect_rev=store["rev"])
     rec = out["record"]
-    return {"id": rec["id"], "alias": rec["alias"], "phase": a.phase, "status": status,
+    return {**data_mod.numbers(rec), "id": rec["id"], "alias": rec["alias"], "phase": a.phase,
+            "status": status,
             "verifying_stage": stage, "check": message}
 
 
@@ -296,7 +299,8 @@ def run(a):
         if it["kind"] != "iteration":
             raise intake.IntakeError(f"{a.iteration} is a {it['kind']}, not an iteration", "usage")
         tasks = [t for t in db.q(kind="task") if t["data"].get("parent") == it["id"]]
-        return {"iteration": {"id": it["id"], "alias": it["alias"], "title": it["data"].get("title")},
+        return {"iteration": {**data_mod.numbers(it), "id": it["id"], "alias": it["alias"],
+                              "title": it["data"].get("title")},
                 "tasks": tasks}, warnings
     if a.cmd == "decisions":
         return decision_check.check(db, a.iteration, a.path), warnings

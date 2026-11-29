@@ -13,7 +13,7 @@ Manages work items and their external records. The provider comes from the proje
 
 ## Records
 
-- A requirement is an `iteration` record (requirement and iteration are one level); its tasks are `task` records with `parent` set to it. Look one up by its platform ID or short name: `delivery.py data get <id>` (legacy IDs resolve) or `delivery.py data q --kind iteration --brief --text …`. List its tasks with `delivery.py tasks <iteration>` before adding any.
+- A requirement is an `iteration` record (requirement and iteration are one level); its tasks are `task` records with `parent` set to it. Look one up by its platform ID or short name: `delivery.py data get <id>` (the user's own numbers resolve; report records by `number` when present, not by alias) or `delivery.py data q --kind iteration --brief --text …`. List its tasks with `delivery.py tasks <iteration>` before adding any.
 - Mirror platform objects on the records: `external_refs` (provider, workspace, entity type, ID, as the adapter defines).
 - Break down a requirement into tasks once: `delivery.py data add task --parent <iteration id> --title … --status ready --data '{"acceptance": …, "repos": […], "external_refs": […]}'`. `--parent` takes the iteration's full ID (`it-…`, from `get`), not its alias. Reuse existing tasks; add only what is missing.
 - Update with `delivery.py data update <ref> --expect-rev <rev>`; on exit 3 read again and redo.

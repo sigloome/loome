@@ -118,7 +118,8 @@ def select_fields(obj, fields):
     keys = [f.strip() for f in fields.split(",") if f.strip()]
     def pick(item):
         flat = {**item.get("data", {}), **{k: v for k, v in item.items() if k != "data"}}
-        return {k: flat.get(k) for k in keys}
+        named = {k: flat[k] for k in ("number", "full_number") if k in flat}
+        return {**named, **{k: flat.get(k) for k in keys}}
     return [pick(x) for x in obj] if isinstance(obj, list) else pick(obj)
 
 
@@ -137,7 +138,7 @@ def output_args(p) -> None:
     g = p.add_mutually_exclusive_group()
     g.add_argument("--fields", help="comma-separated keys to keep")
     g.add_argument("--brief", action="store_true",
-                   help="compact records: alias, legacy, status, date, title, text, revised_by")
+                   help="compact records: number (the alias if it has none), status, date, title, text, revised_by")
     p.add_argument("--clip", type=non_negative, metavar="N",
                    help=f"brief form with title and text cut to N characters "
                         f"(default {BRIEF_CLIP}; 0: whole)")
@@ -348,7 +349,8 @@ def write_report(db, report: dict, target: Path, source: str, mode: str) -> Path
     for c in ops.conflict_details(db):
         if c["id"] not in report["conflicts"]:
             continue
-        conflicts.append({"id": c["id"], "alias": c["alias"],
+        conflicts.append({**{k: c[k] for k in ("number", "full_number") if k in c},
+                          "id": c["id"], "alias": c["alias"],
                           "ours": {k: c["ours"][k] for k in ("rev", "hash", "device", "at", "data")},
                           "theirs": {k: c["theirs"][k] for k in ("rev", "hash", "device", "at", "data")}})
     body = {"schema": 1, "at": model.now(), "mode": mode, "target": str(target), "source": source,
@@ -458,7 +460,7 @@ def run(args, adapter) -> tuple[object, list[str], int]:
 
 
 def emit(obj) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False, sort_keys=True) + "\n")
+    sys.stdout.write(json.dumps(model.lead(obj), ensure_ascii=False) + "\n")
 
 
 def main(argv: list[str] | None = None) -> int:

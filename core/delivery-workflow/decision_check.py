@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import re
 
+from data import label, numbers
+
 
 class DecisionCheckError(ValueError):
     def __init__(self, message: str, code: str = "invalid"):
@@ -30,7 +32,8 @@ def _norm(text) -> str:
 
 def _short(rec: dict) -> dict:
     data = rec.get("data", {})
-    out = {"alias": rec["alias"], "title": data.get("title"), "status": data.get("status")}
+    out = {**numbers(rec), "alias": rec["alias"], "title": data.get("title"),
+           "status": data.get("status")}
     for key in ("legacy", "decision", "scopes"):
         if data.get(key):
             out[key] = data[key]
@@ -61,16 +64,16 @@ def check(db, iteration: str, paths: list[str] | None = None) -> dict:
     for ident, rec in found.items():
         status = rec["data"].get("status")
         if rec.get("superseded_by"):
-            findings.append({"kind": "superseded", "decision": rec["alias"],
+            findings.append({"kind": "superseded", "decision": label(rec),
                              "by": rec["superseded_by"],
                              "action": "the iteration follows a replaced decision: apply the replacement "
                                        "and relink, or say why the old one still holds"})
             continue
         if rec.get("revised_by"):
-            findings.append({"kind": "revised", "decision": rec["alias"], "by": rec["revised_by"],
+            findings.append({"kind": "revised", "decision": label(rec), "by": rec["revised_by"],
                              "action": "read each reviser; the old text holds only where they leave it"})
         if status != "decided":
-            findings.append({"kind": "not_decided", "decision": rec["alias"], "status": status,
+            findings.append({"kind": "not_decided", "decision": label(rec), "status": status,
                              "action": "a proposed decision needs the user's answer; a rejected one "
                                        "must not be followed"})
             continue
@@ -87,20 +90,20 @@ def check(db, iteration: str, paths: list[str] | None = None) -> dict:
         recs = [r for r in recs if _norm(r["data"].get("decision"))]
         answers = {_norm(r["data"].get("decision")) for r in recs}
         if len(answers) > 1:
-            conflicts.append({"kind": "same_question", "decisions": [r["alias"] for r in recs],
+            conflicts.append({"kind": "same_question", "decisions": [label(r) for r in recs],
                               "question": recs[0]["data"].get("question")})
     ids = {r["id"] for r in in_force}
-    alias = {r["id"]: r["alias"] for r in in_force}
+    names = {r["id"]: label(r) for r in in_force}
     seen = set()
     for rec in in_force:
         for link in db.get(rec["id"])["links"]["out"]:
             pair = frozenset((rec["id"], link["dst"]))
             if link["rel"] == "conflicts_with" and link["dst"] in ids and pair not in seen:
                 seen.add(pair)
-                conflicts.append({"kind": "linked", "decisions": [rec["alias"], alias[link["dst"]]]})
+                conflicts.append({"kind": "linked", "decisions": [label(rec), names[link["dst"]]]})
 
     return {
-        "iteration": {"alias": it["alias"], "title": it["data"].get("title")},
+        "iteration": {**numbers(it), "alias": it["alias"], "title": it["data"].get("title")},
         "decisions": [{**_short(r), "via": via[r["id"]]} for r in found.values()],
         "findings": findings,
         "conflicts": conflicts,

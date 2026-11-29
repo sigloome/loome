@@ -6,6 +6,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-29 [output names records by the user's number](decisions/permissions-and-prompts.md#2026-11-29-output-names-records-by-the-users-number)
 - 2026-11-29 [docs pass after the conformance review](decisions/conformance.md#2026-11-29-docs-pass-after-the-conformance-review)
 - 2026-11-29 [fewer prompts on loome's own files, second round](decisions/permissions-and-prompts.md#2026-11-29-fewer-prompts-on-loomes-own-files-second-round)
 - 2026-11-29 [Codex: the local profile is the default](decisions/codex-and-hosts.md#2026-11-29-codex-the-local-profile-is-the-default)

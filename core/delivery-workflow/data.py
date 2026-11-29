@@ -15,6 +15,16 @@ HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
 
 
+def numbers(rec: dict) -> dict:
+    """The user's own number of a record view (see core/store), to pass on in outputs."""
+    return {k: rec[k] for k in ("number", "full_number") if k in rec}
+
+
+def label(rec: dict) -> str:
+    """How to name a record in one string: the user's number, else the alias."""
+    return rec.get("full_number") or rec.get("number") or rec["alias"]
+
+
 class DataError(Exception):
     def __init__(self, code: str, message: str, exit_code: int, extra: dict | None = None):
         super().__init__(message)

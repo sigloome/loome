@@ -306,6 +306,12 @@ class IntakeTests(DeliveryTestCase):
                       "--by", "alice")
         self.assertEqual(out["status"], "deferred")
         item = self.ok("intake", "show", "IN-20261127-002")
+        # Every output names an imported item by the user's number, ahead of the alias.
+        self.assertEqual(list(item)[:2], ["number", "alias"])
+        self.assertEqual(item["number"], "IN-20261127-002")
+        self.assertEqual((list(out)[0], out["number"]), ("number", "IN-20261127-002"))
+        listed = self.ok("intake", "list", "--status", "deferred")
+        self.assertEqual([list(i)[0] for i in listed], ["number"])
         self.assertNotIn("state", item)
         self.assertNotIn("intake_history", item)
         self.assertEqual([h["state"] for h in item["history"]], ["new", "deferred"])
@@ -534,6 +540,21 @@ class DecisionRecheckTests(DeliveryTestCase):
         self.assertIn("recorded decisions", (review / "review-process.md").read_text(encoding="utf-8"))
         stages = (REPO / "core" / "delivery-workflow" / "docs" / "stages.md").read_text(encoding="utf-8")
         self.assertIn("delivery.py decisions", stages)
+
+
+class UserNumberTests(DeliveryTestCase):
+    def test_iterations_tasks_and_the_decision_recheck_use_the_users_numbers(self):
+        self.ok("data", "init")
+        it = self.ok("data", "add", "iteration", "--title", "req", "--set", 'legacy=["9.9.9","9.9.9-name"]')["record"]
+        self.ok("data", "add", "task", "--title", "t", "--parent", it["id"], "--set", 'legacy=["9.9.9/T-01"]')
+        dec = self.ok("data", "add", "decision", "--title", "d", "--set", 'legacy=["9.9.9/D-7"]')["record"]
+        self.ok("data", "link", dec["id"], "applies_to", it["id"])
+        out = self.ok("tasks", "9.9.9")
+        self.assertEqual((list(out["iteration"])[0], out["iteration"]["number"]), ("number", "9.9.9"))
+        self.assertEqual(list(out["tasks"][0])[:3], ["number", "full_number", "alias"])
+        check = self.ok("decisions", "9.9.9")
+        self.assertEqual(list(check["decisions"][0])[:3], ["number", "full_number", "alias"])
+        self.assertEqual([f["decision"] for f in check["findings"]], ["9.9.9/D-7"])  # still proposed
 
 
 class PureAndConfigTests(DeliveryTestCase):

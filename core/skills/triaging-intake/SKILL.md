@@ -14,7 +14,7 @@ The step before development: collect requests, decide by rule or by a person, an
 ## Prepare
 
 1. Run `delivery.py config`. It shows the project config (`.loome/config/project.json`) and its `paths`: the intake rules file, the intake guide, the requirements workdir, and the data CLI in use. Read the intake guide: which channels to read and how, and how to fill `received_at` and `due` for each. With no config, ask the user where the project config is or create it with them; the workdir must be git-ignored.
-2. All reads and writes go through `delivery.py intake`. Never edit intake records by hand or through `loome data` directly.
+2. Name each item and work item by its `number` (for example `IN-20261128-001`) when the output has one, not by its alias; this includes the lists you report and any record you write. All reads and writes go through `delivery.py intake`. Never edit intake records by hand or through `loome data` directly.
 3. For a channel provided by an adapter, read its guide: `<loome>/adapters/<tool>/intake/README.md` (for example the task platform or the chat tool the project uses).
 
 ## Collect

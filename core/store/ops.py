@@ -12,7 +12,7 @@ import json
 import uuid
 
 from model import (KINDS, PRIVATE_KINDS, ModelError, alias_of, canonical, is_private,
-                   kind_of, make_version, new_id, now, uuid7, validate, validate_rel)
+                   kind_of, make_version, new_id, now, user_number, uuid7, validate, validate_rel)
 
 EXPORT_SCHEMA = 1
 
@@ -49,7 +49,8 @@ def head_data(db, rec: dict) -> dict:
 
 def view(db, rec: dict) -> dict:
     v = head_version(db, rec)
-    return {"id": rec["id"], "kind": rec["kind"], "alias": rec["alias"], "rev": v["rev"],
+    return {**user_number(v["data"].get("legacy")),
+            "id": rec["id"], "kind": rec["kind"], "alias": rec["alias"], "rev": v["rev"],
             "head": v["hash"], "updated_at": v["at"], "data": v["data"],
             "conflicts": [c["theirs"] for c in db.conflicts(rec["id"])]}
 
@@ -271,7 +272,8 @@ BRIEF_TEXT_FIELDS = ("decision", "status_text", "summary", "question", "body", "
 def brief(item: dict, clip: int) -> dict:
     """A record cut down to what a lookup reads, so the output needs no post-processing.
 
-    `clip` limits `title` and `text` to that many characters (0 keeps them whole);
+    It is named by the user's number; the alias appears only for a record without one,
+    so a reader cannot report the alias in the number's place. `clip` limits `title` and `text` to that many characters (0 keeps them whole);
     empty keys are left out.
     """
     data = item.get("data", {})
@@ -283,14 +285,20 @@ def brief(item: dict, clip: int) -> dict:
         text = " ".join(text.split())
         return text if len(text) <= clip else text[:clip] + "…"
 
-    out = {"alias": item["alias"], "rev": item["rev"],
-           "legacy": data.get("legacy"), "status": data.get("status"),
+    out = {**_brief_name(item), "rev": item["rev"], "status": data.get("status"),
            "date": data.get("date") or data.get("decided_at"),
            "title": cut(data.get("title") or ""),
            "text": next((cut(data[k]) for k in BRIEF_TEXT_FIELDS if data.get(k)), ""),
-           "revised_by": item.get("revised_by"), "superseded_by": item.get("superseded_by"),
+           "revised_by": [_brief_name(r) for r in item.get("revised_by", [])],
+           "superseded_by": [_brief_name(r) for r in item.get("superseded_by", [])],
            "conflicts": item.get("conflicts")}
     return {k: v for k, v in out.items() if v not in (None, "", [])}
+
+
+def _brief_name(item: dict) -> dict:
+    """The user's number (with `full_number`), else the alias, else the full ID."""
+    named = {k: item[k] for k in ("number", "full_number") if k in item}
+    return named or ({"alias": item["alias"]} if "alias" in item else {"id": item["id"]})
 
 
 def view_marked(db, ident: str) -> dict:
@@ -305,7 +313,8 @@ def _ref(db, ident: str) -> dict:
     rec = db.get_record(ident)
     if not rec:
         return {"id": ident}
-    return {"alias": rec["alias"], "legacy": head_data(db, rec).get("legacy", [])}
+    legacy = head_data(db, rec).get("legacy", [])
+    return {**user_number(legacy), "alias": rec["alias"], "legacy": legacy}
 
 
 def _in_repo(data: dict, repo: str) -> bool:
@@ -462,7 +471,8 @@ def conflict_details(db) -> list[dict]:
     out = []
     for c in db.conflicts():
         rec = db.get_record(c["id"])
-        out.append({"id": c["id"], "alias": rec["alias"], "ours": head_version(db, rec),
+        out.append({**user_number(head_data(db, rec).get("legacy")),
+                    "id": c["id"], "alias": rec["alias"], "ours": head_version(db, rec),
                     "theirs": db.get_version(c["theirs"]), "detected_at": c["detected_at"]})
     return out
 

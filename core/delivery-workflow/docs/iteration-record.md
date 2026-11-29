@@ -17,7 +17,7 @@ How to keep a long-lived, traceable record of an iteration (one requirement, or 
 | agent-drafted designs | registered in `sources_of_truth` like a final design (`state: agent draft`) and used as the comparison baseline for UI checks. Where a draft conflicts with an earlier decision, add a row to the improvement-proposal table of the design's UI chapter ([tech-design-doc.md](tech-design-doc.md)); it doesn't block development, and the user decides after the work whether to change the draft or the code |
 | per-requirement working files (`gate-evidence.json`, drafts) | the folder named by the iteration's `workdir` |
 
-Imported iterations keep their old folder name and decision numbers in `legacy`, so `delivery.py data get <iteration>/D-<number>` still resolves.
+Imported iterations keep their old folder name and decision numbers in `legacy`, so `delivery.py data get <iteration>/D-<number>` still resolves. Output shows them as `number` and `full_number`: cite a decision by its `number` (`D-<n>`), never by loome's alias when it has one.
 
 ## Decisions
 
@@ -42,7 +42,7 @@ python3 -B <loome>/core/delivery-workflow/delivery.py data update <decision> --e
   --data '{"decision": "…", "decided_by": "<username>", "decided_at": "2026-11-28", "user_words": "…"}'
 ```
 
-To find what constrains a change: `q --kind decision --linked <iteration>`, `q --kind decision --path <repo>:<path>`, `q --kind decision --repo <repo>`, or `q --kind decision --text <word>` (it searches the title, body, question, recommendation, decision and user_words). Superseded decisions drop out unless `--include-superseded`. Shape the output with the command's own flags, never a pipe, script or loop: `--brief` (alias, legacy, status, date, title, text and who revised it; `--clip N` sets the length, `0` keeps text whole), `--limit N` with `--offset N`, and `get <ref> <ref> …` for several records at once. When recording several decisions or links, run one command for each. A result with `revised_by` still matches but was narrowed later: read each reviser and keep only the part of the old decision it leaves standing.
+To find what constrains a change: `q --kind decision --linked <iteration>`, `q --kind decision --path <repo>:<path>`, `q --kind decision --repo <repo>`, or `q --kind decision --text <word>` (it searches the title, body, question, recommendation, decision and user_words). Superseded decisions drop out unless `--include-superseded`. Shape the output with the command's own flags, never a pipe, script or loop: `--brief` (number and full_number, or the alias for a record without a number; status, date, title, text and who revised it; `--clip N` sets the length, `0` keeps text whole), `--limit N` with `--offset N`, and `get <ref> <ref> …` for several records at once. When recording several decisions or links, run one command for each. A result with `revised_by` still matches but was narrowed later: read each reviser and keep only the part of the old decision it leaves standing.
 
 These queries find candidates, not the answer. When asked which decisions constrain a change, report only the ones still in force that the change has to obey: each one would make the proposed approach wrong or change how it is built. Leave out decisions that are merely on the same topic, explain the background, or constrain neighbouring work. Name each reported decision's effect in one line; if you mention a replaced or background decision for context, say so and keep it off the final list. The same applies when the record is still Markdown: follow "被 D-x 取代", "取代 D-x" and "修订 D-x" in the status column before reporting a row.
 
@@ -51,7 +51,7 @@ These queries find candidates, not the answer. When asked which decisions constr
 1. **Never rewrite a decision's content.** A changed decision is a new record that `supersedes` the old one. Status moves (proposed → decided) are updates; the store keeps every version.
 2. **Each decision has a date and one decider.**
 3. **Keep open and decided apart.** The agent's recommendation is not a decision. Mark it `decided` only after the person answers, and keep their words.
-4. **IDs are never reused.** loome IDs are UUIDs with short aliases (`D-1a2b3c4d`); old `D-` and `Q-` numbers stay in `legacy`.
+4. **IDs are never reused.** loome IDs are UUIDs with short aliases (`D-1a2b3c4d`); old `D-` and `Q-` numbers stay in `legacy` and stay the names people use (`number` in output).
 5. **Only conclusions and where the evidence is.** Survey text, meeting or chat transcripts don't go in.
 6. Record questions, recommendations and the user's decisions when they happen during requirement work, not at the end of the iteration.
 

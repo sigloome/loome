@@ -2,6 +2,14 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-29 (output names records by the user's number)
+
+The A/B benchmark on 6636128 (workspace eval session, `ab-final-20261129-6636128.md`) failed task success on one regression: the new `--brief` output printed loome's `alias` first, so agents reported `D-ac888b0b` for `D-258` (7 of 15 decision lookups) and `IN-8ee7284f` for `IN-20261128-001` (intake, 0 of 5). The skill-system session asked for the user's number to lead every query output; the details were decided by the agent.
+
+- Every record in `loome data` and `delivery` output leads with `number`, and `full_number` when the stored value is qualified. They come from the first `legacy` value; stored data is unchanged.
+- `--brief` leaves out the alias of a numbered record. Full output keeps `alias` after the number, because scripts read it.
+- Numbering records created in loome is not part of this: they have no user number and are named by alias.
+
 ## 2026-11-29 (fewer prompts on loome's own files, second round)
 
 The A/B benchmark on 35db613 (workspace eval session, `loome-ab/k5-20261129c`) counted 79 prompts on loome's own files in 120 Claude trials. The skill-system session asked for the remaining compound commands to be removed; the details were decided by the agent. These runs predate `loome status` and the router wording of the first round, so part of what they show was already addressed.

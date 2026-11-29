@@ -38,6 +38,34 @@ DEFAULT_STATE = {"iteration": "draft", "task": "draft", "decision": "proposed"}
 REL_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 
 
+# Keys that name a record, printed before every other key and in this order.
+LEAD_KEYS = ("number", "full_number", "alias")
+
+
+def user_number(legacy) -> dict:
+    """The user's own number for a record, from its `legacy` values (empty when it has none).
+
+    `number` is what people call it (`D-258`, `IN-20261128-001`); `full_number` is there
+    when the stored value is qualified (`1.1.2/D-258`), which is what resolves as a ref.
+    """
+    first = next((x for x in legacy or [] if isinstance(x, str) and x), None)
+    if first is None:
+        return {}
+    short = first.rsplit("/", 1)[-1] or first
+    return {"number": short, **({"full_number": first} if short != first else {})}
+
+
+def lead(value):
+    """`value` with every object's keys in print order: the names first (LEAD_KEYS), then
+    the rest sorted. Readers take the first ID they see, so the user's number comes first."""
+    if isinstance(value, dict):
+        rank = {k: i for i, k in enumerate(LEAD_KEYS)}
+        return {k: lead(value[k]) for k in sorted(value, key=lambda k: (rank.get(k, len(rank)), k))}
+    if isinstance(value, list):
+        return [lead(v) for v in value]
+    return value
+
+
 class ModelError(Exception):
     def __init__(self, code: str, message: str, **extra):
         super().__init__(message)

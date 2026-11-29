@@ -15,7 +15,7 @@ import random
 import time
 from pathlib import Path
 
-from data import Data, DataError
+from data import Data, DataError, label, numbers
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
@@ -189,6 +189,7 @@ def normalize(rec: dict) -> tuple[dict, int]:
     item.setdefault("repos", [])
     item.setdefault("links", [])
     item["_id"], item["_alias"] = rec["id"], rec["alias"]
+    item["_numbers"] = numbers(rec)
     return item, rec["rev"]
 
 
@@ -208,8 +209,13 @@ def stored(item: dict) -> dict:
     return {k: v for k, v in item.items() if not k.startswith("_")}
 
 
+def ident(item: dict) -> dict:
+    """The keys that name an item in an output: the user's number first, when it has one."""
+    return {**item.get("_numbers", {}), "id": item["_id"], "alias": item["_alias"]}
+
+
 def brief(item: dict) -> dict:
-    out = {"id": item["_id"], "alias": item["_alias"], "status": item["status"]}
+    out = {**ident(item), "status": item["status"]}
     for key in ("priority", "auto_start", "source", "ref", "kind", "title", "requester", "assignee",
                 "received_at", "due", "revisit_at", "waiting_on", "work_items", "rule_match"):
         if item.get(key) not in (None, [], ""):
@@ -301,16 +307,17 @@ class Intake:
         rec = out["record"]
         if out.get("replayed"):
             return self._seen(rec["id"], a.summary)
-        return {"id": rec["id"], "alias": rec["alias"], "status": rec["data"]["status"], "rule": matched,
+        return {**numbers(rec), "id": rec["id"], "alias": rec["alias"],
+                "status": rec["data"]["status"], "rule": matched,
                 **({"rule_match": rec["data"]["rule_match"]} if rec["data"].get("rule_match") else {})}
 
-    def _seen(self, ident: str, note: str | None) -> dict:
+    def _seen(self, item_id: str, note: str | None) -> dict:
         def fn(item):
             ts = now()
             item.setdefault("seen", []).append({"at": ts, **({"note": note} if note else {})})
             item["updated_at"] = ts
-            return {"id": item["_id"], "alias": item["_alias"], "status": item["status"], "duplicate_ref": True}
-        return self.mutate(ident, fn)
+            return {**ident(item), "status": item["status"], "duplicate_ref": True}
+        return self.mutate(item_id, fn)
 
     def list(self, statuses, assignees) -> list[dict]:
         states = statuses or list(OPEN_STATES)
@@ -319,7 +326,7 @@ class Intake:
 
     def show(self, ref: str) -> dict:
         item, rev = self.load(ref)
-        return {**stored(item), "id": item["_id"], "alias": item["_alias"], "rev": rev}
+        return {**stored(item), **ident(item), "rev": rev}
 
     def decide(self, a) -> dict:
         if a.decision == "accept" and not a.priority:
@@ -362,7 +369,7 @@ class Intake:
                 fields["auto_start"] = bool(a.auto_start) or keep
                 item.pop("rule_match", None)
             transition(item, DECISIONS[a.decision], a.by, **fields)
-            return {"id": item["_id"], "alias": item["_alias"], "status": item["status"]}
+            return {**ident(item), "status": item["status"]}
 
         out = self.mutate(a.id, fn)
         if target:
@@ -408,7 +415,7 @@ class Intake:
                 item["summary"] = f"{item.get('summary') or ''}\n\nAdded ({stamp}, {ref}): {a.note}".lstrip("\n")
                 changed.append("summary")
             if not changed:
-                return {"id": item["_id"], "alias": item["_alias"], "status": item["status"], "edited": [],
+                return {**ident(item), "status": item["status"], "edited": [],
                         "_unchanged": True}
             ts = now()
             item["updated_at"] = ts
@@ -421,7 +428,7 @@ class Intake:
                 for key in ("revisit_at", "decided_at", "duplicate_of", "waiting_on", "rule_match"):
                     item.pop(key, None)
             item["history"].append(entry)
-            return {"id": item["_id"], "alias": item["_alias"], "status": item["status"], "edited": changed}
+            return {**ident(item), "status": item["status"], "edited": changed}
 
         out = self.mutate(a.id, fn)
         out.pop("_unchanged", None)
@@ -446,7 +453,7 @@ class Intake:
                     transition(item, "accepted", f"rule:{pending['rule']}", priority=pending["priority"],
                                auto_start=pending["auto_start"], reason=f"matched rule {pending['rule']}")
                     rule = pending["rule"]
-            return {"id": item["_id"], "alias": item["_alias"], "status": item["status"], "rule": rule}
+            return {**ident(item), "status": item["status"], "rule": rule}
         return self.mutate(a.id, fn)
 
     def start(self, a, workdir_root: Path | None, root: Path | None = None) -> dict:
@@ -515,11 +522,11 @@ class Intake:
                 return {"_unchanged": True}
             if it["id"] not in cur["work_items"]:
                 cur["work_items"].append(it["id"])
-            transition(cur, "linked", a.by, reason=f"led to {it['alias']}")
+            transition(cur, "linked", a.by, reason=f"led to {label(it)}")
             return {}
         self.mutate(item["_id"], fn)
-        return {"id": item["_id"], "alias": item["_alias"], "status": "linked",
-                "iteration": {"id": it["id"], "alias": it["alias"],
+        return {**ident(item), "status": "linked",
+                "iteration": {**numbers(it), "id": it["id"], "alias": it["alias"],
                               "workdir": str(workdir) if a.key and workdir else it["data"].get("workdir")}}
 
     def apply_all(self) -> list[dict]:
@@ -535,7 +542,7 @@ class Intake:
                 rid = apply_rules(cur, self.rules)
                 if json.dumps(stored(cur), sort_keys=True, ensure_ascii=False) == before:
                     return {"_unchanged": True}
-                return {"id": cur["_id"], "alias": cur["_alias"], "rule": rid, "priority": cur.get("priority"),
+                return {**ident(cur), "rule": rid, "priority": cur.get("priority"),
                         "status": cur["status"]}
             out = self.mutate(item["_id"], fn)
             if out and out.get("rule"):

@@ -404,7 +404,8 @@ def status(conf, db, ref: str, repo: str | None = None, root: Path | None = None
     runs = sorted((r for r in db.q(kind="testrun")
                    if {v.upper() for v in r["data"].get("verifies", [])} & set(tokens)),
                   key=lambda r: r["id"])
-    out = {"item": {"id": rec["id"], "alias": rec["alias"], "kind": rec["kind"], "title": d.get("title"),
+    named = {k: rec[k] for k in ("number", "full_number") if k in rec}
+    out = {"item": {**named, "id": rec["id"], "alias": rec["alias"], "kind": rec["kind"], "title": d.get("title"),
                     "work_type": d.get("work_type")},
            "aliases": sorted(r["alias"] for r in tokens.values()), "runs": [summary(r) for r in runs], "missing": []}
     # Criteria are numbered by position; a {"id": "ACn"} entry names its own number.
