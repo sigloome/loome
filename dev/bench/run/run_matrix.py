@@ -264,8 +264,14 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
         setup = task_dir / "setup.sh"
         sp = subprocess.run(["sh", str(setup)], cwd=env["cwd"], env=senv, capture_output=True, text=True) \
             if setup.exists() else None
+        # Same for both arms: after setup.sh, the arm re-derives what it keeps outside the checkout
+        # (arm B re-imports the intake queue into its store; arm A has nothing to re-derive).
+        pp = subprocess.run(b + ["--post-setup"], capture_output=True, text=True) \
+            if sp is None or sp.returncode == 0 else None
         if sp is not None and sp.returncode != 0:
             trial["error"] = f"setup.sh failed ({sp.returncode}): {sp.stderr.strip()[-500:]}"
+        elif pp.returncode != 0:
+            trial["error"] = f"post-setup failed ({pp.returncode}): {pp.stderr.strip()[-500:]}"
         else:
             answers = convert_answers(task_dir, trial_dir / "answers.json")
             repos = [r["id"] for r in task.get("repos", [])]

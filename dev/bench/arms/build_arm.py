@@ -564,6 +564,9 @@ def main(argv=None):
                          "out (default: link when the file exists)")
     ap.add_argument("--codex-auth-file", default=str(DEFAULT_CODEX_AUTH),
                     help="Codex auth.json to link (presence only; the file is never read)")
+    ap.add_argument("--post-setup", action="store_true",
+                    help="run the arm's [[post_setup]] steps in an arm already built at --out, after the "
+                         "task's setup.sh (see SPEC.md \"Arm builder\")")
     a = ap.parse_args(argv)
     try:
         task = tomllib.loads((Path(a.task) / "task.toml").read_text())
@@ -571,6 +574,20 @@ def main(argv=None):
         print(f"cannot read task.toml: {e}", file=sys.stderr)
         return 2
     ctx = Ctx(a, task)
+    if a.post_setup:
+        # The task's setup.sh runs after the build (it may add fixture files the arm derives
+        # state from, such as intake queue items). Each arm lists here what it re-derives.
+        try:
+            ctx.cfg = tomllib.loads((HERE / f"{a.arm}.toml").read_text())
+            if not (ctx.out / "env.json").exists():
+                raise BuildError(f"no built arm at {ctx.out}", 2)
+            with open(ctx.out / "build.log", "a") as log:
+                log.write("== post-setup\n")
+                run_steps(ctx, ctx.cfg.get("post_setup", []), log)
+        except BuildError as e:
+            print(str(e), file=sys.stderr)
+            return e.code
+        return 0
     try:
         ctx.cfg = tomllib.loads((HERE / f"{a.arm}.toml").read_text())
         setup_dirs(ctx)

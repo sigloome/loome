@@ -61,6 +61,15 @@ run = ["python3", "{loome_src}/install/loome.py", "restore", "--env", "local", "
        "--stub-connectors", "{stub_fixtures}"]
 requires = "loome restore"
 
+[[post_setup]]
+# Runs after the task's setup.sh (run_matrix.py). Some setups add intake queue items to
+# local/intake/items/; arm A's harness reads that folder directly, arm B reads its store, so
+# the store is re-imported (idempotent: only new or changed records are written).
+name = "loome data import (after task setup)"
+run = ["python3", "{home}/.loome/core/store/loome_data.py", "import", "--from", "iteration-record",
+       "--root", "{root}/workspace", "--project", "workspace"]
+requires = "loome data import"
+
 [[steps]]
 # Stores the digest of the resolved install (same inputs give the same digest in any fake HOME).
 name = "loome fingerprint"
