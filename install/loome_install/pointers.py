@@ -1439,16 +1439,21 @@ def unremovable(scope: Scope, rec: dict) -> str | None:
 def toml_result_problems(scope: Scope, removes: list[dict], writes: list[dict]) -> list:
     """Simulate every TOML change per file and check the result still parses."""
     out = []
-    files = sorted({r["file"] for r in removes + writes if r["kind"] == "toml-table"})
+    kinds = ("toml-table", "toml-key")
+    files = sorted({r["file"] for r in removes + writes if r["kind"] in kinds})
     for file in files:
         try:
             text = _read_text(scope.host / file)
             for r in removes:
                 if r["kind"] == "toml-table" and r["file"] == file:
                     text = toml_remove_table(text, r["path"])
+                elif r["kind"] == "toml-key" and r["file"] == file:
+                    text = toml_remove_key(text, r["path"])
             for r in writes:
                 if r["kind"] == "toml-table" and r["file"] == file:
                     text = toml_append_table(text, r["path"], r["value"])
+                elif r["kind"] == "toml-key" and r["file"] == file:
+                    text = toml_set_key(text, r["path"], r["value"])
             tomllib.loads(text)
         except (OSError, ValueError) as exc:
             out.append((file, f"{file}: the result would not be valid TOML ({exc}); "

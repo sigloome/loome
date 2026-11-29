@@ -156,6 +156,7 @@ class CodexDefaultProfileTests(ProfileTestCase):
         self.profile("local", {"posture": {"permission_mode": "bypass", "network": True}})
         self.ok(self.restore("local"))
         data = str(self.home / ".loome/local/data")
+        self.assertTrue(Path(data).is_dir())  # made by restore: the sandbox can't create it
         base = self.base()
         self.assertNotIn("profile", base)  # Codex 0.163 refuses the legacy key
         self.assertEqual(base["approval_policy"], "never")
@@ -199,6 +200,17 @@ class CodexDefaultProfileTests(ProfileTestCase):
         self.ok(self.restore("cloud"))
         # loome's writable root goes; the user's own identical values stay theirs.
         self.assertEqual(path.read_text(), mine)
+
+    def test_an_inline_table_of_the_user_is_a_conflict_not_broken_toml(self):
+        path = self.codex / "config.toml"
+        path.write_text((path.read_text() if path.is_file() else "")
+                        + 'sandbox_workspace_write = { exclude_slash_tmp = true }\n')
+        before = path.read_text()
+        proc = self.restore("local")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("would not be valid TOML", proc.stdout)
+        self.assertEqual(path.read_text(), before)
+        tomllib.loads(path.read_text())
 
     def test_a_different_value_of_the_user_is_a_conflict(self):
         path = self.codex / "config.toml"

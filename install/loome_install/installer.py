@@ -256,7 +256,7 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
 
 def _drop_toml(p: Plan, file: str, path) -> None:
     def hit(r):
-        return (r["kind"] in ("toml-table", "json-member") and r["file"] == file
+        return (r["kind"] in ("toml-table", "json-member", "toml-key") and r["file"] == file
                 and (path is None or list(r["path"]) == list(path)))
     for name in ("ptr_remove", "ptr_write", "ptr_added", "ptr_dropped"):
         setattr(p, name, [r for r in getattr(p, name) if not hit(r)])

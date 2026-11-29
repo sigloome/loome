@@ -9,7 +9,8 @@
   - **Recognising the values:** each value is a single TOML key, recognised through the install's posture record. A value the user already has with the same setting stays theirs. A different one is a conflict, never overwritten.
   - **Removal:** restoring another environment, or uninstalling, removes them. So bot and cloud never get the writable root or the loosened values.
   - **Check:** real Codex reads the result, and the writable roots it reports include the data directory.
-- **The writable root is in the `local` profile only,** because only `local` may loosen the posture. It is there even when the person sets no posture, since record writes need it.
+- **The writable root is in the `local` profile only,** because only `local` may loosen the posture. It is there even when the person sets no posture, since record writes need it. Restore creates the directory, since the sandbox can't create it under a parent that isn't writable. The path is the state root at restore time: a session run with a different `LOOME_STATE_ROOT` needs another restore.
+- **A config loome can't edit safely is a conflict.** The installer simulates every key write on the file before writing; if the result wouldn't parse (for example the user's `sandbox_workspace_write` is an inline table), nothing in that file is changed and the conflict is reported.
 
 ### 用户原话
 

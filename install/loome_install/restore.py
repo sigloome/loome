@@ -115,6 +115,10 @@ def _record(user: Scope, env: str, prof: dict, person: Path | None) -> None:
     if prof.get("posture"):
         # Read by the user install's posture rendering (pointers.posture_records).
         data["posture"] = prof["posture"]
+    if env == posture.LOOSEN_ENV:
+        # A host sandbox may make this a writable root (Codex); its parent is not, so the
+        # store could not create it from inside the sandbox.
+        (resolve_state_root(user)[0] / "data").mkdir(parents=True, exist_ok=True)
     owner = local / OWNER_RUN
     if mode == "owner":
         skills = {n: str(e["path"]) for n, e in sorted(extensions.collect(landed, user.root).items())
