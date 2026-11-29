@@ -2,6 +2,22 @@
 
 只记录已确认的决定，最新的在前。用户在对话里做出或修改决定时当场记下，并在该节末尾的“用户原话”里原文照录用户的回复，不改写、不翻译：调研和状态容易重做，用户说过什么、为什么这样定却很难重现。决定是 agent 根据原话整理的，两者有出入时以原话为准，并回头修正决定和受影响的文档、skill。调研过程和备选方案保存在发起调研的工作区，不放在这里。
 
+## 2026-11-29 (fewer prompts on loome's own files)
+
+The A/B benchmark on 967f62e (workspace eval session, `prompt_breakdown.py` over `loome-ab/k5-20261129` and `codex-heldout-20261129`) left the loome arm 0.73 prompts per trial on loome's own files with Claude (88 in 120 trials) and 0.44 with Codex (8 in 18). The skill-system session relayed the request to fix this without broad allow rules; the details were decided by the agent.
+
+- **What caused them (Claude).** 37 were shell listings and reads of the install (`ls ~/.loome …; cat …/environment.json`) mixed into compound lines, mostly in portability tasks. 25 were loome's launcher inside a compound (`doctor; echo "exit $?"`, `--help`, `install --user --dry-run`). 16 were store queries with redirects, loops or a post-processing script. 8 were real installs or restores (writes, so they should ask), and 2 were batches of store writes. The router's "merge read-only queries into one command" pushed agents toward exactly those compound lines, which no narrow rule can match.
+- **`loome status`.** A read-only command prints what agents were exploring for: the install, its source commit, the state root, the restored environment (person extensions, posture), the person layer, the restored clones, and the exact commands to copy. loome's core policy allows `status`, `--help`, `install --dry-run` and `install --user --dry-run`, the same way as `doctor` and `state-root`. These are read-only launcher commands, so Codex's rule that only loome's own commands get an allow still holds.
+- **Router wording.** "Merge read-only queries" now excludes loome's commands and reads of loome's files. The loome rule names `status` and lists what breaks a match: `;`, pipes, redirects, a trailing `echo $?`. It also says to read and list loome's files with the file tools, not `ls`, `cat`, `grep` or `sed`.
+- **Not done here:** compound store queries need an output that agents don't post-process. That is a change to `core/delivery-workflow`, the data-store session's area.
+- **Codex: a finding that needs the user.** On Codex the `intake add` allow rule matched, but Codex still ran the command inside its sandbox. The write to `~/.loome/local/data` failed ("readonly database"), and the model's escalation request is what prompted (6 of the 8). An allow rule can't fix this. The fix is a sandbox writable root for loome's state directory. Putting it in the `local` profile file (`$CODEX_HOME/local.config.toml`) works only for runs started with `codex -p local`. Putting it in the main `config.toml` applies to every environment, against "沙箱…只出现在 `local` 配置档". Which way to go is the user's decision; until then, Codex record writes prompt once per write.
+
+### Deferred (from the conformance fixes below)
+
+- **lefthook and pre-commit get a NOTE, not a merged line.** Trigger: the first project under loome that uses lefthook or the pre-commit framework, or install code being allowed a YAML parser.
+- **Nothing reads `owner-run.json` yet.** The bot deployment (its own repo) has to add those skills to owner-triggered runs; until then bot runs get no personal skills. Trigger: the next bot deployment change, or the deployment's move to its own repo.
+- **Claude has no network posture.** Its sandbox allows network domains one by one, with no single switch. Trigger: Claude Code adding one, or a user needing a network posture on Claude (then map `network` to an allowed-domains list).
+
 ## 2026-11-29 (conformance fixes: install, config and retention match the recorded decisions)
 
 The user asked to "review the result with respect to the things we talked about these days, and do a review and test to keep it identical to what I said" (relayed by the skill-system session). A read-only review of main 967f62e (workspace `local/research/loome-conformance/part-a-install-config.md`) found these gaps; each fix follows a decision already recorded, cited below, and the details were decided by the agent. Not fixed here, by the relayed scope: sibling-repo rules (`repos sync`), project externals, capturing direct host edits, choosing a project on restore, a clean-container run, env export, and the two questions waiting on the user (rows 32 and 35).

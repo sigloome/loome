@@ -30,6 +30,7 @@ from pathlib import Path  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from loome_install import (  # noqa: E402
+    status,
     doctor,
     ext_cli,
     extensions,
@@ -143,7 +144,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="apply what is safe and leave conflicting items in place")
         p.add_argument("--dry-run", action="store_true", help="show the plan only")
     for name, help_ in (("doctor", "check the install in use (or the one named)"),
-                        ("state-root", "print the state root of the install in use")):
+                        ("state-root", "print the state root of the install in use"),
+                        ("status", "summarise the install in use and the commands to run (read-only)")):
         p = sub.add_parser(name, help=help_)
         _scope_args(p)
         if name == "doctor":
@@ -237,6 +239,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"PROBLEM {prob}", file=out)
             return 1 if problems else 0
         scope = _pick_scope(args, default_active=True)
+        if args.command == "status":
+            return status.run(scope, out)
         if args.command == "state-root":
             root, origin = resolve_state_root(scope)
             print(f"{root}\t({origin}; {scope.kind} install)", file=out)
