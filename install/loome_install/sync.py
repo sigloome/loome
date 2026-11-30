@@ -73,14 +73,22 @@ def git(repo: Path, *args: str, own: bool = False) -> subprocess.CompletedProces
 
 
 def project_slug(repo: Path) -> str:
-    """The project's records slug: delivery.project of its project.json, else the repo's name
-    (the same default init imports with)."""
+    """The project's records slug: delivery.project of its project.json, else the name of its
+    main clone (the default init imports with; a linked worktree has its own directory name)."""
     try:
         data = json.loads((repo / LOOME_DIRNAME / CONFIG_NAME / "project.json").read_text(encoding="utf-8"))
         slug = (data.get("delivery") or {}).get("project")
     except (OSError, ValueError, AttributeError):
         slug = None
-    return slug or repo.name
+    if slug:
+        return slug
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    main = Path(common).parent if common and Path(common).name == ".git" else repo
+    return main.name
+
+
+def _record_count(text: str | None) -> int:
+    return sum(1 for line in (text or "").splitlines() if line.startswith('{"') and '"type": "head"' in line)
 
 
 def is_project_repo(repo: Path) -> bool:
@@ -130,6 +138,9 @@ def records(user: Scope, repo: Path, part: str, slug: str | None = None,
     rel = USER_RECORDS if part == "user" else PROJECT_RECORDS
     path = repo / rel
     notes = []
+    # A committed link could send the export outside the repo: the file must be the repo's own.
+    if any(p.is_symlink() for p in (path, path.parent)) or not _inside(path.parent, repo):
+        return False, [f"{path}: a symlink or outside the repo; not read or written"]
     if not store_exists(user):
         if not path.is_file():
             return False, notes  # no records anywhere yet
@@ -151,11 +162,32 @@ def records(user: Scope, repo: Path, part: str, slug: str | None = None,
     _store(user, "setup-merge", "--repo", str(repo), "--pattern", rel)
     if not export:
         return False, notes
-    flag = ["--user"] if part == "user" else ["--project", slug or project_slug(repo)]
+    slug = slug or project_slug(repo)
+    flag = ["--user"] if part == "user" else ["--project", slug]
+    before = path.read_text(encoding="utf-8") if path.is_file() else None
+    if _record_count(before):
+        # Never empty a file that holds records: the store having none of this part means the
+        # slug or the store is wrong, not that the records are gone.
+        p = subprocess.run([sys.executable, "-B", str(user.root / "core/store/loome_data.py"), "--db",
+                            str(resolve_state_root(user)[0] / "data" / "loome.db"), "export", *flag,
+                            "--stable"], capture_output=True, text=True, env=_clean_env(),
+                           stdin=subprocess.DEVNULL)
+        if p.returncode == 0 and not _record_count(p.stdout):
+            return False, notes + [f"{path}: the store has none of {'the user' if part == 'user' else slug}'s "
+                                   "records, so the file was left as it is (check delivery.project in "
+                                   ".loome/config/project.json)"]
     code, res = _store(user, "export", *flag, "--stable", "--out", str(path))
     if code != 0 or not res.get("ok"):
         return False, notes + [f"{path}: not exported ({(res.get('error') or {}).get('message')})"]
     return bool(res["data"].get("changed")), notes
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
 
 
 def unsynced(user: Scope) -> list[str]:
@@ -209,8 +241,10 @@ def drift(source: Path, user: Scope) -> list[str]:
     base = migrate.base_dir(repo)
     diff = []
     for name in migrate.USER_FILES:
+        if name not in files:
+            continue  # this machine has nothing for it: no information, as in migrate user
         theirs = migrate._load_json(repo / name)
-        mine = json.loads(files[name]) if name in files else {}
+        mine = json.loads(files[name])
         b = migrate._load_json(base / name) if base else None
         if theirs is None and not mine:
             continue
@@ -237,34 +271,65 @@ def commit(repo: Path, paths: list[str], message: str, own: bool = False) -> tup
     return (c.returncode == 0), ("" if c.returncode == 0 else c.stderr.strip()[-200:])
 
 
+def _busy(repo: Path) -> bool:
+    """A rebase, merge, cherry-pick or revert the user has in progress."""
+    for name in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+        p = git(repo, "rev-parse", "--path-format=absolute", "--git-path", name)
+        if p.returncode == 0 and Path(p.stdout.strip()).exists():
+            return True
+    return False
+
+
+def _upstream_ref(repo: Path) -> tuple[str, str] | None:
+    """(remote, branch ref) the current branch tracks, as the user set them."""
+    branch = git(repo, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    if not branch:
+        return None
+    remote = git(repo, "config", "--get", f"branch.{branch}.remote").stdout.strip()
+    merge = git(repo, "config", "--get", f"branch.{branch}.merge").stdout.strip()
+    return (remote, merge) if remote and merge and remote != "." else None
+
+
 def pull(repo: Path) -> str | None:
     """Rebase onto the upstream when there is one; None when fine, else why not."""
     if not upstream(repo):
         return None
+    if _busy(repo):
+        return "has a rebase or merge in progress; not pulled"
     if git(repo, "status", "--porcelain", "--untracked-files=no").stdout.strip():
         return "has uncommitted changes; not pulled"
     p = git(repo, "pull", "-q", "--rebase")
     if p.returncode != 0:
-        git(repo, "rebase", "--abort")
+        if _busy(repo):
+            git(repo, "rebase", "--abort")  # the rebase this pull started
         return f"pull failed ({p.stderr.strip()[-160:]}); left as it was"
     return None
 
 
 def push(repo: Path) -> tuple[bool, str]:
-    """Push to the upstream the user set (never forced). (pushed, note)."""
-    up = upstream(repo)
-    if not up:
+    """Push the branch to the upstream the user set (never forced, never another remote or
+    branch: push.default and pushRemote do not apply). (pushed, note)."""
+    up, ref = upstream(repo), _upstream_ref(repo)
+    if not up or not ref:
         return False, "no upstream: nothing pushed (set one with `git push -u <remote> <branch>`)"
     ahead = git(repo, "rev-list", "--count", "@{u}..HEAD").stdout.strip()
     if ahead in ("", "0"):
         return False, f"in step with {up}"
-    p = git(repo, "push", "-q")
+    remote, merge = ref
+    p = git(repo, "push", "-q", remote, f"HEAD:{merge}")
     if p.returncode != 0:
         why = pull(repo)
-        p = git(repo, "push", "-q") if why is None else p
+        p = git(repo, "push", "-q", remote, f"HEAD:{merge}") if why is None else p
     if p.returncode != 0:
         return False, f"push to {up} failed: {p.stderr.strip()[-160:]}"
     return True, f"pushed {ahead} commit(s) to {up}"
+
+
+def _whole_index(repo: Path) -> bool:
+    """In a pre-commit hook: the commit takes the repo's own index (`git commit`, `-a`), not a
+    temporary one (`git commit -- <paths>`), so a file staged here stays staged afterwards."""
+    idx = os.environ.get("GIT_INDEX_FILE")
+    return not idx or Path(idx).name in ("index", "index.lock")
 
 
 # --- hooks ---------------------------------------------------------------------------------
@@ -375,8 +440,10 @@ def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push:
         elif code != migrate.EXIT_OK:
             problems.append(f"capture into {person} exited {code}")
 
-    # 3. records
-    for r, part in ([(person, "user")] if person_records else []) + [(p, "project") for p in projects]:
+    # 3. records (the pre-push hook pushes what the commits hold; it writes no new export)
+    targets = ([(person, "user")] if person_records else []) + \
+        ([] if hook == "pre-push" else [(p, "project") for p in projects])
+    for r, part in targets:
         changed, notes = records(user, r, part)
         for note in notes:
             say(f"records {note}")
@@ -384,7 +451,7 @@ def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push:
             say(f"records: {r / (USER_RECORDS if part == 'user' else PROJECT_RECORDS)} updated")
 
     # 4. commit
-    if person is not None:
+    if person is not None and person_records:
         ok, err = commit(person, list(PERSON_FILES), "loome sync: settings and records from this machine")
         if err:
             problems.append(f"{person}: commit failed: {err}")
@@ -392,6 +459,9 @@ def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push:
             say(f"committed in {person}")
     for p in projects:
         if hook == "pre-commit":
+            if not _whole_index(p):
+                say(f"NOTE    {p}: a partial commit; {PROJECT_RECORDS} goes into the next whole one")
+                continue
             a = git(p, "add", "--", PROJECT_RECORDS, own=True) if (p / PROJECT_RECORDS).is_file() else None
             if a is not None and a.returncode != 0:
                 problems.append(f"{p}: could not stage {PROJECT_RECORDS}: {a.stderr.strip()[-160:]}")
@@ -406,7 +476,7 @@ def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push:
 
     # 5. push
     if pushing:
-        for r in ([person] if person else []) + ([] if hook else projects):
+        for r in ([person] if person and person_records else []) + ([] if hook else projects):
             done, note = push(r)
             say(f"{'pushed ' if done else ''}{r}: {note}")
     for p in problems:

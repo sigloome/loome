@@ -465,10 +465,14 @@ def run(args, adapter) -> tuple[object, list[str], int]:
             if args.out:
                 body = "\n".join(lines) + "\n"
                 target = Path(args.out)
+                if target.is_symlink():
+                    raise UsageError(f"--out {target} is a symlink; not written through it")
                 changed = not target.is_file() or target.read_text(encoding="utf-8") != body
                 if changed:  # an unchanged file keeps its time (git and sync see no change)
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(body, encoding="utf-8")
+                    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+                    tmp.write_text(body, encoding="utf-8")
+                    os.replace(tmp, target)  # replaces a path, never writes through a link
                 out = {"out": args.out, "lines": len(lines), "changed": changed}
             else:
                 return "\n".join(lines), warnings, EXIT_OK

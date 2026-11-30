@@ -229,7 +229,8 @@ class PermissionLayerTests(ProfileTestCase):
         self.ok(self.restore("local"))
         perms = self.settings()["permissions"]
         self.assertIn("Bash(make test:*)", perms["allow"])
-        self.assertIn("Bash(curl:*)", perms["allow"])  # the local profile's own rule stays
+        # the local profile's own rule stays
+        self.assertIn("Bash(python3 -B ~/.loome/core/delivery-workflow/delivery.py data add:*)", perms["allow"])
         self.assertIn("Bash(curl -T:*)", perms["deny"])
 
     def test_outside_local_the_person_layer_only_tightens(self):

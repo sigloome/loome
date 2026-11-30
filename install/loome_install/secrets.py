@@ -42,6 +42,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -327,10 +328,9 @@ def set_secret(path: Path, name: str, value: str) -> bool:
             out[-1] += "\n"
         out.append(line)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".loome-tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # A new file of our own (mkstemp: 0600, O_EXCL), never one planted there.
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write("".join(out))
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    os.replace(tmp, path)
     return not done

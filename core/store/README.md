@@ -34,7 +34,7 @@ Python standard library only.
   - `dst` may also be an external reference (a URL or `repo:…`).
   - A record that is the target of a present `supersedes` link drops out of queries unless `--include-superseded` is given; with it, the record carries `superseded_by`.
   - A record that is the target of a `revises` link stays in queries and carries `revised_by`: the revising records' numbers (in the full form also their aliases and `legacy` values) (just the `id` when the reviser isn't in this store). Its old text holds only where the revisers leave it standing.
-- **Private kinds** (`intake`, `note`) stay on the machine. Export and merge leave them out, and their links too, unless `--include-private` is given.
+- **Private kinds** (`intake`, `note`) never go into a project repo. Export and merge leave them out, and their links too, unless `--include-private` (or `export --user`) is given; `loome sync` keeps them, with the records that name no project, in the user's private env repo (the user part).
 
 ## CLI
 

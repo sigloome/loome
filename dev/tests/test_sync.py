@@ -201,6 +201,109 @@ class SyncTests(SyncTestCase):
         self.assertEqual(json.loads(prof.read_text())["posture"]["permission_mode"], "ask")
 
 
+class SafetyTests(SyncTestCase):
+    """What sync must never do to the user's repos (found by the independent review)."""
+
+    def setUp(self):
+        super().setUp()
+        self.first_machine()
+        sys.path.insert(0, str(self.home / ".loome/install"))
+        from loome_install import confmerge, sync  # noqa: PLC0415
+        self.sync_mod, self.confmerge = sync, confmerge
+        self.addCleanup(sys.path.remove, str(self.home / ".loome/install"))
+
+    def test_a_partial_commit_leaves_the_real_index_alone(self):
+        data = self.home / ".loome/core/store/loome_data.py"
+        sh(self.target, sys.executable, "-B", str(data), "add", "decision", "--title", "later",
+           "--project", "team-x", env=self.env)
+        (self.target / "c.md").write_text("c\n")
+        (self.target / "d.md").write_text("d\n")
+        self.g(self.target, "add", "c.md", "d.md")
+        self.g(self.target, "commit", "-qm", "only c", "--", "c.md")
+        self.assertEqual(self.g(self.target, "show", "--name-only", "--format=", "HEAD").stdout.split(), ["c.md"])
+        status = self.g(self.target, "status", "--porcelain").stdout
+        self.assertIn(" M .loome/records.loome.jsonl", status)  # changed, not staged as a revert
+        self.assertIn("A  d.md", status)
+
+    def test_a_missing_settings_file_empties_nothing(self):
+        prof = self.env_repo / "environments/local.json"
+        before = prof.read_bytes()
+        self.settings_file.unlink()
+        self.ok(self.loome("sync", "--no-push"))
+        self.assertEqual(prof.read_bytes(), before)
+
+    def test_a_removal_in_a_hook_waits_for_a_person(self):
+        prof = self.env_repo / "environments/local.json"
+        settings = json.loads(self.settings_file.read_text())
+        settings["permissions"]["allow"].remove("Bash(curl *)")
+        self.settings_file.write_text(json.dumps(settings))
+        (self.target / "e.md").write_text("e\n")
+        self.g(self.target, "add", "e.md")
+        self.g(self.target, "commit", "-qm", "e")
+        self.assertIn(["curl"], json.loads(prof.read_text())["permissions"]["commands"]["allow"])
+        self.ok(self.loome("sync", "--no-push", "--strategy", "mine"))  # a person runs it
+        self.assertNotIn(["curl"], json.loads(prof.read_text())["permissions"]["commands"]["allow"])
+
+    def test_pull_leaves_a_rebase_in_progress_and_push_goes_only_upstream(self):
+        rebase = Path(self.g(self.env_repo, "rev-parse", "--path-format=absolute", "--git-path",
+                             "rebase-merge").stdout.strip())
+        rebase.mkdir()
+        self.assertIn("rebase or merge in progress", self.sync_mod.pull(self.env_repo))
+        self.assertTrue(rebase.is_dir())
+        rebase.rmdir()
+        fork = self.bare("fork.git")
+        self.g(self.env_repo, "remote", "add", "fork", str(fork))
+        self.g(self.env_repo, "config", "branch.main.pushRemote", "fork")
+        self.g(self.env_repo, "config", "push.default", "matching")
+        (self.env_repo / "README.md").write_text("changed\n")
+        self.g(self.env_repo, "commit", "-qam", "x")
+        import os  # noqa: PLC0415
+        old = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            done, note = self.sync_mod.push(self.env_repo)
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        self.assertTrue(done, note)
+        self.assertEqual(self.g(self.env_remote, "rev-parse", "main").stdout,
+                         self.g(self.env_repo, "rev-parse", "HEAD").stdout)
+        self.assertEqual(self.g(fork, "for-each-ref").stdout, "")  # nothing went to the fork
+
+    def test_records_never_shrink_and_never_leave_the_repo(self):
+        recs = self.target / ".loome/records.loome.jsonl"
+        before = recs.read_bytes()
+        cfg = self.target / ".loome/config/project.json"
+        data = json.loads(cfg.read_text())
+        data["delivery"]["project"] = "renamed"  # the store has nothing under this slug
+        cfg.write_text(json.dumps(data))
+        p = self.loome("sync", "--no-push", "--repo", str(self.target))
+        self.assertIn("left as it is", p.stdout)
+        self.assertEqual(recs.read_bytes(), before)
+        cfg.write_text(json.dumps(dict(data, delivery=dict(data["delivery"], project="team-x"))))
+        outside = self.tmp / "outside-file.jsonl"
+        recs.unlink()
+        recs.symlink_to(outside)
+        p = self.loome("sync", "--no-push", "--repo", str(self.target))
+        self.assertIn("a symlink or outside the repo", p.stdout)
+        self.assertFalse(outside.exists())
+
+    def test_a_worktree_exports_under_the_main_clones_name(self):
+        repo = self.git_init(self.tmp / "plain-project")
+        wt = self.tmp / "wt-feature"
+        (repo / "x").write_text("x\n")
+        self.g(repo, "add", "x")
+        self.g(repo, "commit", "-qm", "x")
+        self.g(repo, "worktree", "add", "-q", "-b", "feature", str(wt))
+        self.assertEqual(self.sync_mod.project_slug(wt), "plain-project")
+
+    def test_a_value_that_changes_shape_is_one_conflict(self):
+        plan = self.confmerge.Plan({"a": {"b": 1}}, {"a": 2})
+        self.assertEqual(list(plan.conflicts), [("a",)])
+        self.assertEqual(plan.result("mine"), {"a": 2})
+        self.assertEqual(plan.result("theirs"), {"a": {"b": 1}})
+
+
 class OtherEnvironmentTests(SyncTestCase):
     """The same repos set up a cloud run, a bot worktree and a colleague, each with its own
     profile, which only tightens; none of them writes this machine's settings anywhere."""

@@ -90,6 +90,14 @@ class Plan:
         self.mine_meta = {k: (mine or {})[k] for k in META if k in (mine or {})}
         t, m = flatten(theirs), flatten(mine)
         b = flatten(base) if base is not None else None
+        # A key that is an object on one side and a value or list on the other is one item.
+        for p in sorted(_shape_clashes([t, m] + ([b] if b is not None else [])), key=len):
+            for items, data in ((t, theirs), (m, mine)) + (((b, base),) if b is not None else ()):
+                for k in [k for k in items if k[:len(p)] == p]:
+                    del items[k]
+                value = _get(data, p)
+                if value is not _MISSING:
+                    items[p] = value
         self.theirs, self.mine = t, m
         self.add: dict = {}       # items mine has and the repo should get
         self.drop: list = []      # items the repo has and this machine removed since base
@@ -130,13 +138,15 @@ class Plan:
                   for k, (t, m) in self.conflicts.items()]
         return lines
 
-    def result(self, strategy: str | None = None, choose=None, replace: bool = False) -> dict:
+    def result(self, strategy: str | None = None, choose=None, replace: bool = False,
+               keep_drops: bool = False) -> dict:
         """The merged object. `choose(key, theirs, mine)` returns a strategy per conflict; else
-        `strategy` decides every one. Raises ValueError when a conflict is left undecided."""
+        `strategy` decides every one. Raises ValueError when a conflict is left undecided.
+        `keep_drops` leaves the repo's items this machine removed (nobody decided yet)."""
         meta = self.theirs_meta or self.mine_meta
         if replace:
             return unflatten(self.mine, meta)
-        items = {k: v for k, v in self.theirs.items() if k not in self.drop}
+        items = {k: v for k, v in self.theirs.items() if keep_drops or k not in self.drop}
         items.update(self.add)
         for key, (tv, mv) in self.conflicts.items():
             how = choose(key, tv, mv) if choose else strategy
@@ -144,6 +154,32 @@ class Plan:
                 raise ValueError(f"conflict at {label(key)}: choose mine, theirs or merge")
             items[key] = mv if how == "mine" else tv if how == "theirs" else merged(key, tv, mv)
         return unflatten(items, meta)
+
+
+def _shape_clashes(sides: list) -> set:
+    """Paths that are a leaf (or list) on one side and hold deeper keys on another."""
+    def leaf(key: tuple) -> tuple:
+        return key[:-2] if len(key) >= 2 and key[-2] == _LIST else key
+    leaves = [{leaf(k) for k in side} for side in sides]
+    out = set()
+    for i, mine in enumerate(leaves):
+        for j, other in enumerate(leaves):
+            if i == j:
+                continue
+            for k in mine:
+                for o in other:
+                    if len(o) > len(k) and o[:len(k)] == k and k not in other:
+                        out.add(k)
+    return {k for k in out if not any(len(x) < len(k) and k[:len(x)] == x for x in out)}
+
+
+def _get(data, path: tuple):
+    node = data or {}
+    for part in path:
+        if not isinstance(node, dict) or part not in node:
+            return _MISSING
+        node = node[part]
+    return node
 
 
 class _Missing:

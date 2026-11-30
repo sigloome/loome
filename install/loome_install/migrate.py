@@ -17,7 +17,7 @@ MCP servers, hooks) into neutral items; this module sorts them into layers:
   machine   reported only (absolute home paths, account-specific connectors,
             trust and approval settings)
   covered   already in loome's own policy, or in the local environment
-            profile (broad rules belong there, not in a project)
+            profile (loome's own record writes; the owner's broad rules are in the env repo)
   dropped   no loome form (other tool rules, wildcards mid-command, hooks
             loome replaces with its built-ins), with the reason
 
@@ -334,7 +334,7 @@ def _rule(m: Migration, rule: dict, servers: set[str], loome: dict, local_env: d
         m.add("covered", source, text, "in loome's own policy")
         return
     if not user and decision == "allow" and _covers(local_env, "commands", "allow", words):
-        m.add("covered", source, text, "in the local environment profile (broad rules live there)")
+        m.add("covered", source, text, "in the local environment profile")
         return
     if personal or (words[0] in _PERSON_COMMANDS and not user):
         m.add("person", source, text, "personal settings" if personal else "names a host alias")
@@ -816,12 +816,20 @@ def _emit(m: Migration, files: dict, target: Path, names: tuple, shown: str, wha
         data = files.get(name)
         is_json = name.endswith(".json")
         theirs = _load_json(path) if is_json and path.is_file() else None
+        if merge.always and data is None and theirs is not None and not merge.replace:
+            # This machine has nothing for this file (a missing or reset host settings file):
+            # that is no reason to empty the repo's copy, which other machines share.
+            plan.append((name, "unchanged", None))
+            continue
         if theirs is not None and (merge.always or (merge.decides() and not _generated(path))) \
                 and (data is None or path.read_bytes() != data):
             base = _load_json(merge.base / name) if merge.base else None
             mine = json.loads(data) if data is not None else {}
             cp = confmerge.Plan(theirs, mine, base)
-            if data is not None and not (merge.provisional and cp.conflicts):
+            # A hook's run decides nothing: conflicts and removals wait for a person (they stay
+            # out of the base, so they are reported again) and removals are not applied.
+            pending = merge.provisional and (cp.conflicts or cp.drop)
+            if data is not None and not pending:
                 bases[name] = data
             elif data is not None:
                 bases[name] = None  # keep the old base: the conflict stays open
@@ -830,7 +838,8 @@ def _emit(m: Migration, files: dict, target: Path, names: tuple, shown: str, wha
                 plan.append((name, "unchanged", None))
                 continue
             try:
-                result = cp.result(merge.strategy, merge.choose, merge.replace)
+                result = cp.result(merge.strategy, merge.choose, merge.replace,
+                                   keep_drops=merge.provisional)
             except ValueError:
                 diffs.append((name, lines))
                 conflicts.append(f"{path}: {len(cp.conflicts)} conflict(s) with this machine's "

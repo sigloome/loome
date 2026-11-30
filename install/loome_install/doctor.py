@@ -121,8 +121,9 @@ def diagnose(scope: Scope) -> tuple[list[str], list[str]]:
     return problems, warnings
 
 
-# Machine-only data (docs/decisions.md 2026-11-28: data that exists only on this machine
-# stays local for now; doctor flags it as not recoverable).
+# Machine-only data (docs/decisions.md 2026-11-28: doctor flags it as not recoverable; since
+# 2026-11-30 the store's records are synced into the config repos, and sync.unsynced() names
+# what is not there yet).
 _MACHINE_ONLY = ("secrets.env", ".db", ".db-wal", ".db-shm", ".sqlite")
 _UNTRACK = " (untrack it with `git rm --cached <path>`, then ignore it)"
 

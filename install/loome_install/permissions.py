@@ -19,7 +19,8 @@ Layers, merged in this order (lists are concatenated, duplicates dropped):
      tool-neutral defaults; an adapter may add rules for its own tools);
   2. the environment (user scope only): the `permissions` of the profile the
      last `loome restore --env` applied, recorded in local/environment.json.
-     Broad rules (any interpreter, network clients) belong here, because only
+     Broad rules (any interpreter, network clients) come in here from the
+     person's environments/local.json (the env repo, not loome), because only
      an environment profile may loosen the security posture;
   3. the install's own config/permissions.json: for a repo install that is the
      project layer (committed), for the user install the person's additions.

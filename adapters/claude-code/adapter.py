@@ -180,7 +180,10 @@ def _home_values(value, to_mark: bool):
     """Strings with the home directory replaced by HOME_MARK (to_mark) or back."""
     home = str(Path.home())
     if isinstance(value, str):
-        return value.replace(home, HOME_MARK) if to_mark else value.replace(HOME_MARK, home)
+        if not to_mark:
+            return value.replace(HOME_MARK, home)
+        # The home directory only as a whole path part: /Users/a, not the start of /Users/ab.
+        return re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", HOME_MARK, value)
     if isinstance(value, list):
         return [_home_values(v, to_mark) for v in value]
     if isinstance(value, dict):
