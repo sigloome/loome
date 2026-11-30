@@ -14,6 +14,7 @@ Python standard library only.
 | release | `rel-` | `R-xxxxxxxx` | no |
 | research | `res-` | `RS-xxxxxxxx` | no |
 | testrun | `tr-` | `TR-xxxxxxxx` | no |
+| check | `ck-` | `CK-xxxxxxxx` | no |
 | intake | `in-` | `IN-xxxxxxxx` | yes |
 | note | `note-` | `N-xxxxxxxx` | yes |
 
@@ -24,7 +25,7 @@ Python standard library only.
   - A reference may be the full ID, the alias (any case), a `legacy` value such as `9.9.9/D-501`, or a unique ID prefix of at least 6 characters.
   - An ambiguous reference fails with `ambiguous` and lists the candidates.
 - **Data:** a JSON object with a required `title`.
-  - Iterations and tasks have `status` in the 7 work-item states (`draft` by default). Decisions are `proposed`, `decided` or `rejected`.
+  - Iterations and tasks have `status` in the 7 work-item states (`draft` by default). Decisions are `proposed`, `decided` or `rejected`. Checks are `draft`, `active`, `suspect` or `retired` (`draft` by default) and carry `kind` (`test`, `guard` or `rubric`), `statement`, `level` (`must-fix` or `suggestion`), `derived_from` (non-empty list of upstream references), `source_rev`, `scopes`, `impl`, `oracle_evidence` and `counts`.
   - Decisions carry optional labels: `type` (`product`, `technical` or `process`), `scope` (`loome`, `project` or `person`) and `repos` (affected business repos by registry name). Captured decisions also record `source` (`{host, session_id, turn_id, ts, ledger_id}`).
   - A task's `parent` is its one iteration.
   - `projects`, `scopes` (`<repo>:<path glob>`), `topics`, `repos` and `legacy` are lists of strings.
@@ -51,7 +52,7 @@ The database is `<state root>/data/loome.db`, using the state root of the instal
 | `add <kind> --title … [--status/--project/--parent/--type/--scope/--repo] [--data JSON\|-\|@file] [--set k=v] [--op-id ID] [--dry-run]` | add a record. Repeating the same `--op-id` returns the first result |
 | `update <ref> [--expect-rev N] [fields…] [--replace]` | write a new version. A stale `--expect-rev` fails with exit 3 |
 | `get <ref> [<ref> …] [--brief] [--clip N] [--fields a,b]` | one record with its links; several refs give a list, and a ref that matches nothing becomes an error entry plus a warning. `--brief` keeps `number` and `full_number` (`alias` only for a record without a number), `rev`, `status`, `type`, `scope`, `repos`, `date`, `title`, `text` (the decision, else the next text field), `revised_by`, `superseded_by` and `conflicts`; `--clip N` implies it and cuts `title` and `text` (default 100, `0` keeps them whole) |
-| `q [--kind] [--project] [--status] [--type T] [--scope S] [--linked REF [--rel R]] [--path repo:path] [--repo NAME] [--text T] [--include-superseded] [--limit N] [--offset N] [--brief] [--clip N] [--fields]` | query records; `--brief` and `--clip` work as for `get`, and a limited result warns how many matched. `--type` and `--scope` filter decisions by label. `--repo` matches records that list the repo in `repos` or have a scope in it. `--text` searches `title`, `body`, `summary` and a decision's `question`, `recommendation`, `decision` and `user_words` |
+| `q [--kind] [--project] [--status] [--type T] [--scope S] [--linked REF [--rel R]] [--path repo:path] [--repo NAME] [--text T] [--include-superseded] [--limit N] [--offset N] [--brief] [--clip N] [--fields]` | query records; `--brief` and `--clip` work as for `get`, and a limited result warns how many matched. `--type` and `--scope` filter decisions by label. `--repo` matches records that list the repo in `repos` or have a scope in it. `--text` searches `title`, `body`, `summary`, a check's `statement` and a decision's `question`, `recommendation`, `decision` and `user_words` |
 | `history <ref>` | every version of a record |
 | `link` / `unlink <src> <rel> <dst>` | add or remove a link |
 | `merge <file.db\|export.jsonl> [--include-private] [--dry-run]` | merge another store or export into this one |

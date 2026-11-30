@@ -199,7 +199,7 @@ def superseded_ids(db) -> set[str]:
 
 # Fields `q --text` searches: the title and body, an intake item's summary, plus the
 # fields a decision record keeps its content in (core/delivery-workflow/docs/iteration-record.md).
-TEXT_FIELDS = ("title", "body", "summary", "question", "recommendation", "decision", "user_words")
+TEXT_FIELDS = ("title", "body", "summary", "question", "recommendation", "decision", "user_words", "statement")
 
 
 def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=None,
@@ -271,7 +271,7 @@ def _mark_replaced(db, item: dict, replaced_by: dict) -> None:
 
 
 # The field shown as a record's text in the brief form: the first one it has.
-BRIEF_TEXT_FIELDS = ("decision", "status_text", "summary", "question", "body", "next_step")
+BRIEF_TEXT_FIELDS = ("decision", "statement", "status_text", "summary", "question", "body", "next_step")
 
 
 def brief(item: dict, clip: int) -> dict:

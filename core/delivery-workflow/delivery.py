@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.append(str(HERE.parent / "store"))
 
+import checks as checks_mod  # noqa: E402
 import config as cfg  # noqa: E402
 import data as data_mod  # noqa: E402
 import decision_check  # noqa: E402
@@ -237,6 +238,67 @@ def build_parser() -> argparse.ArgumentParser:
     s = ssub.add_parser("prune", help="delete signal events older than N days (default 90)")
     s.add_argument("--days", type=int, default=signals_mod.RETENTION_DAYS)
 
+    cp = sub.add_parser("checks", help="derived checks: add, transition, sync, select, record, verify")
+    csub = cp.add_subparsers(dest="ccmd", required=True)
+
+    s = csub.add_parser("add", help="create a draft check derived from decisions, ACs or signal groups")
+    s.add_argument("--kind", required=True, choices=checks_mod.KINDS)
+    s.add_argument("--title", required=True)
+    s.add_argument("--statement", required=True, help="pass condition ('passes when …')")
+    s.add_argument("--level", choices=checks_mod.LEVELS, default="must-fix")
+    s.add_argument("--when", action="append", choices=checks_mod.WHEN_CODES)
+    s.add_argument("--derived-from", dest="derived_from", action="append", required=True,
+                   help="upstream D-…, <item>.ACn, or fp:<fingerprint> (repeatable)")
+    s.add_argument("--scope", dest="scopes", action="append", metavar="REPO:GLOB",
+                   help="override inherited scopes (repeatable)")
+    s.add_argument("--impl", help="where the check lives (string, JSON, or @file)")
+    s.add_argument("--oracle-evidence", dest="oracle_evidence",
+                   help="red run TR-…, killed mutant, or guard examples (string, JSON, or @file)")
+    s.add_argument("--guard-target", choices=(*checks_mod.SENSITIVE_GUARD_TARGETS, "lint", "other"),
+                   help="for guards: target area (permissions, hooks, always-on-rules, lint, other)")
+
+    s = csub.add_parser("transition", help="move a check between draft, active, suspect and retired")
+    s.add_argument("ref", help="check alias or ID")
+    s.add_argument("--status", required=True, choices=checks_mod.STATUSES)
+    s.add_argument("--approved-by", help="independent reviewer or person approving activation")
+    s.add_argument("--approval-words", help="person's approval words when person approval is required")
+    s.add_argument("--oracle-evidence", dest="oracle_evidence",
+                   help="oracle evidence to record before activation (string, JSON, or @file)")
+    s.add_argument("--reason", help="retirement or suspect reason")
+
+    s = csub.add_parser("sync", help="run mechanical check transitions (source_rev/supersede -> suspect) and probation")
+    s.add_argument("--dry-run", action="store_true", help="report changes without mutating records")
+
+    s = csub.add_parser("select", help="select active checks and scoped decisions for a diff, paths or item")
+    s.add_argument("--repo", help="logical repo name (required with --diff)")
+    s.add_argument("--diff", metavar="BASE", help="select checks covering files changed since BASE")
+    s.add_argument("--root", help="repo checkout path (default: current git top level)")
+    s.add_argument("--path", action="append", metavar="REPO:PATH", help="changed path (repeatable)")
+    s.add_argument("--item", help="iteration or task ref")
+
+    s = csub.add_parser("record", help="record check results from findings JSONL or an explicit check outcome")
+    s.add_argument("--from", dest="from_findings", help="structured findings JSONL file")
+    s.add_argument("--check", dest="check_ref", help="check alias or ID")
+    s.add_argument("--outcome", choices=("passed", "failed", "waived"))
+    s.add_argument("--acted", action="store_true", help="with failed: finding was fixed/acted on")
+    s.add_argument("--ignored", action="store_true", help="with failed: finding was ignored")
+    s.add_argument("--testrun", help="testrun alias (TR-…) backing a test check")
+    s.add_argument("--commit", help="commit SHA the result applies to")
+    s.add_argument("--waived-by", help="decided decision ref waiving a finding")
+    s.add_argument("--reason", help="reason for waiver or non-action")
+    s.add_argument("--by", help="reviewer or actor recording the result")
+    s.add_argument("--evidence", help="gate-evidence.json to record results into")
+
+    s = csub.add_parser("verify", help="verify selected checks before merge (MC-1..MC-6)")
+    s.add_argument("--repo", help="logical repo name (required with --diff)")
+    s.add_argument("--diff", metavar="BASE", help="verify checks covering files changed since BASE")
+    s.add_argument("--root", help="repo checkout path (default: current git top level)")
+    s.add_argument("--path", action="append", metavar="REPO:PATH", help="changed path (repeatable)")
+    s.add_argument("--item", help="iteration or task ref")
+    s.add_argument("--evidence", help="gate-evidence.json to read results from and write MC-5 checks key to")
+    s.add_argument("--findings", action="append", help="structured findings JSONL file (repeatable)")
+    s.add_argument("--results", help="JSON map (or @file) of check results {CK-...: {outcome, ...}}")
+
     for name in pure.COMMANDS:
         s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
         s.add_argument("--payload", help="JSON, '-' for stdin (default), or @file")
@@ -383,6 +445,58 @@ def run(a):
             th["group_sessions"] = a.group_sessions
         evs = signals_mod.load_events(sr)
         return signals_mod.group_events(evs, thresholds=th, state_root=sr if a.write else None), warnings
+    if a.cmd == "checks":
+        if a.ccmd == "add":
+            return checks_mod.add(
+                conf, db,
+                kind=a.kind, title=a.title, statement=a.statement,
+                derived_from=a.derived_from, level=a.level, when=a.when,
+                scopes=a.scopes,
+                impl=checks_mod._parse_json_or_text(a.impl),
+                oracle_evidence=checks_mod._parse_json_or_text(a.oracle_evidence),
+                guard_target=a.guard_target,
+            ), warnings
+        if a.ccmd == "transition":
+            return checks_mod.transition(
+                conf, db, a.ref, a.status,
+                approved_by=a.approved_by,
+                approval_words=a.approval_words,
+                oracle_evidence=checks_mod._parse_json_or_text(a.oracle_evidence),
+                reason=a.reason,
+            ), warnings
+        if a.ccmd == "sync":
+            return checks_mod.sync(conf, db, dry_run=a.dry_run), warnings
+        if a.ccmd == "select":
+            root = checkout(a) if a.diff else None
+            return checks_mod.select(
+                conf, db, repo=a.repo, base=a.diff, root=root,
+                paths=a.path, item=a.item,
+            ), warnings
+        if a.ccmd == "record":
+            return checks_mod.record(
+                conf, db,
+                from_findings=a.from_findings, check_ref=a.check_ref,
+                outcome=a.outcome, acted=a.acted, ignored=a.ignored,
+                testrun=a.testrun, commit=a.commit,
+                waived_by=a.waived_by, reason=a.reason, by=a.by,
+                evidence_path=a.evidence,
+            ), warnings
+        root = checkout(a) if a.diff else (Path(a.root).expanduser() if a.root else None)
+        parsed_results = checks_mod._parse_json_or_text(a.results) if a.results else None
+        if parsed_results is not None and not isinstance(parsed_results, dict):
+            raise checks_mod.ChecksError("--results must be a JSON object", "usage")
+        out = checks_mod.verify(
+            conf, db, repo=a.repo, base=a.diff, root=root,
+            paths=a.path, item=a.item, evidence_path=a.evidence,
+            findings_paths=a.findings, results=parsed_results,
+        )
+        if out.get("blocked"):
+            raise checks_mod.ChecksError(
+                f"merge check failed ({len(out['violations'])} violation(s))",
+                "merge_check",
+                result=out,
+            )
+        return out, warnings
     rules_path = Path(a.rules) if a.rules else conf.rules_path
     rules = intake.load_rules(rules_path) if rules_path else None
     q = intake.Intake(db, conf.project, rules)
@@ -433,7 +547,7 @@ def main(argv=None) -> int:
     except data_mod.DataError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_CONFLICT if exc.exit_code == 3 else EXIT_ERROR
-    except testing.TestsError as exc:
+    except (testing.TestsError, checks_mod.ChecksError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,

@@ -160,11 +160,14 @@ def head_commit(root: Path) -> tuple[str | None, bool]:
 
 # -- items and tokens
 
+TESTABLE_KINDS = ("iteration", "task", "decision", "check")
+
+
 def item_tokens(db, ref: str) -> tuple[dict, dict]:
     """The item and {ALIAS (upper case): record} for it and, for an iteration, its tasks."""
     rec = db.get(ref)
-    if rec["kind"] not in ("iteration", "task"):
-        raise TestsError(f"{label(rec)} is a {rec['kind']}; tests prove iterations and tasks", "usage")
+    if rec["kind"] not in TESTABLE_KINDS:
+        raise TestsError(f"{label(rec)} is a {rec['kind']}; tests prove iterations, tasks, decisions or checks", "usage")
     found = {rec["alias"].upper(): rec}
     if rec["kind"] == "iteration":
         for task in db.q(kind="task"):
@@ -294,6 +297,14 @@ def select(conf, db, repo: str, root: Path, item: str | None = None, base: str |
             if not mapped:
                 out["unmapped"].append(path)
         scoped = scope_aliases(db, repo, sources)
+        dec_scoped = {
+            k: v for k, v in scope_aliases(db, repo, sources, kinds=("decision",),
+                                           closed_statuses=("proposed", "rejected")).items()
+            if v[0]["data"].get("scope") != "person"
+        }
+        scoped.update(dec_scoped)
+        scoped.update(scope_aliases(db, repo, sources, kinds=("check",),
+                                    closed_statuses=("draft", "suspect", "retired")))
         if scoped:
             out["items"] = sorted(rec["alias"] for rec, _ in scoped.values())
             out["item_names"] = item_names(rec for rec, _ in scoped.values())
@@ -392,8 +403,8 @@ def record(conf, db, data: dict, *, verifies: list[str], by: str | None, transcr
         data = {**data, "outcome": "no_tests"}
     targets = [db.get(ref) for ref in verifies]
     for t in targets:
-        if t["kind"] not in ("iteration", "task"):
-            raise TestsError(f"{label(t)} is a {t['kind']}; a run verifies iterations or tasks", "usage")
+        if t["kind"] not in TESTABLE_KINDS:
+            raise TestsError(f"{label(t)} is a {t['kind']}; a run verifies iterations, tasks, decisions or checks", "usage")
     total = data.get("counts", {}).get("total")
     data = {**data, "title": f"{data['mode']} tests of {data['repo']}: {data['outcome']}"
                              + (f" ({total})" if total is not None else ""),

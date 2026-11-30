@@ -21,6 +21,7 @@ KINDS = {
     "release": ("rel", "R", False),
     "research": ("res", "RS", False),
     "testrun": ("tr", "TR", False),
+    "check": ("ck", "CK", False),
     "intake": ("in", "IN", True),
     "note": ("note", "N", True),
 }
@@ -32,11 +33,15 @@ STATES = {
     "iteration": WORK_STATES,
     "task": WORK_STATES,
     "decision": ("proposed", "decided", "rejected"),
+    "check": ("draft", "active", "suspect", "retired"),
 }
-DEFAULT_STATE = {"iteration": "draft", "task": "draft", "decision": "proposed"}
+DEFAULT_STATE = {"iteration": "draft", "task": "draft", "decision": "proposed", "check": "draft"}
 
 DECISION_TYPES = ("product", "technical", "process")
 DECISION_SCOPES = ("loome", "project", "person")
+CHECK_KINDS = ("test", "guard", "rubric")
+CHECK_LEVELS = ("must-fix", "suggestion")
+CHECK_WHEN_CODES = ("P", "D", "R", "M", "V", "C", "S")
 
 REL_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 
@@ -148,6 +153,53 @@ def validate(kind: str, data: dict) -> dict:
         if "scope" in out and out["scope"] is not None:
             if not isinstance(out["scope"], str) or out["scope"] not in DECISION_SCOPES:
                 raise ModelError("invalid", f"decision scope must be one of {', '.join(DECISION_SCOPES)}")
+    if kind == "check":
+        ckind = out.get("kind")
+        if not isinstance(ckind, str) or ckind not in CHECK_KINDS:
+            raise ModelError("invalid", f"check kind must be one of {', '.join(CHECK_KINDS)}")
+        stmt = out.get("statement")
+        if not isinstance(stmt, str) or not stmt.strip():
+            raise ModelError("invalid", "check needs a non-empty statement")
+        out.setdefault("level", "must-fix")
+        if not isinstance(out["level"], str) or out["level"] not in CHECK_LEVELS:
+            raise ModelError("invalid", f"check level must be one of {', '.join(CHECK_LEVELS)}")
+        df = out.get("derived_from")
+        if isinstance(df, str):
+            df = [df]
+        if not isinstance(df, list) or not df or not all(isinstance(v, str) and v.strip() for v in df):
+            raise ModelError("invalid", "check derived_from must be a non-empty list of strings")
+        out["derived_from"] = [v.strip() for v in df]
+        if "when" in out and out["when"] is not None:
+            when = [out["when"]] if isinstance(out["when"], str) else out["when"]
+            if (not isinstance(when, list)
+                    or not all(isinstance(w, str) and w in CHECK_WHEN_CODES for w in when)):
+                raise ModelError("invalid", f"check when entries must be in {', '.join(CHECK_WHEN_CODES)}")
+            out["when"] = list(dict.fromkeys(when))
+        if "source_rev" in out and out["source_rev"] is not None:
+            sr = out["source_rev"]
+            if not isinstance(sr, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in sr.items()):
+                raise ModelError("invalid", "check source_rev must be an object mapping upstream IDs to revision hashes")
+        if "source_links" in out and out["source_links"] is not None:
+            sl = out["source_links"]
+            if (not isinstance(sl, dict)
+                    or not all(isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v)
+                               for k, v in sl.items())):
+                raise ModelError("invalid", "check source_links must map upstream IDs to lists of link signatures")
+        if "counts" in out and out["counts"] is not None:
+            counts = out["counts"]
+            if not isinstance(counts, dict):
+                raise ModelError("invalid", "check counts must be an object")
+            for ckey in ("hit", "acted", "ignored"):
+                if ckey in counts:
+                    cval = counts[ckey]
+                    if isinstance(cval, bool) or not isinstance(cval, int) or cval < 0:
+                        raise ModelError("invalid", f"check counts.{ckey} must be a non-negative integer")
+            for tkey in ("last_hit", "last_selected"):
+                if tkey in counts and counts[tkey] is not None and not isinstance(counts[tkey], str):
+                    raise ModelError("invalid", f"check counts.{tkey} must be a string or null")
+        for skey in ("approved_by", "approval_words", "retired_reason"):
+            if skey in out and out[skey] is not None and not isinstance(out[skey], str):
+                raise ModelError("invalid", f"check {skey} must be a string")
     for key in ("projects", "scopes", "topics", "legacy", "repos"):
         if key in out:
             value = out[key]
