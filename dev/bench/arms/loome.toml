@@ -36,10 +36,8 @@ run = ["python3", "{loome_src}/install/loome.py", "migrate", "config", "--from",
        "--to", "{cwd}"]
 requires = "loome migrate config"
 
-[[steps]]
-# The importer also reads local/intake/items/*.json; the same files go to arm A.
-name = "copy intake queue"
-run = "builtin:copy_intake"
+# The importer also reads local/intake/items/*.json. No queue is copied from the live workspace;
+# tasks ship queue items as fixtures (setup.sh), which the [[post_setup]] import picks up.
 
 [[steps]]
 name = "loome data init"

@@ -23,11 +23,10 @@ run = "builtin:overlay_working_tree"
 name = "copy ignored host config"
 run = "builtin:copy_host_config"
 
-[[steps]]
+# No intake queue is copied from the live workspace (it holds real user items and changes between
+# runs); a task that needs queue items ships them as fixtures through its setup.sh.
 # No [[post_setup]] steps: this harness reads local/intake/items/ directly at run time, so
 # queue items a task's setup.sh adds are seen without a re-import (arm B re-imports them).
-name = "copy intake queue"
-run = "builtin:copy_intake"
 
 [[steps]]
 name = "link skills"

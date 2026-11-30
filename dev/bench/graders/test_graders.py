@@ -76,7 +76,8 @@ def apply_case(case_dir: Path | None, root: Path, tmp: Path, task_id: str) -> Pa
         ov = case_dir / "overlay"
         if ov.is_dir():
             for rd in ov.iterdir():
-                shutil.copytree(rd, root / rd.name, dirs_exist_ok=True)
+                # Symlinks stay links: a reference may add one (a skill exposed through .agents/skills).
+                shutil.copytree(rd, root / rd.name, dirs_exist_ok=True, symlinks=True)
         tj = case_dir / "trial.json"
         if tj.exists():
             trial.update(json.loads(tj.read_text()))

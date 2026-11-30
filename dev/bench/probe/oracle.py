@@ -15,7 +15,7 @@ post-setup import). For every task and every arm:
                            no [oracle] state passes with "no derived state".
      live_inputs           WARN when the builder put files into a checkout that come neither from
                            the pinned repos, the task's setup.sh nor the harness (for example the
-                           live workspace intake queue copied by copy_intake)
+                           live workspace intake queue the former copy_intake step copied)
      ref_not_preapplied    the untouched state does not already contain gold/ref's changes (a file
                            the reference adds, or its new content); catches a harness overlay that
                            ships the task's answer (add-skill-with-budget in arm A)
@@ -33,7 +33,8 @@ with `trash`, deleted only under a temp dir) unless --keep. Graders and builds r
 run_matrix.py (same env, same argv).
 
 Also flagged: live_inputs (WARN), files the builder copied in from outside the pinned repos, the
-task data and the harness (copy_intake puts the live workspace intake queue into every arm).
+task data and the harness (the former copy_intake step put the live workspace intake queue into
+every arm).
 
 Run time on this machine (2026-11-30): arm A builds in about 1.5 s, arm B in about 4.5 s (loome
 install, migrate config, data init and import, restore, fingerprint); with graders a task takes

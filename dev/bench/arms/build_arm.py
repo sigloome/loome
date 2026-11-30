@@ -300,7 +300,15 @@ def overlay_working_tree(ctx):
     listing = sh(["git", "-C", src, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
                   *OVERLAY_PATHS]).stdout.split("\0")
     ctx.overlaid = []
+    # task.toml `overlay_exclude`: paths (files or directories, relative to the workspace checkout)
+    # that are part of the task's answer and must stay as they are at the task's base sha, even when
+    # today's working tree has them (add-skill-with-budget: the finished skill is in modules/).
+    excl = [e.strip("/") for e in ctx.task.get("overlay_exclude", [])]
+    ctx.overlay_excluded = []
     for rel in sorted({p for p in listing if p}):
+        if any(rel == e or rel.startswith(e + "/") for e in excl):
+            ctx.overlay_excluded.append(rel)
+            continue
         s, d = src / rel, dest / rel
         if not (s.exists() or s.is_symlink()):  # deleted in the working tree
             if d.exists() or d.is_symlink():
@@ -325,17 +333,8 @@ def commit_baseline(ctx):
     sh(["git", "-C", ctx.cwd, "commit", "-q", "--allow-empty", "--no-verify", "-m", "bench fixture"])
 
 
-def copy_intake(ctx):
-    """The workspace's git-ignored intake queue (local/intake). Both arms get the same files;
-    arm B's `loome data import` reads them from <cwd>/local/intake. local/requirements is
-    not copied (2 GB of private process records)."""
-    src = ctx.workspace_src / "local" / "intake"
-    if src.is_dir():
-        shutil.copytree(src, ctx.cwd / "local" / "intake", dirs_exist_ok=True, symlinks=False)
-
-
 BUILTINS = {"overlay_working_tree": overlay_working_tree, "commit_baseline": commit_baseline,
-            "copy_intake": copy_intake, "checkout_repos": checkout_repos, "copy_host_config": copy_host_config,
+            "checkout_repos": checkout_repos, "copy_host_config": copy_host_config,
             "strip_harness": strip_harness, "project_config": project_config}
 
 
@@ -654,6 +653,8 @@ def main(argv=None):
         if a.arm == "workspace":
             # Harness overlaid from the working tree: record its source and hash every overlaid file.
             fp["harness_source"] = "working-tree"
+            fp["overlay_exclude"] = ctx.task.get("overlay_exclude", [])
+            fp["overlay_excluded"] = getattr(ctx, "overlay_excluded", [])
             fp["dirty"] = dirty
             fp["harness_ref"] = sh(["git", "-C", ctx.workspace_src, "branch", "--show-current"]).stdout.strip()
             fp["task_base_sha"] = next(r["sha"] for r in repo_list(ctx) if r["id"] == "workspace")
