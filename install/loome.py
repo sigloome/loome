@@ -260,6 +260,12 @@ def main(argv: list[str] | None = None) -> int:
             print("usage: loome ext-hook NAME", file=sys.stderr)
             return 2
         return extensions.run_hook(SOURCE_ROOT, argv[1], sys.stdin.buffer.read())
+    if argv and argv[0] == "decisions":
+        # Forward to core/decisions/loome_decisions.py so `loome decisions --help` and subcommands pass through.
+        decisions_dir = SOURCE_ROOT / "core" / "decisions"
+        sys.path.insert(0, str(decisions_dir))
+        import loome_decisions  # noqa: PLC0415
+        return loome_decisions.main(argv[1:])
     if argv and argv[0] == "retention-clean":
         # git runs this as `<cmd> %f` with the staged content on stdin.
         path = argv[1] if len(argv) > 1 else ""

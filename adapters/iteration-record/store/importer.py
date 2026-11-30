@@ -31,6 +31,8 @@ OVERTURN_WORD = re.compile(r"推翻|作废")
 D_REF = re.compile(r"D-\d+")
 T_REF = re.compile(r"(?<![A-Za-z0-9])T-\d+")
 REPO_ROW = re.compile(r"^\|\s*\[([\w.-]+)/([\w.-]+)\]\(")
+TYPE_PREFIX = re.compile(r"^\s*\[(product|technical|process)\]\s*", re.I)
+VALID_TYPES = ("product", "technical", "process")
 
 
 def _split_row(line: str) -> list[str]:
@@ -144,11 +146,20 @@ def _decisions(root, d, code, it_key, project, repos, issues):
             if not D_ROW.match(line):
                 continue
             cells = _split_row(line)
-            if len(cells) != 5:
-                issues.append({"source": f"{rel}:{n}", "reason": f"expected 5 columns, found {len(cells)}",
+            if len(cells) not in (5, 6):
+                issues.append({"source": f"{rel}:{n}", "reason": f"expected 5 columns (or 6 with type), found {len(cells)}",
                                "text": line[:120]})
                 continue
-            ref, date, question, words, status = cells
+            if len(cells) == 6:
+                ref, date, question, words, status, raw_type = cells
+            else:
+                ref, date, question, words, status = cells
+                raw_type = ""
+            dec_type = raw_type.strip().lower() if raw_type.strip().lower() in VALID_TYPES else None
+            if dec_type is None:
+                tm = TYPE_PREFIX.match(status)
+                if tm:
+                    dec_type = tm.group(1).lower()
             dnum = _norm_d(ref)
             base_key = f"decision:{code}/{dnum}"
             # The key this row gets if it is kept: the second and later rows sharing a number
@@ -188,6 +199,9 @@ def _decisions(root, d, code, it_key, project, repos, issues):
                     "status": "decided" if ("已决定" in status or "取代" in status) else "proposed",
                     "legacy": [f"{code}/{dnum}", f"{code}/{ref}"] if ref != dnum else [f"{code}/{dnum}"],
                     "source": f"{rel}:{n}"}
+            if dec_type:
+                data["type"] = dec_type
+                data["scope"] = "project"
             mentioned = _mentioned_repos(" ".join(cells), repos)
             if mentioned:
                 data["repos"] = mentioned

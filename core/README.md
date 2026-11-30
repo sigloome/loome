@@ -7,7 +7,8 @@ Put here:
 - `rules/`: the always-on working rules in full (when to ask, change scope, delegation, shell commands, artifact placement). See [rules/README.md](rules/README.md).
 - General skills (`skills/<name>/SKILL.md`), contracts, port definitions, and port-level common logic (access control, confirming external writes, and so on).
 - `formats/`: host formats several tools share.
-- `hooks/`: the built-in agent hooks (commit check, delete guard, doc size), each declared once and registered by the host adapters. See [hooks/README.md](hooks/README.md).
+- `hooks/`: the built-in agent hooks (session rules, commit check, delete guard, doc size, decision capture), each declared once and registered by the host adapters. See [hooks/README.md](hooks/README.md).
+- `decisions/`: the batched decision-capture ledger, review bundle builder, deterministic verbatim recorder and batch labeler (`loome decisions`). See [decisions/README.md](decisions/README.md).
 - `environments/`: environment profiles (local, cloud, bot, colleague) that `loome restore --env` reads.
 - `permissions.json`: loome's default permission policy (which commands run without asking, which ask, which are refused), rendered by each host adapter. It names commands, not agent hosts or services. See "Permission policy" in [install/README.md](../install/README.md).
 - `delivery-workflow/`: the generic delivery workflow (intake, iterations, tasks, phases and gates) behind the `triaging-intake`, `requirements-management` and `development-workflow` skills. See [delivery-workflow/README.md](delivery-workflow/README.md).

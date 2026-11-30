@@ -4,6 +4,8 @@ Only confirmed decisions are recorded, newest first. When the user makes or chan
 
 The sections live in topic files under [decisions/](decisions/); this file is their index. **To record a new decision**, add its section at the top of the matching topic file (newest first; a new topic file only when none fits) and add its line at the top of the index below. Section titles stay as cited elsewhere ("docs/decisions.md <date> (<title>)"), so find a cited section here by its title.
 
+**Labels** (2026-11-30, "decision labels and the capture loop"): every decision carries three labels — one primary `type` (`product`: what loome/the project does, scope, user-visible behaviour and policy; `technical`: how it is built — layout, formats, mechanisms, tooling; `process`: how work, reviews and records run), one `scope` (`loome`: shared harness; `project`: project repo and store; `person`: user-managed env repo), and `repos` (affected business repos by registry name, omitted when none). Mixed decisions stay one record whose primary `type` is what the user's words decide. Write `Labels: type=<t>, scope=<s>` (plus `, repos=<r1,r2>` when non-empty) right under the section heading, and `[<t>|<s>]` after the date on its index line so the index can be filtered with grep.
+
 ## Index
 
 - 2026-11-30 [automatic feedback chain: opt-in per stage](decisions/delivery-workflow.md#2026-11-30-automatic-feedback-chain-opt-in-per-stage)

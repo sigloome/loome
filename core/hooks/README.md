@@ -8,6 +8,9 @@ loome's built-in agent hooks, ported from the workspace. Each is declared once i
 | `commit-gate` | `pre_tool_use` / `Bash` | [commit_gate.py](commit_gate.py) | a `git commit` would take a Markdown file over a BLOCK budget, a file staged in a restored clone whose retention mode is strip or ignore, or the branch's gate evidence fails |
 | `rm-guard` | `pre_tool_use` / `Bash` | [rm_guard.py](rm_guard.py) | `rm`, `unlink` or `find -delete` targets something outside a temporary directory (use `trash`) |
 | `doc-size` | `post_tool_use` / `Write\|Edit\|MultiEdit` | [doc_size.py](doc_size.py) `hook` | the edited Markdown file is over its budget (WARN or BLOCK), so the agent splits it now |
+| `capture-prompt` | `user_prompt_submit` / (none) | [capture_ledger.py](capture_ledger.py) `prompt` | never; appends raw user prompts from in-scope repos (`loome`, project, mapped business repos) to the private machine-local ledger `<state-root>/capture/ledger.jsonl` (0600, 90-day retention, never exported) |
+| `capture-stop` | `stop` / (none) | [capture_ledger.py](capture_ledger.py) `stop` | never; appends `last_assistant_message` to the same ledger so short user replies pair with the question they answered |
+| `capture-ask` | `post_tool_use` / `AskUserQuestion` | [capture_ledger.py](capture_ledger.py) `ask` | never; appends structured question/answer payloads when the host exposes them |
 
 Host commands are `f="{loome}/core/hooks/<script>"; [ -f "$f" ] || exit 0; exec python3 "$f"`: once the install is gone the pointer does nothing instead of blocking every tool call.
 

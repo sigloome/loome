@@ -27,10 +27,13 @@ A decision is a `decision` record:
 | --- | --- |
 | `title` | the question in one line |
 | `status` | `proposed` (asked, not answered), `decided`, `rejected` |
+| `type` | primary type: `product`, `technical` or `process` (for mixed decisions, the type of what the user's words decide) |
+| `scope` | `loome`, `project` or `person` |
 | `question`, `recommendation` | what was asked and the agent's recommendation with its reason |
 | `decision`, `decided_by`, `decided_at` | the answer, one named decider (never "everyone agreed"), the date |
 | `user_words` | the decider's reply verbatim, when the decider is the user |
-| `repos`, `scopes` | the repos and `<repo>:<path glob>` it constrains, so reviews can find it by path |
+| `source` | optional capture provenance `{host, session_id, turn_id, ts, ledger_id}` when recorded from the capture ledger |
+| `repos`, `scopes` | the affected business repos (by registry name) and `<repo>:<path glob>` it constrains, so reviews can find it by path |
 
 Links: `applies_to` the iteration and any task it constrains; `supersedes` an older decision it replaces; `revises` one it narrows; `conflicts_with` one in force that it contradicts, until the user settles it (`delivery.py decisions` flags the pair).
 

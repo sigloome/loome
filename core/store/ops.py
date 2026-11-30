@@ -203,7 +203,8 @@ TEXT_FIELDS = ("title", "body", "summary", "question", "recommendation", "decisi
 
 
 def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=None,
-          text=None, include_superseded=False, repo=None) -> list[dict]:
+          text=None, include_superseded=False, repo=None, decision_type=None,
+          decision_scope=None) -> list[dict]:
     # text: one word or a list of them; a record matches when it contains any.
     words = [w.lower() for w in ([text] if isinstance(text, str) else text or []) if w]
     links = present_links(db)
@@ -233,6 +234,10 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
         if project and project != data.get("project") and project not in data.get("projects", []):
             continue
         if status and data.get("status") != status:
+            continue
+        if decision_type and data.get("type") != decision_type:
+            continue
+        if decision_scope and data.get("scope") != decision_scope:
             continue
         if path and not _matches_path(data.get("scopes", []), path):
             continue
@@ -286,6 +291,7 @@ def brief(item: dict, clip: int) -> dict:
         return text if len(text) <= clip else text[:clip] + "…"
 
     out = {**_brief_name(item), "rev": item["rev"], "status": data.get("status"),
+           "type": data.get("type"), "scope": data.get("scope"), "repos": data.get("repos"),
            "date": data.get("date") or data.get("decided_at"),
            "title": cut(data.get("title") or ""),
            "text": next((cut(data[k]) for k in BRIEF_TEXT_FIELDS if data.get(k)), ""),

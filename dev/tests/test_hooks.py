@@ -68,7 +68,7 @@ class RegistrationTests(LoomeTestCase):
     def test_user_install_registers_all_on_claude_and_commit_gate_on_codex(self):
         self.ok(self.install_user())
         claude = self.claude_hooks()
-        self.assertEqual(sorted(claude), ["PostToolUse", "PreToolUse", "SessionStart"])
+        self.assertEqual(sorted(claude), ["PostToolUse", "PreToolUse", "SessionStart", "Stop", "UserPromptSubmit"])
         rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f"'
         # No matcher: Claude runs it for every source, including "compact".
         self.assertEqual(claude["SessionStart"], [{"hooks": [{"type": "command", "command": rules_cmd}]}])
@@ -76,15 +76,22 @@ class RegistrationTests(LoomeTestCase):
         self.assertEqual(self.commands(claude["PreToolUse"]), [
             'f="$HOME/.loome/core/hooks/commit_gate.py"; [ -f "$f" ] || exit 0; exec python3 "$f"',
             'f="$HOME/.loome/core/hooks/rm_guard.py"; [ -f "$f" ] || exit 0; exec python3 "$f"'])
-        self.assertEqual(claude["PostToolUse"][0]["matcher"], "Write|Edit|MultiEdit")
+        self.assertEqual([e["matcher"] for e in claude["PostToolUse"]],
+                         ["Write|Edit|MultiEdit", "AskUserQuestion"])
         self.assertIn('exec python3 "$f" hook', self.commands(claude["PostToolUse"])[0])
+        self.assertIn('capture_ledger.py', self.commands(claude["PostToolUse"])[1])
+        self.assertIn('capture_ledger.py', self.commands(claude["UserPromptSubmit"])[0])
+        self.assertIn('capture_ledger.py', self.commands(claude["Stop"])[0])
         codex = json.loads((self.codex_home / "hooks.json").read_text())["hooks"]
-        self.assertEqual(sorted(codex), ["PreToolUse", "SessionStart"])
+        self.assertEqual(sorted(codex), ["PreToolUse", "SessionStart", "Stop", "UserPromptSubmit"])
         self.assertEqual(self.commands(codex["PreToolUse"]), [self.commands(claude["PreToolUse"])[0]])
         self.assertEqual(self.commands(codex["SessionStart"]), [rules_cmd])
-        # Codex runs only trusted hooks: install trusts the commit gate and the rules hook.
+        self.assertEqual(self.commands(codex["UserPromptSubmit"]), self.commands(claude["UserPromptSubmit"]))
+        self.assertEqual(self.commands(codex["Stop"]), self.commands(claude["Stop"]))
+        # Codex runs only trusted hooks: install trusts commit gate, rules, and capture hooks.
         state = tomllib.loads((self.codex_home / "config.toml").read_text())["hooks"]["state"]
-        self.assertEqual(sorted(k.rsplit(":", 3)[1] for k in state), ["pre_tool_use", "session_start"])
+        self.assertEqual(sorted(k.rsplit(":", 3)[1] for k in state),
+                         ["pre_tool_use", "session_start", "stop", "user_prompt_submit"])
         self.assertTrue(all(v["trusted_hash"].startswith("sha256:") for v in state.values()))
         self.ok(self.loome("doctor", script=self.home / ".loome/install/loome.py"))
         before = self.snapshot(self.home), self.snapshot(self.codex_home)

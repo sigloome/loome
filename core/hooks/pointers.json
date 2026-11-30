@@ -26,6 +26,25 @@
       "event": "post_tool_use",
       "matcher": "Write|Edit|MultiEdit",
       "command": "f=\"{loome}/core/hooks/doc_size.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" hook"
+    },
+    {
+      "kind": "hook",
+      "id": "capture-prompt",
+      "event": "user_prompt_submit",
+      "command": "f=\"{loome}/core/hooks/capture_ledger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" prompt"
+    },
+    {
+      "kind": "hook",
+      "id": "capture-stop",
+      "event": "stop",
+      "command": "f=\"{loome}/core/hooks/capture_ledger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" stop"
+    },
+    {
+      "kind": "hook",
+      "id": "capture-ask",
+      "event": "post_tool_use",
+      "matcher": "AskUserQuestion",
+      "command": "f=\"{loome}/core/hooks/capture_ledger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" ask"
     }
   ]
 }

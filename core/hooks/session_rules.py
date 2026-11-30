@@ -236,10 +236,46 @@ def personal_rules(cwd: str | None) -> str | None:
         sys.path.pop(0)
 
 
+def pending_decision_notice(core: Path = CORE) -> str | None:
+    """One-line notice when unreviewed captured user turns pass the count or age threshold.
+
+    Never runs an LLM and returns None silently when the capture ledger is empty or missing.
+    """
+    install = core.parent
+    decisions_dir = core / "decisions"
+    if not decisions_dir.is_dir():
+        return None
+    try:
+        sys.path.insert(0, str(decisions_dir))
+        import ledger as capture_ledger  # noqa: PLC0415
+        if capture_ledger.is_bot_environment(install):
+            return None
+        state_root = capture_ledger.resolve_state_root(install)
+        if not (state_root / "capture" / "ledger.jsonl").is_file():
+            return None
+        summary = capture_ledger.pending_summary(
+            state_root, retention_days=capture_ledger.retention_days_for(install)
+        )
+    except Exception:  # noqa: BLE001 - a broken capture ledger must never block sessions
+        return None
+    finally:
+        if sys.path and sys.path[0] == str(decisions_dir):
+            sys.path.pop(0)
+    if not summary.get("should_notify"):
+        return None
+    count = summary["pending_count"]
+    age_h = summary.get("oldest_age_hours") or 0
+    age_txt = f", oldest {int(age_h)}h" if age_h >= 1 else ""
+    loome_ref = "~/.loome" if install.resolve() == (Path(os.path.expanduser("~")).resolve() / ".loome") else ".loome"
+    return (f"Decision review: {count} unreviewed user turn(s){age_txt}. "
+            f"Run `python3 {loome_ref}/install/loome.py decisions review` (skill `reviewing-decisions`).\n")
+
+
 def combined(rules: str | None, project: str | None, personal: str | None,
-             project_ptr, personal_ptr) -> str | None:
+             project_ptr, personal_ptr, notice: str | None = None) -> str | None:
     """loome's rules whole, then project and personal rules in full if they fit
-    (fits()), else as pointers (project rules keep priority over personal ones)."""
+    (fits()), else as pointers (project rules keep priority over personal ones),
+    then any pending decision-review notice if it fits."""
     text = rules or ""
     for part, pointer in ((project, project_ptr), (personal, personal_ptr)):
         if not part:
@@ -249,6 +285,8 @@ def combined(rules: str | None, project: str | None, personal: str | None,
             if not part or not fits(f"{text}\n{part}"):
                 continue  # not even the pointer fits: loome's rules keep the room
         text = f"{text}\n{part}" if text else part
+    if notice and fits(f"{text}\n{notice}"):
+        text = f"{text}\n{notice}" if text else notice
     return text or None
 
 
@@ -263,7 +301,8 @@ def main() -> int:
     if repo_install_elsewhere(cwd):
         return 0
     text = combined(rules_text(), project_rules(cwd), personal_rules(cwd),
-                    lambda: project_pointer(cwd), lambda: personal_pointer(cwd))
+                    lambda: project_pointer(cwd), lambda: personal_pointer(cwd),
+                    notice=pending_decision_notice())
     if not text:
         return 0
     event = payload.get("hook_event_name")

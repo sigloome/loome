@@ -35,6 +35,9 @@ STATES = {
 }
 DEFAULT_STATE = {"iteration": "draft", "task": "draft", "decision": "proposed"}
 
+DECISION_TYPES = ("product", "technical", "process")
+DECISION_SCOPES = ("loome", "project", "person")
+
 REL_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 
 
@@ -138,6 +141,13 @@ def validate(kind: str, data: dict) -> dict:
         out.setdefault("status", DEFAULT_STATE[kind])
         if out["status"] not in STATES[kind]:
             raise ModelError("invalid", f"{kind} status must be one of {', '.join(STATES[kind])}")
+    if kind == "decision":
+        if "type" in out and out["type"] is not None:
+            if not isinstance(out["type"], str) or out["type"] not in DECISION_TYPES:
+                raise ModelError("invalid", f"decision type must be one of {', '.join(DECISION_TYPES)}")
+        if "scope" in out and out["scope"] is not None:
+            if not isinstance(out["scope"], str) or out["scope"] not in DECISION_SCOPES:
+                raise ModelError("invalid", f"decision scope must be one of {', '.join(DECISION_SCOPES)}")
     for key in ("projects", "scopes", "topics", "legacy", "repos"):
         if key in out:
             value = out[key]

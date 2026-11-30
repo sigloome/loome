@@ -160,7 +160,7 @@ def machine_data_shared(scope: Scope) -> list[str]:
     if not person or not (Path(person) / ".git").exists():
         return []
     hits = [f for f in _tracked(Path(person))
-            if f.endswith(_MACHINE_ONLY) or f.split("/", 1)[0] in (LOCAL_NAME, "data")]
+            if f.endswith(_MACHINE_ONLY) or f.split("/", 1)[0] in (LOCAL_NAME, "data", "capture")]
     return ([f"the env repo {person} tracks machine-only data, which syncing would copy to "
              f"other machines: {_listed(hits)}" + _UNTRACK] if hits else [])
 

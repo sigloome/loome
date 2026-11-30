@@ -105,10 +105,13 @@ def fields_from(args) -> dict:
             data[key] = json.loads(value)
         except ValueError:
             data[key] = value
-    for name in ("title", "status", "project", "parent"):
+    for name in ("title", "status", "project", "parent", "type", "scope"):
         value = getattr(args, name, None)
         if value is not None:
             data[name] = value
+    repos = getattr(args, "repo", None)
+    if repos:
+        data["repos"] = list(repos)
     return data
 
 
@@ -183,7 +186,8 @@ def get_records(db, args, warnings: list[str]):
 def query_records(db, args, warnings: list[str]):
     out = ops.query(db, kind=args.kind, project=args.project, status=args.status, linked=args.linked,
                     rel=args.rel, path=args.path, text=args.text,
-                    include_superseded=args.include_superseded, repo=args.repo)
+                    include_superseded=args.include_superseded, repo=args.repo,
+                    decision_type=args.type, decision_scope=args.scope)
     total = len(out)
     out = out[args.offset:]
     if args.limit:
@@ -210,6 +214,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--status")
     a.add_argument("--project")
     a.add_argument("--parent", help="iteration of a task")
+    a.add_argument("--type", choices=model.DECISION_TYPES, help="decision type: product, technical or process")
+    a.add_argument("--scope", choices=model.DECISION_SCOPES, help="decision scope: loome, project or person")
+    a.add_argument("--repo", action="append", help="affected business repo by registry name (repeatable)")
     a.add_argument("--data", help="JSON object, '-' for stdin, or @file")
     a.add_argument("--set", action="append", metavar="KEY=VALUE")
     a.add_argument("--op-id", help="idempotency key")
@@ -222,6 +229,9 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--status")
     u.add_argument("--project")
     u.add_argument("--parent")
+    u.add_argument("--type", choices=model.DECISION_TYPES, help="decision type: product, technical or process")
+    u.add_argument("--scope", choices=model.DECISION_SCOPES, help="decision scope: loome, project or person")
+    u.add_argument("--repo", action="append", help="affected business repo by registry name (repeatable)")
     u.add_argument("--data")
     u.add_argument("--set", action="append", metavar="KEY=VALUE")
     u.add_argument("--replace", action="store_true", help="replace data instead of merging keys")
@@ -237,6 +247,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--kind", choices=sorted(model.KINDS))
     q.add_argument("--project")
     q.add_argument("--status")
+    q.add_argument("--type", choices=model.DECISION_TYPES, help="decisions with this type")
+    q.add_argument("--scope", choices=model.DECISION_SCOPES, help="decisions with this scope")
     q.add_argument("--linked", help="only records linked to this one")
     q.add_argument("--rel", help="with --linked: only this relation")
     q.add_argument("--path", help="<repo>:<path>; records whose scopes match")

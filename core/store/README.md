@@ -25,8 +25,9 @@ Python standard library only.
   - An ambiguous reference fails with `ambiguous` and lists the candidates.
 - **Data:** a JSON object with a required `title`.
   - Iterations and tasks have `status` in the 7 work-item states (`draft` by default). Decisions are `proposed`, `decided` or `rejected`.
+  - Decisions carry optional labels: `type` (`product`, `technical` or `process`), `scope` (`loome`, `project` or `person`) and `repos` (affected business repos by registry name). Captured decisions also record `source` (`{host, session_id, turn_id, ts, ledger_id}`).
   - A task's `parent` is its one iteration.
-  - `projects`, `scopes` (`<repo>:<path glob>`), `topics` and `legacy` are lists of strings.
+  - `projects`, `scopes` (`<repo>:<path glob>`), `topics`, `repos` and `legacy` are lists of strings.
 - **Versions:** every change is a new version. A version is identified by a hash of its ID, kind, parent hashes and data, and its `rev` is the length of its longest chain. Old versions are never changed.
 - **Test runs** (`testrun`) record one run of a repo's tests: command, selection, counts, outcome, commit. They link `verifies` to the iterations and tasks they prove, and are written by `delivery.py test` (`core/delivery-workflow/docs/tests.md`).
 - **Links:** typed edges `src rel dst` (`supersedes`, `applies_to`, `ships_in`, `led_to`, `relates`, `verifies`, …).
@@ -47,10 +48,10 @@ The database is `<state root>/data/loome.db`, using the state root of the instal
 | command | what it does |
 | --- | --- |
 | `init` | create the store (an existing one is left as it is) |
-| `add <kind> --title … [--status/--project/--parent] [--data JSON\|-\|@file] [--set k=v] [--op-id ID] [--dry-run]` | add a record. Repeating the same `--op-id` returns the first result |
+| `add <kind> --title … [--status/--project/--parent/--type/--scope/--repo] [--data JSON\|-\|@file] [--set k=v] [--op-id ID] [--dry-run]` | add a record. Repeating the same `--op-id` returns the first result |
 | `update <ref> [--expect-rev N] [fields…] [--replace]` | write a new version. A stale `--expect-rev` fails with exit 3 |
-| `get <ref> [<ref> …] [--brief] [--clip N] [--fields a,b]` | one record with its links; several refs give a list, and a ref that matches nothing becomes an error entry plus a warning. `--brief` keeps `number` and `full_number` (`alias` only for a record without a number), `rev`, `status`, `date`, `title`, `text` (the decision, else the next text field), `revised_by`, `superseded_by` and `conflicts`; `--clip N` implies it and cuts `title` and `text` (default 100, `0` keeps them whole) |
-| `q [--kind] [--project] [--status] [--linked REF [--rel R]] [--path repo:path] [--repo NAME] [--text T] [--include-superseded] [--limit N] [--offset N] [--brief] [--clip N] [--fields]` | query records; `--brief` and `--clip` work as for `get`, and a limited result warns how many matched. `--repo` matches records that list the repo in `repos` or have a scope in it. `--text` searches `title`, `body`, `summary` and a decision's `question`, `recommendation`, `decision` and `user_words` |
+| `get <ref> [<ref> …] [--brief] [--clip N] [--fields a,b]` | one record with its links; several refs give a list, and a ref that matches nothing becomes an error entry plus a warning. `--brief` keeps `number` and `full_number` (`alias` only for a record without a number), `rev`, `status`, `type`, `scope`, `repos`, `date`, `title`, `text` (the decision, else the next text field), `revised_by`, `superseded_by` and `conflicts`; `--clip N` implies it and cuts `title` and `text` (default 100, `0` keeps them whole) |
+| `q [--kind] [--project] [--status] [--type T] [--scope S] [--linked REF [--rel R]] [--path repo:path] [--repo NAME] [--text T] [--include-superseded] [--limit N] [--offset N] [--brief] [--clip N] [--fields]` | query records; `--brief` and `--clip` work as for `get`, and a limited result warns how many matched. `--type` and `--scope` filter decisions by label. `--repo` matches records that list the repo in `repos` or have a scope in it. `--text` searches `title`, `body`, `summary` and a decision's `question`, `recommendation`, `decision` and `user_words` |
 | `history <ref>` | every version of a record |
 | `link` / `unlink <src> <rel> <dst>` | add or remove a link |
 | `merge <file.db\|export.jsonl> [--include-private] [--dry-run]` | merge another store or export into this one |
