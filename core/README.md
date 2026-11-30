@@ -12,6 +12,10 @@ Put here:
 - `environments/`: environment profiles (local, cloud, bot, colleague) that `loome restore --env` reads.
 - `permissions.json`: loome's default permission policy (which commands run without asking, which ask, which are refused), rendered by each host adapter. It names commands, not agent hosts or services. See "Permission policy" in [install/README.md](../install/README.md).
 - `delivery-workflow/`: the generic delivery workflow (intake, iterations, tasks, phases and gates) behind the `triaging-intake`, `requirements-management` and `development-workflow` skills. See [delivery-workflow/README.md](delivery-workflow/README.md).
+- `channel/`: messaging channel port and outbound pipeline (`polish` -> `sanitize`). See [channel/README.md](channel/README.md).
+- `runner/`: headless agent runner port (`RunnerRequest`, `RunnerResult`, `HeadlessRunner`). See [runner/README.md](runner/README.md).
+- `connectors/`: outside-sandbox connector proxy port (project `connectors.json`, secret resolution, read-only tool filtering). See [connectors/README.md](connectors/README.md).
+- `workflow/`: channel-driven request workflow (`receive` -> `authorize` -> `route` -> `prepare` -> `run` -> `polish` -> `sanitize` -> `send` -> `record`) and local SQLite `RunStore`. See [workflow/README.md](workflow/README.md).
 
 Not here:
 - Any specific tool name or tool-specific logic (goes in `adapters/<tool>/`, including skills that only work on one host: `adapters/<tool>/skills/`).

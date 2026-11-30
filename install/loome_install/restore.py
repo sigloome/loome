@@ -422,10 +422,12 @@ def trust_clone(source: Path, user: Scope, clone: Path, names: list[str]) -> lis
 
 def _remember(user: Scope, clone: Path) -> None:
     path = user.local / CLONES
-    known = _clones(user)
+    # Prune deleted clones/ephemeral worktrees so restored-clones.json does not grow unboundedly.
+    known = [c for c in _clones(user) if (Path(c) / ".git").exists()]
     if str(clone) not in known:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(dump_json({"clones": sorted(known + [str(clone)])}))
+        known.append(str(clone))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(dump_json({"clones": sorted(known)}))
 
 
 def _clones(user: Scope) -> list[str]:

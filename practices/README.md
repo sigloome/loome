@@ -6,4 +6,6 @@ Put here: third-party practices and their source notes; the minimal rewrites mad
 
 Not here: generic content that loome defines itself (goes in `core/`); tool-specific logic (goes in `adapters/`).
 
-Current state: none yet.
+Current practices:
+
+- [`humanizer-zh/`](humanizer-zh/SKILL.md): Chinese prose polishing skill (`disable-model-invocation: true`, upstream sources tagged in frontmatter and body; invoked manually by users and explicitly by the DingTalk outbound workflow).

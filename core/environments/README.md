@@ -10,6 +10,10 @@ Environment profiles: where a harness runs (docs/decisions.md 2026-11-28, config
 | `permissions` | Permission rules added at user level here, in the policy format of `install/loome_install/permissions.py`. `local` allows loome's own record writes and edits inside the project (`files`: everything but loome's, the hosts' and secret files, which ask); the owner's own rules (interpreters, package managers, `curl`, `scp` …) come from their env repo's `environments/local.json`. The others add nothing beyond `core/permissions.json` |
 | `hosts` | Person layer only, `local` only: the user's own host settings and hooks as `migrate user` recorded them (`{"claude-code": {"hooks": [...], "settings": {...}}}`), rendered back by the user install; refused in another environment's file |
 | `posture` | `permission_mode` (`ask`, `accept-edits`, `bypass`), `sandbox` (true/false), `network` (true/false); each optional, absent keeps the host's default. None of loome's profiles sets one; the user's own (bypass included) is stored in their env repo's `environments/local.json` |
+| `channels` | Whether external messaging channels may receive (`inbound`) and send (`outbound`) in this environment; specific channel bindings live in the deployment or channel adapter |
+| `skills` | Bot-style run defaults (`all_modes`, `pinned_at_deploy`, `by_mode` allowlist per caller mode) so every mode gets the Skill tool narrowed by mode |
+| `outbound` | Outbound channel defaults (for example `humanizer.skill` = `humanizer-zh` and `min_chars` threshold before sanitizing and sending) |
+| `sessions` | Session record retention defaults (`persist_local: true` keeps session records on this machine only) |
 
 Only an environment profile may loosen the security posture, and only `local` (`install/loome_install/posture.py`): `accept-edits`, `bypass`, `sandbox: false` or `network: true` for another environment is refused. Restore applies the `permissions` rules and the `posture` (see install/README.md, restore).
 

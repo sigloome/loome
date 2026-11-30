@@ -7,5 +7,48 @@
   "enabled": null,
   "extensions": {
     "person": "owner"
+  },
+  "channels": {
+    "inbound": true,
+    "outbound": true
+  },
+  "skills": {
+    "all_modes": true,
+    "pinned_at_deploy": true,
+    "by_mode": {
+      "ro": [
+        "reviewing-changes",
+        "surveying-technology-options",
+        "summarizing-requirement-mrs"
+      ],
+      "qa": [
+        "reviewing-changes",
+        "surveying-technology-options",
+        "summarizing-requirement-mrs"
+      ],
+      "dev": [
+        "following-development-process",
+        "reviewing-changes",
+        "surveying-technology-options",
+        "tracking-deferred-work",
+        "summarizing-requirement-mrs"
+      ],
+      "dev-admin": [
+        "following-development-process",
+        "reviewing-changes",
+        "surveying-technology-options",
+        "tracking-deferred-work",
+        "summarizing-requirement-mrs"
+      ]
+    }
+  },
+  "outbound": {
+    "humanizer": {
+      "skill": "humanizer-zh",
+      "min_chars": 80
+    }
+  },
+  "sessions": {
+    "persist_local": true
   }
 }

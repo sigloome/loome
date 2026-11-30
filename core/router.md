@@ -45,12 +45,13 @@ Read this before starting a task in an environment that uses loome. It holds the
 | The loome install looks broken or incomplete, or the pre-commit check fails | `loome-doctor` |
 | Setting up or recovering a loome environment (new machine, a project repo, an old workspace brought over) | `setting-up-loome` |
 | A user adds, lists, turns off or removes their own skill, hook, rule, connector or git-hosted add-on; doctor reports a missing or clashing extension | `managing-user-extensions` |
+| Polishing Chinese prose or bot outbound replies to remove boilerplate and repetition (manual-only: `/humanizer-zh`) | `humanizer-zh` |
 
 Each skill's own description is the trigger; this table is the overview. Skills of other kinds (project, user, external) are listed by their own installers, not here.
 
 ## Adding or changing a skill
 
 - Skills are directories with a `SKILL.md` whose frontmatter `name` equals the directory name; names are unique across all kinds.
-- loome's own skills live in `core/skills/` (host-neutral) or `adapters/<host>/skills/` (one host only), tagged `metadata.loome-kind: loome`. `loome install` links each one into every host's skill directory; there is no separate linking step.
+- loome's own skills live in `core/skills/` (host-neutral), `practices/` (source-tagged third-party practices) or `adapters/<host>/skills/` (one host only), tagged `metadata.loome-kind: loome`. `loome install` links each one into every host's skill directory; there is no separate linking step.
 - When you add a loome skill, add it to the table above (a test checks this).
 - Before writing a skill's scripts, read [rules/artifact-placement.md](rules/artifact-placement.md).

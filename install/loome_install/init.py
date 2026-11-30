@@ -73,7 +73,9 @@ secrets only, never their values. Created by `loome init` from this machine's ho
 
 
 def loome_skill_names(source: Path) -> set[str]:
-    found = list(source.glob("core/skills/*/SKILL.md")) + list(source.glob("adapters/*/skills/*/SKILL.md"))
+    found = (list(source.glob("core/skills/*/SKILL.md"))
+             + list(source.glob("practices/*/SKILL.md"))
+             + list(source.glob("adapters/*/skills/*/SKILL.md")))
     return {p.parent.name for p in found}
 
 

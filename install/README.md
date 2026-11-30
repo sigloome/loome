@@ -220,6 +220,49 @@ The config repos (2026-11-30, "config repos at init"):
 
 Exit codes: 0 all done; 1 a step was blocked (named; the steps after it did not run); 2 bad input, nothing changed; 3 done, with `NEEDS YOU` items. `--dry-run` prints the plan, the copy plan and its `REVIEW` lines included, and writes nothing.
 
+### Cloud sessions (`install/cloud-setup.sh`)
+
+Fresh cloud containers have no `~/.loome/`, no clone-local retention filters and no rendered `.mcp.json`. Run the portable POSIX script `install/cloud-setup.sh` from a loome checkout (or pass `--loome-url` so it clones loome first):
+
+```sh
+sh install/cloud-setup.sh \
+  --project-url <project repo URL> \
+  [--env-url <private env repo URL or path>] \
+  [--project-dir <dir>] \
+  [--loome-dir <loome checkout> | --loome-url <loome repo URL>] \
+  [--clone-repos] [--dry-run]
+```
+
+The same options may be supplied through environment variables (`LOOME_PROJECT_URL`, `LOOME_ENV_URL`, `LOOME_PROJECT_DIR`, `LOOME_DIR`, `LOOME_URL`, `LOOME_CLONE_REPOS=1`) for cloud startup hooks. It runs `loome.py init --env cloud --yes`, which:
+- installs loome at user level, clones the project repo (or reuses an existing checkout on rerun) and optional env repo,
+- restores project and person connectors and retention pointers into the new clone without loosening security posture (local posture, host hooks and broad local allow rules never carry into `cloud`),
+- resolves secrets from cloud environment variables automatically via the `env` fallback in `secrets.resolvers` (exits 0 when every needed secret is present, or 3 naming missing secrets without printing values),
+- imports synced project and user records into the local SQLite store.
+
+### Colleague setup
+
+A colleague shares the same project repo with their own private env repo (and never inherits the owner's private intake, skills or local posture):
+
+```bash
+git clone <loome repo URL> ~/code/loome
+python3 ~/code/loome/install/loome.py init \
+  --env colleague \
+  --to ~/code/<project-name> \
+  --clone <project repo URL> \
+  --person <colleague env repo path or private git URL> \
+  [--clone-repos]
+```
+
+- When `--person` points to a new directory, init creates a local env repo there (without capturing the colleague's host settings into `local.json`) so they can add personal skills, rules or connectors with `loome ext` and push to their own private remote.
+- When `--person` points to an existing checkout or private git URL, their personal extensions and connectors are restored alongside the project's rules, connectors and shared records (decisions, iterations, tasks, research).
+- The `colleague` profile only tightens: `environments/colleague.json` in their env repo may add `ask`/`deny` rules or turn connectors off, and any attempt to loosen posture is refused (exit 2).
+- Missing secret names are listed in `~/.loome/secrets.env` (0600, commented out); the colleague fills in their own credentials with `loome secret set NAME` or a password-manager resolver.
+- Commits and pushes in the project repo sync project records via `.loome/records.loome.jsonl` without touching anyone else's env repo.
+
+### Bot worktree preparation
+
+Bot deployments run `python3 <loome>/install/loome.py init --env bot --to <worktree> [--person <env repo>] --yes` (or `restore --env bot --repo <worktree>`) when preparing a run worktree. With `--env bot`, person connectors stay off, the owner's personal skills are written only to `~/.loome/local/owner-run.json` (loaded by the deployment solely in owner-triggered private runs), user records are never read from or written to the owner's env repo, and retention keeps clone-local host files out of bot commits.
+
 ## Config repos and sync
 
 ```bash
