@@ -29,7 +29,7 @@ python3 install/loome.py uninstall [--user | --repo <repo root>] [--dry-run] [--
 Set up or recover a whole environment (person layer, project repo, also from an existing workspace, records, business repos, secrets by name, doctor) in one command (see "Setting up or recovering an environment (init)" below):
 
 ```bash
-python3 install/loome.py init --to <project repo> [--from <workspace> | --clone <url>] [--person <env repo or URL>] [--env ENV] [--dry-run]
+python3 install/loome.py init --to <project repo> [--from <workspace> | --clone <url>] [--person <env repo or URL>] [--env ENV] [--skip-conflicts] [--dry-run]
 ```
 
 Keep this machine's settings and records in the config repos (the env repo and the project repos), and the repos in step; the project repo's git hooks run it on commit and push (see "Config repos and sync" below). Set a secret's value without showing it, or check which are missing:
@@ -79,6 +79,8 @@ The ledger records only files copied into the install directory, with paths rela
 | No longer shipped but modified | Conflict |
 
 With `--skip-conflicts`, conflicting files stay as they are, the ledger keeps the old hash, and doctor keeps reporting them.
+
+A host pointer that cannot be written because the user's own entry is in the way (for example their `[mcp_servers.X]` that the person layer also declares) is left untouched with `--skip-conflicts`. The install records it in `local/skipped-pointers.json`, and doctor then shows it as a warning instead of a problem (while the entry is still in the way). `restore --skip-conflicts` and `init --skip-conflicts` pass the flag to every install and restore they run; skipped items count as done for those two commands (exit 0; `install --skip-conflicts` itself still exits 3), the conflicts are listed in their output, and init's summary lists each as a NOTE. A clone without its own install whose projection has any conflict is left unchanged as a whole; a clone with an install applies the rest.
 
 ### Host pointers (stateless)
 
@@ -158,7 +160,7 @@ Connectors are declared in `config/connectors.json` of the install in use (no fi
 These run from a loome source checkout (restore) or any install (the rest). Design: docs/decisions.md "2026-11-28 (config layers)" and "2026-11-28 (restore, Claude MCP rendering and fingerprint)".
 
 ```bash
-python3 install/loome.py restore --env local|cloud|bot|colleague [--person DIR] [--repo CLONE ...] [--stub-connectors DIR]
+python3 install/loome.py restore --env local|cloud|bot|colleague [--person DIR] [--repo CLONE ...] [--stub-connectors DIR] [--skip-conflicts]
 python3 ~/.loome/install/loome.py fingerprint [--repo CLONE ...]
 python3 ~/.loome/install/loome.py retention apply|check --repo CLONE
 ```

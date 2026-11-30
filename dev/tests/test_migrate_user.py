@@ -229,6 +229,25 @@ class MigrateUserTests(LoomeTestCase):
         self.assertFalse([i for i in rep["machine"] if "secrets.env" in i["item"]
                           or "additionalDirectories" in i["item"]])
 
+    def test_connectors_inside_an_application_bundle_are_machine_layer(self):
+        app = "/Applications/Chat.app/Contents/Resources/cua_node/bin/node_repl"
+        with (self.codex / "config.toml").open("a") as f:
+            f.write(f'\n[mcp_servers.node_repl]\ncommand = "{app}"\n'
+                    '\n[mcp_servers.computer-use]\ncommand = "/Applications/Chat.app/Contents/x/use"\n')
+        rep = json.loads(self.ok(self.migrate("--json")).stdout)
+        servers = mcp_config.load_file(self.person / "connectors.json", "connectors.json")
+        self.assertEqual(sorted(servers), ["docs", "gitlab", "search"])
+        items = [i["item"] for i in rep["machine"]]
+        self.assertTrue(any(i.startswith("server node_repl: command") for i in items), items)
+        self.assertTrue(any(i.startswith("server computer-use: command") for i in items), items)
+
+    def test_a_project_path_with_applications_in_it_is_not_an_application_bundle(self):
+        from loome_install import migrate
+        self.assertTrue(migrate._in_app_bundle("/Applications/Utilities/T.app/bin/x"))
+        self.assertTrue(migrate._in_app_bundle("/Users/u/Applications/A.app/bin/x"))
+        self.assertFalse(migrate._in_app_bundle("/Users/u/code/repo/Applications/B.app/run"))
+        self.assertFalse(migrate._in_app_bundle("node"))
+
     def test_user_needs_to_and_not_from(self):
         self.assertEqual(self.loome("migrate", "user").returncode, 2)
         self.assertEqual(self.loome("migrate", "user", "--to", str(self.person),

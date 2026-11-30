@@ -289,6 +289,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--repo", type=Path, action="append", default=[], help="a clone to restore")
     p.add_argument("--stub-connectors", type=Path, metavar="DIR",
                    help="replace every connector by the recording stub; DIR/<name>.json are fixtures")
+    p.add_argument("--skip-conflicts", action="store_true",
+                   help="apply what is safe and leave the user's conflicting host entries in place")
     p = sub.add_parser("fingerprint", help="what this environment runs, as JSON")
     p.add_argument("--repo", type=Path, action="append", default=[], help="a clone to include")
     p = sub.add_parser("retention", help="retention pointers of a clone")
@@ -331,6 +333,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rules", type=Path, metavar="FILE",
                    help="the project rules to commit as .loome/config/rules.md (e.g. a condensed "
                         "version of the workspace's AGENTS.md); migrate config then leaves them alone")
+    p.add_argument("--skip-conflicts", action="store_true",
+                   help="install and restore apply what is safe and leave the user's conflicting "
+                        "host entries in place (each is listed as a NOTE)")
     p.add_argument("--clone-repos", action="store_true",
                    help="clone business repos the registry names that are missing (default: list "
                         "their clone commands)")
@@ -389,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "restore":
             installer.check_source(SOURCE_ROOT, user_scope())
             return restore.run(SOURCE_ROOT, args.env, args.person, args.repo,
-                               args.stub_connectors, out)
+                               args.stub_connectors, out, skip_conflicts=args.skip_conflicts)
         if args.command == "init":
             installer.check_source(SOURCE_ROOT, user_scope())
             if args.yes and not args.strategy:
@@ -399,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
                             args.dry_run, out, person=args.person, clone=args.clone,
                             clone_repos=args.clone_repos, person_skill=args.person_skill,
                             rules=args.rules, env_name=args.env,
+                            skip_conflicts=args.skip_conflicts,
                             merge=_m.Merge(args.strategy, args.replace))
         if args.command == "repos":
             root = user_scope().root

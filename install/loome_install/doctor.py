@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from . import ledger as ledger_mod
-from . import extensions, mcp_config, pointers, repos, secrets
+from . import extensions, installer, mcp_config, pointers, repos, secrets
 from .common import (
     CONFIG_NAME,
     LEDGER_NAME,
@@ -67,9 +67,15 @@ def diagnose(scope: Scope) -> tuple[list[str], list[str]]:
     want = pointers.desired(root, scope, found)
     found_keys = {pointers.key(r) for r in found}
     want_keys = {pointers.key(r) for r in want}
+    skipped = installer.skipped_pointers(scope)
     for rec in want:
         if pointers.key(rec) not in found_keys:
             why = pointers.blocker(scope, rec, set())
+            if why and pointers.key(rec) in skipped:
+                # The user asked (install --skip-conflicts) to leave their own entry in place.
+                warnings.append(f"pointer skipped, your entry is left in place: "
+                                f"{pointers.describe(rec)} ({why})")
+                continue
             problems.append(f"pointer missing: {pointers.describe(rec)}"
                             + (f" ({why})" if why else ""))
     for rec in found:

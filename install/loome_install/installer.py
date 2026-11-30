@@ -14,6 +14,7 @@ only on the source and the scope (see pointers.py).
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +42,7 @@ EXIT_OK = 0
 EXIT_BLOCKED = 1
 EXIT_ERROR = 2
 EXIT_PARTIAL = 3
+SKIPPED_RECORD = "skipped-pointers.json"  # in the install's local/
 
 
 @dataclass
@@ -55,6 +57,7 @@ class Plan:
     ptr_dropped: list = field(default_factory=list)  # net removals, for the report
     conflicts: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)  # wanted pointers left out because something else is in the way
     ledger: dict = field(default_factory=ledger_mod.empty)
 
     def changes(self) -> int:
@@ -253,6 +256,10 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
     for file, why in pointers.toml_result_problems(scope, p.ptr_remove, p.ptr_write):
         p.conflicts.append(why)
         _drop_toml(p, file, None)
+    if not uninstall:
+        written = {pointers.key(r) for r in p.ptr_write}
+        p.skipped = [r for r in want if pointers.key(r) not in written
+                     and pointers.key(r) not in unchanged]
     return p
 
 
@@ -286,6 +293,7 @@ def apply_plan(source: Path, scope: Scope, p: Plan, uninstall: bool = False) -> 
     record = scope.local / SOURCE_RECORD
     if uninstall:
         record.unlink(missing_ok=True)
+        (scope.local / SKIPPED_RECORD).unlink(missing_ok=True)
         if scope.local.is_dir():
             rmdir_empty(scope.local, root)
         leftovers = [r for r, e in p.ledger["files"].items() if e.get("owner") == "loome"]
@@ -297,7 +305,27 @@ def apply_plan(source: Path, scope: Scope, p: Plan, uninstall: bool = False) -> 
     else:
         scope.local.mkdir(parents=True, exist_ok=True)
         write_atomic(record, dump_json({"path": str(source.resolve())}))
+        _record_skipped(scope, p.skipped)
     ledger_mod.save(scope, p.ledger)
+
+
+def skipped_pointers(scope: Scope) -> set:
+    """Pointer keys the last install left out on request (--skip-conflicts); doctor warns about them."""
+    try:
+        data = json.loads((scope.local / SKIPPED_RECORD).read_text(encoding="utf-8"))
+        return {tuple(tuple(kv) for kv in item) for item in data}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _record_skipped(scope: Scope, skipped: list) -> None:
+    path = scope.local / SKIPPED_RECORD
+    if not skipped:
+        path.unlink(missing_ok=True)
+        return
+    data = dump_json(sorted([list(kv) for kv in pointers.key(r)] for r in skipped))
+    if not path.is_file() or path.read_bytes() != data:
+        write_atomic(path, data)
 
 
 # --- entry points -----------------------------------------------------------

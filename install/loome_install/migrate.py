@@ -155,6 +155,12 @@ class Migration:
 # --- connectors ---------------------------------------------------------------------
 
 
+def _in_app_bundle(command) -> bool:
+    """A command inside an application bundle (/Applications/Foo.app/...) belongs to that app."""
+    return isinstance(command, str) and bool(re.search(
+        r"^(?:/System|/Volumes/[^/]+|~|/Users/[^/]+)?/Applications/(?:[^/]+/)*[^/]+\.app/", command))
+
+
 def _server(m: Migration, name: str, raw: dict, source: str) -> dict | None:
     where = f"{source} server {name}"
     if _ID_NAME.match(name) or not mcp_config.NAME.match(name):
@@ -166,6 +172,11 @@ def _server(m: Migration, name: str, raw: dict, source: str) -> dict | None:
     _check_types(where, raw)
     for key in raw.get("dropped_keys", []):
         m.add("dropped", source, f"server {name}: {key}", "no connectors.json form (host-only setting)")
+    if _in_app_bundle(raw.get("command")):
+        m.add("machine", source, f"server {name}: command {raw['command']}",
+              "lives inside an application bundle: the application's connector on this machine, "
+              "not the person's")
+        return None
     out: dict = {}
     if raw.get("command"):
         cmd = raw["command"]

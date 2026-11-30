@@ -469,5 +469,85 @@ class ReposSyncTests(InitTestCase):
         self.ok(self.loome("doctor", "--user"))
 
 
+MINE_TABLE = ('[mcp_servers.mine]\ncommand = "/opt/mine/bin/mine"\nargs = ["--serve"]\n'
+              '[mcp_servers.mine.env]\nMINE_FLAG = "fake-value"\n')
+
+
+class InitSkipConflictsTests(InitTestCase):
+    """A user-owned Codex [mcp_servers.X] that the person layer also declares."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["CODEX_HOME"] = str(self.home / ".codex")
+        self.env_repo = self.git_init(self.code / "loome-env")
+        (self.env_repo / "connectors.json").write_text(json.dumps(
+            {"servers": {"mine": {"command": "/opt/mine/bin/mine", "args": ["--serve"],
+                                  "env": {"MINE_FLAG": {"value": "fake-value"}}}}}))
+        sh(self.env_repo, "git", "add", "-A", env=self.env)
+        sh(self.env_repo, "git", "commit", "-qm", "person", env=self.env)
+        self.cfg = self.home / ".codex/config.toml"
+        self.cfg.parent.mkdir(parents=True)
+        self.cfg.write_text("model = \"x\"\n\n" + MINE_TABLE)
+
+    def user_init(self, *extra):
+        return self.init("--person", str(self.env_repo), *extra)
+
+    def test_init_without_the_flag_is_blocked_and_names_it(self):
+        before = self.cfg.read_bytes()
+        p = self.user_init()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("[mcp_servers.mine] already exists", p.stdout)
+        self.assertIn("rerun init with --skip-conflicts", p.stdout)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_init_skip_conflicts_leaves_the_users_table_and_doctor_warns(self):
+        p = self.user_init("--skip-conflicts")
+        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+        self.assertNotIn("restore exited", p.stdout)
+        self.assertRegex(p.stdout, r"NOTE\s+skipped, your entry is left in place: .*\[mcp_servers\.mine\]")
+        self.assertIn(MINE_TABLE, self.cfg.read_text())
+        d = self.loome("doctor", "--user")
+        self.assertEqual(d.returncode, 0, d.stdout + d.stderr)
+        self.assertRegex(d.stdout, r"WARN .*pointer skipped.*mcp_servers\.mine")
+        self.assertNotIn("PROBLEM", d.stdout)
+
+    def test_rerun_is_a_no_op(self):
+        self.assertIn(self.user_init("--skip-conflicts").returncode, (0, 3))
+        host = self.home / ".loome/local/skipped-pointers.json"
+        snap = {f: f.read_bytes() for f in (self.cfg, host)}
+        p = self.user_init("--skip-conflicts")
+        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+        self.assertEqual({f: f.read_bytes() for f in snap}, snap)
+        self.assertEqual(self.loome("doctor", "--user").returncode, 0)
+
+    def test_doctor_reports_a_problem_again_once_the_users_table_is_gone(self):
+        p = self.user_init("--skip-conflicts")
+        self.assertNotIn("fake-value", p.stdout)
+        self.cfg.write_text("model = \"x\"\n")
+        d = self.loome("doctor", "--user")
+        self.assertEqual(d.returncode, 1, d.stdout)
+        self.assertIn("pointer missing", d.stdout)
+        # Uninstalling removes the record.
+        self.ok(self.loome("uninstall", "--user"))
+        self.assertFalse((self.home / ".loome/local/skipped-pointers.json").exists())
+
+    def test_restore_skip_conflicts_exits_zero_and_install_cleans_the_record_when_resolved(self):
+        p = self.loome("restore", "--env", "local", "--person", str(self.env_repo))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("--skip-conflicts", p.stdout)
+        p = self.loome("restore", "--env", "local", "--person", str(self.env_repo), "--skip-conflicts")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn(MINE_TABLE, self.cfg.read_text())
+        # The user removes their table: the next install writes loome's, and the warning goes.
+        self.cfg.write_text("model = \"x\"\n")
+        self.ok(self.loome("install", "--user"))
+        self.assertFalse((self.home / ".loome/local/skipped-pointers.json").exists())
+        self.assertIn("mine", self.config_toml())
+
+    def config_toml(self) -> dict:
+        import tomllib
+        return tomllib.loads(self.cfg.read_text())["mcp_servers"]
+
+
 if __name__ == "__main__":
     unittest.main()

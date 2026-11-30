@@ -575,7 +575,7 @@ def pick_repos(target: str | None, person: str | None, clone: str | None, record
 def run(source: Path, target: Path | None, src: Path | None, project: str | None, drop, keep,
         dry_run: bool, out, person: str | Path | None = None, clone: str | None = None,
         clone_repos: bool = False, person_skill=(), rules: Path | None = None,
-        env_name: str = "local", merge=None) -> int:
+        env_name: str = "local", merge=None, skip_conflicts: bool = False) -> int:
     py = sys.executable
     launcher = str(source / "install" / "loome.py")
     # init's own commits must not run the sync hooks of a project repo set up before.
@@ -628,10 +628,12 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
 
     # 1. user install
     step("install --user")
-    p = _run([py, launcher, "install", "--user"] + (["--dry-run"] if dry_run else []), source)
+    p = _run([py, launcher, "install", "--user"] + (["--dry-run"] if dry_run else [])
+             + (["--skip-conflicts"] if skip_conflicts else []), source)
     for line in _tail(p.stdout + p.stderr, 2):
         print(f"  {line}", file=out)
-    if p.returncode != 0:
+    skipped_text = p.stdout
+    if p.returncode != 0 and not (skip_conflicts and p.returncode == 3):
         print(f"loome init: install exited {p.returncode}; nothing else was done", file=out)
         return EXIT_BLOCKED
 
@@ -918,7 +920,8 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
 
     # 9. restore and secrets
     step(f"restore --env {env_name}")
-    cmd = [py, launcher, "restore", "--env", env_name, "--repo", str(target)]
+    flag = ["--skip-conflicts"] if skip_conflicts else []
+    cmd = [py, launcher, "restore", "--env", env_name, "--repo", str(target)] + flag
     if env_repo is not None and _is_repo_root(env_repo):
         cmd += ["--person", str(env_repo)]
 
@@ -936,12 +939,15 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         print(f"loome init: restore exited {code}", file=out)
         for line in _tail(text, 4):
             print(f"  {line}", file=out)
+        if not skip_conflicts and "CONFLICT" in text:
+            print("loome init: resolve the conflicts above, or rerun init with --skip-conflicts "
+                  "to leave your own entries in place", file=out)
         return EXIT_BLOCKED
     if members:
         # The business repos in a second, separate restore: anything in their way is theirs,
         # so it is a NEEDS YOU line and the project stays restored.
         bcode, btext = restore([py, launcher, "restore", "--env", env_name]
-                               + [a for m in members for a in ("--repo", m)])
+                               + [a for m in members for a in ("--repo", m)] + flag)
         text += btext
         if bcode not in (0, 3):
             summary.add("NEEDS YOU", f"restore of the business repos exited {bcode}: items in "
@@ -952,6 +958,11 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
                                      "and accept the trust dialog")
     if not _commit(target, [".gitignore"], "loome init: retention ignore block", out):
         return EXIT_BLOCKED
+    if skip_conflicts:
+        # What --skip-conflicts left in place: each one is the user's own entry, not loome's.
+        found = re.findall(r"^\s*CONFLICT (.+)$", skipped_text + text, re.M)
+        for item in dict.fromkeys(found):
+            summary.add("NOTE", f"skipped, your entry is left in place: {item}")
     missing = list(dict.fromkeys(re.findall(r"^MISSING secret (\S+)", text, re.M)))
     if missing:
         f, added, err = add_secret_names(missing)

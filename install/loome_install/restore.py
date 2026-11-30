@@ -467,7 +467,7 @@ def _user_connectors(user: Scope) -> tuple[Path, dict | None]:
 
 
 def run(source: Path, env: str, person: Path | None, clones: list[Path],
-        stubs: Path | None, out) -> int:
+        stubs: Path | None, out, skip_conflicts: bool = False) -> int:
     user = user_scope()
     landed = user.root / USER_NAME
 
@@ -556,11 +556,14 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         rendered["user"] = servers
         conn_path.parent.mkdir(parents=True, exist_ok=True)
         conn_path.write_bytes(dump_json({"generated_by": GENERATED, "servers": servers}))
-    code = installer.run(source, user, skip_conflicts=False, dry_run=False, uninstall=False, out=out)
+    code = installer.run(source, user, skip_conflicts=skip_conflicts, dry_run=False,
+                         uninstall=False, out=out)
     if code not in (installer.EXIT_OK, installer.EXIT_PARTIAL):
-        print("loome restore: the user install was blocked; clones not restored", file=out)
+        print("loome restore: the user install was blocked; clones not restored (resolve the "
+              "conflicts above, or rerun with --skip-conflicts to leave them in place)", file=out)
         return EXIT_BLOCKED if code == installer.EXIT_BLOCKED else EXIT_ERROR
-    blocked = code == installer.EXIT_PARTIAL
+    # With --skip-conflicts the skipped items are reported (as conflicts above) and are not a failure.
+    blocked = code == installer.EXIT_PARTIAL and not skip_conflicts
 
     # 4. Clones.
     by_name = _filter(person_servers or {}, prof, "person")
@@ -568,8 +571,9 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         rules = 0
         if has_install:
             code = installer.run(source, Scope("repo", root, root / LOOME_DIRNAME),
-                                 skip_conflicts=False, dry_run=False, uninstall=False, out=out)
-            blocked |= code != installer.EXIT_OK
+                                 skip_conflicts=skip_conflicts, dry_run=False, uninstall=False, out=out)
+            blocked |= code != installer.EXIT_OK and not (
+                skip_conflicts and code == installer.EXIT_PARTIAL)
             names = sorted(project)
         else:
             servers = {n: by_name.get(n, d) for n, d in project.items()}
@@ -588,7 +592,11 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
             for c in conflicts:
                 print(f"CONFLICT {c}", file=out)
             if conflicts:
-                blocked = True
+                if skip_conflicts:
+                    print(f"NOTE    {root}: left as it was (conflicts above); nothing in this "
+                          "clone was changed", file=out)
+                else:
+                    blocked = True
                 continue
             rendered[str(root)] = servers
         # Trust only clones loome rendered connectors for: trusting also lets the host run
