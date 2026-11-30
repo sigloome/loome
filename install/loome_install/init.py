@@ -1329,7 +1329,11 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
             summary.add("NEEDS YOU", f"{len(members)} business repo(s) got the project's connectors "
                                      "but are not trusted: open each once in each host "
                                      "and accept the trust dialog")
-    if not _commit(target, [".gitignore"], "loome init: retention ignore block", out):
+    if env_name in ("cloud", "bot") and src is None:
+        dirty = git(target, "status", "--porcelain", "--", ".gitignore", check=False).stdout.strip()
+        if dirty:
+            summary.add("NOTE", f"retention ignore block updated in .gitignore (not committed in {env_name})")
+    elif not _commit(target, [".gitignore"], "loome init: retention ignore block", out):
         return EXIT_BLOCKED
     if skip_conflicts:
         # What --skip-conflicts left in place: each one is the user's own entry, not loome's.

@@ -2,6 +2,17 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (bot deployment with common project configs and Docker cloud-setup verification)
+
+Labels: type=product, scope=loome
+
+- **Deploy the bot with the common project configs enabled now.** The live DingTalk bot loads the project's shared `.loome/config/` (`rules.md`, `doc-budget.conf`, `project.json`, and `connectors.json` fallback) together with the isolated `bot` loome install, and any mismatches or gaps found in the current project configs (such as missing secrets in `~/.loome/secrets.env` or legacy intake tooling) are reported back for follow-up updates rather than silently skipped or breaking live runs.
+- **Verify `install/cloud-setup.sh` in a plain Docker container first.** Before testing against a hosted cloud runner, validate `install/cloud-setup.sh` end-to-end inside a plain local Docker container (which caught and verified fixes for `init --env cloud` without `--person` and without git user identity configured).
+
+### 用户原话
+
+> you may ask claude for the bot deployment, you can deploy it, but the bot should contain the common project configs now ( tell me if there's something wrong with it, we can update then),  install/cloud-setup.sh may be checked with a plain docker first
+
 ## 2026-11-28 (the bot is a channel, a workflow and an environment)
 
 Labels: type=product, scope=loome

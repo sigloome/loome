@@ -88,6 +88,59 @@ class CloudSetupScriptTests(SyncTestCase):
         self.assertIn("SVC_TOKEN", p.stdout)
         self.assertTrue((target / ".loome/config/rules.md").is_file())
 
+    def test_cloud_setup_without_env_repo_succeeds(self):
+        home_c, env_c = self.home_env("cloud-no-env")
+        env_c["SVC_TOKEN"] = "cloud-injected-token"
+        target = home_c / "work/project-repo"
+        p = self.run_cloud_setup(
+            "--project-url", f"file://{self.project_remote}",
+            "--project-dir", str(target),
+            "--loome-dir", str(REPO),
+            env=env_c,
+        )
+        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+        envj = json.loads((home_c / ".loome/local/environment.json").read_text())
+        self.assertEqual(envj["env"], "cloud")
+        self.assertNotIn("person_dir", envj)
+        self.assertIn("svc", json.loads((target / ".mcp.json").read_text())["mcpServers"])
+        self.ok(self.loome("doctor", "--user", env=env_c))
+
+    def test_cloud_setup_with_stale_gitignore_and_no_git_identity_skips_commit(self):
+        # Build a project remote whose .gitignore lacks the retention block.
+        stale_remote = self.bare("stale-project.git")
+        stale_work = self.git_init(self.tmp / "stale-project-src")
+        (stale_work / ".loome/config").mkdir(parents=True)
+        (stale_work / ".loome/config/project.json").write_text(json.dumps({"delivery": {"project": "stale"}}))
+        (stale_work / ".loome/config/rules.md").write_text("- Stale cloud test.\n")
+        (stale_work / ".loome/config/connectors.json").write_text(json.dumps({
+            "servers": {"svc": {"command": "echo", "args": ["ok"], "env": {"SVC_TOKEN": {"secret": "SVC_TOKEN"}}}},
+        }))
+        self.g(stale_work, "add", "-A")
+        self.g(stale_work, "commit", "-qm", "stale init")
+        self.g(stale_work, "branch", "-M", "main")
+        self.g(stale_work, "remote", "add", "origin", str(stale_remote))
+        self.g(stale_work, "push", "-q", "-u", "origin", "main")
+        orig_head = self.g(stale_remote, "rev-parse", "main").stdout
+
+        home_c, env_c = self.home_env("cloud-no-git-id")
+        for key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+            env_c.pop(key, None)
+        env_c["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        env_c["GIT_CONFIG_NOSYSTEM"] = "1"
+        env_c["SVC_TOKEN"] = "cloud-injected-token"
+        target = home_c / "work/stale-project"
+        p = self.run_cloud_setup(
+            "--project-url", f"file://{stale_remote}",
+            "--project-dir", str(target),
+            "--loome-dir", str(REPO),
+            env=env_c,
+        )
+        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+        self.assertIn("not committed in cloud", p.stdout)
+        self.assertEqual(self.g(target, "rev-parse", "HEAD", env=env_c).stdout, orig_head)
+        self.ok(self.loome("retention", "check", "--repo", str(target), env=env_c))
+        self.ok(self.loome("doctor", "--user", env=env_c))
+
     def test_cloud_setup_requires_project_url(self):
         home_c, env_c = self.home_env("cloud-bad")
         p = self.run_cloud_setup(env=env_c)
