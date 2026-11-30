@@ -510,6 +510,11 @@ def collect_user(source: Path) -> list[dict]:
     ctx["loome_values"] = {
         json.dumps([str((scope.host / f).resolve()), list(path)]): value
         for f, path, value in (json.loads(r) for r in pointers._owned(scope, pointers.POSTURE_RECORD))}
+    loome_rules: dict[str, set[str]] = {}
+    for f, _path, value in (json.loads(r) for r in pointers._owned(scope)):
+        if isinstance(value, str):
+            loome_rules.setdefault(str((scope.host / f).resolve()), set()).add(value)
+    ctx["loome_rules"] = loome_rules
     found = []
     for pkg, mod in pointers.adapter_modules(source, scope):
         if mod is not None and hasattr(mod, "migrate_read_user"):

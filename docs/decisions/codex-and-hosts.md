@@ -2,6 +2,28 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (Antigravity adapter)
+
+Labels: type=technical, scope=loome
+
+Based on Antigravity App `2.36.0`, `agy` CLI `1.5.20` tests (with a fake `HOME`), and official docs at `antigravity.google/docs/*.md`; the full comparison and App/CLI split are in `adapters/antigravity/capability-map.md`. Agent-decided design details under the "when to ask" rubric, implementing the user's decision to run ongoing work in Antigravity with loome configured automatically.
+
+- **Shared vs. CLI-only config split.** Antigravity App and `agy` CLI share `~/.gemini/config/{skills,hooks.json,mcp_config.json}`, `~/.gemini/AGENTS.md`, and workspace `.agents/{skills,hooks.json,mcp_config.json}`. Permissions, posture, sandbox settings, and workspace trust are **not** shared: the CLI reads `~/.gemini/antigravity-cli/settings.json` (plain `0600` JSON, user-scope only), whereas the App stores settings in `~/.gemini/config/config.json` (owned by the Language Server and protected by a boundary; official guidance forbids hand-editing it). loome writes the shared customization files and CLI `settings.json`, and never touches `~/.gemini/config/config.json`.
+- **Skills.** Repo scope uses the shared `.agents/skills/` (`uses-format: agents-skills`). User scope additionally links `~/.gemini/config/skills/` (the documented cross-surface global folder shared by App, CLI, and IDE); Antigravity deduplicates skills by resolved path.
+- **Hooks through an adapter bridge (`adapters/antigravity/hook_bridge.py`).** Antigravity's `hooks.json` uses named top-level objects (`{"loome": {...}}`), flat handler lists for `SessionStart`/`Stop`, grouped `{matcher, hooks}` lists for `PreToolUse`/`PostToolUse`, camelCase payloads (`toolCall.name == "run_command"`, `toolCall.args.CommandLine`, `workspacePaths`), stdout JSON decisions (`injectSteps`, `decision`/`reason`), and runs hooks in the directory containing `hooks.json` rather than the session cwd. Rather than putting Antigravity logic into `core/hooks/`, `pointers.py` lets a `hook-host` adapter module provide an optional `render_hook(hook, event, ctx)`, and `adapters/antigravity/adapter.py` wraps each hook in `hook_bridge.py`.
+- **Built-in hooks and unmapped events.** Antigravity registers `session-rules` (`SessionStart`, delivering loome's always-on rules plus team rules in project and mapped business repos), `commit-gate` (`PreToolUse`, `run_command`), and `rm-guard` (`PreToolUse`, `run_command`). `doc-size` (`PostToolUse`) is skipped because Antigravity `PostToolUse` expects `{}` and has no agent feedback channel (`commit-gate` still enforces doc-size BLOCK budgets at commit). `user_prompt_submit` (`PreInvocation` fires before every model call in a turn, not once per prompt) and `session_end` (no counterpart) are left unmapped.
+- **MCP servers.** Stdio servers render into `~/.gemini/config/mcp_config.json` (user) and `<repo>/.agents/mcp_config.json` (repo/clone) through `loome.py secret-exec`, recognised by launcher command only (`agy mcp add` leaves existing entries untouched). HTTP servers are skipped because Antigravity has no dynamic `headersHelper` and loome never writes literal secrets or unowned bare-URL entries; `doctor` warns about any skipped HTTP servers.
+- **CLI permissions, posture, and trust.** User scope renders `permissions.{allow,ask,deny}` (`command(<words>)`, `mcp(<server>/<tool>)`, `read_file(<root>)`, deny `read_file(<root>/secrets.env)`, plus `write_file(<state root>/data)` and `read_file(<mapped project>)` in `local`) and non-default posture keys (`bypass` -> `toolPermission: "always-proceed"`, `accept-edits` -> `agentMode: "accept-edits"`, `sandbox: true` -> `enableTerminalSandbox: true`) into `~/.gemini/antigravity-cli/settings.json`. Defaults (`toolPermission: "request-review"`, `enableTerminalSandbox: false`) are omitted because `agy` strips default keys on startup; `network` has no boolean toggle. `trust_project()` adds restored clones to `trustedWorkspaces`.
+- **Optional `AGENTS.md` block.** Off by default (`agents_md: true` in `config/loome.json`), user scope writes `~/.gemini/AGENTS.md` (read by App, CLI, and IDE); repo scope uses `core/formats/agents-md/`.
+
+### 用户原话
+
+（来自主协调会话 `e769928d-1edb-4558-8723-dde8499d1bcc`；随后由任务 01 简报转达 “tell agy to fix it”）
+
+> so what are the thing should resume, tell agy desktop to continue in the loome workspace in separate sessions
+
+> use agy desktop instead of claude
+
 ## 2026-11-29 (Codex: the local profile is the default)
 
 - **On the owner's machine the `local` Codex profile applies without `-p local`.** This settles the question recorded under "fewer prompts on loome's own files" below: Codex record writes failed inside the sandbox and then asked for escalation.

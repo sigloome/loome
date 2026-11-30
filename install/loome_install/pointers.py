@@ -378,8 +378,8 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
                 raise LoomeError(f"{spec['declared_by']}: hook id {spec['id']!r} declared twice")
         elif kind == "hook-host":
             host = spec_hosts(spec, specs)
-            out.extend(_hook_records(spec, [h for h in hooks if h.get("user_hosts") is None
-                                            or host & set(h["user_hosts"])], scope))
+            out.extend(_hook_records(tree, spec, [h for h in hooks if h.get("user_hosts") is None
+                                                  or host & set(h["user_hosts"])], scope))
         elif kind == "mcp-host":
             out.extend(_mcp_records(tree, spec, scope))
         elif kind == "permissions-host":
@@ -455,24 +455,32 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
     return out
 
 
-def _hook_records(host: dict, hooks: list[dict], scope: Scope) -> list[dict]:
+def _hook_records(tree: Path, host: dict, hooks: list[dict], scope: Scope) -> list[dict]:
     """One host list entry per hook whose common event the host maps.
 
     Events the host has no counterpart for are skipped (see the adapter README).
     A host's "skip_hooks" lists hook ids it does not register (see its README).
+    When the host adapter's module defines render_hook(hook, event, ctx), it
+    produces the list entry instead of the default {matcher, hooks} shape.
     """
     out = []
     ref = shell_ref(host, scope)
     skip = set(host.get("skip_hooks") or ())
+    mod = load_module(tree, host)
+    render = getattr(mod, "render_hook", None)
+    ctx = adapter_context(scope, host) if render is not None else None
     for hook in hooks:
         event = host["events"].get(hook["event"])
         if not event or hook.get("id") in skip:
             continue
-        handler = {"type": "command", "command": hook["command"].replace("{loome}", ref)}
-        if "timeout" in hook:
-            handler["timeout"] = hook["timeout"]
-        value = {"matcher": hook["matcher"]} if hook.get("matcher") else {}
-        value["hooks"] = [handler]
+        if render is not None:
+            value = render(hook, event, ctx)
+        else:
+            handler = {"type": "command", "command": hook["command"].replace("{loome}", ref)}
+            if "timeout" in hook:
+                handler["timeout"] = hook["timeout"]
+            value = {"matcher": hook["matcher"]} if hook.get("matcher") else {}
+            value["hooks"] = [handler]
         out.append({"kind": "json-list-item", "file": host_file(host, scope),
                     "path": [*host["path"], event], "value": value})
     return out
@@ -646,9 +654,26 @@ def permission_records(tree: Path, spec: dict, scope: Scope, policy: dict | None
     if mod is None or not hasattr(mod, "render_permissions"):
         raise LoomeError(f"{spec['declared_by']}: permissions-host needs a module with "
                          "render_permissions()")
+    ctx = adapter_context(scope, spec)
+    if scope.kind == "user":
+        from . import posture as posture_mod, repos as repos_mod  # noqa: PLC0415
+        loosen = extensions.environment(scope.root).get("env") == posture_mod.LOOSEN_ENV
+        ctx["may_loosen"] = loosen
+        ctx["state_dir"] = str(resolve_state_root(scope)[0])
+        mapped = []
+        if loosen:
+            home = Path(os.path.expanduser("~")).resolve()
+            for p, entries in repos_mod.load(scope.root).items():
+                if not (isinstance(p, str) and p.startswith("/") and entries and Path(p).is_dir()):
+                    continue
+                rp = Path(p).resolve()
+                # Never open $HOME or an ancestor, which would expose ~/.ssh, ~/.aws, etc.
+                if rp == home or rp in home.parents or rp == Path("/"):
+                    continue
+                mapped.append(p)
+        ctx["mapped_projects"] = sorted(mapped)
     try:
-        rendered = mod.render_permissions(_expand_value(policy, scope),
-                                          adapter_context(scope, spec))
+        rendered = mod.render_permissions(_expand_value(policy, scope), ctx)
     except ValueError as exc:
         raise LoomeError(f"{spec['declared_by']}: {exc}") from exc
     file = host_file(spec, scope)
@@ -1273,7 +1298,8 @@ def apply(scope: Scope, rec: dict) -> None:
         file = host / rec["file"]
         data = _read_json(file)
         _json_list(data, rec["path"], create=True).append(rec["value"])
-        write_atomic(file, dump_json(data))
+        mode = _mode(file) or (0o600 if scope.kind == "user" else None)
+        write_atomic(file, dump_json(data), mode=mode)
         if rec.get("owned"):
             _set_owned(scope, rec, True)
     elif kind == "git-config":
@@ -1338,7 +1364,7 @@ def remove(scope: Scope, rec: dict) -> None:
             lst[:] = [v for v in lst if v != rec["value"]]
             _prune_empty(data, rec["path"])
             if data:
-                write_atomic(file, dump_json(data))
+                write_atomic(file, dump_json(data), mode=_mode(file))
             else:
                 file.unlink()
                 rmdir_empty(file.parent, host)

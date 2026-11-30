@@ -26,6 +26,7 @@ Where it goes:
 | repo | `<repo>/CLAUDE.md`, only when it exists as its own file and does not contain `@AGENTS.md` (a host that reads it instead of `AGENTS.md` would miss the block otherwise) | `adapters/claude-code/` |
 | user | `~/.claude/CLAUDE.md` | `adapters/claude-code/` |
 | user | `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`) | `adapters/codex/` |
+| user | `~/.gemini/AGENTS.md` | `adapters/antigravity/` |
 
 Behaviour:
 - The block is appended at the end of the file after a blank line; a block that is already exactly right stays where it is, even when the user writes more after it.

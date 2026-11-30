@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [technical|loome] [Antigravity adapter](decisions/codex-and-hosts.md#2026-11-30-antigravity-adapter)
 - 2026-11-30 [automatic feedback chain: the open design questions](decisions/delivery-workflow.md#2026-11-30-automatic-feedback-chain-the-open-design-questions)
 - 2026-11-30 [automatic feedback chain: opt-in per stage](decisions/delivery-workflow.md#2026-11-30-automatic-feedback-chain-opt-in-per-stage)
 - 2026-11-30 [shared engineering core: the user's answers](decisions/delivery-workflow.md#2026-11-30-shared-engineering-core-the-users-answers)

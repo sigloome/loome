@@ -1,0 +1,41 @@
+# antigravity
+
+Adapter for Google Antigravity (Antigravity App and the `agy` CLI). Tested against Antigravity App `2.36.0` and `agy 1.5.20`. For the full comparison with Claude Code and Codex, including what Antigravity App and `agy` CLI share and do not share, see [capability-map.md](capability-map.md).
+
+## What it writes
+
+| Capability | Where it writes (user install / repo install) | How a loome item is recognised |
+| --- | --- | --- |
+| skill | User install: relative symlinks in `~/.gemini/config/skills/<name>` (shared by App and CLI), in addition to `~/.agents/skills/` and `<repo>/.agents/skills/` from `core/formats/agents-skills/` | The symlink target is inside the install directory |
+| hook | `~/.gemini/config/hooks.json` / `<repo>/.agents/hooks.json`, under the top-level `"loome"` hook key (shared by App and CLI) | The entry's `command` points into the install directory |
+| MCP server (stdio) | `mcpServers.<name>` in `~/.gemini/config/mcp_config.json` / `<repo>/.agents/mcp_config.json` (shared by App and CLI) | The entry's `command` and leading `args` are this install's `loome.py secret-exec` launcher |
+| CLI permissions | User install only: `permissions.{allow,ask,deny}` in `~/.gemini/antigravity-cli/settings.json` (`command(...)`, `mcp(server/tool)`, `read_file(<root>)`, deny `read_file(<root>/secrets.env)`, plus `write_file(<state root>/data)` and `read_file(<mapped project>)` in the `local` environment) | Recorded in `permission-rules.json` next to the ledger (a user's identical rule stays theirs) |
+| CLI posture | User install only: non-default keys in `~/.gemini/antigravity-cli/settings.json` (`toolPermission: "always-proceed"` for `bypass`, `agentMode: "accept-edits"` for `accept-edits`, `enableTerminalSandbox: true` for `sandbox: true`) | Recorded in `posture-values.json` next to the ledger |
+| CLI project trust | Restore: adds restored clone path to `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json` | Exact path entry in `trustedWorkspaces` |
+| Rules file (optional, off by default) | User install: the `<!-- loome -->` block in `~/.gemini/AGENTS.md` (read by App, CLI and IDE); a repo's `AGENTS.md` is handled by `core/formats/agents-md/` | The marker lines |
+
+## Why it is written this way
+
+- **Hooks run through a small adapter bridge (`hook_bridge.py`).** Antigravity's hook contract differs from Claude Code and Codex in three ways: `hooks.json` uses a named top-level object (`{"loome": {...}}`) with flat handler lists for `SessionStart` / `Stop` and grouped `{matcher, hooks}` lists for `PreToolUse` / `PostToolUse`; payloads use camelCase (`toolCall.name == "run_command"`, `toolCall.args.CommandLine`, `workspacePaths`) and expect JSON decisions on stdout (`injectSteps` for `SessionStart`, `{"decision": "deny", "reason": ...}` for `PreToolUse`); and the hook process starts in the directory containing `hooks.json`, not the session cwd. `hook_bridge.py` translates stdin/stdout and runs the inner loome hook in the session cwd, keeping `core/hooks/` free of Antigravity-specific code.
+- **No Desktop App `config.json` edits.** Antigravity App stores its own permissions, sandbox presets, and project settings in `~/.gemini/config/config.json` (and `~/.gemini/config/projects/<id>.json`), owned by the Language Server and protected by a boundary; official guidance warns against editing it out of band. Only the shared customization files under `~/.gemini/config/` (skills, hooks, MCP) and CLI `~/.gemini/antigravity-cli/settings.json` are written by loome.
+- **Stdio MCP servers go through `loome.py secret-exec`; HTTP servers are skipped.** Antigravity supports static HTTP `headers` and OAuth, but has no dynamic header-helper command (`headersHelper`). Rather than writing literal secrets or unowned bare-URL entries into `mcp_config.json`, `render_mcp()` renders stdio servers only and `doctor_warnings()` names any skipped HTTP server. `agy mcp add` preserves existing server entries untouched (tested).
+- **CLI posture skips defaults.** `agy` normalizes `~/.gemini/antigravity-cli/settings.json` at startup and removes keys equal to their defaults (`toolPermission: "request-review"`, `enableTerminalSandbox: false`). Writing default values would cause `doctor` to report missing pointers after the first CLI run, so only non-default values are written.
+- **No relative paths for MCP launchers.** Like Claude Code and Codex, `mcp_config.json` is generated per machine/clone with absolute launcher paths; repo-scope doctor warns if `.agents/mcp_config.json` is not git-ignored. Repo-scope hooks use `$(git rev-parse --show-toplevel)/.loome`.
+
+## Event mapping and built-in hooks
+
+| loome common event | Antigravity event | Shape in `hooks.json` |
+| --- | --- | --- |
+| `session_start` | `SessionStart` | Flat handler list under `loome.SessionStart` |
+| `pre_tool_use` | `PreToolUse` | Grouped `{matcher, hooks}` under `loome.PreToolUse` (`Bash` -> `run_command`) |
+| `post_tool_use` | `PostToolUse` | Grouped `{matcher, hooks}` under `loome.PostToolUse` |
+| `stop` | `Stop` | Flat handler list under `loome.Stop` |
+| `user_prompt_submit` | *(not mapped)* | `PreInvocation` fires before every model call in a turn, not once per user prompt |
+| `session_end` | *(not mapped)* | Antigravity has no `SessionEnd` event |
+
+Of `core/hooks/`, Antigravity registers `session-rules` (`SessionStart`), `commit-gate` (`PreToolUse`, `run_command`), and `rm-guard` (`PreToolUse`, `run_command`). It skips `doc-size` (`PostToolUse` expects `{}` and cannot surface warnings back to the agent; `commit-gate` still enforces doc-size BLOCK budgets at commit time), `capture-ask` (Antigravity has no `AskUserQuestion` tool), and `capture-stop` (`Stop` stdin does not expose `last_assistant_message`). `capture-prompt` (`user_prompt_submit`) is unmapped.
+
+## Migration
+
+- `migrate_read(repo)` reads `<repo>/.agents/mcp_config.json` (stdio and HTTP), `<repo>/.agents/hooks.json`, and registers `GEMINI.md` as an instructions file.
+- `migrate_read_user(ctx)` reads `~/.gemini/config/mcp_config.json` (skipping loome-owned launchers) and `~/.gemini/antigravity-cli/settings.json` (permission rules and non-loome posture keys).

@@ -334,7 +334,7 @@ class CodexPointerTests(CodexTestCase):
                                               + "/.codex/config.toml\n")
         d = self.ok(self.loome("doctor", "--repo", str(self.repo),
                                script=self.repo / ".loome/install/loome.py"))
-        self.assertNotIn("generated per clone", d.stdout)
+        self.assertNotIn(".codex/config.toml is generated per clone", d.stdout)
         self.ok(self.loome("uninstall", "--repo", str(self.repo)))
         self.assertFalse((self.repo / ".codex").exists())
 

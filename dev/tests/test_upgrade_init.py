@@ -87,11 +87,12 @@ class UpgradeFromOldInitTests(InitTestCase):
         record = json.loads((self.home / ".loome/permission-rules.json").read_text())["rules"]
         on_disk = json.loads(self.settings.read_text())
         for f, path, value in record:
-            node = on_disk if f.endswith("settings.json") else None
+            p = self.home / f
+            node = json.loads(p.read_text()) if p.is_file() and f.endswith(".json") else None
             for part in path if node is not None else []:
                 node = node.get(part, {}) if isinstance(node, dict) else {}
             if node is not None:
-                self.assertIn(value, node, (path, value))
+                self.assertIn(value, node, (f, path, value))
         self.assertFalse([v for _f, _p, v in record if v in ("Bash(python3:*)", "Bash(npx tsc --noEmit:*)")])
         # ...and every rule on disk is the user's own or one the install records (stale ones
         # would also be doctor problems, below).

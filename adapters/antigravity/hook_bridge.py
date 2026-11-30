@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Antigravity hook bridge: translates Antigravity's hook JSON to/from loome's contract.
+
+Antigravity passes camelCase JSON on stdin (workspacePaths, cwd, toolCall.{name,args}),
+starts hook processes in the directory containing hooks.json rather than the session cwd,
+and expects event-specific JSON on stdout (injectSteps for SessionStart, decision/reason
+for PreToolUse, {} for PostToolUse, decision/reason for Stop).
+
+This bridge runs the underlying host-neutral loome hook in the session cwd and translates
+both directions so core/hooks/ stays free of Antigravity-specific code. Standard library
+only.
+
+Usage:
+    python3 hook_bridge.py <event> -- <shell command>
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+_EVENT_NAMES = {
+    "session_start": "SessionStart",
+    "pre_tool_use": "PreToolUse",
+    "post_tool_use": "PostToolUse",
+    "stop": "Stop",
+}
+_FALLBACK = {
+    "pre_tool_use": {"decision": "allow"},
+    "stop": {"decision": "stop"},
+}
+
+
+def _file_path(args: dict) -> str:
+    for key in ("TargetFile", "AbsolutePath", "Path", "file_path"):
+        val = args.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def _translate_tool(name: str, args: dict) -> tuple[str, dict]:
+    if name == "run_command":
+        cmd = args.get("CommandLine")
+        return "Bash", {"command": cmd if isinstance(cmd, str) else ""}
+    if name in ("write_to_file", "write_file"):
+        return "Write", {"file_path": _file_path(args)}
+    if name in ("replace_file_content", "edit_file"):
+        return "Edit", {"file_path": _file_path(args)}
+    if name == "multi_replace_file_content":
+        return "MultiEdit", {"file_path": _file_path(args)}
+    if name in ("view_file", "read_file"):
+        return "Read", {"file_path": _file_path(args)}
+    return name, dict(args)
+
+
+def _base_cwd(payload: dict) -> str:
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd:
+        return cwd
+    paths = payload.get("workspacePaths")
+    if isinstance(paths, list) and paths and isinstance(paths[0], str) and paths[0]:
+        return paths[0]
+    return os.getcwd()
+
+
+def _session_cwd(event: str, payload: dict) -> str:
+    base = _base_cwd(payload)
+    if event in ("pre_tool_use", "post_tool_use"):
+        # run_command can target a different repo or worktree than the session workspace;
+        # resolve relative Cwd against the workspace root (Antigravity starts hooks in hooks.json's dir).
+        call = payload.get("toolCall")
+        args = call.get("args") if isinstance(call, dict) else None
+        tool_cwd = args.get("Cwd") if isinstance(args, dict) else None
+        if isinstance(tool_cwd, str) and tool_cwd:
+            return tool_cwd if os.path.isabs(tool_cwd) else os.path.normpath(os.path.join(base, tool_cwd))
+    return base
+
+
+def to_loome_input(event: str, payload: dict) -> tuple[dict, str]:
+    """Translate an Antigravity hook stdin payload into loome's standard hook JSON and cwd."""
+    cwd = _session_cwd(event, payload)
+    out: dict = {"hook_event_name": _EVENT_NAMES.get(event, event), "cwd": cwd}
+    if event in ("pre_tool_use", "post_tool_use"):
+        call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        raw_name = call.get("name") if isinstance(call.get("name"), str) else ""
+        raw_args = call.get("args") if isinstance(call.get("args"), dict) else {}
+        tool_name, tool_input = _translate_tool(raw_name, raw_args)
+        out["tool_name"] = tool_name
+        out["tool_input"] = tool_input
+    return out, cwd
+
+
+def _parse_json(text: str) -> dict | None:
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def to_antigravity_output(event: str, returncode: int, stdout: str, stderr: str) -> dict:
+    """Translate an inner loome hook's (exit code, stdout, stderr) to Antigravity JSON."""
+    data = _parse_json(stdout)
+    if event == "session_start":
+        text = ""
+        if data is not None:
+            specific = data.get("hookSpecificOutput")
+            if isinstance(specific, dict) and isinstance(specific.get("additionalContext"), str):
+                text = specific["additionalContext"]
+            elif isinstance(data.get("systemMessage"), str):
+                text = data["systemMessage"]
+        elif stdout.strip():
+            text = stdout.strip()
+        if not text:
+            return {}
+        return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+
+    if event == "pre_tool_use":
+        if returncode == 2:
+            reason = stderr.strip() or stdout.strip() or "Blocked by loome hook."
+            return {"decision": "deny", "reason": reason}
+        if returncode == 0 and data is not None:
+            specific = data.get("hookSpecificOutput")
+            if isinstance(specific, dict):
+                dec = specific.get("permissionDecision")
+                reason = specific.get("permissionDecisionReason") or ""
+                if dec == "deny":
+                    out = {"decision": "deny"}
+                    if isinstance(reason, str) and reason:
+                        out["reason"] = reason
+                    return out
+                if dec == "ask":
+                    out = {"decision": "ask"}
+                    if isinstance(reason, str) and reason:
+                        out["reason"] = reason
+                    return out
+            msg = data.get("systemMessage")
+            if isinstance(msg, str) and msg:
+                return {"decision": "allow", "reason": msg}
+        return {"decision": "allow"}
+
+    if event == "stop":
+        if returncode == 2:
+            reason = stderr.strip() or stdout.strip() or "Blocked by loome stop hook."
+            return {"decision": "continue", "reason": reason}
+        if returncode == 0 and data is not None and data.get("decision") == "block":
+            out = {"decision": "continue"}
+            reason = data.get("reason")
+            if isinstance(reason, str) and reason:
+                out["reason"] = reason
+            return out
+        return {"decision": "stop"}
+
+    return {}
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    event = argv[0] if argv else ""
+    if len(argv) < 3 or argv[1] != "--":
+        print(json.dumps(_FALLBACK.get(event, {})), flush=True)
+        return 0
+    command = " ".join(argv[2:])
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            payload = {}
+    except ValueError:
+        payload = {}
+
+    inner_payload, cwd = to_loome_input(event, payload)
+    run_cwd = cwd if cwd and os.path.isdir(cwd) else None
+    # Pass this install's root in LOOME_ROOT so repo-install inner commands do not
+    # re-run `git rev-parse` inside a tool Cwd outside the install repo.
+    env = dict(os.environ, LOOME_ROOT=str(Path(__file__).resolve().parents[2]))
+    try:
+        proc = subprocess.run(
+            ["sh", "-c", command],
+            input=json.dumps(inner_payload, ensure_ascii=False),
+            text=True,
+            capture_output=True,
+            cwd=run_cwd,
+            env=env,
+        )
+        result = to_antigravity_output(event, proc.returncode, proc.stdout, proc.stderr)
+    except OSError:
+        result = _FALLBACK.get(event, {})
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

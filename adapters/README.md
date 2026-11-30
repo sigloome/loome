@@ -13,6 +13,7 @@ Rules:
 Existing adapters:
 - `claude-code/`: puts skill symlinks in `.claude/skills/`; merges managed entries (doctor allow rule, hooks) into `.claude/settings.json`. The `transcripts/` port finds and counts session transcripts for `core/bench/`.
 - `codex/`: writes hooks into `hooks.json` and trust records into the user's config.toml, MCP servers into tables in `config.toml`, and the doctor allow rule as `rules/loome.rules`; skills go through `.agents/skills`. See [codex/README.md](codex/README.md). The `transcripts/` port finds and counts rollouts for `core/bench/`.
+- `antigravity/`: writes skill symlinks in `~/.gemini/config/skills/` (shared `.agents/skills/` for repos), hooks into `~/.gemini/config/hooks.json` / `.agents/hooks.json` via `hook_bridge.py`, stdio MCP servers into `~/.gemini/config/mcp_config.json` / `.agents/mcp_config.json`, and CLI permissions, posture and project trust into `~/.gemini/antigravity-cli/settings.json`. See [antigravity/README.md](antigravity/README.md) and [antigravity/capability-map.md](antigravity/capability-map.md).
 - `git/`: the `hooks/` port provides the pre-commit check; a repo-level install sets `core.hooksPath`.
 - `sqlite/`: the `store/` port backs the first-version data store (`core/store/`), with one local database per machine. See [sqlite/README.md](sqlite/README.md).
 - `iteration-record/`: the `store/` importer reads a workspace that follows the iteration-record convention into the data store. See [iteration-record/README.md](iteration-record/README.md).

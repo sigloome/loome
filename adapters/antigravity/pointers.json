@@ -1,0 +1,37 @@
+{
+  "module": "adapter.py",
+  "pointers": [
+    {"kind": "uses-format", "format": "agents-skills"},
+    {"kind": "skill-links", "dir": ".gemini/config/skills", "scopes": ["user"]},
+    {"kind": "agents-md", "file": ".gemini/AGENTS.md", "scopes": ["user"]},
+    {
+      "kind": "hook-host",
+      "file": {"user": ".gemini/config/hooks.json", "repo": ".agents/hooks.json"},
+      "path": ["loome"],
+      "ref": {"user": "$HOME/.loome", "repo": "$(git rev-parse --show-toplevel)/.loome"},
+      "skip_hooks": ["doc-size", "capture-ask", "capture-stop"],
+      "events": {
+        "session_start": "SessionStart",
+        "pre_tool_use": "PreToolUse",
+        "post_tool_use": "PostToolUse",
+        "stop": "Stop"
+      }
+    },
+    {
+      "kind": "mcp-host",
+      "file": {"user": ".gemini/config/mcp_config.json", "repo": ".agents/mcp_config.json"},
+      "table": "mcpServers"
+    },
+    {
+      "kind": "posture-host",
+      "file": ".gemini/antigravity-cli/settings.json",
+      "scopes": ["user"]
+    },
+    {
+      "kind": "permissions-host",
+      "file": ".gemini/antigravity-cli/settings.json",
+      "path": ["permissions"],
+      "scopes": ["user"]
+    }
+  ]
+}
