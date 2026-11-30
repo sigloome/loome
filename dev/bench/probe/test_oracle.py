@@ -102,7 +102,8 @@ class SyntheticOracle(unittest.TestCase):
     def test_correct_order_passes(self):
         res = self.checks(repeat=2)
         self.assertEqual({k: v["status"] for k, v in res.items()},
-                         {"derived_state_fresh": "PASS", "noop_fails": "PASS", "ref_passes": "PASS", "ref_stable": "PASS"},
+                         {"derived_state_fresh": "PASS", "live_inputs": "PASS", "ref_not_preapplied": "PASS",
+                          "noop_fails": "PASS", "ref_passes": "PASS", "ref_stable": "PASS"},
                          res)
 
     def test_post_setup_disabled_is_caught(self):
@@ -132,6 +133,51 @@ class SyntheticOracle(unittest.TestCase):
         self.assertEqual(res["ref_passes"]["status"], "FAIL")
         self.assertEqual(res["noop_fails"]["status"], "FAIL")
 
+    def add_step(self, name, code, rederive=False):
+        """Insert a build step (Python code, placeholders allowed) before [[post_setup]]."""
+        head, tail = ARM_TOML.split("[[post_setup]]")
+        step = f'[[steps]]\nname = "{name}"\nrun = ["{sys.executable}", "-c", "{code}"]\n'
+        if rederive:
+            step += "rederive = true\n"
+        self.arm_toml.write_text(head + step + "\n[[post_setup]]" + tail)
+
+    def test_live_inputs_warned(self):
+        """copy_intake shape: the builder copies live user data (not task data) into the checkout."""
+        live = Path(self.tmp.name) / "live-queue"
+        live.mkdir()
+        (live / "IN-LIVE.json").write_text('{"id": "IN-LIVE"}')
+        self.add_step("copy live queue", f"import shutil; shutil.copytree('{live}', '{{cwd}}/local/intake/items')")
+        res = self.checks()
+        self.assertEqual(res["live_inputs"]["status"], "WARN", res["live_inputs"])
+        self.assertIn("local/intake/items/IN-LIVE.json", res["live_inputs"]["detail"])
+        self.assertEqual(self.checks()["ref_passes"]["status"], "PASS")
+
+    def test_clean_arm_has_no_live_inputs(self):
+        res = self.checks()
+        self.assertEqual(res["live_inputs"]["status"], "PASS", res["live_inputs"])
+
+    def test_preapplied_reference_fails(self):
+        """add-skill-with-budget shape: the arm's harness overlay already ships the task's answer."""
+        self.add_step("overlay ships the answer", "open('{cwd}/answer.txt', 'w').write('42' + chr(10))")
+        res = self.checks()
+        self.assertEqual(res["ref_not_preapplied"]["status"], "FAIL", res)
+        self.assertIn("answer.txt", res["ref_not_preapplied"]["detail"])
+        self.assertEqual(self.checks()["ref_passes"]["status"], "PASS")  # the gold alone cannot see it
+
+    def test_non_idempotent_rederive(self):
+        self.add_step("stamp", "import os, time; os.makedirs('{home}/store', exist_ok=True); "
+                      "open('{home}/store/stamp-' + str(time.time_ns()), 'w')", rederive=True)
+        res = self.checks()
+        self.assertEqual(res["derived_state_fresh"]["status"], "FAIL")
+        self.assertIn("not idempotent", res["derived_state_fresh"]["detail"])
+
+    def test_discard_deletes_only_under_temp(self):
+        d = Path(tempfile.mkdtemp(dir=self.work))
+        self.assertTrue(oracle.is_temp(d))
+        self.assertEqual(oracle.discard(d), "deleted")
+        self.assertFalse(d.exists())
+        self.assertFalse(oracle.is_temp("/Users/someone/code/loome-worktrees/ab-arms/oracle-x"))
+
     def test_arm_without_state_passes_freshness(self):
         self.arm_toml.write_text(ARM_TOML.split("[oracle]")[0])
         res = self.checks()
@@ -152,6 +198,29 @@ class IntakeFlow02(unittest.TestCase):
                 rows = {r["check"]: r for r in o.check(task, "loome", Path(t), 1)}
                 self.assertEqual(rows["derived_state_fresh"]["status"], want, json.dumps(rows, ensure_ascii=False))
                 self.assertEqual(rows["ref_passes"]["status"], "PASS", rows)
+
+
+@unittest.skipUnless((WORKSPACE / ".git").exists() and (BENCH_DATA / "tasks/add-skill-with-budget/task.toml").exists()
+                     and (WORKSPACE / "modules/agent-tooling/skills/humanizer-zh/SKILL.md").exists(),
+                     "needs the workspace checkout (with humanizer-zh in modules/) and the loome-bench task data")
+class ArmASpecific(unittest.TestCase):
+    """Arm A environment bugs from the task audit (each about 3 s)."""
+
+    def check(self, task):
+        with tempfile.TemporaryDirectory() as t:
+            o = oracle.Oracle(WORKSPACE, LOOME_SRC)
+            return {r["check"]: r for r in o.check(BENCH_DATA / "tasks" / task, "workspace", Path(t), 1)}
+
+    def test_add_skill_answer_preinstalled(self):
+        rows = self.check("add-skill-with-budget")
+        self.assertEqual(rows["ref_not_preapplied"]["status"], "FAIL", rows)
+        self.assertIn("humanizer-zh", rows["ref_not_preapplied"]["detail"])
+
+    @unittest.skipUnless((WORKSPACE / "local/intake/items").is_dir(), "no live intake queue in the workspace")
+    def test_live_intake_queue_copied(self):
+        rows = self.check("intake-flow-03")
+        self.assertEqual(rows["live_inputs"]["status"], "WARN", rows)
+        self.assertIn("local/intake", rows["live_inputs"]["detail"])
 
 
 if __name__ == "__main__":

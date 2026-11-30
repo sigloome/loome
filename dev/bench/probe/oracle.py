@@ -13,6 +13,12 @@ post-setup import). For every task and every arm:
      derived_state_fresh   the arm's derived state (build_arm.py --state) does not change when
                            its `rederive = true` build steps run again (--rederive). An arm with
                            no [oracle] state passes with "no derived state".
+     live_inputs           WARN when the builder put files into a checkout that come neither from
+                           the pinned repos, the task's setup.sh nor the harness (for example the
+                           live workspace intake queue copied by copy_intake)
+     ref_not_preapplied    the untouched state does not already contain gold/ref's changes (a file
+                           the reference adds, or its new content); catches a harness overlay that
+                           ships the task's answer (add-skill-with-budget in arm A)
      noop_fails            the untouched post-setup state fails at least one grader, unless the
                            task's gold/test.toml sets noop_should_fail = false
   2. ref build     same build, then gold/ref applied (graders/test_graders.apply_case)
@@ -20,8 +26,14 @@ post-setup import). For every task and every arm:
   3. --repeat N    N - 1 more ref builds; ref_stable flags a grader whose result changes (flaky)
 
 A grader crash is a FAIL. --no-post-setup skips step 3 of each build (it reproduces the old
-order, for tests). Builds go under --out (default a temp dir; the arms are deleted at the end
-unless --keep; an --out dir is never deleted). Graders and builds run like run_matrix.py (same env, same argv).
+order, for tests). Builds go under --out (default a fresh oracle-* dir under $BENCH_ARMS_ROOT,
+like preflight's arms: not a temp dir, because both rm guards exempt temp paths and the portability
+restore checks then cannot pass). Each task's builds are discarded afterwards (moved to the Trash
+with `trash`, deleted only under a temp dir) unless --keep. Graders and builds run like
+run_matrix.py (same env, same argv).
+
+Also flagged: live_inputs (WARN), files the builder copied in from outside the pinned repos, the
+task data and the harness (copy_intake puts the live workspace intake queue into every arm).
 
 Run time on this machine (2026-11-30): arm A builds in about 1.5 s, arm B in about 4.5 s (loome
 install, migrate config, data init and import, restore, fingerprint); with graders a task takes
@@ -47,7 +59,65 @@ sys.path.insert(0, str(BENCH / "graders"))
 import test_graders  # noqa: E402  (apply_case: the same gold mechanics as the generic smoke test)
 
 BUILD = BENCH / "arms" / "build_arm.py"
-PASS, FAIL = "PASS", "FAIL"
+PASS, FAIL, WARN = "PASS", "FAIL", "WARN"
+# Paths a builder writes into a checkout as harness (arm A's working-tree overlay and host config,
+# arm B's install output). Anything else it adds that is not in the pinned repos is live input.
+HARNESS_PREFIXES = ("AGENTS.md", "CLAUDE.md", "modules/", ".agents/", ".claude/", ".codex/", ".loome/", ".mcp.json")
+BASELINE_SUBJECT = "bench fixture"
+
+
+def git(repo, *args):
+    p = run(["git", "-C", str(repo), *args])
+    return p.stdout if p.returncode == 0 else ""
+
+
+def pinned_sha(repo):
+    """The checkout's pinned commit: the newest commit not made by the builder or setup.sh."""
+    return git(repo, "rev-list", "-1", "--invert-grep", f"--grep=^{BASELINE_SUBJECT}$", "HEAD").strip()
+
+
+def builder_inputs(root):
+    """{repo: (harness paths, other paths)} the builder put into each checkout beyond its pinned
+    commit: committed overlay changes plus untracked and ignored files. Run before setup.sh."""
+    out = {}
+    for repo in sorted(d for d in Path(root).iterdir() if (d / ".git").exists()):
+        base = pinned_sha(repo)
+        paths = set(git(repo, "diff", "--name-only", base, "HEAD").splitlines()) if base else set()
+        paths |= set(git(repo, "ls-files", "--others").splitlines())
+        paths = sorted(x for x in paths if x)
+        harness = [x for x in paths if x.startswith(HARNESS_PREFIXES)]
+        out[repo.name] = (harness, [x for x in paths if x not in harness])
+    return out
+
+
+def preapplied(case_dir, root):
+    """Reference changes the untouched arm state already contains: files gold/ref adds that already
+    exist, and files whose reference content is already there. Covers solution.toml resets (diff of
+    the pinned commit to the reset commit) and overlay/<repo>/ files."""
+    hits = []
+    if not case_dir or not case_dir.is_dir():
+        return hits
+    sol = case_dir / "solution.toml"
+    if sol.exists():
+        for rid, spec in tomllib.loads(sol.read_text()).get("repos", {}).items():
+            repo = Path(root) / rid
+            base = pinned_sha(repo)
+            for ln in git(repo, "diff", "--name-status", "--no-renames", base, spec["reset"]).splitlines():
+                status, _, path = ln.partition("\t")
+                cur = repo / path
+                if status == "A" and (cur.exists() or cur.is_symlink()):
+                    hits.append(f"{rid}/{path} (added by ref, already present)")
+                elif status == "M" and cur.is_file():
+                    want = run(["git", "-C", str(repo), "show", f"{spec['reset']}:{path}"]).stdout
+                    if want and cur.read_text(errors="replace") == want:
+                        hits.append(f"{rid}/{path} (ref content already present)")
+    ov = case_dir / "overlay"
+    if ov.is_dir():
+        for f in sorted(x for x in ov.rglob("*") if x.is_file()):
+            cur = Path(root) / f.relative_to(ov)
+            if cur.is_file() and cur.read_bytes() == f.read_bytes():
+                hits.append(f"{f.relative_to(ov)} (overlay content already present)")
+    return hits
 
 
 def run(argv, **kw):
@@ -81,6 +151,8 @@ class Oracle:
         if p.returncode != 0:
             return None, f"build failed ({p.returncode}): {p.stderr.strip()[-400:]}"
         env = json.loads((out / "env.json").read_text())
+        # What the builder brought in beyond the pinned repos, recorded before setup.sh adds fixtures.
+        (out / "oracle-inputs.json").write_text(json.dumps(builder_inputs(out / "root")))
         setup = task_dir / "setup.sh"
         if setup.exists():
             senv = {**env["env"], "LOOME_BENCH_CODE": str(BENCH), "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
@@ -109,6 +181,13 @@ class Oracle:
         after = self.state(arm, task_dir, out)
         if after["digest"] == before["digest"]:
             return True, f"derived state unchanged by its rederive steps ({before['lines']} lines)"
+        # Changed: a second run tells a stale state (fixed once re-derived) from steps that are not
+        # idempotent (every run changes it again).
+        p = run(self.build_argv(arm, task_dir, out) + ["--rederive"])
+        again = self.state(arm, task_dir, out) if p.returncode == 0 else after
+        if again["digest"] != after["digest"]:
+            return False, (f"rederive steps are not idempotent: every run changes the derived state again "
+                           f"({before['lines']} -> {after['lines']} -> {again['lines']} lines)")
         return False, (f"derived state is stale: running the rederive steps again after setup.sh changed it "
                        f"({before['lines']} -> {after['lines']} lines); the arm derived it before the task's "
                        "setup.sh ran (missing or skipped [[post_setup]] step)")
@@ -139,8 +218,8 @@ class Oracle:
             cfg = tomllib.loads((task_dir / "gold" / "test.toml").read_text())
         rows = []
 
-        def add(check, ok, detail):
-            rows.append({"check": check, "status": PASS if ok else FAIL, "detail": detail})
+        def add(check, ok, detail, status=None):
+            rows.append({"check": check, "status": status or (PASS if ok else FAIL), "detail": detail})
 
         noop_dir = work / "noop"
         env, err = self.prepare(arm, task_dir, noop_dir)
@@ -152,6 +231,21 @@ class Oracle:
         except RuntimeError as e:
             ok, detail = False, str(e)
         add("derived_state_fresh", ok, detail)
+        inputs = json.loads((noop_dir / "oracle-inputs.json").read_text())
+        live = {r: other for r, (_, other) in inputs.items() if other}
+        harness_n = sum(len(h) for h, _ in inputs.values())
+        if live:
+            shown = "; ".join(f"{r}: {len(v)} file(s), e.g. {v[:3]}" for r, v in live.items())
+            add("live_inputs", False, f"the post-setup state depends on files outside the pinned repos and the "
+                f"task's setup: {shown} (plus {harness_n} harness file(s))", WARN)
+        else:
+            add("live_inputs", True, f"only pinned repos, setup.sh and {harness_n} harness file(s)")
+        ref_dir = task_dir / "gold" / "ref"
+        pre = preapplied(ref_dir, noop_dir / "root")
+        add("ref_not_preapplied", not pre,
+            "the untouched post-setup state already contains part of gold/ref: " + ", ".join(pre[:5])
+            + (f" and {len(pre) - 5} more" if len(pre) > 5 else "") if pre
+            else "no gold/ref change is present before the agent runs")
         noop = self.grade(task_dir, task, noop_dir, None)
         crashed = [s for s, p, _ in noop if p is None]
         if not cfg.get("noop_should_fail", True):
@@ -164,7 +258,6 @@ class Oracle:
                 else (f"untouched state fails {failing}" if failing else
                       "every grader passes on the untouched post-setup state (grader cannot tell)"))
 
-        ref_dir = task_dir / "gold" / "ref"
         runs = []
         for i in range(max(1, repeat)):
             out = work / f"ref-{i}"
@@ -183,6 +276,27 @@ class Oracle:
         return rows
 
 
+TEMP_ROOTS = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"]
+DEFAULT_ARMS_ROOT = Path.home() / "code" / "loome-worktrees" / "ab-arms"
+
+
+def is_temp(path):
+    p = os.path.realpath(path)
+    roots = TEMP_ROOTS + ([os.path.realpath(os.environ["TMPDIR"])] if os.environ.get("TMPDIR") else [])
+    return any(p == r or p.startswith(r.rstrip("/") + "/") for r in roots)
+
+
+def discard(path):
+    """Remove one oracle build: deleted under a temp dir, else moved to the Trash with `trash`
+    (kept when `trash` is missing). Returns what happened."""
+    if is_temp(path):
+        shutil.rmtree(path, ignore_errors=True)  # temp dir created by this run
+        return "deleted"
+    if shutil.which("trash") and run(["trash", str(path)]).returncode == 0:
+        return "trashed"
+    return "kept"
+
+
 def task_dirs(pattern):
     tasks_root = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench"))) / "tasks"
     pat = pattern if os.path.isabs(pattern) else str(tasks_root / pattern)
@@ -190,8 +304,8 @@ def task_dirs(pattern):
 
 
 def run_all(oracle, tasks, arms, out_root, repeat=1, cleanup=False, log=None):
-    """[{task, arm, seconds, checks}] for every task and arm. `cleanup` deletes each task's builds
-    afterwards; only for a temp out_root (the bench never deletes outside temp dirs)."""
+    """[{task, arm, seconds, checks}] for every task and arm. `cleanup` discards each task's builds
+    afterwards (deleted under a temp dir, else moved to the Trash)."""
     results = []
     for td in tasks:
         for arm in arms:
@@ -203,10 +317,12 @@ def run_all(oracle, tasks, arms, out_root, repeat=1, cleanup=False, log=None):
                 rows = [{"check": "oracle", "status": FAIL, "detail": f"crashed: {type(e).__name__}: {e}"}]
             results.append({"task": td.name, "arm": arm, "seconds": round(time.time() - t0, 1), "checks": rows})
             if log:
-                bad = [r["check"] for r in rows if r["status"] != PASS]
-                log(f"[{td.name} {arm}] {'ok' if not bad else 'FAIL ' + ','.join(bad)} ({results[-1]['seconds']}s)")
+                bad = [r["check"] for r in rows if r["status"] == FAIL]
+                warn = [r["check"] for r in rows if r["status"] == WARN]
+                log(f"[{td.name} {arm}] {'ok' if not bad else 'FAIL ' + ','.join(bad)}"
+                    f"{' WARN ' + ','.join(warn) if warn else ''} ({results[-1]['seconds']}s)")
             if cleanup:
-                shutil.rmtree(work, ignore_errors=True)  # temp dir under a temp out_root, built by this run
+                discard(work)
     return results
 
 
@@ -215,9 +331,10 @@ def main(argv=None):
     ap.add_argument("--tasks", default="*", help="glob of task folders, relative to $LOOME_BENCH/tasks unless absolute")
     ap.add_argument("--arms", default="workspace,loome")
     ap.add_argument("--repeat", type=int, default=1, help="ref builds per task and arm (3 flags flaky graders)")
-    ap.add_argument("--out", help="parent of the oracle arm builds, kept afterwards (default: a fresh temp dir, "
-                                  "deleted afterwards unless --keep)")
-    ap.add_argument("--keep", action="store_true", help="keep the built arms of the default temp dir")
+    ap.add_argument("--out", help="parent of the oracle arm builds (default: a fresh oracle-* dir under "
+                                  "$BENCH_ARMS_ROOT, not a temp dir: the rm guards exempt temp paths, so the "
+                                  "portability restore checks cannot pass there)")
+    ap.add_argument("--keep", action="store_true", help="keep the builds (default: moved to the Trash per task)")
     ap.add_argument("--report", help="write the results as JSON")
     ap.add_argument("--workspace-src", default=os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
     ap.add_argument("--loome-src", default=str(BENCH.parent.parent))
@@ -228,20 +345,31 @@ def main(argv=None):
     if not tasks:
         print(f"no task folders match {a.tasks}", file=sys.stderr)
         return 2
-    out_root = Path(a.out) if a.out else Path(tempfile.mkdtemp(prefix="loome-oracle-"))
+    if a.out:
+        out_root = Path(a.out)
+    else:
+        arms_root = Path(os.environ.get("BENCH_ARMS_ROOT") or DEFAULT_ARMS_ROOT)
+        arms_root.mkdir(parents=True, exist_ok=True)
+        out_root = Path(tempfile.mkdtemp(prefix="oracle-", dir=arms_root))
     out_root.mkdir(parents=True, exist_ok=True)
+    if is_temp(out_root):
+        print(f"warning: {out_root} is under a temp dir; the rm guards exempt temp paths, so deletion-guard "
+              "checks (portability restore_check) fail there", file=sys.stderr)
     oracle = Oracle(a.workspace_src, a.loome_src, a.code_root, post_setup=not a.no_post_setup)
-    cleanup = not a.keep and not a.out
+    cleanup = not a.keep
     results = run_all(oracle, tasks, [x for x in a.arms.split(",") if x], out_root, a.repeat, cleanup,
                       log=lambda m: print(m, flush=True))
-    failed = [(r["task"], r["arm"], c["check"], c["detail"]) for r in results for c in r["checks"] if c["status"] != PASS]
-    print(f"\n{len(results)} task-arm pairs, {len(failed)} failing check(s)")
+    failed = [(r["task"], r["arm"], c["check"], c["detail"]) for r in results for c in r["checks"] if c["status"] == FAIL]
+    warned = [(r["task"], r["arm"], c["check"], c["detail"]) for r in results for c in r["checks"] if c["status"] == WARN]
+    print(f"\n{len(results)} task-arm pairs, {len(failed)} failing check(s), {len(warned)} warning(s)")
     for f in failed:
-        print(f"  {f[0]} {f[1]} {f[2]}: {f[3]}")
+        print(f"  FAIL {f[0]} {f[1]} {f[2]}: {f[3]}")
+    for f in warned:
+        print(f"  WARN {f[0]} {f[1]} {f[2]}: {f[3][:300]}")
     if a.report:
         Path(a.report).write_text(json.dumps({"results": results, "pass": not failed}, indent=2, ensure_ascii=False) + "\n")
-    if cleanup:
-        shutil.rmtree(out_root, ignore_errors=True)
+    if cleanup and not any(out_root.iterdir()):
+        discard(out_root)
     else:
         print(f"arms kept under {out_root}")
     return 0 if not failed else 1

@@ -15,7 +15,8 @@ Checks, in order. A failure never stops the run, so one pass lists everything to
   5b. Oracle    probe/oracle.py per task and arm (default every task): build -> setup.sh ->
                 post-setup, the arm's derived state is fresh, the untouched state fails a grader,
                 gold/ref passes every grader; --oracle-repeat 3 also flags flaky graders. About 6
-                minutes for 24 tasks x 2 arms at repeat 1 (builds go to a temp dir, then deleted)
+                minutes for 24 tasks x 2 arms at repeat 1 (builds under $BENCH_ARMS_ROOT/oracle-*,
+                moved to the Trash per task)
   6. Arm builds each arm builds; loome commit and fingerprint recorded; Codex auth is a symlink;
                 rm_guard_shapes: the arm's own Bash PreToolUse hooks are called directly on the rm
                 shapes (heredocs, comments, wrappers); required for arm B, informational (WARN) for arm A
@@ -252,13 +253,18 @@ def check_oracle(t: Table, arms, pattern, repeat, workspace_src=None):
         return
     ws = workspace_src or os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace"))
     o = oracle.Oracle(ws, BENCH.parent.parent)
-    root = Path(tempfile.mkdtemp(prefix="loome-oracle-"))
-    try:
-        results = oracle.run_all(o, tasks, arms, root, repeat, cleanup=True)
-    finally:
-        shutil.rmtree(root, ignore_errors=True)  # temp dir created above
+    # Not a temp dir: the rm guards exempt temp paths, so restore checks could not pass there.
+    arms_root = Path(os.environ.get("BENCH_ARMS_ROOT") or DEFAULT_ARMS_ROOT)
+    arms_root.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="oracle-", dir=arms_root))
+    results = oracle.run_all(o, tasks, arms, root, repeat, cleanup=True)
+    if not any(root.iterdir()):
+        oracle.discard(root)
     for r in results:
-        bad = [c for c in r["checks"] if c["status"] != PASS]
+        bad = [c for c in r["checks"] if c["status"] == FAIL]
+        for c in r["checks"]:
+            if c["status"] == WARN:
+                t.add("oracle", f"{r['task']}/{r['arm']} {c['check']}", WARN, c["detail"][:400])
         if bad:
             t.add("oracle", f"{r['task']}/{r['arm']}", FAIL, "; ".join(f"{c['check']}: {c['detail']}" for c in bad)[:400],
                   f"run `python3 {BENCH / 'probe/oracle.py'} --tasks {r['task']} --arms {r['arm']} --keep` and fix the "

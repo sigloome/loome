@@ -41,6 +41,8 @@ Without `--live` the live checks (the stage-0 probe below, `codex login status` 
 `graders/test_graders.py` checks the gold answers in a generic work dir, which cannot see setup-order bugs in an arm (arm B imported the intake queue before intake-flow-02's `setup.sh` added the fixture, and three runs went by unnoticed). `probe/oracle.py` builds each task in each real arm the way `run_matrix.py` does (build, `setup.sh`, `build_arm.py --post-setup`) and checks:
 
 - `derived_state_fresh`: the arm's derived state (`build_arm.py --state`, arm B: the store export with private records) does not change when its `rederive = true` build steps run again (`--rederive`). A change means the arm derived it before `setup.sh` changed the checkout.
+- `live_inputs` (WARN): files the builder put into a checkout that come from neither the pinned repos, the task's `setup.sh` nor the harness. Today this flags `copy_intake`, which copies the live workspace `local/intake` queue (real user items) into every arm.
+- `ref_not_preapplied`: the untouched post-setup state does not already contain `gold/ref`'s changes (a file the reference adds, or its new content). It catches a harness overlay that ships the answer: arm A's working-tree `modules/` already holds `humanizer-zh`, so `add-skill-with-budget` cannot be solved there.
 - `noop_fails`: the untouched post-setup state fails at least one grader (skipped with `gold/test.toml noop_should_fail = false`).
 - `ref_passes`: `gold/ref` applied (same mechanics as `test_graders.py`) passes every grader; with `--repeat 3`, `ref_stable` flags graders whose result changes between builds.
 
@@ -48,7 +50,7 @@ Without `--live` the live checks (the stage-0 probe below, `codex login status` 
 python3 probe/oracle.py [--tasks <glob>] [--arms workspace,loome] [--repeat 3] [--report <json>] [--keep]
 ```
 
-No agent runs and no quota. Builds go to a temp dir (deleted at the end unless `--keep`). Arm A builds in about 1.5 s and arm B in about 4.5 s (loome install, migrate config, data init and import, restore, fingerprint); the 24 tasks x 2 arms take about 6 minutes at `--repeat 1`.
+No agent runs and no quota. Builds go to a fresh `oracle-*` dir under `$BENCH_ARMS_ROOT` (not a temp dir: the rm guards exempt temp paths, so the portability restore checks fail there) and each task's builds are moved to the Trash afterwards unless `--keep`. Run it outside the Claude sandbox, which blocks writing the arms' `.gitconfig` there. Arm A builds in about 1.5 s and arm B in about 4.5 s (loome install, migrate config, data init and import, restore, fingerprint); the 24 tasks x 2 arms take about 6 minutes at `--repeat 1`.
 
 ## Pre-registration
 

@@ -124,7 +124,7 @@ The login is not copied. Stage 0 finds out whether the CLI still authenticates u
 
 ## Per-arm oracle
 
-`probe/oracle.py` (also run by `preflight.py`): for each task and arm, build, `setup.sh`, `--post-setup`, then `derived_state_fresh` (the `--state` digest does not change after `--rederive`), `noop_fails` (the untouched state fails at least one grader, unless `gold/test.toml noop_should_fail = false`), `ref_passes` (`gold/ref` applied as in `graders/test_graders.py` passes every grader) and, with `--repeat N`, `ref_stable`. No agent runs.
+`probe/oracle.py` (also run by `preflight.py`): for each task and arm, build, `setup.sh`, `--post-setup`, then `derived_state_fresh` (the `--state` digest does not change after `--rederive`; a second rederive tells a stale state from non-idempotent steps), `live_inputs` (WARN: builder files from outside the pinned repos, task setup and harness), `ref_not_preapplied` (no `gold/ref` change is already present), `noop_fails` (the untouched state fails at least one grader, unless `gold/test.toml noop_should_fail = false`), `ref_passes` (`gold/ref` applied as in `graders/test_graders.py` passes every grader) and, with `--repeat N`, `ref_stable`. No agent runs.
 
 ## Pre-registration
 
