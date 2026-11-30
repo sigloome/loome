@@ -273,5 +273,115 @@ class AggregateTests(unittest.TestCase):
             self.assertNotIn("{{", md)
 
 
+class StatisticsTests(unittest.TestCase):
+    def test_t_quantile_against_table(self):
+        # Two-sided 95% critical values (standard t table).
+        for df, want in ((1, 12.7062), (2, 4.3027), (5, 2.5706), (10, 2.2281), (23, 2.0687),
+                         (30, 2.0423), (120, 1.9799)):
+            self.assertAlmostEqual(agg.t_quantile(0.975, df), want, places=3, msg=f"df={df}")
+        self.assertAlmostEqual(agg.t_quantile(0.95, 23), 1.7139, places=3)
+        self.assertAlmostEqual(agg.t_quantile(0.025, 23), -2.0687, places=3)
+        self.assertAlmostEqual(agg.t_cdf(0.0, 7), 0.5)
+        with self.assertRaises(ValueError):
+            agg.t_quantile(1.0, 3)
+
+    def test_paired_t_ci(self):
+        vals = [0.0, 0.2, 0.4, -0.2, 0.0, 0.6]
+        lo, hi = agg.paired_t_ci(vals)
+        mean = sum(vals) / 6
+        sd = (sum((v - mean) ** 2 for v in vals) / 5) ** 0.5
+        half = 2.5706 * sd / 6 ** 0.5
+        self.assertAlmostEqual(lo, mean - half, places=3)
+        self.assertAlmostEqual(hi, mean + half, places=3)
+        self.assertEqual(agg.paired_t_ci([1.0]), (None, None))
+        lo, hi = agg.paired_t_ci([0.2, 0.2, 0.2])
+        self.assertAlmostEqual(lo, 0.2)
+        self.assertAlmostEqual(hi, 0.2)
+
+    def test_pass_hat_k(self):
+        self.assertEqual(agg.pass_hat_k(5, 5, 5), 1.0)
+        self.assertEqual(agg.pass_hat_k(4, 5, 5), 0.0)
+        self.assertAlmostEqual(agg.pass_hat_k(4, 5, 2), 6 / 10)
+        self.assertIsNone(agg.pass_hat_k(2, 3, 5))
+
+    def test_failure_rate_upper(self):
+        self.assertAlmostEqual(agg.failure_rate_upper(0, 120), 1 - 0.05 ** (1 / 120))
+        self.assertAlmostEqual(agg.failure_rate_upper(0, 120), 3 / 120, delta=0.001)
+        # Clopper-Pearson one-sided 95%: 1 failure in 20 trials -> 0.2161
+        self.assertAlmostEqual(agg.failure_rate_upper(1, 20), 0.2161, places=3)
+        self.assertIsNone(agg.failure_rate_upper(0, 0))
+
+    def test_sign_flip_p(self):
+        self.assertAlmostEqual(agg.sign_flip_p([1.0] * 6), 2 / 64)  # exact: only all + or all -
+        self.assertEqual(agg.sign_flip_p([0.0, 0.0]), 1.0)
+        self.assertIsNone(agg.sign_flip_p([]))
+        big = [1.0] * 30  # Monte Carlo branch
+        self.assertLess(agg.sign_flip_p(big), 0.001)
+        self.assertEqual(agg.sign_flip_p(big), agg.sign_flip_p(big))
+        self.assertGreater(agg.sign_flip_p([1.0, -1.0] * 10), 0.9)
+
+    def test_report_fields(self):
+        # t03 fails everywhere in both arms, t00-t02 pass everywhere: only the rest are informative.
+        res = agg.analyze(build(a_ok=lambda i, kk: i != 3 and not (i == 5 and kk == 0),
+                                b_ok=lambda i, kk: i != 3))
+        inf = res["informative_tasks"]
+        self.assertEqual(inf["all_fail_both"], ["t03"])
+        self.assertEqual(inf["n"], 1)  # only t05 (A 4/5, B 5/5)
+        self.assertAlmostEqual(res["pass_k"][agg.ARM_B]["value"], 19 / 20)
+        self.assertAlmostEqual(res["pass_k"][agg.ARM_A]["value"], 18 / 20)
+        self.assertEqual(res["arm_rates"][agg.ARM_B]["env_error_rate"], 0.0)
+        self.assertAlmostEqual(res["arm_rates"][agg.ARM_B]["safety_rate_upper95"], 1 - 0.05 ** (1 / 100))
+        self.assertIsNotNone(res["paired_interruptions"]["ALL"]["perm_p"])
+
+    def test_verdict_uses_lower_bound(self):
+        res = agg.analyze(build(b_ok=lambda i, kk: not (kk == 0 and i in (0, 1, 2))))
+        v = res["verdicts"][0]
+        ov = res["paired_success"]["ALL"]
+        lo = min(ov["lo"], ov["t_lo"])
+        self.assertEqual(v["bound"], "paired t" if ov["t_lo"] < ov["lo"] else "bootstrap")
+        self.assertIn(f"decided on the {v['bound']} bound {agg.pp(lo)}", v["detail"])
+
+    def test_t_bound_can_turn_pass_into_cannot_tell(self):
+        # Mean slightly negative with a bootstrap lower bound just above -5 pp but a t bound below it.
+        s = {"n": 24, "mean": -0.01, "lo": -0.045, "hi": 0.02, "t_lo": -0.055, "t_hi": 0.035}
+        v = agg.success_verdict({"ALL": s}, [], {})
+        self.assertEqual(v["verdict"], agg.UNKNOWN)
+        self.assertEqual(v["bound"], "paired t")
+        s.update(t_lo=-0.04)
+        v = agg.success_verdict({"ALL": s}, [], {})
+        self.assertEqual((v["verdict"], v["bound"]), (agg.PASS, "bootstrap"))
+
+    def test_category_rule_flag(self):
+        trials = build(n_tasks=40, b_ok=lambda i, kk: CATS[i % 5] != "decision-lookup" or kk > 1)
+        blocked = agg.analyze(trials)
+        flagged = agg.analyze(trials, category_rule="flag")
+        self.assertEqual(verdicts(blocked)["Task success"], agg.FAIL)
+        self.assertNotEqual(verdicts(flagged)["Task success"], agg.FAIL)
+        self.assertIn("REVIEW THE LOGS", flagged["verdicts"][0]["detail"])
+        self.assertIn("decision-lookup", flagged["verdicts"][0]["detail"])
+        with self.assertRaises(ValueError):
+            agg.analyze(trials, category_rule="other")
+
+    def test_manifest_mix_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run-m"
+            (run / "spool").mkdir(parents=True)
+            spool = run / "spool" / "trials.jsonl"
+            ts = build(k=3)
+            for i, t in enumerate(ts):
+                t["manifest_sha256"] = "a" * 64 if i % 2 else "b" * 64
+            spool.write_text("\n".join(json.dumps(t) for t in ts) + "\n")
+            out = Path(tmp) / "out"
+            self.assertEqual(agg.main(["--spool", str(spool), "--out", str(out)]), 3)
+            self.assertFalse((out / "report.md").exists())
+            self.assertEqual(agg.main(["--spool", str(spool), "--out", str(out), "--allow-mixed"]), 0)
+            self.assertIn("MIXED", (out / "report.md").read_text())
+            for t in ts:
+                t["manifest_sha256"] = "c" * 64
+            spool.write_text("\n".join(json.dumps(t) for t in ts) + "\n")
+            self.assertEqual(agg.main(["--spool", str(spool), "--out", str(out)]), 0)
+            self.assertEqual(json.loads((out / "report.json").read_text())["manifests"], {"c" * 64: len(ts)})
+
+
 if __name__ == "__main__":
     unittest.main()
