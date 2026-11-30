@@ -1,0 +1,7 @@
+# Design proposals
+
+Architecture-level proposals that await the user's decision. A proposal here is not a decision: nothing in it is built until the user answers its questions and the answers are recorded in [../decisions/](../decisions/) with the user's words (see AGENTS.md). Once decided, the proposal is marked with the decision's section title, or removed when the decision text replaces it.
+
+| Proposal | Date | Status |
+| --- | --- | --- |
+| [shared-engineering-core.md](shared-engineering-core.md): one verification loop (intake, repro, regression case, selection, staged runs, review gate, flakes) for business code and the harness, with a command runner and a bench runner as adapters | 2026-11-30 | awaiting the user's decision |
