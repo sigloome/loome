@@ -533,31 +533,38 @@ def _posture(m: Migration, reads: list[dict]) -> dict:
 
 
 def loome_rendered() -> frozenset:
-    """Rules loome's own layers (its packages and the bare environment profile) rendered into
-    the user's host files: not the user's. Rules restore rendered from the person layer, and
-    every rule the user wrote, are the user's."""
+    """Rules loome wrote into the user's host files that are not the person's: every rule the
+    install owns (its `permission-rules.json` record) except those the person layer itself
+    renders (the landed environments/<env>.json and the install's config/permissions.json).
+    That also catches what an older loome rendered from a profile it no longer ships (the
+    broad rules the `local` profile held before 2026-11-30). Rules the user wrote are never
+    owned, so they are always the user's."""
     scope = user_scope()
     if not scope.ledger.is_file():
         return frozenset()
     from . import extensions  # noqa: PLC0415
-    owned = {json.dumps(json.loads(r)[2], sort_keys=True) for r in pointers._owned(scope)}
+    owned = {json.dumps(json.loads(r)[2], sort_keys=True): json.loads(r)[2] for r in pointers._owned(scope)}
     env = extensions.environment(scope.root).get("env")
-    prof = scope.root / permissions.ENV_DIR / f"{env}.json" if env else None
-    base = permissions.empty()
-    if prof is not None and prof.is_file():
-        base = permissions.check(json.loads(prof.read_text(encoding="utf-8")).get("permissions") or {},
-                                 prof.name)
-        if env != permissions.LOOSEN_ENV:
-            base["files"]["allow"] = []
-    policy = permissions.merge(*permissions.package_policies(scope.root), base)
-    out = set()
-    for spec in pointers.load_specs(scope.root, scope):
-        if spec.get("kind") == "permissions-host":
-            for rec in pointers.permission_records(scope.root, spec, scope, policy):
-                if rec["kind"] == "json-list-item" \
-                        and json.dumps(rec["value"], sort_keys=True) in owned:
-                    out.add(rec["value"])
-    return frozenset(out)
+    person = permissions.empty()
+    own = scope.root / "user" / "environments" / f"{env}.json" if env else None
+    if own is not None and own.is_file():
+        try:
+            person = permissions.check(json.loads(own.read_text(encoding="utf-8")).get("permissions") or {},
+                                       own.name)
+        except (ValueError, LoomeError):
+            person = permissions.empty()
+    policy = permissions.merge(person, permissions.config_policy(scope))
+    def rendered(pol: dict) -> set:
+        out = set()
+        for spec in pointers.load_specs(scope.root, scope):
+            if spec.get("kind") == "permissions-host":
+                for rec in pointers.permission_records(scope.root, spec, scope, pol):
+                    if rec["kind"] == "json-list-item":
+                        out.add(json.dumps(rec["value"], sort_keys=True))
+        return out
+    # What the adapter adds whatever the policy (the install root, its secrets deny) is loome's.
+    theirs = rendered(policy) - rendered(permissions.empty())
+    return frozenset(v for k, v in owned.items() if k not in theirs and isinstance(v, str))
 
 
 def _hosts(m: Migration, reads: list[dict]) -> dict:
