@@ -1,0 +1,23 @@
+{
+  "id": "standard@1",
+  "name": "standard",
+  "version": 1,
+  "description": "Observe signals, grouping, intake, decisions, merge checks and regressions; suggest checks, review selection and feedback reports.",
+  "stages": {
+    "signals": {"mode": "observe"},
+    "grouping": {"mode": "observe"},
+    "intake": {"mode": "observe"},
+    "decisions": {"mode": "observe"},
+    "checks": {"mode": "suggest"},
+    "review_selection": {"mode": "suggest"},
+    "merge_check": {"mode": "observe"},
+    "regression": {"mode": "observe"},
+    "report": {"mode": "suggest", "destination": "origin"}
+  },
+  "thresholds": {
+    "group_count": 3,
+    "group_sessions": 2,
+    "window_days": 14
+  },
+  "person_approval": true
+}

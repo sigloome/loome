@@ -178,6 +178,9 @@ def diagnose(scope: Scope, trusted_root: Path | None = None) -> tuple[list[str],
         warnings.extend(sync.hook_problems(scope))
     problems.extend(machine_data_shared(scope))
     warnings.extend(machine_only_data(scope))
+    pipe_problems, pipe_warnings = pipeline_checks(scope)
+    problems.extend(pipe_problems)
+    warnings.extend(pipe_warnings)
     return problems, warnings
 
 
@@ -287,3 +290,175 @@ def secret_warnings(scope: Scope) -> list[str]:
     if empty:
         out.append(f"secrets set but empty: {', '.join(empty)}; {how}")
     return out
+
+
+# --- automatic feedback chain: pipeline config & host live/degraded status ---
+
+def _load_pipeline_module():
+    """Load core/delivery-workflow/pipeline.py from this running loome install."""
+    import importlib.util  # noqa: PLC0415
+    path = Path(__file__).resolve().parents[2] / "core" / "delivery-workflow" / "pipeline.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("loome_delivery_pipeline", path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _project_configs(scope: Scope) -> list[Path]:
+    """Candidate project.json files relevant to this scope (deduplicated)."""
+    import json  # noqa: PLC0415
+    rel = Path(".loome") / CONFIG_NAME / "project.json"
+    candidates: list[Path] = []
+    if scope.kind == "repo":
+        candidates.append(scope.host / rel)
+    else:
+        top = extensions.git_toplevel(Path.cwd())
+        if top is not None:
+            p = top / rel
+            if not p.is_file():
+                mapped = repos.project_for(scope.root, top)
+                if mapped is not None:
+                    p = mapped / rel
+            candidates.append(p)
+        try:
+            clones = json.loads((scope.root / LOCAL_NAME / "restored-clones.json").read_text(encoding="utf-8"))["clones"]
+        except (OSError, ValueError, KeyError, TypeError):
+            clones = []
+        for clone in clones:
+            root = Path(clone)
+            proj = repos.project_for(scope.root, root) or root
+            candidates.append(proj / rel)
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for path in candidates:
+        if path.is_file():
+            rp = path.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                out.append(path)
+    return out
+
+
+def pipeline_checks(scope: Scope) -> tuple[list[str], list[str]]:
+    """Validate delivery.pipeline in project config(s) and the person layer."""
+    import json  # noqa: PLC0415
+    pipe_mod = _load_pipeline_module()
+    if pipe_mod is None:
+        return [], []
+    problems: list[str] = []
+    warnings: list[str] = []
+    person_pipe, env_name, person_src, load_errors = pipe_mod.load_person_layer(user_scope().root)
+    for err in load_errors:
+        problems.append(f"pipeline: {err}")
+
+    # Validate project-independent person-layer errors once (never dropped or duplicated).
+    person_label = person_src or "person layer"
+    standalone_person_errors = pipe_mod.validate_person(person_pipe, env_name=env_name)
+    seen_person = set(standalone_person_errors)
+    for err in standalone_person_errors:
+        problems.append(f"pipeline ({person_label}): {err}")
+
+    for cfg_path in _project_configs(scope):
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            problems.append(f"pipeline ({cfg_path}): invalid JSON ({exc})")
+            continue
+        if not isinstance(data, dict):
+            problems.append(f"pipeline ({cfg_path}): project config must be an object")
+            continue
+        delivery = data.get("delivery")
+        if delivery is None:
+            delivery = {}
+        elif not isinstance(delivery, dict):
+            problems.append(f"pipeline ({cfg_path}): delivery must be an object")
+            continue
+        res = pipe_mod.resolve(delivery.get("pipeline"), person_pipe, env_name=env_name)
+        for err in res["errors"]:
+            if err in seen_person:
+                continue
+            problems.append(f"pipeline ({cfg_path}): {err}")
+        for w in res["warnings"]:
+            warnings.append(f"pipeline ({cfg_path}): {w}")
+    return problems, warnings
+
+
+def last_reconcile(scope: Scope) -> str:
+    """ISO timestamp of the last feedback reconcile run, or 'never'.
+
+    Checks <state-root>/feedback/last-reconcile.json first (matching data/ and
+    requirements/ under <state-root>), with <state-root>/local/feedback/ as fallback.
+    """
+    import json  # noqa: PLC0415
+    state, _ = resolve_state_root(scope)
+    marker = state / "feedback" / "last-reconcile.json"
+    if not marker.is_file():
+        alt = state / "local" / "feedback" / "last-reconcile.json"
+        marker = alt if alt.is_file() else marker
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("at"), str) and data["at"].strip():
+            return data["at"].strip()
+    except (OSError, ValueError):
+        pass
+    return "never"
+
+
+def chain_info(scope: Scope, trusted_root: Path | None = None) -> list[str]:
+    """Per-host live/degraded status for the feedback chain, plus last reconcile time (§10).
+
+    Never imports adapter code from a foreign repo install whose adapter/pointer files
+    differ from `trusted_root` (mirrors `diagnose()`).
+    """
+    led = ledger_mod.load(scope)
+    if led is None:
+        return []
+    root = scope.root
+    foreign_repo = (scope.kind == "repo" and trusted_root is not None
+                    and root.resolve() != trusted_root.resolve())
+    if foreign_repo and not _repo_adapters_match(root, trusted_root):
+        return []
+    code_root = trusted_root if foreign_repo else root
+    specs = pointers.load_specs(code_root, scope)
+    hook_hosts = [sp for sp in specs if sp.get("kind") == "hook-host"]
+    if not hook_hosts:
+        return []
+    found = pointers.discover(scope, [code_root])
+    want = pointers.desired(code_root, scope, found)
+    found_map = {pointers.key(r): r for r in found}
+    pattern = pointers.command_pattern(scope, code_root)
+    is_ours = lambda item: any(pattern.search(c) for c in pointers.commands_in(item))  # noqa: E731
+    mods = dict(pointers.adapter_modules(code_root, scope))
+    reconciled = last_reconcile(scope)
+    lines: list[str] = []
+    for sp in sorted(hook_hosts, key=lambda s: s["declared_by"]):
+        host = Path(sp["declared_by"]).name
+        events = sp.get("events") or {}
+        target_file = pointers.host_file(sp, scope)
+        hook_path = list(sp.get("path") or [])
+        want_hooks = [r for r in want if r.get("kind") == "json-list-item"
+                      and not r.get("owned")
+                      and r.get("file") == target_file
+                      and list(r.get("path") or [])[:len(hook_path)] == hook_path]
+        reason = None
+        if not ({"pre_tool_use", "post_tool_use"} <= set(events)):
+            reason = "hooks not mapped"
+        elif not want_hooks or any(pointers.key(r) not in found_map for r in want_hooks):
+            reason = "hooks missing"
+        elif any(pointers.problem(scope, found_map[pointers.key(r)]) for r in want_hooks):
+            reason = "hooks broken"
+        else:
+            mod = mods.get(sp["declared_by"])
+            if mod is not None and hasattr(mod, "hooks_trusted"):
+                trusted, why = mod.hooks_trusted(pointers.adapter_context(scope, sp), is_ours)
+                if not trusted:
+                    reason = why or "hooks not trusted"
+        if reason is None:
+            lines.append(f"chain ({host}): live (hooks mapped and trusted); last reconcile: {reconciled}")
+        else:
+            lines.append(f"chain ({host}): degraded ({reason}; reconcile only); last reconcile: {reconciled}")
+    return lines

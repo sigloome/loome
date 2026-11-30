@@ -17,6 +17,7 @@ Python standard library only.
 | `delivery.py` | the agent CLI (below) |
 | `config.py`, `data.py`, `intake.py`, `gates.py` | config lookup, the `loome data` client, the intake queue, the stage gates |
 | `decision_check.py` | the decision recheck behind `decisions`, for review |
+| `pipeline.py` | automatic feedback chain config parsing, presets and resolution (`pipeline status`) |
 | `testing.py` | tests as the definition of done: select, run, record and check an item's tests |
 | `pure.py` and its modules | pure helpers: daily allocation, sync intent, work summary, git snapshot, spec checks |
 | [docs/intake.md](docs/intake.md) | intake states, fields, priorities, rules |
@@ -28,7 +29,7 @@ Python standard library only.
 | [docs/frontend-task-card.md](docs/frontend-task-card.md) | the front-end task card checked at `planned` |
 | [docs/tech-design-doc.md](docs/tech-design-doc.md) | how to write a technical design document |
 | [docs/interaction-protocol.md](docs/interaction-protocol.md) | how the skills hand over, identities, work time and timesheets |
-| `config/` | `project.example.json`, `intake-rules.example.json` |
+| `config/` | `project.example.json`, `intake-rules.example.json`, `pipeline-presets/` (`minimal@1`, `standard@1`, `full@1`) |
 
 ## Paths used in commands
 
@@ -57,6 +58,7 @@ The settings live in the project's `.loome/config/project.json` (see `core/route
 | `delivery.repositories` | | per logical repo: `rules`, `spec_style`, `locations`, `indexes`, `notes` |
 | `delivery.profile_rule` | | how to turn the repository catalog into a task profile |
 | `delivery.tests` | none | per logical repo: test file globs, commands, count pattern, map rules, full-suite policy ([docs/tests.md](docs/tests.md)); runner recipes in `adapters/test-runners/` |
+| `delivery.pipeline` | `minimal@1` (all chain stages off) | automatic feedback chain preset, stage overrides, per-check modes, thresholds and `person_approval`; personal overrides and `sessions` consent live in the env repo's `environments/<env>.json` |
 
 ### Worked example: the current workspace
 
@@ -79,6 +81,7 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | Command | What it does |
 | --- | --- |
 | `config` | the config file and repo root, `project`, the resolved `paths` (intake rules, intake guide, requirements workdir, provider rules), `entrypoints`, the data CLI and the known intake sources |
+| `pipeline status` | the resolved automatic feedback chain preset, stages, per-check modes, thresholds, `person_approval`, `sessions` consent, and where each value came from |
 | `data <command> …` | runs `loome data <command> …` with its own envelope and exit codes |
 | `tasks <iteration>` | the iteration's tasks (records whose `parent` is it) |
 | `decisions <iteration> [--path repo:path …]` | review: the decisions binding the iteration and the changed paths, with superseded, revised, undecided and conflicting ones flagged ([stages.md](docs/stages.md), DV-11) |

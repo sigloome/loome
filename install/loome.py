@@ -527,6 +527,8 @@ def main(argv: list[str] | None = None) -> int:
         err = sys.stderr if args.quiet else out
         if not args.quiet:
             print(f"loome doctor: {scope.label()}", file=out)
+            for info in doctor.chain_info(scope, trusted_root=SOURCE_ROOT):
+                print(f"INFO    {info}", file=out)
             for w in warnings:
                 print(f"WARN    {w}", file=out)
         # --quiet is what hooks and scripts read, so it stays complete.

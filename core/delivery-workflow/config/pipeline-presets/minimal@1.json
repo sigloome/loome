@@ -1,0 +1,23 @@
+{
+  "id": "minimal@1",
+  "name": "minimal",
+  "version": 1,
+  "description": "Every feedback chain stage is off; people's intake, decision recording and the capture loop run as today.",
+  "stages": {
+    "signals": {"mode": "off"},
+    "grouping": {"mode": "off"},
+    "intake": {"mode": "off"},
+    "decisions": {"mode": "off"},
+    "checks": {"mode": "off"},
+    "review_selection": {"mode": "off"},
+    "merge_check": {"mode": "off"},
+    "regression": {"mode": "off"},
+    "report": {"mode": "off", "destination": "origin"}
+  },
+  "thresholds": {
+    "group_count": 3,
+    "group_sessions": 2,
+    "window_days": 14
+  },
+  "person_approval": true
+}

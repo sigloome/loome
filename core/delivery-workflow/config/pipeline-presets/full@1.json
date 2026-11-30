@@ -1,0 +1,23 @@
+{
+  "id": "full@1",
+  "name": "full",
+  "version": 1,
+  "description": "Enforce checks, review selection and the local merge check for new work; suggest telemetry intake, regressions and feedback reports.",
+  "stages": {
+    "signals": {"mode": "observe"},
+    "grouping": {"mode": "observe"},
+    "intake": {"mode": "suggest"},
+    "decisions": {"mode": "observe"},
+    "checks": {"mode": "enforce"},
+    "review_selection": {"mode": "enforce"},
+    "merge_check": {"mode": "enforce"},
+    "regression": {"mode": "suggest"},
+    "report": {"mode": "suggest", "destination": "origin"}
+  },
+  "thresholds": {
+    "group_count": 3,
+    "group_sessions": 2,
+    "window_days": 14
+  },
+  "person_approval": true
+}

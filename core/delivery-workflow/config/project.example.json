@@ -30,6 +30,17 @@
       "automatic_estimates": false,
       "background_settlement": false
     },
+    "pipeline": {
+      "preset": "minimal@1",
+      "person_approval": true,
+      "stages": {},
+      "checks": {},
+      "thresholds": {
+        "group_count": 3,
+        "group_sessions": 2,
+        "window_days": 14
+      }
+    },
     "tests": {
       "<logical repo>": {
         "files": ["<glob of test files>"],

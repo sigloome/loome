@@ -1,6 +1,6 @@
 # environments
 
-Environment profiles: where a harness runs (docs/decisions.md 2026-11-28, config layers). `loome restore --env <name>` reads `<name>.json`; the person layer's `environments/<name>.json` replaces whole keys, except `permissions` (its rules are added) and `posture` (key by key).
+Environment profiles: where a harness runs (docs/decisions.md 2026-11-28, config layers). `loome restore --env <name>` reads `<name>.json`; the person layer's `environments/<name>.json` replaces whole keys, except `permissions` (its rules are added) and `posture` / `delivery` (key by key).
 
 | Key | Meaning |
 | --- | --- |
@@ -14,6 +14,7 @@ Environment profiles: where a harness runs (docs/decisions.md 2026-11-28, config
 | `skills` | Bot-style run defaults (`all_modes`, `pinned_at_deploy`, `by_mode` allowlist per caller mode) so every mode gets the Skill tool narrowed by mode |
 | `outbound` | Outbound channel defaults (for example `humanizer.skill` = `humanizer-zh` and `min_chars` threshold before sanitizing and sending) |
 | `sessions` | Session record retention defaults (`persist_local: true` keeps session records on this machine only) |
+| `delivery` | Person-layer delivery overrides, currently `delivery.pipeline`: `sessions` (true/false, default false; refused in `bot` and `cloud`) and `stages` (tighten-only: `signals`/`grouping` up to `observe`, `regression`/`report` up to `suggest`, never `enforce` and never lower than the project) |
 
 Only an environment profile may loosen the security posture, and only `local` (`install/loome_install/posture.py`): `accept-edits`, `bypass`, `sandbox: false` or `network: true` for another environment is refused. Restore applies the `permissions` rules and the `posture` (see install/README.md, restore).
 

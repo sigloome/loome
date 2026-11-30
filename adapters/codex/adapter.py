@@ -122,7 +122,7 @@ _CODEX_DECISION = {"allow": "allow", "ask": "prompt", "deny": "forbidden"}
 # project layer is committed by the project. (`data add --data @file` reads a
 # file, which the sandbox allows anyway.) Known gap: a repo install's project
 # layer can still allow the record writes listed here.
-_STORE_COMMANDS = {("config",), ("tasks",), ("test", "status"), ("test", "policy"),
+_STORE_COMMANDS = {("config",), ("pipeline", "status"), ("tasks",), ("test", "status"), ("test", "policy"),
                    ("data", "q"), ("data", "get"), ("data", "history"), ("data", "add"),
                    ("data", "update"), ("data", "link"), ("data", "unlink"),
                    ("intake", "list"), ("intake", "show"), ("intake", "add"), ("intake", "decide"),
@@ -253,28 +253,11 @@ def _load_toml(path: Path) -> dict:
         return {}
 
 
-def doctor_warnings(ctx: dict, is_ours) -> list[str]:
-    """Things Codex will not use until the user acts; they do not fail doctor."""
-    out = []
-    if ctx["kind"] == "user" and shutil.which("codex") is None:
-        out.append("host CLI not found on PATH: codex (config written; install the CLI to use it)")
+def _untrusted_hooks(ctx: dict, is_ours) -> tuple[list[str], Path]:
+    """Return (untrusted hook labels, hooks_file path) for loome's own hooks in Codex."""
     home = _codex_home()
     user_cfg = _load_toml(home / "config.toml")
     hooks_file = Path(trust_hooks_path(ctx))
-    if ctx["kind"] != "user":
-        cfg = Path(ctx["host"]) / ".codex" / "config.toml"
-        if cfg.is_file() and subprocess.run(
-                ["git", "-C", ctx["host"], "-c", "core.fsmonitor=false",
-                 "-c", "core.hooksPath=/dev/null", "-c", "diff.external=",
-                 "-c", "core.pager=cat", "check-ignore", "-q", "--no-index",
-                 ".codex/config.toml"],
-                capture_output=True).returncode != 0:
-            out.append(".codex/config.toml is generated per clone (absolute paths) and should "
-                       "be git-ignored, not committed")
-        project = (user_cfg.get("projects") or {}).get(ctx["host"]) or {}
-        if project.get("trust_level") != "trusted" and (Path(ctx["host"]) / ".codex").is_dir():
-            out.append(f"Codex ignores {ctx['host']}/.codex/ until the project is trusted "
-                       "(Codex asks on first start in the repo)")
     try:
         hooks = json.loads(hooks_file.read_text(encoding="utf-8")).get("hooks", {})
     except (OSError, ValueError, AttributeError):
@@ -291,6 +274,44 @@ def doctor_warnings(ctx: dict, is_ours) -> list[str]:
                 stored = (state.get(key) or {}).get("trusted_hash")
                 if event not in _LABELS or stored != hook_hash(event, group, handler):
                     pending.append(f"{event}[{gi}]")
+    return pending, hooks_file
+
+
+def hooks_trusted(ctx: dict, is_ours) -> tuple[bool, str]:
+    """Whether every loome hook in Codex is trusted (for doctor's live/degraded check)."""
+    if ctx["kind"] != "user":
+        user_cfg = _load_toml(_codex_home() / "config.toml")
+        project = (user_cfg.get("projects") or {}).get(ctx["host"]) or {}
+        if project.get("trust_level") != "trusted" and (Path(ctx["host"]) / ".codex").is_dir():
+            return False, "project not trusted"
+    pending, _ = _untrusted_hooks(ctx, is_ours)
+    if pending:
+        return False, "hooks not trusted"
+    return True, ""
+
+
+def doctor_warnings(ctx: dict, is_ours) -> list[str]:
+    """Things Codex will not use until the user acts; they do not fail doctor."""
+    out = []
+    if ctx["kind"] == "user" and shutil.which("codex") is None:
+        out.append("host CLI not found on PATH: codex (config written; install the CLI to use it)")
+    home = _codex_home()
+    user_cfg = _load_toml(home / "config.toml")
+    if ctx["kind"] != "user":
+        cfg = Path(ctx["host"]) / ".codex" / "config.toml"
+        if cfg.is_file() and subprocess.run(
+                ["git", "-C", ctx["host"], "-c", "core.fsmonitor=false",
+                 "-c", "core.hooksPath=/dev/null", "-c", "diff.external=",
+                 "-c", "core.pager=cat", "check-ignore", "-q", "--no-index",
+                 ".codex/config.toml"],
+                capture_output=True).returncode != 0:
+            out.append(".codex/config.toml is generated per clone (absolute paths) and should "
+                       "be git-ignored, not committed")
+        project = (user_cfg.get("projects") or {}).get(ctx["host"]) or {}
+        if project.get("trust_level") != "trusted" and (Path(ctx["host"]) / ".codex").is_dir():
+            out.append(f"Codex ignores {ctx['host']}/.codex/ until the project is trusted "
+                       "(Codex asks on first start in the repo)")
+    pending, hooks_file = _untrusted_hooks(ctx, is_ours)
     if pending:
         out.append("Codex will not run these loome hooks: no trust record matches "
                    "(reinstall, or trust them in Codex with /hooks): "

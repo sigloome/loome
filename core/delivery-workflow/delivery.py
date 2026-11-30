@@ -23,6 +23,7 @@ import data as data_mod  # noqa: E402
 import decision_check  # noqa: E402
 import gates  # noqa: E402
 import intake  # noqa: E402
+import pipeline as pipeline_mod  # noqa: E402
 import pure  # noqa: E402
 import testing  # noqa: E402
 from model import lead  # noqa: E402
@@ -215,6 +216,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--repo", required=True)
     s.add_argument("--trigger", choices=("merge", "schedule", "manual"))
 
+    pp = sub.add_parser("pipeline", help="automatic feedback chain configuration and status")
+    psub = pp.add_subparsers(dest="pcmd", required=True)
+    psub.add_parser("status", help="show resolved pipeline stages, modes, sources and config errors")
+
     for name in pure.COMMANDS:
         s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
         s.add_argument("--payload", help="JSON, '-' for stdin (default), or @file")
@@ -318,6 +323,10 @@ def run(a):
     if a.cmd == "config":
         return {**conf.summary(), "data_cli": str(db.cli),
                 "sources": list(intake.sources())}, warnings
+    if a.cmd == "pipeline":
+        out = pipeline_mod.status(conf)
+        warnings.extend(out.get("warnings") or [])
+        return out, warnings
     if a.cmd == "gate":
         return advance(conf, db, a), warnings
     if a.cmd == "test":

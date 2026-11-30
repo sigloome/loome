@@ -120,6 +120,9 @@ def _record(user: Scope, env: str, prof: dict, person: Path | None) -> None:
     if prof.get("hosts") and env == posture.LOOSEN_ENV:
         # The user's own host settings and hooks (pointers.host_records).
         data["hosts"] = prof["hosts"]
+    if prof.get("delivery"):
+        # Person-layer delivery settings (e.g. delivery.pipeline.{stages, sessions}).
+        data["delivery"] = prof["delivery"]
     if env == posture.LOOSEN_ENV:
         # A host sandbox may make this a writable root (Codex); its parent is not, so the
         # store could not create it from inside the sandbox.
@@ -167,8 +170,15 @@ def environment(source: Path, name: str, person: Path | None) -> dict:
                         permissions.check(v, f"{own} permissions"))
                 elif k == "posture" and isinstance(prof.get(k), dict) and isinstance(v, dict):
                     prof[k] = {**prof[k], **v}
+                elif k == "delivery" and isinstance(prof.get(k), dict) and isinstance(v, dict):
+                    prof[k] = {**prof[k], **v}
                 else:
                     prof[k] = v  # any other key replaces the profile's whole key
+    if prof.get("delivery") is not None:
+        if not isinstance(prof["delivery"], dict):
+            raise LoomeError(f"environment {name}: 'delivery' must be an object")
+        if "pipeline" in prof["delivery"]:
+            _check_person_pipeline(source, prof["delivery"]["pipeline"], name)
     if prof.get("permissions") is not None:
         permissions.check(prof["permissions"], f"environment {name} permissions")
     prof["posture"] = posture.check(prof.get("posture"), name)
@@ -178,6 +188,22 @@ def environment(source: Path, name: str, person: Path | None) -> dict:
                                     and all(isinstance(n, str) for n in enabled)):
         raise LoomeError(f"environment {name}: 'enabled' must be a list of connector names")
     return prof
+
+
+def _check_person_pipeline(source: Path, pipe, name: str) -> None:
+    """Validate person-layer delivery.pipeline before restore writes anything."""
+    import importlib.util  # noqa: PLC0415
+    path = source / "core" / "delivery-workflow" / "pipeline.py"
+    if not path.is_file():
+        return
+    spec = importlib.util.spec_from_file_location("loome_restore_pipeline", path)
+    if spec is None or spec.loader is None:
+        return
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    errs = mod.validate_person(pipe, env_name=name)
+    if errs:
+        raise LoomeError(f"environment {name}: {'; '.join(errs)}")
 
 
 def check_hosts(hosts, name: str) -> None:
@@ -206,7 +232,7 @@ _PERSON_RANK = {False: 0, "owner": 1, True: 2}  # how much of the person layer a
 def _only_tightens(prof: dict, extra: dict, own: Path) -> None:
     """Outside `local` the person's profile may only tighten (docs/decisions.md 2026-11-28:
     only an environment profile loosens the posture, and only `local`; other layers tighten)."""
-    why = [k for k in ("permissions", "posture", "connectors", "extensions")
+    why = [k for k in ("permissions", "posture", "connectors", "extensions", "delivery")
            if k in extra and not isinstance(extra[k], dict)]  # null would drop the base's key
     if "hosts" in extra:
         why.append("hosts")  # the user's own hooks and host settings run code or loosen
