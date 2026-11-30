@@ -318,6 +318,180 @@ class IntakeTests(DeliveryTestCase):
         dup = self.add("m10", "old item again", "chat")
         self.assertTrue(dup["duplicate_ref"])
 
+    def test_complete_small_chore_directly(self):
+        chore = self.add("ch1", "retire temp skill", "manual", "--kind", "chore", "--repo", "workspace")
+        self.fails("intake", "complete", chore["alias"], "--by", "alice", "--result", "removed", error="state")
+        self.ok("intake", "decide", chore["alias"], "--decision", "accept", "--priority", "P3", "--by", "alice")
+        self.fails("intake", "complete", chore["alias"], "--by", "alice", "--result", "   ", error="usage")
+        done = self.ok("intake", "complete", chore["alias"], "--by", "alice", "--result", "deleted skill commit abc123")
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["result"], "deleted skill commit abc123")
+        self.assertTrue(done["done_at"])
+        self.assertEqual(self.ok("intake", "list"), [])
+        listed = self.ok("intake", "list", "--status", "done")
+        self.assertEqual([i["alias"] for i in listed], [chore["alias"]])
+        self.assertEqual(listed[0]["result"], "deleted skill commit abc123")
+        self.fails("intake", "edit", chore["alias"], "--by", "alice", "--title", "x", error="state")
+        self.fails("intake", "decide", chore["alias"], "--decision", "defer", "--reason", "x",
+                   "--by", "alice", error="state")
+        self.fails("intake", "start", chore["alias"], "--key", "late-iter", "--by", "alice", error="state")
+        # Bugs follow bug-workflow and cannot complete directly without an iteration.
+        bug = self.add("bg1", "crash on save", "chat", "--kind", "bug")
+        self.ok("intake", "decide", bug["alias"], "--decision", "accept", "--priority", "P1",
+                "--repro", "test_save.py fails", "--by", "alice")
+        self.fails("intake", "complete", bug["alias"], "--by", "alice", "--result", "fixed", error="gate")
+
+    def test_relationships_and_private_export_boundary(self):
+        self.data_cli("init")
+        it = self.data_cli("add", "iteration", "--title", "1.1.2", "--status", "in_progress", "--project", "demo")["record"]
+        dec = self.data_cli("add", "decision", "--title", "D-136 check", "--status", "decided", "--project", "demo")["record"]
+        parent = self.add("p1", "bot improvements", "manual", "--kind", "improvement")
+        # Invalid target kind for depends_on (decision is not allowed) fails before creating the record.
+        self.fails("intake", "add", "--source", "manual", "--ref", "bad1", "--title", "bad",
+                   "--depends-on", dec["alias"], error="usage")
+        self.assertEqual(len(self.ok("intake", "list")), 1)
+        # Duplicate target refs on add are deduplicated in output.
+        child = self.add("p2", "add message_id", "manual", "--kind", "chore",
+                         "--derived-from", parent["alias"], "--derived-from", parent["id"],
+                         "--derived-from", it["alias"], "--derived-from", dec["alias"],
+                         "--depends-on", it["alias"])
+        self.assertEqual(len(child["derived_from"]), 3)
+        self.assertEqual(child["depends_on"][0]["id"], it["id"])
+        # Self-link, wrong kind, 2-node and 3-node transitive depends_on cycle rejection.
+        self.fails("intake", "link", child["alias"], "derived_from", child["alias"], error="usage")
+        self.fails("intake", "link", child["alias"], "depends_on", dec["alias"], error="usage")
+        self.ok("intake", "link", child["alias"], "depends_on", parent["alias"])
+        self.fails("intake", "link", parent["alias"], "depends_on", child["alias"], error="invalid")
+        grand = self.add("p3", "grandchild", "manual", "--kind", "chore")
+        self.ok("intake", "link", grand["alias"], "depends_on", child["alias"])
+        self.fails("intake", "link", parent["alias"], "depends_on", grand["alias"], error="invalid")
+        # `relates` link/show/unlink lifecycle.
+        self.ok("intake", "link", child["alias"], "relates", dec["alias"])
+        shown_child = self.ok("intake", "show", child["alias"])
+        self.assertEqual([r["id"] for r in shown_child["relates"]], [dec["id"]])
+        self.assertEqual({r["id"] for r in shown_child["derived_from"]}, {parent["id"], it["id"], dec["id"]})
+        self.assertEqual({r["id"] for r in shown_child["depends_on"]}, {it["id"], parent["id"]})
+        self.assertEqual({r["id"] for r in shown_child["blocked_by"]}, {it["id"], parent["id"]})
+        shown_parent = self.ok("intake", "show", parent["alias"])
+        self.assertEqual([r["id"] for r in shown_parent["derived"]], [child["id"]])
+        self.assertEqual([r["id"] for r in shown_parent["dependents"]], [child["id"]])
+        # Unlink removes edges cleanly.
+        self.assertTrue(self.ok("intake", "unlink", child["alias"], "relates", dec["alias"])["changed"])
+        self.assertNotIn("relates", self.ok("intake", "show", child["alias"]))
+        unlinked = self.ok("intake", "unlink", child["alias"], "depends_on", parent["alias"])
+        self.assertTrue(unlinked["changed"])
+        self.assertEqual([r["id"] for r in self.ok("intake", "show", child["alias"])["depends_on"]], [it["id"]])
+        # Privacy boundary: project export never leaks private intake records or their links.
+        proj_export = self.tmp / "project.jsonl"
+        user_export = self.tmp / "user.jsonl"
+        self.data_cli("export", "--project", "demo", "--out", str(proj_export))
+        self.data_cli("export", "--user", "--out", str(user_export))
+        proj_text = proj_export.read_text(encoding="utf-8")
+        user_text = user_export.read_text(encoding="utf-8")
+        self.assertNotIn(child["id"], proj_text)
+        self.assertNotIn("derived_from", proj_text)
+        self.assertNotIn("depends_on", proj_text)
+        self.assertIn(child["id"], user_text)
+        self.assertIn("derived_from", user_text)
+        self.assertIn("depends_on", user_text)
+
+    def test_readiness_depends_on_triggers_and_next(self):
+        self.assertIsNone(self.ok("intake", "next"))
+        self.data_cli("init")
+        it = self.data_cli("add", "iteration", "--title", "release-1", "--status", "in_progress", "--project", "demo")["record"]
+        cancelled_it = self.data_cli("add", "iteration", "--title", "drop-1", "--status", "cancelled", "--project", "demo")["record"]
+        task = self.data_cli("add", "task", "--title", "t1", "--status", "in_progress",
+                             "--parent", it["id"], "--project", "demo")["record"]
+        dep_chore = self.add("dc1", "prereq chore", "manual", "--kind", "chore", "--repo", "app")
+        dep_linked = self.add("dl1", "prereq feature", "manual", "--kind", "feature", "--repo", "app")
+        self.ok("intake", "decide", dep_chore["alias"], "--decision", "accept", "--priority", "P3", "--by", "alice")
+        self.ok("intake", "decide", dep_linked["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        linked_out1 = self.ok("intake", "start", dep_linked["alias"], "--key", "feat-prereq-1", "--by", "alice")
+        linked_out2 = self.ok("intake", "start", dep_linked["alias"], "--key", "feat-prereq-2", "--by", "alice")
+        linked_it1, linked_it2 = linked_out1["iteration"]["id"], linked_out2["iteration"]["id"]
+
+        # Whitespace-only --trigger is rejected everywhere.
+        self.fails("intake", "add", "--source", "manual", "--ref", "ws1", "--title", "ws",
+                   "--trigger", "   ", error="usage")
+
+        # Item blocked by iteration, task, chore intake, multi-iteration linked intake, and trigger.
+        main_item = self.add("n1", "follow-up cleanup", "manual", "--kind", "chore", "--repo", "app",
+                             "--derived-from", it["alias"], "--depends-on", it["alias"],
+                             "--depends-on", task["alias"], "--depends-on", dep_chore["alias"],
+                             "--depends-on", dep_linked["alias"], "--trigger", "after release signoff")
+        self.fails("intake", "decide", main_item["alias"], "--decision", "accept", "--priority", "P3",
+                   "--trigger", "bad", "--by", "alice", error="usage")
+        self.fails("intake", "decide", main_item["alias"], "--decision", "defer", "--reason", "r",
+                   "--clear-trigger", "--by", "alice", error="usage")
+        # Accepting without --clear-trigger preserves the open trigger.
+        self.ok("intake", "decide", main_item["alias"], "--decision", "accept", "--priority", "P3",
+                "--auto-start", "--by", "alice")
+        self.assertEqual(self.ok("intake", "show", main_item["alias"])["trigger"], "after release signoff")
+        self.assertFalse(self.ok("intake", "show", main_item["alias"])["ready"])
+        self.assertEqual([i["alias"] for i in self.ok("intake", "list", "--ready")], [dep_chore["alias"]])
+        self.assertEqual(self.ok("intake", "list", "--ready", "--auto-start"), [])
+        self.assertIsNone(self.ok("intake", "next"))
+
+        # Resolve dependencies; multi-iteration linked intake stays blocking until ALL its iterations resolve.
+        self.data_cli("update", it["id"], "--status", "released")
+        self.data_cli("update", task["id"], "--status", "done")
+        self.ok("intake", "complete", dep_chore["alias"], "--by", "alice", "--result", "done")
+        self.data_cli("update", linked_it1, "--status", "done")
+        self.assertEqual([b["id"] for b in self.ok("intake", "show", main_item["alias"])["blocked_by"]], [dep_linked["id"]])
+        self.data_cli("update", linked_it2, "--status", "released")
+        shown = self.ok("intake", "show", main_item["alias"])
+        self.assertNotIn("blocked_by", shown)
+        self.assertFalse(shown["ready"])  # trigger still open
+
+        # Clear trigger via edit; now it is ready and returned by next as when_idle.
+        self.fails("intake", "edit", main_item["alias"], "--by", "alice",
+                   "--trigger", "x", "--clear-trigger", error="usage")
+        self.fails("intake", "edit", main_item["alias"], "--by", "alice", "--trigger", "   ", error="usage")
+        self.ok("intake", "edit", main_item["alias"], "--by", "alice", "--clear-trigger")
+        nxt = self.ok("intake", "next", "--repo", "app")
+        self.assertEqual((nxt["alias"], nxt["mode"]), (main_item["alias"], "when_idle"))
+        self.assertEqual([d["id"] for d in nxt["derived_from"]], [it["id"]])
+        self.assertIsNone(self.ok("intake", "next", "--repo", "other"))
+        self.assertEqual([i["alias"] for i in self.ok("intake", "list", "--repo", "app")], [main_item["alias"]])
+
+        # Higher-priority item with auto_start=False does not preempt next.
+        manual_p0 = self.add("nm0", "manual p0", "manual", "--kind", "chore", "--repo", "app")
+        self.ok("intake", "decide", manual_p0["alias"], "--decision", "accept", "--priority", "P0", "--by", "alice")
+        self.assertEqual(self.ok("intake", "next")["alias"], main_item["alias"])
+
+        # An accepted item edited to kind=bug without repro is excluded from ready/next.
+        bug_norepro = self.add("nb1", "turned bug", "manual", "--kind", "chore")
+        self.ok("intake", "decide", bug_norepro["alias"], "--decision", "accept", "--priority", "P0",
+                "--auto-start", "--by", "alice")
+        self.ok("intake", "edit", bug_norepro["alias"], "--by", "alice", "--kind", "bug")
+        self.assertFalse(self.ok("intake", "show", bug_norepro["alias"])["ready"])
+        self.assertEqual(self.ok("intake", "next")["alias"], main_item["alias"])
+
+        # A cancelled dependency never auto-unblocks.
+        blocked_cancel = self.add("nc1", "depends on cancelled", "manual", "--kind", "chore",
+                                  "--depends-on", cancelled_it["alias"])
+        self.ok("intake", "decide", blocked_cancel["alias"], "--decision", "accept", "--priority", "P1",
+                "--auto-start", "--by", "alice")
+        self.assertFalse(self.ok("intake", "show", blocked_cancel["alias"])["ready"])
+        self.assertEqual(self.ok("intake", "next")["alias"], main_item["alias"])
+
+        # Higher-priority P1 auto-start item wins with mode=immediate; --clear-trigger logs in history.
+        urgent = self.add("nu1", "urgent chore", "manual", "--kind", "chore", "--repo", "web",
+                          "--assignee", "bob")
+        self.ok("intake", "decide", urgent["alias"], "--decision", "defer", "--reason", "wait",
+                "--trigger", "window opens", "--by", "alice")
+        self.ok("intake", "decide", urgent["alias"], "--decision", "accept", "--priority", "P1",
+                "--auto-start", "--clear-trigger", "--by", "alice")
+        self.assertTrue(self.ok("intake", "show", urgent["alias"])["history"][-1].get("cleared_trigger"))
+        top = self.ok("intake", "next")
+        self.assertEqual((top["alias"], top["mode"]), (urgent["alias"], "immediate"))
+        self.assertEqual([i["alias"] for i in self.ok("intake", "list", "--ready", "--auto-start")],
+                         [urgent["alias"], main_item["alias"]])
+        self.assertEqual(self.ok("intake", "next", "--assignee", "bob")["alias"], urgent["alias"])
+        # After completing urgent, next advances to main_item.
+        self.ok("intake", "complete", urgent["alias"], "--by", "bob", "--result", "done")
+        self.assertEqual(self.ok("intake", "next")["alias"], main_item["alias"])
+
 
 class GateTests(DeliveryTestCase):
     def evidence(self, phase, items, kind=None, name="gate-evidence.json"):

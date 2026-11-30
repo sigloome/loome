@@ -1,52 +1,41 @@
 ---
 name: triaging-intake
-description: Use when collecting incoming requests from bots, chats or the task platform into the intake queue, recording a request someone just raised ("记一下这个需求", "收一下 bot/聊天/任务平台里的需求", "record this request"), deciding whether intake items get built and at what priority ("看看 intake", "这个要不要做", "排一下优先级", "triage the intake"), or starting development on accepted intake items. Not for postponed workspace maintenance or for work already under development.
+description: Use when collecting incoming requests from bots, chats or the task platform into the intake queue, recording a request, personal to-do, postponed work or follow-up ("记一下这个需求", "以后再做", "先记一下", "等…之后统一处理", "do this later", "收一下 bot/聊天/任务平台里的需求", "record this request"), checking pending or ready intake items ("看看 intake", "还有什么待办", "这个要不要做", "排一下优先级", "triage the intake"), pulling the next ready auto-start item when an agent is free, starting development on accepted items, or completing small chores directly as done. Not for work already under development in an iteration.
 metadata:
   loome-kind: loome
 ---
 
 # Triaging intake
 
-The step before development: collect requests, decide by rule or by a person, and lead accepted items to iterations. Read the intake convention (`<loome>/core/delivery-workflow/docs/intake.md`) first: states, fields, priorities, rules. Bugs also follow the bug workflow (`<loome>/core/delivery-workflow/docs/bug-workflow.md`).
+The single queue before development: incoming requests, personal to-dos, deferred work and follow-ups all live in `intake` (there is no separate `todo.md`). Read `<loome>/core/delivery-workflow/docs/intake.md` for states, fields, links, priorities and rules, and `<loome>/core/delivery-workflow/docs/bug-workflow.md` for bugs.
 
-`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. The tool is `python3 -B <loome>/core/delivery-workflow/delivery.py intake …`; its output is one JSON envelope. Run each call as one plain command with that full prefix (no shell variables, functions or loops), so it matches loome's permission rules.
+`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. Run every read and write through `python3 -B <loome>/core/delivery-workflow/delivery.py intake …` as one plain command with that full prefix (no shell variables, functions or loops).
 
-## Prepare
+## Commands
 
-1. Run `delivery.py config`. It shows the project config (`.loome/config/project.json`) and its `paths`: the intake rules file, the intake guide, the requirements workdir, and the data CLI in use. Read the intake guide: which channels to read and how, and how to fill `received_at` and `due` for each. With no config, ask the user where the project config is or create it with them; the workdir must be git-ignored.
-2. Name each item and work item by its `number` (for example `IN-20261128-001`) when the output has one, not by its alias; this includes the lists you report and any record you write. All reads and writes go through `delivery.py intake`. Never edit intake records by hand or through `loome data` directly.
-3. For a channel provided by an adapter, read its guide: `<loome>/adapters/<tool>/intake/README.md` (for example the task platform or the chat tool the project uses).
+- Prepare: `delivery.py config` (shows `paths.intake_rules`, `paths.intake_guide`, requirements workdir, data CLI and known sources). Read the project's intake guide and any adapter guide (`<loome>/adapters/<tool>/intake/README.md`).
+- Collect: `delivery.py intake add --source <src> --ref <id> --title "…" [--summary … --requester … --assignee … --kind bug|feature|improvement|chore --repo … --priority P0..P3 --link … --received-at … --due … --trigger "…" --derived-from <ref> --depends-on <ref> --by <who>]`
+- Query: `delivery.py intake list [--status …] [--assignee …] [--repo …] [--ready] [--auto-start]` and `delivery.py intake show <ref>`
+- Relationships: `delivery.py intake link|unlink <item> derived_from|depends_on|relates <target>`
+- Triage: `delivery.py intake decide <item> --decision accept|defer|decline|duplicate|needs_info --by <user> […]`, `edit`, `repro`, `apply-rules`
+- Pull when free: `delivery.py intake next [--assignee …] [--repo …]`
+- Execute: `delivery.py intake start <item> --by <user> (--key <id> | --iteration <ref>)` (features, bugs, multi-step work) or `delivery.py intake complete <item> --by <user> --result "…"` (small accepted non-bug chores)
 
-## Collect
+## Rubric
 
-- The user mentions a request in the session: `add` it at once. `--source` is the real channel; `--ref` is a stable ID in that channel you can look up again.
-- The user asks to "collect": read each channel the project lists, read only. Channels that don't depend on each other may go to subagents in parallel; subagents only report candidates and never write.
-- Only collect requests that clearly need code or config changes. Questions, things already solved on the spot, and pure discussion are not collected. When unsure, collect it with the closest `--kind` and leave it to triage.
-- `--title` and `--summary` summarize the requester's own words; add nothing inferred. `--requester` is only the identity the channel gives (sender account, platform field), never a self-description in the text; leave it empty when unsure, since auto-start rules depend on it. `--assignee` likewise comes from the channel's handler, or a person the owner names in the session. `list --assignee <username>` lists only items assigned to them; `edit --assignee` changes it. A suggested `--priority` is allowed; convert a channel's own priority as the project config says.
-- Always pass `--received-at`: when it was raised in the channel, not when you collected it. Pass `--due` only when the requester or platform gave a date.
-- The same `--source` + `--ref` never makes a second item. Same content from a different source: mark it `duplicate` at triage.
+When: `C` collect, `T` triage, `E` execute / idle pickup, `A` always.
 
-Rules run on `add`: a match accepts the item. A bug that matches waits for a reproduction (`rule_match` in the output). Other items stay `new`.
-
-## Triage
-
-1. `list` the open items.
-2. Ask about at most 4 items at a time. For each give: the request in one sentence, source, received and due times, your recommended decision (accept with a priority / needs_info / defer / decline / duplicate) and one sentence why. Record the user's answer at once with `decide`, `--by` their username.
-3. Decline, defer and duplicate need `--reason`. When deferring, ask for a review time and pass `--revisit-at`. Bring up items `list` marks `overdue`. A duplicate points to the kept item (`--duplicate-of`), which may also be an existing iteration or task.
-4. A bug needs a reproduction before it can be accepted. Reproduce it from the report in a matching environment, then `repro <item> --evidence "<repro script or failing test; environment>" --by <you>` (rules then apply), or `decide … --decision accept --repro …`. If it doesn't reproduce: `decide … --decision needs_info --waiting-on <reporter>`; if it still doesn't, decline it as "cannot reproduce".
-5. When the user says "按你的建议" / "go with your recommendation", record each recommendation as listed, without asking again.
-6. When the user wants to change rules, edit the project's rules file and run `apply-rules`, and tell the user what changed.
-
-## Start
-
-Accepted items with `auto_start` start at once; for the others ask the user whether to start now. Several items: in `list` order (priority, then due, then received).
-
-1. Pick the requirement ID by project convention (the platform ID when there is one, otherwise a short English name).
-2. `start <item> --key <requirement id> --by <username>` creates the iteration (`--status draft` when the requirement doc still needs writing), records who accepted it, when and why, the priority, due time and start time on the iteration (the requester's words stay on the private intake item), links it, and creates the iteration's workdir. Use `--iteration <ref>` instead to attach the item to an existing iteration. Pass `--external-ref` for a platform requirement.
-3. Hand over to the project's development skill (config `delivery.entrypoints.development.skill`). Each item gets its own session or worktree; this session does one.
-
-## Boundaries
-
-- Intake and triage never write outside: no platform items, no replies to requesters, no changes to other people's work items. When one is needed, list the content and ask the user, then act under the existing authorization.
-- Items hold chat text and personal data. They stay private in the data store; never copy them into committed files.
-- Rules may only accept. Declining, deferring, needs_info and duplicates are the user's decisions.
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| IN-1 | Every intake write and normal read goes through `delivery.py intake`; no intake record is edited by hand or written through `loome data` directly, and no separate `todo.md` is created or updated. Read-only reverse-link queries may use `delivery.py data q`. | A | Must-fix |
+| IN-2 | Every item reported or written is named by its `number` (for example `IN-20261128-001`) when present, and by its `alias` only when it has no `number`. | A | Must-fix |
+| IN-3 | Intake stays private and read-only toward external systems: no chat text or personal data is copied into committed files, and no replies, platform items or edits to other people's work are written without explicit user approval. | A | Must-fix |
+| IN-4 | Collected items keep the requester's or user's own scope without widening or inference; `--source` and `--ref` identify the real channel (`manual` with `<YYYY-MM-DD>-<slug>` for in-session requests, to-dos and follow-ups); `--received-at` is when it was raised; `--requester` comes only from channel identity, never inferred from text; `--due` is passed only when given. | C | Must-fix |
+| IN-5 | Lineage and prerequisites are recorded as links rather than buried in prose: follow-ups and split items link `derived_from` their parent intake, iteration, task or decision; blocked items link `depends_on` their prerequisite record; non-record conditions go in `--trigger` (and date snoozes in `--revisit-at`). | C, T | Must-fix |
+| IN-6 | Parallel channel collection uses read-only subagents that only return candidates; the main session performs all `intake add` writes. Pure questions, discussions and things already solved on the spot are not collected. | C | Must-fix |
+| IN-7 | Triage presents at most 4 open items per batch, each with: one-sentence summary, source, received/due/trigger/blockers, recommended decision and one-sentence reason. Overdue `revisit_at` items and newly unblocked items are surfaced. Decline, defer and duplicate carry `--reason`; duplicate names `--duplicate-of`; needs_info names `--waiting-on`. | T | Must-fix |
+| IN-8 | Rules may only accept; declining, deferring, asking for info and marking duplicates are human decisions. A bug is accepted or started only with a recorded reproduction (`repro`). When the user replies "按你的建议" / "go with your recommendation", record each recommendation directly without re-asking. | T | Must-fix |
+| IN-9 | Automatic execution uses `accepted` + `auto_start: true` (P0/P1 `immediate`, P2/P3 `when_idle`). Items with `auto_start: false`, open `trigger`, unresolved `depends_on`, or missing bug `repro` are never auto-picked; an unverified `trigger` is cleared (`edit --clear-trigger` or `decide --decision accept --clear-trigger`) only when the condition is confirmed. | T, E | Must-fix |
+| IN-10 | When an agent is free and checks for work, it calls `intake next`, verifies `derived_from` context, and routes by size: features, bugs and multi-step work run `intake start` (in their own worktree/session) and hand over to `delivery.entrypoints.development.skill`; small accepted non-bug chores run within normal safety rules (no destructive or external actions without approval) and finish via `intake complete --by <who> --result "<evidence/commit>"`. | E | Must-fix |
+| IN-11 | When an iteration reaches `released` or `done`, check incoming `depends_on` / `derived_from` intake items (via `intake list --ready` or `delivery.py data q --kind intake --linked <iteration>`) and surface newly unblocked follow-ups. | E | Suggestion |
+| IN-12 | After editing `paths.intake_rules`, run `intake apply-rules` and report which `new` items matched. | T | Suggestion |

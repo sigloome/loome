@@ -2,6 +2,30 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (unified intake: absorb to-dos, direct chore completion, lineage and dependencies)
+
+Labels: type=process, scope=loome
+
+Supersedes the separate `tracking-deferred-work` (`todo.md`) skill recorded in [rules-skills-and-hooks.md](rules-skills-and-hooks.md#2026-11-28-porting-the-workspace-rules-and-core-skills-decided-by-the-agent).
+
+- **One queue (`intake`), no separate `todo.md`.** To-dos, postponed work and follow-ups share concepts with `intake` and split mental models for both users and agents. `tracking-deferred-work` is retired (kept in `init.py`'s retired-skill set so old-workspace migrations still drop it) and `triaging-intake` owns all deferred work.
+- **Automatic pickup uses `intake`'s existing `accepted` + `auto_start` + `priority` model.** `P0`/`P1` with `auto_start: true` start immediately (`mode: immediate`); `P2`/`P3` with `auto_start: true` wait to be pulled automatically when an agent is free (`mode: when_idle`). Items with `auto_start: false`, an open non-date `trigger`, an unresolved `depends_on` target, or a bug without `repro` are excluded from `intake list --ready` and `intake next`.
+- **Small accepted non-bug chores complete directly as `done`.** `intake complete <id> --by <who> --result "…"` finishes a small chore without creating an iteration or working folder. Bugs still follow the bug workflow (`start` → iteration).
+- **Explicit relationships, always originating from `intake`.** `intake --derived_from--> intake | iteration | task | decision` tracks lineage (splits, leftovers, follow-ups) without blocking; `intake --depends_on--> intake | iteration | task` gates readiness (`released`/`done` for iterations/tasks; `done`, or `linked` with all iterations `released`/`done`, for intakes; cycles rejected). Keeping `intake` as `src` ensures private link events stay out of shared project exports.
+
+### 用户原话
+
+> should the todos be included into intakes as automatical intake, which run when the agents are free. and maybe we should manage the relationship between intakes and intake to requirement ( intake may be derived from another intake or requirement)
+
+> what I want are:
+> - todo and intake share some concepts, this will confuse agents and users
+> - I want todo to be done automatically, can intake already have this concept
+
+On the choice between uniform iteration lifecycle vs completing small chores directly as `done` ("should intake allow completing small chores directly as done without creating an iteration?"):
+
+> use this
+> and do it then apply it in the current loome ws
+
 ## 2026-11-30 (automatic feedback chain: the open design questions)
 
 The user's answers to §11 of [docs/design/automatic-feedback-chain.md](../design/automatic-feedback-chain.md). Q3 was answered first; the user then asked what Q1, Q2 and Q4 mean, the agent explained them, and the user accepted the recommendations.

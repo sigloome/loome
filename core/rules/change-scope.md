@@ -40,4 +40,4 @@ Small single-file changes with a clear intent can skip this. Write the declarati
 
 ## Out-of-scope findings
 
-When you find defects, dead code or possible improvements unrelated to this requirement, list their location and impact in the reply or handoff. Items that need follow-up go into the requirement record or the project's deferred work (the `tracking-deferred-work` skill); do not fix them in this change.
+When you find defects, dead code or possible improvements unrelated to this requirement, list their location and impact in the reply or handoff. Items that need follow-up go into the requirement record or the intake queue (the `triaging-intake` skill, linked `derived_from` the current item); do not fix them in this change.

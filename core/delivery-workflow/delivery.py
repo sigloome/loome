@@ -64,11 +64,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--link", action="append")
     s.add_argument("--received-at", help="ISO time the request was made in its channel")
     s.add_argument("--due", help="ISO date/time the requester or platform expects it done")
+    s.add_argument("--trigger", help="non-date condition that must hold before automatic pickup")
+    s.add_argument("--derived-from", action="append", metavar="REF",
+                   help="parent intake, iteration, task or decision this came from (repeatable)")
+    s.add_argument("--depends-on", action="append", metavar="REF",
+                   help="intake, iteration or task that must finish before this is ready (repeatable)")
     s.add_argument("--by", default="agent", help="who recorded it")
 
     s = isub.add_parser("list", help="open items sorted by priority, due, received")
     s.add_argument("--status", action="append", choices=intake.STATES)
     s.add_argument("--assignee", action="append", help="only items assigned to this username (repeatable)")
+    s.add_argument("--repo", action="append", help="only items touching this repo (repeatable)")
+    s.add_argument("--ready", action="store_true",
+                   help="only accepted items with no unresolved depends_on, open trigger or missing bug repro")
+    s.add_argument("--auto-start", action="store_true", help="only items with auto_start enabled")
+
+    s = isub.add_parser("next", help="top ready auto-start item for immediate or idle pickup, or null")
+    s.add_argument("--assignee", action="append", help="only items assigned to this username (repeatable)")
+    s.add_argument("--repo", action="append", help="only items touching this repo (repeatable)")
 
     s = isub.add_parser("show")
     s.add_argument("id")
@@ -80,13 +93,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--priority", choices=intake.PRIORITIES)
     s.add_argument("--reason")
     s.add_argument("--duplicate-of", help="the kept intake item or work item")
-    s.add_argument("--auto-start", action="store_true", help="start development without asking again")
+    s.add_argument("--auto-start", action="store_true", help="start or run automatically without asking again")
     s.add_argument("--due", help="set or change the expected completion time (ISO)")
     s.add_argument("--revisit-at", help="with defer or needs_info: when to look again (ISO)")
+    s.add_argument("--trigger", help="with defer: non-date condition before automatic pickup")
+    s.add_argument("--clear-trigger", action="store_true", help="with accept: clear an existing trigger condition")
     s.add_argument("--waiting-on", help="with needs_info: who has to answer")
     s.add_argument("--repro", help="with accept: the reproduction (path to a script or test, plus environment)")
 
-    s = isub.add_parser("edit", help="change title, kind, repos, due, assignee or add a note; --review reopens")
+    s = isub.add_parser("edit", help="change title, kind, repos, due, assignee, trigger or add a note; --review reopens")
     s.add_argument("id")
     s.add_argument("--by", required=True)
     s.add_argument("--title")
@@ -94,6 +109,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--repo", action="append", help="given at least once: replaces the repo list")
     s.add_argument("--due", help="ISO date/time")
     s.add_argument("--assignee", help="username of who should handle it")
+    s.add_argument("--trigger", help="set or replace the non-date trigger condition")
+    s.add_argument("--clear-trigger", action="store_true", help="clear an existing trigger condition")
     s.add_argument("--note", help="appended to the summary with a time and source stamp")
     s.add_argument("--source-ref", help="where the edit came from, e.g. run:<id>")
     s.add_argument("--review", action="store_true",
@@ -113,6 +130,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--status", default="ready", choices=("ready", "draft"),
                    help="new iteration status: draft when the requirement doc is still to be written")
     s.add_argument("--external-ref", action="append", help="platform reference, e.g. <provider>:<ws>:story:<id>")
+
+    s = isub.add_parser("complete", help="complete a small accepted chore directly as done without an iteration")
+    s.add_argument("id")
+    s.add_argument("--by", required=True)
+    s.add_argument("--result", required=True, help="what was done, with commit or evidence")
+
+    s = isub.add_parser("link", help="link an intake item to a parent, prerequisite or related record")
+    s.add_argument("id")
+    s.add_argument("rel", choices=intake.LINK_RELS)
+    s.add_argument("target", help="target intake, iteration, task or decision reference")
+
+    s = isub.add_parser("unlink", help="remove a relationship from an intake item")
+    s.add_argument("id")
+    s.add_argument("rel", choices=intake.LINK_RELS)
+    s.add_argument("target", help="target record reference")
 
     isub.add_parser("apply-rules", help="re-run rules over items still in new")
 
@@ -310,7 +342,9 @@ def run(a):
     if a.icmd == "add":
         return q.add(a), warnings
     if a.icmd == "list":
-        return q.list(a.status, a.assignee), warnings
+        return q.list(a.status, a.assignee, ready=a.ready, auto_start=a.auto_start, repos=a.repo), warnings
+    if a.icmd == "next":
+        return q.next(assignees=a.assignee, repos=a.repo), warnings
     if a.icmd == "show":
         return q.show(a.id), warnings
     if a.icmd == "decide":
@@ -321,6 +355,12 @@ def run(a):
         return q.repro(a), warnings
     if a.icmd == "start":
         return q.start(a, conf.workdir, conf.root), warnings
+    if a.icmd == "complete":
+        return q.complete(a), warnings
+    if a.icmd == "link":
+        return q.link(a, remove=False), warnings
+    if a.icmd == "unlink":
+        return q.link(a, remove=True), warnings
     return q.apply_all(), warnings
 
 

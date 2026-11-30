@@ -72,11 +72,15 @@ secrets only, never their values. Created by `loome init` from this machine's ho
 """
 
 
+# Retired loome skills that old workspaces may still ship; init drops them as replaced.
+RETIRED_SKILLS = frozenset({"tracking-deferred-work"})
+
+
 def loome_skill_names(source: Path) -> set[str]:
     found = (list(source.glob("core/skills/*/SKILL.md"))
              + list(source.glob("practices/*/SKILL.md"))
              + list(source.glob("adapters/*/skills/*/SKILL.md")))
-    return {p.parent.name for p in found}
+    return {p.parent.name for p in found} | RETIRED_SKILLS
 
 
 def _ls(src: Path, *args: str) -> list[str]:

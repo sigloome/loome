@@ -6,7 +6,7 @@ Read this before starting a task in an environment that uses loome. It holds the
 
 - `<loome>`: the loome install in use. Inside a repo with a repo-level install (`.loome/install-ledger.json` exists at the repo root) it is that repo's `.loome/`; everywhere else it is `~/.loome/`.
 - `<state-root>`: where this machine's records go; print it with `python3 <loome>/install/loome.py state-root`.
-- **Project config**: `.loome/config/project.json` in the project repo. Its `paths` object points to the project's own docs and locations, relative to the repo root unless absolute, for example `paths.project_rules` (the project's own rules doc, read it when set; `.loome/config/rules.md`, when the project has one, reaches every session in it and in the business repos its registry lists, through the session-start hook), `paths.release_handbook`, `paths.deferred_work`. A skill states its default for each key it uses.
+- **Project config**: `.loome/config/project.json` in the project repo. Its `paths` object points to the project's own docs and locations, relative to the repo root unless absolute, for example `paths.project_rules` (the project's own rules doc, read it when set; `.loome/config/rules.md`, when the project has one, reaches every session in it and in the business repos its registry lists, through the session-start hook), `paths.release_handbook`. A skill states its default for each key it uses.
 
 ## Always-on rules
 
@@ -36,11 +36,10 @@ Read this before starting a task in an environment that uses loome. It holds the
 | Starting, continuing or handing off implementation; preparing a test deployment, merge or release; reporting whether work is built, tested, deployed or verified | `following-development-process` |
 | Reviewing code or a merge request, self-checking before committing, or the change touches frontend, UI layout, dialogs, pages with designs, or code comments | `reviewing-changes` |
 | Pending captured user turns need batched review, collecting missed decisions, flagging agent deferrals or missing `用户原话`, or labelling decisions | `reviewing-decisions` |
-| Collecting requests from bots, chats or the task platform into intake; triaging intake (do it or not, priority); starting accepted items | `triaging-intake` |
+| Collecting requests, personal todos, deferred items or follow-ups into intake; triaging intake (do it or not, priority, links, triggers); starting accepted items, completing small chores, or pulling ready auto-start items when idle | `triaging-intake` |
 | Querying, breaking down, linking or progressing requirements and tasks; daily person-day timesheets | `requirements-management` |
 | Starting, continuing, integrating or preparing delivery of a requirement across repos, by engineering phases and gate evidence | `development-workflow` |
 | Choosing between libraries, frameworks or services; build vs buy vs open source; comparing or benchmarking candidates; competitor studies | `surveying-technology-options` |
-| The user postpones work, asks what is deferred, or finished work leaves follow-ups to record | `tracking-deferred-work` |
 | MCP tools are missing or failing to connect, or before relying on project MCP servers after a config change | `checking-mcp-servers` |
 | Why sessions keep asking for permission or stalling for "继续"; which prompts can safely run automatically (Claude desktop) | `auditing-permission-prompts` |
 | The loome install looks broken or incomplete, or the pre-commit check fails | `loome-doctor` |

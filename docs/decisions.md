@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [process|loome] [unified intake: absorb to-dos, direct chore completion, lineage and dependencies](decisions/delivery-workflow.md#2026-11-30-unified-intake-absorb-to-dos-direct-chore-completion-lineage-and-dependencies)
 - 2026-11-30 [process|loome] [parallel work by default, switchable: decided by the agent](decisions/rules-skills-and-hooks.md#2026-11-30-parallel-work-by-default-switchable-decided-by-the-agent)
 - 2026-11-30 [technical|loome] [Antigravity adapter](decisions/codex-and-hosts.md#2026-11-30-antigravity-adapter)
 - 2026-11-30 [automatic feedback chain: the open design questions](decisions/delivery-workflow.md#2026-11-30-automatic-feedback-chain-the-open-design-questions)

@@ -82,6 +82,25 @@ class Data:
     def get(self, ref: str) -> dict:
         return self.run("get", ref)
 
+    def get_many(self, refs: list[str]) -> list[dict]:
+        """Fetch several records (with links) in one CLI call. Missing refs return error dicts."""
+        if not refs:
+            return []
+        if len(refs) == 1:
+            try:
+                return [self.run("get", refs[0])]
+            except DataError as exc:
+                if exc.code == "not_found":
+                    return [{"ref": refs[0], "error": exc.code, "message": str(exc)}]
+                raise
+        try:
+            out = self.run("get", *refs)
+        except DataError as exc:
+            if exc.code == "not_found":
+                return [{"ref": r, "error": exc.code, "message": str(exc)} for r in refs]
+            raise
+        return [out] if isinstance(out, dict) else out
+
     def q(self, **filters) -> list:
         args = ["q"]
         for key, value in filters.items():
@@ -91,3 +110,6 @@ class Data:
 
     def link(self, src: str, rel: str, dst: str) -> dict:
         return self.run("link", src, rel, dst)
+
+    def unlink(self, src: str, rel: str, dst: str) -> dict:
+        return self.run("unlink", src, rel, dst)

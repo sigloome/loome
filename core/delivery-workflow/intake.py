@@ -24,7 +24,8 @@ CORE_SOURCES = ("bot", "chat", "manual", "other")
 KINDS = ("bug", "feature", "improvement", "chore")
 CONDITIONS = ("source", "requester", "assignee", "kind", "project", "text_any")
 PRIORITIES = ("P0", "P1", "P2", "P3")
-STATES = ("new", "needs_info", "accepted", "deferred", "declined", "duplicate", "linked")
+IMMEDIATE_PRIORITIES = ("P0", "P1")
+STATES = ("new", "needs_info", "accepted", "deferred", "declined", "duplicate", "linked", "done")
 OPEN_STATES = ("new", "needs_info", "accepted", "deferred")
 DECISIONS = {"accept": "accepted", "decline": "declined", "defer": "deferred",
              "duplicate": "duplicate", "needs_info": "needs_info"}
@@ -33,6 +34,13 @@ DECISIONS = {"accept": "accepted", "decline": "declined", "defer": "deferred",
 DECIDABLE = {"new": set(DECISIONS), "deferred": set(DECISIONS), "needs_info": set(DECISIONS),
              "accepted": {"accept", "defer"}}
 EDITABLE = OPEN_STATES
+LINK_TARGETS = {
+    "derived_from": ("intake", "iteration", "task", "decision"),
+    "depends_on": ("intake", "iteration", "task"),
+    "relates": ("intake", "iteration", "task", "decision"),
+}
+LINK_RELS = tuple(LINK_TARGETS)
+RESOLVED_WORK_STATES = ("released", "done")
 # Imported workspace items use `state` and `started`; loome uses `status` and `linked`.
 LEGACY_STATE = {"started": "linked"}
 RETRIES = 6
@@ -165,12 +173,14 @@ def transition(item: dict, state: str, by: str, **fields) -> None:
     for k, v in fields.items():
         if v is not None:
             entry[k] = v
-            if k != "reason":
+            if k not in ("reason", "cleared_trigger"):
                 item[k] = v
     item["status"] = state
     item["updated_at"] = entry["at"]
     if state == "linked":
         item["linked_at"] = entry["at"]
+    elif state == "done":
+        item["done_at"] = entry["at"]
     elif state != "new":
         item["decided_at"] = entry["at"]
     item["history"].append(entry)
@@ -217,12 +227,49 @@ def ident(item: dict) -> dict:
 def brief(item: dict) -> dict:
     out = {**ident(item), "status": item["status"]}
     for key in ("priority", "auto_start", "source", "ref", "kind", "title", "requester", "assignee",
-                "received_at", "due", "revisit_at", "waiting_on", "work_items", "rule_match"):
+                "received_at", "due", "revisit_at", "waiting_on", "trigger", "blocked_by",
+                "work_items", "rule_match", "done_at", "result"):
         if item.get(key) not in (None, [], ""):
             out[key] = item[key]
     if item["status"] in ("deferred", "needs_info") and item.get("revisit_at") and item["revisit_at"] <= now():
         out["overdue"] = True
     return out
+
+
+def ref_summary(rec: dict) -> dict:
+    """Compact target/source view for relationship lists in show/next/blocked_by."""
+    if "error" in rec:
+        return {"id": rec.get("ref"), "status": "missing"}
+    data = rec.get("data", {})
+    st = data.get("status")
+    if rec.get("kind") == "intake":
+        st = LEGACY_STATE.get(st or data.get("state"), st or data.get("state") or "new")
+    out = {**numbers(rec), "id": rec["id"], "alias": rec["alias"], "kind": rec["kind"]}
+    if data.get("title"):
+        out["title"] = data["title"]
+    if st:
+        out["status"] = st
+    return out
+
+
+def parse_trigger(value: str | None) -> str | None:
+    """Validate an explicit --trigger value: None stays None, whitespace-only fails."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        raise IntakeError("--trigger must be non-empty", "usage")
+    return cleaned
+
+
+def is_ready(item: dict, blockers: list[dict]) -> bool:
+    if item["status"] != "accepted":
+        return False
+    if item.get("trigger"):
+        return False
+    if item.get("kind") == "bug" and not item.get("repro"):
+        return False
+    return not blockers
 
 
 def sort_key(item: dict):
@@ -272,13 +319,138 @@ class Intake:
                 time.sleep(random.uniform(0.02, 0.1) * (attempt + 1))
         return None
 
+    # -- relationships & readiness
+    def _validate_target(self, rel: str, ref: str, src_id: str | None = None) -> dict:
+        if rel not in LINK_TARGETS:
+            raise IntakeError(f"unknown link relation {rel!r}; use: {', '.join(LINK_RELS)}", "usage")
+        target = self.data.get(ref)
+        if src_id and target["id"] == src_id:
+            raise IntakeError(f"an item cannot {rel} itself", "usage")
+        if target["kind"] not in LINK_TARGETS[rel]:
+            allowed = ", ".join(LINK_TARGETS[rel])
+            raise IntakeError(f"{rel} target {ref!r} is a {target['kind']}; allowed: {allowed}", "usage")
+        return target
+
+    def _has_dep_path(self, start_id: str, goal_id: str) -> bool:
+        """True if `start_id` already reaches `goal_id` along outgoing `depends_on` edges."""
+        seen, frontier = set(), [start_id]
+        while frontier:
+            cur = frontier.pop()
+            if cur == goal_id:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            try:
+                rec = self.data.get(cur)
+            except DataError as exc:
+                if exc.code == "not_found":
+                    continue
+                raise
+            if rec.get("kind") != "intake":
+                continue
+            for edge in rec.get("links", {}).get("out", []):
+                if edge["rel"] == "depends_on" and edge["dst"] not in seen:
+                    frontier.append(edge["dst"])
+        return False
+
+    def _fetch_map(self, refs: list[str]) -> dict[str, dict]:
+        unique = list(dict.fromkeys(r for r in refs if r))
+        if not unique:
+            return {}
+        recs = self.data.get_many(unique)
+        out = {}
+        for ref, rec in zip(unique, recs):
+            out[ref] = rec
+            if rec.get("id"):
+                out[rec["id"]] = rec
+        return out
+
+    def _blocker_for(self, dst_id: str, targets: dict[str, dict], iterations: dict[str, dict]) -> dict | None:
+        rec = targets.get(dst_id)
+        if not rec or "error" in rec:
+            return {"id": dst_id, "status": "missing"}
+        kind = rec["kind"]
+        summary = ref_summary(rec)
+        if kind in ("iteration", "task"):
+            st = rec.get("data", {}).get("status") or "draft"
+            return None if st in RESOLVED_WORK_STATES else {**summary, "status": st}
+        if kind == "intake":
+            norm, _ = normalize(rec)
+            st = norm["status"]
+            if st == "done":
+                return None
+            if st == "linked":
+                it_ids = list(dict.fromkeys(
+                    list(norm.get("work_items", []))
+                    + [e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "led_to"]
+                ))
+                if it_ids and all(
+                    (it := iterations.get(i)) and "error" not in it
+                    and it.get("data", {}).get("status") in RESOLVED_WORK_STATES
+                    for i in it_ids
+                ):
+                    return None
+                return {**summary, "status": "linked"}
+            return {**summary, "status": st}
+        return {**summary, "status": "unresolved"}
+
+    def _blockers_from(self, rec_map: dict[str, dict], items: list[dict],
+                       targets: dict[str, dict]) -> dict[str, list[dict]]:
+        """Resolve `depends_on` targets in `targets` into per-item `blocked_by` lists."""
+        linked_it_ids = []
+        for rec in targets.values():
+            if "error" not in rec and rec.get("kind") == "intake":
+                norm, _ = normalize(rec)
+                if norm["status"] == "linked":
+                    linked_it_ids.extend(norm.get("work_items", []))
+                    linked_it_ids.extend(
+                        e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "led_to"
+                    )
+        iterations = self._fetch_map(linked_it_ids)
+        blockers: dict[str, list[dict]] = {}
+        for item in items:
+            rec = rec_map.get(item["_id"], {})
+            out_deps = [e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "depends_on"]
+            unresolved = []
+            for dst_id in out_deps:
+                b = self._blocker_for(dst_id, targets, iterations)
+                if b is not None:
+                    unresolved.append(b)
+            blockers[item["_id"]] = unresolved
+        return blockers
+
+    def _enrich_links(self, items: list[dict]) -> tuple[dict[str, dict], dict[str, list[dict]]]:
+        """Batch-load link graphs and compute unresolved `blocked_by` lists for `items`."""
+        if not items:
+            return {}, {}
+        rec_map = self._fetch_map([i["_id"] for i in items])
+        dep_ids = [
+            e["dst"]
+            for rec in rec_map.values()
+            if "error" not in rec
+            for e in rec.get("links", {}).get("out", [])
+            if e["rel"] == "depends_on"
+        ]
+        targets = self._fetch_map(dep_ids)
+        return rec_map, self._blockers_from(rec_map, items, targets)
+
     # -- commands
     def add(self, a) -> dict:
         if a.source not in sources():
             raise IntakeError(f"unknown source {a.source!r}; known: {', '.join(sources())}", "usage")
         received = iso_time(a.received_at, "--received-at") if a.received_at else None
         due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
+        trigger = parse_trigger(getattr(a, "trigger", None))
         self.data.ensure()
+        derived_targets = list({
+            t["id"]: t for r in (getattr(a, "derived_from", None) or [])
+            for t in (self._validate_target("derived_from", r),)
+        }.values())
+        dep_targets = list({
+            t["id"]: t for r in (getattr(a, "depends_on", None) or [])
+            for t in (self._validate_target("depends_on", r),)
+        }.values())
         for item in self.all():
             if item.get("source") == a.source and item.get("ref") == a.ref:
                 return self._seen(item["_id"], a.summary)
@@ -287,8 +459,8 @@ class Intake:
             "title": a.title, "summary": a.summary or "", "project": self.project, "source": a.source,
             "ref": a.ref, "requester": a.requester, "assignee": a.assignee, "kind": a.kind,
             "repos": a.repo or [], "priority": a.priority, "links": a.link or [],
-            "received_at": received or ts, "created_at": ts, "due": due, "updated_at": ts,
-            "status": "new", "auto_start": False, "work_items": [],
+            "received_at": received or ts, "created_at": ts, "due": due, "trigger": trigger,
+            "updated_at": ts, "status": "new", "auto_start": False, "work_items": [],
             "history": [{"at": ts, "by": a.by, "state": "new"}],
         }
         matched = apply_rules(item, self.rules)
@@ -307,9 +479,18 @@ class Intake:
         rec = out["record"]
         if out.get("replayed"):
             return self._seen(rec["id"], a.summary)
-        return {**numbers(rec), "id": rec["id"], "alias": rec["alias"],
-                "status": rec["data"]["status"], "rule": matched,
-                **({"rule_match": rec["data"]["rule_match"]} if rec["data"].get("rule_match") else {})}
+        for t in derived_targets:
+            self.data.link(rec["id"], "derived_from", t["id"])
+        for t in dep_targets:
+            self.data.link(rec["id"], "depends_on", t["id"])
+        res = {**numbers(rec), "id": rec["id"], "alias": rec["alias"],
+               "status": rec["data"]["status"], "rule": matched,
+               **({"rule_match": rec["data"]["rule_match"]} if rec["data"].get("rule_match") else {})}
+        if derived_targets:
+            res["derived_from"] = [ref_summary(t) for t in derived_targets]
+        if dep_targets:
+            res["depends_on"] = [ref_summary(t) for t in dep_targets]
+        return res
 
     def _seen(self, item_id: str, note: str | None) -> dict:
         def fn(item):
@@ -319,14 +500,81 @@ class Intake:
             return {**ident(item), "status": item["status"], "duplicate_ref": True}
         return self.mutate(item_id, fn)
 
-    def list(self, statuses, assignees) -> list[dict]:
-        states = statuses or list(OPEN_STATES)
-        items = [i for i in self.all() if i["status"] in states and (not assignees or i.get("assignee") in assignees)]
-        return [brief(i) for i in sorted(items, key=sort_key)]
+    def list(self, statuses, assignees, ready: bool = False, auto_start: bool = False,
+             repos: list[str] | None = None) -> list[dict]:
+        states = statuses or (["accepted"] if ready else list(OPEN_STATES))
+        items = [
+            i for i in self.all()
+            if i["status"] in states
+            and (not assignees or i.get("assignee") in assignees)
+            and (not auto_start or i.get("auto_start") is True)
+            and (not repos or any(r in i.get("repos", []) for r in repos))
+        ]
+        _, blockers = self._enrich_links(items)
+        out = []
+        for item in sorted(items, key=sort_key):
+            b = blockers.get(item["_id"], [])
+            if ready and not is_ready(item, b):
+                continue
+            view_item = dict(item, blocked_by=b) if b else item
+            out.append(brief(view_item))
+        return out
+
+    def next(self, assignees: list[str] | None = None, repos: list[str] | None = None) -> dict | None:
+        """Top ready auto-start item in priority/due/received order, or None."""
+        items = [
+            i for i in self.all()
+            if i["status"] == "accepted"
+            and i.get("auto_start") is True
+            and (not assignees or i.get("assignee") in assignees)
+            and (not repos or any(r in i.get("repos", []) for r in repos))
+        ]
+        rec_map, blockers = self._enrich_links(items)
+        for item in sorted(items, key=sort_key):
+            if not is_ready(item, blockers.get(item["_id"], [])):
+                continue
+            out = brief(item)
+            out["mode"] = "immediate" if item.get("priority") in IMMEDIATE_PRIORITIES else "when_idle"
+            if item.get("repos"):
+                out["repos"] = item["repos"]
+            if item.get("summary"):
+                out["summary"] = item["summary"]
+            rec = rec_map.get(item["_id"], {})
+            derived_ids = [e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "derived_from"]
+            if derived_ids:
+                targets = self._fetch_map(derived_ids)
+                out["derived_from"] = [ref_summary(targets[d]) for d in derived_ids if d in targets]
+            return out
+        return None
 
     def show(self, ref: str) -> dict:
-        item, rev = self.load(ref)
-        return {**stored(item), **ident(item), "rev": rev}
+        rec = self.data.get(ref)
+        if rec["kind"] != "intake":
+            raise IntakeError(f"{ref} is a {rec['kind']}, not an intake item")
+        item, rev = normalize(rec)
+        out_edges = rec.get("links", {}).get("out", [])
+        in_edges = rec.get("links", {}).get("in", [])
+        rel_ids = list(dict.fromkeys(
+            [e["dst"] for e in out_edges if e["rel"] in LINK_RELS]
+            + [e["src"] for e in in_edges if e["rel"] in ("derived_from", "depends_on")]
+        ))
+        related = self._fetch_map(rel_ids)
+        res = {**stored(item), **ident(item), "rev": rev}
+        for rel_name in LINK_RELS:
+            ids = [e["dst"] for e in out_edges if e["rel"] == rel_name]
+            if ids:
+                res[rel_name] = [ref_summary(related[i]) for i in ids if i in related]
+        for rel_name, key in (("derived_from", "derived"), ("depends_on", "dependents")):
+            ids = [e["src"] for e in in_edges if e["rel"] == rel_name]
+            if ids:
+                res[key] = [ref_summary(related[i]) for i in ids if i in related]
+        dep_targets = {e["dst"]: related[e["dst"]] for e in out_edges if e["rel"] == "depends_on" and e["dst"] in related}
+        b = self._blockers_from({item["_id"]: rec}, [item], dep_targets).get(item["_id"], [])
+        if b:
+            res["blocked_by"] = b
+        if item["status"] == "accepted":
+            res["ready"] = is_ready(item, b)
+        return res
 
     def decide(self, a) -> dict:
         if a.decision == "accept" and not a.priority:
@@ -345,6 +593,13 @@ class Intake:
             raise IntakeError("--revisit-at only goes with --decision defer or needs_info", "usage")
         if a.repro and a.decision != "accept":
             raise IntakeError("--repro only goes with --decision accept (or use `intake repro`)", "usage")
+        trigger = parse_trigger(getattr(a, "trigger", None))
+        clear_trigger = bool(getattr(a, "clear_trigger", False))
+        if trigger and a.decision != "defer":
+            raise IntakeError("--trigger only goes with --decision defer (or use `intake edit --trigger`)", "usage")
+        if clear_trigger and a.decision != "accept":
+            raise IntakeError("--clear-trigger only goes with --decision accept (or use `intake edit --clear-trigger`)",
+                              "usage")
         due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
         revisit = iso_time(a.revisit_at, "--revisit-at") if a.revisit_at else None
         target = None
@@ -362,12 +617,16 @@ class Intake:
             if a.repro:
                 item["repro"] = {"evidence": a.repro, "by": a.by, "at": now()}
             fields = {"priority": a.priority, "reason": a.reason, "due": due, "revisit_at": revisit,
-                      "waiting_on": a.waiting_on, "duplicate_of": target["id"] if target else None}
+                      "waiting_on": a.waiting_on, "trigger": trigger,
+                      "duplicate_of": target["id"] if target else None}
             if a.decision == "accept":
                 # Re-accepting to change priority keeps an earlier auto_start unless given again.
                 keep = item["status"] == "accepted" and item.get("auto_start", False)
                 fields["auto_start"] = bool(a.auto_start) or keep
                 item.pop("rule_match", None)
+                if clear_trigger and "trigger" in item:
+                    item.pop("trigger", None)
+                    fields["cleared_trigger"] = True
             transition(item, DECISIONS[a.decision], a.by, **fields)
             return {**ident(item), "status": item["status"]}
 
@@ -396,8 +655,13 @@ class Intake:
     def edit(self, a) -> dict:
         """Change descriptive fields; priority, decisions and work items stay. --review reopens."""
         due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
-        if not any((a.title, a.kind, a.repo, due, a.assignee, a.note)):
-            raise IntakeError("edit needs at least one of --title, --kind, --repo, --due, --assignee, --note", "usage")
+        trigger = parse_trigger(getattr(a, "trigger", None))
+        clear_trigger = bool(getattr(a, "clear_trigger", False))
+        if trigger and clear_trigger:
+            raise IntakeError("cannot combine --trigger and --clear-trigger", "usage")
+        if not any((a.title, a.kind, a.repo, due, a.assignee, a.note, trigger, clear_trigger)):
+            raise IntakeError("edit needs at least one of --title, --kind, --repo, --due, --assignee, --note, "
+                              "--trigger or --clear-trigger", "usage")
 
         def fn(item):
             if item["status"] not in EDITABLE:
@@ -406,10 +670,13 @@ class Intake:
             ref = a.source_ref or "manual"
             changed = []
             for field, value in (("title", a.title), ("kind", a.kind), ("repos", a.repo), ("due", due),
-                                 ("assignee", a.assignee)):
+                                 ("assignee", a.assignee), ("trigger", trigger)):
                 if value and item.get(field) != value:
                     item[field] = value
                     changed.append(field)
+            if clear_trigger and "trigger" in item:
+                item.pop("trigger", None)
+                changed.append("trigger")
             if a.note:
                 stamp = dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
                 item["summary"] = f"{item.get('summary') or ''}\n\nAdded ({stamp}, {ref}): {a.note}".lstrip("\n")
@@ -433,6 +700,37 @@ class Intake:
         out = self.mutate(a.id, fn)
         out.pop("_unchanged", None)
         return out
+
+    def complete(self, a) -> dict:
+        """Finish a small accepted item directly as `done` without creating an iteration."""
+        result = (a.result or "").strip()
+        if not result:
+            raise IntakeError("complete needs a non-empty --result", "usage")
+
+        def fn(item):
+            if item["status"] != "accepted":
+                raise IntakeError(f"{label(ident(item))} is {item['status']}; only accepted items can be completed",
+                                  "state")
+            if item.get("kind") == "bug":
+                raise IntakeError("a bug follows the bug workflow and must start an iteration, not complete directly",
+                                  "gate")
+            transition(item, "done", a.by, result=result)
+            return {**ident(item), "status": "done", "done_at": item["done_at"], "result": result}
+
+        return self.mutate(a.id, fn)
+
+    def link(self, a, remove: bool = False) -> dict:
+        """Add or remove a typed relationship from an intake item (intake is always the source)."""
+        src, _ = self.load(a.id)
+        target = self._validate_target(a.rel, a.target, src_id=src["_id"])
+        if not remove and a.rel == "depends_on" and target["kind"] == "intake":
+            if self._has_dep_path(target["id"], src["_id"]):
+                raise IntakeError(f"dependency cycle: {label(target)} already depends on {label(ident(src))}",
+                                  "invalid")
+        res = self.data.unlink(src["_id"], a.rel, target["id"]) if remove else self.data.link(
+            src["_id"], a.rel, target["id"]
+        )
+        return {**ident(src), "rel": a.rel, "target": ref_summary(target), "changed": res["changed"]}
 
     def repro(self, a) -> dict:
         """Record a reproduction (a script, a failing test, the environment); re-apply rules."""

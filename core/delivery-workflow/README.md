@@ -82,7 +82,7 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | `data <command> …` | runs `loome data <command> …` with its own envelope and exit codes |
 | `tasks <iteration>` | the iteration's tasks (records whose `parent` is it) |
 | `decisions <iteration> [--path repo:path …]` | review: the decisions binding the iteration and the changed paths, with superseded, revised, undecided and conflicting ones flagged ([stages.md](docs/stages.md), DV-11) |
-| `intake add/list/show/decide/edit/repro/start/apply-rules …` | the intake queue; see [docs/intake.md](docs/intake.md) |
+| `intake add/list/next/show/decide/edit/repro/start/complete/link/unlink/apply-rules …` | the intake queue (requests, personal to-dos, follow-ups); see [docs/intake.md](docs/intake.md) |
 | `gate check --evidence FILE [--phase P]` | check a phase's gates against an evidence file; writes nothing |
 | `gate advance <iteration> --phase P --evidence FILE --by WHO [--rework-reason R]` | check, then record the phase and work-item status on the iteration |
 | `allocate`, `prepare-sync`, `summary`, `snapshot`, `check-specs` | pure helpers, JSON on stdin; see [docs/interaction-protocol.md](docs/interaction-protocol.md) |
@@ -91,12 +91,12 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 
 | Record | Kind | Key fields |
 | --- | --- | --- |
-| intake item | `intake` (private) | `status`, `source`, `ref`, `requester`, `assignee`, `kind`, `repos`, `priority`, `received_at`, `due`, `history`, `work_items` |
+| intake item | `intake` (private) | `status`, `source`, `ref`, `requester`, `assignee`, `kind`, `repos`, `priority`, `received_at`, `due`, `trigger`, `history`, `work_items`, `done_at`, `result` |
 | iteration (requirement) | `iteration` | `status` (7 states), `phase`, `work_type`, `workdir`, `sources`, `origin`, `external_refs` |
 | task | `task` | `parent`, `status`, `external_refs`, `acceptance`, `repos` |
 | decision | `decision` | `status`, `question`, `recommendation`, `decision`, `decided_by`, `user_words`; linked `applies_to` |
 
-Links: intake `led_to` iteration; decision `applies_to` iteration or task; `supersedes`; `revises`; decision `conflicts_with` decision; `duplicate_of`.
+Links: intake `led_to` iteration; intake `derived_from` intake/iteration/task/decision; intake `depends_on` intake/iteration/task; intake `relates`; decision `applies_to` iteration or task; `supersedes`; `revises`; decision `conflicts_with` decision; `duplicate_of`.
 
 ## Data access
 

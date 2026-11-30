@@ -1,6 +1,6 @@
 # Intake
 
-The step before development: record requests from bots, chats, task platforms and people, then decide by rule or by a person whether to do them and at what priority. Accepted items lead to iterations in the development workflow. The [`triaging-intake`](../../skills/triaging-intake/SKILL.md) skill runs it.
+The single queue before development: record incoming requests (from bots, chats, task platforms and people), personal to-dos, deferred items and follow-ups from finished work, then decide by rule or by a person whether to do them and at what priority. Accepted items either lead to iterations in the development workflow (`start`) or, for small non-bug chores, finish directly (`complete`). The [`triaging-intake`](../../skills/triaging-intake/SKILL.md) skill runs it.
 
 ## Sources
 
@@ -13,8 +13,9 @@ The step before development: record requests from bots, chats, task platforms an
 ## States
 
 ```
-new ──┬─ accept ─────> accepted ── start ──> linked (led to one or more iterations)
-      │                  │ ↺ accept (new priority)        ↺ start (another iteration)
+new ──┬─ accept ─────> accepted ──┬─ start ────> linked (led to one or more iterations)
+      │                  │  ↺ accept (priority)    ↺ start (another iteration)
+      │                  ├─ complete ─> done (small non-bug chore finished directly)
       │                  └─ defer ──┐
       ├─ needs_info ─> needs_info ──┤── (decide again) ──> accepted / deferred / declined / duplicate
       ├─ defer ──────> deferred <───┘
@@ -22,7 +23,8 @@ new ──┬─ accept ─────> accepted ── start ──> linked (l
       └─ duplicate ──> duplicate (points to the kept intake item or work item; never itself)
 ```
 
-- `accepted` is the commitment point: it will be done, has a priority, and waits to start. Only accepted items can `start`.
+- `accepted` is the commitment point: it will be done, has a priority, and waits to start or complete. Only accepted items can `start` or `complete`.
+- `done` is for small accepted chores that do not warrant an iteration (`complete --by <who> --result <what was done>`). Bugs follow [bug-workflow.md](bug-workflow.md) and must `start` an iteration rather than completing directly.
 - Declining, deferring, asking for information and marking duplicates are human decisions. Rules may only accept; items no rule accepts stay `new`.
 - `needs_info` records who it waits on (`waiting_on`) and, optionally, when to look again (`revisit_at`).
 - Declining, deferring and marking duplicate need a reason.
@@ -43,25 +45,41 @@ new ──┬─ accept ─────> accepted ── start ──> linked (l
 | `links` | the original message, platform page or other links to check it |
 | `received_at` | when it was raised in the channel (send time, platform creation time), not when collected; collection time only if the channel has none |
 | `due` | the time the requester or platform expects it done; empty if none. Never estimate it for them |
-| `created_at`, `decided_at`, `linked_at` | written by the tool. Every change also goes into `history` (time, who, state, reason) |
+| `trigger` | a non-date condition that must hold before automatic pickup (for example "before 1.1.2 merges" or "once another teammate shares a project"). Set on `add`, `decide --decision defer` or `edit --trigger`; cleared with `edit --clear-trigger` or `decide --decision accept --clear-trigger`. Any open `trigger` keeps the item out of `--ready` and `next` |
+| `created_at`, `decided_at`, `linked_at`, `done_at` | written by the tool. Every change also goes into `history` (time, who, state, reason) |
 | `revisit_at` | review time for `deferred` and `needs_info`; `list` marks past ones `overdue`; cleared when the item leaves that state |
 | `repro` | the reproduction for a bug: script or failing test, and the environment |
+| `result` | recorded by `complete` when a small chore finishes directly as `done` |
 | `work_items` | the iterations it led to |
 
 Times are stored as ISO 8601 in the machine's local time zone so they sort. A date alone means local midnight, or 23:59:59 for `due`.
 
 Items are private records: they stay on this machine, and export and merge leave them out. They hold chat text and personal data; never copy them into committed files.
 
-## Priority
+## Relationships
 
-| Level | Meaning | Expected start |
+Every relationship uses the `intake` item as the link source (`src`), so private intake IDs and link events stay in the user's private export and never leak into the shared project repo.
+
+| Link (`src -> dst`) | Targets | Meaning |
 | --- | --- | --- |
-| P0 | production outage, blocked use or wrong data | today, interrupting current work |
-| P1 | a commitment of the current iteration, or a problem for many people | within the iteration |
-| P2 | a regular improvement or one person's request | in the queue, in order |
-| P3 | valuable but not urgent | when there is time; reviewed periodically if it sits |
+| `led_to` | `iteration` | created by `start`: this intake became or attached to an iteration |
+| `duplicate_of` | `intake`, `iteration`, `task` | created by `decide --decision duplicate`: closed as duplicate of target |
+| `derived_from` | `intake`, `iteration`, `task`, `decision` | lineage / provenance: split from another intake, follow-up or leftover from an iteration/task, or spawned by a decision. Gives context without blocking |
+| `depends_on` | `intake`, `iteration`, `task` | readiness blocker: keeps the item out of `--ready` and `next` until the target resolves (`released` or `done` for an iteration/task; `done` for an intake, or `linked` whose iterations are all `released`/`done`). Cancelled, declined or duplicate targets stay blocking until a person unlinks or declines the dependent item. Cycles are rejected |
+| `relates` | `intake`, `iteration`, `task`, `decision` | loose cross-reference with no scheduling effect |
+
+## Priority and automatic pickup
+
+| Level | Meaning | Expected start | With `auto_start` |
+| --- | --- | --- | --- |
+| P0 | production outage, blocked use or wrong data | today, interrupting current work | `immediate` |
+| P1 | a commitment of the current iteration, or a problem for many people | within the iteration | `immediate` |
+| P2 | a regular improvement or one person's request | in the queue, in order | `when_idle` |
+| P3 | valuable but not urgent (including personal to-dos and cleanups) | when there is time; reviewed periodically if it sits | `when_idle` |
 
 Within a level, earlier `due` first, then earlier `received_at`. Compare impact (how many people, how often) and cost (estimated person-days) only when needed; no scoring formula.
+
+An item is **ready** (`list --ready`) when it is `accepted`, has no open `trigger`, has no unresolved `depends_on`, and (for bugs) has a `repro`. `intake next` returns the highest-priority ready item with `auto_start: true` (or `null` when none is ready), annotated with `mode` (`immediate` for P0/P1, `when_idle` for P2/P3) and any `derived_from` context. Items with `auto_start: false`, `new`, `deferred`, an open `trigger` or an unresolved `depends_on` wait for a person.
 
 ## Rules
 
@@ -80,16 +98,18 @@ The project gives a JSON rules file (config `paths.intake_rules`). Rules are tri
 ```
 
 - `when` keys: `source`, `requester`, `assignee`, `kind`, `project` (matches the item's `repos`; the name is kept so workspace rule files work unchanged), and `text_any` (title or summary contains any keyword, case-insensitive). Each value is a non-empty list of strings; one match in a list is enough; `$owner` means `owner`. `when` can't be empty; unknown keys are errors. All keys must match.
-- `then`: `priority` (if omitted, keep the item's suggested value, else `default_priority`) and `auto_start` (start without asking once accepted). A match accepts the item, with `rule:<id>` as the decider.
+- `then`: `priority` (if omitted, keep the item's suggested value, else `default_priority`) and `auto_start` (start or run automatically once accepted and ready). A match accepts the item, with `rule:<id>` as the decider.
 - Rules cover only what fields can decide. Anything that needs the content understood goes to a person.
 
-## Into development
+## Into development (or direct completion)
 
-Accepted items are ordered by priority, `due` and `received_at`. When `auto_start` is set, or a person says to start:
+Accepted items are ordered by priority, `due` and `received_at`. When `auto_start` is set and the item is ready (`intake next`), or a person says to work on it:
 
-1. Pick the requirement ID: the platform ID when there is a platform requirement, otherwise a short English name by project convention.
-2. `intake start <item> --key <requirement id> --by <username>` creates an iteration (status `ready`, or `draft` with `--status draft` when the requirement doc is still to be written). It records in the iteration's `origin` the intake item, its source channel, priority and due time, who accepted it, when and why, and who started it when; links the item `led_to` the iteration; and creates the iteration's working folder. The requester, their words, refs and links stay on the private intake item: the iteration is a shared record, so follow the `led_to` link to read them. Use `--iteration <ref>` instead to link an existing iteration; run `start` again to lead the same item to another iteration.
-3. Hand over to the project's development skill. Each item gets its own session or worktree; they never share a branch.
+- **Small non-bug chore (no iteration needed):** do the bounded change (keeping normal safety rules and review/approval for irreversible or external effects) and record completion with `intake complete <item> --by <who> --result "<what was done and evidence/commit>"`.
+- **Feature, bug, or multi-step work:**
+  1. Pick the requirement ID: the platform ID when there is a platform requirement, otherwise a short English name by project convention.
+  2. `intake start <item> --key <requirement id> --by <username>` creates an iteration (status `ready`, or `draft` with `--status draft` when the requirement doc is still to be written). It records in the iteration's `origin` the intake item, its source channel, priority and due time, who accepted it, when and why, and who started it when; links the item `led_to` the iteration; and creates the iteration's working folder. The requester, their words, refs and links stay on the private intake item: the iteration is a shared record, so follow the `led_to` link to read them. Use `--iteration <ref>` instead to link an existing iteration; run `start` again to lead the same item to another iteration.
+  3. Hand over to the project's development skill. Each item gets its own session or worktree; they never share a branch.
 
 Intake never writes outside: no platform items, no replies to the requester, no changes to other people's work items. When one is needed, list it and ask, then follow the existing authorization.
 
@@ -99,11 +119,14 @@ Intake never writes outside: no platform items, no replies to the requester, no 
 
 | Command | Notes |
 | --- | --- |
-| `add --source --ref --title [--summary --requester --assignee --kind --repo … --priority --link … --received-at --due --by]` | deduplicated by source and ref; rules run |
-| `list [--status …] [--assignee …]` | open items (`new`, `needs_info`, `accepted`, `deferred`) by default, sorted as above; `overdue` marks a past `revisit_at` |
-| `show <item>` | the full record; `<item>` is the user's number (`IN-<date>-<seq>`), the alias, or the ID. Outputs lead with `number` when the item has one: report that, and the alias only for an item without it |
-| `decide <item> --decision accept\|defer\|decline\|duplicate\|needs_info --by <username> […]` | accept needs `--priority` (bugs also `--repro` unless recorded); defer, decline, duplicate need `--reason`; duplicate needs `--duplicate-of`; needs_info needs `--waiting-on`; `--revisit-at` goes with defer and needs_info; `--auto-start` and `--due` may be set |
-| `edit <item> --by <who> [--title --kind --repo … --due --assignee --note --source-ref --review]` | changes only those fields. `--repo` replaces the list. `--note` is appended to the summary as "Added (<local time>, <source-ref>): …". Priority, decisions and work items don't change. With `--review`, an accepted, deferred or needs_info item goes back to `new`, `auto_start` and the earlier decision fields are cleared, and `history` records the old state and "reopened after edit"; a rule may accept it again on `apply-rules`. Bot edits use `--review`, except edits the owner makes in a direct chat. Declined, duplicate and linked items can't be edited |
+| `add --source --ref --title [--summary --requester --assignee --kind --repo … --priority --link … --received-at --due --trigger --derived-from … --depends-on … --by]` | deduplicated by source and ref; rules run; validates relationship targets before writing |
+| `list [--status …] [--assignee …] [--repo …] [--ready] [--auto-start]` | open items (`new`, `needs_info`, `accepted`, `deferred`) by default (or `accepted` with `--ready`), sorted as above; `overdue` marks a past `revisit_at`; `blocked_by` lists unresolved `depends_on` targets |
+| `next [--assignee …] [--repo …]` | top ready item with `auto_start: true` (or `null`), with `mode` (`immediate` / `when_idle`) and `derived_from` refs |
+| `show <item>` | the full record plus `derived_from`, `depends_on`, `relates`, incoming `derived`/`dependents`, `blocked_by`, and (for accepted items) `ready`. `<item>` is the user's number (`IN-<date>-<seq>`), the alias, or the ID |
+| `decide <item> --decision accept\|defer\|decline\|duplicate\|needs_info --by <username> […]` | accept needs `--priority` (bugs also `--repro` unless recorded; optional `--clear-trigger`); defer, decline, duplicate need `--reason`; duplicate needs `--duplicate-of`; needs_info needs `--waiting-on`; `--revisit-at` goes with defer and needs_info; `--trigger` goes with defer; `--auto-start` and `--due` may be set |
+| `edit <item> --by <who> [--title --kind --repo … --due --assignee --trigger --clear-trigger --note --source-ref --review]` | changes only those fields. `--repo` replaces the list. `--note` is appended to the summary as "Added (<local time>, <source-ref>): …". Priority, decisions and work items don't change. With `--review`, an accepted, deferred or needs_info item goes back to `new`, `auto_start` and the earlier decision fields are cleared, and `history` records the old state and "reopened after edit"; a rule may accept it again on `apply-rules`. Bot edits use `--review`, except edits the owner makes in a direct chat. Declined, duplicate, linked and done items can't be edited |
 | `repro <item> --evidence … --by <who>` | records a bug's reproduction and re-runs the rules |
 | `start <item> --by <who> (--key <id> \| --iteration <ref>) [--title --status --external-ref …]` | see above |
+| `complete <item> --by <who> --result …` | finishes a small accepted non-bug item directly as `done` without creating an iteration |
+| `link\|unlink <item> derived_from\|depends_on\|relates <target>` | adds or removes a typed link from the intake item (rejects self-links, wrong target kinds and `depends_on` cycles) |
 | `apply-rules` | re-runs the rules over items still `new` |
