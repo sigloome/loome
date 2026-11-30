@@ -133,7 +133,9 @@ class RegistrationTests(LoomeTestCase):
                 text = out["additionalContext"]
                 self.assertIn("trash <path>", text)
                 self.assertIn("When to ask", text)
-                self.assertIn(f"({self.home}/.loome)", text)
+                # Home paths are not spent on the shared budget (session_rules.short).
+                self.assertIn("`<loome>` is `~/.loome`;", text)
+                self.assertNotIn(str(self.home), text)
                 self.assertIn("`<loome>/core/router.md`", text)
                 self.assertIn("links below are relative to `<loome>/core/`", text)
                 self.assertIn("](rules/asking-the-user.md)", text)
@@ -178,7 +180,8 @@ class RegistrationTests(LoomeTestCase):
         payload["cwd"] = str(self.outside)
         r = subprocess.run(["sh", "-c", user_cmd], input=json.dumps(payload), text=True,
                            capture_output=True, cwd=self.outside, env=self.env)
-        self.assertIn(f"`<loome>` is `~/.loome` ({self.home}/.loome)", r.stdout)
+        self.assertIn("`<loome>` is `~/.loome`; write it as `~/.loome`", r.stdout)
+        self.assertNotIn(str(self.home), json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
         before = self.snapshot(self.repo), self.snapshot(self.home)
         self.ok(self.install_repo())
         self.ok(self.install_user())

@@ -373,7 +373,7 @@ class ReposSyncTests(InitTestCase):
         self.assertLess(len(out), 10000)
         ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("draft-<username>", ctx)
-        self.assertIn(str(self.target.resolve()), ctx)
+        self.assertIn("~/code/project-repo/.loome/config/rules.md", ctx)  # home paths as ~/
         # The business repo's tracked files are untouched; the project's connector is rendered
         # clone-locally (git-excluded); the delivery config resolves to the project.
         self.assertEqual(sh(biz, "git", "status", "--porcelain", env=self.env).stdout, "")
