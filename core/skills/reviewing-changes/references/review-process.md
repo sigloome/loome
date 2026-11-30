@@ -1,6 +1,6 @@
 # Dimension-by-dimension review process
 
-Updated: 2026-10-21. Applies to code review and pre-commit self-check. **Before committing, every relevant review document must have been reviewed once by an independent review Agent, and the must-fix items must be cleared to zero before the change is committed or merged.** Review standards are split into several review documents by evidence source; each review Agent reads only one, which limits the number of rules a single Agent must follow at once; candidate issues are then verified independently one by one to reduce false positives.
+Updated: 2026-11-30. Applies to code review and pre-commit self-check. **Before committing, every relevant review document must have been reviewed once by an independent review Agent, and the must-fix items must be cleared to zero before the change is committed or merged.** Review standards are split into several review documents by evidence source; each review Agent reads only one, which limits the number of rules a single Agent must follow at once; candidate issues are then verified independently one by one to reduce false positives.
 
 ## Sources
 
@@ -43,8 +43,8 @@ By default, review only **what the current branch adds relative to the target br
    - The review scope (repository, the command to get the diff), and the paths of the basis files needed to confirm.
 
    Do not give it other candidate issues, other review documents or the main Agent's conversation. The verification Agent confirms that the issue really exists, the clause really applies, it lies within this change, and the fix suggestion is feasible; issues that cannot be confirmed are deleted, or marked pending verification with the missing evidence stated.
-5. **Summarize**: the main Agent de-duplicates, merges issues at the same location, unifies levels, and outputs per the conclusion format in [General standards](standards.md#review-conclusion); code issues, delivery to-dos and out-of-scope findings are listed separately.
-6. **Re-check**: after fixes, the Agent corresponding to the review document that raised the issue re-checks the relevant items.
+5. **Summarize**: the main Agent de-duplicates, merges issues at the same location, unifies levels, and outputs per the conclusion format in [General standards](standards.md#review-conclusion); code issues, delivery to-dos and out-of-scope findings are listed separately. Beside the Markdown conclusion, write the structured findings JSONL file (`<review>.findings.jsonl` or `findings.jsonl`, rubric RF-1 to RF-4 in [General standards](standards.md#structured-findings-jsonl)) with one line per confirmed finding (`id`, `location`, `level`, `fixed_here`, `reusable`).
+6. **Re-check**: after fixes, the Agent corresponding to the review document that raised the issue re-checks the relevant items and updates `fixed_here` (and `reason` / `waived_by` for unfixed findings with a stated rationale or waiver decision) in the structured findings file.
 
 ### Pass conditions
 

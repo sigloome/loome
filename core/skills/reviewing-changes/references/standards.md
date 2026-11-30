@@ -1,6 +1,6 @@
 # Review standards
 
-Updated: 2026-10-22. Applies to code review and development self-check. This document gathers source standards and supplementary rules; the specialized requirements of the business repository must still be checked together.
+Updated: 2026-11-30. Applies to code review and development self-check. This document gathers source standards and supplementary rules; the specialized requirements of the business repository must still be checked together.
 
 ## Sources and completeness
 
@@ -12,6 +12,7 @@ Updated: 2026-10-22. Applies to code review and development self-check. This doc
 | MR review and source-check requirements confirmed by the user on 2026-10-14 | Included: requirement conformance re-check, sensitive data in responses and permission consistency; async feedback and empty-result interaction are in [UI review](ui.md). User supplements, not part of the team doc's original text |
 | Requirement added by the user on 2026-10-22 | For requirements linked to the task platform, the commit message includes the source-commit keyword ([DV-8](dimensions/verification.md#requirement-conformance-and-delivery)) |
 | Requirements confirmed by the user during manual acceptance on 2026-10-21 | Included in the [UI review](ui.md) sections "Display format of the same field" and "Page data sources"; local supplements with no corresponding public standard |
+| Automatic feedback chain design §5.3 (2026-11-30) | Included: structured findings JSONL beside review Markdown (`RF-1`–`RF-4`) |
 
 Frontend changes must also be checked against the [frontend review standard](frontend/index.md). When the source content is updated later, keep all substantive standards, applicable conditions and examples, and record the date of the check. The original examples contain Chinese comments; the local examples have been translated to English per the user's added requirement; other potential rule conflicts must be listed explicitly and confirmed, and not silently dropped or reworded.
 
@@ -81,3 +82,27 @@ The following come from the general development and cross-repository collaborati
 A conclusion should list the review scope, the check basis, the issues found and the verification limits. Missing source text, key evidence or unresolved issues must be kept explicitly, and "Review passed" must not stand in for checks not yet completed.
 
 The conclusion for a specific requirement is written into its requirement record and linked to the commit or MR; a change to the general standards updates this document, noting the source and date.
+
+### Structured findings JSONL
+
+Beside every review Markdown file (`<name>.md`), write `<name>.findings.jsonl` (or `findings.jsonl` in a single-review directory) with one JSON object per line for each confirmed finding:
+
+```json
+{"id": "CR-1", "location": "src/service.py:42", "level": "must-fix", "fixed_here": true, "reusable": false, "summary": "missing null guard on response"}
+```
+
+- `id`: rubric clause ID (e.g. `CR-1`, `TS-4`, `DV-11`) or project check alias (`CK-<8 hex>`).
+- `location`: `file:line` (or relative file path when whole-file).
+- `level`: `must-fix`, `suggestion`, or `pending-verification`.
+- `fixed_here`: `true` if fixed in this change before commit/merge, else `false`.
+- `reusable`: `true` when the finding represents a recurring rule or failure mode that should become a project check; `false` for one-off issues.
+- Optional fields: `summary` (redacted, at most 200 characters), `repo`, `at` (ISO timestamp), `waived_by` (decision alias), `reason`.
+
+When: `R` review.
+
+| ID | Check: passes when | When | Level |
+|---|---|---|---|
+| RF-1 | A valid JSONL findings file (`<name>.findings.jsonl` or `findings.jsonl`) sits beside the review Markdown; a zero-finding review writes an empty file | R | Must-fix |
+| RF-2 | Every confirmed finding in the Markdown has a matching JSON line with `id`, `location`, `level`, `fixed_here` (boolean) and `reusable` (boolean) | R | Must-fix |
+| RF-3 | `fixed_here` is updated after re-check (`true` when fixed, `false` when open or declined); unfixed findings with a stated rationale or waiver decision also record `reason` (and `waived_by` when waived) | R | Must-fix |
+| RF-4 | Finding lines contain no secrets, tokens, emails, phone numbers, home-directory paths, or raw transcript text | R | Must-fix |
