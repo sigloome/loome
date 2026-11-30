@@ -2,6 +2,17 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (decisions for loome are recorded in loome; a loop that collects decisions)
+
+Said in the same message as "config repos at init" (install-and-scope.md), after the day's answers on permissions, secrets, record sync, drift and other environments; "these" means those answers.
+
+- **These are decisions for loome and are recorded in loome's decision record** (done the same day: the 2026-11-30 sections in permissions-and-prompts.md, config-layers-and-restore.md, data-store.md and install-and-scope.md).
+- **A loop that reviews the user's inputs and collects decisions.** 〔Agent's reading: recorded as a direction, survey pending; another session is surveying it, together with how decisions split into product decisions (kept with the project) and technical decisions (kept with loome). Neither is designed or built here.〕
+
+### 用户原话
+
+> note that these are decisions for loome, it should be recorded. also there should a loop review user inputs and collect decisions.
+
 ## 2026-11-28 (loome's own pre-merge check: decided by the agent)
 
 This puts the user's direction "loome's own development follows the development workflow, and testing is part of it" (2026-11-28, bench preflight section below) into practice. The main session asked for it. It conflicts with nothing the user said, and the user can overturn it.

@@ -2,6 +2,36 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (bots, cloud runs and colleagues restore from the same repos)
+
+The agent had said: "Bots, cloud runs and colleagues aren't covered by this flow yet." The user replied (verbatim below).
+
+- **The `bot`, `cloud` and `colleague` environments are set up by the same flow as the owner's machine,** from the same repos (loome, the project repo, an env repo), each with its own environment profile, which may only tighten. 〔Agent's reading: at least a cloud setup script entry, the bot's worktree preparation, and a colleague who clones the project repo with their own env repo. Parts that depend on where something is deployed (the bot's host) are listed for the user, not guessed.〕
+
+### 用户原话
+
+> they should be covered
+
+## 2026-11-30 (host settings drift: captured automatically and by hand)
+
+The agent had said: "Settings changes don't flow back: if you add a permission directly in ~/.claude/settings.json, nothing puts it into the env repo until you re-run migrate user. Nothing warns you that the two have drifted apart." The user replied (verbatim below).
+
+- **Host-setting changes reach the env repo both ways.** 〔Agent's reading: both, an automatic capture plus a manual command; doctor warns while the host settings and the env repo differ.〕 The automatic part runs with the workspace's own commits and pushes ("config repos at init", install-and-scope.md).
+
+### 用户原话
+
+> can it be update automatically or manually
+
+## 2026-11-30 (secret values: interactive and non-interactive, checked by doctor)
+
+The agent had said: "init writes the secret names, and you fill in the values on each machine". The user replied (verbatim below).
+
+- **Filling in secret values has an interactive and a non-interactive way, and doctor detects missing ones.** 〔Agent's reading: interactive is a hidden prompt per name; non-interactive reads an environment variable, stdin, or a password-manager command the user configures. doctor names missing or empty secrets, never values. The agent never types, prints or copies a value.〕 This refines "Downloads are opt-in … the user only types values" in "loome init: one bootstrap" (install-and-scope.md): the names are still added for the user, and now there is a command to set each value.
+
+### 用户原话
+
+> I think there should be interactive and non-interactive way to let user do these, and doctor command will detect it
+
 ## 2026-11-28 (config migration: decided by the agent)
 
 The skill-system session asked for the config half of the workspace→loome migration (v1; the data half is `loome data import`). The A/B arm B builder runs this command, so its project config comes from loome's migration rather than hand-written files. The user can overturn any of it.

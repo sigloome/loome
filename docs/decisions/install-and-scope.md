@@ -2,6 +2,20 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (config repos at init: pick or create, diffs and conflicts, sync with the workspace's commits)
+
+The user added this after the five answers on the same day (permissions in the env repo, secrets, record sync, drift, and "they should be covered" for bots, cloud and colleagues), with no new question from the agent in between; "these" in the second line means those decisions.
+
+- **At init the user sets or creates the repos that store the configs** (the env repo and the project repo), and can replace or add their config in repos that already exist. 〔Agent's reading: by path or git URL; prompts when a terminal is attached, flags for runs without one.〕
+- **Replacing or adding needs a way to detect and handle diffs and conflicts.** 〔Agent's reading: show the diff; for each conflict the user keeps theirs (this machine), takes the repo's, or merges; nothing is overwritten silently; `--yes`/`--strategy` decide for runs without a terminal.〕 This supersedes "`migrate user` runs only when the env repo is created" in "loome init: one bootstrap" below.
+- **Config repos are committed and pushed when the workspace commits and pushes.** 〔Agent's reading: the project repo's own commit and push run the sync (records export, host settings capture, the env repo's commit and push); pushing goes only to remotes the user set; on by default, with a setting to turn it off.〕
+- The second line ("these are decisions for loome", a loop that reviews user inputs) is recorded in principles-and-process.md, "2026-11-30 (decisions for loome are recorded in loome; a loop that collects decisions)".
+
+### 用户原话
+
+> when initializing, user can set or create repo to store the configs, and user can replace or add its config to existed repos, it requires a way to detect and handle diffs and conflicts. and it'd better to commit and push when the workspace is doing commit and push actions
+> note that these are decisions for loome, it should be recorded. also there should a loop review user inputs and collect decisions.
+
 ## 2026-11-30 (workspace setup: the user's answers)
 
 After the hands-off workspace-init trials, the agent asked: "Accept my recommendations for the six setup decisions?" The six recommendations:
@@ -28,9 +42,9 @@ Background: a hands-off trial (a fresh headless agent in a fake home, asked to "
 - **Commit before restore**, because restore hides an uncommitted `.loome/config/` from git.
 - **Records are imported from the old workspace as root**, so its ignored `local/intake/` and `local/requirements/` count; the project slug is its `project_id`.
 - **`init` is also the fresh-environment bootstrap** asked for in "bench preflight, fresh-environment bootstrap, and testing loome itself" (benchmark-and-eval.md): one entry chains install, the person layer, the project repo (`--from`, `--clone` or new), records, business repos, restore, secrets by name and doctor, and ends with PASS / NEEDS YOU lines. The skill `setting-up-loome` is the agent's how-to.
-- **First machine:** with no `--person` and none recorded, init creates a local env repo `~/code/loome-env` (first written as `<parent of the project repo>/loome-env`; the user fixed the path in "2026-11-30 (workspace setup: the user's answers)") filled by `migrate user`, commits it and pushes nothing; the summary gives the commands to add a private remote. `migrate user` runs only when the env repo is created, so an empty new machine never overwrites a real env repo.
-- **Downloads are opt-in:** business repos are cloned only with `--clone-repos`; otherwise init prints the clone commands. Secret names are added commented out to `~/.loome/secrets.env` (0600), so the user only types values; init never reads or copies a value.
-- Not done here: the store stays per machine (a recovered machine gets records by `data merge` of an export).
+- **First machine:** with no `--person` and none recorded, init creates a local env repo `~/code/loome-env` (first written as `<parent of the project repo>/loome-env`; the user fixed the path in "2026-11-30 (workspace setup: the user's answers)") filled by `migrate user`, commits it and pushes nothing; the summary gives the commands to add a private remote. `migrate user` runs only when the env repo is created, so an empty new machine never overwrites a real env repo. 〔Superseded in part by "2026-11-30 (config repos at init …)" above: an existing env repo now gets this machine's settings too, through a diff with per-conflict choices, never overwritten silently.〕
+- **Downloads are opt-in:** business repos are cloned only with `--clone-repos`; otherwise init prints the clone commands. Secret names are added commented out to `~/.loome/secrets.env` (0600), so the user only types values; init never reads or copies a value. 〔Refined by "2026-11-30 (secret values: interactive and non-interactive, checked by doctor)" in config-layers-and-restore.md.〕
+- Not done here: the store stays per machine (a recovered machine gets records by `data merge` of an export). 〔Superseded by "2026-11-30 (records synced into the env repo and the project repo)" in data-store.md.〕
 
 ## 2026-11-27 (reproducibility and AGENTS.md injection)
 
@@ -44,7 +58,7 @@ Background: a hands-off trial (a fresh headless agent in a fake home, asked to "
 - **Goal: the harness environment can be synced between environments.** The user's own side effects and each project's side effects can be saved and then reproduced automatically in other environments: the bot, cloud environments, colleagues' computers. The mechanism is to be surveyed.
   - The survey suggests `loome env export` / `loome env apply`, with a user environment manifest (loome version, an allow-list of user config, user skills, secrets recorded only by name and source). Survey in the workspace's `local/research/harness-agnostic-core/E-env-sync.md`.
   - The environment manifest sits in the test directory for now. The export is first compared with the current workspace's actual environment; whether it goes into a separate private repo is decided after that comparison.
-  - Personal records (runs, tasks and steps under `local/`) are not synced for now.
+  - Personal records (runs, tasks and steps under `local/`) are not synced for now. 〔Superseded by "2026-11-30 (records synced into the env repo and the project repo)" in data-store.md.〕
   - Whether the bot loads the user skills in the environment manifest (which widens what the bot trusts) is discussed in a separate session.
   - Known conflict: the bot runs with `--setting-sources ""` and a read-only plugin built per run, and cloud environments start from a fresh clone each time, so a user-level install reaches neither; a plugin or a setup script has to take it over.
 - **Two install scopes: by default at user level (`~/.loome/`), effective for every repo; optionally into a working directory's `.loome/`, to pin a version or commit it.** This replaces the 2026-11-25 "copy into the target repo and commit" as the only way, and also the 2026-11-26 "don't create `~/.loome` for now".

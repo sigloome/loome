@@ -6,6 +6,13 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [decisions for loome are recorded in loome; a loop that collects decisions](decisions/principles-and-process.md#2026-11-30-decisions-for-loome-are-recorded-in-loome-a-loop-that-collects-decisions)
+- 2026-11-30 [config repos at init: pick or create, diffs and conflicts, sync with the workspace's commits](decisions/install-and-scope.md#2026-11-30-config-repos-at-init-pick-or-create-diffs-and-conflicts-sync-with-the-workspaces-commits)
+- 2026-11-30 [bots, cloud runs and colleagues restore from the same repos](decisions/config-layers-and-restore.md#2026-11-30-bots-cloud-runs-and-colleagues-restore-from-the-same-repos)
+- 2026-11-30 [host settings drift: captured automatically and by hand](decisions/config-layers-and-restore.md#2026-11-30-host-settings-drift-captured-automatically-and-by-hand)
+- 2026-11-30 [records synced into the env repo and the project repo](decisions/data-store.md#2026-11-30-records-synced-into-the-env-repo-and-the-project-repo)
+- 2026-11-30 [secret values: interactive and non-interactive, checked by doctor](decisions/config-layers-and-restore.md#2026-11-30-secret-values-interactive-and-non-interactive-checked-by-doctor)
+- 2026-11-30 [user-specific permissions and settings live in the env repo](decisions/permissions-and-prompts.md#2026-11-30-user-specific-permissions-and-settings-live-in-the-env-repo)
 - 2026-11-30 [repos sync follow-ups: the user's answers](decisions/rules-skills-and-hooks.md#2026-11-30-repos-sync-follow-ups-the-users-answers)
 - 2026-11-30 [project rules in business repo sessions: decided by the agent](decisions/rules-skills-and-hooks.md#2026-11-30-project-rules-in-business-repo-sessions-decided-by-the-agent)
 - 2026-11-30 [workspace setup: the user's answers](decisions/install-and-scope.md#2026-11-30-workspace-setup-the-users-answers)

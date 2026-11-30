@@ -2,6 +2,21 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (user-specific permissions and settings live in the env repo)
+
+The agent had shown, after a workspace-init trial with the user's real Claude settings, that 52 of the user's 54 Claude allow rules were held in loome's `core/permissions.json` and `local` profile, and only 2 were written to the env repo (`migrate user` wrote the user's rules "minus what loome's own policy and the `local` profile already cover"). The user replied (verbatim below).
+
+- **All user-specific permissions are stored in the user's own config repo (the env repo), next to the project ("business config") repo and the loome repo.**
+- 〔Agent's reading:
+  - There are three kinds of repo: loome, the project repo (the user's "business config repo": team rules, project docs, `.loome/config/`), and the user's env repo (the person layer). The business repos themselves stay untouched.
+  - loome keeps only generic policy: its own commands, the safety asks and denies, and the project edit allow (2026-11-30, "project file edits without a prompt in the local environment"). The non-destructive local commands in `core/permissions.json` (git's read and local commands, `jq`, `ps`, `lsof` and the like) and the adapters' read-only tools count as generic policy and stay; the user may still move them out.
+  - `migrate user` writes all of the user's own rules into the env repo's `environments/local.json`, including those loome's policy also has, and the same goes for the user's own hooks and settings (for example the sandbox keys).
+  - The broad rules of the `local` profile (interpreters, package managers, `curl`, `scp`, linters and test runners) leave loome: they were the owner's, so they come back through the owner's env repo. This supersedes the "`local` environment profile: broad rules" bullet of "permission parity with the workspace" below.〕
+
+### 用户原话
+
+> I want to make sure all user-specific permissions have been stored in a user config repo, and there are businesses config repo and the loome repo right?
+
 ## 2026-11-30 (project file edits without a prompt in the local environment)
 
 The A/B run on e80e175 (workspace `local/research/harness-skills-framework/ab-final-20261130-e80e175.md`) tied on interruptions, +0.01 per task. The loome arm got about 0.57 more Edit/Write prompts per trial, because it writes files with the file tools, and the bench runs both arms in permission mode `default`. The skill-system session asked the user whether to keep the criterion "fewer interruptions than the workspace" and add a project edit allow, or accept a tie for v1.
@@ -100,8 +115,8 @@ The skill-system session asked for this after the A/B screen: arm B prompted 206
   - loome lives in `~/.loome`, outside every project, so Claude asked before reading loome's own skills and docs. In the workspace those sit inside the project.
 - **A host-neutral permission policy, rendered by each adapter (`permissions-host`).** Commands are word prefixes, and tools are `[server, tool]`. Claude gets `Bash(<words>:*)` and `mcp__<server>__<tool>` rules in `settings.json`; Codex gets `prefix_rule`s in `rules/loome.rules`. Claude's user install also adds the install root to `additionalDirectories`.
 - **Where each workspace rule went** (rules taken from the workspace's `.claude/settings.json` and the owner's user `settings.json` on 2026-11-28; the coverage list is `dev/tests/fixtures/workspace-allow-20261128.json`):
-  - **`core/permissions.json`:** local, non-destructive commands. These are git's local and read commands, the linters and type checkers, `jq`, `ps` and `lsof`, `python3 -m unittest`, and `loome doctor`. They name commands, not agent hosts, so they fit in core.
-  - **The `local` environment profile:** broad rules, meaning any interpreter, package manager, `curl` or `scp`. A recorded decision says only an environment profile may loosen the security posture, and allowing `python3 *` is close to bypassing prompts. The `cloud`, `bot` and `colleague` profiles don't get them. Restore records the profile's rules; the user install renders them and removes them when the environment changes.
+  - **`core/permissions.json`:** 〔Partly revised by "2026-11-30 (user-specific permissions and settings live in the env repo)": these stay as generic policy, except `python3 -m unittest` and the linters, which had already moved to `local` and now go to the env repo.〕 local, non-destructive commands. These are git's local and read commands, the linters and type checkers, `jq`, `ps` and `lsof`, `python3 -m unittest`, and `loome doctor`. They name commands, not agent hosts, so they fit in core.
+  - **The `local` environment profile:** 〔Superseded by "2026-11-30 (user-specific permissions and settings live in the env repo)" above: these rules are the owner's and now come from the env repo.〕 broad rules, meaning any interpreter, package manager, `curl` or `scp`. A recorded decision says only an environment profile may loosen the security posture, and allowing `python3 *` is close to bypassing prompts. The `cloud`, `bot` and `colleague` profiles don't get them. Restore records the profile's rules; the user install renders them and removes them when the environment changes.
   - **Adapters:** read-only tools of the Claude desktop app's built-in servers go in `adapters/claude-code/permissions.json`, and the read-only `dws chat` commands in `adapters/dingtalk/permissions.json`.
   - **The project layer:** read tools of a project's own connectors (GitLab, TAPD, Figma, a device server) go in the project's `.loome/config/permissions.json`, rendered by a repo install. loome holds no project data.
   - **Left out:**
@@ -114,7 +129,7 @@ The skill-system session asked for this after the A/B screen: arm B prompted 206
   - `git -C <path> <cmd>` is not covered, because prefix rules can't skip the path.
 - **After the independent review:**
   - **Ownership.** loome now owns its rules through a record of what it wrote (`permission-rules.json` next to the install ledger, so a repo install commits it and other clones can clean up), not by matching text. If the record is missing from an existing install, rules matching the current policy are taken back as loome's. Matching by text would have deleted a user's identical rule. It also left orphans behind when a policy shrank or a person's environment override changed. The doctor rule an older loome wrote is taken over as `legacy_values`.
-  - **Code-running tools move to `local`.** Linters and test runners (`eslint`, `prettier`, `vitest`, `python3 -m unittest`, `npx tsc`) execute project code, so they moved to the `local` profile.
+  - **Code-running tools move to `local`.** 〔Superseded by "2026-11-30 (user-specific permissions and settings live in the env repo)": they leave the profile for the owner's env repo.〕 Linters and test runners (`eslint`, `prettier`, `vitest`, `python3 -m unittest`, `npx tsc`) execute project code, so they moved to the `local` profile.
   - **More commands ask.** The git commands that discard changes or branches now ask: `checkout --`/`.`/`-f`, `switch -f`/`--discard-changes`, `branch -D` and `worktree remove`.
   - **Codex renders only loome's launcher as allow.** A Codex allow runs the command outside the sandbox, and inside the sandbox Codex doesn't ask anyway, so Codex now renders only loome's launcher commands as allow.
   - **`secrets.env` stays denied.** Claude's user install now also denies reading `secrets.env`, because `additionalDirectories` would otherwise expose it.

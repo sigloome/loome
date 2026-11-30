@@ -2,6 +2,20 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (records synced into the env repo and the project repo)
+
+The agent had said the record store isn't synced: "deliberately: in your words, 'store information data locally in the first version'. Record sync is on your deferred list". The user replied (verbatim below).
+
+- **The store stays local (no remote database), and its records are synced through git.** Records are split into user data and project data, and each part is synced into a different repo, so a new machine can reproduce the environment. 〔Agent's reading: user data goes into the user's env repo, project data into its project repo, as a deterministic, diff-friendly export merged by the existing `loome data merge` and git merge driver; a new machine's init imports both, and doctor flags records not yet synced.〕
+- **Supersedes** "Personal records (runs, tasks and steps under `local/`) are not synced for now" (install-and-scope.md, 2026-11-27, "reproducibility and AGENTS.md injection") and "Not done here: the store stays per machine" (install-and-scope.md, 2026-11-30, "loome init: one bootstrap").
+- 〔Agent's reading: this answers the open question of where the store goes with a repo-level install (workspace `local/research/loome-conformance/decided-unfinished.md`, P5(a)). The SQLite file stays in the state root of the install in use (its `local/`, never committed); what is recovered is the export in the project repo and the env repo, so the store's location on a machine no longer matters for reproducing it.〕
+- 〔Agent's reading of the tension with "I prefer to keep them together instead of just splitting them into a standalone Git" ("data model answers: CLI-first, one shared store", below): that answer rejected one standalone data repo per project. This design adds no repo: project data travels with the project repo the team already has, and user data with the env repo the person layer already has. All projects' records still live together in one local store; only the export is split. That section is marked as partly revised.〕
+
+### 用户原话
+
+> yes, store locally instead of remote db, but I want to sync the database, split the user data and project data, they should be synced into different repo.
+> without these, we cannot reproduce the env in a new machine
+
 ## 2026-11-28 (first-version data store: decided by the agent)
 
 Decided by the agent after the user's "[No preference]" answers, following the user's own words in "store for the first version: local SQLite". The main session's earlier shared-store proposals (store-issued D-numbers, intake in a shared store, Supabase hosting, building a shared HTTPS service first) were never recorded as decided and are dropped.
@@ -127,7 +141,7 @@ The user's answers to the four questions in the data-model survey (workspace `lo
 
 - **Agents use a CLI, not the storage.** Agents are expected to query and write project data through loome CLI commands; how records are stored underneath doesn't matter to them.
 - **The storage type is to be surveyed, not assumed.** The user worries that one file per decision, plus the link indexes it needs, costs too much extra storage. So the survey's "one file per decision with generated indexes" proposal is not adopted for now; the storage type is surveyed first.
-- **One store shared by all projects.** Much of the data is shared by several projects, so the user prefers keeping all projects' data together where possible, for example mixed in one online database, rather than split into standalone per-project git repos. The user doesn't consider the survey's recommendation ("one private git data repo per project", with the one-file-per-decision format) the best way, so it is not adopted. It partly revises "where project data lives" below: data still goes into a project's own repo where possible, but data that can't, including data shared across projects, goes into one common store, not per-project stores.
+- **One store shared by all projects.** 〔Partly revised by "2026-11-30 (records synced into the env repo and the project repo)": the one local store stays, and its export is split into the project repo and the env repo, with no standalone data repo.〕 Much of the data is shared by several projects, so the user prefers keeping all projects' data together where possible, for example mixed in one online database, rather than split into standalone per-project git repos. The user doesn't consider the survey's recommendation ("one private git data repo per project", with the one-file-per-decision format) the best way, so it is not adopted. It partly revises "where project data lives" below: data still goes into a project's own repo where possible, but data that can't, including data shared across projects, goes into one common store, not per-project stores.
 - **Intake stays a separate record from iterations and tasks.** An intake item can lead to one or more iterations, an iteration can split into several tasks, and tasks can be appended to an iteration later. The relationships still need to be worked out to fit these requirements. 〔Refines "project data model" below: the records stay separate, and an accepted intake item leads to its iterations rather than becoming one.〕
 - **ID scheme is deferred** until the storage type is chosen. 〔The survey's proposals, ULID with an 8-character alias, are not decided.〕
 
