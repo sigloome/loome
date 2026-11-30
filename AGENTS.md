@@ -7,6 +7,7 @@ These rules are for changing loome. To use it (install it, set up or recover a l
 - Keep no project data, credentials, tokens, cookies or real user data in the repository.
 - The core concept layer names no specific tool; tool-specific content lives only in the matching adapter.
 - Before adding a directory, type or component, run a classification check: can an existing category hold it, and does its name duplicate an existing category.
+- Write skills and prompts as rubrics: checks with an ID, what passes, when it applies and its level, rather than open-ended prose or fixed counts (decisions.md, "2026-11-30 (shared engineering core: the user's answers)").
 - Write code comments in English. Write docs and skills in English by default; existing Chinese docs need no dedicated translation, and are converted when they are next edited.
 - Where the design is not settled, discuss it in the matching topic file under `docs/decisions/` and record the conclusion before creating directories or writing code.
 - When the user makes or changes a decision, write it on the spot into the matching topic file under `docs/decisions/` (with its line in the index, `docs/decisions.md`) and record the user's reply verbatim under that section's "用户原话" (user's own words); when a written-up decision disagrees with the user's own words, the user's words win, and the decision and the affected docs and skills are corrected.

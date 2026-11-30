@@ -6,6 +6,8 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [shared engineering core: the user's answers](decisions/delivery-workflow.md#2026-11-30-shared-engineering-core-the-users-answers)
+- 2026-11-30 [automatic feedback chain: the user's answers](decisions/delivery-workflow.md#2026-11-30-automatic-feedback-chain-the-users-answers)
 - 2026-11-30 [switch to loome now, and build the rest with it](decisions/principles-and-process.md#2026-11-30-switch-to-loome-now-and-build-the-rest-with-it)
 - 2026-11-30 [decision labels and the capture loop](decisions/principles-and-process.md#2026-11-30-decision-labels-and-the-capture-loop)
 - 2026-11-30 [config sync: decided by the agent](decisions/config-layers-and-restore.md#2026-11-30-config-sync-decided-by-the-agent)

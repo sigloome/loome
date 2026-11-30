@@ -2,6 +2,10 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (the bench is a runner of the shared engineering core)
+
+Recorded in full in [delivery-workflow.md](delivery-workflow.md#2026-11-30-shared-engineering-core-the-users-answers), "2026-11-30 (shared engineering core: the user's answers)". For the bench: it becomes the bench runner of the shared verification loop and stays dev-only in `dev/bench/` (Q5); its cases are chosen by the test-selection rubric, not by a random sample (Q3); a task split across K in the baseline arm is flaky and never counts as red or green evidence (Q4).
+
 ## 2026-11-28 (install source ignores dev-only commits: decided by the agent)
 
 Lifted from the bench branch (`feat/ab-bench`, eca9e16) at the skill-system session's request.

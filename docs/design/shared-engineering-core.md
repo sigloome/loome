@@ -1,6 +1,6 @@
 # Shared engineering core: one verification loop for business code and the harness
 
-**Status: proposal, awaiting the user's decision.** This is an architecture-level change (it touches the delivery workflow, the bench and loome's own release rule), so nothing here is built until the user answers the questions in §6 and the answers are recorded in `docs/decisions/` (see AGENTS.md). Drafted 2026-11-30. Docs only; no code, config or record changes.
+**Status: decided 2026-11-30, not built yet.** The user answered Q1–Q5 in §6; the answers are recorded in decisions.md, "2026-11-30 (shared engineering core: the user's answers)". Q3 changed the selection: no random sample; tests and selection follow the [test-selection rubric](test-selection-rubric.md) (§4.4). Building follows the migration steps in §5, each its own work item. Drafted 2026-11-30.
 
 **Basis.** The user, 2026-11-30, as relayed by the session that asked for this proposal: business code and the harness share basic engineering concepts (for example a bug repro becomes a regression test; a small tweak runs only the tests it affects, not everything). Manage the common ones together, let the differences stand alone, and find a way to do it in loome. Also: an optional human-in-the-loop gate before a fix is released. The user's exact words are to be quoted under "用户原话" when the decision is recorded; this file does not have them verbatim.
 
@@ -25,7 +25,7 @@ The proposal: one **shared core** that owns the vocabulary, the loop, the select
 | 2 | **Repro evidence** | `intake repro` (script or failing test + environment); then a red run `test run --item <bug> --expect fail` (TD-4) | The original session's transcript becomes `gold/bad`, which the grader must reject; the new task must fail on the current loome before the fix (§12.1 steps 2 and 4) | One concept, "red evidence": a recorded run that fails on the case, for the right reason, before the fix. The harness side has no recorded red run today, only the grader self-check |
 | 3 | **Regression case kept after the fix** | The repro test stays in the suite, `red_then_green: true` (TD-5); the test carries the bug's alias | §12.1 step 7: the task joins the regression set; §7.3: tasks agreeing for 3 rounds move to the regression set (monthly) | Same idea, two meanings of "regression set": business = "stays in the suite", bench = "a cheaper, less frequent pool". The core should name both: **kept** (always eligible for selection) and **retired to the regression pool** (run on a schedule) |
 | 4 | **Candidate fixes compared by a small benchmark** | bug-workflow step 4 and the `fix_decision` evidence: two or more candidates, each with its benchmark result, or `skip_reason` | A/B of two harness variants on selected tasks (eval-loop §6, §7.2); the loome-vs-workspace A/B is the large instance | Same evidence shape works for both. The harness "result" is a paired difference with a CI instead of pass/fail counts |
-| 5 | **Test selection** by what a change touches + random sample + full run before release | `test select --diff`: changed test files, `map` rules, item `scopes`, `full_triggers`, `unmapped`; full suite by `full_suite` policy (`on_merge` default). **No random sample** | §12.3: tasks whose `exercises` (`rules/…`, `skills/…`, `hooks/…`, `cmd:…`) meet the changed files, plus 2–3 random tasks, plus stage 0; full 24+ tasks × K=5 only before a replace/promote decision. §7.3: tasks that disagreed last round always run | One selection rule with four inputs: coverage (`map`, `scopes`, `exercises`), triggers that force a full run, a seeded random sample, and "last run disagreed / failed" cases. Each side configures the numbers |
+| 5 | **Test selection** by what a change touches + random sample + full run before release | `test select --diff`: changed test files, `map` rules, item `scopes`, `full_triggers`, `unmapped`; full suite by `full_suite` policy (`on_merge` default). **No random sample** | §12.3: tasks whose `exercises` (`rules/…`, `skills/…`, `hooks/…`, `cmd:…`) meet the changed files, plus 2–3 random tasks, plus stage 0; full 24+ tasks × K=5 only before a replace/promote decision. §7.3: tasks that disagreed last round always run | One selection rule with four inputs: coverage (`map`, `scopes`, `exercises`), triggers that force a full run, a seeded random sample, and "last run disagreed / failed" cases. Each side configures the numbers. 〔Q3 replaced the sample with the smoke set and risk cases of the rubric, §4.4.〕 |
 | 6 | **Staged verification** | item run → diff run → full on merge → release verification on the test environment ([tests.md](../../core/delivery-workflow/docs/tests.md), "Where it is checked") | stage 0 probe → smoke/screen K=1–3 → validate → held out → promote (eval-loop §7.2; SPEC "Budget": calibration, screen, full, Codex held out) | One skeleton: an ordered list of stages, each a selection + a pass condition, cheapest first, stop at the first failing stage |
 | 7 | **Release gate with optional human review** | Phase gates in [stages.md](../../core/delivery-workflow/docs/stages.md); `human_acceptance` before `accepted`; `delivery.policies.human_acceptance_before_merge`. loome's own main: `dev/check.sh` PASS + independent agent review, no human | §12.2 proposal: `review_gate = "required" \| "auto"` per item, project default, can be switched off; required for session-derived tasks and rule/skill/hook fixes | One gate rule, `review_gate`, configured once and read by both sides (§4.5). Today the business switch and the proposed harness switch are two different keys for the same idea |
 | 8 | **Flake handling** | **None.** A failing run is `failed`; no rerun, no quarantine | Native: K repeats; "unstable tasks" (A split across K) listed apart (SPEC "Report" 5); tasks whose reference solution is unstable are not admitted (§7.1) | A shared definition of flaky (same case, same versions, both outcomes) and a shared quarantine list. The business side gains a rerun-once rule; neither side may use a flaky pass as red or green evidence |
@@ -90,7 +90,7 @@ flowchart TD
     C -- yes --> B[Compare candidates on the selected cases: fix_decision]
     C -- no --> F[Fix, skip_reason recorded]
     B --> F
-    F --> S[Select: covers ∩ change, full triggers, last failures, seeded sample]
+    F --> S[Select by rubric SEL: covers ∩ change, full triggers, last failures, smoke set, risk cases]
     S --> V[Staged verification, cheapest stage first]
     V --> G{review_gate}
     G -- auto --> M[Mechanical gate checks pass]
@@ -115,16 +115,18 @@ The core decides **what** to run, **in which order**, **what counts as passed** 
 
 ### 4.4 Selection (core, pure function)
 
+Selection follows part B of the [test-selection rubric](test-selection-rubric.md) (SEL-1 to SEL-12); which tests a change must add follows its part A (TA-1 to TA-12). There is **no random sample** (Q3): the guard against missed selection is the smoke set, the risk cases, full runs by policy and the escape count, as in public test impact analysis.
+
 One pure helper (beside the existing ones in `pure.py`), called by both runners:
 
-1. Inputs: changed paths since the base; the cases with their `covers`; `full_triggers`; `ignore`; the cases that failed or disagreed in the last run of the same stage; quarantine; `sample`; a seed.
-2. A changed path matching `full_triggers` selects the full set.
-3. Otherwise select: cases whose `covers` meet a changed path, changed cases themselves, and last-run failures/disagreements.
-4. Add `sample` cases drawn at random from the rest, seeded by the subject commit (so a rerun of the same commit draws the same sample, and the draw is recorded).
-5. Report `unmapped` changed paths, as today. Quarantined cases are never selected and are always listed.
-6. An empty selection is an error, as today.
+1. Inputs: changed paths since the base; the cases with their `covers` and tags (`smoke`, `risk:<tag>`); the repo's `risk` path tags; `full_triggers` (and the bench's `global_surfaces`); `ignore`; the cases that failed, disagreed or were flaky in the last run of the same stage; quarantine.
+2. A changed path matching `full_triggers` or `global_surfaces` selects the full set (SEL-1).
+3. Otherwise the union of: cases whose `covers` meet a changed path and changed cases (SEL-2); dependents where the build tool gives them (SEL-3); last-run failures and disagreements (SEL-4); the `smoke` set (SEL-5); every case tagged with a risk tag a changed path carries (SEL-6).
+4. Each selected case records the SEL IDs that picked it; the record also keeps the risk-tagged cases left out and the `unmapped` list (SEL-11).
+5. Report `unmapped` changed paths, as today (SEL-7). Quarantined cases are never selected and are always listed (SEL-8).
+6. An empty selection is an error, as today (SEL-12).
 
-The business command runner already does 2, 3 (minus last failures) and 5; it gains 4 and the failure carry-over. The bench gets the whole rule instead of writing its own.
+Full runs by policy (SEL-9) and the comparison of a full run's failures with the selected run's (SEL-10, `selection_escape` into intake) sit outside the helper, in the runners. The business command runner already does 2, part of 3 and 5; it gains the rest. The bench gets the whole rule instead of writing its own.
 
 ### 4.5 Gate (core)
 
@@ -185,7 +187,7 @@ In `.loome/config/project.json` (for loome itself, `dev/loome-project.json`). Ex
         "runner": "command",
         "files": [], "commands": {}, "count": "", "map": [], "full_triggers": [], "ignore": [],
         "full_suite": "on_merge",
-        "sample": 0,
+        "risk": [{"glob": "<path glob>", "tags": ["authz", "money"]}],
         "rerun_failed": 1,
         "quarantine": [],
         "stages": ["item", "diff", "full", "release"]
@@ -193,8 +195,8 @@ In `.loome/config/project.json` (for loome itself, `dev/loome-project.json`). Ex
       "loome-bench": {
         "runner": "bench",
         "cases": "$LOOME_BENCH/tasks",
-        "full_triggers": ["core/router.md", "core/rules/**"],
-        "sample": 3,
+        "global_surfaces": ["core/router.md", "core/rules/**", "core/hooks/**", "AGENTS.md"],
+        "schedule": "<cron expression>",
         "quarantine": [],
         "stages": ["probe", "screen", "full", "heldout"],
         "bench": {"k": {"screen": 3, "full": 5}, "arms": ["workspace", "loome"], "max_runs": 0, "criteria": "eval-loop §11.3"}
@@ -204,7 +206,7 @@ In `.loome/config/project.json` (for loome itself, `dev/loome-project.json`). Ex
 }
 ```
 
-- New: `policies.review_gate` (`enabled: false` switches the human step off everywhere: every gate is `auto`), `tests.<repo>.runner`, `sample`, `rerun_failed`, `quarantine`, `stages`, and the `bench` object, which the core passes to the bench runner unread.
+- New: `policies.review_gate` (`enabled: false` switches the human step off everywhere: every gate is `auto`), `tests.<repo>.runner`, `risk` (path risk tags), `global_surfaces` (bench), `rerun_failed`, `quarantine`, `stages`, and the `bench` object, which the core passes to the bench runner unread.
 - `policies.human_acceptance_before_merge: true` is read as a `review_gate` rule `{"when": {"trigger": ["merge"]}, "gate": "required"}` when `review_gate` is absent.
 - `$LOOME_BENCH` is a machine path, so it resolves from the machine layer, not from the shared file (principle 1).
 
@@ -221,7 +223,7 @@ Each step is its own work item with its own tests, under the development process
 
 1. **Record the decision.** The user's answers to §6 go into `docs/decisions/delivery-workflow.md` (with `benchmark-and-eval.md` cross-referenced) and the index, with the user's words verbatim.
 2. **Core doc.** Write `core/delivery-workflow/docs/verification.md` (vocabulary, loop, selection, gate, flakes, versions). Point tests.md, bug-workflow.md, stages.md and the development-workflow skill at it; move no rules yet.
-3. **Shared selection.** Extract the selection into a pure helper; add `sample` (seeded, recorded) and the last-failures carry-over; keep `testing.py` behaviour identical when `sample` is 0. Tests in `dev/tests/`.
+3. **Shared selection.** Extract the selection into a pure helper following SEL-1 to SEL-12 (§4.4): risk tags, the smoke set, last failures and SEL reasons in the record; keep `testing.py` behaviour identical for a repo with no tags or risk config. Part A of the rubric joins test-rubric.md. Tests in `dev/tests/`.
 4. **Run record fields.** Add `runner`, `subject`, `cases_version`, `error_class`, `flaky` to `testrun` writes and to `test record` (`--runner`, `--fingerprint`, `--cases-version`).
 5. **Flakes.** `rerun_failed` and `quarantine` in the command runner; TD-4/TD-5 reject flaky runs; the rubric gains one check.
 6. **Gate.** `review_gate` and `human_review` in `gates.py` and `stages.md`; `human_acceptance_before_merge` as alias; config example updated. loome's own merge rule in AGENTS.md gains one line: when the gate is `required`, the user confirms before the fast-forward.
@@ -236,15 +238,15 @@ Each has a recommendation; the first four are framework-wide, so they are the us
 | --- | --- | --- | --- |
 | Q1 | Adopt one shared core (vocabulary, loop, selection, gate, run record) in `core/delivery-workflow/`, with a command runner and a bench runner as adapters? Alternative: share only a glossary doc and keep two implementations | **Adopt**, in `core/delivery-workflow/` | The two loops already have the same steps; one selection and gate rule means a fix to either applies to both, and the bench stops reinventing selection |
 | Q2 | `review_gate`: one key with rules, replacing `human_acceptance_before_merge`, with the defaults in §4.5 (business merge `required`; harness `required` for session-derived tasks and rule/skill/hook fixes, `auto` otherwise), switchable off with `enabled: false`? | **Yes, with those defaults** | It is the user's requested optional gate, in one place. Note: rule/skill/hook fixes are most loome fixes, so this adds a human step to most loome merges; choose `auto` there if that is too many (principle 2) |
-| Q3 | Random sample for deterministic business tests: default `sample: 0` (business relies on the full run on merge), bench default 3? | **Business 0, bench 3** | A business diff selection is backed by the full suite before merge; the bench has no cheap full run, so the sample is its only guard against missed coverage |
+| Q3 | ~~Random sample for deterministic business tests: default `sample: 0`, bench default 3?~~ **Decided otherwise:** no random sample. Which tests a change adds and which cases a run includes follow a rubric covering at least main usages, complex logic and vulnerable parts, written from a survey ([test-selection-rubric.md](test-selection-rubric.md)) | (was: business 0, bench 3) | The bench's lack of a cheap full run is covered by the smoke set, full runs on global surfaces, scheduled full runs and the escape count (SEL-1, SEL-5, SEL-9, SEL-10) |
 | Q4 | Flakes: rerun failed tests once, mark flaky, never count a flaky result as red or green evidence, quarantine by recorded decision, list quarantine in every report? | **Yes** | Business has no flake rule today; this is the minimum that keeps red-then-green honest |
 | Q5 | Keep the bench runner dev-only in `dev/bench/` (tasks private, not installed), with the core defining the port so it can move later? Alternative: install a generic bench runner so projects can bench their own agent skills | **Dev-only for now** | Only loome benches today; installing it would ship tool-specific code (the Agent SDK) and imply desensitization tooling that does not exist yet |
 
-Smaller choices the agent will decide by recommendation unless the user objects: reuse `testrun` rather than a new kind; trials stay in the spool; the sample seed is the subject commit; flaky intake items are `kind: chore`.
+Smaller choices the agent will decide by recommendation unless the user objects: reuse `testrun` rather than a new kind; trials stay in the spool; the rubric's thresholds (complexity, hotspots, mutants per file) start as written and are tuned after a trial run; flaky intake items are `kind: chore`.
 
 ## 7. What would make this design wrong
 
-- **Coverage selection does not work for the harness.** Always-on rules and the router affect every task, so `exercises` may miss regressions far more than a `map` rule misses business tests. Sign: a full run catches failures the selection skipped. If that happens more than rarely, harness selection should be "stage 0 + full screen" and only the vocabulary and gate are shared.
+- **Coverage selection does not work for the harness.** Always-on rules and the router affect every task, so `exercises` may miss regressions far more than a `map` rule misses business tests. Sign: a full run catches failures the selection skipped (the `selection_escape` count, SEL-10). If that happens more than rarely, harness selection should be "stage 0 + full screen" and only the vocabulary and gate are shared.
 - **The shared selection grows bench-only branches.** If the pure helper needs many runner-specific cases, the loops share words, not logic; then keep one doc and two implementations (the Q1 alternative).
 - **The gate costs more human time than it saves.** If `required` reviews queue up or are rubber-stamped, principle 2 says turn them to `auto` with better mechanical checks; if `auto` lets bad harness releases through, the defaults are too loose.
 - **Business projects need stochastic verification too** (for example a project that ships its own agent skills). Then the bench runner belongs in the installed core (Q5 reversed), and §3's split moves.

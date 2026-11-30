@@ -2,6 +2,63 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (shared engineering core: the user's answers)
+
+The user's answers to Q1–Q5 of the proposal [docs/design/shared-engineering-core.md](../design/shared-engineering-core.md), relayed verbatim to the automatic-chain session by the session that ran the questions. Benchmark side: see [benchmark-and-eval.md](benchmark-and-eval.md).
+
+- **Q1: one shared core.** Business code and the harness share one verification loop (vocabulary, loop, selection, gate, run record) in `core/delivery-workflow/`, with a command runner and a bench runner as adapters.
+- **Q2: one `review_gate` key** (`required` / `auto`, switchable off with `enabled: false`) replaces `human_acceptance_before_merge`, which is read as its alias. Defaults: business merge `required`; harness `required` for session-derived tasks and rule, skill or hook fixes; `auto` otherwise.
+- **Q3: no random sample.** Which tests a change adds and which cases a run includes is decided by a rubric, not by a count. At minimum the tests cover the main usages, the complex logic and the vulnerable parts. The rubric is written from a survey of public practice (in progress: the workspace's `local/research/auto-feedback-pipeline/R6-test-selection-rubric.md`).
+- **Principle: skills and prompts in the harness are written as rubrics.** Recorded in `AGENTS.md` as a rule for writing loome's skills and prompts.
+- **Q4: flakes as recommended.** Rerun failed cases once; a case that passes on rerun is marked flaky; a flaky result never counts as red or green evidence; quarantine only by a recorded decision, listed in every report.
+- **Q5: the bench runner stays dev-only** in `dev/bench/`, with the core defining the port so it can move later.
+
+### 用户原话
+
+Q1: "yes"
+
+Q2: "yes"
+
+Q3:
+
+> I don't think the number of tests is random, tests would cover main usages and the complex logics at least, and also vulnerable parts, survey and write in a rubric way (skills and prompts should be rubric in harness and skills, note it down)
+
+Q4: "as you recommended"
+
+Q5: "as you recommended"
+
+## 2026-11-30 (automatic feedback chain: the user's answers)
+
+The user's answers to the first round of the automatic chain design (signals → intake → decisions → checks → code → review → evidence → regression watch). The research, the flow chart and the mechanism comparison are kept in the workspace's `local/research/auto-feedback-pipeline/` (R1 to R4). The backbone principle itself is not decided yet: the user agrees in general but is unsure about its extensibility.
+
+- **The hard check before merge runs locally.** It goes into a business repo's CI only when the user allows it, or when the repo already has one.
+- **The reconcile work needs a trigger, not a new runner.** The trigger is a scheduled job (on the machine, or in a host such as Claude Code) or a person's input (the bot, or the user running an agent and calling it). The agent asks the user which trigger to set up and gives the commands. Once a trigger is set, the work is done by a skill, as the workflow does today.
+- **Hosts: Claude Code, Codex and Antigravity** (enabled on the user's machine).
+- **Transcript collection: only the user's own sessions on their own machine, stored as fingerprints, raw text never leaves the machine, off by default on colleagues' machines.**
+- **Feedback is reported by default as issues on the GitLab or GitHub project the harness is cloned from**, with the information the user adds in skills. 〔Agent's reading, to be confirmed: this sets the default destination; the 2026-11-27 rule that a draft is confirmed by a person before data leaves the machine still applies.〕
+
+### 用户原话
+
+On the hard check before merge:
+
+> Hard check before merge: should do it locally, unless user allow to add it into business repo, or there is already one in the business repo
+
+On where the reconcile job runs:
+
+> I think you mean we need a trigger, either a cronjob (on machine or the harness like claude code) or a user input (eg bot or user run claude and call it manually), we may let the agent ask user how to do it, but provide commands. if the trigger's set, what we need is a skill to do it, I don't think there are big different from what we are doing now
+
+On which hosts to support beyond Claude Code and Codex:
+
+> include antigravity, which is enabled on my computer
+
+On transcript collection:
+
+> yes, and the feedbacks will be reported to the gitlab or github (aka where's the harness cloned) issues by default, with info I added in skills
+
+On the layered backbone principle:
+
+> generally agree, but I'm hesitate on its extensibility
+
 ## 2026-11-28 (decision lookup over-reports: decided by the agent)
 
 The main session relayed the A/B screen's finding 2 (decision lookup over-reports, `decision-lookup-02`; workspace `local/research/harness-skills-framework/ab-screen-20261128-report.md`). The agent decided the fix; the user can overturn it.

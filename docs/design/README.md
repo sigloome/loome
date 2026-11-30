@@ -4,4 +4,5 @@ Architecture-level proposals that await the user's decision. A proposal here is 
 
 | Proposal | Date | Status |
 | --- | --- | --- |
-| [shared-engineering-core.md](shared-engineering-core.md): one verification loop (intake, repro, regression case, selection, staged runs, review gate, flakes) for business code and the harness, with a command runner and a bench runner as adapters | 2026-11-30 | awaiting the user's decision |
+| [shared-engineering-core.md](shared-engineering-core.md): one verification loop (intake, repro, regression case, selection, staged runs, review gate, flakes) for business code and the harness, with a command runner and a bench runner as adapters | 2026-11-30 | decided: decisions.md, "2026-11-30 (shared engineering core: the user's answers)"; not built |
+| [test-selection-rubric.md](test-selection-rubric.md): which tests a change adds (TA) and which cases a run includes (SEL), replacing the random sample | 2026-11-30 | decided in principle (Q3 of the same decision); thresholds to tune after a trial run |
