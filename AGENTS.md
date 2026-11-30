@@ -1,5 +1,7 @@
 # loome development rules
 
+These rules are for changing loome. To use it (install it, set up or recover a loome environment, or set up a loome workspace, that is a project repo, also from an existing workspace), follow [README.md](README.md), "Usage": `python3 install/loome.py init --to <dir> [--from <workspace>]`.
+
 - Read [docs/principles.md](docs/principles.md) (the two core principles; it wins when designs conflict), [README.md](README.md) and [docs/decisions.md](docs/decisions.md) first.
 - Change source only. `.loome/` is this repository's self-install result and is git-ignored; to change it, change the source and reinstall, and do not edit it directly.
 - Keep no project data, credentials, tokens, cookies or real user data in the repository.

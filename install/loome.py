@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""loome command line: install, uninstall, doctor, state-root, restore,
-fingerprint, retention, ext (the user's own extensions), and the launch helpers host configs call:
+"""loome command line: install, uninstall, doctor, state-root, restore, init (set up or
+recover a whole environment in one command), fingerprint, retention, ext (the user's own extensions), and the launch helpers host configs call:
 secret-exec / secret-headers deliver secrets at start-up (loome_install/
 secrets.py), stub-mcp stands in for a connector (loome_install/stub_mcp.py),
 retention-clean is the git clean filter (loome_install/retention.py),
@@ -35,6 +35,7 @@ from loome_install import (  # noqa: E402
     ext_cli,
     extensions,
     fingerprint,
+    init,
     installer,
     migrate,
     restore,
@@ -231,6 +232,26 @@ def main(argv: list[str] | None = None) -> int:
                         "user: the env repo checkout that gets the person layer files")
     p.add_argument("--dry-run", action="store_true", help="report only; write nothing")
     p.add_argument("--json", action="store_true", help="print the mapping report as JSON")
+    p = sub.add_parser("init", help="set up or recover a loome environment in one command (install, "
+                                    "person layer, project repo, records, business repos, restore, "
+                                    "secrets by name, doctor); rerun-safe")
+    p.add_argument("--to", dest="dst", type=Path, required=True,
+                   help="the project repo (kept if it is one, else cloned with --clone or created)")
+    p.add_argument("--from", dest="src", type=Path, help="an existing workspace repo to bring over")
+    p.add_argument("--clone", metavar="URL", help="clone the project repo from URL when --to is missing")
+    p.add_argument("--person", type=Path, metavar="DIR",
+                   help="the env repo checkout (default: the last restore's, else a new local "
+                        "<parent of --to>/loome-env filled from this machine's settings)")
+    p.add_argument("--clone-repos", action="store_true",
+                   help="clone business repos the registry names that are missing (default: list "
+                        "their clone commands)")
+    p.add_argument("--project", help="project slug for records (default: the workspace's "
+                                     "project_id, else the repo directory name)")
+    p.add_argument("--drop", action="append", default=[], metavar="PATH",
+                   help="also leave out this path of the workspace (repeatable)")
+    p.add_argument("--keep", action="append", default=[], metavar="PATH",
+                   help="copy this path even where a drop rule covers it (repeatable)")
+    p.add_argument("--dry-run", action="store_true", help="show the plan; write nothing")
     p = sub.add_parser("stub-mcp", help="a recording stub MCP server (stdio)")
     p.add_argument("--name", required=True)
     p.add_argument("--log", required=True)
@@ -254,6 +275,11 @@ def main(argv: list[str] | None = None) -> int:
             installer.check_source(SOURCE_ROOT, user_scope())
             return restore.run(SOURCE_ROOT, args.env, args.person, args.repo,
                                args.stub_connectors, out)
+        if args.command == "init":
+            installer.check_source(SOURCE_ROOT, user_scope())
+            return init.run(SOURCE_ROOT, args.dst, args.src, args.project, args.drop, args.keep,
+                            args.dry_run, out, person=args.person, clone=args.clone,
+                            clone_repos=args.clone_repos)
         if args.command == "fingerprint":
             return fingerprint.run(args.repo, out)
         if args.command == "ext":

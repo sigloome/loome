@@ -6,6 +6,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [loome init: one bootstrap, also a project repo from a workspace: decided by the agent](decisions/install-and-scope.md#2026-11-30-loome-init-one-bootstrap-also-a-project-repo-from-a-workspace-decided-by-the-agent)
 - 2026-11-30 [project file edits without a prompt in the local environment](decisions/permissions-and-prompts.md#2026-11-30-project-file-edits-without-a-prompt-in-the-local-environment)
 - 2026-11-29 [output names records by the user's number](decisions/permissions-and-prompts.md#2026-11-29-output-names-records-by-the-users-number)
 - 2026-11-29 [docs pass after the conformance review](decisions/conformance.md#2026-11-29-docs-pass-after-the-conformance-review)

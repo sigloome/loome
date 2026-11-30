@@ -42,6 +42,7 @@ Read this before starting a task in an environment that uses loome. It holds the
 | MCP tools are missing or failing to connect, or before relying on project MCP servers after a config change | `checking-mcp-servers` |
 | Why sessions keep asking for permission or stalling for "继续"; which prompts can safely run automatically (Claude desktop) | `auditing-permission-prompts` |
 | The loome install looks broken or incomplete, or the pre-commit check fails | `loome-doctor` |
+| Setting up or recovering a loome environment (new machine, a project repo, an old workspace brought over) | `setting-up-loome` |
 | A user adds, lists, turns off or removes their own skill, hook, rule, connector or git-hosted add-on; doctor reports a missing or clashing extension | `managing-user-extensions` |
 
 Each skill's own description is the trigger; this table is the overview. Skills of other kinds (project, user, external) are listed by their own installers, not here.

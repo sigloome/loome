@@ -26,6 +26,12 @@ python3 install/loome.py install [--user | --repo <repo root>] [--dry-run] [--sk
 python3 install/loome.py uninstall [--user | --repo <repo root>] [--dry-run] [--skip-conflicts]
 ```
 
+Set up or recover a whole environment (person layer, project repo, also from an existing workspace, records, business repos, secrets by name, doctor) in one command (see "Setting up or recovering an environment (init)" below):
+
+```bash
+python3 install/loome.py init --to <project repo> [--from <workspace> | --clone <url>] [--person <env repo>] [--dry-run]
+```
+
 Check with the installed copy (without a scope argument, it checks the install used by the current directory):
 
 ```bash
@@ -171,6 +177,28 @@ Restored clones are listed in `~/.loome/local/restored-clones.json`. `uninstall 
 **retention** applies or checks the clone-local retention pointers (moved from the `dev/research/config_layers` prototype): `.git/info/exclude` and `info/attributes` sections, the required `filter.loome` clean filter (`loome.py retention-clean`), and in repos with a committed `.loome/config/` a marked `.gitignore` block. Modes come from `retention` in the project's `.loome/config/loome.json`. Repos without a committed `.loome/config/` get `strip` only, and their tracked files are never edited. Modes come from the project, then lower-only overrides (they can never raise retention): `retention` in the person's environment profile (`environments/<env>.json`), then `retention` in the machine layer (`~/.loome/config/loome.json`); where both set a kind, the lower mode wins, and a kind or mode retention does not allow is refused. Restore and `retention apply` also merge a `loome retention check --staged --repo .` line (it fails only on what would go into the commit, so an item committed earlier never stalls later commits) marked ` # loome` into the repo's own tracked pre-commit hook of a husky repo (found through `core.hooksPath`), before its first top-level `exec`/`exit`; the clean filter strips it from every commit, so it exists only in the working tree. lefthook (`lefthook.yml`/`.yaml`) and the pre-commit framework (`.pre-commit-config.yaml`) are detected but not edited, since that needs a YAML-aware edit; restore and `apply` print a NOTE naming the file and the line to add by hand (never commit it). `loome doctor` run inside a restored clone (or a repo with its own install that restore has applied retention to) runs `retention check` for it and reports each item as PROBLEM (exit 1); the agent-side commit gate blocks a `git commit` that would take a staged file whose mode is strip or ignore.
 
 **stub-mcp** (`--name`, `--log`, optional `--fixture`) is a stdio MCP server that offers the fixture's tools, answers with their canned results and records every call.
+
+## Setting up or recovering an environment (init)
+
+```bash
+python3 install/loome.py init --to DIR [--from WORKSPACE | --clone URL] [--person ENV_REPO] [--clone-repos]
+                              [--project SLUG] [--drop PATH ...] [--keep PATH ...] [--dry-run]
+```
+
+The one bootstrap entry: it sets up a new environment, or recovers one on a new machine or HOME, and doctors the result (code: `loome_install/init.py`; the agent's how-to is the skill `setting-up-loome`). It runs from a source checkout. Every input is checked before anything is written (exit 2), and each step is idempotent, so a rerun with the same input changes nothing:
+
+1. `install --user`.
+2. The person layer: `--person` (an env repo checkout), else the one the last restore recorded (when that one is gone, a NEEDS YOU line, and nothing is created there), else **first machine**: a new local repo `<parent of DIR>/loome-env` with a README and what `migrate user` reads from this machine's host settings, committed and never pushed (the summary says how to add a private remote). `migrate user` runs only when the env repo is created, so a new machine's empty settings never overwrite a real env repo.
+3. The project repo: DIR when it is a repo; `--clone URL` clones it when DIR is missing; otherwise `git init -b main` (a non-empty directory that is not a repo, or a path inside another repo, exits 2). A project repo with staged changes stops here (exit 1).
+4. With `--from`: copy WORKSPACE's tracked files with their working-tree content (never git-ignored ones, so its `local/` stays behind; untracked ones only under a `--keep` path, since they may be stray local files). Left out: the old harness entry points (`AGENTS.md`, `CLAUDE.md`, `.claude/`, `.codex/`, `.agents/` except the skill link directories `.agents/skills` and `.claude/skills`, `.mcp.json`), its git hooks directory (`core.hooksPath`), skill directories named like a loome skill, and a directory holding `skills/` whose skills are all loome's (a module loome replaces); links in `.agents/skills` / `.claude/skills` are kept when they still resolve in the copy, so hosts list the project's own skills in sessions there. `--drop PATH` leaves out more, `--keep PATH` copies a path a drop covers (the longest matching path wins). `REVIEW` lines name what loome replaces only in part: a module with loome skills next to others, and a directory without skills next to a replaced module. Copies are recorded in `<git dir>/loome/init-files.json`: a rerun updates a file only while it still holds what init wrote, and lists a file changed in DIR as `KEPT`.
+5. With `--from`: `migrate config --from WORKSPACE --to DIR` (below); the old `AGENTS.md` becomes `.loome/config/rules.md`. Then `.loome/config/project.json` from WORKSPACE's `project/delivery/` (the mapping in core/delivery-workflow/README.md, "Worked example"; `paths.repositories` names the repository registry), marked `"generated_by": "loome init"`; a hand-written file is kept.
+6. Commit the paths init wrote, `.loome/config/` included (`loome init: project layer …`; uncommitted edits of your own under `.loome/config/`, and later in `.gitignore`, go into these commits too). This comes before restore, because restore hides an uncommitted `.loome/config/` from git (it treats the repo as one the user doesn't control). A commit git refuses (no `user.name`) exits 1 before restore.
+7. With `--from` and an iteration-record layout: `loome data init`, then `loome data import --from iteration-record --root WORKSPACE --project SLUG` (SLUG: `--project`, else the project config's `delivery.project`, else DIR's name), so records keep the user's numbers. The store is per machine: a recovered machine without `--from` gets records by `loome data merge` of an export.
+8. Business repos: each table row of the registry (`paths.repositories`, default `project/repositories.md`) with a clone URL link and a sibling path in backticks (`../name`) is checked; `--clone-repos` clones the missing ones, otherwise init prints their clone commands (they download from the team's host).
+9. `restore --env local --person ENV_REPO --repo DIR`, then a commit of restore's marked `.gitignore` block. The names of missing secrets are added, commented out, to `~/.loome/secrets.env` (created 0600); values are never written.
+10. `doctor --user`, then a summary: `PASS` lines, `NOTE` lines, and `NEEDS YOU` lines for what only the user can do (secret values, `REVIEW` items, repos not cloned, doctor problems).
+
+Exit codes: 0 all done; 1 a step was blocked (named; the steps after it did not run); 2 bad input, nothing changed; 3 done, with `NEEDS YOU` items. `--dry-run` prints the plan, the copy plan and its `REVIEW` lines included, and writes nothing.
 
 ## Migrating a repo's host config (English)
 

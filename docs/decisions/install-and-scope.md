@@ -2,6 +2,19 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (loome init: one bootstrap, also a project repo from a workspace: decided by the agent)
+
+Background: a hands-off trial (a fresh headless agent in a fake home, asked to "set up my loome workspace at … from …/workspace") found no loome path for it: the agent cloned the old workspace as it was, and loome was never installed, migrated or imported. The user had agreed on the target layout: loome at user level in `~/.loome/`; a new project repo holding `project/`, the team rules, the team-specific skills and `.loome/config/`; business repos stay siblings; modules loome replaces are not copied; records go to the store. Decided by the agent under the "does the work; asks only for decisions" principle; none of it conflicts with a recorded decision.
+
+- **One command, `init`, chains the existing steps** (install, the person layer, the project repo, copy, `migrate config`, project config, commit, `data import`, business repos, `restore`, secret names, doctor), so a setup is one command and a rerun is a no-op. No new layer or format: it only orders what exists, plus the copy step and the delivery-config mapping that core/delivery-workflow/README.md already described.
+- **What loome replaces is decided by generic rules, not by names of the workspace's modules** (the repo holds no project data): harness entry points, the git hooks directory, skills named like loome's, and a directory whose skills are all loome's. Partial cases are reported as `REVIEW` and settled with `--drop`/`--keep`, by a recorded decision or by the user.
+- **Commit before restore**, because restore hides an uncommitted `.loome/config/` from git.
+- **Records are imported from the old workspace as root**, so its ignored `local/intake/` and `local/requirements/` count; the project slug is its `project_id`.
+- **`init` is also the fresh-environment bootstrap** asked for in "bench preflight, fresh-environment bootstrap, and testing loome itself" (benchmark-and-eval.md): one entry chains install, the person layer, the project repo (`--from`, `--clone` or new), records, business repos, restore, secrets by name and doctor, and ends with PASS / NEEDS YOU lines. The skill `setting-up-loome` is the agent's how-to.
+- **First machine:** with no `--person` and none recorded, init creates a local env repo `<parent of the project repo>/loome-env` filled by `migrate user`, commits it and pushes nothing; the summary gives the commands to add a private remote. `migrate user` runs only when the env repo is created, so an empty new machine never overwrites a real env repo.
+- **Downloads are opt-in:** business repos are cloned only with `--clone-repos`; otherwise init prints the clone commands. Secret names are added commented out to `~/.loome/secrets.env` (0600), so the user only types values; init never reads or copies a value.
+- Not done here: the store stays per machine (a recovered machine gets records by `data merge` of an export).
+
 ## 2026-11-27 (reproducibility and AGENTS.md injection)
 
 - **Core principle: reproducibility.** The harness's whole effect in a repo is determined by three inputs only: loome's source, the project's harness config (`.loome/config/`), and the user's own config and skills. With the same three, the same functionality is obtained again. Generation and injection are designed by this principle, and tests rely on it to build environments. The agent's decisions are random in themselves, so behaviour is not guaranteed to be identical.
