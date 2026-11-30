@@ -65,7 +65,15 @@ class PointerAndHookTests(AntigravityTestCase):
         self.assertEqual(len(hooks["SessionStart"]), 1)
         self.assertIn("command", hooks["SessionStart"][0])
         self.assertNotIn("hooks", hooks["SessionStart"][0])  # flat handler
-        self.assertEqual([g["matcher"] for g in hooks["PreToolUse"]], ["run_command", "run_command"])
+        self.assertEqual(
+            [g["matcher"] for g in hooks["PreToolUse"]],
+            [
+                "run_command",
+                "run_command",
+                "view_file|read_file|replace_file_content|edit_file|write_to_file|write_file|"
+                "multi_replace_file_content|NotebookEdit|Grep|Glob|run_command",
+            ],
+        )
         # doc-size (PostToolUse) is skipped on Antigravity.
         self.assertNotIn("PostToolUse", hooks)
 

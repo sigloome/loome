@@ -204,11 +204,26 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
             p.notes.append(".gitignore entry for .loome/local/ kept: the directory still exists")
         found = [r for r in found if r not in keep]
     want_keys = {pointers.key(r) for r in want}
-    # A TOML table or AGENTS.md block that is already exactly right stays
-    # where it is: rewriting it would move it to the end of its file.
+    # A TOML table, AGENTS.md block, json-member or toml-key that is already exactly right stays
+    # where it is: rewriting it would move it to the end of its file. Likewise, a json-list-item
+    # group whose desired set equals what is already on disk stays in place so removing and
+    # re-adding items never prunes and reorders top-level keys (such as `hooks` in settings.json).
     unchanged = {pointers.key(r) for r in found
                  if r["kind"] in ("toml-table", "agents-md", "json-member", "toml-key")
                  and pointers.key(r) in want_keys}
+    list_found: dict[tuple, set] = {}
+    list_want: dict[tuple, list] = {}
+    for r in found:
+        if r["kind"] == "json-list-item":
+            list_found.setdefault((r["file"], tuple(r["path"])), set()).add(pointers.key(r))
+    for r in want:
+        if r["kind"] == "json-list-item":
+            list_want.setdefault((r["file"], tuple(r["path"])), []).append(r)
+    for slot, fkeys in list_found.items():
+        wrecs = list_want.get(slot, [])
+        if fkeys == {pointers.key(r) for r in wrecs} and pointers.list_tail_matches(
+                scope, slot[0], list(slot[1]), [r["value"] for r in wrecs]):
+            unchanged |= fkeys
     stuck = set()
     for rec in found:
         why = None if pointers.key(rec) in unchanged else pointers.unremovable(scope, rec)

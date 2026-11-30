@@ -394,7 +394,7 @@ def managed_clone(user: Scope, root: Path) -> bool:
     if str(root) in _clones(user):
         return True
     return ((root / LOOME_DIRNAME / LEDGER_NAME).is_file()
-            and bool(retention.git(root, "config", "--get", "filter.loome.clean", check=False).strip()))
+            and bool(retention.safe_git(root, "config", "--get", "filter.loome.clean", check=False).strip()))
 
 
 def retention_problems(source: Path, user: Scope, root: Path) -> list[str] | None:

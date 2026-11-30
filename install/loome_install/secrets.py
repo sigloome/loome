@@ -90,13 +90,20 @@ def _dotenv_resolver(path: Path):
     values: dict[str, str] | None = None
 
     def load() -> dict[str, str]:
-        if not path.is_file():
-            return {}
-        mode = path.stat().st_mode
-        if mode & (stat.S_IRWXG | stat.S_IRWXO):
-            raise SecretError(f"{path} is readable by others; run: chmod 600 {path}")
+        try:
+            if not path.is_file():
+                return {}
+            mode = path.stat().st_mode
+            if mode & (stat.S_IRWXG | stat.S_IRWXO):
+                raise SecretError(f"{path} is readable by others; run: chmod 600 {path}")
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            msg = getattr(exc, "strerror", None) or str(exc)
+            raise SecretError(
+                f"{path} cannot be read ({msg}); check permissions or sandbox settings"
+            ) from None
         out = {}
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in text.splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -310,9 +317,13 @@ def set_secret(path: Path, name: str, value: str) -> bool:
         raise SecretError(f"{name}: empty value; nothing written")
     if path.is_symlink():
         raise SecretError(f"{path} is a symlink; set the value in the file it points to")
-    if path.exists() and path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-        raise SecretError(f"{path} is readable by others; run: chmod 600 {path}")
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True) if path.exists() else []
+    try:
+        if path.exists() and path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            raise SecretError(f"{path} is readable by others; run: chmod 600 {path}")
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True) if path.exists() else []
+    except (OSError, UnicodeDecodeError) as exc:
+        msg = getattr(exc, "strerror", None) or str(exc)
+        raise SecretError(f"{path} cannot be read ({msg})") from None
     line = _dotenv_line(name, value)
     pat = re.compile(rf"^\s*(#\s*)?(export\s+)?{re.escape(name)}\s*=")
     out, done = [], False

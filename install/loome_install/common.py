@@ -80,7 +80,7 @@ def repo_scope(path: Path) -> Scope:
 
 def active_scope(cwd: Path) -> Scope | None:
     """The install in use at cwd: a repo install wins inside its repo."""
-    proc = git(cwd, "rev-parse", "--show-toplevel", check=False)
+    proc = safe_git(cwd, "rev-parse", "--show-toplevel", check=False)
     if proc.returncode == 0:
         repo = Path(proc.stdout.strip()).resolve()
         if (repo / LOOME_DIRNAME / LEDGER_NAME).is_file():
@@ -109,6 +109,16 @@ def is_executable(path: Path) -> bool:
     return os.access(path, os.X_OK)
 
 
+# Git config overrides for read-only inspection of repositories that may be untrusted:
+# prevent repo-configured fsmonitor, hooks, external diff drivers or pagers from executing.
+SAFE_GIT_CONFIG = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "diff.external=",
+    "-c", "core.pager=cat",
+)
+
+
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
     if check and proc.returncode != 0:
@@ -116,8 +126,13 @@ def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
     return proc
 
 
+def safe_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    """Run git without obeying repo-local config hooks (fsmonitor, hooksPath, diff.external)."""
+    return git(repo, *SAFE_GIT_CONFIG, *args, check=check)
+
+
 def repo_root(path: Path) -> Path:
-    proc = git(path, "rev-parse", "--show-toplevel", check=False)
+    proc = safe_git(path, "rev-parse", "--show-toplevel", check=False)
     if proc.returncode != 0:
         raise LoomeError(f"{path} is not inside a git work tree")
     return Path(proc.stdout.strip()).resolve()
@@ -125,7 +140,7 @@ def repo_root(path: Path) -> Path:
 
 def is_ignored(repo: Path, rel: str) -> bool:
     """True if git ignores rel (the path need not exist)."""
-    proc = git(repo, "check-ignore", "-q", "--no-index", rel, check=False)
+    proc = safe_git(repo, "check-ignore", "-q", "--no-index", rel, check=False)
     return proc.returncode == 0
 
 

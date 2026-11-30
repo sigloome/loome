@@ -82,7 +82,10 @@ def _check(where: str, name: str, decl) -> None:
         if key in decl and not isinstance(decl[key], str):
             raise LoomeError(f"{where}: '{key}' must be a string")
     if "url" in decl:
-        parts = urlsplit(decl["url"])
+        try:
+            parts = urlsplit(decl["url"])
+        except ValueError as exc:
+            raise LoomeError(f"{where}: invalid 'url': {exc}") from exc
         if parts.username or parts.password:
             raise LoomeError(f"{where}: 'url' carries credentials (user:pass@); "
                              "use bearer_secret or a header {\"secret\": NAME}")

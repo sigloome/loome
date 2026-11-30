@@ -20,7 +20,7 @@ import shlex
 import subprocess
 from pathlib import Path
 
-from .common import LoomeError
+from .common import SAFE_GIT_CONFIG, LoomeError
 
 MODES = ("commit", "strip", "ignore")
 # How much of the side effect stays in the repo. Person/machine overrides may only lower it.
@@ -55,9 +55,14 @@ def git(repo: Path, *args: str, check: bool = True) -> str:
     return r.stdout
 
 
+def safe_git(repo: Path, *args: str, check: bool = True) -> str:
+    """Read-only git without obeying repo-local fsmonitor, hooksPath, diff.external or pager."""
+    return git(repo, *SAFE_GIT_CONFIG, *args, check=check)
+
+
 def controlled(repo: Path) -> bool:
     """A repo counts as controlled only when it has a committed .loome/config/."""
-    return bool(git(repo, "ls-files", ".loome/config", check=False).strip())
+    return bool(safe_git(repo, "ls-files", ".loome/config", check=False).strip())
 
 
 def inject_block(text: str, body: str) -> str:
@@ -76,7 +81,7 @@ def clean(text: str, path: str = "") -> str:
 
 
 def tracked(repo: Path) -> set[str]:
-    return set(filter(None, git(repo, "ls-files", "-z").split("\0")))
+    return set(filter(None, safe_git(repo, "ls-files", "-z").split("\0")))
 
 
 def refresh_stat(repo: Path, paths: list[str]) -> None:
@@ -151,7 +156,9 @@ def hook_manager_files(repo: Path) -> list[str]:
     loome merges a `# loome` line into them while working; the clean filter strips it on commit.
     husky v9 points core.hooksPath at `.husky/_` (generated) and keeps the user's hook in `.husky/`.
     """
-    hp = git(repo, "config", "--get", "core.hooksPath", check=False).strip()
+    # `git config --get` does not run hooks, and must read the repo's real core.hooksPath
+    # (not SAFE_GIT_CONFIG's `-c core.hooksPath=/dev/null`).
+    hp = git(repo, "-c", "core.fsmonitor=false", "config", "--get", "core.hooksPath", check=False).strip()
     if not hp or ".loome/" in hp or Path(hp).is_absolute():
         return []
     d = Path(hp)
@@ -649,14 +656,17 @@ def check(repo: Path, modes: dict, host_files=()) -> list[str]:
     """Problems: forbidden paths staged or committed, loome fragments staged, missing pointers."""
     repo = repo.resolve()
     problems = []
-    staged = set(filter(None, git(repo, "diff", "--cached", "--name-only", "-z").split("\0")))
-    committed = set(filter(None, git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD", check=False).split("\0")))
+    staged = set(filter(None, safe_git(repo, "diff", "--cached", "--name-only",
+                                       "--no-ext-diff", "--no-textconv", "-z").split("\0")))
+    committed = set(filter(None, safe_git(repo, "ls-tree", "-r", "-z", "--name-only",
+                                          "HEAD", check=False).split("\0")))
     for kind, mode in modes.items():
         if mode == "commit":
             continue
         for p in _paths(kind, host_files):
             probe = p + "x" if p.endswith("/") else p
-            if subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--no-index", probe]).returncode != 0:
+            if subprocess.run(["git", "-C", str(repo), *SAFE_GIT_CONFIG,
+                               "check-ignore", "-q", "--no-index", probe]).returncode != 0:
                 problems.append(f"{kind}: {p} is not ignored (run apply)")
             for f in sorted(x for x in staged | committed if x == p or (p.endswith("/") and x.startswith(p))):
                 where = "staged" if f in staged else "already committed"
@@ -664,12 +674,13 @@ def check(repo: Path, modes: dict, host_files=()) -> list[str]:
         if mode != "strip":
             continue
         for f in fragments(kind, repo):
-            if not git(repo, "check-attr", "filter", "--", f).strip().endswith("filter: loome"):
+            if not safe_git(repo, "check-attr", "filter", "--", f).strip().endswith("filter: loome"):
                 problems.append(f"{kind}: {f} has no loome filter attribute (run apply)")
-            blob = subprocess.run(["git", "-C", str(repo), "show", f":{f}"], capture_output=True, text=True).stdout
+            blob = subprocess.run(["git", "-C", str(repo), *SAFE_GIT_CONFIG, "show", f":{f}"],
+                                  capture_output=True, text=True).stdout
             if clean(blob, f) != blob:
                 problems.append(f"{kind}: staged {f} still contains loome content")
-    if not git(repo, "config", "--get", "filter.loome.clean", check=False).strip():
+    if not safe_git(repo, "config", "--get", "filter.loome.clean", check=False).strip():
         problems.append("filter.loome.clean is not configured (run apply)")
     return problems
 

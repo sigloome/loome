@@ -12,6 +12,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_install import LoomeTestCase, sh  # noqa: E402
@@ -467,6 +468,284 @@ class ReposSyncTests(InitTestCase):
         self.assertIn("CONFLICT", p.stdout)
         self.assertIn("draft-<username>", self.hook(self.code / "svc_a"))
         self.ok(self.loome("doctor", "--user"))
+
+    def test_answers_file_and_recorded_answers_simplify_reruns(self):
+        answers = self.tmp / "init-answers.json"
+        answers.write_text(json.dumps({
+            "drop": ["modules/mixed"],
+            "keep": ["modules/mixed/skills/team-chat", "modules/notes"],
+            "clone_repos": True,
+        }))
+        p = self.init("--answers", str(answers))
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)  # secrets + trust dialog only
+        self.assertNotIn("REVIEW", p.stdout)
+        self.assertNotIn("modules/mixed/README.md", self.tracked())
+        self.assertIn("modules/mixed/skills/team-chat/SKILL.md", self.tracked())
+        self.assertIn("modules/notes/README.md", self.tracked())
+        self.assertTrue((self.code / "svc_a/AGENTS.md").is_file())
+        # A plain rerun without --answers or long flags reuses the recorded answers.
+        head = sh(self.target, "git", "rev-parse", "HEAD", env=self.env).stdout
+        p2 = self.init()
+        self.assertEqual(p2.returncode, 3, p2.stdout + p2.stderr)
+        self.assertNotIn("REVIEW", p2.stdout)
+        self.assertEqual(sh(self.target, "git", "rev-parse", "HEAD", env=self.env).stdout, head)
+
+    def test_yes_applies_recommended_defaults_for_review_items(self):
+        p = self.init("--yes")
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)  # secrets + missing business repo
+        self.assertNotIn("REVIEW  ", p.stdout)
+        self.assertIn("default modules/mixed: drop module, keep unique skill(s) team-chat", p.stdout)
+        self.assertIn("default modules/notes: keep for now", p.stdout)
+        files = self.tracked()
+        self.assertNotIn("modules/mixed/README.md", files)
+        self.assertIn("modules/mixed/skills/team-chat/SKILL.md", files)
+        self.assertIn("modules/notes/README.md", files)
+
+    def test_interactive_init_accepts_recommended_defaults_on_enter(self):
+        import pty
+        import select
+        import time
+
+        master, slave = pty.openpty()
+        cmd = [sys.executable, str(self.source / "install/loome.py"),
+               "init", "--to", str(self.target), "--from", str(self.ws)]
+        proc = None
+        out_chunks = []
+        try:
+            proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave,
+                                    cwd=self.outside, env=self.env, close_fds=True)
+            os.close(slave)
+            slave = -1
+            # Send enough newlines to accept every default prompt (env repo, 2 REVIEWs, scan skip, clone N).
+            os.write(master, b"\n\n\n\n\n\n")
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                r, _, _ = select.select([master], [], [], 0.2)
+                if r:
+                    try:
+                        data = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    out_chunks.append(data)
+                elif proc.poll() is not None:
+                    break
+        finally:
+            if slave >= 0:
+                os.close(slave)
+            os.close(master)
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=10)
+        text = b"".join(out_chunks).decode("utf-8", "replace")
+        self.assertEqual(proc.returncode, 3, text)
+        self.assertIn("Choice [1]:", text)
+        files = self.tracked()
+        self.assertNotIn("modules/mixed/README.md", files)
+        self.assertIn("modules/mixed/skills/team-chat/SKILL.md", files)
+        self.assertIn("modules/notes/README.md", files)
+
+    def test_drop_overrides_saved_keep_and_bad_answers_exit_2(self):
+        answers = self.tmp / "init-answers.json"
+        answers.write_text(json.dumps({"drop": ["modules/mixed"], "keep": ["modules/notes"]}))
+        self.init("--answers", str(answers))
+        self.assertIn("modules/notes/README.md", self.tracked())
+        # CLI --drop overrides the previously recorded keep for modules/notes: init stops copying
+        # updates from modules/notes and records the new choice in init-answers.json.
+        (self.ws / "modules/notes/README.md").write_text("v2\n")
+        sh(self.ws, "git", "commit", "-qam", "update notes", env=self.env)
+        p = self.init("--drop", "modules/notes")
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertNotEqual((self.target / "modules/notes/README.md").read_text(), "v2\n")
+        saved = json.loads((self.target / ".git/loome/init-answers.json").read_text())
+        self.assertIn("modules/notes", saved["drop"])
+        self.assertNotIn("modules/notes", saved["keep"])
+        # Malformed --answers exits 2 cleanly.
+        bad = self.tmp / "bad-answers.json"
+        bad.write_text("{not valid json")
+        p_bad = self.loome("init", "--to", str(self.target), "--from", str(self.ws),
+                           "--answers", str(bad))
+        self.assertEqual(p_bad.returncode, 2, p_bad.stdout + p_bad.stderr)
+        # Non-persisted --scan never stalls a subsequent plain rerun.
+        extra = self.git_init(self.code / "unregistered-extra")
+        (extra / "README.md").write_text("# x\n")
+        sh(extra, "git", "add", "-A", env=self.env)
+        sh(extra, "git", "commit", "-qm", "i", env=self.env)
+        p_scan = self.init("--scan", str(self.code))
+        self.assertIn("unregistered repo(s) discovered", p_scan.stdout)
+        p_plain = self.init()
+        self.assertNotIn("unregistered repo(s) discovered", p_plain.stdout)
+
+    def test_scan_discovers_and_registers_repos_for_agent_and_yes(self):
+        # Create two local git repos next to the project repo plus an ssh:// repo and a nested repo.
+        for name in ("app-alpha", "app-beta"):
+            repo = self.git_init(self.code / name)
+            (repo / "README.md").write_text(f"# {name}\n")
+            sh(repo, "git", "add", "-A", env=self.env)
+            sh(repo, "git", "commit", "-qm", "init", env=self.env)
+            sh(repo, "git", "remote", "add", "origin",
+               f"https://user:secretpass@git.example.invalid/team/{name}.git", env=self.env)
+        ssh_repo = self.git_init(self.code / "app-ssh")
+        (ssh_repo / "README.md").write_text("# ssh\n")
+        sh(ssh_repo, "git", "add", "-A", env=self.env)
+        sh(ssh_repo, "git", "commit", "-qm", "init", env=self.env)
+        sh(ssh_repo, "git", "remote", "add", "origin",
+           "ssh://git:sshpass@git.example.invalid:2222/team/app-ssh.git", env=self.env)
+
+        # Non-interactive without --yes reports discovered repos for the initializing agent.
+        p = self.init("--drop", "modules/mixed", "--drop", "modules/notes", "--scan", str(self.code))
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("DISCOVERED app-alpha", p.stdout)
+        self.assertIn("DISCOVERED app-beta", p.stdout)
+        self.assertIn("ssh://git@git.example.invalid:2222/team/app-ssh.git", p.stdout)
+        self.assertNotIn("secretpass", p.stdout)
+        self.assertNotIn("sshpass", p.stdout)
+        self.assertIn("unregistered repo(s) discovered", p.stdout)
+
+        # --register-repo picks only app-alpha; URL credentials are stripped.
+        p2 = self.init("--scan", str(self.code), "--register-repo", "app-alpha")
+        self.assertEqual(p2.returncode, 3, p2.stdout + p2.stderr)
+        reg = (self.target / "project/repositories.md").read_text()
+        self.assertIn("https://git.example.invalid/team/app-alpha.git", reg)
+        self.assertNotIn("secretpass", reg)
+        self.assertNotIn("app-beta", reg)
+        mapped = json.loads((self.home / ".loome/local/repos.json").read_text())["projects"]
+        self.assertIn(str((self.code / "app-alpha").resolve()), mapped[str(self.target.resolve())])
+
+        # --scan with --yes registers the remaining repos too and runs repos sync.
+        p3 = self.init("--scan", str(self.code), "--yes")
+        self.assertEqual(p3.returncode, 3, p3.stdout + p3.stderr)
+        reg2 = (self.target / "project/repositories.md").read_text()
+        self.assertIn("app-beta", reg2)
+        self.assertIn("ssh://git@git.example.invalid:2222/team/app-ssh.git", reg2)
+        mapped2 = json.loads((self.home / ".loome/local/repos.json").read_text())["projects"]
+        self.assertIn(str((self.code / "app-beta").resolve()), mapped2[str(self.target.resolve())])
+        self.ok(self.loome("doctor", "--user"))
+
+    def test_scan_works_on_a_fresh_project_repo_without_from(self):
+        svc = self.git_init(self.code / "svc-new")
+        (svc / "README.md").write_text("# svc-new\n")
+        sh(svc, "git", "add", "-A", env=self.env)
+        sh(svc, "git", "commit", "-qm", "init", env=self.env)
+        fresh = self.code / "brand-new-proj"
+        p = self.loome("init", "--to", str(fresh), "--scan", str(self.code), "--yes")
+        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+        self.assertTrue((fresh / "project/repositories.md").is_file())
+        self.assertTrue((fresh / ".loome/config/project.json").is_file())
+        mapped = json.loads((self.home / ".loome/local/repos.json").read_text())["projects"]
+        self.assertIn(str(svc.resolve()), mapped[str(fresh.resolve())])
+        self.ok(self.loome("doctor", "--user"))
+
+    def test_docker_feedback_reruns_idempotency_and_registry_filters(self):
+        # Set up remote project and env repos for --clone / --person URL reruns (#1, #8).
+        proj_remote = self.git_init(self.tmp / "remote" / "proj-clone")
+        (proj_remote / ".loome/config").mkdir(parents=True)
+        (proj_remote / ".loome/config/project.json").write_text(json.dumps({"project": "team-x"}))
+        (proj_remote / "project").mkdir()
+        # Registry with real repo, third-party section, dependency section, .gitmodules prose,
+        # and loome-clone: off (#4).
+        (proj_remote / "project/repositories.md").write_text(
+            "## 业务仓库\n\n"
+            "| 仓库 | 路径 | 说明 |\n|---|---|---|\n"
+            f"| [svc_a]({self.tmp / 'remote' / 'svc_a'}) | `../svc_a` | service |\n"
+            "| [optout](https://git.example.invalid/optout.git) | `../optout` | loome-clone: off |\n\n"
+            "## 第三方仓库\n\n"
+            "| 仓库 | 路径 | 说明 |\n|---|---|---|\n"
+            "| [third](https://git.example.invalid/third.git) | `../third` | vendor |\n\n"
+            "## 依赖仓库\n\n"
+            "| 仓库 | 路径 | 说明 |\n|---|---|---|\n"
+            "| [infra_config](https://git.example.invalid/deploy.git) | `../deploy` | "
+            "note: `.gitmodules` points to `../infra_config.git` |\n",
+            encoding="utf-8",
+        )
+        sh(proj_remote, "git", "add", "-A", env=self.env)
+        sh(proj_remote, "git", "commit", "-qm", "init", env=self.env)
+
+        env_remote = self.git_init(self.tmp / "remote" / "env-clone")
+        (env_remote / "environments").mkdir()
+        (env_remote / "environments/local.json").write_text(json.dumps({
+            "hosts": {"claude-code": {
+                "hooks": [{"event": "SessionStart", "group": {
+                    "matcher": "startup",
+                    "hooks": [{"type": "command", "command": "missing-tool-xyz --check"}],
+                }}],
+                "settings": {"sandbox": {"filesystem": {"allowWrite": ["/private/tmp", "/private/var/folders"]}}},
+            }},
+        }))
+        sh(env_remote, "git", "add", "-A", env=self.env)
+        sh(env_remote, "git", "commit", "-qm", "init", env=self.env)
+
+        cloned_target = self.code / "proj-clone"
+        env_url = f"file://{env_remote}"
+        p1 = self.loome("init", "--clone", str(proj_remote), "--to", str(cloned_target),
+                        "--person", env_url, "--clone-repos", "--yes")
+        self.assertIn(p1.returncode, (0, 3), p1.stdout + p1.stderr)
+        self.assertIn(f"{self.code / 'env-clone'}: cloned", p1.stdout)
+        # Loome's own built-in hooks must not be captured into the user's env repo.
+        env_local = (self.code / "env-clone/environments/local.json").read_text()
+        self.assertNotIn("secret_guard.py", env_local)
+        self.assertNotIn("commit_gate.py", env_local)
+        # #4: only svc_a was cloned (not third-party, dependency, prose .gitmodules, or loome-clone: off).
+        self.assertTrue((self.code / "svc_a/AGENTS.md").is_file())
+        self.assertFalse((self.code / "optout").exists())
+        self.assertFalse((self.code / "third").exists())
+        self.assertFalse((self.code / "deploy").exists())
+        self.assertFalse((self.code / "infra_config.git").exists())
+        # #5: no premature "the mapped projects changed: run install --user" during init.
+        self.assertNotIn("the mapped projects changed: run install --user", p1.stdout)
+        # #2: missing hook executable is surfaced in NEEDS YOU and doctor WARN.
+        self.assertIn("missing-tool-xyz", p1.stdout)
+        # #3: missing host CLI on PATH surfaces as doctor WARN and init NOTE (not NEEDS YOU).
+        empty_path_env = dict(self.env, PATH="/usr/bin:/bin")
+        d_cli = self.loome("doctor", "--user", env=empty_path_env)
+        self.assertEqual(d_cli.returncode, 0, d_cli.stdout + d_cli.stderr)
+        self.assertIn("host CLI not found on PATH: claude", d_cli.stdout)
+        self.assertIn("host CLI not found on PATH: codex", d_cli.stdout)
+        # Capture settings.json bytes and merge-reports count after first run (#6, #7).
+        settings_path = self.home / ".claude/settings.json"
+        settings_before = settings_path.read_bytes()
+        reports_dir = cloned_target / "local/merge-reports"
+        reports_before = sorted(reports_dir.glob("*")) if reports_dir.is_dir() else []
+
+        # #1 & #8: rerun with same --clone URL and --person URL succeeds and prints "exists".
+        p2 = self.loome("init", "--clone", str(proj_remote), "--to", str(cloned_target),
+                        "--person", env_url, "--clone-repos", "--yes")
+        self.assertIn(p2.returncode, (0, 3), p2.stdout + p2.stderr)
+        self.assertIn(f"{self.code / 'env-clone'}: exists", p2.stdout)
+        self.assertNotIn(f"{self.code / 'env-clone'}: cloned", p2.stdout)
+        # #6: settings.json is byte-identical on rerun (no key pruning/reordering).
+        self.assertEqual(settings_path.read_bytes(), settings_before)
+        # #7: rerun writes no empty merge report.
+        reports_after = sorted(reports_dir.glob("*")) if reports_dir.is_dir() else []
+        self.assertEqual(reports_after, reports_before)
+
+        # #1 negative case: --clone with a DIFFERENT remote into existing target fails with exit 2.
+        other_remote = self.git_init(self.tmp / "remote" / "other-proj")
+        (other_remote / "README.md").write_text("# other\n")
+        sh(other_remote, "git", "add", "-A", env=self.env)
+        sh(other_remote, "git", "commit", "-qm", "i", env=self.env)
+        p_diff = self.loome("init", "--clone", str(other_remote), "--to", str(cloned_target))
+        self.assertEqual(p_diff.returncode, 2, p_diff.stdout + p_diff.stderr)
+
+    def test_claude_sandbox_paths_normalize_on_non_macos(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "claude_adapter_linux_test",
+            str(self.source / "adapters/claude-code/adapter.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        host = {"settings": {"sandbox": {"filesystem": {
+            "allowWrite": ["/private/tmp", "/private/no-such-var-folders", "/tmp/work"],
+            "allowRead": ["/private/tmp", "/private/no-such-dir-loome"],
+        }}}}
+        with mock.patch.object(mod.sys, "platform", "linux"), \
+                mock.patch.object(mod.tempfile, "gettempdir", return_value="/tmp"):
+            rendered = dict((tuple(p), v) for kind, p, v in mod.render_host(host, {}) if kind == "member")
+        self.assertEqual(rendered[("sandbox", "filesystem", "allowWrite")], ["/tmp", "/tmp/work"])
+        self.assertEqual(rendered[("sandbox", "filesystem", "allowRead")], ["/tmp"])
 
 
 MINE_TABLE = ('[mcp_servers.mine]\ncommand = "/opt/mine/bin/mine"\nargs = ["--serve"]\n'

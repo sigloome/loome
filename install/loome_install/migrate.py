@@ -33,10 +33,11 @@ from __future__ import annotations
 
 import hashlib
 import io
+import ipaddress
 import json
 import re
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 from . import mcp_config, permissions, pointers, secrets
 from . import posture as posture_mod
@@ -156,12 +157,39 @@ class Migration:
 
 
 def _in_app_bundle(command) -> bool:
-    """A command inside an application bundle (/Applications/Foo.app/...) belongs to that app."""
-    return isinstance(command, str) and bool(re.search(
-        r"^(?:/System|/Volumes/[^/]+|~|/Users/[^/]+)?/Applications/(?:[^/]+/)*[^/]+\.app/", command))
+    """A command inside a macOS application bundle (/Applications/Foo.app/... or
+    any *.app/Contents/... path, including relative paths like ./App.app/Contents/...)
+    belongs to that installed application, not the person's portable env repo."""
+    if not isinstance(command, str):
+        return False
+    if re.search(r"^(?:/System|/Volumes/[^/]+|~|/Users/[^/]+)?/Applications/(?:[^/]+/)*[^/]+\.app/",
+                 command):
+        return True
+    return bool(re.search(r"\.app/Contents/", command))
 
 
-def _server(m: Migration, name: str, raw: dict, source: str) -> dict | None:
+def _is_loopback_url(url) -> bool:
+    """An HTTP/HTTPS URL targeting this machine (127.x, localhost, ::1, 0.0.0.0, ::, *.local)."""
+    if not isinstance(url, str):
+        return False
+    try:
+        host = (urlparse(url).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".localhost", ".local")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_unspecified
+
+
+def _server(m: Migration, name: str, raw: dict, source: str, user: bool = False) -> dict | None:
     where = f"{source} server {name}"
     if _ID_NAME.match(name) or not mcp_config.NAME.match(name):
         m.add("machine", source, f"server {name}", "an id, not a shareable name")
@@ -172,10 +200,18 @@ def _server(m: Migration, name: str, raw: dict, source: str) -> dict | None:
     _check_types(where, raw)
     for key in raw.get("dropped_keys", []):
         m.add("dropped", source, f"server {name}: {key}", "no connectors.json form (host-only setting)")
-    if _in_app_bundle(raw.get("command")):
-        m.add("machine", source, f"server {name}: command {raw['command']}",
+    if _in_app_bundle(raw.get("command")) or any(_in_app_bundle(a) for a in raw.get("args") or []):
+        m.add("machine", source, f"server {name}: command {raw.get('command', '')}",
               "lives inside an application bundle: the application's connector on this machine, "
               "not the person's")
+        return None
+    if user and isinstance(raw.get("command"), str) and raw["command"].startswith(("./", "../")):
+        m.add("machine", source, f"server {name}: command {raw['command']}",
+              "relative executable path depends on this machine's working directory; not portable")
+        return None
+    if user and _is_loopback_url(raw.get("url")):
+        m.add("machine", source, f"server {name}: url {raw['url']}",
+              "points to a local-machine address (loopback/device server); stays on this machine")
         return None
     out: dict = {}
     if raw.get("command"):
@@ -385,7 +421,7 @@ def collect(source: Path, repo: Path) -> list[dict]:
     return found
 
 
-def _declare_servers(m: Migration, reads: list[dict]) -> tuple[dict, dict]:
+def _declare_servers(m: Migration, reads: list[dict], user: bool = False) -> tuple[dict, dict]:
     """({name: declaration}, {name: source}) from every adapter's servers; one per name."""
     servers: dict = {}
     first: dict[str, str] = {}
@@ -394,7 +430,7 @@ def _declare_servers(m: Migration, reads: list[dict]) -> tuple[dict, dict]:
             src = raw.get("source", r["adapter"])
             one = Migration()  # this declaration's report, merged unless it repeats one already read
             one._values = m._values  # secret names are unique across all servers
-            decl = _server(one, name, raw, src)
+            decl = _server(one, name, raw, src, user=user)
             m.secret_values |= one.secret_values
             if decl is not None and name in servers:
                 if servers[name] == decl:
@@ -616,7 +652,7 @@ def build_user(source: Path) -> tuple[Migration, dict]:
     """(report, {part name: bytes}) for the user-level host config; parts are person-layer files."""
     m = Migration()
     reads = collect_user(source)
-    servers, first = _declare_servers(m, reads)
+    servers, first = _declare_servers(m, reads, user=True)
     pol, _ = _sort_rules(m, reads, servers, source, user=True, rendered=loome_rendered())
     posture = _posture(m, reads)
     hosts = _hosts(m, reads)

@@ -27,6 +27,9 @@ import json
 import os
 import re
 import shlex
+import shutil
+import sys
+import tempfile
 from pathlib import Path
 
 
@@ -107,12 +110,14 @@ def render_permissions(policy: dict, ctx: dict) -> dict:
         # The user install lives outside every project: without this, reading loome's
         # own skills and docs under it asks for permission in each session.
         out["additionalDirectories"] = [ctx["root"]]
-        # ...but never the secrets file kept in it ("//" marks an absolute path; the
-        # ~ form also covers reads through a symlinked ~/.loome).
+        # Deny edits/writes to the secrets file without adding a Read(...) deny:
+        # Claude Code turns Read(...) denies into Seatbelt denyRead rules, which
+        # blocks sandboxed `loome doctor`, `status`, `secret check` and `secret-exec`.
+        # Model reads of secrets.env are blocked by the built-in secret-guard hook.
         deny = out.setdefault("deny", [])
-        deny.append(f"Read(/{ctx['root']}/secrets.env)")
+        deny.append(f"Edit(/{ctx['root']}/secrets.env)")
         if ctx["ref"].startswith("~/"):
-            deny.append(f"Read({ctx['ref']}/secrets.env)")
+            deny.append(f"Edit({ctx['ref']}/secrets.env)")
         # In the local environment only: sessions in a business repo read their project's
         # rules and docs without asking (read-only; the projects in `loome repos sync`'s map).
         reads = [f"Read(/{p}/**)" for p in _mapped_projects(Path(ctx["root"]))]
@@ -191,6 +196,26 @@ def _home_values(value, to_mark: bool):
     return value
 
 
+def _platform_sandbox_paths(value):
+    """Map macOS temp paths (`/private/tmp`, `/private/var/folders`) when rendering on non-macOS."""
+    if sys.platform == "darwin" or not isinstance(value, list):
+        return value
+    out = []
+    for item in value:
+        if not isinstance(item, str):
+            out.append(item)
+            continue
+        if item == "/private/tmp":
+            mapped = tempfile.gettempdir()
+            if mapped not in out:
+                out.append(mapped)
+        elif item.startswith("/private/") and not Path(item).exists():
+            continue
+        elif item not in out:
+            out.append(item)
+    return out
+
+
 def render_host(host: dict, ctx: dict) -> list:
     """The user's own host settings recorded in the env repo (`hosts.claude-code` of
     environments/local.json): ("list", path, item) for each hook group and ("member", path,
@@ -204,8 +229,73 @@ def render_host(host: dict, ctx: dict) -> list:
             if isinstance(v, dict) and v:
                 leaves(v, path + [k])
             else:
-                out.append(("member", path + [k], _home_values(v, False)))
+                val = _home_values(v, False)
+                if path == ["sandbox", "filesystem"] and k in ("allowWrite", "allowRead"):
+                    val = _platform_sandbox_paths(val)
+                out.append(("member", path + [k], val))
     leaves(host.get("settings") or {}, [])
+    return out
+
+
+_SHELL_BUILTINS = {"[", "if", "for", "while", "case", "cd", "export", "exec", "true", "false"}
+
+
+def _missing_hook_targets(command: str) -> list[str]:
+    """Check whether a non-loome hook command's executable (or absolute script path) is missing."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return []
+    if not tokens:
+        return []
+    first = os.path.expanduser(os.path.expandvars(tokens[0]))
+    if first in _SHELL_BUILTINS or "=" in tokens[0]:
+        return []
+    missing: list[str] = []
+    if "/" in first:
+        if not Path(first).exists():
+            missing.append(first)
+    elif shutil.which(first) is None:
+        missing.append(first)
+    # Also check an immediate absolute script argument (e.g. `node /home/u/.ext-suite/bin/entry.mjs`).
+    for tok in tokens[1:3]:
+        if tok.startswith("-"):
+            continue
+        cand = os.path.expanduser(os.path.expandvars(tok))
+        if os.path.isabs(cand) and not Path(cand).exists() and cand not in missing:
+            missing.append(cand)
+        break
+    return missing
+
+
+def doctor_warnings(ctx: dict, is_ours) -> list[str]:
+    """Host-specific warnings for doctor: missing `claude` CLI and missing user hook executables."""
+    if ctx["kind"] != "user":
+        return []
+    out: list[str] = []
+    if shutil.which("claude") is None:
+        out.append("host CLI not found on PATH: claude (config written; install the CLI to use it)")
+    settings_path = _config_dir() / "settings.json"
+    if not settings_path.is_file():
+        return out
+    try:
+        hooks = (json.loads(settings_path.read_text(encoding="utf-8")).get("hooks") or {})
+    except (OSError, ValueError, AttributeError):
+        return out
+    if not isinstance(hooks, dict):
+        return out
+    for event, groups in sorted(hooks.items()):
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict) or is_ours(group):
+                continue
+            for handler in group.get("hooks") or []:
+                cmd = handler.get("command") if isinstance(handler, dict) else None
+                if not isinstance(cmd, str):
+                    continue
+                missing = _missing_hook_targets(cmd)
+                if missing:
+                    out.append(f"Claude Code hook {event} references missing executable/script: "
+                               f"{', '.join(missing)} (install the tool or update the hook in your env repo)")
     return out
 
 
@@ -385,8 +475,12 @@ def migrate_read_user(ctx: dict) -> dict:
         perms = data.get("permissions") or {}
         if not isinstance(perms, dict):
             raise ValueError(f"{rel}: 'permissions' must be an object")
-        # What loome's own user install renders (render_permissions) is not the user's.
-        own = {f"Read(/{ctx['root']}/secrets.env)", f"Read({ctx['ref']}/secrets.env)"}
+        # What loome's own user install renders (render_permissions) is not the user's
+        # (including legacy Read(...) denies from older installs before secret-guard).
+        own = {
+            f"Edit(/{ctx['root']}/secrets.env)", f"Edit({ctx['ref']}/secrets.env)",
+            f"Read(/{ctx['root']}/secrets.env)", f"Read({ctx['ref']}/secrets.env)",
+        }
         for decision in ("allow", "ask", "deny"):
             rules = perms.get(decision) or []
             if not isinstance(rules, list):
@@ -437,7 +531,8 @@ def migrate_read_user(ctx: dict) -> dict:
                     out["notes"].append({"source": rel, "item": f"hooks.{event}", "layer": "dropped",
                                          "why": "a hook group without a command"})
                     continue
-                if any(ctx["ref"] in c or ctx["root"] in c for c in cmds):
+                loome_refs = (ctx["ref"], ctx["root"], "$HOME/.loome", "${HOME}/.loome", "~/.loome")
+                if any(any(ref in c for ref in loome_refs) for c in cmds):
                     continue  # loome's own hook (or a user extension it renders)
                 # Recorded as it is (by command, never run): restore renders it back.
                 out["host"].setdefault("hooks", []).append(

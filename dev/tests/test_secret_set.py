@@ -89,6 +89,17 @@ class SecretSetTests(LoomeTestCase):
         self.assertEqual(check.returncode, 0, check.stdout)
         self.assertNotIn("pm-GITLAB_TOKEN", check.stdout + check.stderr)
 
+    def test_unreadable_secrets_env_warns_instead_of_crashing_doctor_and_status(self):
+        self.dotenv.write_text("GITLAB_TOKEN=fake\n")
+        os.chmod(self.dotenv, 0o000)
+        self.addCleanup(os.chmod, self.dotenv, 0o600)
+        doc = self.loome("doctor", "--user")
+        self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+        self.assertIn("cannot be read", doc.stdout)
+        st = self.loome("status", "--user")
+        self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+        self.assertIn("health: ok", st.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

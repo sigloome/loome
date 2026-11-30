@@ -9,6 +9,7 @@ from . import ledger as ledger_mod
 from . import extensions, installer, mcp_config, pointers, repos, secrets
 from .common import (
     CONFIG_NAME,
+    INSTALLED_GROUPS,
     LEDGER_NAME,
     LOCAL_NAME,
     USER_NAME,
@@ -17,7 +18,7 @@ from .common import (
     is_excluded,
     is_ignored,
     resolve_state_root,
-    git,
+    safe_git,
     sha256_file,
     user_scope,
 )
@@ -27,8 +28,47 @@ EXIT_PROBLEMS = 1
 EXIT_ERROR = 2
 
 
-def diagnose(scope: Scope) -> tuple[list[str], list[str]]:
-    """Return (problems, warnings). Raises LoomeError when it cannot check."""
+def _repo_adapters_match(repo_root: Path, trusted_root: Path) -> bool:
+    """True when every pointer spec and adapter module in a repo install is a regular file
+    inside repo_root whose bytes match trusted_root (no extra or modified adapter code)."""
+    repo_res = repo_root.resolve()
+    for group in INSTALLED_GROUPS:
+        base = repo_root / group
+        if not base.is_dir():
+            continue
+        if base.is_symlink():
+            return False
+        for path in base.rglob("*"):
+            if path.is_symlink() and path.is_dir():
+                return False
+            rel = path.relative_to(repo_root)
+            if is_excluded(rel):
+                continue
+            is_spec = path.name == "pointers.json"
+            is_adapter_py = group == "adapters" and path.suffix == ".py"
+            if not (is_spec or is_adapter_py):
+                continue
+            if path.is_symlink() or not path.is_file():
+                return False
+            if not path.resolve().is_relative_to(repo_res):
+                return False
+            other = trusted_root / rel
+            if not other.is_file() or other.is_symlink():
+                return False
+            try:
+                if path.read_bytes() != other.read_bytes():
+                    return False
+            except OSError:
+                return False
+    return True
+
+
+def diagnose(scope: Scope, trusted_root: Path | None = None) -> tuple[list[str], list[str]]:
+    """Return (problems, warnings). Raises LoomeError when it cannot check.
+
+    When checking a repo install from another launcher (trusted_root != scope.root),
+    never import or execute adapter modules from the repo install itself.
+    """
     led = ledger_mod.load(scope)
     if led is None:
         raise LoomeError(f"no install ledger at {scope.ledger}; run loome install first")
@@ -62,44 +102,58 @@ def diagnose(scope: Scope) -> tuple[list[str], list[str]]:
         if rel not in led["files"]:
             problems.append(f"unmanaged: {rel}")
 
-    # Pointers are recomputed from the installed copy, then compared with disk.
-    found = pointers.discover(scope, [root])
-    want = pointers.desired(root, scope, found)
-    found_keys = {pointers.key(r) for r in found}
-    want_keys = {pointers.key(r) for r in want}
-    skipped = installer.skipped_pointers(scope)
-    for rec in want:
-        if pointers.key(rec) not in found_keys:
-            why = pointers.blocker(scope, rec, set())
-            if why and pointers.key(rec) in skipped:
-                # The user asked (install --skip-conflicts) to leave their own entry in place.
-                warnings.append(f"pointer skipped, your entry is left in place: "
-                                f"{pointers.describe(rec)} ({why})")
-                continue
-            problems.append(f"pointer missing: {pointers.describe(rec)}"
-                            + (f" ({why})" if why else ""))
-    for rec in found:
-        if pointers.key(rec) not in want_keys:
-            problems.append(f"pointer stale: {pointers.describe(rec)}")
-        else:
-            issue = pointers.problem(scope, rec)
-            if issue:
-                problems.append(f"pointer broken: {issue}")
+    # Never import adapter code from a repo install other than the running launcher.
+    foreign_repo = (scope.kind == "repo" and trusted_root is not None
+                    and root.resolve() != trusted_root.resolve())
+    code_root = trusted_root if foreign_repo else root
+    can_run_adapters = (not foreign_repo) or _repo_adapters_match(root, trusted_root)
 
-    # Host-specific advice (e.g. hooks a host will not run until trusted).
-    pattern = pointers.command_pattern(scope, root)
-    for _pkg, mod in pointers.adapter_modules(root, scope):
-        if hasattr(mod, "doctor_warnings"):
-            warnings.extend(mod.doctor_warnings(
-                pointers.adapter_context(scope),
-                lambda item: any(pattern.search(c) for c in pointers.commands_in(item))))
+    if can_run_adapters:
+        # Pointers are recomputed from the trusted tree, then compared with disk.
+        found = pointers.discover(scope, [code_root])
+        want = pointers.desired(code_root, scope, found)
+        found_keys = {pointers.key(r) for r in found}
+        want_keys = {pointers.key(r) for r in want}
+        skipped = installer.skipped_pointers(scope)
+        for rec in want:
+            if pointers.key(rec) not in found_keys:
+                why = pointers.blocker(scope, rec, set())
+                if why and pointers.key(rec) in skipped:
+                    # The user asked (install --skip-conflicts) to leave their own entry in place.
+                    warnings.append(f"pointer skipped, your entry is left in place: "
+                                    f"{pointers.describe(rec)} ({why})")
+                    continue
+                problems.append(f"pointer missing: {pointers.describe(rec)}"
+                                + (f" ({why})" if why else ""))
+        for rec in found:
+            if pointers.key(rec) not in want_keys:
+                problems.append(f"pointer stale: {pointers.describe(rec)}")
+            else:
+                issue = pointers.problem(scope, rec)
+                if issue:
+                    problems.append(f"pointer broken: {issue}")
+
+        # Host-specific advice (e.g. hooks a host will not run until trusted).
+        pattern = pointers.command_pattern(scope, code_root)
+        for _pkg, mod in pointers.adapter_modules(code_root, scope):
+            if hasattr(mod, "doctor_warnings"):
+                warnings.extend(mod.doctor_warnings(
+                    pointers.adapter_context(scope),
+                    lambda item: any(pattern.search(c) for c in pointers.commands_in(item))))
+    else:
+        warnings.append(
+            f"repo install at {root} has adapter code or pointer specs differing from this "
+            "launcher; skipped pointer and adapter checks for safety (review the repo before "
+            f"running `python3 {root}/install/loome.py doctor`)"
+        )
 
     # The user's own extensions: clashes, missing content or externals, project denies.
-    ids = [sp.get("id") for sp in pointers.load_specs(root, scope) if sp.get("kind") == "hook"]
-    ext_problems, ext_warnings = extensions.check(
-        scope, pointers.skills_in(root), ids, extensions.git_toplevel(Path.cwd()))
-    problems.extend(ext_problems)
-    warnings.extend(ext_warnings)
+    if can_run_adapters:
+        ids = [sp.get("id") for sp in pointers.load_specs(code_root, scope) if sp.get("kind") == "hook"]
+        ext_problems, ext_warnings = extensions.check(
+            scope, pointers.skills_in(code_root), ids, extensions.git_toplevel(Path.cwd()))
+        problems.extend(ext_problems)
+        warnings.extend(ext_warnings)
 
     if scope.kind == "repo":
         if not is_ignored(scope.host, pointers.LOCAL_PROBE):
@@ -136,9 +190,8 @@ _UNTRACK = " (untrack it with `git rm --cached <path>`, then ignore it)"
 
 def _tracked(repo: Path, prefix: str = "") -> list[str]:
     try:
-        # No fsmonitor: a repo's own config must not make doctor run its command.
-        proc = git(repo, "-c", "core.fsmonitor=false", "ls-files", "-z", "--", prefix or ".",
-                   check=False)
+        # No fsmonitor/hooks/diff drivers: a repo's own config must not make doctor run its command.
+        proc = safe_git(repo, "ls-files", "-z", "--", prefix or ".", check=False)
     except OSError:  # no git on this machine: nothing to report
         return []
     return [f for f in proc.stdout.split("\0") if f] if proc.returncode == 0 else []

@@ -81,6 +81,7 @@ from .common import (
     is_excluded,
     is_ignored,
     rmdir_empty,
+    safe_git,
     write_atomic,
 )
 
@@ -129,13 +130,22 @@ def load_specs(tree: Path, scope: Scope) -> list[dict]:
 
 def load_module(tree: Path, spec: dict):
     """The adapter module a spec's package names in its pointers.json, or None."""
-    if not spec.get("module"):
+    mod_name = spec.get("module")
+    if not mod_name:
         return None
-    path = Path(spec.get("tree", tree)) / spec["declared_by"] / spec["module"]
+    if not isinstance(mod_name, str):
+        raise LoomeError(f"{spec['declared_by']}: module must be a string")
+    root_res = Path(spec.get("tree", tree)).resolve()
+    base = (root_res / spec["declared_by"]).resolve()
+    if not base.is_relative_to(root_res):
+        raise LoomeError(f"{spec['declared_by']}: module path escapes tree")
+    path = (base / mod_name).resolve()
+    if not path.is_relative_to(base) or not path.is_file():
+        raise LoomeError(f"{spec['declared_by']}: module {mod_name} not found")
     name = "loome_adapter_" + re.sub(r"\W", "_", spec["declared_by"])
     mod_spec = importlib.util.spec_from_file_location(name, path)
-    if mod_spec is None or not path.is_file():
-        raise LoomeError(f"{spec['declared_by']}: module {spec['module']} not found")
+    if mod_spec is None or mod_spec.loader is None:
+        raise LoomeError(f"{spec['declared_by']}: module {mod_name} not found")
     mod = importlib.util.module_from_spec(mod_spec)
     mod_spec.loader.exec_module(mod)
     return mod
@@ -300,7 +310,7 @@ def _frontmatter_kind(path: Path) -> str | None:
 
 def _expand_value(value, scope: Scope):
     if isinstance(value, str):
-        return value.replace("{loome}", scope.ref)
+        return value.replace("{loome}", scope.ref).replace("{loome_root}", str(scope.root))
     if isinstance(value, list):
         return [_expand_value(v, scope) for v in value]
     if isinstance(value, dict):
@@ -1617,13 +1627,33 @@ def _prune_empty(data: dict, path: list) -> None:
             break
 
 
+def list_tail_matches(scope: Scope, file: str, path: list, values: list) -> bool:
+    """True when the JSON list at `file`/`path` already ends with `values` in exact order
+    and contains none of `values` earlier in the list."""
+    if not values:
+        return False
+    try:
+        lst = _json_list(_read_json(scope.host / file), list(path), create=False)
+    except (OSError, ValueError):
+        return False
+    if not lst or len(lst) < len(values):
+        return False
+    n = len(values)
+    want_json = [json.dumps(v, sort_keys=True) for v in values]
+    tail_json = [json.dumps(v, sort_keys=True) for v in lst[-n:]]
+    if tail_json != want_json:
+        return False
+    want_set = set(want_json)
+    return not any(json.dumps(v, sort_keys=True) in want_set for v in lst[:-n])
+
+
 def git_config_get(repo: Path, key_: str) -> str | None:
-    proc = git(repo, "config", "--local", "--get", key_, check=False)
+    proc = git(repo, "-c", "core.fsmonitor=false", "config", "--local", "--get", key_, check=False)
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
 def _active_default_hooks(repo: Path) -> list[str]:
-    proc = git(repo, "rev-parse", "--git-path", "hooks", check=False)
+    proc = git(repo, "-c", "core.fsmonitor=false", "rev-parse", "--git-path", "hooks", check=False)
     if proc.returncode != 0:
         return []
     hooks = Path(proc.stdout.strip())
@@ -1917,7 +1947,7 @@ def toml_remove_table(text: str, path: list) -> str:
 def clone_scope(user: Scope, clone: Path) -> Scope:
     """The scope restore writes a clone's permission rules with; its root (where the
     ownership record lives) is <git dir>/loome of that clone or worktree."""
-    proc = git(clone, "rev-parse", "--absolute-git-dir", check=False)
+    proc = safe_git(clone, "rev-parse", "--absolute-git-dir", check=False)
     git_dir = Path(proc.stdout.strip()) if proc.returncode == 0 and proc.stdout.strip() \
         else clone / ".git"
     return Scope("repo", clone, git_dir / "loome")

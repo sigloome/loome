@@ -18,7 +18,10 @@
       "clone_file": ".claude/settings.local.json",
       "dir_env": {"CLAUDE_CONFIG_DIR": ".claude"},
       "path": ["permissions"],
-      "legacy_values": {"allow": ["Bash(python3 {loome}/install/loome.py doctor:*)"]}
+      "legacy_values": {
+        "allow": ["Bash(python3 {loome}/install/loome.py doctor:*)"],
+        "deny": ["Read({loome}/secrets.env)", "Read(/{loome_root}/secrets.env)"]
+      }
     },
     {
       "kind": "hook-host",

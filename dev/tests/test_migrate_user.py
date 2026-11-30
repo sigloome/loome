@@ -253,6 +253,42 @@ class MigrateUserTests(LoomeTestCase):
         self.assertEqual(self.loome("migrate", "user", "--to", str(self.person),
                                     "--from", str(self.repo)).returncode, 2)
 
+    def test_app_bundle_and_machine_local_connectors_stay_in_machine_layer(self):
+        data = json.loads((self.home / ".claude.json").read_text())
+        data["mcpServers"]["node_repl"] = {
+            "type": "stdio",
+            "command": "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl",
+            "args": [],
+        }
+        data["mcpServers"]["computer-use"] = {
+            "type": "stdio",
+            "command": "./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient",
+            "args": ["mcp"],
+            "cwd": ".",
+        }
+        data["mcpServers"]["app-in-args"] = {
+            "type": "stdio",
+            "command": "node",
+            "args": ["/Applications/Helper.app/Contents/Resources/mcp.js"],
+        }
+        data["mcpServers"]["local-ios-sim"] = {"type": "http", "url": "http://127.0.0.1:18302/mcp"}
+        data["mcpServers"]["local-mobile"] = {"type": "http", "url": "http://localhost:18301/mcp"}
+        data["mcpServers"]["ipv6-dev"] = {"type": "http", "url": "http://[::1]:18303/mcp"}
+        data["mcpServers"]["bad-ipv6"] = {"type": "http", "url": "http://[::1/mcp"}
+        data["mcpServers"]["rel-helper"] = {"type": "stdio", "command": "./local-bin/helper"}
+        self.write(self.home / ".claude.json", data)
+        rep = json.loads(self.ok(self.migrate("--json")).stdout)
+        servers = mcp_config.load_file(self.person / "connectors.json", "connectors.json")
+        self.assertEqual(sorted(servers), ["docs", "gitlab", "search"])
+        machine_items = " ".join(i["item"] for i in rep["machine"])
+        for name in ("node_repl", "computer-use", "app-in-args", "local-ios-sim",
+                     "local-mobile", "ipv6-dev", "rel-helper"):
+            self.assertNotIn(name, servers)
+            self.assertIn(f"server {name}", machine_items)
+        dropped_items = " ".join(i["item"] for i in rep["dropped"])
+        self.assertNotIn("bad-ipv6", servers)
+        self.assertIn("server bad-ipv6", dropped_items)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -210,7 +210,8 @@ def denied(name: str, entry: dict, deny: list[str]) -> bool:
 
 def git_toplevel(cwd: str | Path | None) -> Path | None:
     try:
-        proc = subprocess.run(["git", "-C", str(cwd or "."), "rev-parse", "--show-toplevel"],
+        proc = subprocess.run(["git", "-C", str(cwd or "."), "-c", "core.fsmonitor=false",
+                               "-c", "core.hooksPath=/dev/null", "rev-parse", "--show-toplevel"],
                               capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -223,7 +224,8 @@ def external_state(root: Path, name: str, entry: dict) -> str | None:
     if not base.is_dir():
         return "not recovered"
     try:
-        head = subprocess.run(["git", "-C", str(base), "rev-parse", "HEAD"],
+        head = subprocess.run(["git", "-C", str(base), "-c", "core.fsmonitor=false",
+                               "-c", "core.hooksPath=/dev/null", "rev-parse", "HEAD"],
                               capture_output=True, text=True, timeout=5).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         head = ""

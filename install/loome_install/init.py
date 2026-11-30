@@ -1,8 +1,10 @@
 """loome init: set up or recover a whole loome environment in one rerun-safe command.
 
-    python3 install/loome.py init --to DIR [--from WORKSPACE | --clone URL] [--person DIR]
-                                  [--project SLUG] [--drop PATH ...] [--keep PATH ...]
-                                  [--clone-repos] [--dry-run]
+    python3 install/loome.py init [--to DIR] [--from WORKSPACE | --clone URL] [--person DIR|URL]
+                                  [--env ENV] [--project SLUG] [--drop PATH ...] [--keep PATH ...]
+                                  [--person-skill PATH ...] [--rules FILE] [--answers FILE]
+                                  [--scan DIR ...] [--register-repo NAME ...] [--clone-repos]
+                                  [--strategy mine|theirs|merge] [--replace] [--yes] [--dry-run]
 
 Steps, in order (each idempotent, so a rerun with the same input changes nothing):
 
@@ -511,7 +513,14 @@ def validate(target: Path, src: Path | None, clone: str | None, person: Path | N
     if outer is None and target.is_dir() and any(target.iterdir()):
         raise LoomeError(f"--to {target} exists, is not empty and is not a git repo")
     if outer is not None and clone:
-        raise LoomeError(f"--clone: {target} is already a repo; drop --clone")
+        have = git(target, "-c", "core.fsmonitor=false", "remote", "get-url", "origin",
+                   check=False).stdout.strip()
+        same_local = (have and not is_url(have) and not is_url(clone)
+                      and Path(have).exists() and Path(clone).exists()
+                      and Path(have).resolve() == Path(clone).resolve())
+        if have != clone and not same_local:
+            raise LoomeError(f"--clone {clone}: {target} is already a repo"
+                             + (f" (origin {have})" if have else "") + "; drop --clone")
     if src is not None:
         src = src.expanduser().resolve()
         top = git(src, "rev-parse", "--show-toplevel", check=False) if src.is_dir() else None
@@ -560,36 +569,272 @@ def ask(question: str, out) -> str | None:
 
 
 def pick_repos(target: str | None, person: str | None, clone: str | None, recorded: str | None,
-               out) -> tuple[Path, str | None, str | None]:
+               out, ask_user: bool = True, ask_person: bool = True) -> tuple[Path, str | None, str | None]:
     """The project repo (path, or URL to clone) and the env repo (path or URL), from the flags,
     else asked at a terminal. Returns (target dir, clone URL, env repo path-or-URL)."""
     if target is None and clone:
         target = str(url_dir(clone))
     if target is None:
-        answer = ask("Project repo (a path, or a git URL to clone): ", out)
+        answer = ask("Project repo (a path, or a git URL to clone): ", out) if ask_user else None
         if not answer:
             raise LoomeError("--to: give the project repo (a path), with --clone URL to clone it")
         target = answer
     if is_url(target):
         clone, target = target, str(url_dir(target))
-    if person is None and recorded is None:
+    if person is None and recorded is None and ask_user and ask_person:
         answer = ask(f"Env repo for your own settings (a path or git URL; empty: create "
                      f"{home() / 'code' / ENV_REPO_NAME}): ", out)
         person = answer or None
     return Path(target), clone, person
 
 
+def _answers_path(target: Path) -> Path:
+    return _ledger_path(target).with_name("init-answers.json")
+
+
+_ANSWER_KEYS = {
+    "to", "from", "clone", "person", "env", "project", "drop", "keep",
+    "person_skill", "rules", "clone_repos", "scan", "register_repos",
+    "strategy", "replace",
+}
+_STR_ANSWER_KEYS = ("to", "from", "clone", "person", "env", "project", "rules", "strategy")
+_LIST_ANSWER_KEYS = ("drop", "keep", "person_skill", "scan", "register_repos")
+_BOOL_ANSWER_KEYS = ("clone_repos", "replace")
+
+
+def _validate_answers(data, label: str, base: Path) -> dict:
+    if not isinstance(data, dict):
+        raise LoomeError(f"{label}: must be a JSON object")
+    unknown = sorted(set(data) - _ANSWER_KEYS - {"generated_by"})
+    if unknown:
+        raise LoomeError(f"{label}: unknown key(s): {', '.join(unknown)}")
+    out = dict(data)
+    for key in _STR_ANSWER_KEYS:
+        if key in out and out[key] is not None and not isinstance(out[key], str):
+            raise LoomeError(f"{label}: '{key}' must be a string")
+    if out.get("strategy") not in (None, "mine", "theirs", "merge"):
+        raise LoomeError(f"{label}: 'strategy' must be one of mine, theirs, merge")
+    for key in _LIST_ANSWER_KEYS:
+        if key in out and not (isinstance(out[key], list)
+                               and all(isinstance(x, str) and x.strip() for x in out[key])):
+            raise LoomeError(f"{label}: '{key}' must be a list of non-empty strings")
+    for key in _BOOL_ANSWER_KEYS:
+        if key in out and not isinstance(out[key], bool):
+            raise LoomeError(f"{label}: '{key}' must be true or false")
+    for key in ("to", "from", "rules", "person"):
+        val = out.get(key)
+        if isinstance(val, str) and val and not is_url(val):
+            vp = Path(val).expanduser()
+            out[key] = str(vp if vp.is_absolute() else (base / vp).resolve())
+    if "scan" in out:
+        out["scan"] = [str((Path(item).expanduser() if Path(item).expanduser().is_absolute()
+                            else (base / item).resolve())) for item in out["scan"]]
+    return out
+
+
+def load_answers_file(path: Path) -> dict:
+    """Read an --answers JSON file and resolve relative path values against its parent dir."""
+    p = path.expanduser().resolve()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LoomeError(f"--answers {path}: cannot read JSON ({exc})") from None
+    return _validate_answers(data, f"--answers {path}", p.parent)
+
+
+def _load_recorded_answers(target: Path) -> dict:
+    """Recorded choices from a project's `.loome/config/init-answers.json` and/or clone-local
+    `<git dir>/loome/init-answers.json` (clone-local overrides committed defaults)."""
+    merged: dict = {}
+    candidates = [(target / ".loome" / "config" / "init-answers.json", target)]
+    if _is_repo_root(target):
+        candidates.append((_answers_path(target), target))
+    for cand, base in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        try:
+            valid = _validate_answers(raw, str(cand), base)
+        except LoomeError:
+            continue
+        for k, v in valid.items():
+            if k in _ANSWER_KEYS:
+                merged[k] = v
+    return merged
+
+
+def _save_recorded_answers(target: Path, drop: list[str], keep: list[str],
+                           person_skill: list[str], clone_repos: bool) -> None:
+    """Persist settled choices clone-locally so rerunning `loome init` needs no long flags.
+    `scan` is intentionally not persisted: declining discovered repos must not stall future reruns."""
+    if not _is_repo_root(target):
+        return
+    body = {
+        "generated_by": GENERATED,
+        "drop": sorted(dict.fromkeys(drop)),
+        "keep": sorted(dict.fromkeys(keep)),
+        "person_skill": sorted(dict.fromkeys(person_skill)),
+        "clone_repos": bool(clone_repos),
+    }
+    if not any((body["drop"], body["keep"], body["person_skill"], body["clone_repos"])):
+        return
+    write_atomic(_answers_path(target), dump_json(body))
+
+
+def _merge_drop_keep(layers: list[tuple[list[str], list[str]]]) -> tuple[list[str], list[str]]:
+    """Combine (drop, keep) layers in precedence order so a later --drop overrides an earlier
+    saved keep, and a later --keep overrides an earlier saved drop."""
+    drops: list[str] = []
+    keeps: list[str] = []
+    for layer_drop, layer_keep in layers:
+        d_norm = [clean_rel(p, "--drop") for p in layer_drop]
+        k_norm = [clean_rel(p, "--keep") for p in layer_keep]
+        # Remove entries explicitly flipped by this layer.
+        keeps = [p for p in keeps if p not in set(d_norm)]
+        drops = [p for p in drops if p not in set(k_norm)]
+        drops = list(dict.fromkeys([*drops, *d_norm]))
+        keeps = list(dict.fromkeys([*keeps, *k_norm]))
+    return drops, keeps
+
+
+def _settle_reviews(plan: dict, drop: list[str], keep: list[str], interactive: bool,
+                    yes: bool, out) -> tuple[list[str], list[str], bool]:
+    """Settle copy-plan REVIEW items interactively (recommended answer as default) or with
+    --yes (apply recommended defaults). Returns (drop, keep, changed)."""
+    rep = plan["report"]
+    if not rep["partial_containers"] and not rep["review"]:
+        return drop, keep, False
+    new_drop, new_keep = list(drop), list(keep)
+    changed = False
+    for c in rep["partial_containers"]:
+        path = c["path"]
+        kept_skills = [f"{path}/skills/{s}" for s in c["kept"]]
+        if yes and not interactive:
+            new_drop.append(path)
+            new_keep.extend(kept_skills)
+            changed = True
+            print(f"  default {path}: drop module, keep unique skill(s) "
+                  f"{', '.join(c['kept'])} (change later with --drop/--keep)", file=out)
+            continue
+        if not interactive:
+            continue
+        print(f"  REVIEW  {path}: loome replaces {', '.join(c['replaced'])}; "
+              f"unique skill(s): {', '.join(c['kept'])}.", file=out)
+        print("    [1] keep only its unique skill(s) (recommended)", file=out)
+        print("    [2] keep the whole directory (minus loome skills)", file=out)
+        print("    [3] drop the whole directory", file=out)
+        print("    [s] skip for now", file=out)
+        ans = (ask("    Choice [1]: ", out) or "1").lower()
+        if ans in ("1", ""):
+            new_drop.append(path)
+            new_keep.extend(kept_skills)
+            changed = True
+        elif ans == "2":
+            new_keep.append(path)
+            changed = True
+        elif ans == "3":
+            new_drop.append(path)
+            changed = True
+    for r in rep["review"]:
+        if yes and not interactive:
+            new_keep.append(r)
+            changed = True
+            print(f"  default {r}: keep for now (can drop later with --drop {r})", file=out)
+            continue
+        if not interactive:
+            continue
+        print(f"  REVIEW  {r}: holds no skills, next to modules loome replaces.", file=out)
+        print("    [1] keep for now, can drop later (recommended)", file=out)
+        print("    [2] drop", file=out)
+        print("    [s] skip for now", file=out)
+        ans = (ask("    Choice [1]: ", out) or "1").lower()
+        if ans in ("1", ""):
+            new_keep.append(r)
+            changed = True
+        elif ans == "2":
+            new_drop.append(r)
+            changed = True
+    return new_drop, new_keep, changed
+
+
+def _choose_discovered(candidates: list[dict], registry_file: Path, interactive: bool,
+                       yes: bool, register_repos: list[str], out) -> tuple[list[dict], bool, list[str]]:
+    """Select discovered repos to register: interactively, via --yes, or via --register-repo.
+    Returns (selected entries, needs_agent_decision, unmatched_names)."""
+    if not candidates:
+        return [], False, list(register_repos)
+    if register_repos:
+        selected: list[dict] = []
+        unmatched: list[str] = []
+        for raw in register_repos:
+            tok = raw.strip().rstrip("/")
+            if not tok:
+                continue
+            exp = str(Path(tok).expanduser().resolve()) if ("/" in tok or tok.startswith("~")) else None
+            hit = [c for c in candidates if c["name"] == tok or c["rel"].rstrip("/") == tok
+                   or c["path"] == tok or (exp is not None and c["path"] == exp)]
+            if hit:
+                for h in hit:
+                    if h not in selected:
+                        selected.append(h)
+            else:
+                unmatched.append(raw)
+        return selected, False, unmatched
+    if yes:
+        return list(candidates), False, []
+    if interactive:
+        print(f"  found {len(candidates)} unregistered git repo(s):", file=out)
+        for i, c in enumerate(candidates, 1):
+            print(f"    {i}. {c['name']} ({c['rel']}) -> {c['url']} [{c['branch']}]", file=out)
+        ans = (ask(f"  Register in {registry_file.name}? [a]ll (recommended) / [c]hoose / [n]one [a]: ",
+                   out) or "a").lower()
+        if ans.startswith("a"):
+            return list(candidates), False, []
+        if ans.startswith("c"):
+            picked = []
+            for c in candidates:
+                reply = (ask(f"    Register {c['name']} ({c['rel']})? [Y/n]: ", out) or "y").lower()
+                if reply.startswith("y"):
+                    picked.append(c)
+            return picked, False, []
+        return [], False, []
+    return [], True, []
+
+
 def run(source: Path, target: Path | None, src: Path | None, project: str | None, drop, keep,
         dry_run: bool, out, person: str | Path | None = None, clone: str | None = None,
         clone_repos: bool = False, person_skill=(), rules: Path | None = None,
-        env_name: str = "local", merge=None, skip_conflicts: bool = False) -> int:
+        env_name: str | None = None, merge=None, skip_conflicts: bool = False,
+        answers_file: Path | None = None, scan=(), register_repos=(),
+        yes: bool = False) -> int:
     py = sys.executable
     launcher = str(source / "install" / "loome.py")
     # init's own commits must not run the sync hooks of a project repo set up before.
     os.environ[sync_mod.ACTIVE] = "1"
+
+    file_answers = load_answers_file(answers_file) if answers_file is not None else {}
+    if target is None and file_answers.get("to"):
+        target = Path(file_answers["to"])
+    if src is None and file_answers.get("from"):
+        src = Path(file_answers["from"])
+    if clone is None and file_answers.get("clone"):
+        clone = file_answers["clone"]
+    if person is None and file_answers.get("person"):
+        person = file_answers["person"]
+    if project is None and file_answers.get("project"):
+        project = file_answers["project"]
+    if rules is None and file_answers.get("rules"):
+        rules = Path(file_answers["rules"])
+    env_name = env_name or file_answers.get("env") or "local"
+
     recorded0 = extensions.environment(user_scope().root).get("person_dir")
+    ask_repos = not yes and not dry_run
     target, clone, person = pick_repos(None if target is None else str(target),
-                                       None if person is None else str(person), clone, recorded0, out)
+                                       None if person is None else str(person), clone, recorded0, out,
+                                       ask_user=ask_repos, ask_person=(env_name == "local"))
     person_url = None
     if person is not None and is_url(person):
         person_url, person = person, url_dir(person)
@@ -597,6 +842,35 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     if not (source / "core" / "environments" / f"{env_name}.json").is_file():
         raise LoomeError(f"--env {env_name}: unknown environment")
     target, src, person = validate(target, src, clone, person)
+
+    # Merge recorded choices (from a prior init on target) with --answers and CLI flags.
+    saved_answers = _load_recorded_answers(target)
+    combined = {**saved_answers, **file_answers}
+    drop, keep = _merge_drop_keep([
+        (saved_answers.get("drop", []), saved_answers.get("keep", [])),
+        (file_answers.get("drop", []), file_answers.get("keep", [])),
+        (list(drop), list(keep)),
+    ])
+    person_skill = list(dict.fromkeys([*combined.get("person_skill", []), *person_skill]))
+    scan_dirs = [str(Path(s).expanduser().resolve()) for s in [*file_answers.get("scan", []), *scan]]
+    scan_dirs = list(dict.fromkeys(scan_dirs))
+    register_list = list(dict.fromkeys([*file_answers.get("register_repos", []), *register_repos]))
+    if register_list and not scan_dirs:
+        raise LoomeError("--register-repo needs --scan DIR")
+    clone_repos = bool(clone_repos or combined.get("clone_repos", False))
+    if rules is None and combined.get("rules"):
+        rules = Path(combined["rules"])
+    if merge is not None and not merge.strategy and not merge.replace:
+        if combined.get("replace"):
+            merge.replace = True
+        elif combined.get("strategy"):
+            merge.strategy = combined["strategy"]
+        elif yes:
+            merge.strategy = "merge"
+    for sd in scan_dirs:
+        if not Path(sd).is_dir():
+            raise LoomeError(f"--scan {sd}: not a directory")
+
     rules_text = None
     if rules is not None:
         try:
@@ -606,10 +880,15 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
             raise LoomeError(f"--rules {rules}: cannot read it as UTF-8 text ({exc})") from exc
         if rules_text.startswith(MIGRATE_RULES_MARKER):
             raise LoomeError(f"--rules {rules}: starts with migrate's marker line; remove it")
+    interactive = sys.stdin.isatty() and not dry_run
     pskills: list[str] = []
     if src is not None:  # bad --drop/--keep/--person-skill exit 2 before anything is written
         pskills = person_skills(src, person_skill)
         plan = plan_copy(src, loome_skill_names(source), drop, keep, person=pskills)
+        if interactive or yes:
+            drop, keep, changed = _settle_reviews(plan, drop, keep, interactive and not yes, yes, out)
+            if changed:
+                plan = plan_copy(src, loome_skill_names(source), drop, keep, person=pskills)
     elif person_skill:
         raise LoomeError("--person-skill needs --from (the workspace the skill comes from)")
     summary = Summary()
@@ -617,15 +896,16 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     recorded = None if person is not None else recorded0
     default_env = home() / "code" / ENV_REPO_NAME if env_name == "local" else None
     env_repo = person or (Path(recorded) if recorded else default_env)
-    env_res = env_repo.expanduser().resolve()
-    for other, flag in ((target, "--to"), (src, "--from")):
-        if other is not None and (env_res == other or other in env_res.parents or env_res in other.parents):
-            raise LoomeError(f"the env repo {env_res} and {flag} {other} overlap; pass --person <another dir>")
-    env_lost = bool(recorded) and not _is_repo_root(env_repo)
+    if env_repo is not None:
+        env_res = env_repo.expanduser().resolve()
+        for other, flag in ((target, "--to"), (src, "--from")):
+            if other is not None and (env_res == other or other in env_res.parents or env_res in other.parents):
+                raise LoomeError(f"the env repo {env_res} and {flag} {other} overlap; pass --person <another dir>")
+    env_lost = bool(recorded) and env_repo is not None and not _is_repo_root(env_repo)
     if env_repo is not None and not env_lost and not _is_repo_root(env_repo) and env_repo.exists() \
             and any(env_repo.iterdir()):
         raise LoomeError(f"{env_repo} exists, is not empty and is not a git repo; pass --person")
-    if person_url and _is_repo_root(env_repo):
+    if person_url and env_repo is not None and _is_repo_root(env_repo):
         have = git(env_repo, "remote", "get-url", "origin", check=False).stdout.strip()
         if have and have != person_url:
             raise LoomeError(f"--person {person_url}: {env_repo} is already a clone of {have}")
@@ -650,14 +930,16 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     # is unfinished: the step runs again.
     unfinished = (env_repo is not None and _is_repo_root(env_repo) and person is None
                   and git(env_repo, "rev-parse", "-q", "--verify", "HEAD", check=False).returncode != 0)
-    if person_url and not _is_repo_root(env_repo):
+    cloned_env = False
+    if person_url and env_repo is not None and not _is_repo_root(env_repo):
         print(f"  git clone {person_url} {env_repo}", file=out)
         if not dry_run:
-            c = subprocess.run(["git", "clone", "-q", person_url, str(env_repo)], capture_output=True,
+            c = subprocess.run(["git", "clone", "-q", "--", person_url, str(env_repo)], capture_output=True,
                                text=True, env=sync_mod._clean_env())
             if c.returncode != 0:
                 print(f"loome init: clone of the env repo failed: {c.stderr.strip()[-300:]}", file=out)
                 return EXIT_BLOCKED
+            cloned_env = True
     if env_repo is None:
         print(f"  none (environment {env_name}: no person layer; pass --person <env repo> for one)", file=out)
     elif env_lost:
@@ -666,8 +948,12 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
                                  "--person <env repo checkout>")
         env_repo = None
     elif (_is_repo_root(env_repo) or (dry_run and person_url)) and not unfinished:
-        print(f"  {env_repo}: {'cloned' if person_url else 'given' if person else 'recorded by the last restore' if recorded else 'found'}",
-              file=out)
+        label = ("cloned" if cloned_env or (dry_run and person_url and not _is_repo_root(env_repo))
+                 else "exists" if person_url
+                 else "given" if person
+                 else "recorded by the last restore" if recorded
+                 else "found")
+        print(f"  {env_repo}: {label}", file=out)
         summary.add("PASS", f"person layer from {env_repo}")
         if env_name == "local" and not dry_run:
             # This machine's own settings go in too: added to what the repo has, a conflict
@@ -716,7 +1002,7 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     elif clone:
         print(f"  git clone {clone}", file=out)
         if not dry_run:
-            c = subprocess.run(["git", "clone", "-q", clone, str(target)], capture_output=True, text=True)
+            c = subprocess.run(["git", "clone", "-q", "--", clone, str(target)], capture_output=True, text=True)
             if c.returncode != 0:
                 print(f"loome init: clone failed: {c.stderr.strip()[-300:]}", file=out)
                 return EXIT_BLOCKED
@@ -791,7 +1077,8 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         n_review = len(rep["partial_containers"]) + len(rep["review"])
         if n_review:
             summary.add("NEEDS YOU", f"{n_review} REVIEW item(s) in the copy step: settle each with "
-                                     "--drop/--keep by a recorded decision, or ask the user")
+                                     "--drop/--keep, --answers FILE, --yes (for defaults), or rerun "
+                                     "at a terminal to choose interactively")
         print(f"  project skills: {', '.join(rep['kept_skills']) or 'none'}", file=out)
         if rep["unlinked_skills"]:
             print(f"  NOTE    not linked in .agents/skills (hosts will not list them): "
@@ -843,7 +1130,17 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
                     wrote.append(".loome/config/project.json")
     slug = slug or target.name
 
+    # Also report discovered repos in dry-run mode (read-only).
     if dry_run:
+        if scan_dirs:
+            exclude = {x for x in (target, env_repo, src) if x is not None}
+            found = repos.discover([Path(s) for s in scan_dirs], target, exclude=exclude)
+            step("discover repos (--scan)")
+            for c in found:
+                print(f"  DISCOVERED {c['name']}  path={c['rel']}  url={c['url']}  branch={c['branch']}",
+                      file=out)
+            if not found:
+                print("  no new git repos found", file=out)
         print(f"loome init: dry run; would commit, import records as project {slug!r}, check the "
               "business repos, restore and run doctor", file=out)
         return EXIT_OK
@@ -879,11 +1176,67 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
               "(the import's --dry-run lists them)", file=out)
         summary.add("PASS", f"records imported as project {slug}")
 
-    # 8. business repos
+    # 8. optional repo discovery (--scan DIR, or asked at a terminal)
+    if interactive and not yes and not scan_dirs:
+        ans = ask("Scan a folder for git repos to register? (path, or empty to skip): ", out)
+        if ans:
+            for part in ans.split(","):
+                p_scan = Path(part.strip()).expanduser().resolve()
+                if p_scan.is_dir():
+                    scan_dirs.append(str(p_scan))
+                else:
+                    print(f"  NOTE    {p_scan}: not a directory; skipped", file=out)
+    if scan_dirs:
+        step("discover repos (--scan)")
+        exclude = {x for x in (target, env_repo, src) if x is not None}
+        found = repos.discover([Path(s) for s in scan_dirs], target, exclude=exclude)
+        if not found:
+            print("  no new git repos found", file=out)
+        else:
+            reg_path = repos.registry_path(target)
+            selected, needs_decision, unmatched = _choose_discovered(
+                found, reg_path, interactive and not yes, yes, register_list, out)
+            if unmatched:
+                existing = {Path(rel).name for _u, rel, _ro, _co in repos.registry_entries(target)}
+                existing |= {rel.rstrip("/") for _u, rel, _ro, _co in repos.registry_entries(target)}
+                unmatched = [u for u in unmatched if u.strip().rstrip("/") not in existing]
+            if unmatched:
+                print(f"  NOTE    --register-repo matched no unregistered repo: {', '.join(unmatched)}",
+                      file=out)
+                summary.add("NEEDS YOU", f"--register-repo matched no unregistered repo: {', '.join(unmatched)}")
+            if selected:
+                reg_file, added = repos.register(target, selected)
+                rel_reg = reg_file.resolve().relative_to(target.resolve()).as_posix()
+                if added:
+                    print(f"  registered {len(added)} repo(s) in {rel_reg}: "
+                          + ", ".join(e["name"] for e in added), file=out)
+                    to_commit = [rel_reg]
+                    if not (target / ".loome" / "config").is_dir():
+                        proj_cfg = {"generated_by": GENERATED, "paths": {"repositories": rel_reg},
+                                    "delivery": {"project": slug}}
+                        write_atomic(target / ".loome" / "config" / "project.json", dump_json(proj_cfg))
+                        to_commit.append(".loome/config/project.json")
+                    if not _commit(target, to_commit, "loome init: register discovered repos", out):
+                        return EXIT_BLOCKED
+                    summary.add("PASS", f"discovered and registered {len(added)} repo(s): "
+                                + ", ".join(e["name"] for e in added))
+                else:
+                    print("  selected repo(s) already registered", file=out)
+            elif needs_decision:
+                for c in found:
+                    print(f"  DISCOVERED {c['name']}  path={c['rel']}  url={c['url']}  "
+                          f"branch={c['branch']}", file=out)
+                names = ", ".join(c["name"] for c in found)
+                summary.add("NEEDS YOU", f"{len(found)} unregistered repo(s) discovered ({names}): "
+                            "rerun with --scan <dir> --yes to register all, --register-repo NAME "
+                            "to pick specific ones, or run at a terminal to choose interactively")
+
+    # 8b. business repos
     registered = registry_repos(target)
     if registered:
         step("business repos (repository registry)")
         missing = []
+        not_cloned = []
         for url, rel in registered:
             dest = (target / rel).resolve()
             if _is_repo_root(dest):
@@ -891,8 +1244,15 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
             if dest.exists() and any(dest.iterdir()):
                 print(f"  NOTE    {dest} exists but is not a git repo; left alone", file=out)
                 continue
+            not_cloned.append((url, dest))
+        if not_cloned and not clone_repos and interactive and not yes:
+            reply = (ask(f"  Clone {len(not_cloned)} missing business repo(s) now? [y/N]: ",
+                         out) or "n").lower()
+            if reply.startswith("y"):
+                clone_repos = True
+        for url, dest in not_cloned:
             if clone_repos:
-                c = subprocess.run(["git", "clone", "-q", url, str(dest)], capture_output=True, text=True)
+                c = subprocess.run(["git", "clone", "-q", "--", url, str(dest)], capture_output=True, text=True)
                 if c.returncode == 0:
                     print(f"  cloned {dest.name}", file=out)
                     continue
@@ -908,6 +1268,9 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         else:
             summary.add("PASS", f"business repos: {present} present")
 
+    # Save settled choices clone-locally so reruns need no long flag list.
+    _save_recorded_answers(target, drop, keep, person_skill, clone_repos)
+
     # Sessions in the registered business repos get this project's rules and config (the map
     # comes first: restore then renders the project's connectors and permissions into them).
     members: list[str] = []
@@ -915,6 +1278,9 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         step("repos sync (project rules in business repo sessions)")
         p = _run([py, launcher, "repos", "sync", "--project", str(target)], source)
         for line in _tail(p.stdout + p.stderr, 4):
+            # Step 9 (restore) immediately runs `install --user` and updates read access.
+            if "the mapped projects changed: run `install --user`" in line:
+                continue
             print(f"  {line}", file=out)
         if p.returncode == 0:
             summary.add("PASS", "repos sync: sessions in the cloned business repos get the project rules")
@@ -961,7 +1327,7 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
                                      "their way are listed above and were left as they were")
         if "not trusted by loome" in btext:
             summary.add("NEEDS YOU", f"{len(members)} business repo(s) got the project's connectors "
-                                     "but are not trusted: open each once in Claude Code / Codex "
+                                     "but are not trusted: open each once in each host "
                                      "and accept the trust dialog")
     if not _commit(target, [".gitignore"], "loome init: retention ignore block", out):
         return EXIT_BLOCKED
@@ -1013,7 +1379,7 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
             summary.add("NOTE", "the session hook did not answer in 30 s; project rules not checked")
         if "too long to include here" in h.stdout:
             summary.add("TO DO", "the project rules are too long for the session hook, so sessions get a "
-                                 "pointer: condense them (skill setting-up-loome, step 2) and rerun with "
+                                 "pointer: condense them (skill setting-up-loome, SU-7) and rerun with "
                                  "--rules FILE")
         elif "Project rules (from" in h.stdout:
             summary.add("PASS", "the project rules reach sessions in full")
@@ -1021,8 +1387,22 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     # 10. doctor
     step("doctor --user")
     p = _run([py, str(user_scope().root / "install/loome.py"), "doctor", "--user"], target)
-    for line in _tail(p.stdout + p.stderr, 3):
+    doc_out = p.stdout + p.stderr
+    for line in _tail(doc_out, 3):
         print(f"  {line}", file=out)
+    missing_clis: list[str] = []
+    for line in doc_out.splitlines():
+        if not line.startswith("WARN"):
+            continue
+        body = line[4:].strip()
+        m_cli = re.match(r"host CLI not found on PATH: (\S+)", body)
+        if m_cli:
+            missing_clis.append(m_cli.group(1))
+        elif "references missing executable/script:" in body:
+            summary.add("NEEDS YOU", body)
+    if missing_clis:
+        summary.add("NOTE", f"host CLI not found on PATH: {', '.join(missing_clis)} "
+                            "(config written; install the CLI to use it)")
     summary.add("PASS" if p.returncode == 0 else "NEEDS YOU",
                 "doctor --user" + ("" if p.returncode == 0 else ": see the problems above"))
     if p.returncode != 0:

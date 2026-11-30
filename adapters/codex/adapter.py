@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tomllib
 from pathlib import Path
@@ -255,13 +256,18 @@ def _load_toml(path: Path) -> dict:
 def doctor_warnings(ctx: dict, is_ours) -> list[str]:
     """Things Codex will not use until the user acts; they do not fail doctor."""
     out = []
+    if ctx["kind"] == "user" and shutil.which("codex") is None:
+        out.append("host CLI not found on PATH: codex (config written; install the CLI to use it)")
     home = _codex_home()
     user_cfg = _load_toml(home / "config.toml")
     hooks_file = Path(trust_hooks_path(ctx))
     if ctx["kind"] != "user":
         cfg = Path(ctx["host"]) / ".codex" / "config.toml"
         if cfg.is_file() and subprocess.run(
-                ["git", "-C", ctx["host"], "check-ignore", "-q", ".codex/config.toml"],
+                ["git", "-C", ctx["host"], "-c", "core.fsmonitor=false",
+                 "-c", "core.hooksPath=/dev/null", "-c", "diff.external=",
+                 "-c", "core.pager=cat", "check-ignore", "-q", "--no-index",
+                 ".codex/config.toml"],
                 capture_output=True).returncode != 0:
             out.append(".codex/config.toml is generated per clone (absolute paths) and should "
                        "be git-ignored, not committed")

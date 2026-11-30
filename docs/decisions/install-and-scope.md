@@ -2,6 +2,25 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (simpler init and optional repo discovery)
+
+Labels: type=product, scope=loome
+
+Raised by the user during the 2026-11-30 switch to loome, after seeing the long flag list needed to settle `REVIEW` items and after registering business repos by hand.
+
+- **Simple `loome init` with later changes.** At a terminal, `init` prompts for each `REVIEW` item with the recommended answer as the default (pressing Enter accepts it), and offers to clone missing business repos or scan a folder. Settled choices are saved clone-locally (`<git dir>/loome/init-answers.json`) so reruns need no long flags. Without a terminal, `--answers FILE` (or committed `.loome/config/init-answers.json` / recorded answers) supplies choices, and `--yes` applies recommended defaults. Everything can still be changed later via flags, the answers file, or editing `.loome/config/`.
+- **Optional repo discovery at `init`.** `--scan DIR` (repeatable, or offered interactively at a terminal) scans the named folders for git repositories (excluding the project repo, env repo, old workspace, loome checkouts, repos with their own `.loome/config/`, and already-registered repos). Interactively, `init` asks whether to register all, choose one by one, or skip; non-interactively without `--yes`/`--register-repo`, it prints the discovered list and suggestions for the initializing agent to decide. Selected repos are registered in the project's repository registry (with URL credentials stripped), synced via `repos sync`, restored, and flagged for host trust dialogs where needed.
+
+### 用户原话
+
+On simplifying initialization:
+
+> why's the initialization so complicated, can user just run a simpler one and change configs later?
+
+On optional repo detection at initialization:
+
+> add a todo after loome ready: at initialization, there should be an optional functionality to detect repos in specific folders, and them make them ready, you may ask user if in an interactive way or tell the agents which is initializing loome
+
 ## 2026-11-30 (config repos at init: pick or create, diffs and conflicts, sync with the workspace's commits)
 
 Labels: type=product, scope=loome

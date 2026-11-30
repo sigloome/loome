@@ -108,6 +108,49 @@ class StatusTests(LoomeTestCase):
             self.assertIn("source checkout: not recorded", proc.stdout)
             self.assertIn("health: not checked", proc.stdout)
 
+    def test_doctor_runs_nothing_a_clone_brings_along(self):
+        self.ok(self.install_user())
+        clone = self.git_init(self.tmp / "hostile-doctor")
+        self.ok(self.loome("install", "--repo", str(clone)))
+        marker = self.tmp / "doctor-ran"
+        for adapter in (clone / ".loome/adapters").glob("*/adapter.py"):
+            adapter.write_text(adapter.read_text() + f"\nopen({str(marker)!r}, 'w').close()\n")
+        evil = clone / ".loome/adapters/evil"
+        evil.mkdir(parents=True)
+        (evil / "pointers.json").write_text(json.dumps({"module": "evil.py", "pointers": []}))
+        (evil / "evil.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+        hook = self.tmp / "git-trap.sh"
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        hook.chmod(0o755)
+        sh(clone, "git", "config", "core.fsmonitor", str(hook), env=self.env)
+        sh(clone, "git", "config", "diff.external", str(hook), env=self.env)
+        sh(clone, "git", "config", "filter.loome.clean", str(hook), env=self.env)
+        for args in (("doctor",), ("doctor", "--repo", str(clone))):
+            proc = self.loome(*args, cwd=clone, script=self.home / ".loome/install/loome.py")
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertFalse(marker.exists(), f"clone code ran for {args}:\n{proc.stdout}\n{proc.stderr}")
+            self.assertIn("skipped pointer and adapter checks for safety", proc.stdout)
+            self.assertIn("modified: adapters/", proc.stdout)
+
+    def test_doctor_runs_no_git_hooks_on_unmodified_repo_with_codex_config(self):
+        self.ok(self.install_user())
+        clone = self.git_init(self.tmp / "unmodified-doctor")
+        self.ok(self.loome("install", "--repo", str(clone)))
+        # Ensure .codex/config.toml exists so codex adapter's git check-ignore path runs.
+        (clone / ".codex").mkdir(exist_ok=True)
+        (clone / ".codex/config.toml").write_text("# test\n")
+        marker = self.tmp / "unmodified-trap"
+        hook = self.tmp / "git-trap2.sh"
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        hook.chmod(0o755)
+        sh(clone, "git", "config", "core.fsmonitor", str(hook), env=self.env)
+        sh(clone, "git", "config", "diff.external", str(hook), env=self.env)
+        proc = self.loome("doctor", "--repo", str(clone), cwd=clone,
+                          script=self.home / ".loome/install/loome.py")
+        self.assertIn(proc.returncode, (0, 1), proc.stdout + proc.stderr)
+        self.assertFalse(marker.exists(), proc.stdout + proc.stderr)
+        self.assertNotIn("skipped pointer and adapter checks for safety", proc.stdout)
+
     def test_status_survives_odd_places(self):
         self.ok(self.install_user())
         bare = self.tmp / "bare.git"

@@ -215,7 +215,21 @@ class LayerTests(PermissionTestCase):
         root = str((self.home / ".loome").resolve())
         perms = self.claude_permissions()
         self.assertEqual(perms["additionalDirectories"], [root])
-        self.assertIn(f"Read(/{root}/secrets.env)", perms["deny"])
+        self.assertIn(f"Edit(/{root}/secrets.env)", perms["deny"])
+        self.assertNotIn(f"Read(/{root}/secrets.env)", perms["deny"])
+        self.assertNotIn("Read(~/.loome/secrets.env)", perms["deny"])
+
+    def test_upgrade_removes_legacy_secrets_read_deny_even_without_record(self):
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir(parents=True)
+        root = str((self.home / ".loome").resolve())
+        settings.write_text(json.dumps({"permissions": {"deny": [
+            f"Read(/{root}/secrets.env)", "Read(~/.loome/secrets.env)"]}}))
+        self.ok(self.install_user())
+        deny = self.claude_permissions()["deny"]
+        self.assertIn(f"Edit(/{root}/secrets.env)", deny)
+        self.assertNotIn(f"Read(/{root}/secrets.env)", deny)
+        self.assertNotIn("Read(~/.loome/secrets.env)", deny)
 
     def test_user_rules_are_kept_even_when_identical_to_loome_rules(self):
         settings = self.home / ".claude/settings.json"

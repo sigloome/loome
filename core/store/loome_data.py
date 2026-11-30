@@ -457,7 +457,8 @@ def run(args, adapter) -> tuple[object, list[str], int]:
             if out["conflicts"]:
                 warnings.append(f"{len(out['conflicts'])} record(s) changed on both sides; "
                                 "see `conflicts`, settle with `resolve`")
-            if not dry:
+            if not dry and (out["added"] or out["fast_forwarded"] or out["conflicts"]
+                            or out["versions"] or out["link_events"]):
                 out["report"] = str(write_report(db, out, db_path, args.source, "manual"))
         elif args.cmd == "import":
             importer = load_importer(args.source_format)

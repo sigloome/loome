@@ -39,8 +39,10 @@ class ProjectEditTests(LoomeTestCase):
         self.assertIn(ALLOW, perms["allow"])
         for rule in ASKS:
             self.assertIn(rule, perms["ask"])
-        # loome's secrets file: a Read deny, which also blocks edits and writes.
-        self.assertIn("Read(~/.loome/secrets.env)", perms["deny"])
+        # loome's secrets file: Edit deny (no Read deny, which Claude Code turns into a
+        # Seatbelt denyRead breaking sandboxed loome commands; reads are blocked by secret-guard).
+        self.assertIn("Edit(~/.loome/secrets.env)", perms["deny"])
+        self.assertNotIn("Read(~/.loome/secrets.env)", perms["deny"])
         self.assertNotIn("Edit", (self.codex / "rules/loome.rules").read_text())
         self.assertIn("project file edits: no prompt for **", self.ok(self.loome("status")).stdout)
         self.ok(self.loome("doctor"))

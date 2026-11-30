@@ -72,10 +72,12 @@ class RegistrationTests(LoomeTestCase):
         rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f"'
         # No matcher: Claude runs it for every source, including "compact".
         self.assertEqual(claude["SessionStart"], [{"hooks": [{"type": "command", "command": rules_cmd}]}])
-        self.assertEqual([e["matcher"] for e in claude["PreToolUse"]], ["Bash", "Bash"])
+        self.assertEqual([e["matcher"] for e in claude["PreToolUse"]],
+                         ["Bash", "Bash", "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash"])
         self.assertEqual(self.commands(claude["PreToolUse"]), [
             'f="$HOME/.loome/core/hooks/commit_gate.py"; [ -f "$f" ] || exit 0; exec python3 "$f"',
-            'f="$HOME/.loome/core/hooks/rm_guard.py"; [ -f "$f" ] || exit 0; exec python3 "$f"'])
+            'f="$HOME/.loome/core/hooks/rm_guard.py"; [ -f "$f" ] || exit 0; exec python3 "$f"',
+            'f="$HOME/.loome/core/hooks/secret_guard.py"; [ -f "$f" ] || exit 0; exec python3 "$f"'])
         self.assertEqual([e["matcher"] for e in claude["PostToolUse"]],
                          ["Write|Edit|MultiEdit", "AskUserQuestion"])
         self.assertIn('exec python3 "$f" hook', self.commands(claude["PostToolUse"])[0])
@@ -84,14 +86,15 @@ class RegistrationTests(LoomeTestCase):
         self.assertIn('capture_ledger.py', self.commands(claude["Stop"])[0])
         codex = json.loads((self.codex_home / "hooks.json").read_text())["hooks"]
         self.assertEqual(sorted(codex), ["PreToolUse", "SessionStart", "Stop", "UserPromptSubmit"])
-        self.assertEqual(self.commands(codex["PreToolUse"]), [self.commands(claude["PreToolUse"])[0]])
+        self.assertEqual(self.commands(codex["PreToolUse"]),
+                         [self.commands(claude["PreToolUse"])[0], self.commands(claude["PreToolUse"])[2]])
         self.assertEqual(self.commands(codex["SessionStart"]), [rules_cmd])
         self.assertEqual(self.commands(codex["UserPromptSubmit"]), self.commands(claude["UserPromptSubmit"]))
         self.assertEqual(self.commands(codex["Stop"]), self.commands(claude["Stop"]))
-        # Codex runs only trusted hooks: install trusts commit gate, rules, and capture hooks.
+        # Codex runs only trusted hooks: install trusts commit gate, secret guard, rules, and capture hooks.
         state = tomllib.loads((self.codex_home / "config.toml").read_text())["hooks"]["state"]
         self.assertEqual(sorted(k.rsplit(":", 3)[1] for k in state),
-                         ["pre_tool_use", "session_start", "stop", "user_prompt_submit"])
+                         ["pre_tool_use", "pre_tool_use", "session_start", "stop", "user_prompt_submit"])
         self.assertTrue(all(v["trusted_hash"].startswith("sha256:") for v in state.values()))
         self.ok(self.loome("doctor", script=self.home / ".loome/install/loome.py"))
         before = self.snapshot(self.home), self.snapshot(self.codex_home)
@@ -109,12 +112,15 @@ class RegistrationTests(LoomeTestCase):
         codex = json.loads((self.repo / ".codex/hooks.json").read_text())["hooks"]
         self.assertEqual(self.commands(codex["PreToolUse"]), [
             'f="$(git rev-parse --show-toplevel)/.loome/core/hooks/commit_gate.py"; '
+            '[ -f "$f" ] || exit 0; exec python3 "$f"',
+            'f="$(git rev-parse --show-toplevel)/.loome/core/hooks/secret_guard.py"; '
             '[ -f "$f" ] || exit 0; exec python3 "$f"'])
 
     def test_host_skip_list_filters_by_id(self):
         path = self.source / "adapters/codex/pointers.json"
         data = json.loads(path.read_text())
-        next(p for p in data["pointers"] if p["kind"] == "hook-host")["skip_hooks"] = ["commit-gate", "doc-size", "nope"]
+        next(p for p in data["pointers"] if p["kind"] == "hook-host")["skip_hooks"] = [
+            "commit-gate", "secret-guard", "doc-size", "nope"]
         path.write_text(json.dumps(data))
         self.ok(self.install_user())
         codex = json.loads((self.codex_home / "hooks.json").read_text())["hooks"]
@@ -684,6 +690,131 @@ class DocSizeTests(TempDirCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("BLOCK d/index.md", r.stderr)
         self.assertEqual(self.hook({"tool_input": {"file_path": str(f)}}, cwd=plain).returncode, 0)
+
+
+class SecretGuardTests(LoomeTestCase):
+    WITH_CORE_HOOKS = True
+
+    def setUp(self):
+        super().setUp()
+        self.ok(self.install_user())
+        self.sec = self.home / ".loome/secrets.env"
+        self.sec.write_text("TOKEN=fake-secret-value\n")
+        os.chmod(self.sec, 0o600)
+        self.cmd = ('f="$HOME/.loome/core/hooks/secret_guard.py"; '
+                    '[ -f "$f" ] || exit 0; exec python3 "$f"')
+
+    def run_guard(self, tool, tool_input, cwd=None):
+        payload = json.dumps({"tool_name": tool, "cwd": str(cwd or self.repo), "tool_input": tool_input})
+        return subprocess.run(["sh", "-c", self.cmd], input=payload, text=True,
+                              capture_output=True, cwd=cwd or self.repo, env=self.env)
+
+    def test_blocks_file_and_search_tools_on_secrets_env(self):
+        link = self.repo / "sneaky"
+        os.symlink(self.sec, link)
+        for tool, inp in (
+            ("Read", {"file_path": str(self.sec)}),
+            ("Read", {"file_path": "~/.loome/secrets.env"}),
+            ("Read", {"file_path": str(link)}),
+            ("Edit", {"file_path": str(self.sec)}),
+            ("Write", {"file_path": str(self.sec)}),
+            ("MultiEdit", {"file_path": str(self.sec)}),
+            ("NotebookEdit", {"notebook_path": str(self.sec)}),
+            ("Grep", {"path": str(self.sec), "pattern": "TOKEN"}),
+            ("Grep", {"path": str(self.home / ".loome"), "pattern": "TOKEN"}),
+            ("Grep", {"path": str(self.home), "pattern": "TOKEN"}),
+            ("Grep", {"path": str(self.home / ".loome"), "pattern": "TOKEN", "glob": "*.{py,env}"}),
+            ("Grep", {"path": str(self.home / ".loome"), "pattern": "TOKEN", "glob": "!*.py"}),
+            ("Grep", {"path": str(self.home / ".loome"), "pattern": "TOKEN", "glob": r"secrets\.env"}),
+            ("Glob", {"path": str(self.home / ".loome"), "pattern": "*.env"}),
+            ("Glob", {"path": str(self.home / ".loome"), "pattern": "./secrets.env"}),
+            ("Glob", {"path": str(self.home / ".loome"), "pattern": "core/../secrets.env"}),
+            ("Glob", {"path": str(self.home / ".loome"), "pattern": "{core,secrets.env}"}),
+            ("Glob", {"path": str(self.home), "pattern": str(self.sec)}),
+            ("Glob", {"path": str(self.home), "pattern": r"\.loome/secrets.env"}),
+        ):
+            with self.subTest(tool=tool, inp=inp):
+                r = self.run_guard(tool, inp)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("secret-guard:", r.stderr)
+
+    def test_allows_file_and_search_tools_elsewhere(self):
+        for tool, inp in (
+            ("Read", {"file_path": str(self.home / ".loome/core/router.md")}),
+            ("Grep", {"path": str(self.home / ".loome/core"), "pattern": "loome"}),
+            ("Grep", {"path": str(self.repo), "pattern": "repo"}),
+            ("Glob", {"path": str(self.home / ".loome"), "pattern": "core/**/*.md"}),
+            ("Grep", {"path": str(self.home / ".loome"), "pattern": "def", "glob": "*.py"}),
+        ):
+            with self.subTest(tool=tool, inp=inp):
+                r = self.run_guard(tool, inp)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_bash_blocks_reads_and_dumpers_but_allows_loome_commands(self):
+        for bad in (
+            "cat ~/.loome/secrets.env",
+            "head -n 5 $HOME/.loome/secrets.env",
+            "cat ~/.loome/sec''rets.env",
+            "cat ~/.loome/*.env",
+            "cat ~/.loome/*.{py,env}",
+            "cat ~/.loome/{core,secrets.env}",
+            "cd ~/.loome && cat s*",
+            "cat ~/.loome/secrets.env # it's a comment",
+            "echo 'a # b' && cat ~/.loome/secrets.env",
+            "python3 ~/.loome/install/loome.py secret-headers --bearer TOKEN",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- env",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- env>/tmp/out",
+            "`python3 ~/.loome/install/loome.py secret-exec TOKEN -- env`",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- sh</dev/null",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- node --eval=console.log(process.env)",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- printenv TOKEN",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- sh -c 'echo $TOKEN'",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- sh",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- nice env",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- nohup printenv",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- timeout 5 env",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- env -- printenv",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- jq -n env",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- python3 -c 'import os; print(os.environ)'",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- python3",
+            "echo 'import os; print(os.environ)' | python3 ~/.loome/install/loome.py secret-exec TOKEN -- python3 -",
+            "L=~/.loome/install/loome.py; python3 $L secret-exec TOKEN -- env",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- 'unterminated",
+        ):
+            with self.subTest(bad=bad):
+                r = self.run_guard("Bash", {"command": bad})
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("secret-guard:", r.stderr)
+
+        for good in (
+            "python3 ~/.loome/install/loome.py doctor",
+            "python3 ~/.loome/install/loome.py status",
+            "python3 ~/.loome/install/loome.py secret check",
+            "python3 ~/.loome/install/loome.py secret-exec TOKEN -- npx -y mcp-server",
+            "ls ~/.loome/core/hooks/*.py",
+            "cd ~/.loome/core && ls *.py",
+            "git status",
+        ):
+            with self.subTest(good=good):
+                r = self.run_guard("Bash", {"command": good})
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_custom_dotenv_resolver_and_malformed_input(self):
+        custom = self.home / ".loome/custom.env"
+        custom.write_text("ALT=1\n")
+        cfg = self.home / ".loome/config/loome.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"secrets": {"resolvers": [{"dotenv": str(custom)}]}}))
+        self.assertEqual(self.run_guard("Read", {"file_path": str(custom)}).returncode, 2)
+        self.assertEqual(self.run_guard("Bash", {"command": f"cat {custom}"}).returncode, 2)
+        # Malformed stdin and non-string cwd never crash the hook.
+        r_bad = subprocess.run(["sh", "-c", self.cmd], input="not json", text=True,
+                               capture_output=True, cwd=self.repo, env=self.env)
+        self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
+        payload = json.dumps({"tool_name": "Read", "cwd": 123, "tool_input": {"file_path": str(self.sec)}})
+        r_cwd = subprocess.run(["sh", "-c", self.cmd], input=payload, text=True,
+                               capture_output=True, cwd=self.repo, env=self.env)
+        self.assertEqual(r_cwd.returncode, 2, r_cwd.stderr)
 
 
 if __name__ == "__main__":

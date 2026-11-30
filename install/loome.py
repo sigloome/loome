@@ -165,8 +165,9 @@ def _status(scope, out) -> int:
     """status with the facts that need this launcher: doctor's checks and the cwd's repo.
 
     status is allowed without a prompt and runs first in a fresh clone, so it must not run
-    anything a repo brings along: doctor imports the checked install's adapter modules, and
-    the retention check runs git commands that obey the repo's config (core.fsmonitor).
+    anything a repo brings along: it skips health for a foreign repo install and checks
+    retention only in restored clones (doctor also skips unverified foreign adapter code
+    and runs git with safe config flags).
     """
     try:
         root = repo_root(Path.cwd())
@@ -182,11 +183,11 @@ def _status(scope, out) -> int:
         else:
             retention_note = "not checked (only restored clones are checked here)"
     if scope.kind == "repo" and scope.root.resolve() != SOURCE_ROOT.resolve():
-        health = (None, "checking a repo install runs code from the repo; `doctor` does that")
+        health = (None, "skipped for foreign repo installs; run `doctor` to inspect it safely")
         warned = 0
     else:
         try:
-            problems, warnings = doctor.diagnose(scope)
+            problems, warnings = doctor.diagnose(scope, trusted_root=SOURCE_ROOT)
             problems += [f"retention {root}: {p}" for p in retention or []]
             health, warned = (problems, ""), len(warnings)
         except Exception as exc:  # noqa: BLE001 - status must still print when a check cannot run
@@ -339,12 +340,20 @@ def main(argv: list[str] | None = None) -> int:
                    help="the env repo: a checkout, a new directory to create, or a git URL to clone "
                         "into ~/code/<name> (default: the last restore's, else a terminal asks, else "
                         "a new local ~/code/loome-env filled from this machine's settings)")
-    p.add_argument("--env", default="local", help="the environment to restore (core/environments/: "
-                                                  "local, cloud, bot, colleague; default local)")
+    p.add_argument("--env", default=None, help="the environment to restore (core/environments/: "
+                                               "local, cloud, bot, colleague; default local)")
     p.add_argument("--yes", action="store_true",
                    help="no questions: conflicts with an existing repo's config are merged "
-                        "(--strategy merge)")
+                        "(--strategy merge), REVIEW items take their recommended defaults, and "
+                        "repos found by --scan are registered")
     _merge_args(p)
+    p.add_argument("--answers", type=Path, metavar="FILE",
+                   help="JSON file holding init choices (drop, keep, person_skill, rules, "
+                        "clone_repos, scan, register_repos, strategy); CLI flags override it")
+    p.add_argument("--scan", action="append", default=[], metavar="DIR",
+                   help="scan DIR for git repos to detect, register, sync and prepare (repeatable)")
+    p.add_argument("--register-repo", action="append", default=[], metavar="NAME|PATH",
+                   help="with --scan, register these discovered repos without prompting (repeatable)")
     p.add_argument("--person-skill", action="append", default=[], metavar="PATH",
                    help="a skill directory of the workspace that goes to the env repo (the person "
                         "layer) instead of the project repo (repeatable)")
@@ -415,15 +424,15 @@ def main(argv: list[str] | None = None) -> int:
                                args.stub_connectors, out, skip_conflicts=args.skip_conflicts)
         if args.command == "init":
             installer.check_source(SOURCE_ROOT, user_scope())
-            if args.yes and not args.strategy:
-                args.strategy = "merge"
             from loome_install import migrate as _m  # noqa: PLC0415
             return init.run(SOURCE_ROOT, args.dst, args.src, args.project, args.drop, args.keep,
                             args.dry_run, out, person=args.person, clone=args.clone,
                             clone_repos=args.clone_repos, person_skill=args.person_skill,
                             rules=args.rules, env_name=args.env,
                             skip_conflicts=args.skip_conflicts,
-                            merge=_m.Merge(args.strategy, args.replace))
+                            merge=_m.Merge(args.strategy, args.replace),
+                            answers_file=args.answers, scan=args.scan,
+                            register_repos=args.register_repo, yes=args.yes)
         if args.command == "repos":
             root = user_scope().root
             if not user_scope().ledger.is_file():
@@ -513,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
             root, origin = resolve_state_root(scope)
             print(f"{root}\t({origin}; {scope.kind} install)", file=out)
             return 0
-        problems, warnings = doctor.diagnose(scope)
+        problems, warnings = doctor.diagnose(scope, trusted_root=SOURCE_ROOT)
         problems += _retention_problems()
         err = sys.stderr if args.quiet else out
         if not args.quiet:

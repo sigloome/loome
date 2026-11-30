@@ -16,9 +16,11 @@ Standard library only; the hook imports this module, so it never raises on bad s
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 GENERATED = "loome repos sync"
 MAP_REL = Path("local") / "repos.json"
@@ -26,12 +28,15 @@ REGISTRY = "project/repositories.md"
 CONFIG_DIR = Path(".loome") / "config"
 
 _ROW_URL = re.compile(r"\]\(((?:https?|ssh|git|file)://[^)\s]+|git@[^)\s]+|/[^)\s]+)\)")
-_ROW_PATH = re.compile(r"`(\.\./(?!\.\.?/?`)[^`/]+)/?`")
+_CELL_PATH = re.compile(r"^`((?:\.\./)+[^`\s]+?)/?`$")
+_SKIP_SECTION = re.compile(r"(依赖|dependenc|第三方|third[\s-]?party)", re.IGNORECASE)
 
 
 def _toplevel(path: Path) -> Path | None:
     try:
-        p = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+        p = subprocess.run(["git", "-C", str(path), "-c", "core.fsmonitor=false",
+                            "-c", "core.hooksPath=/dev/null", "-c", "diff.external=",
+                            "-c", "core.pager=cat", "rev-parse", "--show-toplevel"],
                            capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -53,11 +58,12 @@ def registry_path(project: Path) -> Path:
 
 
 OPT_OUT = "loome-rules: off"
+CLONE_OPT_OUT = "loome-clone: off"
 
 
 def registry(project: Path) -> list[tuple[str, str]]:
-    """(clone URL, sibling path) per registry row that names both."""
-    return [(u, p) for u, p, _off in registry_rows(project)]
+    """(clone URL, sibling path) per registry row eligible for cloning/syncing."""
+    return [(u, p) for u, p, _off, clone_off in registry_entries(project) if not clone_off]
 
 
 def is_loome_checkout(path: Path) -> bool:
@@ -65,23 +71,181 @@ def is_loome_checkout(path: Path) -> bool:
     return (path / "install" / "loome.py").is_file() and (path / "core" / "router.md").is_file()
 
 
-def registry_rows(project: Path) -> list[tuple[str, str, bool]]:
-    """(clone URL, sibling path, opted out) per registry row that names both. A row whose text
-    holds `loome-rules: off` (in any cell) keeps its repo out of `repos sync`."""
+def _table_cells(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [c.strip() for c in stripped.split("|")]
+
+
+def registry_entries(project: Path) -> list[tuple[str, str, bool, bool]]:
+    """(clone URL, sibling path, rules_off, clone_off) per business/discovered registry row.
+
+    Skips tables under third-party or dependency sections (e.g. `## 第三方仓库`, `## 依赖仓库`,
+    `## Dependencies`, `## Third-party`) and requires a dedicated path cell holding only a
+    backticked relative path (`` `../name` ``), so prose notes mentioning `.gitmodules` paths
+    are never misread as business repos. Honours `loome-rules: off` and `loome-clone: off`.
+    """
     try:
         text = registry_path(project).read_text(encoding="utf-8")
     except OSError:
         return []
-    out = []
+    out: list[tuple[str, str, bool, bool]] = []
+    skip_level: int | None = None
     for line in text.splitlines():
-        if not line.lstrip().startswith("|"):
+        s = line.lstrip()
+        if s.startswith("#"):
+            level = len(s) - len(s.lstrip("#"))
+            if skip_level is None or level <= skip_level:
+                skip_level = level if _SKIP_SECTION.search(s) else None
             continue
-        u, p = _ROW_URL.search(line), _ROW_PATH.search(line)
+        if skip_level is not None or not s.startswith("|"):
+            continue
+        cells = _table_cells(line)
+        u = _ROW_URL.search(line)
         if u and u.group(1).startswith("/") and not Path(u.group(1)).is_dir():
             u = None  # a link to a document by absolute path, not a local clone source
-        if u and p and all((u.group(1), p.group(1)) != (a, b) for a, b, _ in out):
-            out.append((u.group(1), p.group(1), OPT_OUT in line))
+        p = next((m for cell in cells if (m := _CELL_PATH.match(cell))), None)
+        if u and p:
+            rel = p.group(1)
+            parts = Path(rel).parts
+            i = 0
+            while i < len(parts) and parts[i] == "..":
+                i += 1
+            if i == 0 or i == len(parts) or ".." in parts[i:]:
+                continue
+            if all((u.group(1), rel) != (a, b) for a, b, _, _ in out):
+                out.append((u.group(1), rel, OPT_OUT in line, CLONE_OPT_OUT in line))
     return out
+
+
+def registry_rows(project: Path) -> list[tuple[str, str, bool]]:
+    """(clone URL, sibling path, opted out) per registry row that names both. A row whose text
+    holds `loome-rules: off` (in any cell) keeps its repo out of `repos sync`."""
+    return [(u, p, rules_off) for u, p, rules_off, _clone_off in registry_entries(project)]
+
+
+def _sanitize_url(url: str) -> str:
+    """Drop embedded credentials from URLs before writing docs.
+    For HTTP(S)/FTP strip all userinfo; for SSH keep `user@` and drop only `:password`."""
+    if "://" not in url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if "@" not in parts.netloc:
+        return url
+    userinfo, host = parts.netloc.rsplit("@", 1)
+    if parts.scheme.lower() in ("ssh", "git+ssh"):
+        user = userinfo.split(":", 1)[0]
+        netloc = f"{user}@{host}" if user else host
+    else:
+        netloc = host
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _safe_git_stdout(path: Path, *args: str) -> str:
+    try:
+        p = subprocess.run(["git", "-C", str(path), "-c", "core.fsmonitor=false",
+                            "-c", "core.hooksPath=/dev/null", "-c", "diff.external=",
+                            "-c", "core.pager=cat", *args],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def discover(folders: list[Path], project: Path, exclude: set[Path] | None = None,
+             instruction_files: tuple[str, ...] = ("AGENTS.md",)) -> list[dict]:
+    """Find unregistered git repositories in `folders` (each folder itself and its immediate
+    subdirectories). Excludes the project repo (and anything nested inside it), loome
+    checkouts, repos with their own `.loome/config/`, paths in `exclude`, and repos already
+    in the project's registry."""
+    proj = project.resolve()
+    skip = {proj} | {p.resolve() for p in (exclude or set()) if p is not None}
+    for _url, rel, _off in registry_rows(proj):
+        skip.add((proj / rel).resolve())
+    seen: set[Path] = set()
+    found: list[dict] = []
+    for folder in folders:
+        base = folder.expanduser().resolve()
+        if not base.is_dir():
+            continue
+        cands = [base] if is_repo_root(base) else []
+        try:
+            cands += sorted(p for p in base.iterdir() if p.is_dir() and not p.name.startswith("."))
+        except OSError:
+            continue
+        for cand in cands:
+            res = cand.resolve()
+            if res in skip or res in seen or proj in res.parents or not is_repo_root(res):
+                continue
+            if is_loome_checkout(res) or (res / CONFIG_DIR).is_dir():
+                continue
+            seen.add(res)
+            rel = os.path.relpath(str(res), str(proj)).replace(os.sep, "/")
+            if not rel.startswith("../"):
+                continue
+            url = _sanitize_url(_safe_git_stdout(res, "remote", "get-url", "origin")) or str(res)
+            branch = _safe_git_stdout(res, "symbolic-ref", "--short", "HEAD") or "main"
+            rules = [n for n in instruction_files if (res / n).is_file()]
+            found.append({"name": res.name, "path": str(res), "rel": rel, "url": url,
+                          "branch": branch, "rules": rules})
+    return sorted(found, key=lambda d: (d["name"].lower(), d["path"]))
+
+
+DISCOVERED_HEADING = "## Discovered repositories"
+
+
+def register(project: Path, entries: list[dict]) -> tuple[Path, list[dict]]:
+    """Append discovered repositories to the project's repository registry (idempotent).
+    Returns (registry file path, newly added entries)."""
+    proj = project.resolve()
+    path = registry_path(proj)
+    existing = {(proj / rel).resolve() for _u, rel, _off in registry_rows(proj)}
+    added = []
+    rows = []
+    for e in entries:
+        res = Path(e["path"]).resolve()
+        rel = e["rel"]
+        if res in existing or proj in res.parents or not rel.startswith("../"):
+            continue
+        added.append(e)
+        notes = ", ".join(e.get("rules") or []) or "discovered at init"
+        rows.append(f"| [{e['name']}]({e['url']}) | `{rel}` | {e.get('branch') or 'main'} | {notes} |")
+    if not added:
+        return path, []
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = ("# Repositories\n\n"
+                "| Repo | Path | Default branch | Notes |\n"
+                "| --- | --- | --- | --- |\n"
+                + "\n".join(rows) + "\n")
+        path.write_text(body, encoding="utf-8")
+    else:
+        text = path.read_text(encoding="utf-8")
+        if text and not text.endswith("\n"):
+            text += "\n"
+        lines = text.splitlines(keepends=True)
+        idx = next((i for i, ln in enumerate(lines) if ln.strip() == DISCOVERED_HEADING), None)
+        if idx is not None:
+            insert_at = idx + 1
+            while insert_at < len(lines) and not lines[insert_at].startswith("## "):
+                insert_at += 1
+            while insert_at > idx + 1 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            lines[insert_at:insert_at] = [r + "\n" for r in rows]
+            body = "".join(lines)
+        else:
+            body = (text + f"\n{DISCOVERED_HEADING}\n\n"
+                    "| Repo | Path | Default branch | Notes |\n"
+                    "| --- | --- | --- | --- |\n"
+                    + "\n".join(rows) + "\n")
+        path.write_text(body, encoding="utf-8")
+    return path, added
 
 
 def load(install_root: Path) -> dict:
