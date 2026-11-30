@@ -37,8 +37,13 @@ STATES = {
 }
 DEFAULT_STATE = {"iteration": "draft", "task": "draft", "decision": "proposed", "check": "draft"}
 
+# Decision labels (docs/decisions/principles-and-process.md, "decision labels and the capture
+# loop"). Both are optional, so records written before the labels existed stay valid.
+# `type`: who has the final say. `scope`: where the decision is kept. `scope` (one label) is not
+# `scopes` (the list of <repo>:<path glob> a decision binds).
 DECISION_TYPES = ("product", "technical", "process")
 DECISION_SCOPES = ("loome", "project", "person")
+UNTYPED = "none"  # `q --type none`: decisions not labelled yet
 CHECK_KINDS = ("test", "guard", "rubric")
 CHECK_LEVELS = ("must-fix", "suggestion")
 CHECK_WHEN_CODES = ("P", "D", "R", "M", "V", "C", "S")
@@ -146,13 +151,6 @@ def validate(kind: str, data: dict) -> dict:
         out.setdefault("status", DEFAULT_STATE[kind])
         if out["status"] not in STATES[kind]:
             raise ModelError("invalid", f"{kind} status must be one of {', '.join(STATES[kind])}")
-    if kind == "decision":
-        if "type" in out and out["type"] is not None:
-            if not isinstance(out["type"], str) or out["type"] not in DECISION_TYPES:
-                raise ModelError("invalid", f"decision type must be one of {', '.join(DECISION_TYPES)}")
-        if "scope" in out and out["scope"] is not None:
-            if not isinstance(out["scope"], str) or out["scope"] not in DECISION_SCOPES:
-                raise ModelError("invalid", f"decision scope must be one of {', '.join(DECISION_SCOPES)}")
     if kind == "check":
         ckind = out.get("kind")
         if not isinstance(ckind, str) or ckind not in CHECK_KINDS:
@@ -208,6 +206,12 @@ def validate(kind: str, data: dict) -> dict:
             if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
                 raise ModelError("invalid", f"{key} must be a list of strings")
             out[key] = value
+    if kind == "decision":
+        for key, allowed in (("type", DECISION_TYPES), ("scope", DECISION_SCOPES)):
+            if key in out and out[key] is None:
+                del out[key]  # `--set type=null` clears a label
+            elif key in out and (not isinstance(out[key], str) or out[key] not in allowed):
+                raise ModelError("invalid", f"decision {key} must be one of {', '.join(allowed)}")
     for scope in out.get("scopes", []):
         if ":" not in scope:
             raise ModelError("invalid", f"scope {scope!r} must be <repo>:<path glob>")

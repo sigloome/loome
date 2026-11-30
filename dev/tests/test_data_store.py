@@ -260,6 +260,64 @@ class TestCompactOutput(DataStoreCase):
         self.assertEqual(list(reviser)[:3], ["number", "full_number", "alias"])
 
 
+class TestDecisionLabels(DataStoreCase):
+    """Decision `type`, `scope` and `repos` labels (principles-and-process.md, decision labels)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cli("init", db=self.a)
+
+    def test_labels_are_validated_and_old_records_stay_valid(self):
+        self.assertEqual(model.validate("decision", {"title": "x"}).get("type"), None)
+        ok = model.validate("decision", {"title": "x", "type": "technical", "scope": "project",
+                                         "repos": "app"})
+        self.assertEqual((ok["type"], ok["scope"], ok["repos"]), ("technical", "project", ["app"]))
+        for bad in ({"type": "design"}, {"scope": "team"}, {"type": ["product"]}):
+            with self.assertRaises(model.ModelError):
+                model.validate("decision", {"title": "x", **bad})
+        # Other kinds keep whatever `type` means to them.
+        self.assertEqual(model.validate("note", {"title": "x", "type": "any"})["type"], "any")
+        out = self.cli("add", "decision", "--title", "x", "--set", "type=design", db=self.a, expect=1)
+        self.assertEqual(out["error"]["code"], "invalid")
+
+    def test_q_type_filters_and_brief_shows_the_label(self):
+        legacy = self.add(self.a, "decision", "Old unlabelled", "--status", "decided")
+        product = self.add(self.a, "decision", "Price shows per lesson", "--status", "decided",
+                           "--set", "type=product", "--set", "scope=project", "--set", 'repos=["app"]')
+        tech = self.add(self.a, "decision", "Cache prices client side", "--set", "type=technical")
+        self.assertEqual(tech["data"]["status"], "proposed")  # technical: provisional until handoff
+
+        def aliases(*args):
+            return {r["alias"] for r in self.cli("q", "--kind", "decision", *args, db=self.a)["data"]}
+
+        self.assertEqual(aliases("--type", "product"), {product["alias"]})
+        self.assertEqual(aliases("--type", "technical", "--status", "proposed"), {tech["alias"]})
+        self.assertEqual(aliases("--type", "none"), {legacy["alias"]})
+        self.add(self.a, "iteration", "Not a decision")
+        self.assertEqual({r["alias"] for r in self.cli("q", "--type", "none", db=self.a)["data"]},
+                         {legacy["alias"]})  # the label is a decision's
+        self.assertEqual(aliases("--type", "product", "--repo", "app"), {product["alias"]})
+        self.assertEqual(len(aliases()), 3)  # no --type: labelled and unlabelled alike
+        self.cli("q", "--type", "design", db=self.a, expect=2)
+        rows = self.cli("q", "--kind", "decision", "--brief", db=self.a)["data"]
+        by_alias = {r["alias"]: r for r in rows}
+        self.assertEqual(by_alias[product["alias"]]["type"], "product")
+        self.assertNotIn("type", by_alias[legacy["alias"]])
+
+    def test_engineer_revises_a_technical_decision_with_a_reason(self):
+        tech = self.add(self.a, "decision", "Cache prices client side", "--set", "type=technical")
+        new = self.add(self.a, "decision", "Prices come from the server", "--status", "decided",
+                       "--set", "type=technical",
+                       "--set", "reason=the price changes during a sale; a client cache shows stale prices")
+        self.cli("link", new["alias"], "revises", tech["alias"], db=self.a)
+        row = next(r for r in self.cli("q", "--type", "technical", "--brief", db=self.a)["data"]
+                   if r["alias"] == tech["alias"])
+        self.assertEqual(row["revised_by"][0]["alias"], new["alias"])
+        # A label can be cleared again, which brings the record back to the unlabelled list.
+        self.cli("update", tech["alias"], "--set", "type=null", db=self.a)
+        self.assertIn(tech["alias"], {r["alias"] for r in self.cli("q", "--type", "none", db=self.a)["data"]})
+
+
 class TestMerge(DataStoreCase):
     def setUp(self):
         super().setUp()

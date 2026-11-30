@@ -11,7 +11,7 @@ import json
 import re
 import uuid
 
-from model import (KINDS, PRIVATE_KINDS, ModelError, alias_of, canonical, is_private,
+from model import (KINDS, PRIVATE_KINDS, UNTYPED, ModelError, alias_of, canonical, is_private,
                    kind_of, make_version, new_id, now, user_number, uuid7, validate, validate_rel)
 
 EXPORT_SCHEMA = 1
@@ -204,7 +204,10 @@ TEXT_FIELDS = ("title", "body", "summary", "question", "recommendation", "decisi
 
 def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=None,
           text=None, include_superseded=False, repo=None, decision_type=None,
-          decision_scope=None) -> list[dict]:
+          decision_scope=None, type_=None) -> list[dict]:
+    # decision_type (alias type_): a decision label (model.DECISION_TYPES), or model.UNTYPED for records without one.
+    if decision_type is None and type_ is not None:
+        decision_type = type_
     # text: one word or a list of them; a record matches when it contains any.
     words = [w.lower() for w in ([text] if isinstance(text, str) else text or []) if w]
     links = present_links(db)
@@ -235,9 +238,11 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
             continue
         if status and data.get("status") != status:
             continue
-        if decision_type and data.get("type") != decision_type:
+        if decision_type and (rec["kind"] != "decision"
+                              or data.get("type") != (None if decision_type == UNTYPED else decision_type)):
             continue
-        if decision_scope and data.get("scope") != decision_scope:
+        if decision_scope and (rec["kind"] != "decision"
+                               or data.get("scope") != (None if decision_scope == UNTYPED else decision_scope)):
             continue
         if path and not _matches_path(data.get("scopes", []), path):
             continue
@@ -291,7 +296,9 @@ def brief(item: dict, clip: int) -> dict:
         return text if len(text) <= clip else text[:clip] + "…"
 
     out = {**_brief_name(item), "rev": item["rev"], "status": data.get("status"),
-           "type": data.get("type"), "scope": data.get("scope"), "repos": data.get("repos"),
+           "type": data.get("type") if item.get("kind") == "decision" else None,
+           "scope": data.get("scope") if item.get("kind") == "decision" else None,
+           "repos": data.get("repos"),
            "date": data.get("date") or data.get("decided_at"),
            "title": cut(data.get("title") or ""),
            "text": next((cut(data[k]) for k in BRIEF_TEXT_FIELDS if data.get(k)), ""),

@@ -247,7 +247,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--kind", choices=sorted(model.KINDS))
     q.add_argument("--project")
     q.add_argument("--status")
-    q.add_argument("--type", choices=model.DECISION_TYPES, help="decisions with this type")
+    q.add_argument("--type", choices=(*model.DECISION_TYPES, model.UNTYPED),
+                   help=f"decisions with this type label; {model.UNTYPED!r}: those without one")
     q.add_argument("--scope", choices=model.DECISION_SCOPES, help="decisions with this scope")
     q.add_argument("--linked", help="only records linked to this one")
     q.add_argument("--rel", help="with --linked: only this relation")
