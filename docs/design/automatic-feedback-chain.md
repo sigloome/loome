@@ -1,6 +1,6 @@
 # Automatic feedback chain: signals to checks to merge, one stage at a time
 
-**Status: design, framework decided, not built.** The framework (opt-in per stage, modes, presets, contracts, where the choice lives) is decided: decisions.md, "2026-11-30 (automatic feedback chain: opt-in per stage)". The earlier answers on the hard check, triggers, hosts, collection and issue destination are in "2026-11-30 (automatic feedback chain: the user's answers)". §11 lists what is still open. Drafted 2026-11-30.
+**Status: decided, not built.** The framework (opt-in per stage, modes, presets, contracts, where the choice lives) is decided: decisions.md, "2026-11-30 (automatic feedback chain: opt-in per stage)". The earlier answers on the hard check, triggers, hosts, collection and issue destination are in "2026-11-30 (automatic feedback chain: the user's answers)". The questions of §11 are answered in "2026-11-30 (automatic feedback chain: the open design questions)". The build (§12) is done in the Antigravity desktop app, as the user asked. Drafted 2026-11-30.
 
 **Basis.** The chain in the workspace's draft flow chart: signals (tool errors, permission prompts, nudges, corrections, bot failures, review findings) → grouped by fingerprint → intake past a threshold → decisions → checks derived from decisions and acceptance criteria → code and tests → review that selects checks by the diff → a local hard check before merge → evidence → a watch for regressions after release. Research, in the workspace's `local/research/auto-feedback-pipeline/`: R1 (feedback into rules: soft rubric rules vs hard checks, probation for noisy checks), R2 (decisions into checks: schema and lifecycle), R3 (what exists today), R4 (chaining: hooks are not portable), R5 (opt-in adoption), R6 (test selection, now [test-selection-rubric.md](test-selection-rubric.md)).
 
@@ -9,14 +9,14 @@
 - [test-selection-rubric.md](test-selection-rubric.md): which tests a change adds (TA) and which cases a run includes (SEL). A `test` check is the assertion; the case (the test file, the core's unit of selection) is where it lives, named in the check's `impl`.
 - decisions.md, "2026-11-30 (decision labels and the capture loop)": decisions carry `type`, `scope`, `repos`; a batched capture loop proposes decisions and preferences for review at session start. The `decisions` chain stage below is that loop's output as the chain reads it; the loop itself runs by its own decision, whatever the chain's config.
 - decisions.md, "2026-11-27 (feedback loop and the bot)": a kind of problem enters intake only after it passes a threshold, with no separate entity; a draft is confirmed by a person before data leaves the machine.
-- decisions.md, "2026-11-28 (tests as the definition of done: the user's answers)": no mechanical gate on test runs; the workflow is a flow graph the agent follows. The hard check in §8 respects that by default (see Q2 in §11).
+- decisions.md, "2026-11-28 (tests as the definition of done: the user's answers)": no mechanical gate on test runs; the workflow is a flow graph the agent follows. The hard check in §8 respects that at `minimal` and `standard`; under `merge_check: enforce` it is narrowed (Q2 in §11, decided).
 - [principles.md](../principles.md): runs anywhere (state in the CLI, hooks only accelerate), and asks only for decisions (a stage that is off is silent).
 
 ## 1. Summary
 
 The chain is a list of **stages**. Each stage has a **contract** (what it reads, what it writes, what happens when its upstream is off) and a **mode** (`off`, `observe`, `suggest`, `enforce`); for `intake` and `decisions` the mode covers only what the chain adds (§2). A project picks a versioned **preset** and overrides stages in `.loome/config/project.json` `delivery.pipeline`; a project with no config runs `minimal@1`, which is today's behaviour. State lives in the loome store and the CLI (`delivery.py`); the agent's work is done by skills written as rubrics; a **trigger** (a scheduled job or a person's input) starts the reconcile skill; host hooks only make things faster, and every stage works without them.
 
-New pieces (classification in §4.5): one store kind (`check`), a local event log for signals (not a store kind), the `delivery.pipeline` config key, `delivery.py pipeline|signals|checks|feedback` commands, one skill (`reconciling-feedback`), one new hook pointer (`signal`) plus a new branch in the existing `commit-gate`, transcript readers per host adapter, and an Antigravity adapter.
+New pieces (classification in §4.5): one store kind (`check`), a local event log for signals (not a store kind), the `delivery.pipeline` config key (with `person_approval`, §4.3), `delivery.py pipeline|signals|checks|feedback` commands, one skill (`reconciling-feedback`), one new hook pointer (`signal`) plus a new branch in the existing `commit-gate`, transcript readers per host adapter, and an Antigravity adapter.
 
 ## 2. Stages and their contracts
 
@@ -148,9 +148,9 @@ stateDiagram-v2
 
 - **Mechanical transitions** (reconcile, no agent): `source_rev` mismatch, `revises`, `supersedes` or `conflicts_with` on an upstream decision → `suspect`. A `suspect` check is reported, never blocks. Orphans (`derived_from` pointing to nothing live) are listed.
 - **Judged transitions** (agent or person): `draft → active`, `suspect → active | retired`.
-- **Who approves `draft → active`**: an independent review agent, not the one that wrote the check, judging it against the source's words (not against the code). A person must also approve (asking-the-user rule: shared configuration, framework-wide) when the check is a `guard` that changes permissions, hooks or always-on rules, or when its scope is the whole repo, several repos or loome itself (Q3 in §11).
+- **Who approves `draft → active`**: an independent review agent, not the one that wrote the check, judging it against the source's words (not against the code). A person must also approve (asking-the-user rule: shared configuration, framework-wide) when the check is a `guard` that changes permissions, hooks or always-on rules, or when its scope is the whole repo, several repos or loome itself (Q3 in §11, decided). That step is optional (the user's answer). 〔Agent's reading: `delivery.pipeline.person_approval` (project layer, default `true`); set to `false`, the independent review agent is the only approver.〕
 - **Counts** are behavioural (R1: "effective false positive" = no positive action): a selected check that produced a finding is a `hit`; if the same change then touched the flagged lines or the finding was fixed, `acted`; if not and nobody wrote why, `ignored`. Passing checks are not hits.
-- **Probation**: a check with `ignored / hit > 10%` over at least 10 hits, or unused for 90 days, is proposed in the reconcile report for a lower mode, a rewrite or retirement. Lowering a project-set mode is a project config change, so it is proposed, not applied (the asking-the-user rule); the thresholds are Q1 in §11.
+- **Probation**: a check with `ignored / hit > 10%` over at least 10 hits, or unused for 90 days (not selected for any change; passing runs count as use), is proposed in the reconcile report for a lower mode, a rewrite or retirement. Lowering a project-set mode is a project config change, so it is proposed, not applied (the asking-the-user rule); the thresholds are Q1 in §11, decided as written.
 - A check's own change takes effect after it merges (R1: Bugbot reads the base branch); a check created in the same change may run there as information, not as a gate.
 
 ### 4.4 What is deliberately not a record
@@ -230,7 +230,7 @@ Decided: the hard check runs locally; it goes into a business repo's CI only whe
 
 | ID | Passes when | When | Level |
 | --- | --- | --- | --- |
-| MC-1 | Every `active` check selected for the diff whose effective mode is `enforce` (§3.1) has a result in this change: `guard` → its rule ran and passed; `rubric` → the independent review recorded a verdict for its row; `test` → the review recorded that the test passes at the head commit, and, only if Q2 is answered yes, a passing `testrun` record at that commit (red-then-green for a bug) | M | Must-fix |
+| MC-1 | Every `active` check selected for the diff whose effective mode is `enforce` (§3.1) has a result in this change: `guard` → its rule ran and passed; `rubric` → the independent review recorded a verdict for its row; `test` → a passing `testrun` recorded at the head commit (red-then-green for a bug; Q2, decided) | M | Must-fix |
 | MC-2 | No must-fix finding from an enforced check is open, unless a decision recorded for this change waives it with a reason | M | Must-fix |
 | MC-3 | `unmapped` changed paths are listed and handled as SEL-7 | M | Must-fix |
 | MC-4 | Suspect checks and checks on probation are listed and do not block | M | Must-fix |
@@ -245,7 +245,7 @@ When the stage is `observe`, the verdict is recorded as "would have blocked" and
 3. **Backstop:** reconcile flags a merge to main without a passing verdict (when `merge_check` is `enforce`) as a stalled chain and opens an intake item.
 4. **CI (opt-in only):** a job template that runs the same command, added only on the user's request or into an existing pipeline.
 
-This adds no gate on test runs to projects that did not choose `enforce` for `merge_check`; at `minimal@1` and `standard@1` the 2026-11-28 decision is unchanged. Whether `enforce` may require recorded test runs is Q2.
+This adds no gate on test runs to projects that did not choose `enforce` for `merge_check`; at `minimal@1` and `standard@1` the 2026-11-28 decision is unchanged. Under `enforce`, MC-1 requires recorded test runs (Q2, decided).
 
 ## 9. Agent rubrics for the new skill work
 
@@ -291,7 +291,7 @@ Antigravity facts (verified 2026-11-30 against Google's docs, `antigravity.googl
 
 ## 11. Questions for the user
 
-Each has a recommendation; the agent proceeds with it unless the user objects, except where marked framework-wide.
+All four are answered (decisions.md, "2026-11-30 (automatic feedback chain: the open design questions)"): the user accepted each recommendation; for Q3 the person-approval step is optional (`person_approval`, §4.3).
 
 | # | Question | Recommendation | Why |
 | --- | --- | --- | --- |
@@ -304,7 +304,7 @@ Each has a recommendation; the agent proceeds with it unless the user objects, e
 
 Each step is its own work item with tests, under the development process; steps 1–4 are independent of each other.
 
-1. **Pipeline config.** `delivery.pipeline` parsing, presets `minimal@1`/`standard@1`/`full@1` as data files in `core/delivery-workflow/config/`, the resolution rules of §3.3 including the person-layer key and `sessions` consent in the env repo, `delivery.py pipeline status`, doctor's checks for invalid modes and its live/degraded line per host (§10). No behaviour changes: at `minimal@1` every chain stage is off, and people's intake, decision recording and the capture loop run as today.
+1. **Pipeline config.** `delivery.pipeline` parsing, presets `minimal@1`/`standard@1`/`full@1` as data files in `core/delivery-workflow/config/`, the resolution rules of §3.3 including the person-layer key and `sessions` consent in the env repo, `person_approval` (§4.3), `delivery.py pipeline status`, doctor's checks for invalid modes and its live/degraded line per host (§10). No behaviour changes: at `minimal@1` every chain stage is off, and people's intake, decision recording and the capture loop run as today.
 2. **Importer and decision scopes.** The iteration-record importer writes `question` and `decision`; `scope_aliases()` generalised to decisions so DV-11's `--path` works (R3 §1.5, §1.8).
 3. **Signals and regression.** Event log, redaction, fingerprints and the 90-day deletion (PV-4); the transcript readers emit events; `signals import|group`; `intake` gains the `telemetry` source, `fixed_in` and the `regressed` reopen. The `signal` hook pointer and the common events `permission_request` and `post_tool_use_failure` where hosts have them.
 4. **Structured findings.** The review writes its findings lines (§5.3).
@@ -313,7 +313,7 @@ Each step is its own work item with tests, under the development process; steps 
 7. **Merge check.** `checks verify` in the development skills' flow graphs; merge and push detection in `commit-gate`; the repo-level `pre-push`; MC rubric; the CI template (documentation only).
 8. **Report.** `feedback draft|send`, destination resolution, skill-declared fields.
 9. **Antigravity adapter**, after the hook facts in §10 are verified on the user's machine.
-10. **Switch loome to its chosen preset** (Q4) and the workspace project to `minimal@1` explicitly, then raise it stage by stage as the team decides.
+10. **Switch loome to `standard@1`** (Q4, decided) and the workspace project to `minimal@1` explicitly, then raise it stage by stage as the team decides.
 
 ## 13. What would make this design wrong
 

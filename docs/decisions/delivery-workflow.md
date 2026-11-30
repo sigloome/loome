@@ -2,6 +2,27 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (automatic feedback chain: the open design questions)
+
+The user's answers to §11 of [docs/design/automatic-feedback-chain.md](../design/automatic-feedback-chain.md). Q3 was answered first; the user then asked what Q1, Q2 and Q4 mean, the agent explained them, and the user accepted the recommendations.
+
+- **Q3: checks with a large reach can need a person's approval, and that requirement is optional.** Guards on permissions, hooks or always-on rules, and checks scoped to a whole repo, several repos or loome itself, need a person's approval before they become active; path-level checks need only the independent review agent. 〔Agent's reading of "it's optional": the person-approval step is on by default and a project can switch it off in `delivery.pipeline`; with it off, the independent review agent alone approves every check.〕
+
+- **Q1: probation thresholds.** A check is proposed for a lower mode, a rewrite or retirement when more than 10% of its hits are ignored over at least 10 hits, or when it has been unused for 90 days (not selected for any change, so a check that runs and passes counts as used). These are starting values. The check is only proposed, never changed automatically.
+- **Q2: under `merge_check: enforce` only, a `test` check needs a passing `testrun` recorded at the head commit of the change being merged** (red-then-green for a bug). This narrows "2026-11-28 (tests as the definition of done: the user's answers)", "no mechanical gate on test runs", for projects that opt into enforce. `minimal` and `standard` keep that decision unchanged.
+- **Q4: loome's own repo uses `standard@1`.** A move to `full@1` is considered once checks have about a month of hit data.
+- **Who builds it: Antigravity desktop.** 〔Agent's reading: "agy desktop" is the Antigravity desktop app, not the `agy` CLI.〕 The migration steps are implemented there, following loome's AGENTS.md (tests, independent review, `dev/check.sh` before merge). 〔Agent's reading: this session hands over a brief and starts the work there; it does not implement the steps itself.〕
+
+### 用户原话
+
+Q3, asked as "checks that change permissions, hooks or always-on rules, or that cover a whole repo, several repos or loome itself, also need a person's approval. Path-level checks need only the review agent. I recommend yes.":
+
+> sure, but it's optional
+
+Q1, Q2 and Q4, after the agent explained them (Q1: what probation is and its thresholds; Q2: under enforce only, a recorded passing test run instead of the review's word, and why; Q4: what the presets mean, recommending `standard@1` for loome's own repo) and asked "Do you accept the recommendations for Q1, Q2 and Q4, or for Q2 should test checks keep accepting the review's word?":
+
+> accept them and let agy desktop implement them
+
 ## 2026-11-30 (automatic feedback chain: opt-in per stage)
 
 Answers the doubt left open in "automatic feedback chain: the user's answers" below ("generally agree, but I'm hesitate on its extensibility"). 〔Agent's reading of that doubt: other users must be able to take part of the chain, or none of it, without being forced into the whole flow.〕 Research: the workspace's `local/research/auto-feedback-pipeline/R5-opt-in-adoption.md`. Design: [docs/design/automatic-feedback-chain.md](../design/automatic-feedback-chain.md).
@@ -120,7 +141,7 @@ These follow the user's request and answers in the two sections below. None of t
 The four framework-wide questions of the tests-as-done design, each asked with a recommendation.
 
 - **A test names the work item it proves, in the test itself.** The test's name or tag carries the item's alias, e.g. `[T-1a2b3c4d]`, and loome finds an item's tests by scanning for it.
-- **No mechanical gate on test runs; follow Superpowers' way.** The workflow is drawn as a flow graph in the skill and the agent follows it in natural language, as Superpowers' TDD skill does. 〔Agent's reading: the stage gate is not changed to require recorded runs; the rubric and the flow graph carry the rule, and the reviewer applies the rubric.〕
+- **No mechanical gate on test runs; follow Superpowers' way.** The workflow is drawn as a flow graph in the skill and the agent follows it in natural language, as Superpowers' TDD skill does. 〔Agent's reading: the stage gate is not changed to require recorded runs; the rubric and the flow graph carry the rule, and the reviewer applies the rubric.〕 〔Narrowed only for projects that set `merge_check: enforce`: "2026-11-30 (automatic feedback chain: the open design questions)", Q2.〕
 - **The full suite runs by a per-repo policy.** By default it runs when merging to main. A repo can set it to never, manual only, or scheduled, because a large repo's suite can be very long.
 - **Test runs are a new shared kind in the data store** (`testrun`, alias `TR-…`), linked to the item they verify.
 
