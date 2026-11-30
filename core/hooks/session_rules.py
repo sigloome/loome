@@ -155,19 +155,10 @@ def project_rules(cwd: str | None) -> str | None:
     text = text.strip()
     if not text:
         return None
-    return (f"Project rules (from {path.as_posix()}): {_whose(top, member)} they apply here "
-            f"together with loome's{_and_own(member)}.\n\n{_absolute_links(text, path.parent)}\n")
-
-
-def _whose(top: Path, member: Path | None) -> str:
-    if member is None:
-        return "this project's own conventions;"
-    return (f"the conventions of the project {top.as_posix()}, whose repository registry lists "
-            f"this repo (its project config: {(top / '.loome/config/project.json').as_posix()});")
-
-
-def _and_own(member: Path | None) -> str:
-    return "" if member is None else " and this repo's own rules (its AGENTS.md or CLAUDE.md), which win where they are more specific"
+    # A short header, the same in a business repo (`member`): loome's own rules leave little of
+    # the hosts' budget (see BUDGET), and its "other repos' rules" rule already says the repo's
+    # own AGENTS.md applies too.
+    return f"Project rules (from {path.as_posix()}):\n\n{_absolute_links(text, path.parent)}\n"
 
 
 def project_pointer(cwd: str | None) -> str:

@@ -48,7 +48,8 @@ import json
 import shutil
 from pathlib import Path
 
-from . import extensions, installer, mcp_config, permissions, pointers, posture, retention, secrets
+from . import (extensions, installer, mcp_config, permissions, pointers, posture, repos, retention,
+               secrets)
 from .common import (
     CONFIG_FILE,
     CONFIG_NAME,
@@ -485,12 +486,15 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         if has_install and stubs is not None:
             raise LoomeError(f"{root}: has its own repo install, whose connectors are "
                              "committed; --stub-connectors cannot replace them")
-        project = mcp_config.load_file(root / LOOME_DIRNAME / CONFIG_NAME / "connectors.json",
-                                       f"{root.name}/.loome/config/connectors.json")
+        # A business repo with no project config of its own takes the project whose registry
+        # lists it (`loome repos sync`'s map): its connectors and permission rules.
+        cfg_root = repos.project_for(user.root, root) or root
+        project = mcp_config.load_file(cfg_root / LOOME_DIRNAME / CONFIG_NAME / "connectors.json",
+                                       f"{cfg_root.name}/.loome/config/connectors.json")
         retention.project_modes(root, override)  # validates the project's and overriding layers' settings
         # The project's permission rules (validated now, rendered clone-locally below).
-        policy = permissions.config_policy(Scope("repo", root, root / LOOME_DIRNAME))
-        targets.append((root, has_install, project, policy))
+        policy = permissions.config_policy(Scope("repo", cfg_root, cfg_root / LOOME_DIRNAME))
+        targets.append((root, has_install, project, policy, cfg_root != root))
     if stubs is not None and person_servers is None:
         person_servers = {}  # the stubs are rendered at user level
     conn_path, conn_data = _user_connectors(user)
@@ -533,7 +537,7 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
 
     # 4. Clones.
     by_name = _filter(person_servers or {}, prof, "person")
-    for root, has_install, project, policy in targets:
+    for root, has_install, project, policy, borrowed in targets:
         rules = 0
         if has_install:
             code = installer.run(source, Scope("repo", root, root / LOOME_DIRNAME),
@@ -563,7 +567,13 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         # Trust only clones loome rendered connectors for: trusting also lets the host run
         # whatever the clone's own committed host settings declare. (Rules alone don't:
         # ask/deny rules of an untrusted clone simply wait for the user's trust.)
-        for note in trust_clone(source, user, root, names) if names else []:
+        if borrowed and names:
+            # A business repo that takes a project's config: trusting it would also let the
+            # hosts run what that repo commits (hooks, servers) unasked, which the user has
+            # not agreed to. They accept each host's trust dialog themselves.
+            print(f"NOTE    {root}: not trusted by loome (its connectors come from a project); "
+                  "open it once in each host and accept the trust dialog", file=out)
+        for note in trust_clone(source, user, root, names) if names and not borrowed else []:
             print(f"NOTE    {note}", file=out)
         modes = retention.project_modes(root, override)
         if not has_install:

@@ -2,6 +2,27 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (repos sync follow-ups: the user's answers)
+
+The agent asked: "Accept my recommendations for the five open repos-sync points?" The five recommendations:
+
+1. Shorten the migrated team rules (`rules.md`) and write them in English so they fit both caps (Claude 10,000 characters, Codex about 2,500 tokens) together with loome's always-on rules, so the full text reaches project and business repo sessions instead of a pointer. Keep every rule: condense, don't drop; list what can't fit. An independent agent checks the result against the original rule by rule. init must reproduce it without editing the old workspace (a condensed source that migrate leaves alone, or init offering it).
+2. Leave the loome checkout out of `repos sync` by default, since it has its own AGENTS.md; add an opt-out field in the repository registry for any other repo.
+3. In the `local` profile only, allow read-only access to the project repo from business repo sessions, so reading the team rules doesn't prompt; as narrow as the hosts allow.
+4. Keep `modules/multi-repo` for now: `repos sync` covers the rules, not its worktree tools.
+5. Apply the project's connectors and permissions in business repo sessions through the same machine map.
+
+Applied:
+- `init --rules FILE` writes FILE to `.loome/config/rules.md` without migrate's marker line, so migrate leaves it alone and a rerun reproduces it. The condensed English rules live outside every repo, next to the agent's worktrees (`loome-worktrees/workspace-init-data/rules.md`), and are passed with `--rules`. They come to about 300 estimated tokens and fit, with loome's rules (about 2,100 of 2,450), with a few tokens to spare. To make room, the project-rules header is the same short line in project and business repos (the "other repos' rules" always-on rule already says a repo's own AGENTS.md applies). Personal rules no longer fit next to them, even as a pointer; any growth of loome's rules turns the project rules back into a pointer.
+- The rule-by-rule check classed each original rule as kept, covered by loome's always-on rules, or obsolete (replaced by loome: `setup.sh`, `link-skills.sh`, the rm guard, `local/todo.md`, the delivery-workflow docs reached through skills). It found two errors in the first draft (decisions now go to loome `decision` records, not the iteration's `index.md`; fixed) and suggested additions, now included. Not carried over, as minor or covered by skills: the dated snapshots in `local/machine/`, "at delivery, put conclusions into the business repo spec and the task platform" (the development workflow's stages), the note that `.claude/settings.json` is not committed in the old workspace, and "add a new business repo" as a trigger (the `adding-workspace-repository` skill's own description).
+- `repos sync` skips a loome source checkout and any registry row holding `loome-rules: off`.
+- The Claude adapter adds `Read(//<project>/**)` allow rules to the user install's settings for each mapped project, only while the `local` environment is restored. Codex needs nothing: its sandbox reads outside the workspace already.
+- `restore --repo <business repo>` uses the mapped project's connectors and permission rules (rendered clone-locally and git-excluded, as for any clone; tracked files are never edited), and init passes the mapped repos. This replaces "nothing is written into the business repos" below with "nothing tracked". Unlike other clones, loome does not trust a business repo in the hosts: trusting would also let them run what that repo commits (hooks, servers) without asking, which the user has not agreed to. init says to open each one once and accept the trust dialog; whether loome should trust them is put to the user. init restores the business repos in a separate restore after the project's, so anything in their way is a NEEDS YOU line and never stops the project's setup. The read rule is not rendered for a mapped project at or above HOME.
+
+### 用户原话
+
+> Yes, accept all
+
 ## 2026-11-30 (project rules in business repo sessions: decided by the agent)
 
 The user decided that the team (project) rules also reach sessions started in the business repos, through `loome repos sync` ("workspace setup: the user's answers", install-and-scope.md). How was left to the agent; decided under "does the work; asks only for decisions". This is the reverse direction of "loading sibling repos' rules" (2026-11-27, a session in the workspace touching a business repo), which stays as designed and unbuilt.

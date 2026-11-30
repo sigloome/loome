@@ -198,11 +198,12 @@ class InitTests(InitTestCase):
         self.assertNotIn("REVIEW", p.stdout)
         self.assertTrue((self.code / "svc_a/AGENTS.md").is_file(), p.stdout)
         self.assertIn("business repos: 1 present", p.stdout)
-        # Only the secret value is left for the user.
+        # Left for the user: the secret value, and the trust dialog of the cloned business repo.
         self.assertEqual(p.returncode, 3)
         needs = [l for l in p.stdout.splitlines() if l.startswith("  NEEDS YOU")]
-        self.assertEqual(len(needs), 1, needs)
-        self.assertIn("SVC_TOKEN", needs[0])
+        self.assertEqual(len(needs), 2, needs)
+        self.assertIn("trust dialog", needs[0])
+        self.assertIn("for SVC_TOKEN:", needs[1])
 
     def test_new_machine_recovers_from_the_repos(self):
         self.init("--drop", "modules/mixed", "--drop", "modules/notes", "--clone-repos")
@@ -357,8 +358,18 @@ class ReposSyncTests(InitTestCase):
         ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("draft-<username>", ctx)
         self.assertIn(str(self.target.resolve()), ctx)
-        # The business repo itself is untouched, and the delivery config resolves to the project.
-        self.assertEqual(sh(biz, "git", "status", "--porcelain", "--ignored", env=self.env).stdout, "")
+        # The business repo's tracked files are untouched; the project's connector is rendered
+        # clone-locally (git-excluded); the delivery config resolves to the project.
+        self.assertEqual(sh(biz, "git", "status", "--porcelain", env=self.env).stdout, "")
+        self.assertIn("svc", json.loads((biz / ".mcp.json").read_text())["mcpServers"])
+        # Read-only access to the project in the local environment (Claude user settings).
+        claude = json.loads((self.home / ".claude/settings.json").read_text())
+        self.assertIn(f"Read(/{self.target.resolve()}/**)", claude["permissions"]["allow"])
+        # The business repo is not trusted by loome; the user is told to accept the dialog.
+        state = json.loads((self.home / ".claude.json").read_text())
+        self.assertFalse(((state.get("projects") or {}).get(str(biz.resolve())) or {})
+                         .get("hasTrustDialogAccepted"))
+        self.assertIn("accept the trust dialog", p.stdout)
         cfg = sh(biz, sys.executable, "-B", str(self.home / ".loome/core/delivery-workflow/delivery.py"),
                  "config", env=self.env)
         self.assertEqual(json.loads(cfg.stdout)["data"]["project"], "team-x")
@@ -370,9 +381,62 @@ class ReposSyncTests(InitTestCase):
         d = self.loome("doctor", "--user")
         self.assertEqual(d.returncode, 1)
         self.assertIn("no longer registered", d.stdout + d.stderr)
-        self.ok(self.loome("repos", "sync", "--project", str(self.target)))
+        s = self.ok(self.loome("repos", "sync", "--project", str(self.target)))
+        self.assertIn("install --user", s.stdout)  # read access is rendered by install
+        self.ok(self.loome("install", "--user"))
         self.ok(self.loome("doctor", "--user"))
         self.assertNotIn("draft-<username>", self.hook(biz))
+
+    def test_loome_checkout_and_opted_out_rows_are_not_mapped(self):
+        lc = self.git_init(self.tmp / "remote" / "loome")
+        (lc / "install").mkdir()
+        (lc / "install/loome.py").write_text("")
+        (lc / "core").mkdir()
+        (lc / "core/router.md").write_text("# r\n")
+        other = self.git_init(self.tmp / "remote" / "svc_b")
+        for r in (lc, other):
+            (r / "f").write_text("x")
+            sh(r, "git", "add", "-A", env=self.env)
+            sh(r, "git", "commit", "-qm", "i", env=self.env)
+        reg = self.ws / "project/repositories.md"
+        reg.write_text(reg.read_text() + f"| [loome]({lc}) | `../loome` |\n"
+                       f"| [svc_b]({other}) | `../svc_b` | loome-rules: off |\n")
+        sh(self.ws, "git", "commit", "-qam", "more repos", env=self.env)
+        self.init("--drop", "modules/mixed", "--drop", "modules/notes", "--clone-repos")
+        self.assertTrue((self.code / "loome/core/router.md").is_file())  # still cloned
+        mapped = json.loads((self.home / ".loome/local/repos.json").read_text())["projects"]
+        self.assertEqual(mapped[str(self.target.resolve())], [str((self.code / "svc_a").resolve())])
+        self.ok(self.loome("doctor", "--user"))
+
+    def test_too_long_rules_get_a_to_do_line(self):
+        p = self.init("--drop", "modules/mixed", "--drop", "modules/notes")
+        self.assertIn("the project rules reach sessions in full", p.stdout)
+        self.put("AGENTS.md", "# 规则\n\n" + "- 很长的规则。\n" * 400)
+        sh(self.ws, "git", "commit", "-qam", "long rules", env=self.env)
+        p = self.init("--drop", "modules/mixed", "--drop", "modules/notes")
+        self.assertIn("TO DO", p.stdout)
+        self.assertIn("--rules FILE", p.stdout)
+
+    def test_rules_file_is_kept_by_migrate_and_rerun(self):
+        rules = self.tmp / "condensed.md"
+        rules.write_text("- Team rule: short and English.\n")
+        self.init("--rules", str(rules), "--drop", "modules/mixed", "--drop", "modules/notes")
+        dest = self.target / ".loome/config/rules.md"
+        self.assertEqual(dest.read_text(), rules.read_text())
+        self.assertIn(".loome/config/rules.md", self.tracked())
+        head = sh(self.target, "git", "rev-parse", "HEAD", env=self.env).stdout
+        p = self.init("--rules", str(rules), "--drop", "modules/mixed", "--drop", "modules/notes")
+        self.assertIn("unchanged", p.stdout)
+        self.assertEqual(sh(self.target, "git", "rev-parse", "HEAD", env=self.env).stdout, head)
+        ctx = json.loads(self.hook(self.target))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Team rule: short and English.", ctx)
+        rules.write_text("- Team rule: v2.\n")  # a newer FILE replaces what init wrote
+        self.init("--rules", str(rules), "--drop", "modules/mixed", "--drop", "modules/notes")
+        self.assertEqual(dest.read_text(), "- Team rule: v2.\n")
+        dest.write_text("mine\n")
+        p = self.init("--rules", str(rules), "--drop", "modules/mixed", "--drop", "modules/notes")
+        self.assertIn("KEPT    .loome/config/rules.md", p.stdout)
+        self.assertEqual(dest.read_text(), "mine\n")
 
     def test_repo_claimed_by_two_projects_stays_with_the_first(self):
         self.init("--drop", "modules/mixed", "--drop", "modules/notes", "--clone-repos")

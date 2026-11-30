@@ -52,8 +52,22 @@ def registry_path(project: Path) -> Path:
     return project / rel
 
 
+OPT_OUT = "loome-rules: off"
+
+
 def registry(project: Path) -> list[tuple[str, str]]:
     """(clone URL, sibling path) per registry row that names both."""
+    return [(u, p) for u, p, _off in registry_rows(project)]
+
+
+def is_loome_checkout(path: Path) -> bool:
+    """loome's own source checkout: it has its own AGENTS.md, so the team rules stay out."""
+    return (path / "install" / "loome.py").is_file() and (path / "core" / "router.md").is_file()
+
+
+def registry_rows(project: Path) -> list[tuple[str, str, bool]]:
+    """(clone URL, sibling path, opted out) per registry row that names both. A row whose text
+    holds `loome-rules: off` (in any cell) keeps its repo out of `repos sync`."""
     try:
         text = registry_path(project).read_text(encoding="utf-8")
     except OSError:
@@ -65,8 +79,8 @@ def registry(project: Path) -> list[tuple[str, str]]:
         u, p = _ROW_URL.search(line), _ROW_PATH.search(line)
         if u and u.group(1).startswith("/") and not Path(u.group(1)).is_dir():
             u = None  # a link to a document by absolute path, not a local clone source
-        if u and p and (u.group(1), p.group(1)) not in out:
-            out.append((u.group(1), p.group(1)))
+        if u and p and all((u.group(1), p.group(1)) != (a, b) for a, b, _ in out):
+            out.append((u.group(1), p.group(1), OPT_OUT in line))
     return out
 
 
@@ -99,9 +113,9 @@ def project_for(install_root: Path, repo_root: Path) -> Path | None:
 def wanted(project: Path) -> tuple[list[str], list[str]]:
     """(registered repo roots present on disk, registered paths not cloned) for a project."""
     present, missing = [], []
-    for _url, rel in registry(project):
+    for _url, rel, off in registry_rows(project):
         dest = (project / rel).resolve()
-        if dest == project.resolve():
+        if dest == project.resolve() or off or is_loome_checkout(dest):
             continue
         (present if is_repo_root(dest) else missing).append(str(dest))
     return present, missing
@@ -151,7 +165,13 @@ def sync(install_root: Path, project: Path | None, remove: bool, out) -> int:
         current[key] = mine
         print(f"project {key}: {len(mine)} repo(s) get its rules"
               + (f"; {len(missing)} registered but not cloned" if missing else ""), file=out)
+    before = {p for p, rs in load(install_root).items() if rs}
     write(install_root, current)
+    if {p for p, rs in current.items() if rs} != before:
+        # Host settings allow reads of mapped projects (local environment); they are rendered
+        # by install, which runs only from a source checkout.
+        print("NOTE    the mapped projects changed: run `install --user` (or `init`) from the loome "
+              "checkout to update the hosts' read access to them; doctor lists it until then", file=out)
     return status
 
 

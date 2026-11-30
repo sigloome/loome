@@ -247,6 +247,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--person-skill", action="append", default=[], metavar="PATH",
                    help="a skill directory of the workspace that goes to the env repo (the person "
                         "layer) instead of the project repo (repeatable)")
+    p.add_argument("--rules", type=Path, metavar="FILE",
+                   help="the project rules to commit as .loome/config/rules.md (e.g. a condensed "
+                        "version of the workspace's AGENTS.md); migrate config then leaves them alone")
     p.add_argument("--clone-repos", action="store_true",
                    help="clone business repos the registry names that are missing (default: list "
                         "their clone commands)")
@@ -290,7 +293,8 @@ def main(argv: list[str] | None = None) -> int:
             installer.check_source(SOURCE_ROOT, user_scope())
             return init.run(SOURCE_ROOT, args.dst, args.src, args.project, args.drop, args.keep,
                             args.dry_run, out, person=args.person, clone=args.clone,
-                            clone_repos=args.clone_repos, person_skill=args.person_skill)
+                            clone_repos=args.clone_repos, person_skill=args.person_skill,
+                            rules=args.rules)
         if args.command == "repos":
             root = user_scope().root
             if not user_scope().ledger.is_file():

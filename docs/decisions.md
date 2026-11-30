@@ -6,6 +6,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [repos sync follow-ups: the user's answers](decisions/rules-skills-and-hooks.md#2026-11-30-repos-sync-follow-ups-the-users-answers)
 - 2026-11-30 [project rules in business repo sessions: decided by the agent](decisions/rules-skills-and-hooks.md#2026-11-30-project-rules-in-business-repo-sessions-decided-by-the-agent)
 - 2026-11-30 [workspace setup: the user's answers](decisions/install-and-scope.md#2026-11-30-workspace-setup-the-users-answers)
 - 2026-11-30 [loome init: one bootstrap, also a project repo from a workspace: decided by the agent](decisions/install-and-scope.md#2026-11-30-loome-init-one-bootstrap-also-a-project-repo-from-a-workspace-decided-by-the-agent)

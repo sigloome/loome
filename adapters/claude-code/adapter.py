@@ -113,7 +113,32 @@ def render_permissions(policy: dict, ctx: dict) -> dict:
         deny.append(f"Read(/{ctx['root']}/secrets.env)")
         if ctx["ref"].startswith("~/"):
             deny.append(f"Read({ctx['ref']}/secrets.env)")
+        # In the local environment only: sessions in a business repo read their project's
+        # rules and docs without asking (read-only; the projects in `loome repos sync`'s map).
+        reads = [f"Read(/{p}/**)" for p in _mapped_projects(Path(ctx["root"]))]
+        if reads:
+            out.setdefault("allow", []).extend(reads)
     return out
+
+
+def _mapped_projects(root: Path) -> list[str]:
+    try:
+        env = json.loads((root / "local" / "environment.json").read_text(encoding="utf-8"))
+        if env.get("env") != "local":
+            return []
+        projects = json.loads((root / "local" / "repos.json").read_text(encoding="utf-8"))["projects"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    home = Path(os.path.expanduser("~")).resolve()
+    out = []
+    for p, repos in projects.items():
+        if not (isinstance(p, str) and p.startswith("/") and repos and Path(p).is_dir()):
+            continue
+        rp = Path(p).resolve()
+        if rp == home or rp in home.parents or rp == Path("/"):
+            continue  # a project at or above HOME would open ~/.ssh and the like to reads
+        out.append(p)
+    return sorted(out)
 
 
 # --- environment posture (posture-host) -------------------------------------------
