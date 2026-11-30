@@ -52,15 +52,18 @@ flowchart TD
   M -- yes --> N[test policy --trigger merge; full run when required]
   N --> O{passed, or only baseline failures?}
   O -- no --> F
-  O -- yes --> P[Merge]
-  P --> Q[Release verification: test record --env --trigger release]
+  O -- yes --> P[checks verify --diff base when merge_check enabled]
+  P --> Q{verdict pass or not enforced?}
+  Q -- no --> F
+  Q -- yes --> R[Merge]
+  R --> S[Release verification: test record --env --trigger release]
 ```
 
 1. **Plan.** Give each acceptance criterion a test named after the item: `[<alias>.AC<n>]` in the test's name, tag or marker.
 2. **Bugs: red run first.** Write the reproduction test first and record a red run: `delivery.py test run --repo <r> --item <bug> --expect fail`.
 3. **Implement until the item's tests pass:** `delivery.py test run --repo <r> --item <item>`.
 4. **Before review, run the change's tests:** `delivery.py test run --repo <r> --diff <base> --for <item>`. Cover every `unmapped` file.
-5. **Before merging into a main branch,** run the full suite when `delivery.py test policy --repo <r> --trigger merge` says it is required.
+5. **Before merging into a main branch,** run the full suite when `delivery.py test policy --repo <r> --trigger merge` says it is required, and when `merge_check` is enabled in `pipeline status` run `delivery.py checks verify --repo <r> --diff <base>` (MC rubric in `<loome>/core/delivery-workflow/docs/merge-check.md`).
 6. **At release verification,** record the acceptance runs on the test environment (`delivery.py test record … --env … --trigger release`).
 
 Never claim done, fixed or ready without a passing run from this session on the claimed commit. Cite its `TR-…` alias, list the aliases in the `tests` evidence `runs`, and check `delivery.py test status <item> --repo <r>` shows nothing `missing`. A repo with no test framework is a verification limit to report, not a pass.

@@ -736,15 +736,27 @@ def sync(conf, db, *, dry_run: bool = False, now_dt: dt.datetime | None = None) 
     }
 
 
+def _validate_git_ref(ref: str, flag: str) -> str:
+    if not isinstance(ref, str) or not ref.strip() or ref.strip().startswith("-"):
+        raise ChecksError(f"{flag} {ref!r} is not a valid git ref", "usage")
+    return ref.strip()
+
+
 def _collect_paths(repo: str | None, base: str | None, root: Path | None,
-                   explicit_paths: list[str] | None) -> dict[str, list[str]]:
+                   explicit_paths: list[str] | None, *, head_ref: str | None = None) -> dict[str, list[str]]:
     by_repo: dict[str, list[str]] = {}
+    if head_ref is not None:
+        head_ref = _validate_git_ref(head_ref, "--head")
     if base:
+        base = _validate_git_ref(base, "--diff")
         if not repo:
             raise ChecksError("--repo is required with --diff", "usage")
         if root is None:
             raise ChecksError("--root or a git checkout is required with --diff", "usage")
-        changed = testing.changed_files(root.resolve(), base)
+        if head_ref and head_ref != "HEAD":
+            changed = sorted(testing.paths(testing.git(root.resolve(), "diff", "-z", "--relative", "--name-only", f"{base}...{head_ref}")))
+        else:
+            changed = testing.changed_files(root.resolve(), base)
         by_repo.setdefault(repo, []).extend(changed)
     for p in explicit_paths or []:
         r, sep, rel = p.partition(":")
@@ -803,11 +815,12 @@ def select(
     paths: list[str] | None = None,
     item: str | None = None,
     record_use: bool = False,
+    head_ref: str | None = None,
 ) -> dict:
     """Select active checks (and informational suspect checks / scoped decisions) for a diff or paths."""
     if not base and not paths and not item:
         raise ChecksError("pass at least one of --diff, --path, or --item", "usage")
-    by_repo = _collect_paths(repo, base, root, paths)
+    by_repo = _collect_paths(repo, base, root, paths, head_ref=head_ref)
     pipe = pipeline_mod.status(conf)
 
     try:
@@ -1114,9 +1127,9 @@ def record(
     }
 
 
-def _first_commit_time(root: Path, base: str) -> str | None:
+def _first_commit_time(root: Path, base: str, head_ref: str = "HEAD") -> str | None:
     try:
-        out = testing.git(root, "log", "--reverse", "--format=%cI", f"{base}..HEAD")
+        out = testing.git(root, "log", "--reverse", "--format=%cI", f"{base}..{head_ref}")
     except testing.TestsError:
         return None
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
@@ -1181,14 +1194,82 @@ def _has_passing_testrun_at_head(
     return True, last["alias"], ""
 
 
-def _unmapped_paths(conf, db, repo: str | None, base: str | None, root: Path | None) -> list[str]:
+def _scan_tree_tests(root: Path, ref: str, test_files: list[str]) -> dict:
+    """Scan test files inside git tree `ref` for item/decision/check tokens."""
+    out = {}
+    for name in test_files:
+        try:
+            text = testing.git(root, "show", f"{ref}:{name}")
+        except testing.TestsError:
+            continue
+        hits: dict[str, set] = {}
+        for m in testing.TOKEN_RE.finditer(text):
+            crit = hits.setdefault(m.group(1).upper(), set())
+            if m.group(2):
+                crit.add(m.group(2).upper())
+        if hits:
+            out[name] = {k: sorted(v) for k, v in hits.items()}
+    return out
+
+
+def _unmapped_paths(conf, db, repo: str | None, base: str | None, root: Path | None,
+                    *, head_ref: str | None = None) -> list[str]:
     if not (repo and base and root):
         return []
     tests_cfg = conf.delivery.get("tests") or {}
     if not isinstance(tests_cfg, dict) or repo not in tests_cfg:
         return []
+    resolved_root = root.resolve()
+    if head_ref and head_ref != "HEAD":
+        try:
+            rc = testing.repo_config(conf, repo)
+            all_files = sorted(testing.paths(testing.git(resolved_root, "ls-tree", "-r", "-z", "--name-only", head_ref)))
+            test_files = [f for f in all_files if testing.matches(f, rc["files"])]
+            test_set = set(test_files)
+            changed = sorted(testing.paths(testing.git(
+                resolved_root, "diff", "-z", "--relative", "--name-only", "--diff-filter=AMCR", f"{base}...{head_ref}"
+            )))
+            if any(testing.matches(p, rc.get("full_triggers")) for p in changed):
+                return []
+            ignore = rc.get("ignore") or []
+            sources = [p for p in changed if p not in test_set and not testing.matches(p, ignore)]
+            unmapped: list[str] = []
+            for path in sources:
+                mapped = False
+                for rule in rc.get("map", []):
+                    m = re.fullmatch(rule["from"], path)
+                    if not m:
+                        continue
+                    try:
+                        target = m.expand(rule["to"])
+                    except (re.error, IndexError):
+                        continue
+                    if target in test_set:
+                        mapped = True
+                        break
+                if not mapped:
+                    unmapped.append(path)
+            if unmapped:
+                scoped = testing.scope_aliases(db, repo, sources)
+                dec_scoped = {
+                    k: v for k, v in testing.scope_aliases(db, repo, sources, kinds=("decision",),
+                                                           closed_statuses=("proposed", "rejected")).items()
+                    if v[0]["data"].get("scope") != "person"
+                }
+                scoped.update(dec_scoped)
+                scoped.update(testing.scope_aliases(db, repo, sources, kinds=("check",),
+                                                    closed_statuses=("draft", "suspect", "retired")))
+                if scoped:
+                    covered = set()
+                    for hits in _scan_tree_tests(resolved_root, head_ref, test_files).values():
+                        for key in set(hits) & set(scoped):
+                            covered.update(scoped[key][1])
+                    unmapped = [p for p in unmapped if p not in covered]
+            return unmapped
+        except testing.TestsError:
+            return []
     try:
-        sel = testing.select(conf, db, repo, root.resolve(), base=base)
+        sel = testing.select(conf, db, repo, resolved_root, base=base)
         return list(sel.get("unmapped") or [])
     except testing.TestsError as exc:
         if exc.code == "empty_selection":
@@ -1230,6 +1311,7 @@ def verify(
     evidence_path: str | None = None,
     findings_paths: list[str] | None = None,
     results: dict | None = None,
+    head_ref: str | None = None,
 ) -> dict:
     """Verify selected checks before merge (MC-1..MC-6, §8)."""
     pipe = pipeline_mod.status(conf)
@@ -1253,17 +1335,27 @@ def verify(
             "violations": [],
         }
 
-    by_repo = _collect_paths(repo, base, root, paths)
-    sel = select(conf, db, repo=repo, base=base, root=root, paths=paths, item=item, record_use=True)
+    by_repo = _collect_paths(repo, base, root, paths, head_ref=head_ref)
+    sel = select(conf, db, repo=repo, base=base, root=root, paths=paths, item=item,
+                 record_use=True, head_ref=head_ref)
 
-    # Determine HEAD commit, dirty state, and baseline `since` (§3.1).
+    # Determine target commit, dirty state, and baseline `since` (§3.1).
     head_sha = None
     head_dirty = False
     first_commit_at = None
+    if head_ref is not None:
+        head_ref = _validate_git_ref(head_ref, "--head")
     if root is not None:
-        head_sha, head_dirty = testing.head_commit(root.resolve())
+        if head_ref and head_ref != "HEAD":
+            try:
+                head_sha = testing.git(root.resolve(), "rev-parse", "--verify", f"{head_ref}^{{commit}}").strip()
+            except testing.TestsError as exc:
+                raise ChecksError(f"--head {head_ref!r} could not be resolved to a commit: {exc}", "usage") from exc
+            head_dirty = False
+        else:
+            head_sha, head_dirty = testing.head_commit(root.resolve())
         if base:
-            first_commit_at = _first_commit_time(root.resolve(), base)
+            first_commit_at = _first_commit_time(root.resolve(), base, head_ref or "HEAD")
 
     item_rec = db.get(item) if item else None
     change_time = first_commit_at or (_record_created_at(item_rec) if item_rec else None)
@@ -1462,7 +1554,7 @@ def verify(
                 }
 
     # MC-3: unmapped changed paths (SEL-7).
-    unmapped = _unmapped_paths(conf, db, repo, base, root)
+    unmapped = _unmapped_paths(conf, db, repo, base, root, head_ref=head_ref)
     if unmapped:
         violations.append({
             "rule": "MC-3",

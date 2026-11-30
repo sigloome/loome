@@ -1,7 +1,8 @@
-"""pre_tool_use hook: check an agent's `git commit` before it runs.
+"""pre_tool_use hook: check an agent's `git commit`, `git merge`, and `git push` before they run.
 
-Reads the host's hook JSON on stdin; only shell (`Bash`) commands that run `git commit` are inspected
-(`cd X && git commit`, `git -C X commit`, subshells, groups and env assignments are followed).
+Reads the host's hook JSON on stdin; shell (`Bash`) commands running `git commit`, `git merge`
+into a main branch, or `git push` to a main branch are inspected (`cd X && ...`, `git -C X ...`,
+subshells, groups, branch switches and env assignments are followed).
 For every repository a commit runs in:
 
 1. Gate evidence. The evidence files live in the state root of the active loome install:
@@ -18,6 +19,9 @@ For every repository a commit runs in:
 3. Doc-size budgets (doc_size.py) on the Markdown files the commit takes: a BLOCK overrun blocks.
    This is the commit-time check git's pre-commit hook gives a repo install; a user install has
    no git hook, so the agent-side check carries it.
+4. Merge check (pre_push_check.py): when `delivery.pipeline.stages.merge_check` is `enforce`,
+   a `git merge` into a main branch or `git push` to a main branch runs `delivery.py checks verify`
+   and blocks (exit 2) on failure. Non-blocking at `off`, `observe`, and `suggest`.
 
 Ported from the workspace's commit_gate_hook.py; the rules live in the delivery workflow and
 the documentation guide, and this hook is only a backstop. Malformed input is allowed (exit 0).
@@ -40,6 +44,7 @@ INSTALL_ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(INSTALL_ROOT / 'install'))
 import doc_size  # noqa: E402
+import pre_push_check  # noqa: E402
 from loome_install.common import Scope, resolve_state_root  # noqa: E402
 
 CHECKER_GLOBS = ("*/skills/*/scripts/check_gate.py", "*/*/skills/*/scripts/check_gate.py")
@@ -98,6 +103,200 @@ def commit_dirs(command, cwd):
         sub, cdir, rest = git_subcommand(words)
         if sub == 'commit':
             yield ((current / Path(cdir).expanduser()).resolve() if cdir else current), rest
+
+
+PUSH_VALUE_OPTS = {'-o', '--push-option', '--receive-pack', '--exec', '--repo', '--recurse-submodules'}
+PUSH_SHORT_VALUE = 'o'
+MERGE_VALUE_OPTS = {'-s', '--strategy', '-X', '--strategy-option', '-m', '-F', '--file',
+                    '--cleanup', '--into-name'}
+MERGE_SHORT_VALUE = 'sXmF'
+SWITCH_VALUE_OPTS = {'-c', '-C', '--create', '--force-create', '-b', '-B', '--orphan',
+                     '--conflict', '--track'}
+SWITCH_SHORT_VALUE = 'cCbB'
+
+
+def _parse_opts(args, value_opts, short_value=''):
+    """Return (positionals, {opt: value}) while skipping long, `--opt=val`, and bundled short value flags."""
+    pos, vals, skip_key, opts_done = [], {}, None, False
+    for a in args:
+        if skip_key is not None:
+            vals[skip_key] = a
+            skip_key = None
+        elif opts_done or not a.startswith('-') or a == '-':
+            pos.append(a)
+        elif a == '--':
+            opts_done = True
+        elif a.startswith('--') and '=' in a:
+            k, v = a.split('=', 1)
+            if k in value_opts:
+                vals[k] = v
+        elif a in value_opts:
+            skip_key = a
+        elif not a.startswith('--') and len(a) > 2:
+            # Bundled short flags: e.g. `-sm "msg"` or `-sours`.
+            for idx, ch in enumerate(a[1:], 2):
+                if ch in short_value:
+                    if idx == len(a):
+                        skip_key = f'-{ch}'
+                    else:
+                        vals[f'-{ch}'] = a[idx:]
+                    break
+    return pos, vals
+
+
+def _switch_target(sub, args):
+    """Best-effort target branch of `git checkout <branch>` or `git switch <branch>`."""
+    if '--' in args:
+        return None  # pathspec checkout
+    pos, vals = _parse_opts(args, SWITCH_VALUE_OPTS, SWITCH_SHORT_VALUE)
+    for k in ('-c', '-C', '--create', '--force-create', '-b', '-B', '--orphan'):
+        if k in vals:
+            return vals[k]
+    return pos[0] if pos else None
+
+
+def merge_push_ops(command, cwd):
+    """Yield (subcommand, directory, args, switched_branch_or_none) for each `git merge`/`git push`."""
+    current = Path(cwd)
+    switched: dict[Path, str] = {}
+    for words in segments(command):
+        if len(words) >= 2 and words[0] == 'cd' and words[1] != '-':
+            current = (current / Path(words[1]).expanduser()).resolve()
+            continue
+        sub, cdir, rest = git_subcommand(words)
+        target = (current / Path(cdir).expanduser()).resolve() if cdir else current
+        if sub in ('checkout', 'switch'):
+            br = _switch_target(sub, rest)
+            if br:
+                switched[target] = br
+        elif sub in ('merge', 'push'):
+            yield sub, target, rest, switched.get(target)
+
+
+def _merge_check_block(op, target, args, evidence_root, switched_branch=None):
+    """Return a blocking message if `op` targets a main branch and `checks verify` fails under enforce, else ''."""
+    top_str = git(target, 'rev-parse', '--show-toplevel')
+    if not top_str:
+        return ''
+    repo_root = Path(top_str).resolve()
+    proj_root, cfg_path, repo_name = pre_push_check.resolve_project_and_repo(repo_root, install_root=INSTALL_ROOT)
+    if cfg_path is None or not pre_push_check.merge_check_is_enforced(cfg_path):
+        return ''
+
+    def lookup_evidence(branch_name):
+        if not branch_name:
+            return None
+        ev = pre_push_check.find_evidence_for_branch(branch_name, proj_root, cfg_path, install_root=INSTALL_ROOT)
+        if ev is not None:
+            return ev
+        matches = evidence_for(evidence_root, branch_name) if evidence_root.is_dir() else []
+        return matches[0] if len(matches) == 1 else None
+
+    if op == 'merge':
+        if any(f in args for f in ('--abort', '--continue', '--quit')):
+            return ''
+        mains = pre_push_check.main_branches(repo_root)
+        cur_branch = git(repo_root, 'symbolic-ref', '--short', '-q', 'HEAD')
+        eff_branch = switched_branch or cur_branch
+        if eff_branch not in mains:
+            return ''
+        pos, _ = _parse_opts(args, MERGE_VALUE_OPTS, MERGE_SHORT_VALUE)
+        if not pos:
+            return ''
+        diff_base = eff_branch if (switched_branch and git(repo_root, 'rev-parse', '--verify', '-q', eff_branch)) else 'HEAD'
+        for src in pos:
+            if not src or src.startswith('-'):
+                continue
+            src_sha = git(repo_root, 'rev-parse', '--verify', '-q', f'{src}^{{commit}}')
+            if not src_sha:
+                continue
+            ev = lookup_evidence(src.removeprefix('refs/heads/'))
+            ok, msg = pre_push_check.run_checks_verify(
+                cfg_path, repo_name, repo_root, diff_base=diff_base, head_ref=src_sha, evidence=ev,
+            )
+            if ok is False:
+                return f'commit-gate: {repo_root} ({eff_branch} <- {src}): merge check blocked merge: {msg}'
+        return ''
+
+    if op == 'push':
+        if any(f in args for f in ('-d', '--delete', '-n', '--dry-run')):
+            return ''
+        pos, vals = _parse_opts(args, PUSH_VALUE_OPTS, PUSH_SHORT_VALUE)
+        cur_branch = git(repo_root, 'symbolic-ref', '--short', '-q', 'HEAD')
+        eff_branch = switched_branch or cur_branch
+        explicit_repo = vals.get('--repo')
+        if explicit_repo:
+            remote = explicit_repo
+            refspecs = list(pos)
+        elif pos:
+            remote = pos[0]
+            refspecs = pos[1:]
+        else:
+            tracked_remote = git(repo_root, 'config', '--get', f'branch.{eff_branch}.remote') if eff_branch else ''
+            remote = tracked_remote or 'origin'
+            refspecs = []
+
+        mains = pre_push_check.main_branches(repo_root, remote=remote)
+        push_all = any(f in args for f in ('--all', '--mirror'))
+        targets: list[tuple[str, str]] = []
+        if push_all:
+            for m in sorted(mains):
+                if git(repo_root, 'rev-parse', '--verify', '-q', f'refs/heads/{m}'):
+                    targets.append((m, m))
+        elif not refspecs:
+            if eff_branch in mains:
+                targets.append((eff_branch if switched_branch else 'HEAD', eff_branch))
+            elif eff_branch:
+                # Check if feature branch tracks a main branch upstream.
+                up = git(repo_root, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', f'{eff_branch}@{{upstream}}')
+                if up and '/' in up:
+                    up_remote, up_branch = up.split('/', 1)
+                    if up_branch in pre_push_check.main_branches(repo_root, remote=up_remote):
+                        remote = up_remote
+                        targets.append((eff_branch if switched_branch else 'HEAD', up_branch))
+        else:
+            for spec in refspecs:
+                cleaned = spec.lstrip('+')
+                if ':' in cleaned:
+                    src, dst = cleaned.split(':', 1)
+                    if not src:
+                        continue  # ref deletion `:branch`
+                    if src in ('HEAD', '@') and switched_branch:
+                        src = switched_branch
+                    dst_branch = dst.removeprefix('refs/heads/')
+                    if dst_branch in mains:
+                        targets.append((src, dst_branch))
+                else:
+                    if cleaned in ('HEAD', '@'):
+                        src = eff_branch if switched_branch else 'HEAD'
+                        dst_branch = eff_branch
+                    else:
+                        src = cleaned
+                        dst_branch = cleaned.removeprefix('refs/heads/')
+                    if dst_branch in mains:
+                        targets.append((src, dst_branch))
+
+        for src_ref, dst_branch in targets:
+            if not src_ref or src_ref.startswith('-'):
+                continue
+            src_sha = git(repo_root, 'rev-parse', '--verify', '-q', f'{src_ref}^{{commit}}')
+            if not src_sha:
+                continue
+            base = None
+            for cand in (f'{remote}/{dst_branch}', f'origin/{dst_branch}', f'{src_sha}~1'):
+                if git(repo_root, 'rev-parse', '--verify', '-q', cand):
+                    base = cand
+                    break
+            if not base:
+                continue
+            ev_name = eff_branch if src_ref in ('HEAD', '@') else src_ref.removeprefix('refs/heads/')
+            ev = lookup_evidence(ev_name) or lookup_evidence(dst_branch)
+            ok, msg = pre_push_check.run_checks_verify(
+                cfg_path, repo_name, repo_root, diff_base=base, head_ref=src_sha, evidence=ev,
+            )
+            if ok is False:
+                return f'commit-gate: {repo_root}: merge check blocked push to {remote}/{dst_branch}: {msg}'
+    return ''
 
 
 # `git commit` options that take the next word as their value.
@@ -263,15 +462,20 @@ def retention_block(target):
 
 def decide(command, cwd):
     """Return (exit_code, message)."""
-    if 'commit' not in command:
+    if not any(kw in command for kw in ('commit', 'merge', 'push')):
         return 0, ''
-    targets = list(commit_dirs(command, cwd))
-    if not targets:
+    targets = list(commit_dirs(command, cwd)) if 'commit' in command else []
+    mp_ops = list(merge_push_ops(command, cwd)) if ('merge' in command or 'push' in command) else []
+    if not targets and not mp_ops:
         return 0, ''
     scope, root = state_root()
     evidence_root = root / 'requirements'
     exempt = exempt_dirs(scope, root)
     notes = []
+    for op, target, args, switched_branch in mp_ops:
+        report = _merge_check_block(op, target, args, evidence_root, switched_branch=switched_branch)
+        if report:
+            return 2, report
     for target, args in targets:
         report = doc_size_block(target, args)
         if report:

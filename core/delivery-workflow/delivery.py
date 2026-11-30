@@ -273,6 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = csub.add_parser("select", help="select active checks and scoped decisions for a diff, paths or item")
     s.add_argument("--repo", help="logical repo name (required with --diff)")
     s.add_argument("--diff", metavar="BASE", help="select checks covering files changed since BASE")
+    s.add_argument("--head", dest="head_ref", help="target commit/branch to compare against BASE (default: HEAD)")
     s.add_argument("--root", help="repo checkout path (default: current git top level)")
     s.add_argument("--path", action="append", metavar="REPO:PATH", help="changed path (repeatable)")
     s.add_argument("--item", help="iteration or task ref")
@@ -293,6 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = csub.add_parser("verify", help="verify selected checks before merge (MC-1..MC-6)")
     s.add_argument("--repo", help="logical repo name (required with --diff)")
     s.add_argument("--diff", metavar="BASE", help="verify checks covering files changed since BASE")
+    s.add_argument("--head", dest="head_ref", help="target commit/branch to verify against BASE (default: HEAD)")
     s.add_argument("--root", help="repo checkout path (default: current git top level)")
     s.add_argument("--path", action="append", metavar="REPO:PATH", help="changed path (repeatable)")
     s.add_argument("--item", help="iteration or task ref")
@@ -473,10 +475,10 @@ def run(a):
         if a.ccmd == "sync":
             return checks_mod.sync(conf, db, dry_run=a.dry_run), warnings
         if a.ccmd == "select":
-            root = checkout(a) if a.diff else None
+            root = checkout(a) if (a.diff or a.head_ref) else None
             return checks_mod.select(
                 conf, db, repo=a.repo, base=a.diff, root=root,
-                paths=a.path, item=a.item,
+                paths=a.path, item=a.item, head_ref=a.head_ref,
             ), warnings
         if a.ccmd == "record":
             return checks_mod.record(
@@ -487,7 +489,7 @@ def run(a):
                 waived_by=a.waived_by, reason=a.reason, by=a.by,
                 evidence_path=a.evidence,
             ), warnings
-        root = checkout(a) if a.diff else (Path(a.root).expanduser() if a.root else None)
+        root = checkout(a) if (a.diff or a.head_ref) else (Path(a.root).expanduser() if a.root else None)
         parsed_results = checks_mod._parse_json_or_text(a.results) if a.results else None
         if parsed_results is not None and not isinstance(parsed_results, dict):
             raise checks_mod.ChecksError("--results must be a JSON object", "usage")
@@ -495,6 +497,7 @@ def run(a):
             conf, db, repo=a.repo, base=a.diff, root=root,
             paths=a.path, item=a.item, evidence_path=a.evidence,
             findings_paths=a.findings, results=parsed_results,
+            head_ref=a.head_ref,
         )
         if out.get("blocked"):
             raise checks_mod.ChecksError(
