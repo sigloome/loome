@@ -3,7 +3,15 @@
 
     build_arm.py --arm workspace|loome --task <task dir> --out <dir>
                  [--workspace-src <path>] [--loome-src <path>] [--code-root <path>]
-                 [--auth isolated|passthrough]
+                 [--auth isolated|passthrough] [--arm-config <toml>]
+                 [--post-setup | --rederive | --state]
+
+--post-setup, --rederive and --state act on an arm already built at --out:
+  --post-setup  the arm's [[post_setup]] steps (run_matrix.py runs them after the task's setup.sh)
+  --rederive    the build steps marked `rederive = true` again (probe/oracle.py: derived state
+                must be a fixed point of them once post-setup ran)
+  --state       print {"digest": ..., "lines": n} of the arm's derived state, from the [oracle]
+                `state` command in the arm config ({"digest": null} when the arm has none)
 
 Exit codes: 0 ok, 2 bad input, 3 a step failed, 4 "missing v1 item: <name>".
 Python standard library only. Source repositories are only read: every checkout
@@ -345,6 +353,29 @@ def loome_has(ctx, requires):
     return p.returncode == 0
 
 
+def state_digest(ctx):
+    """Digest of the state the arm derives outside the checkout (arm B: its data store), from the
+    [oracle] `state` command. JSON lines whose "type" is in `state_drop_types` (export headers that
+    carry a timestamp) are left out. None when the arm config has no state command."""
+    cfg = ctx.cfg.get("oracle", {})
+    if not cfg.get("state"):
+        return None, 0
+    argv = [ctx.fmt(x) for x in cfg["state"]]
+    p = sh(argv, cwd=ctx.cwd if ctx.cwd.is_dir() else ctx.out, env=ctx.step_env(), check=False)
+    if p.returncode != 0:
+        raise BuildError(f"state command failed ({p.returncode}): {p.stderr.strip()[-500:]}")
+    drop = set(cfg.get("state_drop_types", []))
+    keep = []
+    for ln in p.stdout.splitlines():
+        try:
+            if json.loads(ln).get("type") in drop:
+                continue
+        except (ValueError, AttributeError):
+            pass
+        keep.append(ln)
+    return hashlib.sha256("\n".join(keep).encode()).hexdigest(), len(keep)
+
+
 def run_steps(ctx, steps, log):
     for st in steps:
         name = st["name"]
@@ -564,32 +595,47 @@ def main(argv=None):
                          "out (default: link when the file exists)")
     ap.add_argument("--codex-auth-file", default=str(DEFAULT_CODEX_AUTH),
                     help="Codex auth.json to link (presence only; the file is never read)")
-    ap.add_argument("--post-setup", action="store_true",
-                    help="run the arm's [[post_setup]] steps in an arm already built at --out, after the "
-                         "task's setup.sh (see SPEC.md \"Arm builder\")")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--post-setup", action="store_true",
+                      help="run the arm's [[post_setup]] steps in an arm already built at --out, after the "
+                           "task's setup.sh (see SPEC.md \"Arm builder\")")
+    mode.add_argument("--rederive", action="store_true",
+                      help="run the build steps marked rederive = true again in an arm built at --out")
+    mode.add_argument("--state", action="store_true",
+                      help="print the digest of the arm's derived state (arm config [oracle] state)")
+    ap.add_argument("--arm-config", default=None,
+                    help="arm steps file (default arms/<arm>.toml); tests use a synthetic one")
     a = ap.parse_args(argv)
+    arm_config = Path(a.arm_config) if a.arm_config else HERE / f"{a.arm}.toml"
     try:
         task = tomllib.loads((Path(a.task) / "task.toml").read_text())
     except (OSError, ValueError) as e:
         print(f"cannot read task.toml: {e}", file=sys.stderr)
         return 2
     ctx = Ctx(a, task)
-    if a.post_setup:
+    if a.post_setup or a.rederive or a.state:
         # The task's setup.sh runs after the build (it may add fixture files the arm derives
-        # state from, such as intake queue items). Each arm lists here what it re-derives.
+        # state from, such as intake queue items). Each arm lists in [[post_setup]] what it
+        # re-derives; --rederive and --state let probe/oracle.py check that nothing is stale.
         try:
-            ctx.cfg = tomllib.loads((HERE / f"{a.arm}.toml").read_text())
+            ctx.cfg = tomllib.loads(arm_config.read_text())
             if not (ctx.out / "env.json").exists():
                 raise BuildError(f"no built arm at {ctx.out}", 2)
+            if a.state:
+                digest, lines = state_digest(ctx)
+                print(json.dumps({"digest": digest, "lines": lines}))
+                return 0
+            steps = (ctx.cfg.get("post_setup", []) if a.post_setup
+                     else [st for st in ctx.cfg.get("steps", []) if st.get("rederive")])
             with open(ctx.out / "build.log", "a") as log:
-                log.write("== post-setup\n")
-                run_steps(ctx, ctx.cfg.get("post_setup", []), log)
+                log.write("== post-setup\n" if a.post_setup else "== rederive\n")
+                run_steps(ctx, steps, log)
         except BuildError as e:
             print(str(e), file=sys.stderr)
             return e.code
         return 0
     try:
-        ctx.cfg = tomllib.loads((HERE / f"{a.arm}.toml").read_text())
+        ctx.cfg = tomllib.loads(arm_config.read_text())
         setup_dirs(ctx)
         codex_linked = link_codex_auth(ctx)
         with open(ctx.out / "build.log", "w") as log:

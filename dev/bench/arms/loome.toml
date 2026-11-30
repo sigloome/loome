@@ -52,6 +52,9 @@ name = "loome data import"
 run = ["python3", "{home}/.loome/core/store/loome_data.py", "import", "--from", "iteration-record",
        "--root", "{root}/workspace", "--project", "workspace"]
 requires = "loome data import"
+# probe/oracle.py runs rederive steps again after setup.sh and post-setup; the store (see [oracle])
+# must not change, or the arm derived it from a checkout the task's setup.sh later changed.
+rederive = true
 
 [[steps]]
 # Local environment, every connector replaced by the recording stub (fixtures shared
@@ -77,3 +80,9 @@ run = ["python3", "{home}/.loome/install/loome.py", "fingerprint", "--repo", "{c
 requires = "loome fingerprint"
 capture = "install_fingerprint"
 capture_field = "digest"
+
+[oracle]
+# Derived state outside the checkout, for probe/oracle.py: the store export with private records
+# (intake items) included. Its "meta" header line carries the export time and is left out.
+state = ["python3", "{home}/.loome/core/store/loome_data.py", "export", "--include-private"]
+state_drop_types = ["meta"]

@@ -3,7 +3,7 @@
 
     preflight.py [--arms workspace,loome] [--agents claude,codex] [--report <json>]
                  [--task <task dir>] [--out <dir>] [--model <id>] [--secrets-env <file>]
-                 [--live] [--codex-exec]
+                 [--live] [--codex-exec] [--oracle <glob>|none] [--oracle-repeat N]
 
 Checks, in order. A failure never stops the run, so one pass lists everything to fix:
   1. Tools      node, python >= 3.11, git, claude, codex (versions recorded); SDK matches the CLI
@@ -11,7 +11,11 @@ Checks, in order. A failure never stops the run, so one pass lists everything to
   3. Secrets    CLAUDE_CODE_OAUTH_TOKEN line in secrets.env; for Codex auth.json or CODEX_API_KEY
                 (presence only: values are never printed, and auth.json is never read)
   4. Task data  $LOOME_BENCH is a git repo with a clean tree and its tasks parse
-  5. Graders    graders/test_graders.py and report/test_aggregate.py pass
+  5. Graders    graders/test_graders.py, report/test_aggregate.py and probe/test_oracle.py pass
+  5b. Oracle    probe/oracle.py per task and arm (default every task): build -> setup.sh ->
+                post-setup, the arm's derived state is fresh, the untouched state fails a grader,
+                gold/ref passes every grader; --oracle-repeat 3 also flags flaky graders. About 6
+                minutes for 24 tasks x 2 arms at repeat 1 (builds go to a temp dir, then deleted)
   6. Arm builds each arm builds; loome commit and fingerprint recorded; Codex auth is a symlink;
                 rm_guard_shapes: the arm's own Bash PreToolUse hooks are called directly on the rm
                 shapes (heredocs, comments, wrappers); required for arm B, informational (WARN) for arm A
@@ -224,13 +228,44 @@ def check_task_data(t: Table, bench_data: Path, info):
 
 def check_tests(t: Table):
     env = {**os.environ, "LOOME_BENCH_CODE": str(BENCH)}
-    for label, rel in (("grader self-test", "graders/test_graders.py"), ("report tests", "report/test_aggregate.py")):
+    for label, rel in (("grader self-test", "graders/test_graders.py"), ("report tests", "report/test_aggregate.py"),
+                       ("oracle tests", "probe/test_oracle.py")):
         rc, out, err = run([sys.executable, str(BENCH / rel)], timeout=600, env=env)
         m = re.search(r"Ran (\d+) tests?", out + err)
         ok = rc == 0
         tail = (err.strip().splitlines() or ["no output"])[-1]
         t.add("graders", label, PASS if ok else FAIL, f"Ran {m.group(1) if m else '?'} tests, OK" if ok else tail[-200:],
               f"run `python3 {BENCH / rel}` and fix the failing tests")
+
+
+# ------------------------------------------------------------------ 5b. per-arm oracle
+
+def check_oracle(t: Table, arms, pattern, repeat, workspace_src=None):
+    """probe/oracle.py on every matching task and arm; one table row per task and arm."""
+    if pattern == "none":
+        t.add("oracle", "per-arm gold", SKIP, "not requested (--oracle none)")
+        return
+    import oracle  # noqa: E402
+    tasks = oracle.task_dirs(pattern)
+    if not tasks:
+        t.add("oracle", "per-arm gold", FAIL, f"no task folders match {pattern}", "check $LOOME_BENCH and --oracle")
+        return
+    ws = workspace_src or os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace"))
+    o = oracle.Oracle(ws, BENCH.parent.parent)
+    root = Path(tempfile.mkdtemp(prefix="loome-oracle-"))
+    try:
+        results = oracle.run_all(o, tasks, arms, root, repeat, cleanup=True)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)  # temp dir created above
+    for r in results:
+        bad = [c for c in r["checks"] if c["status"] != PASS]
+        if bad:
+            t.add("oracle", f"{r['task']}/{r['arm']}", FAIL, "; ".join(f"{c['check']}: {c['detail']}" for c in bad)[:400],
+                  f"run `python3 {BENCH / 'probe/oracle.py'} --tasks {r['task']} --arms {r['arm']} --keep` and fix the "
+                  "task's gold, graders or the arm's post-setup steps")
+        else:
+            t.add("oracle", f"{r['task']}/{r['arm']}", PASS,
+                  f"{', '.join(c['check'] for c in r['checks'])} ({r['seconds']}s)")
 
 
 # ------------------------------------------------------------------ 6. arm builds
@@ -382,6 +417,8 @@ def main(argv=None) -> int:
     ap.add_argument("--codex-auth-file", default=str(DEFAULT_CODEX_AUTH))
     ap.add_argument("--live", action="store_true", help="run the live checks (spends a few trials of quota)")
     ap.add_argument("--codex-exec", action="store_true", help="with --live: one minimal `codex exec` per arm")
+    ap.add_argument("--oracle", default="*", help="task glob for the per-arm oracle (default every task; none skips it)")
+    ap.add_argument("--oracle-repeat", type=int, default=1, help="ref builds per task and arm (3 flags flaky graders)")
     a = ap.parse_args(argv)
     arms = [x for x in a.arms.split(",") if x]
     agents = [x for x in a.agents.split(",") if x]
@@ -406,6 +443,7 @@ def main(argv=None) -> int:
     task_dir = [None]
     steps.append(("task data", lambda: task_dir.__setitem__(0, check_task_data(t, bench_data, info))))
     steps.append(("graders", lambda: check_tests(t)))
+    steps.append(("oracle", lambda: check_oracle(t, arms, a.oracle, a.oracle_repeat)))
     built = {}
 
     def builds():
