@@ -8,7 +8,7 @@ The user's answers to Q1–Q5 of the proposal [docs/design/shared-engineering-co
 
 - **Q1: one shared core.** Business code and the harness share one verification loop (vocabulary, loop, selection, gate, run record) in `core/delivery-workflow/`, with a command runner and a bench runner as adapters.
 - **Q2: one `review_gate` key** (`required` / `auto`, switchable off with `enabled: false`) replaces `human_acceptance_before_merge`, which is read as its alias. Defaults: business merge `required`; harness `required` for session-derived tasks and rule, skill or hook fixes; `auto` otherwise.
-- **Q3: no random sample.** Which tests a change adds and which cases a run includes is decided by a rubric, not by a count. At minimum the tests cover the main usages, the complex logic and the vulnerable parts. The rubric is written from a survey of public practice (in progress: the workspace's `local/research/auto-feedback-pipeline/R6-test-selection-rubric.md`).
+- **Q3: no random sample.** Which tests a change adds and which cases a run includes is decided by a rubric, not by a count. At minimum the tests cover the main usages, the complex logic and the vulnerable parts. The rubric is written from a survey of public practice (the workspace's `local/research/auto-feedback-pipeline/R6-test-selection-rubric.md`) as [docs/design/test-selection-rubric.md](../design/test-selection-rubric.md). 〔Agent's choice: its thresholds start as written and are tuned after a trial run.〕
 - **Principle: skills and prompts in the harness are written as rubrics.** Recorded in `AGENTS.md` as a rule for writing loome's skills and prompts.
 - **Q4: flakes as recommended.** Rerun failed cases once; a case that passes on rerun is marked flaky; a flaky result never counts as red or green evidence; quarantine only by a recorded decision, listed in every report.
 - **Q5: the bench runner stays dev-only** in `dev/bench/`, with the core defining the port so it can move later.
@@ -34,7 +34,7 @@ The user's answers to the first round of the automatic chain design (signals →
 - **The hard check before merge runs locally.** It goes into a business repo's CI only when the user allows it, or when the repo already has one.
 - **The reconcile work needs a trigger, not a new runner.** The trigger is a scheduled job (on the machine, or in a host such as Claude Code) or a person's input (the bot, or the user running an agent and calling it). The agent asks the user which trigger to set up and gives the commands. Once a trigger is set, the work is done by a skill, as the workflow does today.
 - **Hosts: Claude Code, Codex and Antigravity** (enabled on the user's machine).
-- **Transcript collection: only the user's own sessions on their own machine, stored as fingerprints, raw text never leaves the machine, off by default on colleagues' machines.**
+- **Transcript collection** (the agent's proposal, to which the user answered "yes"): only the user's own sessions on their own machine, stored as fingerprints, raw text never leaves the machine, off by default on colleagues' machines.
 - **Feedback is reported by default as issues on the GitLab or GitHub project the harness is cloned from**, with the information the user adds in skills. 〔Agent's reading, to be confirmed: this sets the default destination; the 2026-11-27 rule that a draft is confirmed by a person before data leaves the machine still applies.〕
 
 ### 用户原话
@@ -51,7 +51,7 @@ On which hosts to support beyond Claude Code and Codex:
 
 > include antigravity, which is enabled on my computer
 
-On transcript collection:
+On transcript collection, asked as "Transcript collection: only your own sessions on your own machine, stored as fingerprints, raw text never leaves the machine, off by default on colleagues' machines.":
 
 > yes, and the feedbacks will be reported to the gitlab or github (aka where's the harness cloned) issues by default, with info I added in skills
 
