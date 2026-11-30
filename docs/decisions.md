@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [process|loome] [parallel work uses git worktrees](decisions/rules-skills-and-hooks.md#2026-11-30-parallel-work-uses-git-worktrees)
 - 2026-11-30 [process|loome] [personal main branch: prefix `loome/<user>/master`, rebuilt on each sync](decisions/codex-and-hosts.md#2026-11-30-personal-main-branch-prefix-loomeusermaster-rebuilt-on-each-sync)
 - 2026-11-30 [process|loome] [benchmark task source: hand-written v1 set vs user-described mining loop](decisions/benchmark-and-eval.md#2026-11-30-benchmark-task-source-hand-written-v1-set-vs-user-described-mining-loop)
 - 2026-11-30 [technical|loome] [benchmark runner: direct agent SDKs instead of promptfoo, recorded from eval session](decisions/benchmark-and-eval.md#2026-11-30-benchmark-runner-direct-agent-sdks-instead-of-promptfoo-recorded-from-eval-session)

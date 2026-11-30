@@ -30,6 +30,15 @@ How much independent work runs at the same time is a setting, `parallelism`, so 
 
 The setting changes only how much runs at once. It does not widen the task's scope, lift the write-ownership rules below, or override a project's own limit on parallel worktrees.
 
+### Worktrees for concurrent edits
+
+Whenever several tasks or sessions write to the same repository at the same time — or whenever another task already has uncommitted/staged edits or an active branch in the shared checkout — isolate each editing task in its own git worktree instead of editing the shared checkout in place (this applies under every `parallelism` setting, including `off`, whenever another task is already active in the repo):
+
+- **Create a dedicated worktree** on its own branch: `git -C <repo> worktree add -b <branch> <path> <base>`, placing `<path>` outside the shared checkout (following the repo's worktree location convention, e.g. a sibling `<repo>-worktrees/` directory). Read-only work (reading, searching, `git log`/`diff`) needs no worktree.
+- **Keep the shared checkout untouched:** never edit, reset, checkout, or pop stashes in a shared checkout that another task is using. If the shared checkout's `main` is dirty when you are ready to integrate, leave it untouched and integrate from the worktree per the repo's merge and push policy (`asking-the-user.md` and `development-process.md`): rebase onto `origin/main` and push (never forced) where pushing `main` is permitted, integrate via the personal main branch or MR in repos whose `main` is shared or controlled, or keep the branch ready in the worktree until the shared checkout is clean or pushing is approved.
+- **Clean up when done:** after your branch is merged, verify no unique commits or uncommitted edits remain (`git rev-list --count <base>..<branch>` is 0 and `git status --porcelain` is empty), then remove the worktree and branch (`git worktree remove` and `git branch -d`).
+- **Large requirement splits** (multiple child agents integrating into one feature branch) follow the stricter rules in `parallel-development.md` of the `following-development-process` skill (non-overlapping writable-file lists, child branch naming, manual `git worktree add`, one-at-a-time merges).
+
 ## Delegation requirements
 
 - State the goal, scope, decisions already made, directions already ruled out and what to return, so the subagent does not re-derive them. Prepare the context for an independent review as the project's review process says (the `reviewing-changes` skill).

@@ -2,6 +2,21 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (parallel work uses git worktrees)
+
+Labels: type=process, scope=loome
+
+After seeing another session actively editing `~/code/loome-workspace` while an Antigravity follow-up needed a `.gitignore` update, the user asked that concurrent edits go through git worktrees and that worktree usage be included in loome's parallelism rule (quoted below).
+
+- **`core/rules/delegation.md` ("Parallelism setting" -> "Worktrees for concurrent edits"):** Whenever concurrent tasks edit the same repository, or the shared checkout already has another task's active edits, each editing task creates its own git worktree on a dedicated branch (`git -C <repo> worktree add -b <branch> <path> <base>`) outside the shared checkout, leaves the shared checkout's working tree/stashes untouched (integrating from the worktree when the shared checkout is dirty), and cleans up after merging. Read-only work needs no worktree; multi-agent requirement splits keep the stricter protocol in `parallel-development.md`.
+- **`core/router.md` ("Parallel work" always-on bullet):** States the worktree requirement directly in the always-on rule so every session receives it via `session_rules.py` within the host context budget.
+
+### 用户原话
+
+> if you need to edit them, edit with worktree
+
+> also include the worktree usage in the loome parallelism part
+
 ## 2026-11-30 (parallel work by default, switchable: decided by the agent)
 
 Labels: type=process, scope=loome
