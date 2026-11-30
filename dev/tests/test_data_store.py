@@ -1046,3 +1046,280 @@ class TestDecisionLookup(DataStoreCase):
         cmd = "python3 -B <loome>/core/delivery-workflow/delivery.py data q"
         self.assertIn(cmd, always_on)
         self.assertTrue((REPO / "core" / "delivery-workflow" / "delivery.py").is_file())
+
+
+class TestDecisionStages(DataStoreCase):
+    """Lifecycle stages (prototype | dev | online), branch derivation, promotion links and q --stage."""
+
+    def setUp(self):
+        super().setUp()
+        self.cli("init", db=self.a)
+
+    def test_explicit_stage_and_query(self):
+        proto = self.add(self.a, "decision", "proto rule", "--stage", "prototype",
+                         "--set", "type=product")
+        dev = self.add(self.a, "decision", "dev rule", "--stage", "dev", "--set", "type=technical")
+        online = self.add(self.a, "decision", "online rule", "--stage", "online")
+        unstaged = self.add(self.a, "decision", "legacy rule")
+
+        self.assertEqual(proto["data"]["stage"], "prototype")
+        self.assertEqual(dev["data"]["stage"], "dev")
+        self.assertEqual(online["data"]["stage"], "online")
+        self.assertNotIn("stage", unstaged["data"])
+
+        # Bad stage values are rejected by argparse (usage) or model.validate (invalid).
+        self.cli("add", "decision", "--title", "bad", "--stage", "staging", db=self.a, expect=2)
+        err = self.cli("add", "decision", "--title", "bad", "--set", "stage=staging",
+                       db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+
+        for stage_val, expected in (("prototype", [proto["alias"]]),
+                                    ("dev", [dev["alias"]]),
+                                    ("online", [online["alias"]]),
+                                    ("none", [unstaged["alias"]])):
+            rows = self.cli("q", "--kind", "decision", "--stage", stage_val, db=self.a)["data"]
+            self.assertEqual([r["alias"] for r in rows], expected, stage_val)
+
+        # Combining --stage and --type works.
+        rows = self.cli("q", "--kind", "decision", "--stage", "prototype", "--type", "product",
+                        "--brief", db=self.a)["data"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["stage"], "prototype")
+        self.assertEqual(rows[0]["type"], "product")
+
+    def test_stage_derived_and_validated_from_branches(self):
+        p = self.add(self.a, "decision", "from proto branch",
+                     "--set", 'repos=["web-app:proto/demo-review"]')
+        self.assertEqual(p["data"]["stage"], "prototype")
+
+        d = self.add(self.a, "decision", "from feature branch",
+                     "--set", 'repos=["web-app:feature/billing"]')
+        self.assertEqual(d["data"]["stage"], "dev")
+
+        # Dev branches starting with v<n>- must not be misclassified as online release tags.
+        d_v2 = self.add(self.a, "decision", "from v2-refactor branch",
+                        "--set", 'repos=["web-app:v2-refactor"]')
+        self.assertEqual(d_v2["data"]["stage"], "dev")
+
+        o = self.add(self.a, "decision", "from release branch",
+                     "--set", 'repos=["web-app:release/1.2.0"]')
+        self.assertEqual(o["data"]["stage"], "online")
+
+        o_tag = self.add(self.a, "decision", "from semver tag",
+                         "--set", 'repos=["web-app:v1.2.0"]')
+        self.assertEqual(o_tag["data"]["stage"], "online")
+
+        o_main = self.add(self.a, "decision", "from master branch",
+                          "--set", 'scopes=["web-app@master:src/pages/**"]')
+        self.assertEqual(o_main["data"]["stage"], "online")
+
+        o_scope_branch = self.add(self.a, "decision", "from scope branch",
+                                  "--set", 'scopes=["web-app:proto/demo"]')
+        self.assertEqual(o_scope_branch["data"]["stage"], "prototype")
+
+        # File paths in scopes such as proto/order.proto or release/notes.md are not branches.
+        proto_file = self.add(self.a, "decision", "protobuf file scope", "--stage", "dev",
+                              "--set", 'scopes=["svc:proto/order.proto","svc:release/notes.md"]')
+        self.assertEqual(proto_file["data"]["stage"], "dev")
+
+        # Malformed trailing-slash branch names are rejected.
+        for bad_ref in ('repos=["web-app:proto/"]', 'repos=["web-app:release/"]',
+                        'repos=["web-app:feat//x"]'):
+            err = self.cli("add", "decision", "--title", "bad branch", "--set", bad_ref,
+                           db=self.a, expect=1)
+            self.assertEqual(err["error"]["code"], "invalid", bad_ref)
+
+        # Release records automatically derive stage=online and reject non-online stage/branches.
+        rel = self.add(self.a, "release", "v1.2.0")
+        self.assertEqual(rel["data"]["stage"], "online")
+        err = self.cli("add", "release", "--title", "bad rel", "--stage", "dev",
+                       db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+
+        # Explicit stage conflicting with branch stage is rejected.
+        err = self.cli("add", "decision", "--title", "mismatch", "--stage", "dev",
+                       "--set", 'repos=["web-app:proto/foo"]', db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+
+        # Mixing branches from different stages in one record is rejected.
+        err = self.cli("add", "decision", "--title", "mixed",
+                       "--set", 'repos=["web-app:proto/foo","mobile-app:feat-course"]',
+                       db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+
+        # --repo and --path strip branch qualifiers.
+        repo_hits = {r["alias"] for r in self.cli("q", "--repo", "web-app", db=self.a)["data"]}
+        self.assertEqual(repo_hits, {p["alias"], d["alias"], d_v2["alias"], o["alias"],
+                                     o_tag["alias"], o_main["alias"], o_scope_branch["alias"]})
+        path_hits = [r["alias"] for r in self.cli("q", "--path", "web-app:src/pages/a.tsx",
+                                                  db=self.a)["data"]]
+        self.assertEqual(path_hits, [o_main["alias"]])
+
+    def test_stage_immutable_on_decisions_and_promotion_links(self):
+        # Legacy unstaged decision may be migrated once to a stage.
+        legacy = self.add(self.a, "decision", "old decision")
+        migrated = self.cli("update", legacy["alias"], "--stage", "dev", db=self.a)["data"]["record"]
+        self.assertEqual(migrated["data"]["stage"], "dev")
+
+        # Once staged, changing or clearing stage in place is refused.
+        err = self.cli("update", legacy["alias"], "--stage", "online", db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+        err = self.cli("update", legacy["alias"], "--set", "stage=null", db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+
+        # Promotion uses a new record linked via promotes (prototype -> dev -> online).
+        p = self.add(self.a, "decision", "proto rule", "--stage", "prototype",
+                     "--set", 'repos=["app:proto/x"]')
+        d = self.add(self.a, "decision", "dev rule", "--stage", "dev",
+                     "--set", 'repos=["app:feat/x"]')
+        o = self.add(self.a, "decision", "online rule", "--stage", "online",
+                     "--set", 'repos=["app:main"]')
+        u = self.add(self.a, "decision", "unstaged rule")
+
+        self.cli("link", d["alias"], "promotes", p["alias"], db=self.a)
+        self.cli("link", o["alias"], "promotes", d["alias"], db=self.a)
+
+        # Invalid promotes directions/targets are rejected.
+        for src, dst in ((p["alias"], d["alias"]),  # backwards
+                         (d["alias"], d["alias"]),  # self
+                         (d["alias"], legacy["alias"]),  # same stage (dev -> dev)
+                         (d["alias"], u["alias"]),  # target unstaged
+                         (u["alias"], p["alias"]),  # source unstaged
+                         (d["alias"], "https://example.com/x")):  # external target
+            err = self.cli("link", src, "promotes", dst, db=self.a, expect=1)
+            self.assertEqual(err["error"]["code"], "invalid", (src, dst))
+
+        # Promoted records stay queryable in their stage and carry promoted_by.
+        proto_rows = self.cli("q", "--kind", "decision", "--stage", "prototype", db=self.a)["data"]
+        self.assertEqual(len(proto_rows), 1)
+        self.assertEqual([x["alias"] for x in proto_rows[0]["promoted_by"]], [d["alias"]])
+
+        brief_rows = self.cli("q", "--kind", "decision", "--stage", "prototype", "--brief",
+                              db=self.a)["data"]
+        self.assertEqual(brief_rows[0]["promoted_by"], [{"alias": d["alias"]}])
+
+    def test_migrate_stage_script_idempotent_on_jsonl(self):
+        # Create iterations in different phases and a release, plus unstaged decisions.
+        it_proto = self.add(self.a, "iteration", "proto-it", "--project", "p",
+                            "--set", "phase=prototype")
+        it_dev = self.add(self.a, "iteration", "dev-it", "--project", "p", "--status", "in_progress")
+        it_done = self.add(self.a, "iteration", "done-it", "--project", "p", "--status", "released")
+        rel = self.add(self.a, "release", "v1.0", "--project", "p")
+
+        d_proto = self.add(self.a, "decision", "p-dec", "--project", "p")
+        d_dev = self.add(self.a, "decision", "d-dec", "--project", "p")
+        d_done = self.add(self.a, "decision", "done-dec", "--project", "p")
+        d_rel = self.add(self.a, "decision", "rel-dec", "--project", "p")
+        d_keep = self.add(self.a, "decision", "already-online", "--project", "p",
+                          "--stage", "online")
+        self.cli("link", d_proto["alias"], "applies_to", it_proto["alias"], db=self.a)
+        self.cli("link", d_dev["alias"], "applies_to", it_dev["alias"], db=self.a)
+        self.cli("link", d_done["alias"], "applies_to", it_done["alias"], db=self.a)
+        self.cli("link", d_rel["alias"], "ships_in", rel["alias"], db=self.a)
+
+        export_path = self.tmp / "records.loome.jsonl"
+        backup_path = self.tmp / "records.loome.jsonl.bak"
+        self.cli("export", "--project", "p", "--stable", "--out", export_path, db=self.a)
+        orig_bytes = export_path.read_bytes()
+
+        script = REPO / "core" / "store" / "migrate_stage.py"
+        # Dry run reports counts without modifying the export or writing a backup.
+        dry = subprocess.run([sys.executable, str(script), "--db", str(export_path),
+                              "--project", "p", "--dry-run"],
+                             capture_output=True, text=True, check=True, env=self.env)
+        dry_data = json.loads(dry.stdout)["data"]
+        self.assertTrue(dry_data["dry_run"])
+        self.assertEqual(dry_data["updated"], 4)
+        self.assertEqual(dry_data["already_staged"], 1)
+        self.assertEqual(dry_data["by_stage"], {"prototype": 1, "dev": 1, "online": 2})
+        self.assertEqual(export_path.read_bytes(), orig_bytes)
+
+        # Real run writes backup before changing the export.
+        real = subprocess.run([sys.executable, str(script), "--db", str(export_path),
+                               "--project", "p", "--backup", str(backup_path)],
+                              capture_output=True, text=True, check=True, env=self.env)
+        real_data = json.loads(real.stdout)["data"]
+        self.assertEqual(real_data["updated"], 4)
+        self.assertEqual(backup_path.read_bytes(), orig_bytes)
+        after_first = export_path.read_bytes()
+        self.assertNotEqual(after_first, orig_bytes)
+
+        # Second run is a no-op (idempotent).
+        second = subprocess.run([sys.executable, str(script), "--db", str(export_path),
+                                 "--project", "p"],
+                                capture_output=True, text=True, check=True, env=self.env)
+        second_data = json.loads(second.stdout)["data"]
+        self.assertEqual(second_data["updated"], 0)
+        self.assertEqual(second_data["already_staged"], 5)
+        self.assertEqual(export_path.read_bytes(), after_first)
+
+        # Verify stages via loome_data q --stage directly on the JSONL file.
+        self.assertEqual(len(self.cli("q", "--kind", "decision", "--stage", "prototype",
+                                      db=export_path)["data"]), 1)
+        self.assertEqual(len(self.cli("q", "--kind", "decision", "--stage", "dev",
+                                      db=export_path)["data"]), 1)
+        self.assertEqual(len(self.cli("q", "--kind", "decision", "--stage", "online",
+                                      db=export_path)["data"]), 3)
+        self.assertEqual(len(self.cli("q", "--kind", "decision", "--stage", "none",
+                                      db=export_path)["data"]), 0)
+        self.assertEqual(self.cli("get", d_keep["alias"], db=export_path)["data"]["data"]["stage"],
+                         "online")
+
+    def test_migrate_stage_script_on_sqlite_db_and_errors(self):
+        it_proto = self.add(self.a, "iteration", "proto-it", "--project", "p",
+                            "--set", "phase=prototype")
+        task = self.add(self.a, "task", "proto-task", "--project", "p", "--parent", it_proto["id"])
+        d_task = self.add(self.a, "decision", "task-linked", "--project", "p")
+        self.cli("link", d_task["alias"], "applies_to", task["alias"], db=self.a)
+
+        script = REPO / "core" / "store" / "migrate_stage.py"
+        # --backup equal to --db is rejected cleanly.
+        same_err = subprocess.run([sys.executable, str(script), "--db", str(self.a),
+                                   "--backup", str(self.a)],
+                                  capture_output=True, text=True, env=self.env)
+        self.assertEqual(same_err.returncode, 1)
+        self.assertIn("--backup must not equal --db", same_err.stderr)
+
+        # Real run on SQLite DB creates backup before writing and follows task -> parent iteration.
+        bak = self.tmp / "a.db.bak"
+        real = subprocess.run([sys.executable, str(script), "--db", str(self.a),
+                               "--project", "p", "--backup", str(bak)],
+                              capture_output=True, text=True, check=True, env=self.env)
+        self.assertEqual(json.loads(real.stdout)["data"]["by_stage"]["prototype"], 1)
+        self.assertTrue(bak.is_file())
+        # Backup DB still has the unstaged record; live DB has stage=prototype.
+        self.assertNotIn("stage", self.cli("get", d_task["alias"], db=bak)["data"]["data"])
+        self.assertEqual(self.cli("get", d_task["alias"], db=self.a)["data"]["data"]["stage"],
+                         "prototype")
+
+        # Second run on SQLite DB is idempotent.
+        again = subprocess.run([sys.executable, str(script), "--db", str(self.a), "--project", "p"],
+                               capture_output=True, text=True, check=True, env=self.env)
+        self.assertEqual(json.loads(again.stdout)["data"]["updated"], 0)
+
+    def test_decision_candidates_and_chosen_validation(self):
+        good = self.add(
+            self.a, "decision", "state store for prototype", "--stage", "prototype",
+            "--set", "type=technical",
+            "--data", json.dumps({
+                "chosen": "zustand",
+                "candidates": [
+                    {"name": "zustand", "comparison": "lightweight, minimal boilerplate, isolated adapter"},
+                    {"name": "redux-toolkit", "comparison": "heavier setup, standard in legacy modules"},
+                ],
+            }),
+        )
+        self.assertEqual(good["data"]["chosen"], "zustand")
+        self.assertEqual(len(good["data"]["candidates"]), 2)
+
+        for bad_data in (
+            {"chosen": "   "},
+            {"candidates": []},
+            {"candidates": ["not-an-object"]},
+            {"candidates": [{"name": "a"}]},
+            {"candidates": [{"comparison": "missing name"}]},
+        ):
+            err = self.cli("add", "decision", "--title", "bad cand", "--data", json.dumps(bad_data),
+                           db=self.a, expect=1)
+            self.assertEqual(err["error"]["code"], "invalid", bad_data)
+

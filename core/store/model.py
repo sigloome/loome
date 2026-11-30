@@ -48,6 +48,24 @@ CHECK_KINDS = ("test", "guard", "rubric")
 CHECK_LEVELS = ("must-fix", "suggestion")
 CHECK_WHEN_CODES = ("P", "D", "R", "M", "V", "C", "S")
 
+# Lifecycle stage (docs/decisions/data-store.md, "split decisions by stage"). Optional so older
+# records stay valid (`q --stage none` lists them). Derived from or validated against branch refs
+# in `repos` (<repo>:<branch>) and `scopes` (<repo>@<branch>:<path glob> or <repo>:<branch>).
+STAGES = ("prototype", "dev", "online")
+STAGE_ORDER = {s: i for i, s in enumerate(STAGES)}
+UNSTAGED = "none"  # `q --stage none`: records without a stage yet
+
+PROTOTYPE_BRANCH_PREFIX = "proto/"
+ONLINE_BRANCHES = frozenset(("main", "master", "prod", "production"))
+ONLINE_BRANCH_PREFIXES = ("release/",)
+RELEASE_TAG_RE = re.compile(
+    r"^v\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z.-]+)?$"
+)
+EXPLICIT_SCOPE_BRANCH_PREFIXES = (
+    "proto/", "feat/", "feature/", "feat-", "fix/", "bugfix/", "hotfix/", "release/",
+)
+GLOB_CHARS = frozenset("*?[")
+
 REL_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 
 
@@ -137,6 +155,66 @@ def make_version(ident: str, kind: str, parents: list[str], parent_revs: list[in
             "parents": sorted(parents), "rev": rev, "data": data, "device": device, "at": now()}
 
 
+def branch_stage(branch: str) -> str:
+    """Map a git branch or release tag name to its lifecycle stage."""
+    if branch.startswith(PROTOTYPE_BRANCH_PREFIX) and len(branch) > len(PROTOTYPE_BRANCH_PREFIX):
+        return "prototype"
+    if (branch in ONLINE_BRANCHES or branch.startswith(ONLINE_BRANCH_PREFIXES)
+            or RELEASE_TAG_RE.match(branch)):
+        return "online"
+    return "dev"
+
+
+def _check_branch_pair(repo: str, branch: str, raw: str) -> None:
+    if (not repo or not branch
+            or any(c.isspace() for c in repo) or any(c.isspace() for c in branch)
+            or branch.startswith("/") or branch.endswith("/") or "//" in branch):
+        raise ModelError(
+            "invalid",
+            f"branch reference {raw!r} must have non-empty repo and well-formed branch without spaces or empty segments",
+        )
+
+
+def extract_branches(data: dict) -> list[tuple[str, str]]:
+    """Return (repo, branch) pairs recorded in `repos` (<repo>:<branch>) or `scopes`."""
+    found: list[tuple[str, str]] = []
+    for entry in data.get("repos", []):
+        if ":" in entry:
+            repo, branch = entry.split(":", 1)
+            _check_branch_pair(repo, branch, entry)
+            found.append((repo, branch))
+    for entry in data.get("scopes", []):
+        lhs, _, rhs = entry.partition(":")
+        if "@" in lhs:
+            repo, branch = lhs.split("@", 1)
+            _check_branch_pair(repo, branch, entry)
+            found.append((repo, branch))
+        elif (rhs and not any(c in GLOB_CHARS or c.isspace() for c in rhs)
+              and (RELEASE_TAG_RE.match(rhs)
+                   or ("." not in rhs and (rhs.startswith(EXPLICIT_SCOPE_BRANCH_PREFIXES)
+                                           or rhs in ONLINE_BRANCHES or rhs in ("dev", "develop"))))):
+            _check_branch_pair(lhs, rhs, entry)
+            found.append((lhs, rhs))
+    return found
+
+
+def derive_stage(kind: str, data: dict) -> str | None:
+    """Derive a record's stage from branch references in `repos`/`scopes` or `release` kind."""
+    branches = extract_branches(data)
+    stages = {branch_stage(branch) for _, branch in branches}
+    if len(stages) > 1:
+        raise ModelError(
+            "invalid",
+            f"branches span multiple stages ({', '.join(sorted(stages))}); split into separate records",
+        )
+    inferred = next(iter(stages)) if stages else None
+    if kind == "release":
+        if inferred is not None and inferred != "online":
+            raise ModelError("invalid", f"release records cannot reference {inferred!r} branches")
+        return "online"
+    return inferred
+
+
 def validate(kind: str, data: dict) -> dict:
     """Check and normalize a record's data; returns a new dict."""
     if kind not in KINDS:
@@ -212,9 +290,46 @@ def validate(kind: str, data: dict) -> dict:
                 del out[key]  # `--set type=null` clears a label
             elif key in out and (not isinstance(out[key], str) or out[key] not in allowed):
                 raise ModelError("invalid", f"decision {key} must be one of {', '.join(allowed)}")
+        if "chosen" in out:
+            if out["chosen"] is None:
+                del out["chosen"]
+            elif not isinstance(out["chosen"], str) or not out["chosen"].strip():
+                raise ModelError("invalid", "decision chosen must be a non-empty string")
+        if "candidates" in out:
+            if out["candidates"] is None:
+                del out["candidates"]
+            else:
+                cands = out["candidates"]
+                if not isinstance(cands, list) or not cands:
+                    raise ModelError("invalid", "decision candidates must be a non-empty list of objects")
+                for c in cands:
+                    if not isinstance(c, dict):
+                        raise ModelError("invalid", "each decision candidate must be a JSON object")
+                    name = c.get("name")
+                    comp = c.get("comparison") or c.get("summary")
+                    if not isinstance(name, str) or not name.strip():
+                        raise ModelError("invalid", "each decision candidate needs a non-empty name")
+                    if not isinstance(comp, str) or not comp.strip():
+                        raise ModelError("invalid", f"decision candidate {name!r} needs a non-empty comparison")
     for scope in out.get("scopes", []):
         if ":" not in scope:
             raise ModelError("invalid", f"scope {scope!r} must be <repo>:<path glob>")
+    explicit_stage = None
+    if "stage" in out:
+        if out["stage"] is None:
+            del out["stage"]
+        elif not isinstance(out["stage"], str) or out["stage"] not in STAGES:
+            raise ModelError("invalid", f"stage must be one of {', '.join(STAGES)}")
+        else:
+            explicit_stage = out["stage"]
+    derived_stage = derive_stage(kind, out)
+    if explicit_stage is not None and derived_stage is not None and explicit_stage != derived_stage:
+        raise ModelError(
+            "invalid",
+            f"stage {explicit_stage!r} conflicts with {derived_stage!r} derived from record branches/kind",
+        )
+    if explicit_stage is None and derived_stage is not None:
+        out["stage"] = derived_stage
     parent = out.get("parent")
     if parent is not None:
         if kind != "task":

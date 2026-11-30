@@ -444,6 +444,25 @@ def advance(conf, db, a):
             if not d.get("acceptance"):
                 raise gates.GateError("gate", f"BLOCK selected: {data_mod.label(store)} has no acceptance "
                                               f"criteria (its `acceptance` list); they bind engineering")
+            # Pure technical decisions must not be finalized during PM prototyping; autonomous
+            # technical choices must keep candidates and comparisons so engineering can switch easily.
+            proto_tech = db.q(kind="decision", linked=store["id"], type="technical", stage="prototype")
+            for rec in proto_tech:
+                rd = rec["data"]
+                if rd.get("status") == "decided":
+                    raise gates.GateError(
+                        "gate",
+                        f"BLOCK selected: technical decision {data_mod.label(rec)} was marked decided "
+                        "during prototype; technical decisions must stay proposed until engineering handoff",
+                    )
+                if rd.get("status") != "rejected" and rd.get("chosen") and not rd.get("skip_reason"):
+                    cands = rd.get("candidates")
+                    if not isinstance(cands, list) or len(cands) < 2:
+                        raise gates.GateError(
+                            "gate",
+                            f"BLOCK selected: autonomous technical choice {data_mod.label(rec)} must "
+                            "record at least two compared candidates (or skip_reason) so engineering can switch",
+                        )
         # Only for work that came through a prototype (its history has the handoff to `selected`).
         from_prototype = a.phase == "selected" or any(
             h.get("phase") == "selected" for h in d.get("phase_history", []))
@@ -451,6 +470,16 @@ def advance(conf, db, a):
         if open_type and from_prototype:
             # Product questions close before the handoff; technical suggestions before the plan.
             still_open = db.q(kind="decision", linked=store["id"], type=open_type, status="proposed")
+            if open_type == "technical":
+                # A prototype technical decision promoted by a decided dev/online decision is settled.
+                unresolved = []
+                for rec in still_open:
+                    promoted_by = rec.get("promoted_by") or []
+                    if any(db.get(p["alias"])["data"].get("status") == "decided"
+                           for p in promoted_by if p.get("alias")):
+                        continue
+                    unresolved.append(rec)
+                still_open = unresolved
             if still_open:
                 names = ", ".join(data_mod.label(r) for r in still_open)
                 raise gates.GateError("gate", f"BLOCK {a.phase}: {open_type} decisions linked to "

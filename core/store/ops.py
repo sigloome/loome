@@ -11,8 +11,9 @@ import json
 import re
 import uuid
 
-from model import (KINDS, PRIVATE_KINDS, UNTYPED, ModelError, alias_of, canonical, is_private,
-                   kind_of, make_version, new_id, now, user_number, uuid7, validate, validate_rel)
+from model import (KINDS, PRIVATE_KINDS, STAGE_ORDER, UNSTAGED, UNTYPED, ModelError, alias_of,
+                   canonical, is_private, kind_of, make_version, new_id, now, user_number, uuid7,
+                   validate, validate_rel)
 
 EXPORT_SCHEMA = 1
 
@@ -101,6 +102,14 @@ def update(db, ref: str, changes: dict, expect_rev: int | None, replace: bool = 
         merged = dict(changes) if replace else {**cur["data"], **changes}
         merged = {k: v for k, v in merged.items() if v is not None}
         clean = validate(rec["kind"], merged)
+        old_stage = cur["data"].get("stage")
+        new_stage = clean.get("stage")
+        if rec["kind"] == "decision" and old_stage is not None and new_stage != old_stage:
+            raise ModelError(
+                "invalid",
+                f"cannot change decision stage from {old_stage!r} to {new_stage!r} in place; "
+                "create a new decision in the target stage and link it with promotes, supersedes, or revises",
+            )
         _check_parent(db, clean)
         if clean == cur["data"]:
             return {"changed": False, "record": view(db, rec)}
@@ -163,6 +172,24 @@ def link(db, src_ref: str, rel: str, dst_ref: str, remove: bool = False, externa
             return {"changed": False, "link": {"src": src, "rel": rel, "dst": dst}}
         if rel == "supersedes" and src == dst:
             raise ModelError("invalid", "a record cannot supersede itself")
+        if rel == "promotes":
+            if src == dst:
+                raise ModelError("invalid", "a record cannot promote itself")
+            dst_rec = db.get_record(dst)
+            if dst_rec is None:
+                raise ModelError("invalid", "promotes links must target another record in the store")
+            src_stage = head_data(db, db.get_record(src)).get("stage")
+            dst_stage = head_data(db, dst_rec).get("stage")
+            if src_stage is None or dst_stage is None:
+                raise ModelError(
+                    "invalid",
+                    "promotes links require both records to have a stage (prototype, dev, online)",
+                )
+            if STAGE_ORDER[src_stage] <= STAGE_ORDER[dst_stage]:
+                raise ModelError(
+                    "invalid",
+                    f"promotes requires a later stage than target ({src_stage} cannot promote {dst_stage})",
+                )
         if id_seed:
             # A link removed and later re-added needs a fresh add event; count past removals.
             generation = sum(1 for e in db.link_events()
@@ -204,16 +231,17 @@ TEXT_FIELDS = ("title", "body", "summary", "question", "recommendation", "decisi
 
 def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=None,
           text=None, include_superseded=False, repo=None, decision_type=None,
-          decision_scope=None, type_=None) -> list[dict]:
+          decision_scope=None, type_=None, stage=None) -> list[dict]:
     # decision_type (alias type_): a decision label (model.DECISION_TYPES), or model.UNTYPED for records without one.
+    # stage: a lifecycle stage (model.STAGES), or model.UNSTAGED for records without one.
     if decision_type is None and type_ is not None:
         decision_type = type_
     # text: one word or a list of them; a record matches when it contains any.
     words = [w.lower() for w in ([text] if isinstance(text, str) else text or []) if w]
     links = present_links(db)
     superseded = set() if include_superseded else superseded_ids(db)
-    # A revised record still matches, but carries who narrowed it, so a reader
-    # checks the reviser before treating the old text as the current rule.
+    # A revised or promoted record still matches, but carries who narrowed or promoted it, so a
+    # reader checks the successor before treating the old text as the current rule.
     replaced_by = _replaced_by(links)
     linked_ids = None
     if linked:
@@ -244,6 +272,8 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
         if decision_scope and (rec["kind"] != "decision"
                                or data.get("scope") != (None if decision_scope == UNTYPED else decision_scope)):
             continue
+        if stage and data.get("stage") != (None if stage == UNSTAGED else stage):
+            continue
         if path and not _matches_path(data.get("scopes", []), path):
             continue
         if repo and not _in_repo(data, repo):
@@ -261,7 +291,7 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
 def _replaced_by(links: list[dict]) -> dict[tuple[str, str], list[str]]:
     out: dict[tuple[str, str], list[str]] = {}
     for e in links:
-        if e["rel"] in ("revises", "supersedes"):
+        if e["rel"] in ("revises", "supersedes", "promotes"):
             by = out.setdefault((e["dst"], e["rel"]), [])
             if e["src"] not in by:
                 by.append(e["src"])
@@ -269,7 +299,8 @@ def _replaced_by(links: list[dict]) -> dict[tuple[str, str], list[str]]:
 
 
 def _mark_replaced(db, item: dict, replaced_by: dict) -> None:
-    for rel_name, key in (("revises", "revised_by"), ("supersedes", "superseded_by")):
+    for rel_name, key in (("revises", "revised_by"), ("supersedes", "superseded_by"),
+                          ("promotes", "promoted_by")):
         by = replaced_by.get((item["id"], rel_name))
         if by:
             item[key] = [_ref(db, s) for s in by]
@@ -298,12 +329,14 @@ def brief(item: dict, clip: int) -> dict:
     out = {**_brief_name(item), "rev": item["rev"], "status": data.get("status"),
            "type": data.get("type") if item.get("kind") == "decision" else None,
            "scope": data.get("scope") if item.get("kind") == "decision" else None,
+           "stage": data.get("stage"),
            "repos": data.get("repos"),
            "date": data.get("date") or data.get("decided_at"),
            "title": cut(data.get("title") or ""),
            "text": next((cut(data[k]) for k in BRIEF_TEXT_FIELDS if data.get(k)), ""),
            "revised_by": [_brief_name(r) for r in item.get("revised_by", [])],
            "superseded_by": [_brief_name(r) for r in item.get("superseded_by", [])],
+           "promoted_by": [_brief_name(r) for r in item.get("promoted_by", [])],
            "conflicts": item.get("conflicts")}
     return {k: v for k, v in out.items() if v not in (None, "", [])}
 
@@ -315,7 +348,7 @@ def _brief_name(item: dict) -> dict:
 
 
 def view_marked(db, ident: str) -> dict:
-    """`view` plus who revised or superseded the record."""
+    """`view` plus who revised, superseded or promoted the record."""
     item = view(db, db.get_record(ident))
     _mark_replaced(db, item, _replaced_by(present_links(db)))
     return item
@@ -331,9 +364,9 @@ def _ref(db, ident: str) -> dict:
 
 
 def _in_repo(data: dict, repo: str) -> bool:
-    """A record belongs to a repo when it lists it in `repos` or has a scope in it."""
-    return repo in data.get("repos", []) or any(
-        scope.partition(":")[0] == repo for scope in data.get("scopes", []))
+    """A record belongs to a repo when it lists it in `repos` (with optional :branch) or has a scope in it."""
+    return any(r.partition(":")[0] == repo for r in data.get("repos", [])) or any(
+        scope.partition(":")[0].partition("@")[0] == repo for scope in data.get("scopes", []))
 
 
 def _glob_re(pattern: str) -> re.Pattern:
@@ -365,7 +398,8 @@ def _matches_path(scopes: list[str], path: str) -> bool:
     for scope in scopes or ():
         if not isinstance(scope, str):
             continue
-        s_repo, s_sep, glob = scope.partition(":")
+        s_repo_branch, s_sep, glob = scope.partition(":")
+        s_repo = s_repo_branch.partition("@")[0]
         if s_sep and s_repo == repo and (glob in ("", "**") or _glob_re(glob).match(rel)):
             return True
     return False
@@ -498,6 +532,15 @@ def resolve_conflict(db, ref: str, take: str | None = None, data: dict | None = 
     else:
         raise ModelError("invalid", "pass --take ours|theirs or --data")
     clean = validate(rec["kind"], chosen)
+    if rec["kind"] == "decision":
+        existing_stages = {v["data"].get("stage") for v in versions if v["data"].get("stage") is not None}
+        if len(existing_stages) == 1:
+            agreed = next(iter(existing_stages))
+            if clean.get("stage") != agreed:
+                raise ModelError(
+                    "invalid",
+                    f"cannot change decision stage from {agreed!r} to {clean.get('stage')!r} during conflict resolution",
+                )
     _check_parent(db, clean)
     v = make_version(ident, rec["kind"], heads, [x["rev"] for x in versions], clean, db.device_id())
     db.put_version(v)

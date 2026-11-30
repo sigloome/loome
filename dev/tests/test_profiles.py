@@ -62,6 +62,18 @@ class ProfileShapeTests(unittest.TestCase):
         policy = permissions.check(colleague.get("permissions", {}), "colleague")
         self.assertEqual([policy[s]["allow"] for s in permissions.SECTIONS], [[], [], []])
 
+    def test_pm_profile_forbids_technical_decisions_during_prototyping(self):
+        pm_rules = (PROFILES / "product-manager" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("PM-10", pm_rules)
+        self.assertIn("no pure technical decision", pm_rules.lower())
+        self.assertIn("candidates", pm_rules)
+        self.assertIn("switchable", pm_rules)
+
+        flow_doc = (REPO / "core/delivery-workflow/docs/prototype-flow.md").read_text(encoding="utf-8")
+        self.assertIn("PF-06", flow_doc)
+        self.assertIn("Autonomous technical choices during prototyping", flow_doc)
+        self.assertIn("candidates", flow_doc)
+
 
 class ProductManagerRestoreTests(ProfileTestCase):
     def test_the_env_fragment_restores_as_the_colleague_environment(self):

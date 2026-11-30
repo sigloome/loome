@@ -34,12 +34,21 @@ While prototyping, the product manager's agent records, linked `applies_to` the 
 
 | What | Record | Binding after handoff? |
 | --- | --- | --- |
-| a product rule or choice | decision, `type: product`; `proposed` while open, then `decided` or `rejected` by the product owner | yes: engineering builds it as decided; a change is a new product decision that supersedes it, decided by the product owner |
-| a suggestion about how to build it (data shape, API, component, state) | decision, `type: technical`, left `proposed` | no: provisional, the engineer's call |
+| a product rule or choice | decision, `type: product`, `stage: prototype` (derived from `repos: ["<repo>:proto/<name>"]`); `proposed` while open, then `decided` or `rejected` by the product owner | yes: engineering builds it as decided (promoting it to a new `stage: dev` record via `promotes`, never editing the prototype record's stage); a change is a new product decision that supersedes it, decided by the product owner |
+| a suggestion about how to build it (data shape, API, component, state) | decision, `type: technical`, `stage: prototype`, left `proposed` | no: provisional, the engineer's call (adopt via a `stage: dev` decision that `promotes` it, or replace with `supersedes`/`revises`) |
 | acceptance cases | the iteration's `acceptance` list (`AC1`, `AC2`, …; [tests.md](tests.md)) | yes: they become the tests that define done |
 | the prototype itself | the `proto/<name>` branches, and the review entry (an annotated preview page or recording) in the iteration's `designs` | as a reference only: its code, components, state and request shapes may be rewritten or discarded |
 
 The word mapping for a product manager's own skill (产品未决, 研发核验 and so on) is in [iteration-record.md](iteration-record.md), "Product and technical decisions".
+
+### Autonomous technical choices during prototyping
+
+**No technical-only decision is brought up to the product manager during prototyping.** When the agent encounters a meaningful technical-only problem (one that does not change product behaviour or rules, e.g. state container, storage shape, caching, API adapter):
+
+1. Survey the viable candidates automatically without interrupting the product manager.
+2. Pick one provisional solution (`chosen`) designed behind a clean boundary so switching to another candidate later is inexpensive.
+3. Record a `decision` with `type: technical`, `stage: prototype`, `status: proposed`, `chosen`, `candidates` (at least two objects, each with `name` and `comparison`, noting trade-offs and switch cost; or `skip_reason` when only one option exists), and link it `applies_to` the iteration.
+4. Keep it `proposed` through handoff (`gate advance … --phase selected` refuses a `stage: prototype` technical decision marked `decided`, and refuses an autonomous `chosen` decision missing candidate comparisons). After handoff, engineering adopts it via a `stage: dev` `promotes` decision or switches to another candidate via `supersedes`/`revises`.
 
 ## Handoff
 
@@ -63,7 +72,7 @@ python3 -B <loome>/core/delivery-workflow/delivery.py gate advance <iteration> -
 From `selected` the normal lifecycle runs ([stages.md](stages.md)), on the repo's normal feature branch, created from the repo's usual base, never from `proto/<name>`.
 
 - **Binding:** decided product decisions and the acceptance cases. A conflict between the prototype's behaviour and an acceptance case is settled by the acceptance case. A product decision that cannot be built as decided goes back to the product owner as a new proposed product decision; engineering does not change it alone.
-- **Provisional:** technical decisions. For each, the engineer either marks it `decided` (taken over) or `rejected`, or records a new technical decision with a `reason`, linked to the iteration: one that `supersedes` it when it is replaced whole (the old one then drops out of queries), or one that `revises` it when part of it stands (the old one is then marked `decided` for that part). Before `planned`, none of the iteration's technical decisions is still `proposed`: for an iteration that came through the handoff, `gate advance … --phase planned` refuses otherwise.
+- **Provisional:** technical decisions (`stage: prototype`, `status: proposed`). For each, the engineer either marks it `rejected` or records a new `stage: dev` technical decision (with a `reason` when changing it), linked to the iteration: one that `promotes` it when adopted unchanged, `supersedes` it when replaced whole (the old one then drops out of queries), or `revises` it when part of it stands (and marks the old prototype decision `decided` for the adopted part, keeping its `stage` unchanged). Before `planned`, none of the iteration's technical decisions is still `proposed`: for an iteration that came through the handoff, `gate advance … --phase planned` refuses otherwise.
 - **Prototype code:** read it, and copy what fits; copied code goes through the same review and tests as new code on the feature branch.
 - Release, acceptance by a person and completion follow [stages.md](stages.md) unchanged.
 
@@ -75,4 +84,5 @@ From `selected` the normal lifecycle runs ([stages.md](stages.md)), on the repo'
 | PF-02 | every product rule the prototype shows is a product decision or an acceptance case linked to the iteration; a rule shown only in the prototype is undecided | before handoff | must |
 | PF-03 | the handoff passed `gate advance … --phase selected` | starting engineering on a prototype | must |
 | PF-04 | engineering changed no decided product decision on its own; changes went back to the product owner as new proposed product decisions | engineering | must |
-| PF-05 | every technical decision from the prototype is `decided` or revised with a `reason` before `planned` | engineering, plan | must |
+| PF-05 | every technical decision from the prototype is settled (`promotes` / `supersedes` / `revises` in `stage: dev`, or `rejected`) with a `reason` when changed before `planned` | engineering, plan | must |
+| PF-06 | no technical-only decision was surfaced to the product manager during prototyping: each meaningful technical-only choice was surveyed autonomously, picked for easy switching, and recorded as `type: technical`, `stage: prototype`, `status: proposed` with `chosen` and `candidates` comparisons | prototype | must |

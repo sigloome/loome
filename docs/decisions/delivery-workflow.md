@@ -88,6 +88,24 @@ Asked: "Feedback issues: I read your earlier answer as 'issues go by default to 
 
 > Yes, confirm first (Recommended)
 
+## 2026-11-30 (autonomous switchable technical choices during PM prototyping)
+
+Labels: type=process, scope=loome
+
+Extends the PM prototype flow (`core/delivery-workflow/docs/prototype-flow.md` and `profiles/product-manager/README.md`) per the user's request below.
+
+- **No technical decisions surfaced during PM prototyping.** When the agent meets a meaningful technical-only problem (one with no product impact), it does not ask the PM to decide it.
+- **Survey, pick a switchable provisional solution, and record candidates.** The agent automatically surveys candidates, picks one provisional solution (`chosen`) that keeps the technical boundary easy to switch, and records a `decision` with `type: technical`, `stage: prototype`, `status: proposed`, `chosen`, and `candidates` (each naming an alternative and its comparison / switchability).
+- **Enforcement and tests.**
+  - `core/store/model.py` validates `chosen` and `candidates` (`name` + `comparison`/`summary`) on decisions.
+  - `delivery.py gate advance … --phase selected` refuses a `stage: prototype` technical decision prematurely marked `decided`, and refuses one with `chosen` that lacks at least two compared `candidates` (or `skip_reason`).
+  - `delivery.py gate advance … --phase planned` accepts a `stage: prototype` technical decision as settled when engineering promotes it via a `decided` `stage: dev` decision (`promotes`) or switches to another candidate (`supersedes`/`revises`).
+  - Rubric rules `PM-10` and `PF-06` and unit/workflow tests in `test_data_store.py`, `test_delivery.py`, and `test_profiles.py` verify the workflow and harness behavior.
+
+### 用户原话
+
+> I want to add a thing that, when it's in the pm prototype flow and the agents meet a technical only problem ( which means it does no matter to product problems) and which does matter, then automatically survey and decide one solution but still open for the other candidates, which makes the switch of technical design easily. then add it into the decision and also remark that what are the other candidates and their comparisons. this also should have related tests for the workflow & harness (no technical decision coming up during pm prototyping)
+
 ## 2026-11-30 (product prototypes in core: decision labels, ports, a PM profile: decided by the agent)
 
 Labels: type=technical, scope=loome

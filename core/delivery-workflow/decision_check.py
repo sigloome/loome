@@ -35,7 +35,7 @@ def _short(rec: dict) -> dict:
     data = rec.get("data", {})
     out = {**numbers(rec), "alias": rec["alias"], "title": data.get("title"),
            "status": data.get("status")}
-    for key in ("type", "scope", "repos", "legacy", "decision", "scopes"):
+    for key in ("type", "scope", "stage", "repos", "legacy", "decision", "scopes"):
         if data.get(key):
             out[key] = data[key]
     return out

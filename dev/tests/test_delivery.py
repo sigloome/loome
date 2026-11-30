@@ -639,6 +639,82 @@ class GateTests(DeliveryTestCase):
         self.assertIn("one at a time", self.fails("gate", "advance", "r1", "--phase", "prototype",
                                                   "--evidence", str(f), "--by", "pm", error="state")["message"])
 
+    def test_prototype_autonomous_technical_choice_stays_provisional_and_switchable(self):
+        """PM prototyping never surfaces technical decisions to the PM; agent surveys, picks a
+        switchable provisional solution with candidate comparisons, and engineering settles it."""
+        self.data_cli("init")
+        it = self.data_cli(
+            "add", "iteration", "--title", "Prototype with technical choice", "--status", "draft",
+            "--set", "phase=prototype", "--set", 'legacy=["r1"]',
+            "--set", 'acceptance=["Given a page, filters update the list"]',
+        )["record"]
+        handoff = {"prototype_branch": "proto/filter-demo", "acceptance_cases": 1,
+                   "open_product_decisions": 0}
+        f_sel = self.evidence("selected", {"handoff": self.passed(**handoff)}, name="sel.json")
+
+        # 1. A prototype technical decision marked `decided` before handoff is blocked (no
+        #    technical decisions should be finalized with the PM during prototyping).
+        bad_decided = self.data_cli(
+            "add", "decision", "--title", "Premature technical decision",
+            "--status", "decided", "--stage", "prototype", "--set", "type=technical",
+        )["record"]
+        self.data_cli("link", bad_decided["alias"], "applies_to", it["alias"])
+        err = self.fails("gate", "advance", "r1", "--phase", "selected",
+                         "--evidence", str(f_sel), "--by", "pm", error="gate")
+        self.assertIn("marked decided during prototype", err["message"])
+        self.data_cli("update", bad_decided["alias"], "--status", "rejected")
+
+        # 2. An autonomous technical choice (`chosen`) without >=2 candidates (or skip_reason)
+        #    is blocked at handoff so engineering always sees alternatives and comparisons.
+        missing_cands = self.data_cli(
+            "add", "decision", "--title", "Cache strategy without alternatives",
+            "--stage", "prototype", "--set", "type=technical", "--set", "chosen=memory-lru",
+        )["record"]
+        self.data_cli("link", missing_cands["alias"], "applies_to", it["alias"])
+        err = self.fails("gate", "advance", "r1", "--phase", "selected",
+                         "--evidence", str(f_sel), "--by", "pm", error="gate")
+        self.assertIn("at least two compared candidates", err["message"])
+
+        # 3. Adding candidates + comparisons lets handoff pass while staying `proposed`
+        #    (technical decisions never block PM handoff).
+        self.data_cli(
+            "update", missing_cands["alias"], "--data",
+            json.dumps({
+                "candidates": [
+                    {"name": "memory-lru", "comparison": "fast in-process, zero deps; isolated behind CachePort"},
+                    {"name": "indexeddb", "comparison": "persists across reloads, async API; drop-in via CachePort"},
+                ],
+                "switchable": "all callers talk to CachePort interface only",
+            }),
+        )
+        out = self.ok("gate", "advance", "r1", "--phase", "selected",
+                      "--evidence", str(f_sel), "--by", "pm")
+        self.assertEqual((out["phase"], out["status"]), ("selected", "ready"))
+
+        # 4. Engineering reaches prepared -> planned: blocked while technical decision is still open,
+        #    then passes once engineering promotes it to a decided `stage: dev` record via `promotes`.
+        f_prep = self.evidence("prepared", {"readiness": self.passed()}, name="prep.json")
+        self.ok("gate", "advance", "r1", "--phase", "prepared", "--evidence", str(f_prep), "--by", "dev")
+        f_plan = self.evidence("planned", {"plan": self.passed(), "ui_basis": self.passed(no_ui_reason="x")},
+                               name="plan.json")
+        err = self.fails("gate", "advance", "r1", "--phase", "planned",
+                         "--evidence", str(f_plan), "--by", "dev", error="gate")
+        self.assertIn(missing_cands["alias"], err["message"])
+
+        dev_adopt = self.data_cli(
+            "add", "decision", "--title", "Adopt memory-lru behind CachePort",
+            "--status", "decided", "--stage", "dev", "--set", "type=technical",
+            "--set", 'repos=["web-app:feature/filter-demo"]',
+        )["record"]
+        self.data_cli("link", dev_adopt["alias"], "applies_to", it["alias"])
+        self.data_cli("link", dev_adopt["alias"], "promotes", missing_cands["alias"])
+        self.ok("gate", "advance", "r1", "--phase", "planned",
+                "--evidence", str(f_plan), "--by", "dev")
+        # Original prototype technical decision stayed untouched at stage=prototype, status=proposed.
+        orig = self.data_cli("get", missing_cands["alias"])
+        self.assertEqual(orig["data"]["stage"], "prototype")
+        self.assertEqual(orig["data"]["status"], "proposed")
+
     def test_advance_records_phase_and_status(self):
         a = self.add("g1", "page", "chat", "--kind", "bug")
         self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--repro", "t.py",

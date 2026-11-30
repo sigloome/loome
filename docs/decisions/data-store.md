@@ -20,6 +20,27 @@ After reviewing the gitignored `.loome/local/data/loome.db` trade-off and recomm
 
 > do as you recommend
 
+## 2026-11-30 (split decisions by stage: prototype, dev, online)
+
+Labels: type=technical, scope=loome
+
+Follows the user's request to keep prototype decisions separate from engineering (`dev`) and shipped (`online`) decisions, and to split `dev` and `online` by labels and repo branches (workspace `local/research/pm-demo/index.md` Q30). The agent decided the model and link rules below; the user can overturn any of them.
+
+- **`stage` field (`prototype | dev | online`).** Optional on decisions and other shared records so older records stay valid (`q --stage none` lists unstaged records; `q --stage <stage>` filters by stage).
+- **Deriving and validating `stage` from repo branches.** Records may carry branch-qualified entries in `repos` (`<repo>:<branch>`) or `scopes` (`<repo>@<branch>:<path glob>`, or explicit branch forms without file extensions). Branch names map to stages:
+  - `proto/<name>` → `prototype`;
+  - `main`, `master`, `prod`, `production`, `release/*`, or semver tags `v<major>.<minor>[.<patch>]` → `online` (and `release` records always derive `stage: online`);
+  - all other branches (feature/fix/dev branches such as `feat/*`, `feature/*`, `feat-*`, `fix/*`, `develop`) → `dev`.
+  When `stage` is omitted, it is derived from the branches (or `release` kind). When `stage` is explicit and branches are present, they must agree; mixing branches from different stages in one record is rejected. `--repo <repo>` and `--path <repo>:<path>` strip branch suffixes so repo and path queries continue to match.
+- **Promotion via links, never in-place mutation.** Once a decision has a `stage`, `update` refuses to change or clear it (migrating an unstaged legacy decision from no stage to a stage is allowed). Moving a rule from `prototype` to `dev` or `dev` to `online` creates a new record in the target stage and links it to the earlier record:
+  - `<newer> promotes <older>` when the rule carries forward unchanged into a later stage (`prototype < dev < online`; reverse, same-stage, self, unstaged, or external targets are rejected). Promoted records stay queryable under their own stage and carry `promoted_by`.
+  - `<newer> supersedes <older>` when replaced whole (the old record drops out of default queries unless `--include-superseded`).
+  - `<newer> revises <older>` when narrowed or partially changed (the old record carries `revised_by`).
+
+### 用户原话
+
+> the decision made in building a prototype should be splitted from the dev or online ones. dev and online also should be splitted by labels, maybe by the branches of the repos, do it in a new session to modify related things and then apply
+
 ## 2026-11-30 (records synced into the env repo and the project repo)
 
 Labels: type=product, scope=loome

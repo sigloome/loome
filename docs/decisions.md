@@ -31,6 +31,8 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 - 2026-11-30 [technical|loome] [Antigravity adapter](decisions/codex-and-hosts.md#2026-11-30-antigravity-adapter)
 - 2026-11-30 [automatic feedback chain: the open design questions](decisions/delivery-workflow.md#2026-11-30-automatic-feedback-chain-the-open-design-questions)
 - 2026-11-30 [product|loome] [automatic feedback chain: opt-in per stage](decisions/delivery-workflow.md#2026-11-30-automatic-feedback-chain-opt-in-per-stage)
+- 2026-11-30 [process|loome] [autonomous switchable technical choices during PM prototyping](decisions/delivery-workflow.md#2026-11-30-autonomous-switchable-technical-choices-during-pm-prototyping)
+- 2026-11-30 [technical|loome] [split decisions by stage: prototype, dev, online](decisions/data-store.md#2026-11-30-split-decisions-by-stage-prototype-dev-online)
 - 2026-11-30 [technical|loome] [product prototypes in core: decision labels, ports, a PM profile: decided by the agent](decisions/delivery-workflow.md#2026-11-30-product-prototypes-in-core-decision-labels-ports-a-pm-profile-decided-by-the-agent)
 - 2026-11-30 [process|loome] [shared engineering core: the user's answers](decisions/delivery-workflow.md#2026-11-30-shared-engineering-core-the-users-answers)
 - 2026-11-30 [product|loome] [automatic feedback chain: the user's answers](decisions/delivery-workflow.md#2026-11-30-automatic-feedback-chain-the-users-answers)

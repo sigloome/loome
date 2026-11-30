@@ -33,7 +33,8 @@ A decision is a `decision` record:
 | `decision`, `decided_by`, `decided_at` | the answer, one named decider (never "everyone agreed"), the date |
 | `user_words` | the decider's reply verbatim, when the decider is the user |
 | `source` | optional capture provenance `{host, session_id, turn_id, ts, ledger_id}` when recorded from the capture ledger |
-| `repos`, `scopes` | the affected business repos (by registry name) and `<repo>:<path glob>` it constrains, so reviews can find it by path |
+| `repos`, `scopes` | the affected business repos (`<repo>` or `<repo>:<branch>`) and `<repo>:<path glob>` (or `<repo>@<branch>:<path glob>`) it constrains, so reviews can find it by path and validate its `stage` |
+| `stage` | lifecycle stage: `prototype` (made while building a prototype on `proto/<name>`), `dev` (on engineering feature/fix branches), or `online` (released / on `main`/`master`/`release/*`). Derived from or validated against branches in `repos`/`scopes`. Immutable once set on a decision: promote across stages by creating a new record and linking `promotes`, `supersedes`, or `revises` |
 | `reason` | for a decision that `revises` or `supersedes` another: why the old one no longer holds |
 
 ### Product and technical decisions
@@ -57,7 +58,7 @@ A product manager's skill may use its own words for these; they map as follows:
 
 To list them: `q --kind decision --linked <iteration> --type product --status proposed` (open product questions), `q --kind decision --linked <iteration> --type technical` (what engineering may still change).
 
-Links: `applies_to` the iteration and any task it constrains; `supersedes` an older decision it replaces; `revises` one it narrows; `conflicts_with` one in force that it contradicts, until the user settles it (`delivery.py decisions` flags the pair).
+Links: `applies_to` the iteration and any task it constrains; `promotes` an earlier-stage decision carried forward unchanged (`prototype` → `dev` → `online`); `supersedes` an older decision it replaces; `revises` one it narrows; `conflicts_with` one in force that it contradicts, until the user settles it (`delivery.py decisions` flags the pair).
 
 ```bash
 python3 -B <loome>/core/delivery-workflow/delivery.py data add decision --title "…" --status proposed --project <slug> \
