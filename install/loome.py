@@ -44,6 +44,7 @@ from loome_install import (  # noqa: E402
     retention,
     secrets,
     stub_mcp,
+    sync,
 )
 from loome_install.common import (  # noqa: E402
     LoomeError,
@@ -61,6 +62,22 @@ def _scope_args(p) -> None:
     g = p.add_mutually_exclusive_group()
     g.add_argument("--user", action="store_true", help="the user-level install (~/.loome/)")
     g.add_argument("--repo", metavar="ROOT", help="the repo install at ROOT/.loome/")
+
+
+def _merge_args(p) -> None:
+    p.add_argument("--strategy", choices=("mine", "theirs", "merge"),
+                   help="when a config file in the target already differs: settle each conflict "
+                        "with this machine's value (mine), the repo's (theirs), or both (merge); "
+                        "without it a terminal asks, and a run without one stops at a conflict")
+    p.add_argument("--replace", action="store_true",
+                   help="make such a file exactly this machine's (drops the repo's other items)")
+
+
+def _merge(args, out):
+    """The confmerge choice the flags (or, at a terminal, the user) make."""
+    from loome_install import confmerge, migrate as _m  # noqa: PLC0415
+    choose = None if (args.strategy or args.replace) else confmerge.ask_tty(out)
+    return _m.Merge(args.strategy, args.replace, choose)
 
 
 def _pick_scope(args, default_active: bool):
@@ -177,6 +194,61 @@ def _status(scope, out) -> int:
                       retention_note=retention_note, warnings=warned)
 
 
+def _secret_value(args) -> str:
+    """The value from the source the flags name, or a hidden prompt (never echoed)."""
+    import getpass  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    if args.from_env:
+        if args.from_env not in os.environ:
+            raise secrets.SecretError(f"--from-env {args.from_env}: not set in this environment")
+        return os.environ[args.from_env]
+    if args.stdin:
+        value = sys.stdin.read()
+        return value[:-1] if value.endswith("\n") else value
+    if args.words:
+        # The command's stderr and prompts reach the user; its output is the value, never shown.
+        proc = subprocess.run(args.words, stdout=subprocess.PIPE, text=True)
+        if proc.returncode != 0:
+            raise secrets.SecretError(f"{args.words[0]} exited {proc.returncode}; nothing written")
+        return proc.stdout[:-1] if proc.stdout.endswith("\n") else proc.stdout
+    no_tty = secrets.SecretError("no terminal to ask on: pass --from-env VAR, --stdin, or "
+                                 "-- COMMAND (a password manager)")
+    if not sys.stdin.isatty():
+        raise no_tty
+    try:
+        tty = open("/dev/tty", "r+")  # noqa: SIM115 - getpass needs the terminal itself
+    except OSError:
+        raise no_tty from None
+    with tty:
+        return getpass.getpass(f"value for {args.name} (not shown): ", stream=tty)
+
+
+def _secret(args, out) -> int:
+    root = user_scope().root
+    try:
+        if args.action == "set":
+            if not args.name:
+                raise LoomeError("secret set needs a NAME")
+            path = secrets.dotenv_path(root)
+            new = secrets.set_secret(path, args.name, _secret_value(args))
+            print(f"loome secret: {args.name} {'added to' if new else 'updated in'} {path} "
+                  "(the value is not shown)", file=out)
+            return 0
+        names = ([args.name] if args.name else []) + list(args.words)
+        names = names or doctor.needed_secret_names(user_scope())
+        if not names:
+            print("loome secret: the connectors in use need no secrets", file=out)
+            return 0
+        found = secrets.status(root, names)
+        for name in sorted(found):
+            print(f"{found[name]:8} {name}", file=out)
+        return 0 if all(v == "set" for v in found.values()) else 1
+    except secrets.SecretError as exc:
+        print(f"loome secret: {exc}", file=sys.stderr)
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     helper = _launch_helper(argv)
@@ -234,16 +306,25 @@ def main(argv: list[str] | None = None) -> int:
                         "user: the env repo checkout that gets the person layer files")
     p.add_argument("--dry-run", action="store_true", help="report only; write nothing")
     p.add_argument("--json", action="store_true", help="print the mapping report as JSON")
+    _merge_args(p)
     p = sub.add_parser("init", help="set up or recover a loome environment in one command (install, "
                                     "person layer, project repo, records, business repos, restore, "
                                     "secrets by name, doctor); rerun-safe")
-    p.add_argument("--to", dest="dst", type=Path, required=True,
-                   help="the project repo (kept if it is one, else cloned with --clone or created)")
+    p.add_argument("--to", dest="dst", type=Path,
+                   help="the project repo (kept if it is one, else cloned with --clone or created); "
+                        "without it a terminal asks (a path or a git URL)")
     p.add_argument("--from", dest="src", type=Path, help="an existing workspace repo to bring over")
     p.add_argument("--clone", metavar="URL", help="clone the project repo from URL when --to is missing")
-    p.add_argument("--person", type=Path, metavar="DIR",
-                   help="the env repo checkout (default: the last restore's, else a new local "
-                        "~/code/loome-env filled from this machine's settings)")
+    p.add_argument("--person", metavar="DIR|URL",
+                   help="the env repo: a checkout, a new directory to create, or a git URL to clone "
+                        "into ~/code/<name> (default: the last restore's, else a terminal asks, else "
+                        "a new local ~/code/loome-env filled from this machine's settings)")
+    p.add_argument("--env", default="local", help="the environment to restore (core/environments/: "
+                                                  "local, cloud, bot, colleague; default local)")
+    p.add_argument("--yes", action="store_true",
+                   help="no questions: conflicts with an existing repo's config are merged "
+                        "(--strategy merge)")
+    _merge_args(p)
     p.add_argument("--person-skill", action="append", default=[], metavar="PATH",
                    help="a skill directory of the workspace that goes to the env repo (the person "
                         "layer) instead of the project repo (repeatable)")
@@ -266,6 +347,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project", type=Path, help="sync: the project repo (default: the repo at the "
                                                 "current directory if it is one, else every mapped project)")
     p.add_argument("--remove", action="store_true", help="sync: drop the project's entries")
+    p = sub.add_parser("sync", help="capture this machine's host settings and records into the "
+                                    "config repos (env repo, project repos), then commit, pull and "
+                                    "push them; the git hooks run it on commit and push")
+    p.add_argument("--repo", type=Path, help="only this project repo (default: every one restored here)")
+    p.add_argument("--hook", choices=sync.HOOKS, help=argparse.SUPPRESS)
+    # init's own run: a conflict init has already reported stays open (kept as the repo's).
+    p.add_argument("--keep-conflicts", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--no-push", action="store_true", help="commit locally; pull and push nothing")
+    p.add_argument("--yes", action="store_true", help="no questions: conflicts are merged (--strategy merge)")
+    _merge_args(p)
+    p = sub.add_parser("secret", help="set a secret's value without showing it, or check which "
+                                      "secrets the connectors need are there (names only)")
+    p.add_argument("action", choices=("set", "check"))
+    p.add_argument("name", nargs="?", help="set: the secret's name")
+    p.add_argument("words", nargs="*", metavar="-- COMMAND",
+                   help="set: take the value from this command's output (a password manager, "
+                        "e.g. -- op read op://Private/NAME/credential); check: the names to check")
+    src = p.add_mutually_exclusive_group()
+    src.add_argument("--from-env", metavar="VAR", help="set: take the value from this environment variable")
+    src.add_argument("--stdin", action="store_true", help="set: read the value from stdin")
     p = sub.add_parser("stub-mcp", help="a recording stub MCP server (stdio)")
     p.add_argument("--name", required=True)
     p.add_argument("--log", required=True)
@@ -291,10 +392,14 @@ def main(argv: list[str] | None = None) -> int:
                                args.stub_connectors, out)
         if args.command == "init":
             installer.check_source(SOURCE_ROOT, user_scope())
+            if args.yes and not args.strategy:
+                args.strategy = "merge"
+            from loome_install import migrate as _m  # noqa: PLC0415
             return init.run(SOURCE_ROOT, args.dst, args.src, args.project, args.drop, args.keep,
                             args.dry_run, out, person=args.person, clone=args.clone,
                             clone_repos=args.clone_repos, person_skill=args.person_skill,
-                            rules=args.rules)
+                            rules=args.rules, env_name=args.env,
+                            merge=_m.Merge(args.strategy, args.replace))
         if args.command == "repos":
             root = user_scope().root
             if not user_scope().ledger.is_file():
@@ -320,14 +425,28 @@ def main(argv: list[str] | None = None) -> int:
             if args.what == "user":
                 if args.src or not args.dst:
                     raise LoomeError("migrate user takes --to DIR (the env repo checkout) and no --from")
-                return migrate.run_user(SOURCE_ROOT, args.dst.resolve(), args.dry_run, args.json, out)
+                return migrate.run_user(SOURCE_ROOT, args.dst.resolve(), args.dry_run, args.json, out,
+                                        _merge(args, out))
             if not args.src:
                 raise LoomeError("migrate config needs --from REPO")
             src = repo_root(args.src)
             dst = repo_root(args.dst) if args.dst else src
-            return migrate.run(SOURCE_ROOT, src, dst, args.dry_run, args.json, out)
+            return migrate.run(SOURCE_ROOT, src, dst, args.dry_run, args.json, out, _merge(args, out))
         if args.command == "stub-mcp":
             return stub_mcp.serve(args.name, args.fixture, args.log)
+        if args.command == "secret":
+            return _secret(args, out)
+        if args.command == "sync":
+            if args.yes and not args.strategy:
+                args.strategy = "merge"
+            provisional = bool((args.hook or args.keep_conflicts) and not args.strategy
+                               and not args.replace)
+            if provisional:
+                args.strategy = "theirs"  # a hook never asks and never overwrites the repo's value
+            merge = _merge(args, out)
+            merge.provisional = provisional
+            return sync.run(user_scope().root, user_scope(), args.repo, args.hook, args.no_push,
+                            merge, out)
         if args.command == "retention":
             root = repo_root(args.repo)
             try:

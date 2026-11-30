@@ -67,7 +67,9 @@ def setup(repo: Path, driver_cmd: str, patterns: list[str] | None = None, remove
             removed = True
         return {"repo": str(top), "removed": removed, "attributes": str(attrs)}
     pats = list(patterns or DEFAULT_PATTERNS)
-    lines = [BEGIN] + [f"{p} -diff -text merge={DRIVER}" for p in pats] + [END]
+    # A JSONL export is text and diffs line by line; a database file is binary.
+    lines = [BEGIN] + [f"{p} merge={DRIVER}" if p.endswith(".jsonl") else f"{p} -diff -text merge={DRIVER}"
+                       for p in pats] + [END]
     block = "\n".join(lines) + "\n"
     sep = "" if not kept or kept.endswith("\n") else "\n"
     _write(attrs, kept + sep + block)

@@ -22,9 +22,16 @@ They are listed in the install's config/loome.json:
                            only part of their environment to these helpers)
   {"command": [argv...]}   runs argv + [NAME]; exit 0 and stdout (without the
                            trailing newline) is the value, anything else means
-                           "unknown here" (e.g. a Keychain or 1Password CLI)
+                           "unknown here" (e.g. a Keychain or 1Password CLI).
+                           An argument holding `{name}` gets the name there
+                           instead of at the end: ["op", "read",
+                           "op://Private/{name}/credential"], or ["security",
+                           "find-generic-password", "-w", "-a", "loome", "-s",
+                           "{name}"] for the macOS Keychain
 
-Default: ["dotenv", "env"]. Values are never printed, logged or written.
+Default: ["dotenv", "env"]. Values are never printed, logged or written, except by
+`loome secret set`, which writes one into the dotenv file (0600) from a hidden prompt,
+an environment variable, stdin or a command the user names.
 """
 
 from __future__ import annotations
@@ -115,11 +122,18 @@ def _env_resolver(name: str) -> str | None:
     return os.environ.get(name)
 
 
+def command_argv(argv: list[str], name: str) -> list[str]:
+    """argv with the secret's name in place of `{name}`, else appended."""
+    if any("{name}" in a for a in argv):
+        return [a.replace("{name}", name) for a in argv]
+    return [*argv, name]
+
+
 def _command_resolver(argv: list[str]):
     def resolve(name: str) -> str | None:
         try:
             # stdin must not be shared: it carries the MCP protocol.
-            proc = subprocess.run([*argv, name], capture_output=True, text=True,
+            proc = subprocess.run(command_argv(argv, name), capture_output=True, text=True,
                                   stdin=subprocess.DEVNULL, timeout=COMMAND_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -129,8 +143,7 @@ def _command_resolver(argv: list[str]):
     return resolve
 
 
-def resolver_chain(root: Path):
-    """lookup(name) -> value or None, from the resolvers in root/config/loome.json."""
+def resolver_specs(root: Path) -> list:
     specs = DEFAULT_RESOLVERS
     cfg = root / "config" / "loome.json"
     if cfg.is_file():
@@ -141,6 +154,24 @@ def resolver_chain(root: Path):
         configured = (data.get("secrets") or {}).get("resolvers") if isinstance(data, dict) else None
         if isinstance(configured, list) and configured:
             specs = configured
+    return specs
+
+
+def dotenv_path(root: Path) -> Path:
+    """The dotenv file `secret set` writes: the first dotenv resolver's (default ~/.loome/secrets.env)."""
+    for spec in resolver_specs(root):
+        if spec == "dotenv":
+            break
+        if isinstance(spec, dict) and isinstance(spec.get("dotenv"), str):
+            return Path(spec["dotenv"]).expanduser()
+    return Path(DEFAULT_DOTENV).expanduser()
+
+
+def resolver_chain(root: Path, commands: bool = True):
+    """lookup(name) -> value or None, from the resolvers in root/config/loome.json.
+    commands=False leaves out command resolvers (a password manager may prompt)."""
+    specs = resolver_specs(root)
+    cfg = root / "config" / "loome.json"
     chain = []
     for spec in specs:
         if spec == "dotenv":
@@ -150,7 +181,8 @@ def resolver_chain(root: Path):
         elif spec == "env":
             chain.append(_env_resolver)
         elif isinstance(spec, dict) and isinstance(spec.get("command"), list) and spec["command"]:
-            chain.append(_command_resolver([str(a) for a in spec["command"]]))
+            if commands:
+                chain.append(_command_resolver([str(a) for a in spec["command"]]))
         else:
             raise SecretError(f"unknown secret resolver {spec!r} in {cfg}")
     cache: dict[str, str | None] = {}
@@ -237,3 +269,68 @@ def secret_headers(root: Path, bearer: list[str], header_items: list[str]) -> in
               file=sys.stderr)
     print(json.dumps(out))
     return 0
+
+
+# --- setting a value (loome secret set) and checking names (doctor, loome secret check) ------
+
+
+def has_command_resolver(root: Path) -> bool:
+    return any(isinstance(s, dict) and "command" in s for s in resolver_specs(root))
+
+
+def status(root: Path, names: list[str], commands: bool = True) -> dict[str, str]:
+    """{name: "set" | "empty" | "missing"}; values are looked up, never returned."""
+    lookup = resolver_chain(root, commands=commands)
+    out = {}
+    for name in names:
+        value = lookup(name)
+        out[name] = "missing" if value is None else "empty" if value == "" else "set"
+    return out
+
+
+def _dotenv_line(name: str, value: str) -> str:
+    if "\n" in value or "\r" in value or "\0" in value:
+        raise SecretError(f"{name}: the value has a line break; the dotenv file holds one line "
+                          "per secret (use a command resolver for it)")
+    if value != value.strip() or value[:1] in "'\"" or "#" in value:
+        quote = "'" if "'" not in value else '"'
+        if quote in value:
+            raise SecretError(f"{name}: the value has both kinds of quote; use a command resolver")
+        value = f"{quote}{value}{quote}"
+    return f"{name}={value}\n"
+
+
+def set_secret(path: Path, name: str, value: str) -> bool:
+    """Write NAME=value into the dotenv file (created 0600), replacing an existing line or the
+    commented-out placeholder init added. Returns True when the name was new."""
+    if not valid_name(name):
+        raise SecretError(f"invalid secret name {name!r}")
+    if value == "":
+        raise SecretError(f"{name}: empty value; nothing written")
+    if path.is_symlink():
+        raise SecretError(f"{path} is a symlink; set the value in the file it points to")
+    if path.exists() and path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise SecretError(f"{path} is readable by others; run: chmod 600 {path}")
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True) if path.exists() else []
+    line = _dotenv_line(name, value)
+    pat = re.compile(rf"^\s*(#\s*)?(export\s+)?{re.escape(name)}\s*=")
+    out, done = [], False
+    for old in lines:
+        if pat.match(old):
+            if not done:
+                out.append(line)
+                done = True
+            continue  # a second line for the same name would shadow this one
+        out.append(old)
+    if not done:
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        out.append(line)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".loome-tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("".join(out))
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+    return not done

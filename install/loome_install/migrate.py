@@ -307,7 +307,7 @@ def _rule(m: Migration, rule: dict, servers: set[str], loome: dict, local_env: d
         server, tool = rule["server"], rule["tool"]
         if _ID_NAME.match(server):
             m.add("machine", source, text, "an account-specific connector")
-        elif _covers(loome, "tools", decision, [server, tool]):
+        elif not user and _covers(loome, "tools", decision, [server, tool]):
             m.add("covered", source, text, "in loome's own policy")
         elif tool == "*":
             m.add("dropped", source, text, "a whole-server rule; list the tools instead")
@@ -330,10 +330,10 @@ def _rule(m: Migration, rule: dict, servers: set[str], loome: dict, local_env: d
     if any(_home_path(w) for w in words):
         m.add("machine", source, text, "names a path in a home directory")
         return
-    if _covers(loome, "commands", decision, words):
+    if not user and _covers(loome, "commands", decision, words):
         m.add("covered", source, text, "in loome's own policy")
         return
-    if decision == "allow" and _covers(local_env, "commands", "allow", words):
+    if not user and decision == "allow" and _covers(local_env, "commands", "allow", words):
         m.add("covered", source, text, "in the local environment profile (broad rules live there)")
         return
     if personal or (words[0] in _PERSON_COMMANDS and not user):
@@ -405,7 +405,7 @@ def _declare_servers(m: Migration, reads: list[dict]) -> tuple[dict, dict]:
 
 
 def _sort_rules(m: Migration, reads: list[dict], servers: dict, source: Path,
-                user: bool = False) -> tuple[dict, str | None]:
+                user: bool = False, rendered: frozenset = frozenset()) -> tuple[dict, str | None]:
     """(the policy the rules add, the doc budget path a hook names); notes and hooks reported."""
     loome = permissions.merge(*permissions.package_policies(source))
     local_path = source / permissions.ENV_DIR / "local.json"
@@ -416,6 +416,9 @@ def _sort_rules(m: Migration, reads: list[dict], servers: dict, source: Path,
     budget = None
     for r in reads:
         for rule in r.get("rules", []):
+            if rule.get("text") in rendered:
+                m.add("covered", rule["source"], rule["text"], "rendered by loome's own policy")
+                continue
             _rule(m, rule, set(servers), loome, local_env, pol, user)
         for note in r.get("notes", []):
             m.add(note.get("layer", "notes") if note.get("layer") in ("machine", "person", "dropped")
@@ -491,6 +494,11 @@ def collect_user(source: Path) -> list[dict]:
     """Every adapter's migrate_read_user(ctx) result, in adapter order."""
     scope = user_scope()
     ctx = pointers.adapter_context(scope)
+    # Posture values loome itself wrote into host files (from an environment, possibly in a
+    # lossy host form) are not the user's own settings: adapters skip them.
+    ctx["loome_values"] = {
+        json.dumps([str((scope.host / f).resolve()), list(path)]): value
+        for f, path, value in (json.loads(r) for r in pointers._owned(scope, pointers.POSTURE_RECORD))}
     found = []
     for pkg, mod in pointers.adapter_modules(source, scope):
         if mod is not None and hasattr(mod, "migrate_read_user"):
@@ -524,23 +532,83 @@ def _posture(m: Migration, reads: list[dict]) -> dict:
     return {k: out[k] for k in POSTURE_KEYS if k in out}
 
 
+def loome_rendered() -> frozenset:
+    """Rules loome's own layers (its packages and the bare environment profile) rendered into
+    the user's host files: not the user's. Rules restore rendered from the person layer, and
+    every rule the user wrote, are the user's."""
+    scope = user_scope()
+    if not scope.ledger.is_file():
+        return frozenset()
+    from . import extensions  # noqa: PLC0415
+    owned = {json.dumps(json.loads(r)[2], sort_keys=True) for r in pointers._owned(scope)}
+    env = extensions.environment(scope.root).get("env")
+    prof = scope.root / permissions.ENV_DIR / f"{env}.json" if env else None
+    base = permissions.empty()
+    if prof is not None and prof.is_file():
+        base = permissions.check(json.loads(prof.read_text(encoding="utf-8")).get("permissions") or {},
+                                 prof.name)
+        if env != permissions.LOOSEN_ENV:
+            base["files"]["allow"] = []
+    policy = permissions.merge(*permissions.package_policies(scope.root), base)
+    out = set()
+    for spec in pointers.load_specs(scope.root, scope):
+        if spec.get("kind") == "permissions-host":
+            for rec in pointers.permission_records(scope.root, spec, scope, policy):
+                if rec["kind"] == "json-list-item" \
+                        and json.dumps(rec["value"], sort_keys=True) in owned:
+                    out.add(rec["value"])
+    return frozenset(out)
+
+
+def _hosts(m: Migration, reads: list[dict]) -> dict:
+    """The user's own host settings and hooks, per adapter (`hosts.<adapter>`), recorded as
+    they are; a hook or setting that holds a credential is dropped and reported."""
+    out = {}
+    for r in reads:
+        host = r.get("host") or {}
+        name = Path(r["adapter"]).name
+        kept = {}
+        for hook in host.get("hooks") or []:
+            text = json.dumps(hook["group"], sort_keys=True)
+            label = f"hook {hook['event']}: " + ", ".join(
+                _hook_label(h.get("command", "")) for h in hook["group"].get("hooks", []))
+            if _credential_text(text):
+                m.add("dropped", name, label, "holds a credential; never written")
+                continue
+            kept.setdefault("hooks", []).append(hook)
+            m.add("project", name, label)
+        settings = host.get("settings") or {}
+        if settings:
+            if _credential_text(json.dumps(settings)):
+                m.add("dropped", name, "settings", "holds a credential; never written")
+            else:
+                kept["settings"] = settings
+                m.add("project", name, "settings: " + ", ".join(sorted(settings)))
+        if kept:
+            out[name] = kept
+    return out
+
+
 def build_user(source: Path) -> tuple[Migration, dict]:
     """(report, {part name: bytes}) for the user-level host config; parts are person-layer files."""
     m = Migration()
     reads = collect_user(source)
     servers, first = _declare_servers(m, reads)
-    pol, _ = _sort_rules(m, reads, servers, source, user=True)
+    pol, _ = _sort_rules(m, reads, servers, source, user=True, rendered=loome_rendered())
     posture = _posture(m, reads)
+    hosts = _hosts(m, reads)
     for key, value in posture.items():
         m.add("project", "host settings", f"posture {key} = {json.dumps(value)}")
     files: dict[str, bytes] = {}
     if servers:
         files["connectors.json"] = dump_json({"generated_by": GENERATED,
                                               "servers": dict(sorted(servers.items()))})
-    if posture or _has_rules(pol):
+    if posture or _has_rules(pol) or hosts:
         body: dict = {"generated_by": GENERATED}
         if posture:
             body["posture"] = posture
+        if hosts:
+            body["hosts"] = hosts
         if _has_rules(pol):
             # restore adds these to the profile's own rules (a union), so only the user's go here.
             body["permissions"] = {s: {d: pol[s][d] for d in permissions.DECISIONS if pol[s][d]}
@@ -656,7 +724,8 @@ def _leaks(values: set[str], blobs: list[bytes]) -> bool:
     return any(f in b for f in forms for b in blobs)
 
 
-def run(source: Path, src_repo: Path, dst_repo: Path, dry_run: bool, as_json: bool, out) -> int:
+def run(source: Path, src_repo: Path, dst_repo: Path, dry_run: bool, as_json: bool, out,
+        merge: "Merge | None" = None) -> int:
     try:
         m, files = build(source, src_repo)
         rules = project_rules(m, src_repo, dst_repo)
@@ -671,11 +740,16 @@ def run(source: Path, src_repo: Path, dst_repo: Path, dry_run: bool, as_json: bo
         return EXIT_INPUT
     return _emit(m, files, dst_repo / LOOME_DIRNAME / CONFIG_NAME,
                  ("permissions.json", "connectors.json", "doc-budget.conf", "rules.md"),
-                 f"{LOOME_DIRNAME}/{CONFIG_NAME}/", "config", dry_run, as_json, out)
+                 f"{LOOME_DIRNAME}/{CONFIG_NAME}/", "config", dry_run, as_json, out, merge)
 
 
-def run_user(source: Path, dst: Path, dry_run: bool, as_json: bool, out) -> int:
-    """migrate user: the user-level host config into the person layer (the env repo checkout dst)."""
+def run_user(source: Path, dst: Path, dry_run: bool, as_json: bool, out,
+             merge: "Merge | None" = None) -> int:
+    """migrate user: the user-level host config into the person layer (the env repo checkout dst).
+
+    The env repo is shared by the user's machines, so a file there is never replaced: this
+    machine's settings are merged into it (confmerge), three-way against what this machine
+    wrote there last (kept in the state root), and a conflict needs a strategy."""
     try:
         m, files = build_user(source)
     except _SecretInArgs as exc:
@@ -687,30 +761,106 @@ def run_user(source: Path, dst: Path, dry_run: bool, as_json: bool, out) -> int:
         return EXIT_INPUT
     if not dst.is_dir():
         raise LoomeError(f"--to {dst}: not a directory")
-    return _emit(m, files, dst, USER_FILES, "", "user", dry_run, as_json, out)
+    merge = merge or Merge()
+    merge.always = True
+    if merge.base is None:
+        merge.base = base_dir(dst)
+    return _emit(m, files, dst, USER_FILES, "", "user", dry_run, as_json, out, merge)
+
+
+class Merge:
+    """How a file that already exists in the target and differs is handled (confmerge):
+    `strategy` (mine/theirs/merge) or `choose` settles conflicts, `replace` takes this side
+    whole; `always` merges even files migrate generated (the env repo, which several
+    machines write); `base` is the directory of what this machine wrote last."""
+
+    def __init__(self, strategy: str | None = None, replace: bool = False, choose=None):
+        self.strategy, self.replace, self.choose = strategy, replace, choose
+        self.always = False
+        self.base: Path | None = None
+        # A strategy no person chose (a git hook keeping the repo's value): a conflict it
+        # settles is not remembered in the base, so it is reported again until someone decides.
+        self.provisional = False
+
+    def decides(self) -> bool:
+        return bool(self.strategy or self.replace or self.choose)
+
+
+def base_dir(env_repo: Path) -> Path | None:
+    """Where this machine keeps what it last wrote into env_repo (the merge base): the user
+    install's state root, never the repo."""
+    scope = user_scope()
+    if not scope.ledger.is_file():
+        return None
+    from .common import resolve_state_root  # noqa: PLC0415
+    key = hashlib.sha256(str(env_repo.resolve()).encode()).hexdigest()[:16]
+    return resolve_state_root(scope)[0] / "sync" / "base" / key
+
+
+def _load_json(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _emit(m: Migration, files: dict, target: Path, names: tuple, shown: str, what: str,
-          dry_run: bool, as_json: bool, out) -> int:
-    """Plan the writes (create/update/unchanged/remove), report, check for leaks, write."""
-    plan, conflicts = [], []
+          dry_run: bool, as_json: bool, out, merge: "Merge | None" = None) -> int:
+    """Plan the writes (create/update/merge/unchanged/remove), report, check for leaks, write."""
+    from . import confmerge  # noqa: PLC0415
+    merge = merge or Merge()
+    plan, conflicts, diffs, bases = [], [], [], {}
     for name in names:
         path = target / name
         data = files.get(name)
+        is_json = name.endswith(".json")
+        theirs = _load_json(path) if is_json and path.is_file() else None
+        if theirs is not None and (merge.always or (merge.decides() and not _generated(path))) \
+                and (data is None or path.read_bytes() != data):
+            base = _load_json(merge.base / name) if merge.base else None
+            mine = json.loads(data) if data is not None else {}
+            cp = confmerge.Plan(theirs, mine, base)
+            if data is not None and not (merge.provisional and cp.conflicts):
+                bases[name] = data
+            elif data is not None:
+                bases[name] = None  # keep the old base: the conflict stays open
+            lines = cp.describe(merge.replace)
+            if cp.empty() and not merge.replace:
+                plan.append((name, "unchanged", None))
+                continue
+            try:
+                result = cp.result(merge.strategy, merge.choose, merge.replace)
+            except ValueError:
+                diffs.append((name, lines))
+                conflicts.append(f"{path}: {len(cp.conflicts)} conflict(s) with this machine's "
+                                 "settings; choose with --strategy mine|theirs|merge (or --replace)")
+                continue
+            body = dump_json(result)
+            diffs.append((name, lines))
+            plan.append((name, "unchanged" if body == path.read_bytes() else
+                         "replace" if merge.replace else "merge", body))
+            continue
         if data is None:
-            if path.is_file() and _generated(path):
+            if path.is_file() and _generated(path) and not merge.always:
                 plan.append((name, "remove", None))
             continue
+        bases[name] = data
         if path.is_file() and path.read_bytes() == data:
             plan.append((name, "unchanged", data))
         elif name == "rules.md" and path.exists() and not _generated(path):
             m.add("notes", name, "project rules", f"{path} is yours (no marker line): left as it is")
         elif path.exists() and not _generated(path):
-            conflicts.append(f"{path} exists and was not written by loome migrate")
+            if theirs is not None:
+                diffs.append((name, confmerge.Plan(theirs, json.loads(data)).describe()))
+            conflicts.append(f"{path} exists and was not written by loome migrate"
+                             + ("; merge it with --strategy mine|theirs|merge (or --replace)"
+                                if theirs is not None else ""))
         else:
             plan.append((name, "update" if path.exists() else "create", data))
     for name, action, data in plan:
         m.report["written"].append({"file": f"{shown}{name}", "action": action})
+    m.report["diff"] = {f"{shown}{n}": lines for n, lines in diffs if lines}
     if as_json:
         text = json.dumps(dict(m.report, conflicts=conflicts, dry_run=dry_run),
                           indent=2, ensure_ascii=False, sort_keys=True) + "\n"
@@ -719,16 +869,24 @@ def _emit(m: Migration, files: dict, target: Path, names: tuple, shown: str, wha
         _print(m.report, conflicts, dry_run, buf, what)
         text = buf.getvalue()
     # Backstop: no secret value read from the source may reach a file or the report.
-    if _leaks(m.secret_values, list(files.values()) + [text.encode()]):
+    if _leaks(m.secret_values, [d for _n, _a, d in plan if d] + list(files.values()) + [text.encode()]):
         print("loome migrate: refused: a secret value would reach the output; nothing written",
               file=out)
         return EXIT_SECRET
     if not dry_run and not conflicts:
         for name, action, data in plan:
-            if action in ("create", "update"):
+            if action in ("create", "update", "merge", "replace"):
                 write_atomic(target / name, data)
             elif action == "remove":
                 (target / name).unlink()
+        if merge.base is not None:
+            for name in names:
+                if name in bases and bases[name] is None:
+                    continue
+                if name in bases:
+                    write_atomic(merge.base / name, bases[name])
+                elif (merge.base / name).is_file():
+                    (merge.base / name).unlink()
     out.write(text)
     return EXIT_CONFLICT if conflicts else EXIT_OK
 
@@ -756,6 +914,10 @@ def _print(report: dict, conflicts: list[str], dry_run: bool, out, what: str = "
             else:
                 why = f"  ({it['why']})" if it.get("why") else ""
                 print(f"  {it['source']}: {it['item']}{why}", file=out)
+    for name, lines in sorted((report.get("diff") or {}).items()):
+        print(f"\nDiff {name} (+ to the repo, - out of it, ~ conflict):", file=out)
+        for line in lines:
+            print(f"  {redact(line)}", file=out)
     if report["secrets"]:
         print("\nSecrets to place (names only; put the values in ~/.loome/secrets.env "
               "or a configured store):", file=out)

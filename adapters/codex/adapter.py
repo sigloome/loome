@@ -493,8 +493,16 @@ def migrate_read_user(ctx: dict) -> dict:
             raise ValueError(f"{src}: invalid TOML ({exc})") from None
         out["servers"] = _read_servers(data, src, ctx)
         posture = out["posture"]
+        owned = ctx.get("loome_values") or {}
+
+        def loome_wrote(path: list, value) -> bool:
+            key = json.dumps([str(cfg.resolve()), path])
+            return key in owned and owned[key] == value
+
         for key, table, field in (("approval_policy", _APPROVAL, "permission_mode"),
                                   ("sandbox_mode", _SANDBOX, "sandbox")):
+            if key in data and loome_wrote([key], data[key]):
+                continue  # the environment's posture as loome rendered it, not the user's
             if key in data:
                 if isinstance(data[key], str) and data[key] in table:
                     posture[field] = table[data[key]]
@@ -513,9 +521,13 @@ def migrate_read_user(ctx: dict) -> dict:
             out["notes"].append({"source": src, "item": "sandbox_workspace_write.network_access",
                                  "layer": "dropped", "why": "belongs to a sandbox mode loome "
                                                            "does not store"})
-        elif isinstance(wsw.get("network_access"), bool):
+        elif isinstance(wsw.get("network_access"), bool) and \
+                not loome_wrote(["sandbox_workspace_write", "network_access"], wsw["network_access"]):
             posture["network"] = wsw["network_access"]
-        for key in sorted(set(wsw) - {"network_access"}):
+        rest = set(wsw) - {"network_access"}
+        if loome_wrote(["sandbox_workspace_write", "writable_roots"], wsw.get("writable_roots")):
+            rest.discard("writable_roots")  # loome's store directory (the local environment)
+        for key in sorted(rest):
             out["notes"].append({"source": src, "item": f"sandbox_workspace_write.{key}",
                                  "layer": "machine", "why": "no loome form; stays on this machine"})
         for key in sorted(set(data) - {"mcp_servers", "approval_policy", "sandbox_mode",

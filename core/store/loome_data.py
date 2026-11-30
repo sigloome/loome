@@ -291,6 +291,14 @@ def build_parser() -> argparse.ArgumentParser:
     e = sub.add_parser("export", help="write a JSONL export to stdout or --out")
     e.add_argument("--out")
     e.add_argument("--include-private", action="store_true")
+    part = e.add_mutually_exclusive_group()
+    part.add_argument("--user", action="store_true",
+                      help="only user data: the private kinds and records naming no project "
+                           "(what the env repo keeps; implies --include-private)")
+    part.add_argument("--project", metavar="SLUG",
+                      help="only this project's records (what its project repo keeps)")
+    e.add_argument("--stable", action="store_true",
+                   help="no device or time in the meta line: the same records give the same bytes")
     return p
 
 
@@ -313,7 +321,14 @@ def open_source(adapter, source: str):
 
 
 def write_export(db, path: Path) -> None:
-    lines = [json.dumps(x, ensure_ascii=False, sort_keys=True) for x in ops.export_lines(db, include_private=True)]
+    # An export written stable (no device or time: a file synced through git) stays stable.
+    try:
+        with open(path, encoding="utf-8") as fh:
+            stable = "at" not in json.loads(fh.readline() or "{}")
+    except (OSError, ValueError):
+        stable = False
+    lines = [json.dumps(x, ensure_ascii=False, sort_keys=True)
+             for x in ops.export_lines(db, include_private=True, stable=stable)]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -443,11 +458,18 @@ def run(args, adapter) -> tuple[object, list[str], int]:
         elif args.cmd == "resolve":
             out = ops.resolve_conflict(db, args.ref, args.take, parse_json(args.data, "--data"))
         elif args.cmd == "export":
+            part = "user" if args.user else "project" if args.project else None
             lines = [json.dumps(x, ensure_ascii=False, sort_keys=True)
-                     for x in ops.export_lines(db, args.include_private)]
+                     for x in ops.export_lines(db, args.include_private or args.user,
+                                               ops.selector(db, part, args.project), args.stable)]
             if args.out:
-                Path(args.out).write_text("\n".join(lines) + "\n", encoding="utf-8")
-                out = {"out": args.out, "lines": len(lines)}
+                body = "\n".join(lines) + "\n"
+                target = Path(args.out)
+                changed = not target.is_file() or target.read_text(encoding="utf-8") != body
+                if changed:  # an unchanged file keeps its time (git and sync see no change)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(body, encoding="utf-8")
+                out = {"out": args.out, "lines": len(lines), "changed": changed}
             else:
                 return "\n".join(lines), warnings, EXIT_OK
         else:  # pragma: no cover - argparse guards this

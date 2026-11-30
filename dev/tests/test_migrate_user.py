@@ -81,8 +81,10 @@ class MigrateUserTests(LoomeTestCase):
         self.assertIn(["make", "release"], pol["commands"]["ask"])
         self.assertEqual(pol["commands"]["deny"], [["make", "wipe"]])
         self.assertEqual(pol["tools"]["allow"], [["gitlab", "get_merge_request"]])
-        self.assertNotIn(["python3"], pol["commands"]["allow"])  # the local profile's own rule: not copied
-        self.assertNotIn(["git", "status"], pol["commands"]["allow"])  # loome's own policy covers it
+        self.assertNotIn(["python3"], pol["commands"]["allow"])  # not one of the user's rules
+        # Every rule of the user's is the user's, also one loome's own policy has too.
+        self.assertIn(["git", "status"], pol["commands"]["allow"])
+        self.assertIn(["npm"], pol["commands"]["allow"])
         servers = mcp_config.load_file(self.person / "connectors.json", "connectors.json")
         self.assertEqual(sorted(servers), ["docs", "gitlab", "search"])
         self.assertEqual(servers["gitlab"]["env"]["GITLAB_PERSONAL_ACCESS_TOKEN"],
@@ -128,7 +130,8 @@ class MigrateUserTests(LoomeTestCase):
         settings = json.loads((other / ".claude/settings.json").read_text())
         self.assertEqual(settings["permissions"]["defaultMode"], "default")  # the stricter "ask"
         self.assertIn("Bash(make test:*)", settings["permissions"]["allow"])
-        self.assertIn("Bash(curl:*)", settings["permissions"]["allow"])  # the local profile's own
+        self.assertIn("Bash(npm:*)", settings["permissions"]["allow"])  # from the env repo
+        self.assertNotIn("Bash(curl:*)", settings["permissions"]["allow"])  # not loome's any more
         self.assertTrue((other / ".codex/local.config.toml").is_file())
 
     def test_second_run_is_byte_identical(self):
@@ -144,14 +147,60 @@ class MigrateUserTests(LoomeTestCase):
         self.assertIn("dry run", proc.stdout)
         self.assertNotIn(FAKE_TOKEN, proc.stdout)
 
-    def test_hand_written_file_is_a_conflict(self):
-        mine = '{"servers": {}}\n'
-        self.write(self.person / "connectors.json", mine)
+    def test_an_existing_env_repo_gets_this_machines_items_added(self):
+        # Another machine's connector stays; this machine's are added; the diff is shown.
+        theirs = {"servers": {"wiki": {"url": "https://wiki.example.invalid/mcp"}}}
+        self.write(self.person / "connectors.json", theirs)
+        proc = self.ok(self.migrate())
+        servers = mcp_config.load_file(self.person / "connectors.json", "connectors.json")
+        self.assertEqual(sorted(servers), ["docs", "gitlab", "search", "wiki"])
+        self.assertIn("+ servers.docs", proc.stdout)
+
+    def test_a_conflict_is_never_settled_silently(self):
+        theirs = {"posture": {"permission_mode": "bypass"},
+                  "permissions": {"commands": {"allow": [["make", "other"]]}}}
+        self.write(self.person / "environments/local.json", theirs)
+        before = (self.person / "environments/local.json").read_bytes()
         proc = self.migrate()
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("CONFLICT", proc.stdout)
-        self.assertEqual((self.person / "connectors.json").read_text(), mine)
-        self.assertFalse((self.person / "environments").exists())  # nothing else written either
+        self.assertIn("~ posture.permission_mode: repo \"bypass\", this machine \"ask\"", proc.stdout)
+        self.assertEqual((self.person / "environments/local.json").read_bytes(), before)
+        self.assertFalse((self.person / "connectors.json").exists())  # nothing else written either
+        # theirs keeps the repo's value and still adds this machine's rules.
+        self.ok(self.migrate("--strategy", "theirs"))
+        prof = json.loads((self.person / "environments/local.json").read_text())
+        self.assertEqual(prof["posture"]["permission_mode"], "bypass")
+        self.assertIn(["make", "other"], prof["permissions"]["commands"]["allow"])
+        self.assertIn(["make", "test"], prof["permissions"]["commands"]["allow"])
+
+    def test_replace_and_mine(self):
+        self.write(self.person / "environments/local.json",
+                   {"posture": {"permission_mode": "bypass"},
+                    "permissions": {"commands": {"allow": [["make", "other"]]}}})
+        self.ok(self.migrate("--strategy", "mine"))
+        prof = json.loads((self.person / "environments/local.json").read_text())
+        self.assertEqual(prof["posture"]["permission_mode"], "ask")
+        self.assertIn(["make", "other"], prof["permissions"]["commands"]["allow"])  # kept: added elsewhere
+        self.ok(self.migrate("--replace"))
+        prof = json.loads((self.person / "environments/local.json").read_text())
+        self.assertNotIn(["make", "other"], prof["permissions"]["commands"]["allow"])
+
+    def test_a_rule_removed_here_leaves_the_env_repo_but_others_stay(self):
+        self.ok(self.migrate())  # the base: what this machine wrote
+        self.ok(self.loome("install"))  # the base lives in the user install's state root
+        self.ok(self.migrate())
+        prof = self.person / "environments/local.json"
+        data = json.loads(prof.read_text())
+        data["permissions"]["commands"]["allow"].append(["make", "from-laptop"])  # another machine
+        self.write(prof, data)
+        settings = json.loads((self.home / ".claude/settings.json").read_text())
+        settings["permissions"]["allow"].remove("Bash(npm *)")
+        self.write(self.home / ".claude/settings.json", settings)
+        self.ok(self.migrate())
+        allow = json.loads(prof.read_text())["permissions"]["commands"]["allow"]
+        self.assertNotIn(["npm"], allow)  # removed on this machine since it wrote it
+        self.assertIn(["make", "from-laptop"], allow)  # another machine's stays
 
     def test_unmapped_mode_is_reported_not_written(self):
         self.write(self.home / ".claude/settings.json", {"permissions": {"defaultMode": "plan"}})

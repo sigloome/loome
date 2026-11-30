@@ -42,6 +42,7 @@ import sys
 from pathlib import Path
 
 from . import extensions, repos, retention
+from . import sync as sync_mod
 from .common import LoomeError, dump_json, git, home, sha256_bytes, user_scope, write_atomic
 
 GENERATED = "loome init"
@@ -455,6 +456,41 @@ def add_secret_names(names: list[str]) -> tuple[Path, list[str], str | None]:
     return f, add, None
 
 
+def _merge_flags(merge) -> list[str]:
+    if merge is None:
+        return []
+    return ((["--strategy", merge.strategy] if merge.strategy else [])
+            + (["--replace"] if merge.replace else []))
+
+
+def _capture(py: str, launcher: str, source: Path, env_repo: Path, merge, summary, out) -> bool:
+    """This machine's host settings into an existing env repo (migrate user's merge). The
+    choice comes from --strategy/--replace; at a terminal migrate asks, else a conflict is a
+    NEEDS YOU line and the repo stays as it is. False when the commit fails."""
+    flags = _merge_flags(merge)
+    interactive = not flags and sys.stdin.isatty()
+    cmd = [py, launcher, "migrate", "user", "--to", str(env_repo)] + flags
+    m = subprocess.run(cmd, cwd=source, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) \
+        if not interactive else subprocess.run(cmd, cwd=source, text=True)
+    text = m.stdout or ""
+    diff = [line.strip() for line in text.splitlines() if line.startswith("  ") and line.strip()[:2]
+            in ("+ ", "- ", "~ ")]
+    for line in diff:
+        print(f"  this machine -> env repo: {line}", file=out)
+    if m.returncode == 1:
+        summary.add("NEEDS YOU", f"this machine's settings conflict with {env_repo} (the ~ lines); "
+                                 "rerun init with --strategy mine|theirs|merge (or --replace), or "
+                                 "at a terminal to choose per item")
+        return True
+    if m.returncode != 0:
+        summary.add("NEEDS YOU", f"migrate user exited {m.returncode}: {_tail(text, 1)}")
+        return True
+    if not diff:
+        print("  this machine's settings: already in the env repo", file=out)
+    return _commit(env_repo, ["connectors.json", "environments"],
+                   "loome init: this machine's settings", out)
+
+
 def validate(target: Path, src: Path | None, clone: str | None, person: Path | None):
     """Every input check before anything is written (exit 2, nothing changed)."""
     target = target.expanduser().resolve()
@@ -497,11 +533,62 @@ class Summary:
         return any(k == "NEEDS YOU" for k, _ in self.lines)
 
 
-def run(source: Path, target: Path, src: Path | None, project: str | None, drop, keep,
-        dry_run: bool, out, person: Path | None = None, clone: str | None = None,
-        clone_repos: bool = False, person_skill=(), rules: Path | None = None) -> int:
+def is_url(text: str) -> bool:
+    """A git URL (scheme://… or user@host:path), not a local path."""
+    return "://" in text or bool(re.match(r"^[\w.-]+@[\w.-]+:", text))
+
+
+def url_dir(url: str) -> Path:
+    """Where init clones a repo given by URL: ~/code/<its name>."""
+    name = re.sub(r"\.git$", "", url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]) or "repo"
+    return home() / "code" / name
+
+
+def ask(question: str, out) -> str | None:
+    """One line from the user at a terminal; None without one (flags decide then)."""
+    if not sys.stdin.isatty():
+        return None
+    print(question, end="", file=out, flush=True)
+    return sys.stdin.readline().strip()
+
+
+def pick_repos(target: str | None, person: str | None, clone: str | None, recorded: str | None,
+               out) -> tuple[Path, str | None, str | None]:
+    """The project repo (path, or URL to clone) and the env repo (path or URL), from the flags,
+    else asked at a terminal. Returns (target dir, clone URL, env repo path-or-URL)."""
+    if target is None and clone:
+        target = str(url_dir(clone))
+    if target is None:
+        answer = ask("Project repo (a path, or a git URL to clone): ", out)
+        if not answer:
+            raise LoomeError("--to: give the project repo (a path), with --clone URL to clone it")
+        target = answer
+    if is_url(target):
+        clone, target = target, str(url_dir(target))
+    if person is None and recorded is None:
+        answer = ask(f"Env repo for your own settings (a path or git URL; empty: create "
+                     f"{home() / 'code' / ENV_REPO_NAME}): ", out)
+        person = answer or None
+    return Path(target), clone, person
+
+
+def run(source: Path, target: Path | None, src: Path | None, project: str | None, drop, keep,
+        dry_run: bool, out, person: str | Path | None = None, clone: str | None = None,
+        clone_repos: bool = False, person_skill=(), rules: Path | None = None,
+        env_name: str = "local", merge=None) -> int:
     py = sys.executable
     launcher = str(source / "install" / "loome.py")
+    # init's own commits must not run the sync hooks of a project repo set up before.
+    os.environ[sync_mod.ACTIVE] = "1"
+    recorded0 = extensions.environment(user_scope().root).get("person_dir")
+    target, clone, person = pick_repos(None if target is None else str(target),
+                                       None if person is None else str(person), clone, recorded0, out)
+    person_url = None
+    if person is not None and is_url(person):
+        person_url, person = person, url_dir(person)
+    person = Path(person) if person is not None else None
+    if not (source / "core" / "environments" / f"{env_name}.json").is_file():
+        raise LoomeError(f"--env {env_name}: unknown environment")
     target, src, person = validate(target, src, clone, person)
     rules_text = None
     if rules is not None:
@@ -520,15 +607,21 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
         raise LoomeError("--person-skill needs --from (the workspace the skill comes from)")
     summary = Summary()
     # The env repo is settled before anything is written (read-only, also in a dry run).
-    recorded = None if person is not None else extensions.environment(user_scope().root).get("person_dir")
-    env_repo = person or (Path(recorded) if recorded else home() / "code" / ENV_REPO_NAME)
+    recorded = None if person is not None else recorded0
+    default_env = home() / "code" / ENV_REPO_NAME if env_name == "local" else None
+    env_repo = person or (Path(recorded) if recorded else default_env)
     env_res = env_repo.expanduser().resolve()
     for other, flag in ((target, "--to"), (src, "--from")):
         if other is not None and (env_res == other or other in env_res.parents or env_res in other.parents):
             raise LoomeError(f"the env repo {env_res} and {flag} {other} overlap; pass --person <another dir>")
     env_lost = bool(recorded) and not _is_repo_root(env_repo)
-    if not env_lost and not _is_repo_root(env_repo) and env_repo.exists() and any(env_repo.iterdir()):
+    if env_repo is not None and not env_lost and not _is_repo_root(env_repo) and env_repo.exists() \
+            and any(env_repo.iterdir()):
         raise LoomeError(f"{env_repo} exists, is not empty and is not a git repo; pass --person")
+    if person_url and _is_repo_root(env_repo):
+        have = git(env_repo, "remote", "get-url", "origin", check=False).stdout.strip()
+        if have and have != person_url:
+            raise LoomeError(f"--person {person_url}: {env_repo} is already a clone of {have}")
 
     def step(name: str) -> None:
         print(f"== {name}", file=out)
@@ -546,31 +639,50 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
     step("person layer (env repo)")
     # A repo init created whose first commit never happened (migrate user or the commit failed)
     # is unfinished: the step runs again.
-    unfinished = (_is_repo_root(env_repo) and person is None
+    unfinished = (env_repo is not None and _is_repo_root(env_repo) and person is None
                   and git(env_repo, "rev-parse", "-q", "--verify", "HEAD", check=False).returncode != 0)
-    if env_lost:
+    if person_url and not _is_repo_root(env_repo):
+        print(f"  git clone {person_url} {env_repo}", file=out)
+        if not dry_run:
+            c = subprocess.run(["git", "clone", "-q", person_url, str(env_repo)], capture_output=True,
+                               text=True, env=sync_mod._clean_env())
+            if c.returncode != 0:
+                print(f"loome init: clone of the env repo failed: {c.stderr.strip()[-300:]}", file=out)
+                return EXIT_BLOCKED
+    if env_repo is None:
+        print(f"  none (environment {env_name}: no person layer; pass --person <env repo> for one)", file=out)
+    elif env_lost:
         print(f"  {env_repo}: recorded by the last restore, but no longer a git repo; not recreated", file=out)
         summary.add("NEEDS YOU", f"the env repo {env_repo} is gone: check it out again there, or pass "
                                  "--person <env repo checkout>")
         env_repo = None
-    elif _is_repo_root(env_repo) and not unfinished:
-        print(f"  {env_repo}: {'given' if person else 'recorded by the last restore' if recorded else 'found'}",
+    elif (_is_repo_root(env_repo) or (dry_run and person_url)) and not unfinished:
+        print(f"  {env_repo}: {'cloned' if person_url else 'given' if person else 'recorded by the last restore' if recorded else 'found'}",
               file=out)
         summary.add("PASS", f"person layer from {env_repo}")
+        if env_name == "local" and not dry_run:
+            # This machine's own settings go in too: added to what the repo has, a conflict
+            # settled by --strategy (or the user), never overwritten silently.
+            if not _capture(py, launcher, source, env_repo, merge, summary, out):
+                return EXIT_BLOCKED
     else:
-        print(f"  first machine: new local env repo {env_repo}, from this machine's host settings "
-              "(migrate user); nothing is pushed", file=out)
+        capture = env_name == "local"
+        print(f"  first machine: new local env repo {env_repo}"
+              + (", from this machine's host settings (migrate user)" if capture else "")
+              + "; nothing is pushed", file=out)
         if not dry_run:
             env_repo.mkdir(parents=True, exist_ok=True)
             if not unfinished:
                 git(env_repo, "init", "-q", "-b", "main")
             write_atomic(env_repo / "README.md", ENV_README.encode("utf-8"))
-            m = _run([py, launcher, "migrate", "user", "--to", str(env_repo)], source)
-            for line in _migrate_summary(m.stdout + m.stderr):
-                print(f"  {line}", file=out)
-            if m.returncode != 0:
-                print(f"loome init: migrate user exited {m.returncode}; stopped", file=out)
-                return EXIT_BLOCKED
+            if capture:
+                m = _run([py, launcher, "migrate", "user", "--to", str(env_repo)] + _merge_flags(merge),
+                         source)
+                for line in _migrate_summary(m.stdout + m.stderr):
+                    print(f"  {line}", file=out)
+                if m.returncode != 0:
+                    print(f"loome init: migrate user exited {m.returncode}; stopped", file=out)
+                    return EXIT_BLOCKED
             if not _commit(env_repo, ["README.md", "connectors.json", "environments"],
                            "loome init: person layer from this machine", out):
                 return EXIT_BLOCKED
@@ -685,7 +797,7 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
             print("  would run: migrate config --from <workspace> --to <project repo>", file=out)
         else:
             p = _run([py, launcher, "migrate", "config", "--from", str(src), "--to", str(target)]
-                     + (["--dry-run"] if dry_run else []), source)
+                     + (["--dry-run"] if dry_run else []) + _merge_flags(merge), source)
             for line in _migrate_summary(p.stdout + p.stderr):
                 print(f"  {line}", file=out)
             if p.returncode != 0:
@@ -805,8 +917,8 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
         members = repos.load(user_scope().root).get(str(target), [])
 
     # 9. restore and secrets
-    step("restore --env local")
-    cmd = [py, launcher, "restore", "--env", "local", "--repo", str(target)]
+    step(f"restore --env {env_name}")
+    cmd = [py, launcher, "restore", "--env", env_name, "--repo", str(target)]
     if env_repo is not None and _is_repo_root(env_repo):
         cmd += ["--person", str(env_repo)]
 
@@ -828,7 +940,7 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
     if members:
         # The business repos in a second, separate restore: anything in their way is theirs,
         # so it is a NEEDS YOU line and the project stays restored.
-        bcode, btext = restore([py, launcher, "restore", "--env", "local"]
+        bcode, btext = restore([py, launcher, "restore", "--env", env_name]
                                + [a for m in members for a in ("--repo", m)])
         text += btext
         if bcode not in (0, 3):
@@ -852,6 +964,24 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
     else:
         summary.add("PASS", "restore (connectors, permissions, retention)"
                     + (f", also in {len(members)} business repo(s)" if members else ""))
+
+    # Records and settings into the config repos (loome sync, no push): a new machine's store
+    # first takes what the env repo and the project repo hold, then both get the store's part.
+    step("sync (records and settings into the config repos; nothing is pushed)")
+    p = _run([py, str(user_scope().root / "install/loome.py"), "sync", "--no-push", "--repo", str(target)]
+             + (_merge_flags(merge) or ["--keep-conflicts"]), target)
+    for line in (p.stdout + p.stderr).splitlines()[1:]:
+        print(f"  {line.strip()}", file=out)
+    if p.returncode == 0:
+        summary.add("PASS", "sync: records and settings are in the config repos")
+    else:
+        summary.add("NEEDS YOU", f"sync exited {p.returncode} (above)")
+    env_now = env_repo if env_repo is not None and _is_repo_root(env_repo) else None
+    for r in [x for x in (env_now, target) if x is not None]:
+        if not sync_mod.upstream(r):
+            continue
+        summary.add("NOTE", f"{r} has an upstream; it is pushed with the project repo's next push, "
+                            "or by `loome sync`")
 
     # Do the project rules reach sessions in full? The session hook falls back to a pointer
     # when they don't fit its budget next to loome's own rules.

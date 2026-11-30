@@ -6,6 +6,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [config sync: decided by the agent](decisions/config-layers-and-restore.md#2026-11-30-config-sync-decided-by-the-agent)
 - 2026-11-30 [decisions for loome are recorded in loome; a loop that collects decisions](decisions/principles-and-process.md#2026-11-30-decisions-for-loome-are-recorded-in-loome-a-loop-that-collects-decisions)
 - 2026-11-30 [config repos at init: pick or create, diffs and conflicts, sync with the workspace's commits](decisions/install-and-scope.md#2026-11-30-config-repos-at-init-pick-or-create-diffs-and-conflicts-sync-with-the-workspaces-commits)
 - 2026-11-30 [bots, cloud runs and colleagues restore from the same repos](decisions/config-layers-and-restore.md#2026-11-30-bots-cloud-runs-and-colleagues-restore-from-the-same-repos)

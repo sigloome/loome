@@ -1,0 +1,94 @@
+"""loome secret set / check and doctor's secret warnings: values by hidden prompt, environment
+variable, stdin or a command; names only in every output. Fake HOME; values are made up."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_install import LoomeTestCase  # noqa: E402
+
+VALUE = "fake-" + "VALUE-0123456789abcdef"
+SERVERS = {"servers": {"gitlab": {"command": "npx", "args": ["-y", "gitlab-mcp"],
+                                  "env": {"GITLAB_TOKEN": {"secret": "GITLAB_TOKEN"}}},
+                       "docs": {"url": "https://docs.example.invalid/mcp", "bearer_secret": "DOCS_TOKEN"}}}
+
+
+class SecretSetTests(LoomeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.dotenv = self.home / ".loome/secrets.env"
+        cfg = self.home / ".loome/config/connectors.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps(dict(SERVERS, generated_by="loome restore")))
+        self.ok(self.install_user())
+
+    def secret(self, *args, env=None, stdin=None):
+        return subprocess.run([sys.executable, str(self.source / "install/loome.py"), "secret", *args],
+                              cwd=self.outside, env=env or self.env, input=stdin, text=True,
+                              capture_output=True)
+
+    def test_set_from_env_stdin_and_command_never_shows_the_value(self):
+        # init's commented-out placeholder is replaced, not shadowed.
+        self.dotenv.write_text("# GITLAB_TOKEN=   (fill in the value and remove '# ')\n")
+        os.chmod(self.dotenv, 0o600)
+        p = self.secret("set", "GITLAB_TOKEN", "--from-env", "SRC", env=dict(self.env, SRC=VALUE))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p2 = self.secret("set", "DOCS_TOKEN", "--stdin", stdin=VALUE + "2\n")
+        p3 = self.secret("set", "OTHER", "--", sys.executable, "-c", f"print({VALUE + '3'!r})")
+        for proc in (p, p2, p3):
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn(VALUE, proc.stdout + proc.stderr)
+        text = self.dotenv.read_text()
+        self.assertEqual(text.count("GITLAB_TOKEN="), 1)
+        self.assertIn(f"GITLAB_TOKEN={VALUE}\n", text)
+        self.assertIn(f"DOCS_TOKEN={VALUE}2\n", text)
+        self.assertIn(f"OTHER={VALUE}3\n", text)
+        self.assertEqual(stat.S_IMODE(self.dotenv.stat().st_mode), 0o600)
+        check = self.secret("check")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertIn("set      GITLAB_TOKEN", check.stdout)
+        self.assertNotIn(VALUE, check.stdout + check.stderr)
+
+    def test_without_a_terminal_or_source_nothing_is_written(self):
+        p = self.secret("set", "GITLAB_TOKEN")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("no terminal", p.stderr)
+        self.assertFalse(self.dotenv.exists())
+        self.assertEqual(self.secret("set", "GITLAB_TOKEN", "--stdin", stdin="").returncode, 2)  # empty
+
+    def test_doctor_and_check_name_missing_and_empty_secrets(self):
+        self.dotenv.write_text("DOCS_TOKEN=\n")
+        os.chmod(self.dotenv, 0o600)
+        doc = self.loome("doctor", "--user")
+        self.assertIn("secrets missing", doc.stdout)
+        self.assertIn("GITLAB_TOKEN", doc.stdout)
+        self.assertIn("secrets set but empty: DOCS_TOKEN", doc.stdout)
+        self.assertEqual(doc.returncode, 0, doc.stdout)  # a warning: values are the user's to add
+        check = self.secret("check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("missing  GITLAB_TOKEN", check.stdout)
+        self.assertIn("empty    DOCS_TOKEN", check.stdout)
+
+    def test_a_password_manager_command_resolves_by_name(self):
+        tool = self.tmp / "pm.py"
+        tool.write_text("import sys\nprint('pm-' + sys.argv[1].split('/')[1])\n")
+        cfg = self.home / ".loome/config/loome.json"
+        data = json.loads(cfg.read_text()) if cfg.is_file() else {}
+        data["secrets"] = {"resolvers": ["dotenv", {"command": [sys.executable, str(tool), "vault/{name}/x"]}]}
+        cfg.write_text(json.dumps(data))
+        doc = self.loome("doctor", "--user")
+        self.assertIn("a command resolver may still have them", doc.stdout)  # not run by doctor
+        check = self.secret("check")
+        self.assertEqual(check.returncode, 0, check.stdout)
+        self.assertNotIn("pm-GITLAB_TOKEN", check.stdout + check.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

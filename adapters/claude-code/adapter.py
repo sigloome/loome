@@ -164,6 +164,48 @@ def render_posture(posture: dict, env: str, ctx: dict) -> list:
     return out
 
 
+def rule_key(rule) -> str:
+    """One key for the spellings of the same rule: `Bash(x *)`, `Bash(x:*)` and `Bash(x*)` are
+    one prefix rule, so loome never adds its own spelling next to the user's."""
+    if isinstance(rule, str) and rule.startswith("Bash(") and rule.endswith(")"):
+        parsed = _parse_rule(rule)
+        return json.dumps(["Bash", parsed["words"], parsed["prefix"]])
+    return json.dumps(rule, sort_keys=True)
+
+
+HOME_MARK = "{home}"  # the user's home directory in recorded host settings
+
+
+def _home_values(value, to_mark: bool):
+    """Strings with the home directory replaced by HOME_MARK (to_mark) or back."""
+    home = str(Path.home())
+    if isinstance(value, str):
+        return value.replace(home, HOME_MARK) if to_mark else value.replace(HOME_MARK, home)
+    if isinstance(value, list):
+        return [_home_values(v, to_mark) for v in value]
+    if isinstance(value, dict):
+        return {k: _home_values(v, to_mark) for k, v in value.items()}
+    return value
+
+
+def render_host(host: dict, ctx: dict) -> list:
+    """The user's own host settings recorded in the env repo (`hosts.claude-code` of
+    environments/local.json): ("list", path, item) for each hook group and ("member", path,
+    value) for each settings leaf, for settings.json."""
+    out = []
+    for hook in host.get("hooks") or []:
+        out.append(("list", ["hooks", hook["event"]], _home_values(hook["group"], False)))
+
+    def leaves(node, path):
+        for k, v in sorted(node.items()):
+            if isinstance(v, dict) and v:
+                leaves(v, path + [k])
+            else:
+                out.append(("member", path + [k], _home_values(v, False)))
+    leaves(host.get("settings") or {}, [])
+    return out
+
+
 # --- restore: project trust (machine layer) ------------------------------------
 
 
@@ -330,7 +372,8 @@ def _config_dir() -> Path:
 
 
 def migrate_read_user(ctx: dict) -> dict:
-    out = {"rules": [], "servers": {}, "hooks": [], "notes": [], "posture": {}, "posture_rank": 0}
+    out = {"rules": [], "servers": {}, "hooks": [], "notes": [], "posture": {}, "posture_rank": 0,
+           "host": {}}
     label = "$CLAUDE_CONFIG_DIR" if os.environ.get("CLAUDE_CONFIG_DIR") else "~/.claude"
     rel = f"{label}/settings.json"
     path = _config_dir() / "settings.json"
@@ -349,7 +392,15 @@ def migrate_read_user(ctx: dict) -> dict:
                 if isinstance(rule, str) and rule not in own:
                     out["rules"].append(dict(_parse_rule(rule), source=rel, layer="user",
                                              decision=decision, text=rule))
+        owned = ctx.get("loome_values") or {}
+
+        def loome_wrote(keys: list, value) -> bool:
+            key = json.dumps([str(path.resolve()), keys])
+            return key in owned and owned[key] == value
+
         mode = perms.get("defaultMode")
+        if mode is not None and loome_wrote(["permissions", "defaultMode"], mode):
+            mode = None  # the environment's posture as loome rendered it, not the user's
         if mode is not None:
             if mode in _MODES:
                 out["posture"]["permission_mode"] = _MODES[mode]
@@ -365,17 +416,31 @@ def migrate_read_user(ctx: dict) -> dict:
         if sandbox is not None:
             if not isinstance(sandbox, dict):
                 raise ValueError(f"{rel}: 'sandbox' must be an object")
-            if isinstance(sandbox.get("enabled"), bool):
+            if isinstance(sandbox.get("enabled"), bool) and \
+                    not loome_wrote(["sandbox", "enabled"], sandbox["enabled"]):
                 out["posture"]["sandbox"] = sandbox["enabled"]
-            for key in sorted(set(sandbox) - {"enabled"}):
-                out["notes"].append({"source": rel, "item": f"sandbox.{key}", "layer": "machine",
-                                     "why": "no loome form; stays on this machine"})
-        for key in sorted(set(data) - {"permissions", "sandbox", "$schema"}):
-            if key == "hooks":
-                out["notes"].append({"source": rel, "item": key, "layer": "dropped",
-                                     "why": "loome registers its own hooks; port any other as an "
-                                            "extension (loome ext)"})
-            elif key == "skipDangerousModePermissionPrompt":
+            # The rest of the sandbox settings are the user's own, kept as they are.
+            rest = {k: v for k, v in sorted(sandbox.items()) if k != "enabled"}
+            if rest:
+                out["host"].setdefault("settings", {})["sandbox"] = _home_values(rest, True)
+        hooks = data.get("hooks") or {}
+        if not isinstance(hooks, dict):
+            raise ValueError(f"{rel}: 'hooks' must be an object")
+        for event, groups in sorted(hooks.items()):
+            for group in groups if isinstance(groups, list) else []:
+                cmds = [h.get("command") for h in (group.get("hooks") or [])
+                        if isinstance(h, dict)] if isinstance(group, dict) else []
+                if not cmds or not all(isinstance(c, str) for c in cmds):
+                    out["notes"].append({"source": rel, "item": f"hooks.{event}", "layer": "dropped",
+                                         "why": "a hook group without a command"})
+                    continue
+                if any(ctx["ref"] in c or ctx["root"] in c for c in cmds):
+                    continue  # loome's own hook (or a user extension it renders)
+                # Recorded as it is (by command, never run): restore renders it back.
+                out["host"].setdefault("hooks", []).append(
+                    {"event": event, "group": _home_values(group, True)})
+        for key in sorted(set(data) - {"permissions", "sandbox", "hooks", "$schema"}):
+            if key == "skipDangerousModePermissionPrompt":
                 out["notes"].append({"source": rel, "item": key, "layer": "machine",
                                      "why": "the host's own acknowledgement of its bypass warning; "
                                             "stays on this machine"})

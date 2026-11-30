@@ -479,12 +479,45 @@ def conflict_details(db) -> list[dict]:
 
 # -- export / import ---------------------------------------------------------
 
-def export_lines(db, include_private: bool = False):
+def projects_of(data: dict) -> set[str]:
+    """The projects a record names: its `project` and its `projects`."""
+    return {p for p in [data.get("project"), *(data.get("projects") or [])] if isinstance(p, str) and p}
+
+
+def part_of(db, rec: dict) -> str:
+    """Which synced part a record belongs to: "user" for the private kinds and records that name
+    no project (they go to the user's env repo), else "project" (they go to each project repo
+    they name in `project` or `projects`)."""
+    if rec["kind"] in PRIVATE_KINDS or not projects_of(head_data(db, rec)):
+        return "user"
+    return "project"
+
+
+def selector(db, part: str | None, project: str | None = None):
+    """A record filter for export: None (everything), "user", or "project" with its slug."""
+    if part is None:
+        return None
+    if part == "user":
+        return lambda rec: part_of(db, rec) == "user"
+    return lambda rec: part_of(db, rec) == "project" and project in projects_of(head_data(db, rec))
+
+
+def export_lines(db, include_private: bool = False, select=None, stable: bool = False):
+    """The JSONL export. `select(record)` keeps a subset (link events go with their source
+    record); `stable` leaves the device and time out of the meta line, so the same records give
+    the same bytes (a file synced through git)."""
     counts = {"version": 0, "head": 0, "conflict": 0, "link_event": 0}
-    yield {"type": "meta", "schema": EXPORT_SCHEMA, "device": db.device_id(), "at": now()}
+    meta = {"type": "meta", "schema": EXPORT_SCHEMA}
+    if not stable:
+        meta.update(device=db.device_id(), at=now())
+    yield meta
+    kept = set()
     for rec in db.records():
         if rec["kind"] in PRIVATE_KINDS and not include_private:
             continue
+        if select is not None and not select(rec):
+            continue
+        kept.add(rec["id"])
         for v in db.versions(rec["id"]):
             counts["version"] += 1
             yield {"type": "version", **v}
@@ -496,6 +529,8 @@ def export_lines(db, include_private: bool = False):
             yield {"type": "conflict", **c}
     for e in db.link_events():
         if not include_private and (is_private(e["src"]) or is_private(e["dst"])):
+            continue
+        if select is not None and e["src"] not in kept:
             continue
         counts["link_event"] += 1
         yield {"type": "link_event", **e}

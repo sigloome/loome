@@ -49,7 +49,7 @@ import shutil
 from pathlib import Path
 
 from . import (extensions, installer, mcp_config, permissions, pointers, posture, repos, retention,
-               secrets)
+               secrets, sync)
 from .common import (
     CONFIG_FILE,
     CONFIG_NAME,
@@ -73,7 +73,8 @@ GENERATED = "loome restore"
 STUB_LOG = "stub-calls.jsonl"
 CLONES = "restored-clones.json"
 PERSON_PARTS = {"connectors.json", "skills", "environments", "README.md", ".git", ".gitignore",
-                extensions.MANIFEST, "hooks", "rules"}
+                extensions.MANIFEST, "hooks", "rules", "records.loome.jsonl"}
+NOT_LANDED = (".git", "records.loome.jsonl")  # the user's records go to the store (loome sync), not the install
 LANDED = "person-landed.json"  # in the user install's local/: hashes of what restore landed
 OWNER_RUN = "owner-run.json"  # in the user install's local/: the owner's skills, for owner runs
 PERSON_MODES = (True, False, "owner")
@@ -116,6 +117,9 @@ def _record(user: Scope, env: str, prof: dict, person: Path | None) -> None:
     if prof.get("posture"):
         # Read by the user install's posture rendering (pointers.posture_records).
         data["posture"] = prof["posture"]
+    if prof.get("hosts") and env == posture.LOOSEN_ENV:
+        # The user's own host settings and hooks (pointers.host_records).
+        data["hosts"] = prof["hosts"]
     if env == posture.LOOSEN_ENV:
         # A host sandbox may make this a writable root (Codex); its parent is not, so the
         # store could not create it from inside the sandbox.
@@ -168,11 +172,32 @@ def environment(source: Path, name: str, person: Path | None) -> dict:
     if prof.get("permissions") is not None:
         permissions.check(prof["permissions"], f"environment {name} permissions")
     prof["posture"] = posture.check(prof.get("posture"), name)
+    check_hosts(prof.get("hosts"), name)
     enabled = prof.get("enabled")
     if enabled is not None and not (isinstance(enabled, list)
                                     and all(isinstance(n, str) for n in enabled)):
         raise LoomeError(f"environment {name}: 'enabled' must be a list of connector names")
     return prof
+
+
+def check_hosts(hosts, name: str) -> None:
+    """`hosts`: the user's own host settings and hooks, per adapter, as `migrate user` recorded
+    them ({"<adapter>": {"hooks": [{"event", "group"}], "settings": {...}}}); `local` only."""
+    if hosts is None:
+        return
+    if name != posture.LOOSEN_ENV:
+        raise LoomeError(f"environment {name}: 'hosts' (the user's own host settings and hooks) "
+                         f"is only for {posture.LOOSEN_ENV!r}")
+    ok = isinstance(hosts, dict) and all(
+        isinstance(h, dict) and set(h) <= {"hooks", "settings"}
+        and isinstance(h.get("settings", {}), dict)
+        and isinstance(h.get("hooks", []), list)
+        and all(isinstance(k, dict) and isinstance(k.get("event"), str)
+                and isinstance(k.get("group"), dict) for k in h.get("hooks", []))
+        for h in hosts.values())
+    if not ok:
+        raise LoomeError(f"environment {name}: 'hosts' must be {{\"<adapter>\": {{\"hooks\": "
+                         "[{\"event\": …, \"group\": {…}}], \"settings\": {…}}}}")
 
 
 _PERSON_RANK = {False: 0, "owner": 1, True: 2}  # how much of the person layer a run gets
@@ -183,6 +208,8 @@ def _only_tightens(prof: dict, extra: dict, own: Path) -> None:
     only an environment profile loosens the posture, and only `local`; other layers tighten)."""
     why = [k for k in ("permissions", "posture", "connectors", "extensions")
            if k in extra and not isinstance(extra[k], dict)]  # null would drop the base's key
+    if "hosts" in extra:
+        why.append("hosts")  # the user's own hooks and host settings run code or loosen
     rules = extra.get("permissions")
     if isinstance(rules, dict):
         why += [f"{s}.allow" for s in permissions.SECTIONS
@@ -514,7 +541,7 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
     if person is not None:
         if landed.exists():
             shutil.rmtree(landed)
-        shutil.copytree(person, landed, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(person, landed, ignore=shutil.ignore_patterns(*NOT_LANDED))
         print(f"person layer: {person} -> {landed}", file=out)
     elif layer is None:
         print("person layer: none", file=out)
@@ -583,6 +610,10 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
                               host_files=clone_host_files(source, user, root))
         for note in res["notes"]:
             print(f"NOTE    {root}: {note}", file=out)
+        if not borrowed and not has_install and sync.is_project_repo(root):
+            # The project repo's own commits and pushes sync the config repos (loome sync).
+            for note in sync.install_hooks(root):
+                print(f"NOTE    {note}", file=out)
         print(f"clone {root}: connectors {', '.join(names) or 'none'}; permission rules {rules}; "
               f"retention strip {len(res['strip'])}, ignore {len(res['ignore'])}", file=out)
 

@@ -385,13 +385,24 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
         elif kind == "permissions-host":
             owned = _owned(scope) | {_rule_id(r) for r in _legacy_records(spec, scope)}
             adopt = _record_lost(scope)
+            theirs = _users_rule_keys(tree, spec, scope, owned)
             for rec in permission_records(tree, spec, scope):
-                if rec["kind"] == "json-list-item" and not adopt and _rule_id(rec) not in owned \
-                        and _on_disk(scope, rec):
-                    continue  # the user's own identical rule: already in effect, stays theirs
+                if rec["kind"] == "json-list-item" and not adopt and (
+                        (_rule_id(rec) not in owned and _on_disk(scope, rec))
+                        or theirs(rec)):
+                    continue  # the user's own rule (in any spelling): already in effect, stays theirs
                 out.append(rec)
         elif kind == "posture-host":
             owned = _owned(scope, POSTURE_RECORD)
+            owned_items = _owned(scope)
+            for rec in host_records(tree, spec, scope):
+                if rec["kind"] == "json-list-item":
+                    if _rule_id(rec) not in owned_items and _on_disk(scope, rec):
+                        continue  # the user's own hook, as recorded: stays theirs
+                elif _rule_id(rec) not in owned \
+                        and _json_value(scope, rec["file"], rec["path"]) == json.dumps(rec["value"]):
+                    continue  # the user's own setting: stays theirs
+                out.append(rec)
             for rec in posture_records(tree, spec, scope):
                 current = (_json_value if rec["kind"] == "json-member" else _toml_value)(
                     scope, rec["file"], rec["path"]) if rec["kind"] in ("json-member", "toml-key") else None
@@ -651,6 +662,54 @@ def permission_records(tree: Path, spec: dict, scope: Scope, policy: dict | None
                 seen.add((list_key, value))
                 out.append({"kind": "json-list-item", "file": file,
                             "path": [*spec["path"], list_key], "value": value, "owned": True})
+    return out
+
+
+def _users_rule_keys(tree: Path, spec: dict, scope: Scope, owned: set):
+    """A test: does the user's own rule (not loome's) already say this in another spelling?
+    The adapter's rule_key() names the spellings of one rule (Claude: `Bash(x *)` and
+    `Bash(x:*)`); without one, only identical values count (the caller's own check)."""
+    mod = load_module(tree, spec)
+    keyf = getattr(mod, "rule_key", None)
+    file = host_file(spec, scope)
+    if keyf is None or not file.endswith(".json"):
+        return lambda rec: False
+    try:
+        data = _read_json(scope.host / file)
+    except ValueError:
+        return lambda rec: False
+    node = data
+    for part in spec["path"]:
+        node = node.get(part) if isinstance(node, dict) else None
+    keys = set()
+    for decision, values in (node.items() if isinstance(node, dict) else []):
+        for value in values if isinstance(values, list) else []:
+            rid = _rule_id({"file": file, "path": [*spec["path"], decision], "value": value})
+            if rid not in owned:
+                keys.add((decision, keyf(value)))
+    return lambda rec: (rec["path"][-1], keyf(rec["value"])) in keys
+
+
+def host_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
+    """The user's own host settings and hooks recorded in the env repo (`hosts.<adapter>` of the
+    restored `local` environment), rendered by the adapter's render_host(): hook groups as
+    json-list-items, settings as json-members, both owned like loome's rules and posture."""
+    if scope.kind != "user":
+        return []
+    env = extensions.environment(scope.root)
+    from . import posture as posture_mod  # noqa: PLC0415
+    host = (env.get("hosts") or {}).get(Path(spec["declared_by"]).name) \
+        if env.get("env") == posture_mod.LOOSEN_ENV else None
+    if not host:
+        return []
+    mod = load_module(tree, spec)
+    if mod is None or not hasattr(mod, "render_host"):
+        return []
+    file = host_file(spec, scope)
+    out = []
+    for kind, path, value in mod.render_host(host, adapter_context(scope, spec)):
+        out.append({"kind": "json-list-item" if kind == "list" else "json-member", "file": file,
+                    "path": list(path), "value": value, "owned": True})
     return out
 
 

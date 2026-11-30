@@ -56,7 +56,7 @@ The database is `<state root>/data/loome.db`, using the state root of the instal
 | `merge <file.db\|export.jsonl> [--include-private] [--dry-run]` | merge another store or export into this one |
 | `conflicts` | list records changed on both sides, with both versions |
 | `resolve <ref> --take ours\|theirs` or `--data JSON` | settle a conflict with a version whose parents are both heads |
-| `export [--out FILE] [--include-private]` | JSONL export: versions, heads, conflicts and link events, then an `end` line with counts so a truncated file is rejected |
+| `export [--out FILE] [--include-private] [--user \| --project SLUG] [--stable]` | JSONL export: versions, heads, conflicts and link events, then an `end` line with counts so a truncated file is rejected. `--user` keeps the user part (the private kinds and records naming no project; implies `--include-private`), `--project` one project's part (records naming it in `project` or `projects`; link events go with their source record). `--stable` leaves the device and time out of the meta line, so the same records give the same bytes; a rewritten `--out` file that would not change is left alone. `loome sync` keeps these parts in the env repo and the project repos |
 | `import --from <importer> --root DIR --project SLUG [--dry-run]` | read another format through an importer adapter (`adapters/<name>/store/importer.py`) and upsert it; see Import |
 | `setup-merge [--repo DIR] [--pattern P …] [--remove]` | register the git merge driver for this clone only |
 | `merge-driver %O %A %B` | git merge driver; merges `%B` into `%A` in place |

@@ -96,7 +96,7 @@ class MappingTests(MigrateTestCase):
         rep = self.report()
         pol = permissions.check(json.loads((self.cfg / "permissions.json").read_text()), "p")
         # The exact `Bash(make lint)` is not widened into a prefix.
-        self.assertEqual(pol["commands"]["allow"], [["make", "check"], ["make", "test"]])
+        self.assertEqual(pol["commands"]["allow"], [["make", "check"], ["make", "test"], ["npm"]])
         self.assertEqual(pol["commands"]["ask"], [["make", "deploy"], ["make", "release"]])
         self.assertEqual(pol["commands"]["deny"], [["make", "wipe"]])
         self.assertEqual(pol["tools"]["allow"], [["gitlab", "get_merge_request"]])
@@ -118,7 +118,8 @@ class MappingTests(MigrateTestCase):
         self.assertTrue((self.cfg / "doc-budget.conf").read_text().endswith(BUDGET))
         # Where everything else went.
         self.assertIn("Bash(git status*)", self.items(rep, "covered"))
-        self.assertIn("Bash(npm *)", self.items(rep, "covered"))  # the local profile has it
+        # The local profile no longer holds broad rules (they are the owner's, in the env repo):
+        # a project's own `npm *` stays the project's (above).
         self.assertIn("mcp__claude-in-chrome__find", self.items(rep, "covered"))
         self.assertIn("server gitlab", self.items(rep, "covered"))  # Codex's copy, same declaration
         person = self.items(rep, "person")
@@ -185,7 +186,10 @@ class MappingTests(MigrateTestCase):
             (self.repo / rel).unlink()
         self.ok(self.install_repo())
         allow = json.loads((self.repo / ".claude/settings.json").read_text())["permissions"]["allow"]
-        self.assertIn("Bash(make test:*)", allow)
+        # The repo's own `Bash(make test *)` already says it: no second spelling is added.
+        self.assertIn("Bash(make test *)", allow)
+        self.assertNotIn("Bash(make test:*)", allow)
+        self.assertIn("Bash(make check:*)", allow)
         self.assertIn("mcp__gitlab__get_merge_request", allow)
 
 

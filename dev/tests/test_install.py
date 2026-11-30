@@ -24,7 +24,9 @@ HOST_HOME_VARS = ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
 
 
 def sh(cwd, *args, env=None, check=True):
-    proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, env=env)
+    # No stdin: a test run from a terminal must never reach loome's interactive prompts.
+    proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, env=env,
+                          stdin=subprocess.DEVNULL)
     if check and proc.returncode != 0:
         raise AssertionError(f"{args} failed:\n{proc.stdout}\n{proc.stderr}")
     return proc

@@ -110,13 +110,101 @@ class ParityTests(PermissionTestCase):
         self.assertNotIn("mcp", (self.repo / ".codex/rules/loome.rules").read_text())
 
 
-class LayerTests(PermissionTestCase):
-    def test_broad_rules_come_only_from_the_local_environment(self):
+class UserRulesTests(PermissionTestCase):
+    """The user's real rule shapes (the fixture's prefix rules: `Bash(x *)`, `Bash(git add*)`),
+    a startup hook of another tool and sandbox keys: `migrate user` puts all of them into the env
+    repo once each, restore on the same machine adds no second spelling, and a new machine gets
+    them back."""
+
+    def user_settings(self) -> dict:
+        rules = [r.replace("<host>", "devbox") for r in FIXTURE["allow"]["loome"] + FIXTURE["allow"]["person"]
+                 if r.startswith("Bash(") and r.endswith("*)")]
+        tool = str(self.home / ".othertool/bin/entry.mjs")
+        return {"permissions": {"allow": rules + ["mcp__gitlab__get_merge_request"],
+                                "ask": list(FIXTURE["ask"]), "defaultMode": "bypassPermissions"},
+                "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [
+                    {"type": "command", "command": f"node '{tool}' auto-update"}]}]},
+                "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True,
+                            "filesystem": {"allowWrite": ["/private/tmp"]}}}
+
+    def test_every_user_rule_reaches_the_env_repo_once_and_comes_back(self):
+        settings = self.user_settings()
+        self.write_json(self.home / ".claude/settings.json", settings)
         self.ok(self.install_user())
-        self.assertNotIn("Bash(python3:*)", self.claude_permissions()["allow"])
+        person = self.tmp / "env-repo"
+        person.mkdir()
+        self.ok(self.loome("migrate", "user", "--to", str(person)))
+        prof = json.loads((person / "environments/local.json").read_text())
+        pol = prof["permissions"]["commands"]
+        want = sorted({parse(r)[1] for r in settings["permissions"]["allow"] if r.startswith("Bash(")})
+        self.assertEqual(sorted(tuple(w) for w in pol["allow"]), want)  # all of them, each once
+        self.assertEqual(len(pol["ask"]), 3)
+        self.assertEqual(prof["permissions"]["tools"]["allow"], [["gitlab", "get_merge_request"]])
+        host = prof["hosts"]["claude-code"]
+        self.assertEqual(host["settings"], {"sandbox": {"autoAllowBashIfSandboxed": True,
+                                                        "filesystem": {"allowWrite": ["/private/tmp"]}}})
+        self.assertEqual(host["hooks"][0]["event"], "SessionStart")
+        self.assertIn("{home}/.othertool/bin/entry.mjs", json.dumps(host["hooks"]))
+        self.assertNotIn(str(self.home), (person / "environments/local.json").read_text())
+
+        # The same machine: nothing new in its settings, and no rule in two spellings.
+        self.ok(self.restore("--env", "local", "--person", str(person)))
+        perms = self.claude_permissions()
+        for decision in ("allow", "ask"):
+            keys = [parse(r) for r in perms[decision] if r.startswith("Bash(")]
+            # The fixture itself spells two rules twice (`git ls-tree *`, `git ls-tree*`): only
+            # those repeat, and the env repo holds each once (above).
+            theirs = [parse(r) for r in settings["permissions"][decision] if r.startswith("Bash(")]
+            self.assertEqual(len(keys) - len(set(keys)), len(theirs) - len(set(theirs)), decision)
+        for r in settings["permissions"]["allow"]:
+            self.assertIn(r, perms["allow"])  # the user's own spelling stays
+        hooks = json.loads((self.home / ".claude/settings.json").read_text())["hooks"]["SessionStart"]
+        self.assertEqual(sum(1 for g in hooks if g == settings["hooks"]["SessionStart"][0]), 1)
+        doctor = self.loome("doctor", "--user")
+        self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
+
+        # A new machine gets every rule, the hook (with its own home) and the sandbox keys.
+        other = self.tmp / "machine2"
+        other.mkdir()
+        env2 = dict(self.env, HOME=str(other), CODEX_HOME=str(other / ".codex"))
+        self.ok(self.loome("install", env=env2))
+        proc = self.loome("restore", "--env", "local", "--person", str(person), env=env2)
+        self.assertIn(proc.returncode, (0, 3), proc.stdout + proc.stderr)
+        new = json.loads((other / ".claude/settings.json").read_text())
+        self.assertEqual([r for r in settings["permissions"]["allow"] if not covered(r, new["permissions"]["allow"])], [])
+        self.assertEqual([r for r in FIXTURE["ask"] if not covered(r, new["permissions"]["ask"])], [])
+        self.assertIn(str(other / ".othertool/bin/entry.mjs"), json.dumps(new["hooks"]["SessionStart"]))
+        self.assertEqual(new["sandbox"], {"enabled": True, "autoAllowBashIfSandboxed": True,
+                                          "filesystem": {"allowWrite": ["/private/tmp"]}})
+        self.assertEqual(new["permissions"]["defaultMode"], "bypassPermissions")
+        # Its hook and settings are loome's there: another environment takes them out again.
+        self.ok(self.loome("restore", "--env", "bot", env=env2))
+        new = json.loads((other / ".claude/settings.json").read_text())
+        self.assertNotIn("othertool", json.dumps(new))
+        self.assertNotIn("autoAllowBashIfSandboxed", json.dumps(new))
+
+    def test_hosts_outside_local_are_refused(self):
+        person = self.make_person(servers={})
+        self.write_json(person / "environments/cloud.json",
+                        {"hosts": {"claude-code": {"settings": {"sandbox": {"autoAllowBashIfSandboxed": True}}}}})
+        proc = self.restore("--env", "cloud", "--person", str(person))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("hosts", proc.stderr)
+
+
+class LayerTests(PermissionTestCase):
+    def test_broad_rules_come_only_from_the_owners_env_repo(self):
+        # loome holds no broad rule (2026-11-30): they are the owner's, in the env repo's
+        # environments/local.json, and only the local environment renders them.
+        self.ok(self.install_user())
         self.restore_env("local")
+        self.assertNotIn("Bash(python3:*)", self.claude_permissions()["allow"])
+        person = self.make_person(servers={})
+        self.write_json(person / "environments/local.json",
+                        {"permissions": {"commands": {"allow": [["python3"]]}}})
+        self.ok(self.restore("--env", "local", "--person", str(person)))
         self.assertIn("Bash(python3:*)", self.claude_permissions()["allow"])
-        self.restore_env("bot")
+        self.ok(self.restore("--env", "bot", "--person", str(person)))
         perms = self.claude_permissions()
         self.assertNotIn("Bash(python3:*)", perms["allow"])
         self.assertIn("Bash(git status:*)", perms["allow"])

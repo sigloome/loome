@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from . import ledger as ledger_mod
-from . import extensions, pointers, repos
+from . import extensions, mcp_config, pointers, repos, secrets
 from .common import (
     CONFIG_NAME,
     LEDGER_NAME,
@@ -111,6 +111,11 @@ def diagnose(scope: Scope) -> tuple[list[str], list[str]]:
                             "install is in use (records go to its local/)")
     if scope.kind == "user":
         problems.extend(repos.problems(root))
+        warnings.extend(secret_warnings(scope))
+        from . import sync  # noqa: PLC0415 - sync imports migrate, which doctor needs only here
+        warnings.extend(sync.unsynced(scope))
+        warnings.extend(sync.drift(root, scope))
+        warnings.extend(sync.hook_problems(scope))
     problems.extend(machine_data_shared(scope))
     warnings.extend(machine_only_data(scope))
     return problems, warnings
@@ -154,7 +159,12 @@ def machine_data_shared(scope: Scope) -> list[str]:
 
 
 def machine_only_data(scope: Scope) -> list[str]:
-    """The project data store when nothing else holds a copy of it."""
+    """The project data store when nothing else holds a copy of it (with config repos to sync
+    into, sync.unsynced() names what they miss instead)."""
+    if scope.kind == "user":
+        from . import sync  # noqa: PLC0415
+        if sync.env_repo(scope) or sync.project_repos(scope):
+            return []
     state, _origin = resolve_state_root(scope)
     override = os.environ.get("LOOME_DATA_DB")  # the store's own override (core/store)
     db = Path(override).expanduser() if override else state / "data" / "loome.db"
@@ -169,3 +179,51 @@ def machine_only_data(scope: Scope) -> list[str]:
             f"if it is lost; export it with `python3 -B {scope.ref}/core/delivery-workflow/"
             f"delivery.py data export --include-private --out {db.parent}/loome.jsonl` and keep "
             "a copy where it is backed up"]
+
+
+def needed_secret_names(scope: Scope) -> list[str]:
+    """The secret names the connectors restore rendered need: the user level's, and each
+    restored clone's project connectors (a business repo's come from its project)."""
+    import json  # noqa: PLC0415
+    files = [scope.root / CONFIG_NAME / "connectors.json"]
+    try:
+        clones = json.loads((scope.root / LOCAL_NAME / "restored-clones.json").read_text())["clones"]
+    except (OSError, ValueError, KeyError, TypeError):
+        clones = []
+    for clone in clones:
+        root = Path(clone)
+        cfg = repos.project_for(scope.root, root) or root
+        files.append(cfg / ".loome" / CONFIG_NAME / "connectors.json")
+    names = set()
+    for f in files:
+        try:
+            servers = mcp_config.load_file(f, str(f))
+        except LoomeError:
+            continue  # restore and install report a broken connectors file themselves
+        for decl in servers.values():
+            names |= set(mcp_config.secret_names(decl))
+    return sorted(names)
+
+
+def secret_warnings(scope: Scope) -> list[str]:
+    """Missing or empty secrets, by name only. Command resolvers are not run here (a password
+    manager may ask the user); `loome secret check` runs them."""
+    names = needed_secret_names(scope)
+    if not names:
+        return []
+    try:
+        found = secrets.status(scope.root, names, commands=False)
+    except secrets.SecretError as exc:
+        return [str(exc)]
+    missing = [n for n, st in found.items() if st == "missing"]
+    empty = [n for n, st in found.items() if st == "empty"]
+    out = []
+    how = f"set each with `python3 {scope.ref}/install/loome.py secret set NAME` (the user types it)"
+    if missing:
+        where = (" in the dotenv file or the environment; a command resolver may still have them "
+                 f"(`python3 {scope.ref}/install/loome.py secret check` asks it)"
+                 if secrets.has_command_resolver(scope.root) else "")
+        out.append(f"secrets missing{where}: {', '.join(missing)}; {how}")
+    if empty:
+        out.append(f"secrets set but empty: {', '.join(empty)}; {how}")
+    return out
