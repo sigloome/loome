@@ -75,7 +75,7 @@ The A/B benchmark on 967f62e (workspace eval session, `prompt_breakdown.py` over
 
 ### Deferred (from the conformance fixes below)
 
-- **lefthook and pre-commit get a NOTE, not a merged line.** Trigger: the first project under loome that uses lefthook or the pre-commit framework, or install code being allowed a YAML parser.
+- **lefthook and pre-commit get a NOTE, not a merged line.** Trigger: the first project under loome that uses lefthook or the pre-commit framework, or install code being allowed a YAML parser. 〔Done 2026-11-30: block-style lefthook and `.pre-commit-config.yaml` configs are now merged with `# loome` lines and stripped on commit; unsupported YAML shapes fall back to a NOTE.〕
 - **Nothing reads `owner-run.json` yet.** The bot deployment (its own repo) has to add those skills to owner-triggered runs; until then bot runs get no personal skills. Trigger: the next bot deployment change, or the deployment's move to its own repo.
 - **Claude has no network posture.** Its sandbox allows network domains one by one, with no single switch. Trigger: Claude Code adding one, or a user needing a network posture on Claude (then map `network` to an allowed-domains list).
 

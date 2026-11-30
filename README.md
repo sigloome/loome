@@ -52,16 +52,15 @@ Self-install of this repository: `python3 install/loome.py install --repo .` (th
 - **Install scope**: user-level `~/.loome/` by default; optionally `.loome/` in the working directory. Records and other machine-local state live under `local/` of the installation in use.
 - **Repo-level install**: the installed files are copied into the target repository and committed; `.loome/local/` is not committed.
 - **Host locations hold only pointers, and pointers are stateless**: the symlinks in `.agents/skills` and `.claude/skills`; managed entries in host settings (user-level installs write `~/.claude/settings.json`, repo-level installs write the repository's `.claude/settings.json`, and restore writes the machine-local `.claude/settings.local.json` for a clone that has no repo-level install); Codex's `hooks.json` entries and their trust records, the MCP tables in `config.toml`, and `rules/loome.rules`; and, for repo-level installs, `core.hooksPath` and the ignore rules. Each install recomputes them from the source plus config, deleting the old ones before writing. Uninstall finds them by marker or link target, not through the ledger. `AGENTS.md` injection is off by default; it is written only after setting `"agents_md": true` in the installation's `config/loome.json` and reinstalling (see [core/formats/agents-md/README.md](core/formats/agents-md/README.md)).
-- **Upgrade**: files copied into the install directory are attributed by the hash ledger, and only files that have not been modified are rewritten; a modified file blocks the upgrade, or is kept and listed. Layout changes go through a separate migration command.
+- **Upgrade**: files copied into the install directory are attributed by the hash ledger, and only files that have not been modified are rewritten; a modified file blocks the upgrade, or is kept and listed. Layout changes go through `python3 ~/.loome/install/loome.py migrate layout`, which backs up first and runs only after explicit approval.
 - **State root**: `LOOME_STATE_ROOT` > `state_root` in the installation's `config/loome.json` > the installation's `local/`. In a repository with a repo-level install, the repo-level install is used; everywhere else, the user-level install.
 - **Self-use**: when developing this repository, it also installs itself from source into `.loome/`. That installation is only packaged output and is git-ignored in this repository.
 - **Build output**: not committed.
 
 ## Open items
 
-- The migration command (for layout changes; backs up first and needs human approval before it runs) is not implemented.
 - There is no `loome` command-line entry point yet; use `python3 install/loome.py` for now.
-- The hook-manager doctor line is merged for husky only; lefthook and pre-commit configs get a NOTE to add the line by hand. Per-host limits for user skills are the extension manifest's `hosts` (see install/README.md, "User extensions").
+- Hook-manager merging handles husky, lefthook (`lefthook.yml`/`.yaml`, `.lefthook.yml`/`.yaml`) and pre-commit (`.pre-commit-config.yaml`) block YAML configs; unsupported flow/tab/multi-doc YAML configs get a NOTE to add the line by hand. Per-host limits for user skills are the extension manifest's `hosts` (see install/README.md, "User extensions").
 - Host adapters other than Claude Code, Codex and git are not written.
 
 Decisions are recorded in [docs/decisions.md](docs/decisions.md). Proposals awaiting a decision are in [docs/design/](docs/design/README.md).

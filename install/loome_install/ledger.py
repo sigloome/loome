@@ -27,8 +27,16 @@ def load(scope: Scope) -> dict | None:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise LoomeError(f"{path} is not valid JSON: {exc}") from exc
-    if raw.get("schema") != SCHEMA or "pointers" in raw:
+    if not isinstance(raw, dict):
         raise LoomeError(f"{path}: unsupported ledger format")
+    raw_schema = raw.get("schema")
+    if raw_schema != SCHEMA or "pointers" in raw or not isinstance(raw.get("files", []), list):
+        migratable = (
+            raw_schema is None
+            or (isinstance(raw_schema, int) and not isinstance(raw_schema, bool) and 0 <= raw_schema <= SCHEMA)
+        )
+        hint = "; run `loome migrate layout` to upgrade" if migratable else ""
+        raise LoomeError(f"{path}: unsupported ledger format{hint}")
     files = {e["path"]: {k: v for k, v in e.items() if k != "path"} for e in raw.get("files", [])}
     out = {"schema": SCHEMA, "source": raw.get("source"), "files": files}
     if raw.get("permission_record"):

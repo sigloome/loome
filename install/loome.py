@@ -38,6 +38,7 @@ from loome_install import (  # noqa: E402
     fingerprint,
     init,
     installer,
+    layout_migrate,
     migrate,
     repos,
     restore,
@@ -267,9 +268,10 @@ def main(argv: list[str] | None = None) -> int:
         import loome_decisions  # noqa: PLC0415
         return loome_decisions.main(argv[1:])
     if argv and argv[0] == "retention-clean":
-        # git runs this as `<cmd> %f` with the staged content on stdin.
+        # git runs this as `<cmd> %f` with the staged content on stdin; use raw UTF-8 bytes so CRLF stays intact.
         path = argv[1] if len(argv) > 1 else ""
-        sys.stdout.write(retention.clean(sys.stdin.read(), path))
+        raw_in = sys.stdin.buffer.read().decode("utf-8", errors="surrogateescape")
+        sys.stdout.buffer.write(retention.clean(raw_in, path).encode("utf-8", errors="surrogateescape"))
         return 0
     parser = argparse.ArgumentParser(prog="loome")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -305,15 +307,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--staged", action="store_true",
                    help="check: only what would stop a commit (the hook line's mode)")
     ext_cli.add_parser(sub)
-    p = sub.add_parser("migrate", help="turn existing host config into .loome/config/ (config) "
-                                       "or into the env repo (user)")
-    p.add_argument("what", choices=("config", "user"))
+    p = sub.add_parser("migrate", help="turn existing host config into .loome/config/ (config), "
+                                       "into the env repo (user), or upgrade an install's on-disk "
+                                       "layout after backup and approval (layout)",
+                       description="Exit codes: 0 done, up-to-date, or --dry-run; "
+                                   "1 conflict or approval required (nothing changed); "
+                                   "2 bad input or error; 3 secret backstop (config/user).")
+    p.add_argument("what", choices=("config", "user", "layout"))
+    _scope_args(p)
     p.add_argument("--from", dest="src", type=Path, help="config: repo whose host config is read")
     p.add_argument("--to", dest="dst", type=Path,
                    help="config: repo that gets .loome/config/ (default: --from); "
                         "user: the env repo checkout that gets the person layer files")
+    p.add_argument("--approve", action="store_true",
+                   help="layout: confirm backing up and applying the planned layout migration")
+    p.add_argument("--backup-dir", type=Path, metavar="DIR",
+                   help="layout: where to write the pre-migration backup "
+                        "(default: <state-root>/backups/layout-<UTC>-<pid>)")
     p.add_argument("--dry-run", action="store_true", help="report only; write nothing")
-    p.add_argument("--json", action="store_true", help="print the mapping report as JSON")
+    p.add_argument("--json", action="store_true", help="print the report as JSON")
     _merge_args(p)
     p = sub.add_parser("init", help="set up or recover a loome environment in one command (install, "
                                     "person layer, project repo, records, business repos, restore, "
@@ -434,6 +446,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "ext":
             return ext_cli.run(SOURCE_ROOT, args, out)
         if args.command == "migrate":
+            if args.what == "layout":
+                if args.src or args.dst or args.strategy or args.replace:
+                    raise LoomeError("migrate layout takes [--user | --repo ROOT] [--dry-run] "
+                                     "[--approve] [--backup-dir DIR] [--json]")
+                scope = _pick_scope(args, default_active=True)
+                return layout_migrate.run(scope, dry_run=args.dry_run, approve=args.approve,
+                                          backup_dir=args.backup_dir, as_json=args.json, out=out)
+            if args.user or args.repo or args.approve or args.backup_dir:
+                raise LoomeError(f"migrate {args.what} does not take --user, --repo, --approve or --backup-dir")
             if args.what == "user":
                 if args.src or not args.dst:
                     raise LoomeError("migrate user takes --to DIR (the env repo checkout) and no --from")

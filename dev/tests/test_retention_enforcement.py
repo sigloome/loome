@@ -112,16 +112,173 @@ class RetentionEnforcementTests(RestoreTestCase):
         self.ok(self.loome("retention", "apply", "--repo", str(clone)))
         self.assertEqual((clone / ".husky/pre-commit").read_text().count("# loome"), 1)
 
-    def test_lefthook_and_pre_commit_configs_get_a_note(self):
+    def test_lefthook_is_merged_by_restore_and_never_committed(self):
         clone = self.plain_clone("lh")
         (clone / "lefthook.yml").write_text("pre-commit:\n  commands:\n    t:\n      run: npm test\n")
+        self.git_in(clone, "add", ".")
+        self.git_in(clone, "commit", "-qm", "lefthook")
+        out = self.restore_ok(clone).stdout
+        self.assertNotIn("could not be merged", out)
+        # Idempotent on rerun.
+        self.restore_ok(clone)
+        text = (clone / "lefthook.yml").read_text()
+        self.assertEqual(text.count("loome: # loome"), 1)
+        self.assertIn("retention check --staged --repo .", text)
+        self.assertEqual(self.git_in(clone, "status", "--porcelain"), "")
+        self.ok(self.loome("retention", "check", "--repo", str(clone)))
+        # User edits commit cleanly while loome's lines stay stripped from HEAD.
+        (clone / "lefthook.yml").write_text(text.replace("npm test", "npm test -- --ci"))
+        self.git_in(clone, "commit", "-qa", "-m", "ci flag")
+        committed = self.git_in(clone, "show", "HEAD:lefthook.yml")
+        self.assertNotIn("loome", committed)
+        self.assertIn("--ci", committed)
+        self.assertEqual(self.git_in(clone, "status", "--porcelain"), "")
+        # Uninstall removes the loome lines and leaves the file identical to HEAD.
+        self.ok(self.loome("uninstall"))
+        self.assertEqual((clone / "lefthook.yml").read_text(), committed)
+        self.assertEqual(self.git_in(clone, "status", "--porcelain"), "")
+
+    def test_lefthook_variants_jobs_and_missing_pre_commit(self):
+        # pre-commit with jobs: list
+        clone_jobs = self.plain_clone("lh-jobs")
+        (clone_jobs / "lefthook.yaml").write_text("pre-commit:\n  jobs:\n    - run: npm run lint\n")
+        self.git_in(clone_jobs, "add", ".")
+        self.git_in(clone_jobs, "commit", "-qm", "jobs")
+        self.restore_ok(clone_jobs)
+        text = (clone_jobs / "lefthook.yaml").read_text()
+        self.assertIn("    - name: loome # loome\n", text)
+        self.assertEqual(self.git_in(clone_jobs, "status", "--porcelain"), "")
+        # lefthook without a pre-commit section yet (and without trailing newline)
+        clone_add = self.plain_clone("lh-add")
+        (clone_add / ".lefthook.yml").write_text("pre-push:\n  commands:\n    t:\n      run: npm test")
+        self.git_in(clone_add, "add", ".")
+        self.git_in(clone_add, "commit", "-qm", "pre-push")
+        self.restore_ok(clone_add)
+        text = (clone_add / ".lefthook.yml").read_text()
+        self.assertIn("pre-commit: # loome\n", text)
+        self.assertEqual(self.git_in(clone_add, "status", "--porcelain"), "")
+
+    def test_pre_commit_is_merged_and_never_committed(self):
+        for name, indent in (("pc-indented", "  "), ("pc-zero", "")):
+            with self.subTest(name=name):
+                clone = self.plain_clone(name)
+                original = (
+                    "repos:\n"
+                    f"{indent}- repo: https://github.com/pre-commit/pre-commit-hooks\n"
+                    f"{indent}  rev: v4.5.0\n"
+                    f"{indent}  hooks:\n"
+                    f"{indent}    - id: trailing-whitespace\n"
+                )
+                (clone / ".pre-commit-config.yaml").write_text(original)
+                self.git_in(clone, "add", ".")
+                self.git_in(clone, "commit", "-qm", "pre-commit")
+                out = self.restore_ok(clone).stdout
+                self.assertNotIn("could not be merged", out)
+                self.restore_ok(clone)  # idempotent
+                text = (clone / ".pre-commit-config.yaml").read_text()
+                self.assertEqual(text.count("- id: loome-retention # loome"), 1)
+                self.assertIn(f"{indent}- repo: local # loome\n", text)
+                self.assertIn("pass_filenames: false # loome", text)
+                self.assertIn("always_run: true # loome", text)
+                self.assertEqual(self.git_in(clone, "status", "--porcelain"), "")
+                self.ok(self.loome("retention", "check", "--repo", str(clone)))
+                # Edit the user's hook and commit: loome's block stays out of HEAD.
+                (clone / ".pre-commit-config.yaml").write_text(text.replace("v4.5.0", "v4.6.0"))
+                self.git_in(clone, "commit", "-qa", "-m", "bump rev")
+                committed = self.git_in(clone, "show", "HEAD:.pre-commit-config.yaml")
+                self.assertNotIn("loome", committed)
+                self.assertIn("v4.6.0", committed)
+                self.assertEqual(self.git_in(clone, "status", "--porcelain"), "")
+                self.ok(self.loome("uninstall"))
+                self.assertEqual((clone / ".pre-commit-config.yaml").read_text(), committed)
+
+    def test_unsupported_yaml_hook_configs_fall_back_to_note(self):
+        clone = self.plain_clone("lh-flow")
+        (clone / "lefthook.yml").write_text("pre-commit:\n  commands: {}\n")
         (clone / ".pre-commit-config.yaml").write_text("repos: []\n")
         self.git_in(clone, "add", ".")
-        self.git_in(clone, "commit", "-qm", "hooks")
+        self.git_in(clone, "commit", "-qm", "flow hooks")
         out = self.restore_ok(clone).stdout
-        self.assertIn("lefthook.yml is this repo's lefthook config", out)
-        self.assertIn(".pre-commit-config.yaml is this repo's pre-commit config", out)
-        self.assertEqual((clone / "lefthook.yml").read_text().count("loome"), 0)
+        self.assertIn("lefthook.yml is this repo's lefthook config; loome's check could not be merged", out)
+        self.assertIn(".pre-commit-config.yaml is this repo's pre-commit config; loome's check could not be merged", out)
+        self.assertEqual((clone / "lefthook.yml").read_text(), "pre-commit:\n  commands: {}\n")
+        self.assertEqual((clone / ".pre-commit-config.yaml").read_text(), "repos: []\n")
+        self.ok(self.loome("retention", "check", "--repo", str(clone)))
+
+    def test_yaml_edge_cases_and_fallback_strips_stale_lines(self):
+        # 1. CRLF round-trip and pre-commit without commands/jobs (only parallel: true)
+        clone_crlf = self.plain_clone("lh-crlf")
+        orig_crlf = "pre-commit:\r\n  parallel: true\r\n"
+        (clone_crlf / "lefthook.yml").write_bytes(orig_crlf.encode("utf-8"))
+        self.git_in(clone_crlf, "add", ".")
+        self.git_in(clone_crlf, "commit", "-qm", "crlf")
+        self.restore_ok(clone_crlf)
+        merged_bytes = (clone_crlf / "lefthook.yml").read_bytes()
+        self.assertIn(b"commands: # loome\r\n", merged_bytes)
+        self.assertEqual(self.git_in(clone_crlf, "status", "--porcelain"), "")
+        self.ok(self.loome("uninstall"))
+        self.assertEqual((clone_crlf / "lefthook.yml").read_bytes(), orig_crlf.encode("utf-8"))
+
+        # 2. .pre-commit-config.yaml without repos: key (after leading --- # comment)
+        clone_no_repos = self.plain_clone("pc-norepos")
+        orig_pc = "--- # config\ndefault_stages: [pre-commit]\n"
+        (clone_no_repos / ".pre-commit-config.yaml").write_text(orig_pc)
+        self.git_in(clone_no_repos, "add", ".")
+        self.git_in(clone_no_repos, "commit", "-qm", "no repos")
+        self.restore_ok(clone_no_repos)
+        pc_text = (clone_no_repos / ".pre-commit-config.yaml").read_text()
+        self.assertTrue(pc_text.startswith("--- # config\nrepos: # loome\n"), pc_text)
+        self.assertEqual(self.git_in(clone_no_repos, "status", "--porcelain"), "")
+
+        # 3. Stale # loome lines stripped when a previously-merged config becomes unmergeable
+        clone_stale = self.plain_clone("lh-stale")
+        (clone_stale / "lefthook.yml").write_text("pre-commit:\n  commands:\n    t:\n      run: npm test\n")
+        self.git_in(clone_stale, "add", ".")
+        self.git_in(clone_stale, "commit", "-qm", "init lh")
+        self.restore_ok(clone_stale)
+        self.assertIn("# loome", (clone_stale / "lefthook.yml").read_text())
+        # User adds their own `loome:` command alongside existing `# loome` lines on disk.
+        current = (clone_stale / "lefthook.yml").read_text()
+        (clone_stale / "lefthook.yml").write_text(current + "    loome:\n      run: echo custom\n")
+        out = self.ok(self.loome("retention", "apply", "--repo", str(clone_stale))).stdout
+        self.assertIn("could not be merged", out)
+        # Old # loome lines were stripped so they cannot leak into commits.
+        self.assertNotIn("# loome", (clone_stale / "lefthook.yml").read_text())
+
+        # 4. Unsafe YAML shapes (next-line flow, merge key <<:, tabs, multi-doc, existing id)
+        sys.path.insert(0, str(self.source / "install"))
+        from loome_install import retention  # noqa: PLC0415
+        for manager, sample in (
+            ("lefthook", "pre-commit:\n  commands:\n    { lint: { run: npm test } }\n"),
+            ("lefthook", "pre-commit:\n  <<: *base\n  parallel: true\n"),
+            ("lefthook", "pre-commit:\n\tcommands:\n\t\tt:\n\t\t\trun: npm test\n"),
+            ("lefthook", "---\npre-commit:\n  commands:\n    a:\n      run: x\n---\nother: 1\n"),
+            ("lefthook", "null\n"),
+            ("pre-commit", "repos:\n  - repo: local\n    hooks:\n      - id: loome-retention\n"),
+        ):
+            with self.subTest(manager=manager, sample=sample[:30]):
+                merged, reason = retention.merge_yaml_text(sample, manager, "echo check")
+                self.assertIsNone(merged)
+                self.assertTrue(reason)
+
+        # 5. Commit gate blocks if someone bypasses filter and stages a # loome line in YAML config
+        clone_gate = self.plain_clone("pc-gate")
+        (clone_gate / ".pre-commit-config.yaml").write_text(
+            "repos:\n  - repo: https://example.invalid/hooks\n    rev: v1\n    hooks:\n      - id: x\n"
+        )
+        self.git_in(clone_gate, "add", ".")
+        self.git_in(clone_gate, "commit", "-qm", "pc")
+        self.restore_ok(clone_gate)
+        # Force a raw blob with `# loome` into the index (bypassing the clean filter).
+        raw_blob = (clone_gate / ".pre-commit-config.yaml").read_text()
+        oid = subprocess.run(
+            ["git", "-C", str(clone_gate), "hash-object", "-w", "--stdin"],
+            input=raw_blob, capture_output=True, text=True, env=self.env, check=True,
+        ).stdout.strip()
+        self.git_in(clone_gate, "update-index", "--cacheinfo", f"100644,{oid},.pre-commit-config.yaml")
+        g = self.gate("git commit -m leak", clone_gate)
+        self.assertEqual(g.returncode, 2, g.stderr)
+        self.assertIn(".pre-commit-config.yaml", g.stderr)
 
     # --- person and machine overrides ----------------------------------------
 
