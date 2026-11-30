@@ -6,6 +6,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [automatic feedback chain: opt-in per stage](decisions/delivery-workflow.md#2026-11-30-automatic-feedback-chain-opt-in-per-stage)
 - 2026-11-30 [shared engineering core: the user's answers](decisions/delivery-workflow.md#2026-11-30-shared-engineering-core-the-users-answers)
 - 2026-11-30 [automatic feedback chain: the user's answers](decisions/delivery-workflow.md#2026-11-30-automatic-feedback-chain-the-users-answers)
 - 2026-11-30 [switch to loome now, and build the rest with it](decisions/principles-and-process.md#2026-11-30-switch-to-loome-now-and-build-the-rest-with-it)

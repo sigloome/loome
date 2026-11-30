@@ -2,6 +2,29 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (automatic feedback chain: opt-in per stage)
+
+Answers the doubt left open in "automatic feedback chain: the user's answers" below ("generally agree, but I'm hesitate on its extensibility"). 〔Agent's reading of that doubt: other users must be able to take part of the chain, or none of it, without being forced into the whole flow.〕 Research: the workspace's `local/research/auto-feedback-pipeline/R5-opt-in-adoption.md`. Design: [docs/design/automatic-feedback-chain.md](../design/automatic-feedback-chain.md).
+
+- **The chain is opt-in per stage.** Each stage has a mode: `off`, `observe`, `suggest` or `enforce`. `enforce` applies only to work created after it was turned on.
+- **Presets** `minimal`, `standard` and `full`, versioned (for example `standard@1`), so a preset's meaning never changes under a project that pinned it.
+- **Stage contracts**: each stage states what it reads and what it writes, so a user's own tool can replace a stage.
+- **The team's choice lives in `.loome/config/project.json`, key `delivery.pipeline`.** Only the project may set `enforce`; personal config may only tighten, never loosen. 〔Agent's reading: a person may raise a stage on their own machine up to `suggest`, never lower one the project set.〕 There is no personal exception to "only tighten".
+- **A stage that is off is silent**: no notices, no prompts, no records.
+- **No config means `minimal`.**
+- **A single check may have its own mode**, so a noisy check can run on probation. 〔Agent's reading: a check's mode may only be below its stage's.〕
+- **Feedback issues** (confirms the agent's reading in the section below): the default destination is the GitLab or GitHub project the harness is cloned from, and every issue is a draft a person confirms before it is sent.
+
+### 用户原话
+
+Asked as one question: "Automatic feedback chain (signals → intake → decisions → checks → review → evidence): should it be opt-in per stage? Each stage is off / observe / suggest / enforce (enforce applies only to work created after it's turned on); versioned presets minimal / standard / full (e.g. standard@1); stage contracts so your own tool can replace a stage; the team's choice lives in .loome/config/project.json delivery.pipeline (only the project may set enforce, personal config can only tighten); a stage that is off stays silent; no config = minimal. Also proposed: no personal exception to 'only tighten', and a single check may have its own mode (probation for noisy checks)."
+
+> Yes (Recommended)
+
+Asked: "Feedback issues: I read your earlier answer as 'issues go by default to the GitLab/GitHub project the harness was cloned from, but each issue is a draft a person confirms before it's sent' (the 2026-11-27 rule that data leaves the machine only after a person confirms still applies). Is that right?"
+
+> Yes, confirm first (Recommended)
+
 ## 2026-11-30 (shared engineering core: the user's answers)
 
 The user's answers to Q1–Q5 of the proposal [docs/design/shared-engineering-core.md](../design/shared-engineering-core.md), relayed verbatim to the automatic-chain session by the session that ran the questions. Benchmark side: see [benchmark-and-eval.md](benchmark-and-eval.md).
@@ -29,13 +52,13 @@ Q5: "as you recommended"
 
 ## 2026-11-30 (automatic feedback chain: the user's answers)
 
-The user's answers to the first round of the automatic chain design (signals → intake → decisions → checks → code → review → evidence → regression watch). The research, the flow chart and the mechanism comparison are kept in the workspace's `local/research/auto-feedback-pipeline/` (R1 to R4). The backbone principle itself is not decided yet: the user agrees in general but is unsure about its extensibility.
+The user's answers to the first round of the automatic chain design (signals → intake → decisions → checks → code → review → evidence → regression watch). The research, the flow chart and the mechanism comparison are kept in the workspace's `local/research/auto-feedback-pipeline/` (R1 to R4). The backbone principle itself is not decided yet: the user agrees in general but is unsure about its extensibility. 〔Answered by "automatic feedback chain: opt-in per stage" above.〕
 
 - **The hard check before merge runs locally.** It goes into a business repo's CI only when the user allows it, or when the repo already has one.
 - **The reconcile work needs a trigger, not a new runner.** The trigger is a scheduled job (on the machine, or in a host such as Claude Code) or a person's input (the bot, or the user running an agent and calling it). The agent asks the user which trigger to set up and gives the commands. Once a trigger is set, the work is done by a skill, as the workflow does today.
 - **Hosts: Claude Code, Codex and Antigravity** (enabled on the user's machine).
 - **Transcript collection** (the agent's proposal, to which the user answered "yes"): only the user's own sessions on their own machine, stored as fingerprints, raw text never leaves the machine, off by default on colleagues' machines.
-- **Feedback is reported by default as issues on the GitLab or GitHub project the harness is cloned from**, with the information the user adds in skills. 〔Agent's reading, to be confirmed: this sets the default destination; the 2026-11-27 rule that a draft is confirmed by a person before data leaves the machine still applies.〕
+- **Feedback is reported by default as issues on the GitLab or GitHub project the harness is cloned from**, with the information the user adds in skills. 〔Agent's reading, to be confirmed: this sets the default destination; the 2026-11-27 rule that a draft is confirmed by a person before data leaves the machine still applies.〕 〔Confirmed in "automatic feedback chain: opt-in per stage" above.〕
 
 ### 用户原话
 
