@@ -4,6 +4,8 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 ## 2026-11-30 (user-specific permissions and settings live in the env repo)
 
+Labels: type=product, scope=loome
+
 The agent had shown, after a workspace-init trial with the user's real Claude settings, that 52 of the user's 54 Claude allow rules were held in loome's `core/permissions.json` and `local` profile, and only 2 were written to the env repo (`migrate user` wrote the user's rules "minus what loome's own policy and the `local` profile already cover"). The user replied (verbatim below).
 
 - **All user-specific permissions are stored in the user's own config repo (the env repo), next to the project ("business config") repo and the loome repo.**
@@ -18,6 +20,8 @@ The agent had shown, after a workspace-init trial with the user's real Claude se
 > I want to make sure all user-specific permissions have been stored in a user config repo, and there are businesses config repo and the loome repo right?
 
 ## 2026-11-30 (project file edits without a prompt in the local environment)
+
+Labels: type=product, scope=loome
 
 The A/B run on e80e175 (workspace `local/research/harness-skills-framework/ab-final-20261130-e80e175.md`) tied on interruptions, +0.01 per task. The loome arm got about 0.57 more Edit/Write prompts per trial, because it writes files with the file tools, and the bench runs both arms in permission mode `default`. The skill-system session asked the user whether to keep the criterion "fewer interruptions than the workspace" and add a project edit allow, or accept a tie for v1.
 
@@ -35,6 +39,8 @@ The A/B run on e80e175 (workspace `local/research/harness-skills-framework/ab-fi
 
 ## 2026-11-29 (output names records by the user's number)
 
+Labels: type=technical, scope=loome
+
 The A/B benchmark on 6636128 (workspace eval session, `ab-final-20261129-6636128.md`) failed task success on one regression: the new `--brief` output printed loome's `alias` first, so agents reported `D-ac888b0b` for `D-258` (7 of 15 decision lookups) and `IN-8ee7284f` for `IN-20261128-001` (intake, 0 of 5). The skill-system session asked for the user's number to lead every query output; the details were decided by the agent.
 
 - Every record in `loome data` and `delivery` output leads with `number`, and `full_number` when the stored value is qualified. They come from the first `legacy` value; stored data is unchanged.
@@ -42,6 +48,8 @@ The A/B benchmark on 6636128 (workspace eval session, `ab-final-20261129-6636128
 - Numbering records created in loome is not part of this: they have no user number and are named by alias.
 
 ## 2026-11-29 (fewer prompts on loome's own files, second round)
+
+Labels: type=technical, scope=loome
 
 The A/B benchmark on 35db613 (workspace eval session, `loome-ab/k5-20261129c`) counted 79 prompts on loome's own files in 120 Claude trials. The skill-system session asked for the remaining compound commands to be removed; the details were decided by the agent. These runs predate `loome status` and the router wording of the first round, so part of what they show was already addressed.
 
@@ -54,6 +62,8 @@ The A/B benchmark on 35db613 (workspace eval session, `loome-ab/k5-20261129c`) c
 - **Deferred: `doctor` has the same exposure and is already allowed.** In a clone with a committed `.loome/`, it imports that install's adapter modules, and its retention check runs git with the repo's config. Trigger: now; it needs its own change and a decision on whether `doctor` keeps its allow.
 
 ## 2026-11-29 (fewer prompts on loome's own files)
+
+Labels: type=technical, scope=loome
 
 The A/B benchmark on 967f62e (workspace eval session, `prompt_breakdown.py` over `loome-ab/k5-20261129` and `codex-heldout-20261129`) left the loome arm 0.73 prompts per trial on loome's own files with Claude (88 in 120 trials) and 0.44 with Codex (8 in 18). The skill-system session relayed the request to fix this without broad allow rules; the details were decided by the agent.
 
@@ -70,6 +80,8 @@ The A/B benchmark on 967f62e (workspace eval session, `prompt_breakdown.py` over
 - **Claude has no network posture.** Its sandbox allows network domains one by one, with no single switch. Trigger: Claude Code adding one, or a user needing a network posture on Claude (then map `network` to an allowed-domains list).
 
 ## 2026-11-29 (project rules and prompts on loome's own commands, after the final A/B run)
+
+Labels: type=technical, scope=loome
 
 The final A/B run (workspace `local/research/harness-skills-framework/ab-final-20261129.md`, "Why B fails") found two loome gaps. The skill-system session relayed the user's approval to fix them and re-run; the details below were decided by the agent under the recorded decisions, and the user can overturn them.
 
@@ -96,6 +108,8 @@ The final A/B run (workspace `local/research/harness-skills-framework/ab-final-2
 
 ## 2026-11-28 (project permissions with a user-level install: decided by the agent)
 
+Labels: type=technical, scope=loome
+
 The final A/B run found a gap: a project's `.loome/config/permissions.json` was rendered only by a repo install, so with the default user-level install the project's connector read tools still prompted. The skill-system session asked for this fix; the user can overturn it.
 
 - **`loome restore --repo CLONE` now renders part of the project's permission rules into clone-local files**, as it already did for the project's connectors. Claude gets `.claude/settings.local.json` (the host's own per-machine settings file). Codex gets `.codex/rules/loome.rules`, with ask and deny rules only, because a Codex allow runs outside the sandbox. Each restore regenerates them.
@@ -107,6 +121,8 @@ The final A/B run found a gap: a project's `.loome/config/permissions.json` was 
 - **Teardown:** `uninstall --user` removes the rules again, as it does the connectors, for the clones restore remembers. A clone moved since keeps its record but is not found by that path.
 
 ## 2026-11-28 (permission parity with the workspace: decided by the agent)
+
+Labels: type=technical, scope=loome
 
 The skill-system session asked for this after the A/B screen: arm B prompted 206 times for Bash to arm A's 139. The work was done under the "does the work; asks only for decisions" principle; the user can overturn any of it.
 

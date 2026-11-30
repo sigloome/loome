@@ -4,6 +4,8 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 ## 2026-11-30 (switch to loome now, and build the rest with it)
 
+Labels: type=process, scope=loome
+
 Same reply as "decision labels and the capture loop" below, its second half.
 
 - **Switch to loome now and use it to build the remaining work.** The decision labels and the capture loop (below), and the other open items, are built with loome itself rather than in the old workspace, so using it finds more problems along the way (dogfooding). 〔Agent's reading: the user runs the real `loome init` now; problems found while working in loome go into its records and are fixed there.〕
@@ -13,6 +15,8 @@ Same reply as "decision labels and the capture loop" below, its second half.
 > yes, but can we switch to loome first, and apply that harness to resolve these problem, in which we can find other problems meanwhile
 
 ## 2026-11-30 (decision labels and the capture loop)
+
+Labels: type=process, scope=loome
 
 Answers the survey pending in "decisions for loome are recorded in loome; a loop that collects decisions" below (survey: workspace `local/research/decision-types-and-capture/README.md`, which recommended labelling decisions instead of splitting them, plus a batched capture loop). On the labels the user had asked: "the process means the harness? the skills? if so, I think they can also be divided into the parts of common harness and user-managed, they should be done in different way. you may reject it if it's not reasonable enough", and "also label the related business repos". The agent then proposed the label set and eight answers below; the user's "yes" accepts all of them. Recorded only: not designed further or built here; it is built later, with loome itself ("switch to loome now" above).
 
@@ -44,6 +48,8 @@ On the agent's proposal (the three labels and the eight answers):
 
 ## 2026-11-30 (decisions for loome are recorded in loome; a loop that collects decisions)
 
+Labels: type=process, scope=loome
+
 Said in the same message as "config repos at init" (install-and-scope.md), after the day's answers on permissions, secrets, record sync, drift and other environments; "these" means those answers.
 
 - **These are decisions for loome and are recorded in loome's decision record** (done the same day: the 2026-11-30 sections in permissions-and-prompts.md, config-layers-and-restore.md, data-store.md and install-and-scope.md).
@@ -55,6 +61,8 @@ Said in the same message as "config repos at init" (install-and-scope.md), after
 
 ## 2026-11-28 (loome's own pre-merge check: decided by the agent)
 
+Labels: type=process, scope=loome
+
 This puts the user's direction "loome's own development follows the development workflow, and testing is part of it" (2026-11-28, bench preflight section below) into practice. The main session asked for it. It conflicts with nothing the user said, and the user can overturn it.
 
 - **Rule in `AGENTS.md`.** Main functions that are new or changed come with tests in `dev/tests/`. Before a merge into `main`, the full suite must pass on the branch rebased onto current `main`, and an independent review must clear its must-fix items. The rule links to the ported development-process and review skills and the change-scope rule; it does not repeat them.
@@ -65,6 +73,8 @@ This puts the user's direction "loome's own development follows the development 
 - **No CI for now.** No GitHub Actions. The check is a step of the merge procedure in `AGENTS.md`, not something a machine forces.
 
 ## 2026-11-28 (core principles)
+
+Labels: type=product, scope=loome
 
 - Two principles are the basic idea of loome and take precedence in design conflicts; they are written out in [principles.md](../principles.md):
   1. Runs anywhere, configured once: it runs in the user's environment, in the cloud and as a bot, and its configuration is easy to share and portable.
@@ -81,6 +91,8 @@ This puts the user's direction "loome's own development follows the development 
 
 ## 2026-11-28 (pushing and eval budget)
 
+Labels: type=process, scope=loome
+
 - loome `main` is pushed automatically after each reviewed commit (private repo; pushes go to GitHub and the GitLab mirror). Never force-push.
 - The workspace is not pushed now; workspace pushes still need the user's go-ahead.
 - Evals run on the user's subscription, not a separate API key, so they count against the daily quota.
@@ -92,6 +104,8 @@ On pushing (choices picked): "Auto-push loome main" (and not "Push workspace now
 On the eval budget (choice picked): "Use my subscription".
 
 ## 2026-11-28 (decided by the agent under the "when to ask" rubric)
+
+Labels: type=technical, scope=loome
 
 These matched none of the ask cases (pause, framework-wide, irreversible, conflict with the user's words, database), so the agent decided them per its recommendation. The user can overturn any of them.
 
@@ -112,6 +126,8 @@ Still for the user: storage option B (framework-wide, after the survey), the eva
 
 ## 2026-11-28 (language of docs and skills)
 
+Labels: type=process, scope=loome
+
 - loome docs and skills are written in English by default. Workspace docs stay as they are; the workspace will be replaced by the harness soon, and its docs will be in English then.
 - Existing Chinese docs in loome are not translated in bulk; switch them when they are next edited. 〔Agent's reading, not stated by the user.〕
 
@@ -120,6 +136,8 @@ Still for the user: storage option B (framework-wide, after the survey), the eva
 > In the harness, we shall write docs skills in English by default, but I don't think we should change the docs in the workspace. Currently, we just started in the harness ripple, which means noon and noon we will replace the workspace with the harness, and these docs would be in English at that time
 
 ## 2026-11-27
+
+Labels: type=technical, scope=loome
 
 - Adapters are packaged per tool, with one subdirectory per port inside a package. Formats shared by several tools (such as `.agents/skills` and Claude-style hook JSON) go in `core/formats/`. Code involving two tools belongs to the side that holds the credentials or the policy, and the other side only provides data through a core contract. Adapter packages don't import each other. The generic logic of a port (access control, confirming external writes and so on) goes in core.
 - Source groups: `core/`, `profiles/`, `practices/`, `install/` (formerly called lifecycle), `adapters/`, plus `dev/`, which is not installed; there is no `tools` group.
@@ -134,6 +152,8 @@ Still for the user: storage option B (framework-wide, after the survey), the eva
   - When a platform has an inbox state (such as Linear Triage), an adapter may mirror intake items there; the core model doesn't depend on it.
 
 ## 2026-11-26
+
+Labels: type=technical, scope=loome
 
 - Remotes: both a self-hosted GitLab and GitHub; GitHub first.
 - The delivery core keeps the name `delivery-workflow` for now.
@@ -154,6 +174,8 @@ Still for the user: storage option B (framework-wide, after the survey), the eva
 - When migrating an existing workspace: design first, then simulate the migration, and apply it for real only when that shows no problems.
 
 ## 2026-11-25
+
+Labels: type=product, scope=loome
 
 - The harness is a separate repo, installed by "copying into the target repo and committing" 〔an optional way since 2026-11-27; the default is a user-level install〕. Distribution as a host plugin comes later.
 - It is named loome: dot directory `.loome/`, command line `loome`, environment variable prefix `LOOME_`. `loome` on PyPI is taken, so the package gets another name when it is published; check trademarks before going public.

@@ -4,6 +4,8 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 ## 2026-11-30 (records synced into the env repo and the project repo)
 
+Labels: type=product, scope=loome
+
 The agent had said the record store isn't synced: "deliberately: in your words, 'store information data locally in the first version'. Record sync is on your deferred list". The user replied (verbatim below).
 
 - **The store stays local (no remote database), and its records are synced through git.** Records are split into user data and project data, and each part is synced into a different repo, so a new machine can reproduce the environment. 〔Agent's reading: user data goes into the user's env repo, project data into its project repo, as a deterministic, diff-friendly export merged by the existing `loome data merge` and git merge driver; a new machine's init imports both, and doctor flags records not yet synced.〕
@@ -17,6 +19,8 @@ The agent had said the record store isn't synced: "deliberately: in your words, 
 > without these, we cannot reproduce the env in a new machine
 
 ## 2026-11-28 (first-version data store: decided by the agent)
+
+Labels: type=technical, scope=loome
 
 Decided by the agent after the user's "[No preference]" answers, following the user's own words in "store for the first version: local SQLite". The main session's earlier shared-store proposals (store-issued D-numbers, intake in a shared store, Supabase hosting, building a shared HTTPS service first) were never recorded as decided and are dropped.
 
@@ -60,6 +64,8 @@ On whether merging two branches runs the data merge automatically, or produces a
 
 ## 2026-11-28 (store survey: "no preference" on the four follow-up questions)
 
+Labels: type=technical, scope=loome
+
 The main session relayed the user's answers to the four questions at the end of the store survey (workspace `M3-store-selection.md` §6.4):
 1. approving trials T1 to T3;
 2. hosting test data abroad on Supabase;
@@ -77,6 +83,8 @@ The user gave "[No preference]" to all four.
 (the same answer to each of the four questions)
 
 ## 2026-11-28 (store for the first version: local SQLite)
+
+Labels: type=technical, scope=loome
 
 - **The first version stores project data locally in SQLite.** Optimizing the store, including a shared online one, comes later. 〔Agent's reading: "circle" is dictation for SQLite.〕
 - 〔Agent's reading of the consequences, not the user's words:〕
@@ -98,6 +106,8 @@ The user gave "[No preference]" to all four.
 > There should also be a command line that merges two databases from different sources, which generates a code when merging two branches
 
 ## 2026-11-28 (store selection: constraint answers)
+
+Labels: type=product, scope=loome
 
 The user's answers to the store survey's constraint questions (workspace `local/research/harness-agnostic-core/M3-store-selection.md` §2.3), as relayed by the main session.
 
@@ -129,6 +139,8 @@ Time cap: no answer.
 
 ## 2026-11-28 (store selection: a full database comparison first)
 
+Labels: type=process, scope=loome
+
 - **The database choice gets a thorough comparison before any store is picked.** It shouldn't be limited to the options the user or the agent named: what the user stores today is not necessarily the best fit, so the requirements come from how the data is used, not from the current files. The survey's four open questions (where the store is hosted, IDs, merging requirement and iteration, intake in the shared store) stay open until this comparison is done. 〔Agent's reading: the "central Postgres" recommendation in workspace `M2-shared-store.md` is not accepted yet.〕
 
 ### 用户原话
@@ -136,6 +148,8 @@ Time cap: no answer.
 > I need a thorough comparison of dbs for our project, and they could be different from what I said, because the data I store now is not necessarily the best choice for my situation
 
 ## 2026-11-28 (data model answers: CLI-first, one shared store)
+
+Labels: type=technical, scope=loome
 
 The user's answers to the four questions in the data-model survey (workspace `local/research/harness-agnostic-core/M-project-data-model.md`). The storage type is being surveyed next.
 
@@ -168,6 +182,8 @@ On the per-project data repo plus option B:
 > Actually, I don't think it's the best way because much of the storage is shared among multiple projects. If we can store them together, it would be easier to manage. For example, if we use a database to store them online, they should be mixed together. So, I prefer to keep them together instead of just splitting them into a standalone Git
 
 ## 2026-11-28 (project data model: decisions, iterations, intake, IDs)
+
+Labels: type=technical, scope=loome
 
 〔Partly revised by "2026-11-28 (data model answers: CLI-first, one shared store)": intake stays a separate record that leads to iterations, and the ID scheme waits for the storage type.〕
 
@@ -211,6 +227,8 @@ On decision numbering:
 > Would it be better if we just have some randomly generated numbers, which should suit a distributed environment like Snowflake or uuid?
 
 ## 2026-11-28 (where project data lives)
+
+Labels: type=technical, scope=loome
 
 〔Partly revised by "2026-11-28 (data model answers: CLI-first, one shared store)": data that can't go into a project repo goes into one store shared by all projects.〕
 

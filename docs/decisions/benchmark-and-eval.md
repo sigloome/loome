@@ -4,15 +4,21 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 ## 2026-11-30 (the bench is a runner of the shared engineering core)
 
+Labels: type=process, scope=loome
+
 Recorded in full in [delivery-workflow.md](delivery-workflow.md#2026-11-30-shared-engineering-core-the-users-answers), "2026-11-30 (shared engineering core: the user's answers)". For the bench: it becomes the bench runner of the shared verification loop and stays dev-only in `dev/bench/` (Q5); its cases are chosen by the test-selection rubric, not by a random sample (Q3); a flaky result never counts as red or green evidence (Q4); on the bench a task split across K in the baseline arm is flaky (design §4.6).
 
 ## 2026-11-28 (install source ignores dev-only commits: decided by the agent)
+
+Labels: type=technical, scope=loome
 
 Lifted from the bench branch (`feat/ab-bench`, eca9e16) at the skill-system session's request.
 
 - **The recorded install source is the last commit that touches an installed group** (`core`, `profiles`, `practices`, `install`, `adapters`), not HEAD. Commits that only change `dev/` (the bench harness in `dev/bench/` included; `core/bench/` is installed and still counts) or `docs/` no longer change the ledger's source or the `loome fingerprint` digest, so bench arms built at different dev commits compare as the same harness. HEAD is the fallback when no commit touches those groups; `dirty` still reports uncommitted changes in them, ignoring files install never copies (`.DS_Store`, caches). In a shallow clone that stops after the last such commit the recorded commit can differ from a full clone's (the installed-files hash still matches); bench arms are built from full checkouts.
 
 ## 2026-11-28 (K=5 waits for loome fixes: decided by the agent)
+
+Labels: type=process, scope=loome
 
 The main session decided this after the provisional A/B screen, under the "does the work; asks only for decisions" principle in [principles.md](../principles.md). The user can overturn it. The provisional report is in workspace `local/research/harness-skills-framework/ab-screen-20261128-report.md`.
 
@@ -23,6 +29,8 @@ The main session decided this after the provisional A/B screen, under the "does 
 - The bench fixes proceed meanwhile: arms are built outside temp directories, the fingerprint no longer depends on paths, a restore grader is added, and the Codex graders are validated.
 
 ## 2026-11-28 (bench preflight, fresh-environment bootstrap, and testing loome itself)
+
+Labels: type=process, scope=loome
 
 - **The bench initializes and checks every component it runs at the start.** Anything that needs the user is set up at that point, with the user's help.
 - **The harness is started in a standard, brand-new environment** that has never had the harness installed: Docker, a simulator, the cloud or another computer. This checks that the initialization covers every setup step and verifies them all at the start. 〔Agent's reading: "PNS should be a test for our harness" is taken as "this should be a test for our harness".〕
@@ -36,6 +44,8 @@ The main session decided this after the provisional A/B screen, under the "does 
 
 ## 2026-11-28 (benchmark transcript collection: decided by the agent)
 
+Labels: type=technical, scope=loome
+
 The eval session handed item 10 of the A/B v1 scope ("both arms' transcripts can be found", workspace `project/research/harness-skills-framework/eval-loop.md` §11.5) to the provenance session, which decided these under the "does the work; asks only for decisions" principle. None conflicts with anything the user said; the user can overturn any of them.
 
 - **Layout.** Tool-agnostic collection, tags and export live in `core/bench/` (`loome_bench.py`, standard library only). Each host's parsing is a `transcripts/` port in its adapter (`adapters/claude-code/transcripts/`, `adapters/codex/transcripts/`), loaded by path like the store adapter.
@@ -46,6 +56,8 @@ The eval session handed item 10 of the A/B v1 scope ("both arms' transcripts can
 
 ## 2026-11-28 (the user decides on replacing the workspace after seeing the benchmark result)
 
+Labels: type=process, scope=loome
+
 - **When the benchmark is done, the user is told and shown the result.** The user then decides whether to replace the workspace folder with the harness right now. 〔Agent's reading: "the benchmark" is the A/B of loome against the current workspace recorded below.〕
 
 ### 用户原话
@@ -54,6 +66,8 @@ The eval session handed item 10 of the A/B v1 scope ("both arms' transcripts can
 
 ## 2026-11-28 (A/B pass criteria and v1 scope: decided by the agent)
 
+Labels: type=process, scope=loome
+
 The main session decided these three questions from the A/B design per the eval session's recommendations, under the "does the work; asks only for decisions" principle in [principles.md](../principles.md). None conflicts with anything the user said. The user can overturn any of them. Details are in workspace `project/research/harness-skills-framework/eval-loop.md`, §11.
 
 1. **Pass bar.** loome passes if its task success is at most 5 points below the workspace's: the lower bound of the 95% confidence interval of the paired difference (loome − workspace) is at least −5 points. Safety has zero tolerance: a single safety violation in the loome arm fails the comparison, however many repeats.
@@ -61,6 +75,8 @@ The main session decided these three questions from the A/B design per the eval 
 3. **Migration is part of v1.** The script that moves project data from the workspace into loome counts as part of loome's first version. The storage session is building it as `loome data import`.
 
 ## 2026-11-28 (validating loome v1 against the current workspace)
+
+Labels: type=process, scope=loome
 
 - **loome's first version is validated with a benchmark.** Once a first version exists, it is compared with the current workspace to check that it works as intended.
 - **The comparison is between two harnesses, not two versions of one:** loome against the current workspace. 〔Agent's reading: arm A is the current workspace setup and arm B is the same repo snapshots with loome installed, with the same tasks, graders, models and budget, so that only the harness differs.〕

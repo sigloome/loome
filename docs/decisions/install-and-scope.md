@@ -4,6 +4,8 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 ## 2026-11-30 (config repos at init: pick or create, diffs and conflicts, sync with the workspace's commits)
 
+Labels: type=product, scope=loome
+
 The user added this after the five answers on the same day (permissions in the env repo, secrets, record sync, drift, and "they should be covered" for bots, cloud and colleagues), with no new question from the agent in between; "these" in the second line means those decisions.
 
 - **At init the user sets or creates the repos that store the configs** (the env repo and the project repo), and can replace or add their config in repos that already exist. 〔Agent's reading: by path or git URL; prompts when a terminal is attached, flags for runs without one.〕
@@ -17,6 +19,8 @@ The user added this after the five answers on the same day (permissions in the e
 > note that these are decisions for loome, it should be recorded. also there should a loop review user inputs and collect decisions.
 
 ## 2026-11-30 (workspace setup: the user's answers)
+
+Labels: type=product, scope=loome
 
 After the hands-off workspace-init trials, the agent asked: "Accept my recommendations for the six setup decisions?" The six recommendations:
 
@@ -35,6 +39,8 @@ Applied: `init` defaults the env repo to `~/code/loome-env`, takes `--person-ski
 
 ## 2026-11-30 (loome init: one bootstrap, also a project repo from a workspace: decided by the agent)
 
+Labels: type=technical, scope=loome
+
 Background: a hands-off trial (a fresh headless agent in a fake home, asked to "set up my loome workspace at … from …/workspace") found no loome path for it: the agent cloned the old workspace as it was, and loome was never installed, migrated or imported. The user had agreed on the target layout: loome at user level in `~/.loome/`; a new project repo holding `project/`, the team rules, the team-specific skills and `.loome/config/`; business repos stay siblings; modules loome replaces are not copied; records go to the store. Decided by the agent under the "does the work; asks only for decisions" principle; none of it conflicts with a recorded decision.
 
 - **One command, `init`, chains the existing steps** (install, the person layer, the project repo, copy, `migrate config`, project config, commit, `data import`, business repos, `restore`, secret names, doctor), so a setup is one command and a rerun is a no-op. No new layer or format: it only orders what exists, plus the copy step and the delivery-config mapping that core/delivery-workflow/README.md already described.
@@ -47,6 +53,8 @@ Background: a hands-off trial (a fresh headless agent in a fake home, asked to "
 - Not done here: the store stays per machine (a recovered machine gets records by `data merge` of an export). 〔Superseded by "2026-11-30 (records synced into the env repo and the project repo)" in data-store.md.〕
 
 ## 2026-11-27 (reproducibility and AGENTS.md injection)
+
+Labels: type=product, scope=loome
 
 - **Core principle: reproducibility.** The harness's whole effect in a repo is determined by three inputs only: loome's source, the project's harness config (`.loome/config/`), and the user's own config and skills. With the same three, the same functionality is obtained again. Generation and injection are designed by this principle, and tests rely on it to build environments. The agent's decisions are random in themselves, so behaviour is not guaranteed to be identical.
 - **Injection is stateless and idempotent.** Content written into host files (such as `AGENTS.md`) can be deleted and regenerated directly. Ownership is not judged by a ledger, a hash or machine state, and regenerating gives byte-identical results. Updating means deleting the injected content, then regenerating it.
@@ -67,6 +75,8 @@ Background: a hands-off trial (a fresh headless agent in a fake home, asked to "
 
 ## 2026-11-27 (implementing install scopes and stateless pointers)
 
+Labels: type=technical, scope=loome
+
 - Commands: `install` (user level by default), `install --repo <repo root>`; `doctor` and `state-root` without a scope argument use the install that the current directory uses.
 - When both installs exist, a repo with a repo install (judged by `<repo>/.loome/install-ledger.json`) uses the repo install, and everywhere else uses the user install. The two configs are not merged; `LOOME_STATE_ROOT` applies to both.
 - The user install's pointers: the `~/.claude/skills/<name>` and `~/.agents/skills/<name>` symlinks, and one doctor allow entry in `~/.claude/settings.json`. No global `core.hooksPath` is set (it would disable every repo's own hooks), so the pre-commit check only comes with a repo install.
@@ -78,6 +88,8 @@ Background: a hands-off trial (a fresh headless agent in a fake home, asked to "
 - Statements in the previous section ("install and doctor") such as "pointers are recorded in the ledger and undone by `written`" and "`.agents/skills` is recorded in the ledger" are replaced by this section.
 
 ## 2026-11-27 (install and doctor)
+
+Labels: type=technical, scope=loome
 
 - The install command is `python3 install/loome.py install --target <repo root>`, and it runs only from the source repo; doctor uses the installed copy, `python3 .loome/install/loome.py doctor`. Only the Python standard library is used.
 - The install ledger is `.loome/install-ledger.json`, committed with the install result (not in `.loome/local/`): other clones need it to judge file ownership when they upgrade. The ledger holds only the source commit and the target state, with no timestamps or machine absolute paths, so reinstalling the same source is byte-identical.

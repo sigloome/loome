@@ -49,6 +49,8 @@ Q1, Q2 and Q4, after the agent explained them (Q1: what probation is and its thr
 
 ## 2026-11-30 (automatic feedback chain: opt-in per stage)
 
+Labels: type=product, scope=loome
+
 Answers the doubt left open in "automatic feedback chain: the user's answers" below ("generally agree, but I'm hesitate on its extensibility"). 〔Agent's reading of that doubt: other users must be able to take part of the chain, or none of it, without being forced into the whole flow.〕 Research: the workspace's `local/research/auto-feedback-pipeline/R5-opt-in-adoption.md`. Design: [docs/design/automatic-feedback-chain.md](../design/automatic-feedback-chain.md).
 
 - **The chain is opt-in per stage.** Each stage has a mode: `off`, `observe`, `suggest` or `enforce`. `enforce` applies only to work created after it was turned on.
@@ -71,6 +73,8 @@ Asked: "Feedback issues: I read your earlier answer as 'issues go by default to 
 > Yes, confirm first (Recommended)
 
 ## 2026-11-30 (shared engineering core: the user's answers)
+
+Labels: type=process, scope=loome
 
 The user's answers to Q1–Q5 of the proposal [docs/design/shared-engineering-core.md](../design/shared-engineering-core.md), relayed verbatim to the automatic-chain session by the session that ran the questions. Benchmark side: see [benchmark-and-eval.md](benchmark-and-eval.md).
 
@@ -96,6 +100,8 @@ Q4: "as you recommended"
 Q5: "as you recommended"
 
 ## 2026-11-30 (automatic feedback chain: the user's answers)
+
+Labels: type=product, scope=loome
 
 The user's answers to the first round of the automatic chain design (signals → intake → decisions → checks → code → review → evidence → regression watch). The research, the flow chart and the mechanism comparison are kept in the workspace's `local/research/auto-feedback-pipeline/` (R1 to R4). The backbone principle itself is not decided yet: the user agrees in general but is unsure about its extensibility. 〔Answered by "automatic feedback chain: opt-in per stage" above.〕
 
@@ -129,6 +135,8 @@ On the layered backbone principle:
 
 ## 2026-11-28 (decision lookup over-reports: decided by the agent)
 
+Labels: type=technical, scope=loome
+
 The main session relayed the A/B screen's finding 2 (decision lookup over-reports, `decision-lookup-02`; workspace `local/research/harness-skills-framework/ab-screen-20261128-report.md`). The agent decided the fix; the user can overturn it.
 
 - **Cause.** In every arm B trial the agent grepped the Markdown archive, like arm A, and never used the store. Arm B's always-on rules said nothing about decision lookups, and the guidance in `iteration-record.md` was never reached. The extra decisions it reported were on the same topic, not replaced ones: background (a share counted as a parent's), neighbouring rules (transfer to purchase) and App scope. The import and the scope matching were not involved.
@@ -140,6 +148,8 @@ The main session relayed the A/B screen's finding 2 (decision lookup over-report
 - **Not fixed.** A later decision that overrides an earlier one without naming it can't be linked by the importer. For example, D-370 sets aside "分享老师优先" (D-51, D-300). The agent has to read the reviser's text.
 
 ## 2026-11-28 (tests as the definition of done: decided by the agent)
+
+Labels: type=technical, scope=loome
 
 These follow the user's request and answers in the two sections below. None of them matched an ask case, so the agent decided them; the user can overturn any of them. The survey is in the workspace's `local/research/harness-agnostic-core/T-tests-definition-of-done.md`.
 
@@ -161,6 +171,8 @@ These follow the user's request and answers in the two sections below. None of t
 - **Task platform.** No test-case writes are added. A project may later mirror acceptance-level cases and one result per release, after the user confirms each write.
 
 ## 2026-11-28 (tests as the definition of done: the user's answers)
+
+Labels: type=process, scope=loome
 
 The four framework-wide questions of the tests-as-done design, each asked with a recommendation.
 
@@ -185,6 +197,8 @@ On where test-run records live: "New store kind (Recommended)".
 
 ## 2026-11-28 (tests as the definition of done for project work)
 
+Labels: type=process, scope=loome
+
 The user's direction. The design decisions follow in their own sections.
 
 - **Tests are created and stored with the work.** Building a feature or fixing a bug creates or updates the project's tests (unit, E2E and so on), so they can check that every functionality has been met.
@@ -200,6 +214,8 @@ The user's direction. The design decisions follow in their own sections.
 > Moreover, we should organize the cases, so that we can run the part of the feature test only instead of run the four tests all the time, because the test, the tests may be a lot, maybe too many to run in each term.Yeah, that's very important, and a survey about how to write this in workflow and write it in a rubric way.
 
 ## 2026-11-28 (delivery workflow port: decided by the agent)
+
+Labels: type=technical, scope=loome
 
 Minimum-v1 item #1 for the A/B benchmark (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5): the workspace's `modules/delivery-workflow/` (skills `triaging-intake`, `development-workflow`, `requirements-management`, its docs and the intake tool) ported into loome. None of these matched an ask case (pause, framework-wide, irreversible, conflict with the user's words, database), so the agent decided them by the recorded decisions. The user can overturn any of them.
 
@@ -230,6 +246,8 @@ Minimum-v1 item #1 for the A/B benchmark (workspace `project/research/harness-sk
 
 ## 2026-11-28 (bug workflow decisions)
 
+Labels: type=process, scope=loome
+
 The user accepted the four recommendations of the bug-workflow survey (workspace `local/research/harness-agnostic-core/W2-bug-feature-workflow.md`). This settles the open question in "bug fixing as a workflow: report, reproduce, fix" below.
 
 1. **Bugs and features share one workflow.** Bugs use the same 7 work-item states and add evidence gates:
@@ -246,6 +264,8 @@ The user accepted the four recommendations of the bug-workflow survey (workspace
 > Go as what you recommended
 
 ## 2026-11-28 (bug fixing as a workflow: report, reproduce, fix)
+
+Labels: type=process, scope=loome
 
 The user's direction; to be surveyed, nothing decided yet.
 

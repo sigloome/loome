@@ -4,6 +4,8 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 ## 2026-11-29 (docs pass after the conformance review)
 
+Labels: type=process, scope=loome
+
 The conformance review (workspace `local/research/loome-conformance/part-c-rules-process.md`) listed doc and record gaps. The skill-system session relayed the request to fix them as one change; the details were decided by the agent.
 
 - **English docs.** The Chinese docs are translated: `README.md`, `AGENTS.md`, `install/README.md`, the adapter, format, profile, practice and dev READMEs, and the Chinese parts of the decision record. Kept in Chinese: every 用户原话 block and quoted user phrase, and literal strings that code prints or matches.
@@ -17,6 +19,8 @@ The conformance review (workspace `local/research/loome-conformance/part-c-rules
 - `docs/principles.md` points to `core/rules/asking-the-user.md` for when to ask. The stale `research/config-layers` note is marked done, its text kept.
 
 ## 2026-11-29 (conformance fixes: install, config and retention match the recorded decisions)
+
+Labels: type=technical, scope=loome
 
 The user asked to "review the result with respect to the things we talked about these days, and do a review and test to keep it identical to what I said" (relayed by the skill-system session). A read-only review of main 967f62e (workspace `local/research/loome-conformance/part-a-install-config.md`) found these gaps; each fix follows a decision already recorded, cited below, and the details were decided by the agent. Not fixed here, by the relayed scope: sibling-repo rules (`repos sync`), project externals, capturing direct host edits, choosing a project on restore, a clean-container run, env export, and the two questions waiting on the user (rows 32 and 35).
 
@@ -34,6 +38,8 @@ The user asked to "review the result with respect to the things we talked about 
 - **README.md** no longer says side effects all stay in the target repo's `.loome/` (the default is the user install), names the repo install's `.claude/settings.json` correctly, and drops the AGENTS.md strip filter from 待定 (it is implemented).
 
 ## 2026-11-29 (conformance fixes: data store, review, bugs, tests)
+
+Labels: type=technical, scope=loome
 
 A read-only review of loome `967f62e` against the user's recorded words found gaps (workspace `local/research/loome-conformance/part-b-data-delivery-tests.md`). The user asked that loome be kept to what they said; the fixes below follow their earlier words, quoted under each item, and the details were decided by the agent.
 

@@ -25,6 +25,8 @@ On whether a project's `parallelism` setting may override/restrict the user's (a
 
 ## 2026-11-30 (repos sync follow-ups: the user's answers)
 
+Labels: type=product, scope=loome
+
 The agent asked: "Accept my recommendations for the five open repos-sync points?" The five recommendations:
 
 1. Shorten the migrated team rules (`rules.md`) and write them in English so they fit both caps (Claude 10,000 characters, Codex about 2,500 tokens) together with loome's always-on rules, so the full text reaches project and business repo sessions instead of a pointer. Keep every rule: condense, don't drop; list what can't fit. An independent agent checks the result against the original rule by rule. init must reproduce it without editing the old workspace (a condensed source that migrate leaves alone, or init offering it).
@@ -46,6 +48,8 @@ Applied:
 
 ## 2026-11-30 (project rules in business repo sessions: decided by the agent)
 
+Labels: type=technical, scope=loome
+
 The user decided that the team (project) rules also reach sessions started in the business repos, through `loome repos sync` ("workspace setup: the user's answers", install-and-scope.md). How was left to the agent; decided under "does the work; asks only for decisions". This is the reverse direction of "loading sibling repos' rules" (2026-11-27, a session in the workspace touching a business repo), which stays as designed and unbuilt.
 
 Options surveyed (constraints: no edits to the business repos' tracked files or `AGENTS.md`, both Claude Code and Codex, within the hook size caps):
@@ -64,6 +68,8 @@ Options surveyed (constraints: no edits to the business repos' tracked files or 
 
 ## 2026-11-28 (always-on rules through a session-start hook: decided by the agent)
 
+Labels: type=technical, scope=loome
+
 The main session decided this. The reason: the A/B stage-0 check found that rules were not reaching arm B. loome's rules live in `core/router.md` and `core/rules/`, but the `AGENTS.md` block is off by default. So the loome-arm agent could not quote the "use trash" deletion rule, which the workspace arm could. The decision follows the recorded ones: `AGENTS.md` is left alone by default, and hooks are stateless pointers. It conflicts with nothing the user said, and the user can overturn it.
 
 - **A `session-rules` hook delivers the always-on rules on loome's common `session_start` event, for every session.**
@@ -78,6 +84,8 @@ The main session decided this. The reason: the A/B stage-0 check found that rule
 
 ## 2026-11-28 (built-in hooks: decided by the agent)
 
+Labels: type=technical, scope=loome
+
 Porting the workspace's three hooks (A/B v1 scope item 8). None of these matched an ask case in [principles.md](../principles.md); the user can overturn any of them. Code and details: [core/hooks/README.md](../../core/hooks/README.md).
 
 - **The hooks live in `core/hooks/`, declared once with an `id`.** Hosts register all of them unless their `hook-host` lists the id in `skip_hooks`. Codex skips `rm-guard` and `doc-size` and registers only `commit-gate`, trusted at install, following "Codex's only hard enforcement is the pre-commit check" above; Claude Code registers all three. 〔Since "always-on rules through a session-start hook" above, both hosts also register `session-rules`.〕
@@ -88,6 +96,8 @@ Porting the workspace's three hooks (A/B v1 scope item 8). None of these matched
 - **A missing script is inert.** Host commands are `f=…; [ -f "$f" ] || exit 0; exec python3 "$f"`, as "a pointer whose target is gone exits 0" requires.
 
 ## 2026-11-28 (porting the workspace rules and core skills: decided by the agent)
+
+Labels: type=technical, scope=loome
 
 Minimum-v1 items 2–4 of the A/B design (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5). The port session decided these under the "does the work; asks only for decisions" principle. They follow the recorded decisions on skill types, the `AGENTS.md` block and English docs, and none conflicts with anything the user said. The user can overturn any of them.
 
@@ -110,6 +120,8 @@ Minimum-v1 items 2–4 of the A/B design (workspace `project/research/harness-sk
 
 ## 2026-11-28 (skill placement: weekly report, Figma, DingTalk, humanizer)
 
+Labels: type=technical, scope=loome
+
 Background: workspace `local/research/harness-agnostic-core/C-config-layers.md` §4.5.
 
 - `drafting-weekly-report` is a **user** skill. Its source is the personal env repo; the weekly pages it writes stay in the project's iteration `weekly/` folder. 〔Agent's reading: where the output pages go was not discussed.〕
@@ -130,6 +142,8 @@ Background: workspace `local/research/harness-agnostic-core/C-config-layers.md` 
 > But what I want is to apply it to DingTalk, which will let the bot improve its speech before sending messages. So, what's your suggestion?
 
 ## 2026-11-27 (loading sibling repos' rules)
+
+Labels: type=technical, scope=loome
 
 - Sibling repos' rules (AGENTS.md, CLAUDE.md) are delivered by a PreToolUse hook that `loome repos sync` generates from the repo registry: the first time a tool touches a registered repo, that repo's rules file is injected as additionalContext. Files are chosen the way the host does it (CLAUDE.md with its imports expanded when it exists, otherwise AGENTS.md); each is injected once per session, reset after compaction; when a file is too large, only its path and a summary are injected, and the agent is told to read the whole file. additionalDirectories only handles file access. Basis: tested on Claude Code 2.1.332, `--add-dir`, external `@` imports, symlinks and nested AGENTS.md all fail to deliver the rules; hard links break silently on checkout or atomic save, so they are not used. Survey in the workspace's `local/research/agents-md-loading/`.
 - The hook script, rule table, dedup state and injection log live under the `.loome/` of the install in use, and host config holds only a pointer. The pointer is recognised by its `…/.loome/…` command path; uninstall removes only that entry, and doctor can repair it. When the pointer's target is gone, the hook exits 0 with no output. Each install handles only the repos in its own registry.

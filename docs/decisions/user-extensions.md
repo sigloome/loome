@@ -4,6 +4,8 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 ## 2026-11-28 (user extensions: trust and project control)
 
+Labels: type=product, scope=loome
+
 Background: gap check and survey in workspace `local/research/user-extensions/` (gap check tested in a fake HOME; survey of Claude Code and Codex plugins, VS Code, Spec Kit, chezmoi, home-manager, npm-style manifests).
 
 - **A user's own hooks are trusted by default.** They come from that user's own config, so loome treats them like its own hooks, Codex trust records included. No per-machine confirmation and no hash tracking for now. 〔Agent's reading: which environments load the person layer at all is unchanged. The bot profile already leaves out person connectors, and whether the bot loads user add-ons is still the separate open question from 2026-11-27, so `bot` keeps person extensions off.〕〔Superseded 2026-11-29: the question was already settled in "the bot is a channel, a workflow and an environment" (用户原话 "Accept all three"): the owner's personal skills load in runs the owner triggers. `bot` now sets `extensions.person` to `"owner"`; see "2026-11-29 (conformance fixes …)".〕
@@ -18,6 +20,8 @@ On hook trust (offered "trust own, per env" or "confirm once per machine"):
 On project control (choice picked): "Deny list, partly enforced (Recommended)".
 
 ## 2026-11-28 (user extensions: decided by the agent)
+
+Labels: type=technical, scope=loome
 
 None of these matched an ask case, so the agent decided them following the survey and the recorded decisions. The user can overturn any of them.
 
@@ -34,6 +38,8 @@ None of these matched an ask case, so the agent decided them following the surve
 - **Personal add-ons never reach colleagues:** they live only in the person's own env repo and the user-level host files. Nothing is written into a project repo.
 
 ## 2026-11-28 (user extensions: any user can plug in their own add-ons)
+
+Labels: type=product, scope=loome
 
 - **loome is extensible by every user, not only the owner.** Anyone can add their own skills and similar add-ons; those are stored in that user's own config, managed by loome and portable like the owner's.
 - **The work follows the development workflow:** check what works today, survey how comparable systems do it, decide what to support in detail, implement, test and record. Run it in its own session.

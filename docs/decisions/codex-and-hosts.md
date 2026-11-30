@@ -26,6 +26,8 @@ Based on Antigravity App `2.36.0`, `agy` CLI `1.5.20` tests (with a fake `HOME`)
 
 ## 2026-11-29 (Codex: the local profile is the default)
 
+Labels: type=product, scope=loome
+
 - **On the owner's machine the `local` Codex profile applies without `-p local`.** This settles the question recorded under "fewer prompts on loome's own files" below: Codex record writes failed inside the sandbox and then asked for escalation.
 - **Codex 0.163 has no default-profile setting.** A top-level `profile = "local"` makes Codex refuse to start ("legacy `profile = …` config is no longer supported; use `--profile local` with `local.config.toml` instead", checked with `codex debug prompt-input` in a fake CODEX_HOME), and `-p` is the only selector. So while `local` is the restored environment, restore writes the local profile's values into the base `$CODEX_HOME/config.toml` as well as into `local.config.toml`: `approval_policy`, `sandbox_mode`, `sandbox_workspace_write.network_access`, and the sandbox writable root for loome's store, `<state root>/data`.
   - **Recognising the values:** each value is a single TOML key, recognised through the install's posture record. A value the user already has with the same setting stays theirs. A different one is a conflict, never overwritten.
@@ -42,6 +44,8 @@ Based on Antigravity App `2.36.0`, `agy` CLI `1.5.20` tests (with a fake `HOME`)
 
 ## 2026-11-28 (Codex hook trust, bot manifest pin, branch merging)
 
+Labels: type=product, scope=loome
+
 - loome marks its own Codex hooks as trusted at install time, so cloud and other unattended environments don't stall on a hook-review prompt.
 - The bot manifest is pinned at deploy time (deploy is the bot's review step).
 - Finished, verified branches are merged automatically. When the repository's real main branch is controlled by others, work integrates into a personal main branch by default. 〔Agent's reading: personal main = the `<user>/master` style branch from the provenance proposal; to be written into the development workflow.〕
@@ -57,6 +61,8 @@ On pinning the bot manifest at deploy:
 > Yes
 
 ## 2026-11-27 (Codex adapter)
+
+Labels: type=technical, scope=loome
 
 Based on codex-cli 0.163.0 tests and Codex's docs and source; the comparison is in `adapters/codex/capability-map.md`. Agent-decided under the "when to ask" rubric unless noted.
 

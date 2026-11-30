@@ -4,6 +4,8 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 ## 2026-11-28 (the bot is a channel, a workflow and an environment)
 
+Labels: type=product, scope=loome
+
 Background: workspace `local/research/harness-agnostic-core/B2-bot-as-channel.md`.
 
 - **A bot is three things combined, not a delivery specialization.**
@@ -38,6 +40,8 @@ The replies that led to the proposal are quoted in full in B2-bot-as-channel.md 
 > I don't know what we should design for it. But I believe that the bot is just an interface that connects to the agent, and the agent should be able to work as when we use agents directly. But it's just communicating with bots, so I think there is something wrong.
 
 ## 2026-11-27 (feedback loop and the bot)
+
+Labels: type=product, scope=loome
 
 - Feedback is collected automatically (tool errors, useless permission requests, errors of the bot and other components): a kind of problem enters intake only after it accumulates past a threshold, with no separate entity. Problems with loome itself also stay in local records. Before any data leaves the machine, a draft is generated and confirmed by a person. Design in the workspace's `local/research/harness-agnostic-core/F-feedback-loop.md`.
 - The bot is also a loome environment, with its own bot environment manifest; the bot's skills and MCP are managed by loome. Whether the manifest is pinned at deploy is to be confirmed. Discussion in the workspace's `local/research/harness-agnostic-core/B-bot-skill-trust.md`.

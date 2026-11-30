@@ -4,6 +4,8 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 ## 2026-11-30 (config sync: decided by the agent)
 
+Labels: type=technical, scope=loome
+
 How the user's six 2026-11-30 decisions were built: three below in this file, plus "records synced …" in data-store.md, "user-specific permissions …" in permissions-and-prompts.md and "config repos at init …" in install-and-scope.md. Decided by the agent under "does the work; asks only for decisions"; the user can overturn any of it. Practice it follows: chezmoi and yadm keep dotfiles in a git repo and merge a target that changed on both sides three-way (chezmoi keeps the last applied state for that); git merge drivers merge structured files by content; `pass` keeps secrets out of the synced files and 1Password (`op read op://…`) and the macOS Keychain (`security find-generic-password -w`) hand a value to a command at run time.
 
 - **User data and project data.** Project data: records of the shared kinds (decision, iteration, task, release, research, testrun) that name a project (`project` or `projects`); each goes to that project's repo. User data: the private kinds (intake, note), which were already kept off exports, and shared records that name no project; they go to the env repo, which is private. Link events go with their source record. A record whose project has no repo on this machine stays in the store until one is restored.
@@ -22,6 +24,8 @@ How the user's six 2026-11-30 decisions were built: three below in this file, pl
 
 ## 2026-11-30 (bots, cloud runs and colleagues restore from the same repos)
 
+Labels: type=product, scope=loome
+
 The agent had said: "Bots, cloud runs and colleagues aren't covered by this flow yet." The user replied (verbatim below).
 
 - **The `bot`, `cloud` and `colleague` environments are set up by the same flow as the owner's machine,** from the same repos (loome, the project repo, an env repo), each with its own environment profile, which may only tighten. 〔Agent's reading: at least a cloud setup script entry, the bot's worktree preparation, and a colleague who clones the project repo with their own env repo. Parts that depend on where something is deployed (the bot's host) are listed for the user, not guessed.〕
@@ -31,6 +35,8 @@ The agent had said: "Bots, cloud runs and colleagues aren't covered by this flow
 > they should be covered
 
 ## 2026-11-30 (host settings drift: captured automatically and by hand)
+
+Labels: type=product, scope=loome
 
 The agent had said: "Settings changes don't flow back: if you add a permission directly in ~/.claude/settings.json, nothing puts it into the env repo until you re-run migrate user. Nothing warns you that the two have drifted apart." The user replied (verbatim below).
 
@@ -42,6 +48,8 @@ The agent had said: "Settings changes don't flow back: if you add a permission d
 
 ## 2026-11-30 (secret values: interactive and non-interactive, checked by doctor)
 
+Labels: type=product, scope=loome
+
 The agent had said: "init writes the secret names, and you fill in the values on each machine". The user replied (verbatim below).
 
 - **Filling in secret values has an interactive and a non-interactive way, and doctor detects missing ones.** 〔Agent's reading: interactive is a hidden prompt per name; non-interactive reads an environment variable, stdin, or a password-manager command the user configures. doctor names missing or empty secrets, never values. The agent never types, prints or copies a value.〕 This refines "Downloads are opt-in … the user only types values" in "loome init: one bootstrap" (install-and-scope.md): the names are still added for the user, and now there is a command to set each value.
@@ -51,6 +59,8 @@ The agent had said: "init writes the secret names, and you fill in the values on
 > I think there should be interactive and non-interactive way to let user do these, and doctor command will detect it
 
 ## 2026-11-28 (config migration: decided by the agent)
+
+Labels: type=technical, scope=loome
 
 The skill-system session asked for the config half of the workspace→loome migration (v1; the data half is `loome data import`). The A/B arm B builder runs this command, so its project config comes from loome's migration rather than hand-written files. The user can overturn any of it.
 
@@ -62,6 +72,8 @@ The skill-system session asked for the config half of the workspace→loome migr
 - **Not done:** migrate doesn't edit host files. It tells the user to remove the migrated servers before installing, because loome renders them and treats existing entries as conflicts.
 
 ## 2026-11-28 (restore, Claude MCP rendering and fingerprint)
+
+Labels: type=technical, scope=loome
 
 Agent-decided under the "when to ask" rubric, for items 5, 6 and 8 of the benchmark's minimum loome v1 (workspace `project/research/harness-skills-framework/eval-loop.md` §11.5). They follow "2026-11-28 (config layers and secrets in practice)" and the retention decisions; commands and file layouts are in `install/README.md`.
 
@@ -78,6 +90,8 @@ Agent-decided under the "when to ask" rubric, for items 5, 6 and 8 of the benchm
 - **After review:** restore trusts a clone only when it rendered connectors there (trust also lets the host run the clone's own committed settings); a host file git tracks is a conflict, not overwritten; restored clones are recorded so a user uninstall removes their connectors and retention filter first (the filter is `required` and would otherwise break `git add`); the per-clone host files retention ignores come from the adapters' `mcp-host` declarations, not a list in `install/`.
 
 ## 2026-11-28 (retention modes: declaration and enforcement)
+
+Labels: type=product, scope=loome
 
 Background: workspace `local/research/harness-agnostic-core/C-config-layers.md` §4.6 (tested with git in temp repos, including a linked worktree).
 
@@ -116,6 +130,8 @@ Asked whether loome should stop taking over `core.hooksPath` when a repo already
 
 ## 2026-11-28 (per-side-effect retention in repos)
 
+Labels: type=product, scope=loome
+
 - Each side effect loome produces in a repo gets a configurable retention mode: kept and committed in the repo; created while working but removed before committing; or ignored through git ignore rules. Design to be folded into the config-layers work.
 - 〔Agent's reading: for repos the user doesn't control, "ignored" should use the clone-local `.git/info/exclude` rather than editing the repo's `.gitignore`.〕
 
@@ -124,6 +140,8 @@ Asked whether loome should stop taking over `core.hooksPath` when a repo already
 > Also, we should be able to set which side effects we can keep in the repo, and which ones we just create when we are working, but remove when committing them, or just set the side effects in gitignore
 
 ## 2026-11-28 (decisions after the env comparison)
+
+Labels: type=product, scope=loome
 
 Based on comparing the env export prototype with the workspace's actual environment (workspace `local/research/harness-agnostic-core/E-env-export-compare.md`).
 
@@ -164,6 +182,8 @@ Based on comparing the env export prototype with the workspace's actual environm
 
 ## 2026-11-28 (config layers and secrets in practice)
 
+Labels: type=technical, scope=loome
+
 Based on the survey in workspace `local/research/harness-agnostic-core/C-config-layers.md`; the prototype is on branch `research/config-layers`.
 
 - **Ownership has five layers: loome, organization, project, person, machine.** The organization layer only has a reserved place for now; it is created when two projects share something. Two kinds of projection are not ownership:
@@ -189,6 +209,8 @@ Based on the survey in workspace `local/research/harness-agnostic-core/C-config-
 > 按建议，四项都同意
 
 ## 2026-11-28 (portable environments and config layers)
+
+Labels: type=product, scope=loome
 
 - **All configuration is portable and stored apart by ownership.** At least project and person: skills, docs, permissions, feature switches and so on that only matter to one project go with the project and are cloned into the environments that use it; personal ones (such as the weekly-report skill) belong to the person and are managed by the harness as personal side effects. They are stored apart and combined as needed in a new environment. Whether there is a better classification is to be surveyed.
 - **Target environments:** the local workspace, cloud environments, the bot (with its sandbox), and colleagues' computers. The bot and its sandbox are just one environment, with their own permissions, connectors and so on.
