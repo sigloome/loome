@@ -150,7 +150,11 @@ def _decisions(root, d, code, it_key, project, repos, issues):
                 continue
             ref, date, question, words, status = cells
             dnum = _norm_d(ref)
-            base_key = key = f"decision:{code}/{dnum}"
+            base_key = f"decision:{code}/{dnum}"
+            # The key this row gets if it is kept: the second and later rows sharing a number
+            # take an order-based suffix (see below), so issues name the record the row becomes.
+            k = seen.get(base_key, 0) + 1
+            key = base_key if k == 1 else f"{base_key}#{k}"
             title = question
             if question.startswith("同上"):
                 rest = question[2:].lstrip("：:，, ").strip()
@@ -163,17 +167,17 @@ def _decisions(root, d, code, it_key, project, repos, issues):
                     issues.append({"source": f"{rel}:{n}", "key": key, "reason": "同上 with no text; "
                                    "title copied from the previous row", "text": question[:80]})
             if not title:
-                issues.append({"source": f"{rel}:{n}", "key": key, "reason": "empty question; skipped"})
+                # A skipped row makes no record, so the issue names the number rather than a key.
+                issues.append({"source": f"{rel}:{n}", "reason": f"{dnum}: empty question; skipped"})
                 continue
             previous_title = title
-            seen[base_key] = seen.get(base_key, 0) + 1
-            if seen[base_key] > 1:
+            seen[base_key] = k
+            if k > 1:
                 # Two rows share a number. Keep both under distinct, order-based keys so each import
                 # maps every row to the same record; renumbering stays the user's choice. Links
                 # written against the number resolve to the first row; a lookup by the shared
                 # number is ambiguous until the user renumbers. Rows inserted or reordered above
                 # a duplicate swap which record each one maps to.
-                key = f"{base_key}#{seen[base_key]}"
                 issues.append({"source": f"{rel}:{n}", "key": key, "reason":
                                f"{dnum} is used by more than one row; kept as separate records "
                                "(lookup by that number is ambiguous), renumber by hand",

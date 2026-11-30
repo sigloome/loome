@@ -791,6 +791,33 @@ class TestImport(DataStoreCase):
         err = self.cli("get", "9.9.9/D-02", db=self.a, expect=1)
         self.assertEqual(err["error"]["code"], "ambiguous")
 
+    def test_number_shared_across_two_decision_files_imports_idempotently(self):
+        d = next((self.ws / "project" / "iterations").glob("*/decisions"))
+        (d / "decided-D201-D400.md").write_text(
+            "| 编号 | 日期 | 问题 | 原话 | 状态 |\n|---|---|---|---|---|\n"
+            "| D-02 | 2026-01-05 | 另一文件的撞号 | “答” | 已决定 |\n"
+            "| D-02 | 2026-01-05 | 同上 | “再答” | 已决定 |\n"
+            "| D-02 | 2026-01-05 |  | “空” | 已决定 |\n", encoding="utf-8")
+        first = self.run_import()["data"]
+        by_reason = {(i.get("key"), i["reason"].split(";")[0]) for i in first["issues"]
+                     if "decided-D201-D400.md" in i.get("source", "")}
+        # Issues name the suffixed record the row becomes; the skipped empty row names no key.
+        self.assertIn(("decision:9.9.9/D-02#2", "D-02 is used by more than one row"), by_reason)
+        self.assertIn(("decision:9.9.9/D-02#3", "同上 with no text"), by_reason)
+        self.assertIn((None, "D-02: empty question"), by_reason)
+        rows = [r for r in self.cli("q", "--kind", "decision", db=self.a)["data"]
+                if r.get("number") == "D-02"]
+        self.assertEqual(sorted(r["data"]["title"] for r in rows),
+                         ["另一文件的撞号", "另一文件的撞号", "改 svc_a 的接口？"])
+        self.assertEqual(len({r["alias"] for r in rows}), 3)
+        heads = {r["alias"]: r["head"] for r in rows}
+        for _ in range(2):
+            again = self.run_import()["data"]
+            self.assertEqual((again["created"], again["updated"], again["links_added"],
+                              again["links_removed"]), (0, 0, 0, 0))
+        self.assertEqual({r["alias"]: r["head"] for r in self.cli("q", "--kind", "decision", db=self.a)["data"]
+                          if r.get("number") == "D-02"}, heads)
+
     def test_duplicate_key_in_one_run_is_reported_and_stays_stable(self):
         f = self.ws / "project" / "iterations" / "9.9.9-示例迭代" / "index.md"
         with f.open("a", encoding="utf-8") as fh:
