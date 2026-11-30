@@ -18,12 +18,24 @@ A task is complex when any of these holds: it needs searching across several dir
 
 The main agent does the work itself when a few tool calls finish it, the target location is known, it needs frequent back-and-forth with the user, or the steps depend heavily on the main session's context. Delegate independent subtasks when running them in parallel clearly improves speed or quality; otherwise the main agent weighs token use against coordination cost.
 
+## Parallelism setting
+
+How much independent work runs at the same time is a setting, `parallelism`, so a user or project that wants fewer concurrent agents (cost, rate limits, a host without subagents) can turn it down. The session-start hook states the value in force. It is read from `parallelism` in the user install's `config/loome.json` (`~/.loome/config/loome.json`, the user's own choice), then from the project's committed `.loome/config/loome.json` (or, in a mapped business repo, its project's); the first valid value wins, and without one it is `max`.
+
+| Value | What the agent does |
+|---|---|
+| `max` (default) | Split every task into its independent pieces (research topics, code pieces whose writable files do not overlap, reviews, verification per scenario) and run them at once: independent tool calls in one turn, one subagent per piece sent together, and separate sessions or worktrees for independent tasks where the host supports them. Pieces that depend on each other stay in order. |
+| `conservative` | Run pieces in parallel only when they are clearly independent and each is large enough to repay the coordination (several files or sources each); otherwise one at a time. Independent read-only tool calls may still go in one turn. |
+| `off` | Sequential: one tool call, one subagent and one session at a time. Delegating a complex piece to a single subagent, as above, still applies. |
+
+The setting changes only how much runs at once. It does not widen the task's scope, lift the write-ownership rules below, or override a project's own limit on parallel worktrees.
+
 ## Delegation requirements
 
 - State the goal, scope, decisions already made, directions already ruled out and what to return, so the subagent does not re-derive them. Prepare the context for an independent review as the project's review process says (the `reviewing-changes` skill).
 - Coding delegations (implementation, bug fixes, adding tests) specify the `sonnet` model by default, both for subagents and for separately started sessions; when the user specifies otherwise, follow the user. Other kinds of delegation are not bound by this.
 - Return only conclusions, key locations (`file:line`) and evidence paths, not raw output; aim for 1,000–2,000 tokens. When there is more, write it to a file and return the path and a summary.
-- Prefer parallelism for read-only tasks. When several agents write, file ownership follows the project's coordination convention; without one, only one agent writes a given file at a time. When requirement development needs parallel writes, split by worktree and writable-file list, as in the parallel-development reference of the `following-development-process` skill.
+- Run read-only tasks in parallel as the parallelism setting above allows. When several agents write, file ownership follows the project's coordination convention; without one, only one agent writes a given file at a time. When requirement development needs parallel writes, split by worktree and writable-file list, as in the parallel-development reference of the `following-development-process` skill.
 - The main agent does not repeat reading a subagent has already done; it reads only the key evidence that affects the conclusion. A subagent's report is not verification.
 - When a development subagent finds the page organisation deviating from the PRD or design, no design basis, or a contract that is not enough, it writes the case into the improvement-proposal table in the tech design's UI chapter, marked "found during development" (开发中发现), and keeps developing; its report lists the new entry numbers. Writing "tentative" (暂定) in a report does not count as reporting it; the main agent's consolidation counts only that table and checks that every "tentative" in reports is in it. A report that "a stage is complete" attaches the output of `check_gate.py` (stages and evidence of the `development-workflow` skill); without a `PASS` output it is not complete. See "Deviating from the design, and contracts that are not enough" in the development-process reference of the `following-development-process` skill.
 

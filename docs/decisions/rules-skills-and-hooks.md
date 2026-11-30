@@ -2,6 +2,27 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (parallel work by default, switchable: decided by the agent)
+
+Labels: type=process, scope=loome
+
+The user asked for parallel work as loome's default, with a config switch for other users (quoted below). How the switch works was decided by the agent; when asked whether a project should be able to restrict the user's setting (like `retention`), the user chose to keep user-wins for now and postpone project overrides until other people use loome on shared projects.
+
+- **One setting, `parallelism`: `max` (default), `conservative` or `off`.** `max` splits independent work (research topics, code pieces with separate files, reviews) and runs it at once: parallel tool calls, parallel subagents, separate sessions where the host has them. `conservative` does so only for clearly independent, large pieces. `off` is sequential; delegating one piece to one subagent still applies. Meanings: `core/rules/delegation.md`, "Parallelism setting".
+- **Where it is set and precedence:** `parallelism` in the user install's `~/.loome/config/loome.json` (the user's own choice), then the project's committed `.loome/config/loome.json` (resolved through `project_root()`, so mapped business repos inherit their project's default too); the first valid value wins. The user's setting wins over the project's because the cost and rate limits fall on the user; a project's value is the default for its team. Whether a project may restrict the user's value is postponed until other people use loome on shared projects.
+- **How it reaches the agent:** the session-start hook adds one line, "Parallelism setting: `<value>` (from <file>)", after the always-on rules (home paths shortened via `short()`), and the router gains a "Parallel work" bullet saying what each value means. Both hosts run that hook, so no adapter renders anything; a change applies from the next session without a reinstall. An invalid value or symlinked config is skipped, never blocks a session.
+- **Not changed:** write-ownership rules, the parallel-development admission conditions (they now also defer to the setting), and the delegation rules themselves.
+
+### 用户原话
+
+On parallel work as the default, with a config switch:
+
+> do things as parallel as possible is also what I want for the harness, but it may be optional and can be switched off in config for other users; if our current harness doesn't support it, tweak it in loome
+
+On whether a project's `parallelism` setting may override/restrict the user's (asked with recommendation: keep user-wins for now and switch to "a project can only restrict it" before other people use loome on shared projects):
+
+> leave it
+
 ## 2026-11-30 (repos sync follow-ups: the user's answers)
 
 The agent asked: "Accept my recommendations for the five open repos-sync points?" The five recommendations:

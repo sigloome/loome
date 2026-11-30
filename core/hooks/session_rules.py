@@ -18,6 +18,12 @@ follow as "Project rules". The user's own rule extensions (in the user
 install's person layer, minus those the project at cwd denies) follow as
 "Personal rules"; see install/loome_install/extensions.py.
 
+The `parallelism` setting (`max`, `conservative` or `off`; default `max`) is
+stated after loome's rules, read from the user install's config/loome.json,
+then the project's committed .loome/config/loome.json (resolved via
+project_root(), so mapped business repos inherit their project's default;
+the user's own setting wins); see parallelism().
+
 The whole output has a budget (BUDGET characters, TOKEN_BUDGET estimated
 tokens), because the hosts show the model only a preview of longer hook
 context. loome's rules go in whole; project and personal rules that don't fit
@@ -142,6 +148,47 @@ def project_root(cwd: str | None) -> tuple[Path | None, Path | None]:
     finally:
         sys.path.pop(0)
     return (mapped, top) if mapped else (top, None)
+
+
+PARALLELISM = ("max", "conservative", "off")
+PARALLELISM_DEFAULT = "max"
+CONFIG = Path(".loome") / "config" / "loome.json"
+CONFIG_LIMIT = 64 * 1024  # bytes read from loome.json at most
+
+
+def parallelism(cwd: str | None) -> tuple[str, str]:
+    """(value, where it came from): the user install's config, then the project's, then the default.
+
+    A value outside PARALLELISM, a symlink or an oversized/invalid file is skipped,
+    so a bad config never blocks a session.
+    """
+    top, _ = project_root(cwd)
+    places = [Path(os.path.expanduser("~"))]
+    if top is not None:
+        places.append(top)
+    for base in places:
+        path = base / CONFIG
+        try:
+            # A committed symlink could point at secrets or at an endless file.
+            if any(p.is_symlink() for p in (base / ".loome", path.parent, path)) or not path.is_file():
+                continue
+            with path.open("rb") as fh:
+                raw = fh.read(CONFIG_LIMIT + 1)
+            if len(raw) > CONFIG_LIMIT:
+                continue
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        value = data.get("parallelism") if isinstance(data, dict) else None
+        if value in PARALLELISM:
+            return value, short(path)
+    return PARALLELISM_DEFAULT, "default"
+
+
+def parallelism_text(cwd: str | None) -> str:
+    value, source = parallelism(cwd)
+    where = "loome's default" if source == "default" else source
+    return f"Parallelism setting: `{value}` (from {where}).\n"
 
 
 def project_rules(cwd: str | None) -> str | None:
@@ -300,7 +347,10 @@ def main() -> int:
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     if repo_install_elsewhere(cwd):
         return 0
-    text = combined(rules_text(), project_rules(cwd), personal_rules(cwd),
+    rules = rules_text()
+    if rules:
+        rules = f"{rules}\n{parallelism_text(cwd)}"
+    text = combined(rules, project_rules(cwd), personal_rules(cwd),
                     lambda: project_pointer(cwd), lambda: personal_pointer(cwd),
                     notice=pending_decision_notice())
     if not text:

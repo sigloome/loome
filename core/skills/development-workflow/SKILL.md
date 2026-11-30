@@ -19,7 +19,7 @@ Moves authorized engineering work forward from natural-language requests. The pr
 
 ## Keep going
 
-Follow phases and evidence (`<loome>/core/delivery-workflow/docs/stages.md`) and pick the next authorized, ready step yourself. First list the tasks, repos involved, file ownership, interfaces and dependencies; delegate in parallel only tasks whose contracts are clear. Platform task breakdown reuses the same TaskPlan; never split a second time.
+Follow phases and evidence (`<loome>/core/delivery-workflow/docs/stages.md`) and pick the next authorized, ready step yourself. First list the tasks, repos involved, file ownership, interfaces and dependencies; delegate in parallel only tasks whose contracts are clear, as far as the `parallelism` setting allows (`<loome>/core/rules/delegation.md`). Platform task breakdown reuses the same TaskPlan; never split a second time.
 
 Use the configured development method and each repo's applicable skills for design, planning, implementation, review and verification. Confirmations and ways of working the user already gave stay in force; don't ask again at every phase. After the code is done and before the MR is ready, sync each repo's formal spec or requirement docs: read the actual worktree's rules and examples and keep that repo's format. Check mechanical conditions with `delivery.py check-specs`, then prove acceptance coverage with a semantic review at the current fingerprint (`delivery.py snapshot`). An accurate old spec may stay unchanged, with the reason given and the repo still linked. Untracked new docs don't count as delivered.
 

@@ -16,7 +16,7 @@ Updated 2026-11-23. Applies when a large requirement is split by feature and sev
 
 ## When to go parallel
 
-Go parallel only when all of the following hold; otherwise work serially in one worktree (`subagent-driven-development` may be used):
+Under the `parallelism` setting `off` (`<loome>/core/rules/delegation.md`, "Parallelism setting"), do not go parallel; under `conservative`, only when the sub-tasks are large. Otherwise go parallel only when all of the following hold; otherwise work serially in one worktree (`subagent-driven-development` may be used):
 
 - The requirement scope and plan are confirmed, and the interface contract can be written down first.
 - It can be split into at least two sub-tasks whose writable-file lists do not overlap.

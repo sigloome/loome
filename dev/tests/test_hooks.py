@@ -162,6 +162,77 @@ class RegistrationTests(LoomeTestCase):
         self.ok(self.loome("uninstall"))
         self.assertFalse((self.codex_home / "hooks.json").exists())
 
+    def test_session_rules_state_the_parallelism_setting(self):
+        """parallelism: the user install's config wins over the project's; default max; bad values skipped."""
+        self.ok(self.install_user())
+        cmd = self.commands(self.claude_hooks()["SessionStart"])[0]
+        user_cfg = self.home / ".loome/config/loome.json"
+        project_cfg = self.repo / ".loome/config/loome.json"
+        project_cfg.parent.mkdir(parents=True, exist_ok=True)
+
+        def setting():
+            r = self.run_hook(cmd, {"hook_event_name": "SessionStart", "cwd": str(self.repo)}, self.repo)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            text = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("**Parallel work**", text)
+            self.assertNotIn(str(self.home), text)
+            return [line for line in text.splitlines() if line.startswith("Parallelism setting:")]
+
+        def write(path, value):
+            data = json.loads(path.read_text()) if path.is_file() else {}
+            data.pop("parallelism", None)
+            if value is not None:
+                data["parallelism"] = value
+            path.write_text(json.dumps(data))
+
+        self.assertEqual(setting(), ["Parallelism setting: `max` (from loome's default)."])
+        write(project_cfg, "off")
+        self.assertEqual(setting(), [f"Parallelism setting: `off` (from {project_cfg})."])
+        write(user_cfg, "conservative")
+        self.assertEqual(setting(), ["Parallelism setting: `conservative` (from ~/.loome/config/loome.json)."])
+        write(user_cfg, "fastest")  # not a valid value: skipped, the project's applies
+        self.assertEqual(setting(), [f"Parallelism setting: `off` (from {project_cfg})."])
+        project_cfg.write_text("not json")
+        self.assertEqual(setting(), ["Parallelism setting: `max` (from loome's default)."])
+        # A mapped business repo inherits its project's parallelism setting.
+        biz = self.git_init(self.tmp / "biz")
+        project_cfg.write_text(json.dumps({"parallelism": "conservative"}))
+        write(user_cfg, None)
+        (self.home / ".loome/local").mkdir(parents=True, exist_ok=True)
+        (self.home / ".loome/local/repos.json").write_text(json.dumps(
+            {"projects": {str(self.repo): [str(biz)]}}))
+        r = self.run_hook(cmd, {"hook_event_name": "SessionStart", "cwd": str(biz)}, biz)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        biz_lines = [line for line in json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"].splitlines()
+                     if line.startswith("Parallelism setting:")]
+        self.assertEqual(biz_lines, [f"Parallelism setting: `conservative` (from {project_cfg})."])
+        # A symlinked project config (or parent dir) is ignored, never followed.
+        target = self.tmp / "outside.json"
+        target.write_text(json.dumps({"parallelism": "off"}))
+        project_cfg.unlink()
+        project_cfg.symlink_to(target)
+        self.assertEqual(setting(), ["Parallelism setting: `max` (from loome's default)."])
+        project_cfg.unlink()
+        linked_cfg_dir = self.tmp / "linked-cfg"
+        linked_cfg_dir.mkdir()
+        (linked_cfg_dir / "loome.json").write_text(json.dumps({"parallelism": "off"}))
+        project_cfg.parent.rmdir()
+        project_cfg.parent.symlink_to(linked_cfg_dir)
+        self.assertEqual(setting(), ["Parallelism setting: `max` (from loome's default)."])
+        project_cfg.parent.unlink()
+        project_cfg.parent.mkdir()
+        # A ~300-estimated-token English project rules.md still fits in full alongside parallelism.
+        (self.repo / ".loome/config/rules.md").write_text(
+            "- Team rule: keep index files current and link designs before merging.\n" * 13)
+        write(user_cfg, "conservative")
+        r = self.run_hook(cmd, {"hook_event_name": "SessionStart", "cwd": str(self.repo)}, self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        full = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Parallelism setting: `conservative` (from ~/.loome/config/loome.json).", full)
+        self.assertIn("Project rules (from", full)
+        self.assertIn("Team rule: keep index files current", full)
+        self.assertNotIn("too long to include here", full)
+
     def test_session_rules_with_user_and_repo_installs(self):
         self.ok(self.install_user())
         self.ok(self.install_repo())

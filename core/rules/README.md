@@ -8,6 +8,6 @@ Put here: rules that apply to every task, whatever the project or host. Not here
 | --- | --- | --- |
 | [asking-the-user.md](asking-the-user.md) | When to stop and ask, and when to just do it | root `AGENTS.md` "何时问用户" |
 | [change-scope.md](change-scope.md) | Change only what the requirement needs; declare scope; record out-of-scope findings | `modules/dev-handbook/docs/change-scope.md` |
-| [delegation.md](delegation.md) | When and how to delegate to subagents; grouping many unrelated questions | `modules/agent-delegation/docs/subagent-delegation.md` |
+| [delegation.md](delegation.md) | When and how to delegate to subagents; the `parallelism` setting; grouping many unrelated questions | `modules/agent-delegation/docs/subagent-delegation.md` |
 | [shell-commands.md](shell-commands.md) | Explaining permission prompts, writing commands that need fewer prompts, deleting with `trash`, agent temp folders | root `AGENTS.md`; `modules/agent-tooling/docs/temp-folders.md` |
 | [artifact-placement.md](artifact-placement.md) | Where skill outputs go; hooks as a backstop; shared vs personal configuration | `modules/agent-tooling/docs/artifact-placement.md` |
