@@ -2,12 +2,52 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (switch to loome now, and build the rest with it)
+
+Same reply as "decision labels and the capture loop" below, its second half.
+
+- **Switch to loome now and use it to build the remaining work.** The decision labels and the capture loop (below), and the other open items, are built with loome itself rather than in the old workspace, so using it finds more problems along the way (dogfooding). 〔Agent's reading: the user runs the real `loome init` now; problems found while working in loome go into its records and are fixed there.〕
+
+### 用户原话
+
+> yes, but can we switch to loome first, and apply that harness to resolve these problem, in which we can find other problems meanwhile
+
+## 2026-11-30 (decision labels and the capture loop)
+
+Answers the survey pending in "decisions for loome are recorded in loome; a loop that collects decisions" below (survey: workspace `local/research/decision-types-and-capture/README.md`, which recommended labelling decisions instead of splitting them, plus a batched capture loop). On the labels the user had asked: "the process means the harness? the skills? if so, I think they can also be divided into the parts of common harness and user-managed, they should be done in different way. you may reject it if it's not reasonable enough", and "also label the related business repos". The agent then proposed the label set and eight answers below; the user's "yes" accepts all of them. Recorded only: not designed further or built here; it is built later, with loome itself ("switch to loome now" above).
+
+- **Three labels on a decision:**
+  - `type`: `product`, `technical` or `process` (process: how work and records run, at any level);
+  - `scope`: `loome` (the shared harness: recorded in loome's docs, reviewed and pushed), `project` (the project repo and its record store), or `person` (user-managed, in the env repo);
+  - `repos`: the affected business repos, by their registry name.
+- **The survey's eight questions:**
+  1. the labels above;
+  2. a decision that mixes types is one record with a main `type`;
+  3. raw messages are kept on this machine for 90 days, private, never exported;
+  4. a notice at session start when review items are pending; they are reviewed in that session;
+  5. sessions reviewed: loome, workspace and business-repo sessions on this machine; the bot later;
+  6. agent deferrals and records that differ from the user's words are flagged for re-confirmation;
+  7. preferences found are proposed as rules in the batch, never applied on their own;
+  8. the store gets `type` (and `scope`, `repos`); loome's 67 decision sections are labelled in one batch for the user's approval; the workspace's 449 decisions are labelled only when touched.
+
+### 用户原话
+
+On the label set:
+
+> the process means the harness? the skills? if so, I think they can also be divided into the parts of common harness and user-managed, they should be done in different way. you may reject it if it's not reasonable enough
+
+> also label the related business repos
+
+On the agent's proposal (the three labels and the eight answers):
+
+> yes, but can we switch to loome first, and apply that harness to resolve these problem, in which we can find other problems meanwhile
+
 ## 2026-11-30 (decisions for loome are recorded in loome; a loop that collects decisions)
 
 Said in the same message as "config repos at init" (install-and-scope.md), after the day's answers on permissions, secrets, record sync, drift and other environments; "these" means those answers.
 
 - **These are decisions for loome and are recorded in loome's decision record** (done the same day: the 2026-11-30 sections in permissions-and-prompts.md, config-layers-and-restore.md, data-store.md and install-and-scope.md).
-- **A loop that reviews the user's inputs and collects decisions.** 〔Agent's reading: recorded as a direction, survey pending; another session is surveying it, together with how decisions split into product decisions (kept with the project) and technical decisions (kept with loome). Neither is designed or built here.〕
+- **A loop that reviews the user's inputs and collects decisions.** 〔Agent's reading: recorded as a direction, survey pending; another session is surveying it, together with how decisions split into product decisions (kept with the project) and technical decisions (kept with loome). Neither is designed or built here.〕 〔Answered by "2026-11-30 (decision labels and the capture loop)" above: labels instead of a split, and a batched capture loop.〕
 
 ### 用户原话
 
