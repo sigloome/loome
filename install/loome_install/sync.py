@@ -34,13 +34,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 
 from . import extensions, migrate, retention
-from .common import CONFIG_NAME, LEDGER_NAME, LOCAL_NAME, LOOME_DIRNAME, LoomeError, Scope, \
-    resolve_state_root
+from .common import CONFIG_NAME, LEDGER_NAME, LOCAL_NAME, LOOME_DIRNAME, USER_NAME, LoomeError, Scope, \
+    resolve_state_root, sha256_file
 
 USER_RECORDS = "records.loome.jsonl"  # at the env repo root
 PROJECT_RECORDS = f"{LOOME_DIRNAME}/records.loome.jsonl"  # in a project repo
@@ -61,13 +62,28 @@ def settings(root: Path) -> dict:
     return {"auto": cfg.get("auto", True) is not False, "push": cfg.get("push", True) is not False}
 
 
+# Repo-local variables set by git hooks / git -C that must not leak into another repo.
+_LOCAL_GIT_VARS = frozenset({
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_QUARANTINE_PATH",
+    "GIT_PREFIX",
+    "GIT_IMPLICIT_WORK_TREE",
+})
+
+
 def _clean_env() -> dict:
-    """The environment for git in another repo: a hook's GIT_DIR / GIT_INDEX_FILE are not its."""
-    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    """The environment for git in another repo: strip repo-local GIT_* vars only."""
+    return {k: v for k, v in os.environ.items() if k not in _LOCAL_GIT_VARS}
 
 
-def git(repo: Path, *args: str, own: bool = False) -> subprocess.CompletedProcess:
-    env = dict(os.environ if own else _clean_env(), **{ACTIVE: "1"})
+def git(repo: Path, *args: str, own: bool = False,
+        extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    env = {**(os.environ if own else _clean_env()), ACTIVE: "1", **(extra_env or {})}
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env,
                           stdin=subprocess.DEVNULL)
 
@@ -190,14 +206,105 @@ def _inside(path: Path, root: Path) -> bool:
         return False
 
 
+def _conflict_count(path: Path) -> int:
+    if path.is_symlink() or not path.is_file():
+        return 0
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0
+    count = 0
+    for line in lines:
+        if not line.startswith('{"') or '"conflict"' not in line:
+            continue
+        try:
+            if json.loads(line).get("type") == "conflict":
+                count += 1
+        except ValueError:
+            pass
+    return count
+
+
+def _records_export_ok(path: Path) -> bool:
+    """True when path is a complete, non-symlink JSONL export written by loome data."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    counts = {"version": 0, "head": 0, "conflict": 0, "link_event": 0}
+    versions: set[str] = set()
+    head_refs: list[str] = []
+    first, ended = True, False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if ended:
+            return False
+        try:
+            item = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(item, dict):
+            return False
+        kind = item.get("type")
+        if first:
+            if kind != "meta" or item.get("schema") != 1:
+                return False
+            first = False
+            continue
+        if kind == "version":
+            rev = item.get("rev")
+            if not isinstance(rev, int) or isinstance(rev, bool) or rev < 1 or not isinstance(item.get("hash"), str):
+                return False
+            versions.add(item["hash"])
+            counts["version"] += 1
+        elif kind == "head":
+            if not isinstance(item.get("head"), str):
+                return False
+            head_refs.append(item["head"])
+            counts["head"] += 1
+        elif kind == "conflict":
+            if not all(k in item for k in ("id", "theirs", "detected_at")):
+                return False
+            counts["conflict"] += 1
+        elif kind == "link_event":
+            if not all(k in item for k in ("event_id", "src", "rel", "dst", "op", "removes", "device", "at")):
+                return False
+            counts["link_event"] += 1
+        elif kind == "end":
+            if item.get("counts") != counts:
+                return False
+            ended = True
+        else:
+            return False
+    return not first and ended and all(h in versions for h in head_refs)
+
+
 def unsynced(user: Scope) -> list[str]:
-    """doctor: records the store has that a config repo's file does not hold (yet)."""
-    if not store_exists(user):
+    """doctor: records the store has that a config repo's file does not hold (yet), or that
+    a config repo's file holds that are not yet in the local store."""
+    env_name = extensions.environment(user.root).get("env")
+    targets = ([(r, "user") for r in [env_repo(user)] if r and env_name != "bot"]
+               + [(r, "project") for r in project_repos(user)])
+    if not targets:
         return []
+    has_store = store_exists(user)
     out = []
-    targets = [(r, "user") for r in [env_repo(user)] if r] + [(r, "project") for r in project_repos(user)]
     for repo, part in targets:
         rel = USER_RECORDS if part == "user" else PROJECT_RECORDS
+        path = repo / rel
+        have = path.read_text(encoding="utf-8", errors="replace") if (
+            not path.is_symlink() and not path.parent.is_symlink() and _inside(path.parent, repo)
+            and path.is_file()) else None
+        have_count = _record_count(have)
+        if not has_store:
+            if have_count > 0:
+                out.append(f"records not yet synced from {path} into the local store "
+                           f"({have_count} record(s)); run `python3 {user.ref}/install/loome.py sync`")
+            continue
         flag = ["--user"] if part == "user" else ["--project", project_slug(repo)]
         p = subprocess.run([sys.executable, "-B", str(user.root / "core/store/loome_data.py"), "--db",
                             str(resolve_state_root(user)[0] / "data" / "loome.db"), "export", *flag,
@@ -206,11 +313,14 @@ def unsynced(user: Scope) -> list[str]:
         if p.returncode != 0:
             continue
         want = p.stdout.rstrip("\n") + "\n"
-        have = (repo / rel).read_text(encoding="utf-8") if (repo / rel).is_file() else None
         lines = want.count("\n") - 2  # minus the meta and end lines
-        if have != want and lines > 0:
-            out.append(f"records not yet synced into {repo / rel} (the store's {part} part: "
-                       f"{lines} line(s)); run `python3 {user.ref}/install/loome.py sync`")
+        if have != want:
+            if lines > 0:
+                out.append(f"records not yet synced into {path} (the store's {part} part: "
+                           f"{lines} line(s)); run `python3 {user.ref}/install/loome.py sync`")
+            elif have_count > 0:
+                out.append(f"records not yet synced from {path} into the local store "
+                           f"({have_count} record(s)); run `python3 {user.ref}/install/loome.py sync`")
     return out
 
 
@@ -227,34 +337,117 @@ def capture(source: Path, env_dir: Path, merge, out) -> tuple[int, list[str]]:
     return code, lines
 
 
+def restore_command(user: Scope, repo: Path) -> str:
+    from . import status  # noqa: PLC0415
+    env_name = extensions.environment(user.root).get("env") or "local"
+    launcher = status._source_launcher(status.source_checkout(user))
+    return f"{launcher} restore --env {env_name} --person {shlex.quote(str(repo))}"
+
+
+def _person_hashes(tree: Path) -> dict[str, str]:
+    if not tree.is_dir():
+        return {}
+    out = {}
+    for p in sorted(tree.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        rel = p.relative_to(tree).as_posix()
+        if rel == USER_RECORDS or ".git" in p.relative_to(tree).parts:
+            continue
+        out[rel] = sha256_file(p)
+    return out
+
+
+def _unapplied(source: Path, user: Scope) -> list[str]:
+    """Person-layer items in env_repo that are not yet applied on this machine."""
+    repo = env_repo(user)
+    if repo is None:
+        return []
+    env_name = extensions.environment(user.root).get("env")
+    if not env_name:
+        return []
+    landed = user.root / USER_NAME
+    repo_h = _person_hashes(repo)
+    landed_h = _person_hashes(landed)
+    items: list[str] = []
+    user_files = set(migrate.USER_FILES) if env_name == "local" else set()
+    for rel in sorted(set(repo_h) | set(landed_h)):
+        if rel in user_files:
+            continue
+        if env_name != "local" and rel.startswith("environments/") and rel != f"environments/{env_name}.json":
+            continue  # other environment profiles (like local.json) do not apply on this machine
+        if repo_h.get(rel) != landed_h.get(rel):
+            kind = "removed" if rel not in repo_h else "added" if rel not in landed_h else "updated"
+            items.append(f"{rel} ({kind})")
+    if env_name == "local":
+        from . import confmerge  # noqa: PLC0415
+        try:
+            _m, files = migrate.build_user(source)
+        except Exception:  # noqa: BLE001 - broken host settings are reported by migrate/doctor, not here
+            files = {}
+        for name in migrate.USER_FILES:
+            theirs = migrate._load_json(repo / name)
+            was = migrate._load_json(landed / name) if landed.is_dir() else None
+            if theirs is None and was is None:
+                continue
+            mine = json.loads(files[name]) if name in files else {}
+            # Use the last restored file (landed) as base: unapplied remote additions surface in
+            # plan.keep and divergent host/repo edits in plan.conflicts, without flagging local
+            # settings already captured by sync or already rendered onto this machine.
+            plan = confmerge.Plan(theirs or {}, mine, was)
+            for k in plan.keep:
+                items.append(f"{name}: + {confmerge.label(k)}")
+            for k in plan.conflicts:
+                items.append(f"{name}: ~ {confmerge.label(k)}")
+            b = confmerge.flatten(was)
+            t = confmerge.flatten(theirs)
+            m = confmerge.flatten(mine)
+            for k in sorted(set(b) - set(t), key=lambda x: [str(p) for p in x]):
+                # migrate.build_user omits loome-rendered connectors, posture, hosts, and policy
+                # sections from mine, so removals under those keys also need restore to apply.
+                if k in m or (k and k[0] in ("servers", "posture", "hosts", "extensions",
+                                              "retention", "connectors", "enabled")):
+                    items.append(f"{name}: - {confmerge.label(k)}")
+    return items
+
+
 def drift(source: Path, user: Scope) -> list[str]:
-    """doctor: the host settings and the env repo differ (what sync would write)."""
+    """doctor: the host settings and the env repo differ (what sync would write), or the
+    env repo has changes not yet applied on this machine (what restore would apply)."""
     env = extensions.environment(user.root)
     repo = env_repo(user)
-    if repo is None or env.get("env") != "local":
+    if repo is None:
         return []
-    from . import confmerge  # noqa: PLC0415
-    try:
-        _m, files = migrate.build_user(source)
-    except Exception:  # noqa: BLE001 - a broken host file is migrate's to report
-        return []
-    base = migrate.base_dir(repo)
-    diff = []
-    for name in migrate.USER_FILES:
-        if name not in files:
-            continue  # this machine has nothing for it: no information, as in migrate user
-        theirs = migrate._load_json(repo / name)
-        mine = json.loads(files[name])
-        b = migrate._load_json(base / name) if base else None
-        if theirs is None and not mine:
-            continue
-        plan = confmerge.Plan(theirs or {}, mine, b)
-        diff += [f"{name}: {line}" for line in plan.describe()]
-    if not diff:
-        return []
-    shown = "; ".join(diff[:4]) + (f"; … {len(diff) - 4} more" if len(diff) > 4 else "")
-    return [f"the host settings and the env repo {repo} differ ({shown}); run "
-            f"`python3 {user.ref}/install/loome.py sync` to capture them"]
+    out = []
+    if env.get("env") == "local":
+        from . import confmerge  # noqa: PLC0415
+        try:
+            _m, files = migrate.build_user(source)
+        except Exception:  # noqa: BLE001 - a broken host file is migrate's to report
+            files = None
+        if files is not None:
+            base = migrate.base_dir(repo)
+            diff = []
+            for name in migrate.USER_FILES:
+                if name not in files:
+                    continue  # this machine has nothing for it: no information, as in migrate user
+                theirs = migrate._load_json(repo / name)
+                mine = json.loads(files[name])
+                b = migrate._load_json(base / name) if base else None
+                if theirs is None and not mine:
+                    continue
+                plan = confmerge.Plan(theirs or {}, mine, b)
+                diff += [f"{name}: {line}" for line in plan.describe()]
+            if diff:
+                shown = "; ".join(diff[:4]) + (f"; … {len(diff) - 4} more" if len(diff) > 4 else "")
+                out.append(f"the host settings and the env repo {repo} differ ({shown}); run "
+                           f"`python3 {user.ref}/install/loome.py sync` to capture them")
+    pending = _unapplied(source, user)
+    if pending:
+        shown = "; ".join(pending[:4]) + (f"; … {len(pending) - 4} more" if len(pending) > 4 else "")
+        out.append(f"the env repo {repo} has changes not yet applied on this machine ({shown}); "
+                   f"run `{restore_command(user, repo)}`")
+    return out
 
 
 def commit(repo: Path, paths: list[str], message: str, own: bool = False) -> tuple[bool, str]:
@@ -292,16 +485,38 @@ def _upstream_ref(repo: Path) -> tuple[str, str] | None:
 
 def pull(repo: Path) -> str | None:
     """Rebase onto the upstream when there is one; None when fine, else why not."""
-    if not upstream(repo):
-        return None
+    # Check _busy before upstream(): a real rebase detaches HEAD so @{u} is empty.
     if _busy(repo):
         return "has a rebase or merge in progress; not pulled"
+    if not upstream(repo):
+        return None
     if git(repo, "status", "--porcelain", "--untracked-files=no").stdout.strip():
         return "has uncommitted changes; not pulled"
     p = git(repo, "pull", "-q", "--rebase")
     if p.returncode != 0:
-        if _busy(repo):
-            git(repo, "rebase", "--abort")  # the rebase this pull started
+        while _busy(repo):
+            unmerged = [line.strip() for line in
+                        git(repo, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
+                        if line.strip()]
+            if not unmerged or not set(unmerged) <= {USER_RECORDS, PROJECT_RECORDS}:
+                git(repo, "rebase", "--abort")  # not a records-only merge-driver stop
+                break
+            if not all(_records_export_ok(repo / rel) for rel in unmerged):
+                git(repo, "rebase", "--abort")
+                break
+            add = git(repo, "add", "--", *unmerged)
+            if add.returncode != 0:
+                git(repo, "rebase", "--abort")
+                break
+            if not git(repo, "diff", "--cached", "--name-only").stdout.strip():
+                cont = git(repo, "rebase", "--skip")
+            else:
+                # GIT_EDITOR in the environment overrides -c core.editor, so set both to avoid any prompt.
+                cont = git(repo, "-c", "core.editor=true", "rebase", "--continue",
+                           extra_env={"GIT_EDITOR": "true"})
+            if cont.returncode == 0:
+                return None
+            p = cont
         return f"pull failed ({p.stderr.strip()[-160:]}); left as it was"
     return None
 
@@ -319,7 +534,12 @@ def push(repo: Path) -> tuple[bool, str]:
     p = git(repo, "push", "-q", remote, f"HEAD:{merge}")
     if p.returncode != 0:
         why = pull(repo)
-        p = git(repo, "push", "-q", remote, f"HEAD:{merge}") if why is None else p
+        if why is None and any(_conflict_count(repo / rel) for rel in (USER_RECORDS, PROJECT_RECORDS)):
+            return False, f"push to {up} paused: remote record conflict(s) pulled"
+        if why is None:
+            p = git(repo, "push", "-q", remote, f"HEAD:{merge}")
+        else:
+            return False, f"push to {up} failed: {why}"
     if p.returncode != 0:
         return False, f"push to {up} failed: {p.stderr.strip()[-160:]}"
     return True, f"pushed {ahead} commit(s) to {up}"
@@ -373,6 +593,40 @@ def install_hooks(repo: Path) -> list[str]:
     return notes
 
 
+def remove_hooks(repo: Path) -> list[str]:
+    """Remove loome's sync hooks from the repo's common hooks directory. Returns removed names."""
+    p = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if p.returncode != 0 or not p.stdout.strip():
+        raise LoomeError(f"{repo}: cannot locate git hooks directory to remove loome sync hooks")
+    hooks = Path(p.stdout.strip()) / "hooks"
+    removed = []
+    for event in HOOKS:
+        path = hooks / event
+        if path.is_file() and HOOK_MARK in path.read_text(encoding="utf-8", errors="replace"):
+            path.unlink()
+            removed.append(event)
+    return removed
+
+
+def remove_merge_driver(source: Path, repo: Path) -> bool:
+    """Remove loome's clone-local data merge driver from repo."""
+    script = source / "core" / "store" / "loome_data.py"
+    if not script.is_file():
+        raise LoomeError(f"cannot remove data merge driver from {repo}: {script} not found")
+    p = subprocess.run([sys.executable, "-B", str(script), "setup-merge", "--remove", "--repo", str(repo)],
+                       capture_output=True, text=True, env=_clean_env(), stdin=subprocess.DEVNULL)
+    if p.returncode != 0:
+        msg = (p.stderr or p.stdout).strip()[-200:]
+        raise LoomeError(f"cannot remove data merge driver from {repo}: {msg or f'exit {p.returncode}'}")
+    try:
+        payload = json.loads(p.stdout)
+    except ValueError as exc:
+        raise LoomeError(f"cannot remove data merge driver from {repo}: invalid output ({exc})") from None
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        raise LoomeError(f"cannot remove data merge driver from {repo}: {payload}")
+    return bool((payload.get("data") or {}).get("removed"))
+
+
 def hook_problems(user: Scope) -> list[str]:
     if not settings(user.root)["auto"]:
         return []
@@ -411,7 +665,8 @@ def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push:
         projects = project_repos(user)
     if hook:
         projects = [repo] if repo else []
-    pushing = not no_push and cfg["push"] and hook != "pre-commit"
+    pulling = not no_push and hook != "pre-commit"
+    pushing = pulling and cfg["push"]
     needs, problems = [], []
 
     def say(text: str) -> None:
@@ -423,14 +678,30 @@ def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push:
     person_records = person is not None and env_name != "bot"
 
     # 1. pull
-    if pushing:
-        for r in ([person] if person else []) + ([] if hook else projects):
+    pulled_failed: set[Path] = set()
+    if pulling:
+        for r in ([person] if person_records else []) + ([] if hook else projects):
             why = pull(r)
             if why:
-                say(f"NOTE    {r}: {why}")
+                say(f"PROBLEM {r}: {why}")
+                problems.append(f"{r}: {why}")
+                pulled_failed.add(r)
+
+    # Never mutate or commit to repos whose pull failed or that have a merge/rebase in progress.
+    blocked = set(pulled_failed)
+    for r in ([person] if person_records else []) + ([] if hook == "pre-push" else projects):
+        if r not in blocked and _busy(r):
+            blocked.add(r)
+            if hook == "pre-commit":
+                msg = (f"merge or rebase in progress; {PROJECT_RECORDS} goes into the next commit"
+                       if r != person else "has a rebase or merge in progress; skipped")
+                say(f"NOTE    {r}: {msg}")
+            else:
+                say(f"PROBLEM {r}: has a rebase or merge in progress; skipped")
+                problems.append(f"{r}: has a rebase or merge in progress; not synced")
 
     # 2. capture
-    if person is not None and env_name == "local":
+    if person is not None and env_name == "local" and person not in blocked:
         code, lines = capture(source, person, merge, out)
         for line in lines:
             say(("" if line.startswith("CONFLICT") else "settings ") + line)
@@ -439,25 +710,41 @@ def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push:
                          "with --strategy mine|theirs|merge (or run sync at a terminal)")
         elif code != migrate.EXIT_OK:
             problems.append(f"capture into {person} exited {code}")
+    pending = [] if (person is not None and person in blocked) else _unapplied(source, user)
+    if pending:
+        shown = "; ".join(pending[:4]) + (f"; … {len(pending) - 4} more" if len(pending) > 4 else "")
+        say(f"NOTE    {person} has changes not yet applied on this machine ({shown}); "
+            f"run `{restore_command(user, person)}`")
 
     # 3. records (the pre-push hook pushes what the commits hold; it writes no new export)
     targets = ([(person, "user")] if person_records else []) + \
         ([] if hook == "pre-push" else [(p, "project") for p in projects])
+    conflicted_repos: set[Path] = set()
     for r, part in targets:
+        if r in blocked:
+            continue
         changed, notes = records(user, r, part)
         for note in notes:
             say(f"records {note}")
         if changed:
             say(f"records: {r / (USER_RECORDS if part == 'user' else PROJECT_RECORDS)} updated")
+        rel = USER_RECORDS if part == "user" else PROJECT_RECORDS
+        n_conflicts = _conflict_count(r / rel)
+        if n_conflicts:
+            conflicted_repos.add(r)
+            needs.append(f"{r}: {n_conflicts} record(s) have unresolved merge conflicts; "
+                         "settle them with `loome data conflicts` and `loome data resolve`")
 
     # 4. commit
-    if person is not None and person_records:
+    if person is not None and person_records and person not in blocked:
         ok, err = commit(person, list(PERSON_FILES), "loome sync: settings and records from this machine")
         if err:
             problems.append(f"{person}: commit failed: {err}")
         elif ok:
             say(f"committed in {person}")
     for p in projects:
+        if p in blocked:
+            continue
         if hook == "pre-commit":
             if not _whole_index(p):
                 say(f"NOTE    {p}: a partial commit; {PROJECT_RECORDS} goes into the next whole one")
@@ -477,8 +764,30 @@ def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push:
     # 5. push
     if pushing:
         for r in ([person] if person and person_records else []) + ([] if hook else projects):
+            if r in pulled_failed:
+                say(f"{r}: not pushed (pull failed)")
+                continue
+            if r in blocked:
+                say(f"{r}: not pushed (rebase or merge in progress)")
+                continue
+            if r in conflicted_repos:
+                say(f"{r}: not pushed (resolve record conflicts first)")
+                continue
             done, note = push(r)
             say(f"{'pushed ' if done else ''}{r}: {note}")
+            if not done and note.startswith("push to "):
+                part = "user" if r == person else "project"
+                rel = USER_RECORDS if part == "user" else PROJECT_RECORDS
+                if _conflict_count(r / rel):
+                    records(user, r, part)
+                    # Commit the re-exported conflict state so the next pull() does not see a dirty file.
+                    _ok, err = commit(r, [rel], "loome sync: records")
+                    if err:
+                        problems.append(f"{r}: commit failed: {err}")
+                    needs.append(f"{r}: record(s) changed on both sides; settle them with "
+                                 "`loome data conflicts` and `loome data resolve`")
+                else:
+                    problems.append(f"{r}: {note}")
     for p in problems:
         print(f"PROBLEM {p}", file=out)
     for n in needs:

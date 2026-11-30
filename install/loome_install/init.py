@@ -43,7 +43,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import extensions, repos, retention
+from . import extensions, pointers, repos, retention
 from . import sync as sync_mod
 from .common import LoomeError, dump_json, git, home, sha256_bytes, user_scope, write_atomic
 
@@ -374,10 +374,11 @@ def _tail(text: str, n: int) -> list[str]:
     return [line for line in text.strip().splitlines() if line.strip()][-n:]
 
 
-def _migrate_summary(text: str) -> list[str]:
-    """The parts of migrate's report that matter here: files, warnings, secret names. The rest
-    (covered, person, machine, dropped, notes) stays available from `migrate … --dry-run`."""
-    out, section, files, names = [], "", [], []
+def _migrate_summary(text: str, include_notes: bool = False) -> list[str]:
+    """The parts of migrate's report that matter here: files, warnings, secret names, and
+    optionally notes. The rest (covered, person, machine, dropped) stays available from
+    `migrate … --dry-run`."""
+    out, section, files, names, notes = [], "", [], [], []
     for line in text.splitlines():
         if line and not line.startswith(" "):
             section = line
@@ -393,10 +394,14 @@ def _migrate_summary(text: str) -> list[str]:
             out.append(item)
         elif section.startswith("Secrets"):
             names.append(item.split()[0])
+        elif include_notes and section.startswith("Notes"):
+            notes.append(item)
     summary = ", ".join(files) if len(files) <= 6 else f"{len(files)} files"
     out.insert(0, f"files: {summary or 'none'}")
     if names:
         out.append(f"secrets the connectors need (names only): {', '.join(names)}")
+    for note in notes:
+        out.append(f"note: {note}")
     return out
 
 
@@ -973,7 +978,7 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
             if capture:
                 m = _run([py, launcher, "migrate", "user", "--to", str(env_repo)] + _merge_flags(merge),
                          source)
-                for line in _migrate_summary(m.stdout + m.stderr):
+                for line in _migrate_summary(m.stdout + m.stderr, include_notes=True):
                     print(f"  {line}", file=out)
                 if m.returncode != 0:
                     print(f"loome init: migrate user exited {m.returncode}; stopped", file=out)
@@ -1313,8 +1318,33 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         for line in _tail(text, 4):
             print(f"  {line}", file=out)
         if not skip_conflicts and "CONFLICT" in text:
-            print("loome init: resolve the conflicts above, or rerun init with --skip-conflicts "
-                  "to leave your own entries in place", file=out)
+            user = user_scope()
+            conn_files = pointers.connector_files(source, user)
+            tables = pointers.connector_tables(source, user)
+            in_user = False
+            hit_files: list[str] = []
+            for line in text.splitlines():
+                s = line.strip()
+                if s.startswith("install: "):
+                    in_user = s == f"install: {user.label()}"
+                    continue
+                if not in_user or not s.startswith("CONFLICT "):
+                    continue
+                msg = s[len("CONFLICT "):]
+                matched = next((f for f in conn_files if msg.startswith((f"{f}:", f"{f} "))), None)
+                if matched and any(f"{t}." in msg or f": {t} " in msg for t in tables):
+                    if matched not in hit_files:
+                        hit_files.append(matched)
+            if hit_files and env_name == "local" and env_repo is not None \
+                    and (env_repo / "connectors.json").is_file():
+                where = " or ".join(f if os.path.isabs(f) else f"~/{f}" for f in hit_files)
+                print(f"  hint: migrate user captured these connectors (secret names only) into "
+                      f"{env_repo / 'connectors.json'}. Save any secret values first, then remove "
+                      f"the migrated entries from your host config ({where}) and rerun init, or "
+                      "rerun init with --skip-conflicts to leave your own entries in place.", file=out)
+            else:
+                print("loome init: resolve the conflicts above, or rerun init with --skip-conflicts "
+                      "to leave your own entries in place", file=out)
         return EXIT_BLOCKED
     if members:
         # The business repos in a second, separate restore: anything in their way is theirs,

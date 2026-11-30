@@ -222,6 +222,8 @@ class ConnectorExternalTests(ExtensionsTestCase):
             "doctor", script=self.home / ".loome/install/loome.py").stdout)
         # Moved off the recorded ref: no longer linked, doctor says why.
         dest = self.home / ".loome/local/external/team-skill"
+        sh(dest, "git", "config", "user.email", "test@example.invalid", env=self.env)
+        sh(dest, "git", "config", "user.name", "loome test", env=self.env)
         (dest / "x").write_text("x")
         sh(dest, "git", "add", ".", env=self.env)
         sh(dest, "git", "commit", "-qm", "local", env=self.env)

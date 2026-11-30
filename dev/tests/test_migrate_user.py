@@ -289,6 +289,29 @@ class MigrateUserTests(LoomeTestCase):
         self.assertNotIn("bad-ipv6", servers)
         self.assertIn("server bad-ipv6", dropped_items)
 
+    def test_missing_settings_file_preserves_merge_base(self):
+        self.ok(self.loome("install"))
+        self.ok(self.migrate())
+        import hashlib  # noqa: PLC0415
+        key = hashlib.sha256(str(self.person.resolve()).encode()).hexdigest()[:16]
+        base_file = self.home / ".loome/local/sync/base" / key / "environments/local.json"
+        self.assertTrue(base_file.is_file())
+
+        # Temporarily remove both settings files so environments/local.json has data=None.
+        (self.home / ".claude/settings.json").unlink()
+        (self.codex / "config.toml").unlink()
+        (self.codex / "rules/mine.rules").unlink()
+        self.ok(self.migrate())
+        self.assertTrue(base_file.is_file())  # merge base must not be unlinked
+
+        # Restore settings with one rule removed: three-way merge still sees the removal.
+        reduced = json.loads(json.dumps(SETTINGS))
+        reduced["permissions"]["allow"].remove("Bash(npm *)")
+        self.write(self.home / ".claude/settings.json", reduced)
+        self.ok(self.migrate())
+        allow = json.loads((self.person / "environments/local.json").read_text())["permissions"]["commands"]["allow"]
+        self.assertNotIn(["npm"], allow)
+
 
 if __name__ == "__main__":
     unittest.main()

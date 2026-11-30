@@ -877,7 +877,9 @@ def _emit(m: Migration, files: dict, target: Path, names: tuple, shown: str, wha
         theirs = _load_json(path) if is_json and path.is_file() else None
         if merge.always and data is None and theirs is not None and not merge.replace:
             # This machine has nothing for this file (a missing or reset host settings file):
-            # that is no reason to empty the repo's copy, which other machines share.
+            # that is no reason to empty the repo's copy, which other machines share, or forget
+            # the saved merge base from when this machine last wrote to it.
+            bases[name] = None
             plan.append((name, "unchanged", None))
             continue
         if theirs is not None and (merge.always or (merge.decides() and not _generated(path))) \

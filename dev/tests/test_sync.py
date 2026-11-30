@@ -303,6 +303,333 @@ class SafetyTests(SyncTestCase):
         self.assertEqual(plan.result("mine"), {"a": 2})
         self.assertEqual(plan.result("theirs"), {"a": {"b": 1}})
 
+    def test_clean_env_keeps_identity_and_auth_vars(self):
+        import os  # noqa: PLC0415
+        old = dict(os.environ)
+        os.environ.update({
+            "GIT_DIR": "/tmp/hook/.git",
+            "GIT_INDEX_FILE": "/tmp/hook/.git/index",
+            "GIT_WORK_TREE": "/tmp/hook",
+            "GIT_COMMON_DIR": "/tmp/hook/.git",
+            "GIT_OBJECT_DIRECTORY": "/tmp/hook/.git/objects",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/tmp/hook/.git/objects",
+            "GIT_QUARANTINE_PATH": "/tmp/hook/.git/quarantine",
+            "GIT_PREFIX": "sub/",
+            "GIT_IMPLICIT_WORK_TREE": "1",
+            "GIT_AUTHOR_NAME": "Alice",
+            "GIT_AUTHOR_EMAIL": "alice@example.invalid",
+            "GIT_COMMITTER_NAME": "Alice",
+            "GIT_COMMITTER_EMAIL": "alice@example.invalid",
+            "GIT_SSH_COMMAND": "ssh -i /tmp/key",
+            "GIT_ASKPASS": "/tmp/askpass",
+            "GIT_CONFIG_GLOBAL": "/tmp/gitconfig",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_SSL_CAINFO": "/tmp/ca.pem",
+        })
+        try:
+            cleaned = self.sync_mod._clean_env()
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        for dropped in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+                        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                        "GIT_QUARANTINE_PATH", "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE"):
+            self.assertNotIn(dropped, cleaned)
+        for kept in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME",
+                     "GIT_COMMITTER_EMAIL", "GIT_SSH_COMMAND", "GIT_ASKPASS",
+                     "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_SSL_CAINFO"):
+            self.assertIn(kept, cleaned)
+        # GIT_SSH_COMMAND reaches `loome init --person <ssh url>` when cloning env_repo.
+        marker = self.tmp / "ssh-called"
+        ssh_cmd = self.tmp / "fake-ssh.sh"
+        ssh_cmd.write_text(f"#!/bin/sh\necho called > '{marker}'\nexit 1\n")
+        ssh_cmd.chmod(0o755)
+        h_ssh, env_ssh = self.home_env("home-ssh")
+        env_ssh["GIT_SSH_COMMAND"] = str(ssh_cmd)
+        p = self.loome("init", "--to", str(h_ssh / "code/proj"), "--from", str(self.ws),
+                       "--person", "ssh://example.invalid/org/env.git", env=env_ssh)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertTrue(marker.is_file())
+
+    def test_uninstall_cleans_sync_hooks_and_merge_driver_in_project_and_env_repos(self):
+        hooks_dir = Path(self.g(self.target, "rev-parse", "--path-format=absolute",
+                                "--git-common-dir").stdout.strip()) / "hooks"
+        custom_hook = hooks_dir / "post-commit"
+        custom_hook.write_text("#!/bin/sh\nexit 0\n")
+        custom_hook.chmod(0o755)
+        self.assertTrue((hooks_dir / "pre-commit").is_file())
+        self.assertTrue((hooks_dir / "pre-push").is_file())
+        for repo in (self.target, self.env_repo):
+            self.assertIn("merge.loome-data.driver=", self.g(repo, "config", "--local", "--list").stdout)
+            attrs = Path(self.g(repo, "rev-parse", "--path-format=absolute", "--git-path",
+                                "info/attributes").stdout.strip())
+            self.assertIn("merge=loome-data", attrs.read_text())
+
+        self.ok(self.loome("uninstall", "--user"))
+
+        self.assertFalse((hooks_dir / "pre-commit").exists())
+        self.assertFalse((hooks_dir / "pre-push").exists())
+        self.assertTrue(custom_hook.is_file())  # user's own hook stays
+        for repo in (self.target, self.env_repo):
+            self.assertNotIn("merge.loome-data.driver", self.g(repo, "config", "--local", "--list").stdout)
+            attrs = Path(self.g(repo, "rev-parse", "--path-format=absolute", "--git-path",
+                                "info/attributes").stdout.strip())
+            self.assertNotIn("merge=loome-data", attrs.read_text() if attrs.is_file() else "")
+        # Subsequent 3-way git merge where both branches modify .loome/records.loome.jsonl
+        # works with git's default merge driver instead of failing on deleted loome_data.py.
+        rec = self.target / PROJECT_RECORDS
+        base_lines = [f"line-{i}\n" for i in range(8)]
+        rec.write_text("".join(base_lines))
+        self.g(self.target, "add", PROJECT_RECORDS)
+        self.g(self.target, "commit", "-qm", "base records")
+        self.g(self.target, "checkout", "-qb", "side")
+        side_lines = ["line-0-side\n", *base_lines[1:]]
+        rec.write_text("".join(side_lines))
+        self.g(self.target, "add", PROJECT_RECORDS)
+        self.g(self.target, "commit", "-qm", "side")
+        self.g(self.target, "checkout", "-q", "main")
+        main_lines = [*base_lines[:-1], "line-7-main\n"]
+        rec.write_text("".join(main_lines))
+        self.g(self.target, "add", PROJECT_RECORDS)
+        self.g(self.target, "commit", "-qm", "main")
+        merged = self.g(self.target, "merge", "-q", "--no-edit", "side")
+        self.assertEqual(merged.returncode, 0, merged.stdout + merged.stderr)
+        with self.assertRaises(self.sync_mod.LoomeError):
+            self.sync_mod.remove_merge_driver(self.tmp / "missing-source", self.target)
+
+    def test_two_machine_record_conflict_surfaces_in_store_and_resolves(self):
+        home_b, env_b = self.home_env("home-b-conflict")
+        target_b = home_b / "code/project-repo"
+        p = self.loome("init", "--to", str(target_b), "--clone", str(self.project_remote),
+                       "--person", f"file://{self.env_remote}", env=env_b)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+
+        # Machine A updates a decision and pushes.
+        data_a = self.home / ".loome/core/store/loome_data.py"
+        sh(self.target, sys.executable, "-B", str(data_a), "update", "9.9.9/D-01",
+           "--status", "rejected", env=self.env)
+        self.ok(self.loome("sync"))
+
+        # Machine B updates the same decision locally and commits without pulling first.
+        data_b = home_b / ".loome/core/store/loome_data.py"
+        sh(target_b, sys.executable, "-B", str(data_b), "update", "9.9.9/D-01",
+           "--title", "changed on B", env=env_b)
+        self.ok(self.loome("sync", "--no-push", env=env_b))
+        remote_before = self.g(self.project_remote, "rev-parse", "main").stdout
+
+        # Machine B syncs: rebase merge-driver stops on conflict, sync surfaces it as NEEDS YOU (exit 3)
+        # without losing the conflict or pushing an unresolved conflict upstream.
+        res = self.loome("sync", env=dict(env_b, GIT_EDITOR="false"))
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+        self.assertIn("loome data conflicts", res.stdout)
+        self.assertFalse(self.sync_mod._busy(target_b))
+        self.assertEqual(self.g(self.project_remote, "rev-parse", "main").stdout, remote_before)
+        conflicts = json.loads(sh(target_b, sys.executable, "-B", str(data_b),
+                                  "conflicts", env=env_b).stdout)["data"]
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0]["ours"]["data"]["title"], "changed on B")
+        self.assertEqual(conflicts[0]["theirs"]["data"]["status"], "rejected")
+
+        # Resolve and sync: pushes cleanly and Machine A fast-forwards.
+        sh(target_b, sys.executable, "-B", str(data_b), "resolve", "9.9.9/D-01",
+           "--take", "theirs", env=env_b)
+        self.ok(self.loome("sync", env=env_b))
+        self.assertNotEqual(self.g(self.project_remote, "rev-parse", "main").stdout, remote_before)
+        self.ok(self.loome("sync"))
+        got = json.loads(sh(self.target, sys.executable, "-B", str(data_a),
+                            "get", "9.9.9/D-01", env=self.env).stdout)["data"]
+        self.assertEqual(got["data"]["status"], "rejected")
+        self.assertEqual(got["conflicts"], [])
+
+        # Push-time race: upstream advances between Step 1 pull and Step 5 push; Step 5
+        # commits the re-exported conflict state cleanly so resolve + next sync succeeds.
+        sh(self.target, sys.executable, "-B", str(data_a), "update", "9.9.9/D-01",
+           "--title", "race A", env=self.env)
+        self.ok(self.loome("sync", "--no-push"))
+        sh(target_b, sys.executable, "-B", str(data_b), "update", "9.9.9/D-01",
+           "--title", "race B", env=env_b)
+        import io, os  # noqa: E401, PLC0415
+        from loome_install import common  # noqa: PLC0415
+        buf = io.StringIO()
+        orig_pull = self.sync_mod.pull
+        pushed_a = False
+
+        def pull_then_race(repo: Path):
+            nonlocal pushed_a
+            res_pull = orig_pull(repo)
+            if not pushed_a and repo.resolve() == target_b.resolve():
+                pushed_a = True
+                self.g(self.target, "push", "-q", "origin", "main")
+            return res_pull
+
+        old_env = dict(os.environ)
+        os.environ.update(env_b)
+        self.sync_mod.pull = pull_then_race
+        try:
+            code = self.sync_mod.run(home_b / ".loome", common.user_scope(), target_b.resolve(),
+                                     None, False, None, buf)
+        finally:
+            self.sync_mod.pull = orig_pull
+            os.environ.clear()
+            os.environ.update(old_env)
+        self.assertEqual(code, 3, buf.getvalue())
+        self.assertIn("loome data conflicts", buf.getvalue())
+        self.assertEqual(self.g(target_b, "status", "--porcelain", "--untracked-files=no",
+                                env=env_b).stdout, "")
+        sh(target_b, sys.executable, "-B", str(data_b), "resolve", "9.9.9/D-01",
+           "--take", "theirs", env=env_b)
+        self.ok(self.loome("sync", env=env_b))
+
+    def test_pull_and_push_failures_exit_nonzero(self):
+        # _records_export_ok rejects files with meta on line 1 followed by git conflict markers or truncation.
+        bad_markers = self.tmp / "bad-markers.jsonl"
+        bad_markers.write_text('{"schema": 1, "type": "meta"}\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\n')
+        self.assertFalse(self.sync_mod._records_export_ok(bad_markers))
+        bad_trunc = self.tmp / "bad-trunc.jsonl"
+        bad_trunc.write_text('{"schema": 1, "type": "meta"}\n')
+        self.assertFalse(self.sync_mod._records_export_ok(bad_trunc))
+
+        # Pull failure: dirty tracked file in project repo blocks pull, leaves records/HEAD untouched, exits 1.
+        (self.target / "AGENTS_LOCAL.md").write_text("x\n")
+        self.g(self.target, "add", "AGENTS_LOCAL.md")
+        self.g(self.target, "commit", "-qm", "track")
+        data_a = self.home / ".loome/core/store/loome_data.py"
+        sh(self.target, sys.executable, "-B", str(data_a), "add", "decision",
+           "--title", "blocked write", "--project", "team-x", env=self.env)
+        head_before = self.g(self.target, "rev-parse", "HEAD").stdout
+        rec_before = (self.target / PROJECT_RECORDS).read_bytes()
+        (self.target / "AGENTS_LOCAL.md").write_text("dirty\n")
+        p = self.loome("sync")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("PROBLEM", p.stdout)
+        self.assertIn("uncommitted changes", p.stdout)
+        self.assertEqual(self.g(self.target, "rev-parse", "HEAD").stdout, head_before)
+        self.assertEqual((self.target / PROJECT_RECORDS).read_bytes(), rec_before)
+        self.g(self.target, "checkout", "--", "AGENTS_LOCAL.md")
+        # Busy repo (--no-push during rebase-merge): skipped without mutating records or detached HEAD.
+        rebase_dir = Path(self.g(self.target, "rev-parse", "--path-format=absolute",
+                                 "--git-path", "rebase-merge").stdout.strip())
+        rebase_dir.mkdir()
+        try:
+            pb = self.loome("sync", "--no-push")
+        finally:
+            rebase_dir.rmdir()
+        self.assertEqual(pb.returncode, 1, pb.stdout + pb.stderr)
+        self.assertIn("rebase or merge in progress", pb.stdout)
+        self.assertEqual(self.g(self.target, "rev-parse", "HEAD").stdout, head_before)
+        self.assertEqual((self.target / PROJECT_RECORDS).read_bytes(), rec_before)
+
+        # Push failure: remote pre-receive hook rejects push, sync exits 1.
+        hook = self.project_remote / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\necho rejected >&2\nexit 1\n")
+        hook.chmod(0o755)
+        (self.target / "push_fail.md").write_text("x\n")
+        self.g(self.target, "add", "push_fail.md")
+        self.g(self.target, "commit", "-qm", "local ahead")
+        p = self.loome("sync")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("PROBLEM", p.stdout)
+        self.assertIn("push to", p.stdout)
+
+        # Pull rebase failure on non-records conflict aborts rebase cleanly and exits 1.
+        hook.unlink()
+        self.ok(self.loome("sync"))
+        other = self.tmp / "other-conflict-clone"
+        sh(self.tmp, "git", "clone", "-q", str(self.project_remote), str(other), env=self.env)
+        (other / "CONFLICT.md").write_text("from other\n")
+        self.g(other, "add", "CONFLICT.md")
+        self.g(other, "commit", "-qm", "other")
+        self.g(other, "push", "-q", "origin", "main")
+        (self.target / "CONFLICT.md").write_text("from local\n")
+        self.g(self.target, "add", "CONFLICT.md")
+        self.g(self.target, "commit", "-qm", "local")
+        p = self.loome("sync")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("PROBLEM", p.stdout)
+        self.assertFalse(self.sync_mod._busy(self.target))
+
+    def test_remote_env_repo_changes_surface_as_stale_restore_in_sync_and_doctor(self):
+        home_b, env_b = self.home_env("home-b-drift")
+        target_b = home_b / "code/project-repo"
+        p = self.loome("init", "--to", str(target_b), "--clone", str(self.project_remote),
+                       "--person", f"file://{self.env_remote}", env=env_b)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+
+        # Machine B adds a new allow rule, a new user connector, and a new user skill, then syncs.
+        sb = json.loads((home_b / ".claude/settings.json").read_text())
+        sb["permissions"]["allow"].append("Bash(make fmt *)")
+        (home_b / ".claude/settings.json").write_text(json.dumps(sb))
+        env_b_repo = home_b / "code/env"
+        (env_b_repo / "connectors.json").write_text(json.dumps(
+            {"servers": {"wiki": {"url": "https://wiki.example.invalid/mcp"}}}))
+        (env_b_repo / "skills/b-skill").mkdir(parents=True)
+        (env_b_repo / "skills/b-skill/SKILL.md").write_text("---\nname: b-skill\ndescription: b\n---\n")
+        self.g(env_b_repo, "add", "-A", env=env_b)
+        self.g(env_b_repo, "commit", "-qm", "b additions", env=env_b)
+        self.ok(self.loome("sync", env=env_b))
+
+        # Machine A syncs: pulls Machine B's changes, surfaces unapplied changes + restore command.
+        sa = self.ok(self.loome("sync"))
+        self.assertIn("restore --env local --person", sa.stdout)
+        self.assertIn("make fmt", sa.stdout)
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertIn("not yet applied on this machine", doc.stdout)
+        self.assertIn("make fmt", doc.stdout)
+        self.assertIn("wiki", doc.stdout)
+        self.assertIn("b-skill", doc.stdout)
+        self.assertIn("restore --env local --person", doc.stdout)
+
+        # Running restore applies them onto Machine A and clears the doctor warning.
+        r = self.loome("restore", "--env", "local", "--person", str(self.env_repo))
+        self.assertIn(r.returncode, (0, 3), r.stdout + r.stderr)
+        self.assertIn("Bash(make fmt:*)", json.loads(self.settings_file.read_text())["permissions"]["allow"])
+        self.assertIn("wiki", json.loads((self.home / ".claude.json").read_text())["mcpServers"])
+        self.assertTrue((self.home / ".claude/skills/b-skill/SKILL.md").is_file())
+        doc2 = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("not yet applied on this machine", doc2.stdout)
+
+    def test_sync_push_false_still_pulls_remote_changes(self):
+        home_b, env_b = self.home_env("home-b-pull")
+        target_b = home_b / "code/project-repo"
+        self.assertEqual(self.loome("init", "--to", str(target_b), "--clone", str(self.project_remote),
+                                    "--person", f"file://{self.env_remote}", env=env_b).returncode, 3)
+        data_b = home_b / ".loome/core/store/loome_data.py"
+        sh(target_b, sys.executable, "-B", str(data_b), "add", "decision", "--title", "from B",
+           "--project", "team-x", env=env_b)
+        self.ok(self.loome("sync", env=env_b))
+
+        cfg = self.home / ".loome/config/loome.json"
+        data = json.loads(cfg.read_text())
+        data["sync"] = {"push": False}
+        cfg.write_text(json.dumps(data))
+        data_a = self.home / ".loome/core/store/loome_data.py"
+        sh(self.target, sys.executable, "-B", str(data_a), "add", "decision", "--title", "local A only",
+           "--project", "team-x", env=self.env)
+        remote_before = self.g(self.project_remote, "rev-parse", "main").stdout
+        p = self.ok(self.loome("sync"))
+        self.assertIn("no push", p.stdout)
+        self.assertNotIn("pushed", p.stdout)
+        self.assertEqual(self.g(self.project_remote, "rev-parse", "main").stdout, remote_before)
+        titles = [r["data"]["title"] for r in json.loads(
+            sh(self.target, sys.executable, "-B", str(data_a), "q", "--kind", "decision",
+               env=self.env).stdout)["data"]]
+        self.assertIn("from B", titles)
+
+    def test_doctor_unsynced_detects_repo_records_with_empty_or_missing_store(self):
+        # Empty store (store initialized, 0 records for project) while repo file has records.
+        db = self.home / ".loome/local/data/loome.db"
+        db.unlink()
+        sh(self.target, sys.executable, "-B", str(self.home / ".loome/core/store/loome_data.py"),
+           "init", env=self.env)
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertIn("records not yet synced", doc.stdout)
+        self.assertIn(PROJECT_RECORDS, doc.stdout)
+        # Missing store completely while repo file has records.
+        db.unlink()
+        doc2 = self.ok(self.loome("doctor", "--user"))
+        self.assertIn("records not yet synced", doc2.stdout)
+        self.assertIn(PROJECT_RECORDS, doc2.stdout)
+
 
 class OtherEnvironmentTests(SyncTestCase):
     """The same repos set up a cloud run, a bot worktree and a colleague, each with its own
@@ -364,6 +691,37 @@ class OtherEnvironmentTests(SyncTestCase):
         self.assertEqual(s["permissions"]["allow"].count("Bash(their-tool *)"), 1)  # theirs untouched
         self.assertFalse((mine / "environments").exists())  # nothing captured outside local
         self.assertEqual(self.g(self.env_remote, "rev-parse", "main").stdout, self.env_head)
+
+    def test_bot_sync_does_not_pull_env_repo_or_flag_user_records(self):
+        home_d, env_d = self.home_env("bot-no-pull")
+        target = home_d / "code/project"
+        p = self.loome("init", "--env", "bot", "--to", str(target), "--clone", str(self.project_remote),
+                       "--person", f"file://{self.env_remote}", "--yes", env=env_d)
+        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+        bot_env_repo = home_d / "code/env"
+        bot_env_before = self.g(bot_env_repo, "rev-parse", "HEAD", env=env_d).stdout
+        # Owner pushes a new commit to env_remote.
+        (self.env_repo / "README.md").write_text("owner update\n")
+        self.g(self.env_repo, "commit", "-qam", "owner update")
+        self.ok(self.loome("sync"))
+        self.assertNotEqual(self.g(self.env_remote, "rev-parse", "main").stdout, self.env_head)
+        # Bot's sync must not pull or touch the owner's env repo, and doctor does not ask bot to sync user records.
+        self.ok(self.loome("sync", env=env_d))
+        self.assertEqual(self.g(bot_env_repo, "rev-parse", "HEAD", env=env_d).stdout, bot_env_before)
+        doc = self.ok(self.loome("doctor", "--user", env=env_d))
+        self.assertNotIn("records.loome.jsonl", doc.stdout)
+
+    def test_non_local_envs_without_person_on_fresh_home(self):
+        for env_name in ("cloud", "bot", "colleague"):
+            with self.subTest(env_name=env_name):
+                h, env = self.home_env(f"fresh-{env_name}")
+                target = h / "code/project"
+                p = self.loome("init", "--env", env_name, "--to", str(target),
+                               "--clone", str(self.project_remote), "--yes", env=env)
+                self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+                self.assertIn(f"none (environment {env_name}: no person layer", p.stdout)
+                self.assertFalse((h / "code/loome-env").exists())
+                self.ok(self.loome("doctor", "--user", env=env))
 
 
 if __name__ == "__main__":

@@ -351,6 +351,49 @@ class InitTests(InitTestCase):
         self.assertEqual(self.loome("init", "--to", str(self.target),
                                     "--person-skill", "project/skills/weekly").returncode, 2)
 
+    def test_first_machine_with_user_mcp_servers_surfaces_notes_and_guides_conflict(self):
+        claude_json = self.home / ".claude.json"
+        claude_json.write_text(json.dumps({"mcpServers": {
+            "my_srv": {"command": "npx", "args": ["-y", "my-srv"],
+                       "env": {"MY_TOKEN": FAKE_TOKEN}}}}))
+        p = self.init("--drop", "modules/mixed", "--drop", "modules/notes")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        # Step 2 surfaces the migrate user note instead of hiding it, and writes secret names only.
+        self.assertIn("note:", p.stdout)
+        self.assertIn("remove the migrated servers", p.stdout)
+        env_conn = self.code / "loome-env" / "connectors.json"
+        self.assertTrue(env_conn.is_file())
+        self.assertNotIn(FAKE_TOKEN, env_conn.read_text())
+        # Step 9 guides the user clearly on the conflict and points to connectors.json + host file.
+        self.assertIn("CONFLICT", p.stdout)
+        self.assertIn("mcpServers.my_srv already exists", p.stdout)
+        self.assertIn("hint: migrate user captured these connectors", p.stdout)
+        self.assertIn("~/.claude.json", p.stdout)
+        self.assertNotIn("config.toml", p.stdout)
+        self.assertIn("rerun init with --skip-conflicts", p.stdout)
+        self.assertIn(str(env_conn), p.stdout)
+        # Removing the migrated entry from ~/.claude.json lets rerun init succeed.
+        claude_json.write_text("{}\n")
+        p2 = self.init("--drop", "modules/mixed", "--drop", "modules/notes")
+        self.assertEqual(p2.returncode, 3, p2.stdout + p2.stderr)
+        rendered = json.loads(claude_json.read_text())["mcpServers"]["my_srv"]
+        self.assertIn("secret-exec", rendered["args"])
+        self.assertNotIn(FAKE_TOKEN, claude_json.read_text())
+        self.assertIn("# MY_TOKEN=", (self.home / ".loome/secrets.env").read_text())
+
+    def test_first_machine_with_user_mcp_servers_skip_conflicts(self):
+        claude_json = self.home / ".claude.json"
+        claude_json.write_text(json.dumps({"mcpServers": {
+            "my_srv": {"command": "npx", "args": ["-y", "my-srv"],
+                       "env": {"MY_TOKEN": FAKE_TOKEN}}}}))
+        p = self.init("--drop", "modules/mixed", "--drop", "modules/notes", "--skip-conflicts")
+        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+        self.assertIn(FAKE_TOKEN, claude_json.read_text())
+        self.assertRegex(p.stdout, r"NOTE\s+skipped, your entry is left in place: .*mcpServers\.my_srv")
+        doc = self.loome("doctor", "--user")
+        self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+        self.assertRegex(doc.stdout, r"WARN .*pointer skipped.*mcpServers\.my_srv")
+
 
 class ReposSyncTests(InitTestCase):
     """Sessions in a business repo the project registers get the project's rules (repos sync)."""

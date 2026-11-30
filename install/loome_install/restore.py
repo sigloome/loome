@@ -438,8 +438,9 @@ def _clones(user: Scope) -> list[str]:
 
 
 def teardown(source: Path, user: Scope, out) -> int:
-    """Before a user uninstall: take loome's connectors and retention pointers out of
-    every clone restore projected into. Returns the number of clones left with conflicts."""
+    """Before a user uninstall: take loome's connectors, retention pointers, sync hooks, and
+    data merge driver out of every clone restore projected into (and the env repo when
+    everything clears). Returns the number of clones left with conflicts."""
     left = 0
     for name in _clones(user):
         clone = Path(name)
@@ -450,8 +451,28 @@ def teardown(source: Path, user: Scope, out) -> int:
             print(f"CONFLICT {c}", file=out)
         left += bool(conflicts)
         retention.remove(clone)
-        print(f"clone {clone}: retention pointers removed"
-              + ("" if conflicts else ", loome connectors removed"), file=out)
+        hooks_removed = sync.remove_hooks(clone)
+        driver_removed = sync.remove_merge_driver(source, clone)
+        parts = ["retention pointers removed"]
+        if hooks_removed:
+            parts.append("sync hooks removed")
+        if driver_removed:
+            parts.append("merge driver removed")
+        if not conflicts:
+            parts.append("loome connectors removed")
+        print(f"clone {clone}: {', '.join(parts)}", file=out)
+    if not left:
+        env_dir = sync.env_repo(user)
+        if env_dir is not None:
+            hooks_removed = sync.remove_hooks(env_dir)
+            driver_removed = sync.remove_merge_driver(source, env_dir)
+            parts = []
+            if hooks_removed:
+                parts.append("sync hooks removed")
+            if driver_removed:
+                parts.append("merge driver removed")
+            if parts:
+                print(f"env repo {env_dir}: {', '.join(parts)}", file=out)
     return left
 
 
