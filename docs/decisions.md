@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [technical|loome] [permission-prompt audit across Claude Code, Codex and Antigravity, with short single-prompt mode](decisions/permissions-and-prompts.md#2026-11-30-permission-prompt-audit-across-claude-code-codex-and-antigravity-with-short-single-prompt-mode)
 - 2026-11-30 [product|loome] [bot deployment with common project configs and Docker cloud-setup verification](decisions/bot-and-channels.md#2026-11-30-bot-deployment-with-common-project-configs-and-docker-cloud-setup-verification)
 - 2026-11-30 [product|loome] [simpler init and optional repo discovery](decisions/install-and-scope.md#2026-11-30-simpler-init-and-optional-repo-discovery)
 - 2026-11-30 [technical|loome] [secrets-guard hook and doctor safety: decided by the agent](decisions/permissions-and-prompts.md#2026-11-30-secrets-guard-hook-and-doctor-safety-decided-by-the-agent)

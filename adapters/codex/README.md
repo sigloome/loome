@@ -68,3 +68,7 @@ If the rules are missing on Codex, the agent can still read `core/router.md`, an
 `trust_project()` appends `[projects."<clone>"] trust_level = "trusted"` to `$CODEX_HOME/config.toml` when the clone has no entry, so Codex loads the clone's generated `.codex/config.toml`. An entry the user set to another level is left alone and reported. The result is parsed before it is written.
 
 Migration (`migrate_read`, used by `loome migrate config`): reads `.codex/config.toml` (`mcp_servers`, with `bearer_token_env_var` and `env_http_headers` as secret names; timeouts and other keys are reported as dropped), `.codex/rules/*.rules` (plain `prefix_rule`s; loome's own file is skipped) and `.codex/hooks.json`.
+
+## Permission audit
+
+`permission_audit/` supplies Codex's rollout collector (`collector.py`) and host guide (`guide.md`) for `core/skills/auditing-permission-prompts/`.

@@ -39,3 +39,7 @@ Of `core/hooks/`, Antigravity registers `session-rules` (`SessionStart`), `commi
 
 - `migrate_read(repo)` reads `<repo>/.agents/mcp_config.json` (stdio and HTTP), `<repo>/.agents/hooks.json`, and registers `GEMINI.md` as an instructions file.
 - `migrate_read_user(ctx)` reads `~/.gemini/config/mcp_config.json` (skipping loome-owned launchers) and `~/.gemini/antigravity-cli/settings.json` (permission rules and non-loome posture keys).
+
+## Permission audit
+
+`permission_audit/` supplies Antigravity's transcript collector (`collector.py`) and host guide (`guide.md`) for `core/skills/auditing-permission-prompts/`.

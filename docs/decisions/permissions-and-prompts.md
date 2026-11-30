@@ -2,6 +2,20 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (permission-prompt audit across Claude Code, Codex and Antigravity, with short single-prompt mode)
+
+Labels: type=technical, scope=loome
+
+- **`auditing-permission-prompts` moves from `adapters/claude-code/skills/` to `core/skills/`** and is converted to loome's rubric format (`PP-1`–`PP-10`). Core files name no specific host tool; host-specific log/transcript collection and config rules live under `adapters/<host>/permission_audit/` (`collector.py` and `guide.md`) for `claude-code`, `codex`, and `antigravity`, discovered dynamically by `scripts/audit.py`.
+- **Two modes:** single-prompt (`S`, triggered right after a permission prompt with bare skill invocation, a short cue, or a pasted UI reason — skips the 14-day scan and answers in four compact lines before waiting for confirmation) and batch audit (`B`, periodic multi-host audit with `--host all|<name>`).
+- **Coverage honesty:** where a host's transcripts do not log interactive approval clicks or wait times (Codex rollouts, Antigravity `transcript.jsonl`, Claude CLI-only sessions), the collector reports `coverage: "transcripts-only"` with explicit notes and still captures escalations, sandbox blocks, question tools, and `"continue"` nudges.
+
+### 用户原话
+
+> @[Quote: If you do want to fix just that one prompt on the spot] I want to do it, but with less text
+
+> and does the skill fit in agy, codex? if not fix it
+
 ## 2026-11-30 (secrets-guard hook and doctor safety: decided by the agent)
 
 Labels: type=technical, scope=loome
