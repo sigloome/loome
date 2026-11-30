@@ -300,8 +300,12 @@ def discard(path):
 
 def task_dirs(pattern):
     tasks_root = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench"))) / "tasks"
-    pat = pattern if os.path.isabs(pattern) else str(tasks_root / pattern)
-    return sorted(Path(p) for p in glob.glob(pat) if (Path(p) / "task.toml").is_file())
+    # Comma-separated globs select several task sets ("add-skill-*,doc-budget-hook").
+    found = set()
+    for one in (x for x in pattern.split(",") if x):
+        pat = one if os.path.isabs(one) else str(tasks_root / one)
+        found |= {Path(p) for p in glob.glob(pat) if (Path(p) / "task.toml").is_file()}
+    return sorted(found)
 
 
 def run_all(oracle, tasks, arms, out_root, repeat=1, cleanup=False, log=None):

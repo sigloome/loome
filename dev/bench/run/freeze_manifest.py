@@ -90,8 +90,12 @@ def git(repo, *args) -> str:
 
 def task_dirs(pattern: str) -> list[Path]:
     root = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench"))) / "tasks"
-    pat = pattern if os.path.isabs(pattern) else str(root / pattern)
-    return sorted(Path(p) for p in glob.glob(pat) if (Path(p) / "task.toml").is_file())
+    # Comma-separated globs select several task sets ("add-skill-*,doc-budget-hook").
+    found = set()
+    for one in (x for x in pattern.split(",") if x):
+        pat = one if os.path.isabs(one) else str(root / one)
+        found |= {Path(p) for p in glob.glob(pat) if (Path(p) / "task.toml").is_file()}
+    return sorted(found)
 
 
 def grader_hashes(task_dirs_: list[Path]) -> dict[str, str]:
