@@ -4,6 +4,7 @@ The engineering lifecycle the [`development-workflow`](../../skills/development-
 
 ```mermaid
 flowchart TD
+  P0[Optional: product prototype on a proto/ branch] -. handoff .-> A
   A[Read the requirement and existing records] --> B[Map repos and same-name worktrees]
   B --> C[Split tasks and define interfaces]
   C --> D[Design, plan, and get needed confirmations]
@@ -20,9 +21,10 @@ flowchart TD
 
 | Phase | Evidence needed to enter it | Work-item status |
 | --- | --- | --- |
-| `selected` | the iteration and task identities and scope; it does not mean development started | `ready` |
+| `prototype` | optional, only for work that starts as a product prototype: the iteration is created in it (`data update <iteration> --set phase=prototype --status draft`); a product manager builds the prototype on its own `proto/<name>` branch and records product and technical decisions and acceptance cases ([prototype-flow.md](prototype-flow.md)) | `draft` |
+| `selected` | the iteration and task identities and scope; it does not mean development started. Coming from `prototype`, also `handoff`: `prototype_branch` (`proto/<name>`), `acceptance_cases` (more than 0) and `open_product_decisions: 0`; `gate advance` also refuses while the iteration has no `acceptance` criteria or a product decision linked to it is still `proposed` | `ready` |
 | `prepared` | `readiness`: repos, toolchain, isolated worktree and interface boundaries checked | `in_progress` |
-| `planned` | `plan`: task graph, acceptance, owned files and dependencies settled; needed design and plan confirmations obtained. `ui_basis`: each page's design basis | `in_progress` |
+| `planned` | `plan`: task graph, acceptance, owned files and dependencies settled; needed design and plan confirmations obtained. `ui_basis`: each page's design basis. after a prototype handoff, `gate advance` also refuses while a `technical` decision linked to the iteration is still `proposed` | `in_progress` |
 | `implementing` | `plan`; actual work sessions are recorded per task | `in_progress` |
 | `verified` | `tests` (`test_count > 0`), `review`, `render` (automated functional rendering); actual changes, cross-repo scenarios, commands and limits | `verifying` (testing) |
 | `mr_ready` | `tests`, `review`, `specs`, `render`; each repo's check report and semantic review, in the repo's format | `verifying` (testing) |

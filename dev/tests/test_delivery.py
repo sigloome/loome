@@ -590,6 +590,55 @@ class GateTests(DeliveryTestCase):
         f = self.evidence("verified", v, kind="bug")
         self.assertIn("regression_test", self.fails("gate", "check", "--evidence", str(f))["message"])
 
+    def test_prototype_handoff_needs_settled_product_decisions(self):
+        """docs/prototype-flow.md: prototype -> selected is the engineering handoff."""
+        self.data_cli("init")
+        it = self.data_cli("add", "iteration", "--title", "Course price prototype", "--status", "draft",
+                           "--set", "phase=prototype", "--set", 'legacy=["r1"]')["record"]
+        handoff = {"prototype_branch": "proto/course-price", "acceptance_cases": 2,
+                   "open_product_decisions": 0}
+        f = self.evidence("selected", {"handoff": self.passed(**handoff)})
+        self.assertIn("no acceptance criteria", self.fails("gate", "advance", "r1", "--phase", "selected",
+                                                           "--evidence", str(f), "--by", "pm", error="gate")["message"])
+        self.data_cli("update", it["alias"], "--set",
+                      'acceptance=["Given a course, the list shows its price per lesson", "Sold-out courses show no price"]')
+        prod = self.data_cli("add", "decision", "--title", "Price shows per lesson",
+                             "--set", "type=product")["record"]
+        tech = self.data_cli("add", "decision", "--title", "Cache prices client side",
+                             "--set", "type=technical")["record"]
+        for dec in (prod, tech):
+            self.data_cli("link", dec["alias"], "applies_to", it["alias"])
+        self.ok("gate", "check", "--evidence", str(f))
+        # The store still has an open product decision: the evidence alone does not pass.
+        err = self.fails("gate", "advance", "r1", "--phase", "selected", "--evidence", str(f), "--by", "pm",
+                         error="gate")
+        self.assertIn(prod["alias"], err["message"])
+        self.assertNotIn(tech["alias"], err["message"])  # technical ones stay provisional
+        self.data_cli("update", prod["alias"], "--status", "decided")
+        for bad, word in (({"prototype_branch": "feature/course-price"}, "proto/"),
+                          ({"acceptance_cases": 0}, "acceptance_cases"),
+                          ({"open_product_decisions": 1}, "open_product_decisions")):
+            g = self.evidence("selected", {"handoff": self.passed(**{**handoff, **bad})}, name="bad.json")
+            self.assertIn(word, self.fails("gate", "check", "--evidence", str(g), code=1, error="gate")["message"])
+        out = self.ok("gate", "advance", "r1", "--phase", "selected", "--evidence", str(f), "--by", "pm")
+        self.assertEqual((out["phase"], out["status"]), ("selected", "ready"))
+        # Engineering settles the provisional technical decision before the plan.
+        prep = self.evidence("prepared", {"readiness": self.passed()}, name="prep.json")
+        self.ok("gate", "advance", "r1", "--phase", "prepared", "--evidence", str(prep), "--by", "dev")
+        plan = self.evidence("planned", {"plan": self.passed(), "ui_basis": self.passed(no_ui_reason="x")},
+                             name="plan.json")
+        err = self.fails("gate", "advance", "r1", "--phase", "planned", "--evidence", str(plan), "--by", "dev",
+                         error="gate")
+        self.assertIn(tech["alias"], err["message"])
+        new = self.data_cli("add", "decision", "--title", "Prices come from the server", "--status", "decided",
+                            "--set", "type=technical", "--set", "reason=prices change during a sale")["record"]
+        self.data_cli("link", new["alias"], "applies_to", it["alias"])
+        self.data_cli("link", new["alias"], "supersedes", tech["alias"])  # replaced whole: drops out
+        self.ok("gate", "advance", "r1", "--phase", "planned", "--evidence", str(plan), "--by", "dev")
+        # The engineering lifecycle then runs as usual, and there is no way back to prototype.
+        self.assertIn("one at a time", self.fails("gate", "advance", "r1", "--phase", "prototype",
+                                                  "--evidence", str(f), "--by", "pm", error="state")["message"])
+
     def test_advance_records_phase_and_status(self):
         a = self.add("g1", "page", "chat", "--kind", "bug")
         self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--repro", "t.py",
@@ -616,6 +665,10 @@ class GateTests(DeliveryTestCase):
         plan.update(root_cause=self.passed(), fix_decision=self.passed(choice="A", candidates=[
             {"name": "A", "result": "repro green"}, {"name": "B", "result": "repro still red"}]))
         f = self.evidence("planned", plan)
+        # Outside the prototype flow a proposed technical decision does not block the plan.
+        self.data_cli("init")
+        tech = self.data_cli("add", "decision", "--title", "Index the table", "--set", "type=technical")["record"]
+        self.data_cli("link", tech["alias"], "applies_to", "r1")
         self.ok("gate", "advance", "r1", "--phase", "planned", "--evidence", str(f), "--by", "agent")
         self.ok("gate", "advance", "r1", "--phase", "implementing", "--evidence", str(f), "--by", "agent")
         v = {**plan, "tests": self.passed(test_count=2), "review": self.passed(),

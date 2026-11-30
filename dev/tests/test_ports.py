@@ -1,0 +1,249 @@
+"""Dev server ports and leases (core/delivery-workflow/docs/ports.md).
+
+Drives `delivery.py ports …` and `delivery.py lease …` through subprocess with a fake HOME,
+a temporary project config and lease directory, and real listening sockets on loopback.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+CLI = REPO / "core" / "delivery-workflow" / "delivery.py"
+sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+
+import ports  # noqa: E402
+
+
+def free_port_or(default: int) -> int:
+    try:
+        return free_port()
+    except PermissionError:
+        return default
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class PortsCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="loome-ports-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "home").mkdir()
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("LEASE_DIR", "LEASE_HOLDER", "LOOME_PROJECT_CONFIG", "LOOME_STATE_ROOT")}
+        self.env.update(HOME=str(self.tmp / "home"), LEASE_DIR=str(self.tmp / "leases"))
+        self.config = self.tmp / "project.json"
+        self.listeners = []
+
+    def listen(self, port: int, family=socket.AF_INET, host="127.0.0.1") -> None:
+        s = socket.socket(family, socket.SOCK_STREAM)
+        s.bind((host, port))
+        s.listen()
+        self.listeners.append(s)
+        self.addCleanup(s.close)
+
+    def declare(self, services: dict) -> None:
+        self.config.write_text(json.dumps({"delivery": {"project": "demo", "ports": {"services": services}}}))
+
+    def cli(self, *args, expect=0, env=None):
+        proc = subprocess.run([sys.executable, "-B", str(CLI), "--config", str(self.config), *args],
+                              capture_output=True, text=True, env={**self.env, **(env or {})}, cwd=self.tmp)
+        self.assertEqual(proc.returncode, expect, f"{args}: {proc.stdout}\n{proc.stderr}")
+        return proc
+
+    def data(self, *args, **kw):
+        out = json.loads(self.cli(*args, **kw).stdout)
+        return out["data"] if out["ok"] else out["error"]
+
+
+class ConfigTests(unittest.TestCase):
+    """The two clashes the port lists exist for, in generic names: an app's web server and an
+    admin site both defaulting to 8080, and the admin's dev default 8081 being the port the
+    app's dev proxy forwards a path to."""
+
+    BASE = {
+        "admin-web": {"repo": "admin", "ports": [8080], "singleton": True,
+                      "note": "the shell's iframe points at :8080"},
+        "app-proxy-target": {"repo": "app", "ports": [8081], "singleton": True,
+                             "note": "the app's dev proxy forwards /web/student here"},
+        "app-web": {"repo": "app", "ports": [8090, 8091, 8092],
+                    "command": ["npm", "run", "start:web", "--", "--port", "{port}"]},
+    }
+
+    def load(self, services):
+        return ports.load({"ports": {"services": services}})
+
+    def test_known_clashes_cannot_be_declared(self):
+        spec = self.load(self.BASE)
+        self.assertEqual(spec["services"]["admin-web"]["lease"], "port-admin-web")
+        self.assertIsNone(spec["services"]["app-web"]["lease"])
+        clash_8080 = {**self.BASE, "app-web": {**self.BASE["app-web"], "ports": [8080, 8090]}}
+        with self.assertRaises(ports.PortsError) as err:
+            self.load(clash_8080)
+        self.assertIn("port 8080 is declared by both admin-web and app-web", str(err.exception))
+        clash_8081 = {**self.BASE, "admin-dev": {"repo": "admin", "ports": [8081]}}
+        with self.assertRaisesRegex(ports.PortsError, "8081 is declared by both app-proxy-target and admin-dev"):
+            self.load(clash_8081)
+
+    def test_invalid_declarations(self):
+        for bad, words in (
+                ({"a": {"ports": []}}, "non-empty list"),
+                ({"a": {"ports": [8080, 8080]}}, "twice"),
+                ({"a": {"ports": [70000]}}, "port numbers"),
+                ({"a": {"ports": [1, 2], "singleton": True}}, "exactly one port"),
+                ({"a": {"ports": [1], "lease": "x"}}, "only a singleton"),
+                ({"a": {"ports": [1], "cmd": ["x"]}}, "unknown keys cmd"),
+                ({"A": {"ports": [1]}}, "service name"),
+                ({"a": {"ports": [1], "command": ["x", "{port:b}"]}, "b": {"ports": [2]}}, "singleton service"),
+                ({"a": {"ports": [1], "env": {"X": "{port:nope}"}}}, "singleton service")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ports.PortsError, words):
+                self.load(bad)
+        self.assertEqual(ports.load({}), {"services": {}})
+
+    def test_render_fills_own_and_singleton_ports(self):
+        spec = self.load({**self.BASE, "app-web": {
+            **self.BASE["app-web"], "env": {"STUDENT": "http://127.0.0.1:{port:app-proxy-target}"}}})
+        out = ports.preflight(spec, "app-web", None, None, probe=lambda p: p == 8090)
+        self.assertEqual((out["port"], out["skipped_busy"]), (8091, [8090]))
+        self.assertEqual(out["command"][-1], "8091")
+        self.assertEqual(out["env"], {"STUDENT": "http://127.0.0.1:8081"})
+
+
+class ProbeTests(PortsCase):
+    def test_a_port_that_cannot_be_checked_is_never_free(self):
+        spec = ports.load({"ports": {"services": {"web": {"ports": [8090, 8091]}}}})
+        with self.assertRaises(ports.PortsError) as err:
+            ports.preflight(spec, "web", None, None, probe=lambda p: None if p == 8090 else True)
+        self.assertEqual((err.exception.code, err.exception.extra["ports"]), ("probe_denied", [8090]))
+        out = ports.preflight(spec, "web", None, None, probe=lambda p: None if p == 8090 else False)
+        self.assertEqual((out["port"], out["skipped_unknown"]), (8091, [8090]))
+        # The real probe gives True, False or None (None where a sandbox forbids loopback access).
+        self.assertIn(ports.in_use(free_port_or(8099)), (True, False, None))
+
+    def test_reading_leases_creates_nothing(self):
+        self.declare({})
+        missing = self.tmp / "no-leases"
+        self.assertEqual(self.data("lease", "status", "--lease-dir", str(missing))["resources"], [])
+        self.data("lease", "check", "x", "--holder", "h", "--lease-dir", str(missing))
+        self.assertFalse(missing.exists())
+
+
+class PreflightTests(PortsCase):
+    def setUp(self):
+        super().setUp()
+        try:
+            free_port()
+        except PermissionError:
+            self.skipTest("binding a loopback port is not permitted here (a sandbox); "
+                          "run outside it, or allow local binding")
+
+    def test_picks_the_first_free_port_and_refuses_when_none_is(self):
+        a, b = free_port(), free_port()
+        self.declare({"web": {"ports": [a, b]}})
+        self.assertEqual(self.data("ports", "preflight", "web")["port"], a)
+        self.listen(a)
+        out = self.data("ports", "preflight", "web")
+        self.assertEqual((out["port"], out["skipped_busy"]), (b, [a]))
+        self.listen(b, socket.AF_INET6, "::1")  # a server on the IPv6 loopback counts too
+        err = self.data("ports", "preflight", "web", expect=1)
+        self.assertEqual((err["code"], err["ports"]), ("port_busy", [a, b]))
+        listed = {p["port"]: p["in_use"] for p in self.data("ports", "list")[0]["ports"]}
+        self.assertEqual(listed, {a: True, b: True})
+        self.assertEqual(self.data("ports", "preflight", "nope", expect=1)["code"], "unknown_service")
+
+    def test_singleton_running_is_used_not_started_again(self):
+        port = free_port()
+        self.declare({"admin-web": {"ports": [port], "singleton": True}})
+        self.listen(port)
+        err = self.data("ports", "preflight", "admin-web", expect=1)
+        self.assertEqual(err["code"], "port_busy")
+        self.assertIn("instead of starting another", err["message"])
+
+    def test_singleton_lease_held_by_another_session_refuses(self):
+        port = free_port()
+        self.declare({"admin-web": {"ports": [port], "singleton": True}})
+        self.data("lease", "acquire", "port-admin-web", "--holder", "alice", "--task", "demo", "--ttl", "60")
+        err = self.data("ports", "preflight", "admin-web", "--holder", "bob", expect=1)
+        self.assertEqual((err["code"], err["holder"]), ("lease_held", "alice"))
+        self.assertEqual(self.data("ports", "preflight", "admin-web", expect=1)["code"], "lease_held")
+        ok = self.data("ports", "preflight", "admin-web", env={"LEASE_HOLDER": "alice"})
+        self.assertEqual(ok["port"], port)
+        self.data("lease", "release", "port-admin-web", "--holder", "alice")
+        self.assertEqual(self.data("ports", "preflight", "admin-web", "--holder", "bob")["port"], port)
+
+    def test_run_starts_the_command_with_the_port(self):
+        a, fixed = free_port(), free_port()
+        script = "import os, sys; print(sys.argv[1], os.environ['TARGET'])"
+        self.declare({"web": {"ports": [a], "command": [sys.executable, "-c", script, "{port}"],
+                              "env": {"TARGET": "http://127.0.0.1:{port:target}"}},
+                      "target": {"ports": [fixed], "singleton": True}})
+        proc = self.cli("ports", "run", "web")
+        self.assertEqual(proc.stdout.strip(), f"{a} http://127.0.0.1:{fixed}")
+        self.assertEqual(json.loads(proc.stderr)["data"]["port"], a)
+        self.listen(a)
+        self.assertIn("port_busy", self.cli("ports", "run", "web", expect=1).stdout)  # never started
+        self.assertEqual(self.data("ports", "run", "target", expect=1)["code"], "lease_needed")
+        self.data("lease", "acquire", "port-target", "--holder", "me", "--task", "t")
+        self.assertEqual(self.data("ports", "run", "target", "--holder", "me", expect=2)["code"],
+                         "usage")  # held, free, but declares no command
+
+    def test_run_starts_a_singleton_only_for_its_lease_holder(self):
+        port = free_port()
+        self.declare({"admin": {"ports": [port], "singleton": True,
+                                "command": [sys.executable, "-c", "print('started')"]}})
+        self.assertEqual(self.data("ports", "run", "admin", "--holder", "me", expect=1)["code"], "lease_needed")
+        self.data("lease", "acquire", "port-admin", "--holder", "other", "--task", "t")
+        self.assertEqual(self.data("ports", "run", "admin", "--holder", "me", expect=1)["code"], "lease_held")
+        self.data("lease", "release", "port-admin", "--holder", "other")
+        self.data("lease", "acquire", "port-admin", "--holder", "me", "--task", "t")
+        self.assertEqual(self.cli("ports", "run", "admin", "--holder", "me").stdout.strip(), "started")
+
+
+class LeaseTests(PortsCase):
+    def test_lease_round_trip_in_the_shared_file_format(self):
+        self.declare({})
+        got = self.data("lease", "acquire", "slot-1", "--holder", "s1", "--task", "t1", "--ttl", "240")
+        self.assertEqual((got["action"], got["lease"]["holder"]), ("acquire", "s1"))
+        stored = json.loads((self.tmp / "leases" / "slot-1.json").read_text())
+        self.assertEqual(set(stored), {"resource", "holder", "task", "priority", "reason", "acquired_at",
+                                       "renewed_at", "ttl_min", "max_hold_min", "restore"})
+        busy = self.data("lease", "acquire", "slot-1", "--holder", "s2", "--task", "t2", expect=1)
+        self.assertEqual((busy["code"], busy["queue_position"]), ("busy", 1))
+        self.assertEqual(self.data("lease", "check", "slot-1", "--holder", "s2", expect=1)["holder"], "s1")
+        self.data("lease", "check", "slot-1", "--holder", "s1")
+        status = self.data("lease", "status", "slot-1")["resources"][0]
+        self.assertEqual([e["holder"] for e in status["queue"]], ["s2"])
+        self.assertEqual(self.data("lease", "release", "slot-1", "--holder", "s2", expect=1)["code"], "busy")
+        self.data("lease", "release", "slot-1", "--holder", "s1")
+        self.assertEqual(self.data("lease", "acquire", "slot-1", "--holder", "s2", "--task", "t2")["action"],
+                         "acquire")
+        self.assertEqual(self.data("lease", "check", "Bad Name", expect=1)["code"], "invalid")
+        released = self.data("lease", "release-all", "--holder", "s2")
+        self.assertEqual([r["resource"] for r in released["released"]], ["slot-1"])
+
+    def test_lease_dir_comes_from_the_flag_or_the_environment(self):
+        self.declare({})
+        other = self.tmp / "other-leases"
+        self.data("lease", "acquire", "x", "--holder", "h", "--task", "t", "--lease-dir", str(other))
+        self.assertTrue((other / "x.json").is_file())
+        # No flag, no LEASE_DIR and no loome install for this directory: say how to name one.
+        env = {k: v for k, v in self.env.items() if k != "LEASE_DIR"}
+        proc = subprocess.run([sys.executable, "-B", str(CLI), "--config", str(self.config), "lease", "status"],
+                              capture_output=True, text=True, env=env, cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertIn("--lease-dir", json.loads(proc.stdout)["error"]["message"])
+
+if __name__ == "__main__":
+    unittest.main()

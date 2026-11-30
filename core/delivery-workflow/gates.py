@@ -10,12 +10,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-PHASES = ("selected", "prepared", "planned", "implementing", "verified",
+# `prototype` comes first only for work that starts as a product prototype (docs/prototype-flow.md);
+# other iterations start at `selected`.
+PHASES = ("prototype", "selected", "prepared", "planned", "implementing", "verified",
           "mr_ready", "test_deployed", "accepted", "merged", "released", "completed")
 
 UI_GATES = ("render",)
 PRE_TEST_UI_GATES = ("render", "design_check", "proposals")
 GATES = {
+    # `selected` is only advanced into from `prototype` (other work starts there), so this is
+    # the engineering handoff; `gate check --phase selected` asks for it on any file.
+    "selected": ("handoff",),
     "prepared": ("readiness",),
     "planned": ("plan", "ui_basis"),
     "implementing": ("plan",),
@@ -39,7 +44,7 @@ BUG_GATES = {
 }
 # Engineering phase -> work-item status (and the verifying sub-stage).
 STATUS = {
-    "selected": ("ready", None), "prepared": ("in_progress", None), "planned": ("in_progress", None),
+    "prototype": ("draft", None), "selected": ("ready", None), "prepared": ("in_progress", None), "planned": ("in_progress", None),
     "implementing": ("in_progress", None), "verified": ("verifying", "testing"),
     "mr_ready": ("verifying", "testing"), "test_deployed": ("verifying", "testing"),
     "accepted": ("verifying", "awaiting_release"), "merged": ("verifying", "awaiting_release"),
@@ -76,6 +81,8 @@ def check_gate_contents(phase: str, combined: dict, base_dir=None, work_type: st
         require(item.get("status") == "passed" and bool(item.get("evidence")), f"Missing evidence: {gate}")
         if gate == "human_acceptance":
             require(item.get("person") and item.get("confirmed_at"), "Human acceptance must identify person and time")
+        if gate == "handoff":
+            check_handoff(item)
         if gate == "tests":
             require(isinstance(item.get("test_count"), int) and item["test_count"] > 0, "Zero tests is not passing")
         if gate == "fix_decision":
@@ -146,6 +153,24 @@ def check_ui_evidence(gates, combined, base_dir=None):
                 require(base_dir is not None, "proposals.path must be absolute when not checked from an evidence file")
                 path = Path(base_dir) / path
             require(path.is_file(), f"Proposal table not found: {item['path']}")
+
+
+PROTOTYPE_BRANCH_PREFIX = "proto/"
+
+
+def check_handoff(item: dict) -> None:
+    """The prototype handoff (docs/prototype-flow.md): the prototype branch, the acceptance
+    cases that bind engineering, and no product decision left open. `delivery.py gate advance`
+    also counts open product decisions in the store; this checks the evidence as written."""
+    branch = item.get("prototype_branch")
+    require(isinstance(branch, str) and branch.startswith(PROTOTYPE_BRANCH_PREFIX)
+            and len(branch) > len(PROTOTYPE_BRANCH_PREFIX),
+            f"handoff.prototype_branch must be a {PROTOTYPE_BRANCH_PREFIX}<name> branch")
+    cases = item.get("acceptance_cases")
+    require(isinstance(cases, int) and not isinstance(cases, bool) and cases > 0,
+            "handoff.acceptance_cases must count the acceptance cases (more than 0)")
+    require(item.get("open_product_decisions") == 0,
+            "handoff.open_product_decisions must be 0: settle or reject every open product decision first")
 
 
 def read_evidence(path) -> dict:

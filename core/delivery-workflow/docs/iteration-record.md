@@ -27,25 +27,47 @@ A decision is a `decision` record:
 | --- | --- |
 | `title` | the question in one line |
 | `status` | `proposed` (asked, not answered), `decided`, `rejected` |
-| `type` | primary type: `product`, `technical` or `process` (for mixed decisions, the type of what the user's words decide) |
-| `scope` | `loome`, `project` or `person` |
+| `type` | who has the final say: `product`, `technical` or `process` (for mixed decisions, the type of what the user's words decide). Optional; records from before the labels have none (`q --type none` lists them) |
+| `scope` | where it is kept: `loome` (the shared harness), `project` (the project repo and its store) or `person` (the user's env repo). One label, unlike `scopes` |
 | `question`, `recommendation` | what was asked and the agent's recommendation with its reason |
 | `decision`, `decided_by`, `decided_at` | the answer, one named decider (never "everyone agreed"), the date |
 | `user_words` | the decider's reply verbatim, when the decider is the user |
 | `source` | optional capture provenance `{host, session_id, turn_id, ts, ledger_id}` when recorded from the capture ledger |
 | `repos`, `scopes` | the affected business repos (by registry name) and `<repo>:<path glob>` it constrains, so reviews can find it by path |
+| `reason` | for a decision that `revises` or `supersedes` another: why the old one no longer holds |
+
+### Product and technical decisions
+
+The labels come from docs/decisions/principles-and-process.md, "decision labels and the capture loop". Product and technical decisions move differently:
+
+| `type` | Who decides | Lifecycle |
+| --- | --- | --- |
+| `product` | the product owner (a product manager, or the user) | `proposed` (open) → `decided` or `rejected`. A changed product decision is a new record that `supersedes` the old one. Binding on engineering once decided |
+| `technical` | engineering | `proposed` means provisional: written during a prototype or by a product manager, a suggestion the engineer may replace. After the handoff ([prototype-flow.md](prototype-flow.md)) the engineer marks it `decided` or `rejected`, or records a new technical decision with a `reason` that `supersedes` it (replaced whole) or `revises` it (the old one then `decided` for the part that stands). For an iteration that came through the handoff, entering `planned` is refused while one linked to it is still `proposed` |
+| `process` | whoever owns the process: the user for loome and the project, the person for their own setup | as for product decisions |
+
+A product manager's skill may use its own words for these; they map as follows:
+
+| Skill term | Record |
+| --- | --- |
+| 产品未决 / 待核定 (a product question still open) | `type: product`, `status: proposed`. Every one linked to the iteration is settled (`decided` or `rejected`) before the handoff: the prototype → `selected` gate refuses while any is open |
+| 产品决定 (a product decision) | `type: product`, `status: decided` |
+| 研发核验 (to be checked by engineering) | `type: technical`, `status: proposed`; the engineer settles it after the handoff |
+| 验收用例 (acceptance cases) | the iteration's acceptance criteria; binding, like product decisions ([tests.md](tests.md)) |
+
+To list them: `q --kind decision --linked <iteration> --type product --status proposed` (open product questions), `q --kind decision --linked <iteration> --type technical` (what engineering may still change).
 
 Links: `applies_to` the iteration and any task it constrains; `supersedes` an older decision it replaces; `revises` one it narrows; `conflicts_with` one in force that it contradicts, until the user settles it (`delivery.py decisions` flags the pair).
 
 ```bash
 python3 -B <loome>/core/delivery-workflow/delivery.py data add decision --title "…" --status proposed --project <slug> \
-  --data '{"question": "…", "recommendation": "…"}'
+  --data '{"type": "product", "scope": "project", "question": "…", "recommendation": "…"}'
 python3 -B <loome>/core/delivery-workflow/delivery.py data link <decision> applies_to <iteration>
 python3 -B <loome>/core/delivery-workflow/delivery.py data update <decision> --expect-rev 1 --status decided \
   --data '{"decision": "…", "decided_by": "<username>", "decided_at": "2026-11-28", "user_words": "…"}'
 ```
 
-To find what constrains a change: `q --kind decision --linked <iteration>`, `q --kind decision --path <repo>:<path>`, `q --kind decision --repo <repo>`, or `q --kind decision --text <word>` (it searches the title, body, question, recommendation, decision and user_words). Superseded decisions drop out unless `--include-superseded`. Shape the output with the command's own flags, never a pipe, script or loop: `--brief` (number and full_number, or the alias for a record without a number; status, date, title, text and who revised it; `--clip N` sets the length, `0` keeps text whole), `--limit N` with `--offset N`, and `get <ref> <ref> …` for several records at once. When recording several decisions or links, run one command for each. A result with `revised_by` still matches but was narrowed later: read each reviser and keep only the part of the old decision it leaves standing.
+To find what constrains a change: `q --kind decision --linked <iteration>` (add `--type product|technical|process` to keep one type), `q --kind decision --path <repo>:<path>`, `q --kind decision --repo <repo>`, or `q --kind decision --text <word>` (it searches the title, body, question, recommendation, decision and user_words). Superseded decisions drop out unless `--include-superseded`. Shape the output with the command's own flags, never a pipe, script or loop: `--brief` (number and full_number, or the alias for a record without a number; status, date, title, text and who revised it; `--clip N` sets the length, `0` keeps text whole), `--limit N` with `--offset N`, and `get <ref> <ref> …` for several records at once. When recording several decisions or links, run one command for each. A result with `revised_by` still matches but was narrowed later: read each reviser and keep only the part of the old decision it leaves standing.
 
 These queries find candidates, not the answer. When asked which decisions constrain a change, report only the ones still in force that the change has to obey: each one would make the proposed approach wrong or change how it is built. Leave out decisions that are merely on the same topic, explain the background, or constrain neighbouring work. Name each reported decision's effect in one line; if you mention a replaced or background decision for context, say so and keep it off the final list. The same applies when the record is still Markdown: follow "被 D-x 取代", "取代 D-x" and "修订 D-x" in the status column before reporting a row.
 

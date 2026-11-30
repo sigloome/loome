@@ -88,6 +88,38 @@ Asked: "Feedback issues: I read your earlier answer as 'issues go by default to 
 
 > Yes, confirm first (Recommended)
 
+## 2026-11-30 (product prototypes in core: decision labels, ports, a PM profile: decided by the agent)
+
+Labels: type=technical, scope=loome
+
+Builds what the user approved for loome core in the PM demo work (workspace `local/research/pm-demo/index.md`, Q11, Q13, Q23, Q26; the labels themselves are "decision labels and the capture loop" in principles-and-process.md). The agent decided the details below; none is framework-wide beyond what the user approved, and the user can overturn any of them.
+
+- **Decision labels in the store.** `type` (`product`, `technical`, `process`) and `scope` (`loome`, `project`, `person`) are optional data keys of a decision, validated on write; `repos` was already a list. Records without labels stay valid; `q --type <type>` filters decisions, `q --type none` lists the unlabelled ones (for the labelling batch). The label is `scope`, one value, beside the existing `scopes` list of `<repo>:<path glob>`; the names stay as the user's decision gave them. 〔Agent's reading of "technical decisions provisional": `proposed` is the provisional state; no new status.〕
+- **Prototype phase and handoff gate.** A `prototype` phase (work-item status `draft`) comes before `selected`, only for work that starts as a prototype. Advancing to `selected` from it needs `handoff` evidence (`proto/<name>` branch, acceptance-case count, zero open product decisions), and `gate advance` also checks the store: refused while the iteration has no `acceptance` list or a linked product decision is `proposed`. For an iteration that came through that handoff, entering `planned` is refused while a linked technical decision is `proposed`; other iterations are unaffected.
+- **Flow doc** `core/delivery-workflow/docs/prototype-flow.md`: prototype on `proto/<name>`, never merged into engineering branches; the engineer starts a normal feature branch from the repo's usual base; decided product decisions and acceptance cases bind, technical decisions are provisional; then the normal lifecycle and release.
+- **Ports and leases in core, inside `delivery-workflow`.** Classification check: no existing category holds dev-server runtime tools except the delivery workflow, which already owns the project's delivery config and CLI; a new top-level group would duplicate it. So: `delivery.ports.services` in the project config, `delivery.py ports list|preflight|run` and `delivery.py lease …` (`ports.py`, `leases.py`). Every port belongs to one service (a port listed twice is a config error), fixed ports are singleton services with a lease (`port-<service>`) that `ports run` requires the caller to hold, `ports run` makes the preflight part of starting, and a port the process may not probe (a sandbox) counts as unknown, never free. The lease logic is the project's `lease.py` with its file format unchanged, so both can share one lease directory during migration. The slot runner and the commit guard stay project tools.
+- **Role profiles.** Classification check: `profiles/` already means "base + a stricter specialization"; a role fits that, so it holds role profiles too rather than a new category. The first is `profiles/product-manager/` (rules as a rubric, a skill list, an environment fragment with only `ask` rules and a posture no looser than the host defaults), applied through the person layer's `environments/colleague.json`. `core/environments/colleague.json` is unchanged and stays non-relaxed; a test checks both.
+
+### 用户原话
+
+Recorded in the workspace's `local/research/pm-demo/index.md`:
+
+On the PM role (Q11):
+
+> we should add it, and add a flow where we turn the pm demo to a real product to be released
+
+On port clashes (Q13):
+
+> loome should have a solution for conflict ports, if no, add it
+
+On the loome core changes: decision labels, a port tool, a PM role (Q23):
+
+> yes
+
+On how prototype branches merge (Q26):
+
+> prototype and engineer branch should be seperate
+
 ## 2026-11-30 (shared engineering core: the user's answers)
 
 Labels: type=process, scope=loome

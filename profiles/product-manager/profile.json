@@ -1,0 +1,20 @@
+{
+  "description": "A product manager who builds annotated, runnable prototypes on proto/<name> branches of the real business repos and hands them to engineering (core/delivery-workflow/docs/prototype-flow.md). Runs on the product manager's own machine as the colleague environment; stricter than it, never looser.",
+  "kind": "role",
+  "environment": "colleague",
+  "rules": "README.md",
+  "skills": {
+    "use": ["triaging-intake", "requirements-management", "reviewing-changes", "tracking-deferred-work",
+            "checking-mcp-servers", "setting-up-loome", "loome-doctor"],
+    "not_for": ["development-workflow", "following-development-process"]
+  },
+  "env": {
+    "posture": {"permission_mode": "ask", "sandbox": true},
+    "permissions": {
+      "commands": {
+        "ask": [["git", "merge"], ["git", "rebase"], ["git", "cherry-pick"], ["git", "pull"],
+                ["git", "branch", "-m"], ["git", "branch", "-M"]]
+      }
+    }
+  }
+}

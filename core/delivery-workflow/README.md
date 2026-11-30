@@ -20,11 +20,14 @@ Python standard library only.
 | `pipeline.py` | automatic feedback chain config parsing, presets and resolution (`pipeline status`) |
 | `personal_main.py` | personal main branch (`<prefix>/<user>/master`): status, rebuild from upstream main + unmerged branches, auto-push (`personal-main status\|sync`) |
 | `testing.py` | tests as the definition of done: select, run, record and check an item's tests |
+| `ports.py`, `leases.py` | dev server ports per service with a preflight, and leases on scarce shared resources |
 | `pure.py` and its modules | pure helpers: daily allocation, sync intent, work summary, git snapshot, spec checks |
 | [docs/intake.md](docs/intake.md) | intake states, fields, priorities, rules |
 | [docs/bug-workflow.md](docs/bug-workflow.md) | bugs: report, reproduce, root cause, regression test, notify |
 | [docs/iteration-record.md](docs/iteration-record.md) | iterations and decisions as records |
 | [docs/stages.md](docs/stages.md) | engineering phases, gate evidence, work-item status mapping |
+| [docs/ports.md](docs/ports.md) | dev server ports: declaring them, the preflight, singleton leases, migrating a project's own slot and lease tools |
+| [docs/prototype-flow.md](docs/prototype-flow.md) | from a product manager's prototype to a released product |
 | [docs/tests.md](docs/tests.md) | tests as the definition of done: the flow, naming tests after items, selection, full-suite policy, runs |
 | [docs/test-rubric.md](docs/test-rubric.md) | the pass/fail rubric for that flow, for the agent and the reviewer |
 | [docs/frontend-task-card.md](docs/frontend-task-card.md) | the front-end task card checked at `planned` |
@@ -58,6 +61,7 @@ The settings live in the project's `.loome/config/project.json` (see `core/route
 | `delivery.policies` | | `worktree`, `spec_before_mr`, `human_acceptance_before_merge`, `automatic_estimates`, `background_settlement` |
 | `delivery.repositories` | | per logical repo: `rules`, `spec_style`, `locations`, `indexes`, `notes` |
 | `delivery.profile_rule` | | how to turn the repository catalog into a task profile |
+| `delivery.ports` | none | per service: `ports` it may use, `singleton`, `lease`, `command`, `env`, `repo`, `note` ([docs/ports.md](docs/ports.md)) |
 | `delivery.tests` | none | per logical repo: test file globs, commands, count pattern, map rules, full-suite policy ([docs/tests.md](docs/tests.md)); runner recipes in `adapters/test-runners/` |
 | `delivery.pipeline` | `minimal@1` (all chain stages off) | automatic feedback chain preset, stage overrides, per-check modes, thresholds and `person_approval`; personal overrides and `sessions` consent live in the env repo's `environments/<env>.json` |
 
@@ -90,6 +94,8 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | `intake add/list/next/show/decide/edit/repro/start/complete/link/unlink/apply-rules …` | the intake queue (requests, personal to-dos, follow-ups); see [docs/intake.md](docs/intake.md) |
 | `gate check --evidence FILE [--phase P]` | check a phase's gates against an evidence file; writes nothing |
 | `gate advance <iteration> --phase P --evidence FILE --by WHO [--rework-reason R]` | check, then record the phase and work-item status on the iteration |
+| `ports list`, `ports preflight <service>`, `ports run <service>` | dev server ports: validate and show them, pick a free one before starting, or pick and start ([docs/ports.md](docs/ports.md)) |
+| `lease acquire/renew/release/release-all/preempt/check/status …` | advisory leases on scarce shared resources, such as a singleton dev server ([docs/ports.md](docs/ports.md)) |
 | `allocate`, `prepare-sync`, `summary`, `snapshot`, `check-specs` | pure helpers, JSON on stdin; see [docs/interaction-protocol.md](docs/interaction-protocol.md) |
 
 ## Records
@@ -99,7 +105,7 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | intake item | `intake` (private) | `status`, `source`, `ref`, `requester`, `assignee`, `kind`, `repos`, `priority`, `received_at`, `due`, `trigger`, `history`, `work_items`, `done_at`, `result` |
 | iteration (requirement) | `iteration` | `status` (7 states), `phase`, `work_type`, `workdir`, `sources`, `origin`, `external_refs` |
 | task | `task` | `parent`, `status`, `external_refs`, `acceptance`, `repos` |
-| decision | `decision` | `status`, `question`, `recommendation`, `decision`, `decided_by`, `user_words`; linked `applies_to` |
+| decision | `decision` | `status`, `type`, `scope`, `repos`, `question`, `recommendation`, `decision`, `decided_by`, `user_words`; linked `applies_to` |
 
 Links: intake `led_to` iteration; intake `derived_from` intake/iteration/task/decision; intake `depends_on` intake/iteration/task; intake `relates`; decision `applies_to` iteration or task; `supersedes`; `revises`; decision `conflicts_with` decision; `duplicate_of`.
 

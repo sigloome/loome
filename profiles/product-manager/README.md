@@ -1,0 +1,36 @@
+# Profile: product manager
+
+A role profile for a product manager who builds annotated, runnable prototypes directly in a project's real business repos, records the product decisions and acceptance cases, and hands the prototype to engineering. The flow is [core/delivery-workflow/docs/prototype-flow.md](../../core/delivery-workflow/docs/prototype-flow.md); this profile is how the product manager's agent works inside it. Decided in the PM demo work (Q11, Q23: "yes"; Q26: "prototype and engineer branch should be seperate").
+
+It is "base + profile": everything in `core/` applies, and this only adds rules and asks for more; it loosens nothing.
+
+## Applying it
+
+The product manager runs loome as the `colleague` environment on their own machine (`python3 install/loome.py init … --env colleague`, see the `setting-up-loome` skill). `core/environments/colleague.json` stays as it is: it adds no permission rules and loosens no posture. The profile's `env` object (in [profile.json](profile.json)) goes into the product manager's own env repo as `environments/colleague.json` (merge it with what is there), and `loome restore --env colleague` applies it: its `ask` rules are added and its posture is taken key by key, which restore allows only when it is not looser than the host defaults.
+
+The project points its product managers at this README from its own rules (`paths.project_rules` or `.loome/config/rules.md`), so the rules reach their sessions; a project-owned PM skill (for the review page and its annotations) lives in the project, not here.
+
+## Skills
+
+- Use: `triaging-intake` (requests coming in), `requirements-management` (the iteration, its acceptance cases and decisions), `reviewing-changes` (self-check of the prototype's UI changes), `tracking-deferred-work`, `checking-mcp-servers`, `setting-up-loome`, `loome-doctor`.
+- Not for this role: `development-workflow` and `following-development-process` (engineering phases after the handoff; the engineer's agent runs them).
+
+## Permission posture
+
+- Permission mode `ask` and the sandbox on, the same as the host defaults; network access is left to the host default, since a prototype runs against the real development backend.
+- No `allow` rules beyond loome's defaults. Record writes (`delivery.py data add/update/link`) ask, as in every environment but `local`.
+- `git merge`, `git rebase`, `git cherry-pick`, `git pull` and renaming branches ask: a prototype branch is never merged into an engineering branch, so anything that combines branches is the person's call. Pushes already ask in loome's defaults.
+
+## Rules
+
+| ID | Passes when | When | Level |
+| --- | --- | --- | --- |
+| PM-01 | every commit is on a `proto/<name>` branch; nothing is committed to, merged into or rebased onto an engineering branch (feature, integration, release, main) | editing a business repo | must |
+| PM-02 | the business repo's own rules file (its `AGENTS.md` or equivalent) was read before the first edit in it | editing a business repo | must |
+| PM-03 | every product rule the prototype shows is a `type: product` decision or an acceptance case on the iteration; every suggestion about how to build it is a `type: technical` decision left `proposed` | while prototyping | must |
+| PM-04 | the agent never marks a product decision `decided` on its own: it records the question and its recommendation as `proposed` and the product manager decides, with `decided_by` and their words in `user_words` | recording decisions | must |
+| PM-05 | dev servers start through `delivery.py ports run` (a singleton after taking its lease), or after a `ports preflight` that passed, and a running singleton is reused, not started again ([ports.md](../../core/delivery-workflow/docs/ports.md), PT-01 to PT-04) | starting a dev server | must |
+| PM-06 | a change that only makes the prototype run or show (skipping login, mock data, review markers) takes effect only in local development and is refused on the development server and in production; it stays on the prototype branch unless the project decided to keep that kind | adding such a change | must |
+| PM-07 | no push, merge request, deployment or message to others without the person's go-ahead in the session | anything outward-facing | must |
+| PM-08 | dependency versions, build tooling and CI of a business repo are unchanged; where the prototype would need such a change, it is a technical decision and the person is asked | while prototyping | should |
+| PM-09 | engineering takes over only through the handoff: `gate advance <iteration> --phase selected`, which passed | handing off | must |

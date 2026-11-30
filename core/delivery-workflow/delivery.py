@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -25,8 +26,10 @@ import decision_check  # noqa: E402
 import feedback as feedback_mod  # noqa: E402
 import gates  # noqa: E402
 import intake  # noqa: E402
+import leases  # noqa: E402
 import personal_main  # noqa: E402
 import pipeline as pipeline_mod  # noqa: E402
+import ports  # noqa: E402
 import pure  # noqa: E402
 import signals as signals_mod  # noqa: E402
 import testing  # noqa: E402
@@ -176,6 +179,52 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--path", action="append", metavar="REPO:PATH",
                    help="a changed path; decisions whose scopes cover it are included (repeatable)")
     sub.add_parser("data", help="run `loome data`: delivery.py data <command> …")
+
+    lease_dir_help = "lease directory (default: $LEASE_DIR, else <state-root>/runtime/leases)"
+    pp = sub.add_parser("ports", help="dev server ports: declared per service, checked before start (docs/ports.md)")
+    psub = pp.add_subparsers(dest="pcmd", required=True)
+    psub.add_parser("list", help="validate delivery.ports and show each service's ports and which are in use")
+    for name, text in (("preflight", "the port a new instance may use; refuses when it must not start"),
+                       ("run", "preflight, then start the service's command with the port filled in")):
+        s = psub.add_parser(name, help=text)
+        s.add_argument("service")
+        s.add_argument("--holder", default=os.environ.get("LEASE_HOLDER"),
+                       help="who you are for a singleton's lease (default: $LEASE_HOLDER)")
+        s.add_argument("--lease-dir", help=lease_dir_help)
+
+    lp = sub.add_parser("lease", help="advisory leases on scarce shared resources (docs/ports.md)")
+    lsub = lp.add_subparsers(dest="lcmd", required=True)
+
+    def lease_cmd(name, text, resource=True, holder=True):
+        c = lsub.add_parser(name, help=text)
+        c.add_argument("--lease-dir", help=lease_dir_help)
+        if resource:
+            c.add_argument("resource")
+        if holder:
+            c.add_argument("--holder", required=True)
+        return c
+
+    def lease_opts(c, default_priority="normal"):
+        c.add_argument("--task", required=True)
+        c.add_argument("--priority", choices=leases.PRIORITIES, default=default_priority)
+        c.add_argument("--reason", default="")
+        c.add_argument("--ttl", type=int, default=30, help="minutes until it expires unless renewed")
+        c.add_argument("--max-hold", type=int, default=60, help="minutes before renewing is refused while others wait")
+        c.add_argument("--restore", default="", help="what to run to restore the resource on release")
+
+    lease_opts(lease_cmd("acquire", "take the lease, or queue for it"))
+    lease_cmd("renew", "renew a lease you hold")
+    lease_cmd("release", "release a lease you hold").add_argument("--force", action="store_true")
+    lease_cmd("release-all", "release every lease you hold and leave every queue", resource=False)
+    s = lease_cmd("preempt", "take a lease from its holder (urgent, user-confirmed, after a grace period)")
+    lease_opts(s, default_priority="urgent")
+    s.add_argument("--grace-min", type=int, default=5)
+    s.add_argument("--confirmed-by-user", action="store_true")
+    lease_cmd("check", "fail with busy when someone else holds a live lease", holder=False).add_argument(
+        "--holder", default="")
+    s = lsub.add_parser("status", help="leases and queues")
+    s.add_argument("resource", nargs="?")
+    s.add_argument("--lease-dir", help=lease_dir_help)
 
     tp = sub.add_parser("test", help="a work item's tests: select, run, record, status (docs/tests.md)")
     tsub = tp.add_subparsers(dest="tcmd", required=True)
@@ -391,6 +440,21 @@ def advance(conf, db, a):
         ok, message, _ = gates.check(a.evidence, a.phase, d.get("work_type"))
         if not ok:
             raise gates.GateError("gate", message)
+        if a.phase == "selected":  # the prototype handoff (docs/prototype-flow.md)
+            if not d.get("acceptance"):
+                raise gates.GateError("gate", f"BLOCK selected: {data_mod.label(store)} has no acceptance "
+                                              f"criteria (its `acceptance` list); they bind engineering")
+        # Only for work that came through a prototype (its history has the handoff to `selected`).
+        from_prototype = a.phase == "selected" or any(
+            h.get("phase") == "selected" for h in d.get("phase_history", []))
+        open_type = {"selected": "product", "planned": "technical"}.get(a.phase)
+        if open_type and from_prototype:
+            # Product questions close before the handoff; technical suggestions before the plan.
+            still_open = db.q(kind="decision", linked=store["id"], type=open_type, status="proposed")
+            if still_open:
+                names = ", ".join(data_mod.label(r) for r in still_open)
+                raise gates.GateError("gate", f"BLOCK {a.phase}: {open_type} decisions linked to "
+                                              f"{data_mod.label(store)} are still proposed: {names}")
     status, stage = gates.STATUS[a.phase]
     entry = {"phase": a.phase, "at": intake.now(), "by": a.by}
     if a.evidence:
@@ -465,7 +529,11 @@ def run(a):
             prefix=a.prefix, user=a.user, branches=a.branch,
             dry_run=a.dry_run, no_fetch=a.no_fetch, no_push=a.no_push, archive=a.archive,
         )
+    if a.cmd == "lease":
+        return leases.run(lease_dir(a), a.lcmd, a), warnings
     conf = cfg.load(a.config)
+    if a.cmd == "ports":
+        return ports_command(conf, a), warnings
     db = data_mod.Data(a.db)
     if a.cmd == "config":
         return {**conf.summary(), "data_cli": str(db.cli),
@@ -617,6 +685,38 @@ def run(a):
     return q.apply_all(), warnings
 
 
+def lease_dir(a, required: bool = True) -> Path | None:
+    """--lease-dir, then $LEASE_DIR, then <state-root>/runtime/leases."""
+    value = getattr(a, "lease_dir", None) or os.environ.get("LEASE_DIR")
+    if value:
+        return Path(value).expanduser()
+    root = cfg.state_root()
+    if root is not None:
+        return root / "runtime" / "leases"
+    if required:
+        raise leases.LeaseError("no lease directory: pass --lease-dir or set LEASE_DIR", "usage")
+    return None
+
+
+def ports_command(conf, a):
+    spec = ports.load(conf.delivery)
+    if a.pcmd == "list":
+        return ports.listing(spec)
+    out = ports.preflight(spec, a.service, a.holder, lease_dir(a, required=False), must_hold=a.pcmd == "run")
+    if a.pcmd == "preflight":
+        return out
+    if not out["command"]:
+        raise ports.PortsError(f"{a.service} declares no command; start it yourself on port {out['port']}",
+                               "usage")
+    # The server owns stdout from here on: the preflight result goes to stderr.
+    sys.stderr.write(json.dumps({"schema": 1, "ok": True, "data": out}, ensure_ascii=False) + "\n")
+    sys.stderr.flush()
+    try:
+        os.execvpe(out["command"][0], out["command"], {**os.environ, **out["env"]})
+    except OSError as exc:
+        raise ports.PortsError(f"cannot start {out['command'][0]}: {exc}", "exec") from exc
+
+
 def passthrough(args) -> int:
     """`delivery.py data …`: the same command line, envelope and exit code as `loome data`."""
     import subprocess
@@ -645,6 +745,9 @@ def main(argv=None) -> int:
             return EXIT_USAGE
         return EXIT_CONFLICT if exc.code == "conflict" else EXIT_ERROR
     except (testing.TestsError, checks_mod.ChecksError) as exc:
+        emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
+        return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
+    except (ports.PortsError, leases.LeaseError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,
