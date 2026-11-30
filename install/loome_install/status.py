@@ -167,6 +167,11 @@ def run(scope: Scope, out, health: tuple[list[str] | None, str],
             posture = ", ".join(f"{k}={v}" for k, v in sorted((env.get("posture") or {}).items()))
             print(f"environment: {env.get('env')} (person extensions: {ext}"
                   + (f"; posture: {posture}" if posture else "") + ")", file=out)
+            files = (env.get("permissions") or {}).get("files") or {}
+            if files.get("allow"):
+                print("project file edits: no prompt for "
+                      + ", ".join(p for _v, p in files["allow"]) + "; ask for "
+                      + (", ".join(p for _v, p in files.get("ask", [])) or "nothing"), file=out)
             if env.get("person_dir"):
                 print(f"person layer: {env['person_dir']} -> {scope.root / 'user'}", file=out)
         else:

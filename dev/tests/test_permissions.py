@@ -30,6 +30,8 @@ def parse(rule: str):
         body = rule[5:-1]
         body = body[:-2] if body.endswith(":*") else body.rstrip("*").rstrip()
         return "cmd", tuple(body.split())
+    if rule.startswith("Edit("):
+        return "file", rule[5:-1]
     parts = rule.split("__")
     assert len(parts) == 3 and parts[0] == "mcp", rule
     return "tool", (parts[1], parts[2])

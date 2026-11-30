@@ -140,6 +140,7 @@ def render_permissions(policy: dict, ctx: dict) -> list[str]:
     store = ["python3", "-B", f"{ctx['ref']}/core/delivery-workflow/delivery.py"]
     lines = []
     for decision in ("allow", "ask", "deny"):
+        # No file rules: Codex's workspace sandbox already lets edits in the project through.
         for words in policy["commands"][decision]:
             if decision == "allow" and words[:2] != launcher and not _own_store_command(words, store):
                 continue

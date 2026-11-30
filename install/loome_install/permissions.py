@@ -4,11 +4,15 @@ The policy is host-neutral; each adapter's render_permissions() turns it into
 its host's rules (see the `permissions-host` pointer kind). Shape:
 
     {"commands": {"allow": [["git", "status"], ...], "ask": [...], "deny": [...]},
-     "tools":    {"allow": [["<server>", "<tool>"], ...], "ask": [...], "deny": [...]}}
+     "tools":    {"allow": [["<server>", "<tool>"], ...], "ask": [...], "deny": [...]},
+     "files":    {"allow": [["edit", "**"]], "ask": [["edit", ".loome/**"]], "deny": [...]}}
 
 A command entry is a word prefix: ["git", "status"] covers `git status` with
 any arguments. A tool entry names one tool of one MCP server. `{loome}` in a
-word expands to the install root as the host's shell sees it.
+word expands to the install root as the host's shell sees it. A files entry is
+["edit", <pattern>]: editing or writing files matching a gitignore-style
+pattern relative to the session's project directory (never absolute, no `..`).
+A host whose sandbox already lets edits inside the project through renders none.
 
 Layers, merged in this order (lists are concatenated, duplicates dropped):
   1. loome's own: `permissions.json` in any installed package (core/ holds the
@@ -33,7 +37,8 @@ from .common import CONFIG_NAME, INSTALLED_GROUPS, LoomeError, Scope
 
 POLICY_FILE = "permissions.json"
 DECISIONS = ("allow", "ask", "deny")
-SECTIONS = ("commands", "tools")
+SECTIONS = ("commands", "tools", "files")
+FILE_VERBS = ("edit",)
 ENV_DIR = Path("core") / "environments"
 
 
@@ -58,6 +63,9 @@ def check(data, where: str) -> dict:
             if not isinstance(entries, list):
                 raise LoomeError(f"{where}: {section}.{decision} must be a list")
             for entry in entries:
+                if section == "files":
+                    out[section][decision].append(_file_entry(entry, f"{where}: files.{decision}"))
+                    continue
                 ok = (isinstance(entry, list) and entry
                       and all(isinstance(w, str) and w and w.strip() == w
                               and not any(c in w for c in " \t\n*()\"\\") for w in entry))
@@ -67,6 +75,17 @@ def check(data, where: str) -> dict:
                                      f"{shape} (no spaces, quotes, parentheses or *)")
                 out[section][decision].append(list(entry))
     return out
+
+
+def _file_entry(entry, where: str) -> list:
+    ok = (isinstance(entry, list) and len(entry) == 2 and entry[0] in FILE_VERBS
+          and isinstance(entry[1], str) and entry[1] and entry[1].strip() == entry[1]
+          and not entry[1].startswith(("/", "~", "./")) and ".." not in entry[1].split("/")
+          and not any(c in entry[1] for c in " \t\n()\"\\"))
+    if not ok:
+        raise LoomeError(f"{where} entry {entry!r} must be [\"edit\", <pattern relative to the "
+                         "project>] (no leading / or ~, no .., spaces, quotes or parentheses)")
+    return list(entry)
 
 
 def merge(*policies: dict) -> dict:

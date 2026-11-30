@@ -97,6 +97,10 @@ def render_permissions(policy: dict, ctx: dict) -> dict:
     for decision in ("allow", "ask", "deny"):
         rules = ["Bash(" + " ".join(words) + ":*)" for words in policy["commands"][decision]]
         rules += [f"mcp__{server}__{tool}" for server, tool in policy["tools"][decision]]
+        # Edit rules cover every file-writing tool (Write, NotebookEdit too); `./` is the
+        # session's current directory, the project, even from the user's settings file.
+        # .claude/, .git/, .husky/ and .mcp.json still prompt: Claude protects them.
+        rules += [f"Edit(./{pattern})" for _verb, pattern in policy.get("files", {}).get(decision, [])]
         if rules:
             out[decision] = rules
     if ctx["kind"] == "user":

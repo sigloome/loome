@@ -2,6 +2,21 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (project file edits without a prompt in the local environment)
+
+The A/B run on e80e175 (workspace `local/research/harness-skills-framework/ab-final-20261130-e80e175.md`) tied on interruptions, +0.01 per task. The loome arm got about 0.57 more Edit/Write prompts per trial, because it writes files with the file tools, and the bench runs both arms in permission mode `default`. The skill-system session asked the user whether to keep the criterion "fewer interruptions than the workspace" and add a project edit allow, or accept a tie for v1.
+
+- **The criterion stays, and the `local` profile allows edits inside the project.** The permission policy gets a host-neutral `files` section: `["edit", <pattern>]`, relative to the session's project directory. `local` allows `**` and asks for `.claude/`, `.codex/`, `.loome/`, `.mcp.json`, `secrets.env`, `.env` files and home credential directories (`.ssh/`, `.aws/`, `.config/` and the like, in case a session starts in the home directory). Colleague, bot and cloud get no files rules, and a person profile outside `local` can't add a files allow, since only `local` may loosen.
+- **Claude.** The rules go into `~/.claude/settings.json` as `Edit(./**)` plus `Edit(./<path>)` asks. A user-settings rule with `./` is relative to the session's current directory, which is the narrowest project scope Claude's syntax has. An `Edit` rule covers Write and NotebookEdit, and an ask beats a broader allow (code.claude.com/docs/en/permissions). Claude keeps prompting for its protected paths whatever the allow says. loome's existing `Read` deny on `~/.loome/secrets.env` also blocks edits to it.
+- **Codex: no rule needed.** Its workspace-write sandbox already lets edits inside the project through without asking, and Codex has no path-scoped edit rule.
+- **Where it shows.** Restore records the rules with the environment, and the user install renders them. `loome status` prints them, `doctor` reports them missing if removed, and a restore of another environment takes them out.
+
+### 用户原话
+
+（经 skill-system 会话转达；问题是保留"打断次数少于 workspace"这条标准并为 loome 的 local 配置加项目内编辑放行，还是 v1 接受打平）
+
+> Keep, add allow
+
 ## 2026-11-29 (output names records by the user's number)
 
 The A/B benchmark on 6636128 (workspace eval session, `ab-final-20261129-6636128.md`) failed task success on one regression: the new `--brief` output printed loome's `alias` first, so agents reported `D-ac888b0b` for `D-258` (7 of 15 decision lookups) and `IN-8ee7284f` for `IN-20261128-001` (intake, 0 of 5). The skill-system session asked for the user's number to lead every query output; the details were decided by the agent.

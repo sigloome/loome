@@ -334,6 +334,7 @@ def clone_policy(policy: dict, servers: dict) -> tuple[dict, list[str]]:
     out["tools"]["allow"] = [t for t in policy["tools"]["allow"] if t[0] in servers]
     skipped = [" ".join(w) for w in policy["commands"]["allow"]]
     skipped += [f"{s}/{t}" for s, t in policy["tools"]["allow"] if s not in servers]
+    skipped += [f"{verb} {pattern}" for verb, pattern in policy["files"]["allow"]]
     return out, skipped
 
 
