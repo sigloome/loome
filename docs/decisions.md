@@ -6,6 +6,8 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [project rules in business repo sessions: decided by the agent](decisions/rules-skills-and-hooks.md#2026-11-30-project-rules-in-business-repo-sessions-decided-by-the-agent)
+- 2026-11-30 [workspace setup: the user's answers](decisions/install-and-scope.md#2026-11-30-workspace-setup-the-users-answers)
 - 2026-11-30 [loome init: one bootstrap, also a project repo from a workspace: decided by the agent](decisions/install-and-scope.md#2026-11-30-loome-init-one-bootstrap-also-a-project-repo-from-a-workspace-decided-by-the-agent)
 - 2026-11-30 [project file edits without a prompt in the local environment](decisions/permissions-and-prompts.md#2026-11-30-project-file-edits-without-a-prompt-in-the-local-environment)
 - 2026-11-29 [output names records by the user's number](decisions/permissions-and-prompts.md#2026-11-29-output-names-records-by-the-users-number)

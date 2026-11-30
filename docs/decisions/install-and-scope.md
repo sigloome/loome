@@ -2,6 +2,23 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (workspace setup: the user's answers)
+
+After the hands-off workspace-init trials, the agent asked: "Accept my recommendations for the six setup decisions?" The six recommendations:
+
+1. **Where the setup starts:** from the loome checkout (a new machine clones loome first anyway); the old workspace is not edited. Started elsewhere, a fresh agent followed the old workspace's own setup docs and never opened loome.
+2. **Partly replaced modules:** keep the trial's picks (drop `modules/agent-tooling`, `delivery-workflow`, `dev-handbook`, `agent-delegation` and `doc-conventions`, keeping their skills humanizer-zh, reading-dingtalk-chats, domain-modeling, grill-with-docs, grilling and summarizing-requirement-mrs, plus `docs/dingtalk-doc-sync.md` and `docs/documentation-guide.md`, which other kept files link; drop `codex-compatibility-review.md`), with three changes: `drafting-weekly-report` goes to the personal env repo, not the project repo (as decided in "skill placement: weekly report, Figma, DingTalk, humanizer"); `modules/multi-repo` is kept until `loome repos sync` exists; the Figma and DingTalk skills stay in the project repo for now and move to adapters later, as a separate decided item.
+3. **Team rules in business repo sessions:** they reach sessions in the business repos through `loome repos sync`, the item decided on 2026-11-27 and never built; build it now.
+4. **Env repo:** `~/code/loome-env`, with a private GitHub or GitLab remote the user picks later; nothing is pushed.
+5. **Business repos:** cloning the missing ones with `--clone-repos` is OK; the user runs it in the real setup.
+6. **`local/requirements/`:** left in the old workspace for now.
+
+Applied: `init` defaults the env repo to `~/code/loome-env`, takes `--person-skill` for a skill that goes to the env repo, keeps `multi-repo` (it holds no loome skill, so nothing drops it), says that uncommitted edits are copied, and runs `repos sync` (see rules-skills-and-hooks.md, "project rules in business repo sessions"). `modules/multi-repo` stays even though `repos sync` now exists; dropping it is a later decision.
+
+### 用户原话
+
+> Yes, accept all
+
 ## 2026-11-30 (loome init: one bootstrap, also a project repo from a workspace: decided by the agent)
 
 Background: a hands-off trial (a fresh headless agent in a fake home, asked to "set up my loome workspace at … from …/workspace") found no loome path for it: the agent cloned the old workspace as it was, and loome was never installed, migrated or imported. The user had agreed on the target layout: loome at user level in `~/.loome/`; a new project repo holding `project/`, the team rules, the team-specific skills and `.loome/config/`; business repos stay siblings; modules loome replaces are not copied; records go to the store. Decided by the agent under the "does the work; asks only for decisions" principle; none of it conflicts with a recorded decision.
@@ -11,7 +28,7 @@ Background: a hands-off trial (a fresh headless agent in a fake home, asked to "
 - **Commit before restore**, because restore hides an uncommitted `.loome/config/` from git.
 - **Records are imported from the old workspace as root**, so its ignored `local/intake/` and `local/requirements/` count; the project slug is its `project_id`.
 - **`init` is also the fresh-environment bootstrap** asked for in "bench preflight, fresh-environment bootstrap, and testing loome itself" (benchmark-and-eval.md): one entry chains install, the person layer, the project repo (`--from`, `--clone` or new), records, business repos, restore, secrets by name and doctor, and ends with PASS / NEEDS YOU lines. The skill `setting-up-loome` is the agent's how-to.
-- **First machine:** with no `--person` and none recorded, init creates a local env repo `<parent of the project repo>/loome-env` filled by `migrate user`, commits it and pushes nothing; the summary gives the commands to add a private remote. `migrate user` runs only when the env repo is created, so an empty new machine never overwrites a real env repo.
+- **First machine:** with no `--person` and none recorded, init creates a local env repo `~/code/loome-env` (first written as `<parent of the project repo>/loome-env`; the user fixed the path in "2026-11-30 (workspace setup: the user's answers)") filled by `migrate user`, commits it and pushes nothing; the summary gives the commands to add a private remote. `migrate user` runs only when the env repo is created, so an empty new machine never overwrites a real env repo.
 - **Downloads are opt-in:** business repos are cloned only with `--clone-repos`; otherwise init prints the clone commands. Secret names are added commented out to `~/.loome/secrets.env` (0600), so the user only types values; init never reads or copies a value.
 - Not done here: the store stays per machine (a recovered machine gets records by `data merge` of an export).
 

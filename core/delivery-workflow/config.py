@@ -42,6 +42,18 @@ def state_root() -> Path | None:
     return root
 
 
+def mapped_project(top: Path) -> Path | None:
+    """The project whose registry lists this repo (`loome repos sync`'s map in this install)."""
+    sys.path.insert(0, str(LOOME_ROOT / "install"))
+    try:
+        from loome_install import repos  # noqa: E402
+        return repos.project_for(LOOME_ROOT, top)
+    except Exception:  # noqa: BLE001 - no map, or an older install: no fallback
+        return None
+    finally:
+        sys.path.pop(0)
+
+
 class Config:
     def __init__(self, path: Path | None, data: dict, root: Path):
         self.path, self.root = path, root
@@ -80,7 +92,8 @@ class Config:
 
 
 def load(explicit: str | None = None) -> Config:
-    """--config, then LOOME_PROJECT_CONFIG, then <git top level>/.loome/config/project.json.
+    """--config, then LOOME_PROJECT_CONFIG, then <git top level>/.loome/config/project.json,
+    then, for a business repo a project's registry lists (`loome repos sync`), that project's.
 
     Without a config file the workflow still runs with empty settings rooted at the git
     top level (or the current directory), so intake works before a project is set up.
@@ -93,6 +106,10 @@ def load(explicit: str | None = None) -> Config:
             raise ConfigError(f"project config not found: {path}")
     else:
         path = (top / CONFIG_REL) if top else None
+        if top is not None and (path is None or not path.is_file()):
+            mapped = mapped_project(top)  # a business repo the project's registry lists
+            if mapped is not None:
+                path = mapped / CONFIG_REL
         if path is None or not path.is_file():
             return Config(None, {}, top or Path.cwd())
     try:

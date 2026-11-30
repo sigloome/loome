@@ -2,6 +2,24 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (project rules in business repo sessions: decided by the agent)
+
+The user decided that the team (project) rules also reach sessions started in the business repos, through `loome repos sync` ("workspace setup: the user's answers", install-and-scope.md). How was left to the agent; decided under "does the work; asks only for decisions". This is the reverse direction of "loading sibling repos' rules" (2026-11-27, a session in the workspace touching a business repo), which stays as designed and unbuilt.
+
+Options surveyed (constraints: no edits to the business repos' tracked files or `AGENTS.md`, both Claude Code and Codex, within the hook size caps):
+
+| Option | Claude Code | Codex | Writes into the business repo | Verdict |
+| --- | --- | --- | --- | --- |
+| The user-level session-start hook resolves the project from a machine-level map that `repos sync` builds from the registry | yes (SessionStart `additionalContext`) | yes (its SessionStart, tested in the Codex adapter) | nothing | **chosen** |
+| Git-excluded pointer files in each business repo (a `.loome/config` link or copy, hidden by `.git/info/exclude`) | yes | yes | untracked files in someone else's repo; links can be committed by `git add -f` and confuse that repo's own tools | rejected: more invasive, and retention would have to own them |
+| Host additional-dirs settings (`additionalDirectories`, `--add-dir`) pointing at the project repo | file access only | no equivalent | nothing | rejected: tested on 2026-11-27, they do not deliver rules files |
+| A repo-level install in each business repo | yes | yes | commits `.loome/` | rejected: changes repos the user doesn't control |
+
+- **The map** is `~/.loome/local/repos.json` (`{"projects": {project root: [repo roots]}}`), machine-local like `environment.json`, rebuilt by `repos sync` from the registry (`paths.repositories`, the same parser as init's business repo step). Only cloned repos are mapped. A repo with its own `.loome/config/` keeps its own rules and is not mapped; a repo two projects claim stays with the first (`CONFLICT`, exit 1), because the user has to say which project it belongs to.
+- **The hook** adds the mapped project's `rules.md` as "Project rules", naming the project and its `project.json`, within the existing budget (9000 characters, 2450 estimated tokens; a pointer when it doesn't fit). The repo's own `AGENTS.md`/`CLAUDE.md` is loaded by the host as before and is said to win where it is more specific. `delivery.py`'s config lookup falls back to the mapped project's `project.json`.
+- **doctor** (user install) reports map entries that drifted from a registry: a registered, cloned repo that is not mapped, a mapped one no longer registered or cloned, a project that is gone. The repair is the `repos sync` command it prints.
+- Not covered: the project's connectors and permissions in business repo sessions (restore renders those for clones it is given); a registry row that should not get the team rules (for example the harness repo or a third-party fork) has no opt-out yet.
+
 ## 2026-11-28 (always-on rules through a session-start hook: decided by the agent)
 
 The main session decided this. The reason: the A/B stage-0 check found that rules were not reaching arm B. loome's rules live in `core/router.md` and `core/rules/`, but the `AGENTS.md` block is off by default. So the loome-arm agent could not quote the "use trash" deletion rule, which the workspace arm could. The decision follows the recorded ones: `AGENTS.md` is left alone by default, and hooks are stateless pointers. It conflicts with nothing the user said, and the user can overturn it.

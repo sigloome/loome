@@ -8,8 +8,8 @@ Steps, in order (each idempotent, so a rerun with the same input changes nothing
 
 1. `install --user` from this source checkout.
 2. The person layer (the user's env repo): --person, else the one the last restore used, else a
-   new local repo `<parent of DIR>/loome-env` filled by `migrate user` from this machine's host
-   settings ("first machine"; nothing is pushed).
+   new local repo `~/code/loome-env` filled by `migrate user` from this machine's host
+   settings ("first machine"; nothing is pushed). --person-skill copies a workspace skill there.
 3. The project repo at DIR: kept when it is a repo, cloned from --clone, else `git init`.
 4. With --from: copy the workspace's tracked files (never git-ignored ones; untracked ones only
    with --keep), leaving out what loome replaces (`plan_copy`). Copies are recorded in
@@ -24,7 +24,8 @@ Steps, in order (each idempotent, so a rerun with the same input changes nothing
 8. Business repos named in the project's repository registry: present, cloned with
    --clone-repos, or listed with their clone command.
 9. `restore --env local --person <env repo> --repo DIR`; missing secrets are added by name only,
-   commented out, to `~/.loome/secrets.env` for the user to fill in.
+   commented out, to `~/.loome/secrets.env` for the user to fill in. Then `repos sync`, so
+   sessions in the cloned business repos get the project's rules and config.
 10. `doctor --user`, then a summary: PASS lines, and NEEDS YOU lines for what only the user can do.
 """
 
@@ -40,13 +41,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import extensions, retention
+from . import extensions, repos, retention
 from .common import LoomeError, dump_json, git, home, sha256_bytes, user_scope, write_atomic
 
 GENERATED = "loome init"
 EXIT_OK, EXIT_BLOCKED, EXIT_INPUT, EXIT_NEEDS_USER = 0, 1, 2, 3
 ENV_REPO_NAME = "loome-env"
-REGISTRY = "project/repositories.md"
+REGISTRY = repos.REGISTRY
 
 # Host entry points of the old harness. Project rules reach the repo as .loome/config/rules.md
 # (migrate config); host settings are rendered by loome from .loome/config/.
@@ -98,7 +99,7 @@ def clean_rel(p: str, flag: str) -> str:
     return norm
 
 
-def plan_copy(src: Path, loome_skills: set[str], drop=(), keep=()) -> dict:
+def plan_copy(src: Path, loome_skills: set[str], drop=(), keep=(), person=()) -> dict:
     """What to copy from the workspace, and why each left-out path is left out.
 
     Copied: tracked files (their working-tree content). Untracked files that git does not ignore
@@ -153,6 +154,8 @@ def plan_copy(src: Path, loome_skills: set[str], drop=(), keep=()) -> dict:
         rules[p] = ("drop", "--drop")
     for p in keep:
         rules[p] = ("keep", "--keep")
+    for p in person:  # wins over --keep: the skill lives in the env repo, not in the project
+        rules[p] = ("drop", "goes to the person layer (--person-skill)")
     settled = set(drop) | set(keep)
     report["partial_containers"] = [c for c in report["partial_containers"] if c["path"] not in settled]
     report["review"] = [r for r in report["review"] if r not in settled]
@@ -306,33 +309,50 @@ def delivery_config(src: Path) -> dict | None:
     return {"generated_by": GENERATED, "paths": paths, "delivery": delivery}
 
 
-_ROW_URL = re.compile(r"\]\(((?:https?|ssh|git|file)://[^)\s]+|git@[^)\s]+|/[^)\s]+)\)")
-_ROW_PATH = re.compile(r"`(\.\./(?!\.\.?/?`)[^`/]+)/?`")
-
-
 def registry_repos(target: Path) -> list[tuple[str, str]]:
-    """(url, sibling path) for each table row of the project's repository registry that names a
-    clone URL as a link and a sibling directory (`../name`) in backticks."""
-    path = REGISTRY
-    try:
-        cfg = json.loads((target / ".loome/config/project.json").read_text())
-        path = (cfg.get("paths") or {}).get("repositories") or REGISTRY
-    except (OSError, ValueError):
-        pass
-    try:
-        text = (target / path).read_text(encoding="utf-8")
-    except OSError:
-        return []
+    """(url, sibling path) per row of the project's repository registry (loome_install/repos.py)."""
+    return repos.registry(target)
+
+
+def person_skills(src: Path, paths) -> list[str]:
+    """--person-skill paths: skill directories of the workspace that go to the env repo."""
     out = []
-    for line in text.splitlines():
-        if not line.lstrip().startswith("|"):
-            continue
-        u, p = _ROW_URL.search(line), _ROW_PATH.search(line)
-        if u and u.group(1).startswith("/") and not Path(u.group(1)).is_dir():
-            u = None  # a link to a document by absolute path, not a local clone source
-        if u and p and (u.group(1), p.group(1)) not in out:
-            out.append((u.group(1), p.group(1)))
+    for p in paths:
+        rel = clean_rel(p, "--person-skill")
+        if not (src / rel / "SKILL.md").is_file() or (src / rel).is_symlink():
+            raise LoomeError(f"--person-skill {p}: not a skill directory (with SKILL.md) in the workspace")
+        out.append(rel)
     return out
+
+
+def copy_person_skills(src: Path, env_repo: Path, rels: list[str], out) -> list[str]:
+    """Copy each skill directory to <env repo>/skills/<name>/ (the person layer); a skill already
+    there with other content stays as it is. Returns the paths written, relative to the env repo."""
+    wrote = []
+    for rel in rels:
+        name = os.path.basename(rel)
+        for f in _ls(src, "--cached", "--", rel):
+            sub = os.path.relpath(f, rel)
+            dest = env_repo / "skills" / name / sub
+            if (src / f).is_symlink():  # a link could carry a file from outside into the env repo
+                print(f"  NOTE    {f}: a symlink, not copied to the env repo", file=out)
+                continue
+            near = dest.parent
+            while not near.exists() and near != env_repo:
+                near = near.parent
+            if not _inside(near, env_repo):
+                print(f"  KEPT    {dest}: its directory leads out of the env repo; not written", file=out)
+                continue
+            data = (src / f).read_bytes()
+            if dest.is_file() and dest.read_bytes() == data:
+                continue
+            if dest.exists():
+                print(f"  KEPT    {dest}: differs in the env repo, not overwritten", file=out)
+                continue
+            write_atomic(dest, data, executable=os.access(src / f, os.X_OK))
+            wrote.append(f"skills/{name}/{sub}")
+        print(f"  person skill {name}: in {env_repo / 'skills' / name}", file=out)
+    return wrote
 
 
 def _run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess:
@@ -382,15 +402,20 @@ def _commit(target: Path, paths: list[str], message: str, out, force: bool = Fal
     paths = [p for p in dict.fromkeys(paths)
              if (target / p).exists() or (target / p).is_symlink()
              or _git_lit(target, "ls-files", "--", p).stdout.strip()]
-    if paths:
-        a = _git_lit(target, "add", "-A", *(["-f"] if force else []), "--pathspec-from-file=-",
-                     "--pathspec-file-nul", input_="\0".join(paths))
-        if a.returncode != 0:
-            print(f"  git add failed: {a.stderr.strip()[-300:]}", file=out)
-            return False
-    if not git(target, "diff", "--cached", "--name-only").stdout.strip():
+    if not paths:
         return True
-    c = git(target, "commit", "-q", "-m", message, check=False)
+    spec = "\0".join(paths)
+    a = _git_lit(target, "add", "-A", *(["-f"] if force else []), "--pathspec-from-file=-",
+                 "--pathspec-file-nul", input_=spec)
+    if a.returncode != 0:
+        print(f"  git add failed: {a.stderr.strip()[-300:]}", file=out)
+        return False
+    staged = _git_lit(target, "diff", "--cached", "--name-only", "-z", "--", *paths).stdout
+    if not staged.strip("\0"):
+        return True
+    # Commit only these paths (--only), never other work the user already staged there.
+    c = _git_lit(target, "commit", "-q", "-m", message, "--only", "--pathspec-from-file=-",
+                 "--pathspec-file-nul", input_=spec)
     if c.returncode != 0:
         print(f"  commit failed: {c.stderr.strip()[-300:]}", file=out)
         print("  set git user.name and user.email, then run init again", file=out)
@@ -473,16 +498,24 @@ class Summary:
 
 def run(source: Path, target: Path, src: Path | None, project: str | None, drop, keep,
         dry_run: bool, out, person: Path | None = None, clone: str | None = None,
-        clone_repos: bool = False) -> int:
+        clone_repos: bool = False, person_skill=()) -> int:
     py = sys.executable
     launcher = str(source / "install" / "loome.py")
     target, src, person = validate(target, src, clone, person)
-    if src is not None:  # bad --drop/--keep exit 2 before anything is written
-        plan = plan_copy(src, loome_skill_names(source), drop, keep)
+    pskills: list[str] = []
+    if src is not None:  # bad --drop/--keep/--person-skill exit 2 before anything is written
+        pskills = person_skills(src, person_skill)
+        plan = plan_copy(src, loome_skill_names(source), drop, keep, person=pskills)
+    elif person_skill:
+        raise LoomeError("--person-skill needs --from (the workspace the skill comes from)")
     summary = Summary()
     # The env repo is settled before anything is written (read-only, also in a dry run).
     recorded = None if person is not None else extensions.environment(user_scope().root).get("person_dir")
-    env_repo = person or (Path(recorded) if recorded else target.parent / ENV_REPO_NAME)
+    env_repo = person or (Path(recorded) if recorded else home() / "code" / ENV_REPO_NAME)
+    env_res = env_repo.expanduser().resolve()
+    for other, flag in ((target, "--to"), (src, "--from")):
+        if other is not None and (env_res == other or other in env_res.parents or env_res in other.parents):
+            raise LoomeError(f"the env repo {env_res} and {flag} {other} overlap; pass --person <another dir>")
     env_lost = bool(recorded) and not _is_repo_root(env_repo)
     if not env_lost and not _is_repo_root(env_repo) and env_repo.exists() and any(env_repo.iterdir()):
         raise LoomeError(f"{env_repo} exists, is not empty and is not a git repo; pass --person")
@@ -534,6 +567,15 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
         summary.add("NOTE", f"env repo {env_repo} is local only; to keep it, add a private remote: "
                             f"git -C {env_repo} remote add origin <private git URL>; "
                             f"git -C {env_repo} push -u origin main")
+    if pskills:
+        if env_repo is None:
+            summary.add("NEEDS YOU", f"person skills {', '.join(pskills)} not copied: no env repo")
+        elif dry_run:
+            print(f"  would copy person skills to {env_repo}/skills/: {', '.join(pskills)}", file=out)
+        else:
+            written = copy_person_skills(src, env_repo, pskills, out)
+            if not _commit(env_repo, written, "loome init: person skills from the workspace", out):
+                return EXIT_BLOCKED
 
     # 3. project repo
     step(f"project repo {target}")
@@ -567,8 +609,8 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
         rep = plan["report"]
         res = copy_files(src, target, plan["copy"], dry_run)
         wrote += res["written"]
-        print(f"  {len(plan['copy'])} files: {len(res['written'])} written, {res['unchanged']} unchanged",
-              file=out)
+        print(f"  {len(plan['copy'])} files: {len(res['written'])} written, {res['unchanged']} unchanged "
+              "(working-tree content: uncommitted edits in the workspace are included)", file=out)
         links = [p for p, why in rep["left_out"].items() if why.startswith("link does not resolve")]
         for prefix, why in rep["left_out"].items():
             under = any(prefix.startswith(o + "/") for o in rep["left_out"])
@@ -683,11 +725,11 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
         summary.add("PASS", f"records imported as project {slug}")
 
     # 8. business repos
-    repos = registry_repos(target)
-    if repos:
+    registered = registry_repos(target)
+    if registered:
         step("business repos (repository registry)")
         missing = []
-        for url, rel in repos:
+        for url, rel in registered:
             dest = (target / rel).resolve()
             if _is_repo_root(dest):
                 continue
@@ -701,8 +743,8 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
                     continue
                 print(f"  clone of {dest.name} failed: {c.stderr.strip()[-200:]}", file=out)
             missing.append((url, dest))
-        present = len(repos) - len(missing)
-        print(f"  {present} of {len(repos)} present", file=out)
+        present = len(registered) - len(missing)
+        print(f"  {present} of {len(registered)} present", file=out)
         for url, dest in missing:
             print(f"  missing {dest.name}: git clone {url} {dest}", file=out)
         if missing:
@@ -739,6 +781,20 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
                                  "(only the user has them), then rerun init or restore")
     else:
         summary.add("PASS", "restore (connectors, permissions, retention)")
+
+    # Sessions in the registered business repos get this project's rules and config.
+    if registered and (target / ".loome" / "config").is_dir():
+        step("repos sync (project rules in business repo sessions)")
+        p = _run([py, launcher, "repos", "sync", "--project", str(target)], source)
+        for line in _tail(p.stdout + p.stderr, 4):
+            print(f"  {line}", file=out)
+        if p.returncode == 0:
+            summary.add("PASS", "repos sync: sessions in the cloned business repos get the project rules")
+        elif p.returncode == 1:
+            summary.add("NEEDS YOU", "repos sync reported conflicts (above): a repo belongs to "
+                                     "another project; decide which one it belongs to")
+        else:
+            summary.add("NEEDS YOU", f"repos sync could not run (exit {p.returncode}, above)")
 
     # 10. doctor
     step("doctor --user")

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -81,7 +82,7 @@ class InitTestCase(LoomeTestCase):
         sh(self.ws, "git", "add", "-A", env=self.env)
         sh(self.ws, "git", "commit", "-q", "-m", "ws", env=self.env)
         self.put("stray-notes.txt", "untracked\n")
-        self.code = self.tmp / "code"
+        self.code = self.home / "code"  # ~/code: the env repo's default is ~/code/loome-env
         self.target = self.code / "project-repo"
 
     def init(self, *extra, env=None, frm=True):
@@ -299,6 +300,93 @@ class InitTests(InitTestCase):
             self.assertEqual(p.returncode, 2, (args, p.stdout + p.stderr))
         self.assertFalse((self.home / ".loome").exists())
         self.assertFalse(self.target.exists())
+
+    def test_person_skill_goes_to_the_env_repo(self):
+        self.put("project/skills/weekly/SKILL.md", "---\nname: weekly\n---\n# weekly\n")
+        secret = self.tmp / "outside-secret"
+        secret.write_text(FAKE_TOKEN)
+        self.link("project/skills/weekly/leak", str(secret))
+        self.link(".agents/skills/weekly", "../../project/skills/weekly")
+        sh(self.ws, "git", "add", "-A", "project", ".agents", env=self.env)
+        sh(self.ws, "git", "commit", "-qm", "weekly", env=self.env)
+        p = self.init("--person-skill", "project/skills/weekly")
+        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+        files = self.tracked()
+        self.assertNotIn("project/skills/weekly/SKILL.md", files)
+        self.assertNotIn(".agents/skills/weekly", files)
+        env_repo = self.code / "loome-env"
+        self.assertIn("skills/weekly/SKILL.md", self.tracked(env_repo))
+        self.assertFalse((env_repo / "skills/weekly/leak").exists())  # links are not followed
+        # restore landed it as a user skill
+        self.assertTrue((self.home / ".loome/user/skills/weekly/SKILL.md").is_file())
+        # Work the user staged in the env repo is not swept into init's commit.
+        (env_repo / "mine.md").write_text("x\n")
+        sh(env_repo, "git", "add", "mine.md", env=self.env)
+        (self.ws / "project/skills/weekly/SKILL.md").write_text("---\nname: weekly\n---\n# v2\n")
+        trash_skill = env_repo / "skills/weekly/SKILL.md"
+        trash_skill.unlink()  # gone in the env repo: init writes the new version
+        self.init("--person-skill", "project/skills/weekly")
+        self.assertEqual(sh(env_repo, "git", "diff", "--cached", "--name-only", env=self.env).stdout,
+                         "mine.md\n")
+        head = sh(env_repo, "git", "show", "--name-only", "--format=", "HEAD", env=self.env).stdout
+        self.assertEqual(head, "skills/weekly/SKILL.md\n")
+        self.assertEqual(self.loome("init", "--to", str(self.target),
+                                    "--person-skill", "project/skills/weekly").returncode, 2)
+
+
+class ReposSyncTests(InitTestCase):
+    """Sessions in a business repo the project registers get the project's rules (repos sync)."""
+    WITH_CORE_HOOKS = True
+
+    def hook(self, cwd: Path, env=None) -> str:
+        script = self.home / ".loome/core/hooks/session_rules.py"
+        p = subprocess.run([sys.executable, str(script)], cwd=cwd, env=env or self.env, text=True,
+                           capture_output=True,
+                           input=json.dumps({"hook_event_name": "SessionStart", "cwd": str(cwd)}))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def test_business_repo_session_gets_project_rules(self):
+        p = self.init("--drop", "modules/mixed", "--drop", "modules/notes", "--clone-repos")
+        self.assertIn("repos sync", p.stdout)
+        biz = self.code / "svc_a"
+        mapped = json.loads((self.home / ".loome/local/repos.json").read_text())["projects"]
+        self.assertEqual(mapped, {str(self.target.resolve()): [str(biz.resolve())]})
+        out = self.hook(biz)
+        self.assertLess(len(out), 10000)
+        ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("draft-<username>", ctx)
+        self.assertIn(str(self.target.resolve()), ctx)
+        # The business repo itself is untouched, and the delivery config resolves to the project.
+        self.assertEqual(sh(biz, "git", "status", "--porcelain", "--ignored", env=self.env).stdout, "")
+        cfg = sh(biz, sys.executable, "-B", str(self.home / ".loome/core/delivery-workflow/delivery.py"),
+                 "config", env=self.env)
+        self.assertEqual(json.loads(cfg.stdout)["data"]["project"], "team-x")
+        self.ok(self.loome("doctor", "--user"))
+        # A repo the registry no longer lists: doctor says so; repos sync repairs it.
+        reg = self.target / "project/repositories.md"
+        reg.write_text("| 仓库 | 路径 |\n|---|---|\n")
+        sh(self.target, "git", "commit", "-qam", "drop svc_a", env=self.env)
+        d = self.loome("doctor", "--user")
+        self.assertEqual(d.returncode, 1)
+        self.assertIn("no longer registered", d.stdout + d.stderr)
+        self.ok(self.loome("repos", "sync", "--project", str(self.target)))
+        self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("draft-<username>", self.hook(biz))
+
+    def test_repo_claimed_by_two_projects_stays_with_the_first(self):
+        self.init("--drop", "modules/mixed", "--drop", "modules/notes", "--clone-repos")
+        other = self.git_init(self.code / "other-project")
+        (other / ".loome/config").mkdir(parents=True)
+        (other / ".loome/config/rules.md").write_text("other rules\n")
+        (other / "project").mkdir()
+        (other / "project/repositories.md").write_text(
+            f"| r | p |\n|---|---|\n| [svc_a]({self.tmp / 'remote' / 'svc_a'}) | `../svc_a` |\n")
+        p = self.loome("repos", "sync", "--project", str(other))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("CONFLICT", p.stdout)
+        self.assertIn("draft-<username>", self.hook(self.code / "svc_a"))
+        self.ok(self.loome("doctor", "--user"))
 
 
 if __name__ == "__main__":

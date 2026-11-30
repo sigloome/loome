@@ -25,6 +25,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse  # noqa: E402
+import json  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -38,6 +39,7 @@ from loome_install import (  # noqa: E402
     init,
     installer,
     migrate,
+    repos,
     restore,
     retention,
     secrets,
@@ -241,7 +243,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--clone", metavar="URL", help="clone the project repo from URL when --to is missing")
     p.add_argument("--person", type=Path, metavar="DIR",
                    help="the env repo checkout (default: the last restore's, else a new local "
-                        "<parent of --to>/loome-env filled from this machine's settings)")
+                        "~/code/loome-env filled from this machine's settings)")
+    p.add_argument("--person-skill", action="append", default=[], metavar="PATH",
+                   help="a skill directory of the workspace that goes to the env repo (the person "
+                        "layer) instead of the project repo (repeatable)")
     p.add_argument("--clone-repos", action="store_true",
                    help="clone business repos the registry names that are missing (default: list "
                         "their clone commands)")
@@ -252,6 +257,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--keep", action="append", default=[], metavar="PATH",
                    help="copy this path even where a drop rule covers it (repeatable)")
     p.add_argument("--dry-run", action="store_true", help="show the plan; write nothing")
+    p = sub.add_parser("repos", help="map a project's registered business repos so sessions there "
+                                     "get the project's rules and config (user install)")
+    p.add_argument("action", choices=("sync", "list"))
+    p.add_argument("--project", type=Path, help="sync: the project repo (default: the repo at the "
+                                                "current directory if it is one, else every mapped project)")
+    p.add_argument("--remove", action="store_true", help="sync: drop the project's entries")
     p = sub.add_parser("stub-mcp", help="a recording stub MCP server (stdio)")
     p.add_argument("--name", required=True)
     p.add_argument("--log", required=True)
@@ -279,7 +290,24 @@ def main(argv: list[str] | None = None) -> int:
             installer.check_source(SOURCE_ROOT, user_scope())
             return init.run(SOURCE_ROOT, args.dst, args.src, args.project, args.drop, args.keep,
                             args.dry_run, out, person=args.person, clone=args.clone,
-                            clone_repos=args.clone_repos)
+                            clone_repos=args.clone_repos, person_skill=args.person_skill)
+        if args.command == "repos":
+            root = user_scope().root
+            if not user_scope().ledger.is_file():
+                raise LoomeError("no user install; run `install --user` (or `init`) first")
+            if args.action == "list":
+                print(json.dumps({"projects": repos.load(root)}, indent=2, ensure_ascii=False), file=out)
+                return 0
+            project = args.project
+            if args.remove and project is None:
+                raise LoomeError("repos sync --remove needs --project REPO")
+            if project is None:
+                try:
+                    here = repo_root(Path.cwd())
+                    project = here if (here / ".loome" / "config").is_dir() else None
+                except LoomeError:
+                    project = None
+            return repos.sync(root, project, args.remove, out)
         if args.command == "fingerprint":
             return fingerprint.run(args.repo, out)
         if args.command == "ext":

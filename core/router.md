@@ -6,7 +6,7 @@ Read this before starting a task in an environment that uses loome. It holds the
 
 - `<loome>`: the loome install in use. Inside a repo with a repo-level install (`.loome/install-ledger.json` exists at the repo root) it is that repo's `.loome/`; everywhere else it is `~/.loome/`.
 - `<state-root>`: where this machine's records go; print it with `python3 <loome>/install/loome.py state-root`.
-- **Project config**: `.loome/config/project.json` in the project repo. Its `paths` object points to the project's own docs and locations, relative to the repo root unless absolute, for example `paths.project_rules` (the project's own rules doc, read it when set; `.loome/config/rules.md`, when the project has one, reaches every session through the session-start hook), `paths.release_handbook`, `paths.deferred_work`. A skill states its default for each key it uses.
+- **Project config**: `.loome/config/project.json` in the project repo. Its `paths` object points to the project's own docs and locations, relative to the repo root unless absolute, for example `paths.project_rules` (the project's own rules doc, read it when set; `.loome/config/rules.md`, when the project has one, reaches every session in it and in the business repos its registry lists, through the session-start hook), `paths.release_handbook`, `paths.deferred_work`. A skill states its default for each key it uses.
 
 ## Always-on rules
 

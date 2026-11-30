@@ -111,9 +111,31 @@ def _toplevel(cwd: str | None) -> Path | None:
     return Path(proc.stdout.strip()) if proc.returncode == 0 and proc.stdout.strip() else None
 
 
-def project_rules(cwd: str | None) -> str | None:
-    """The project's own rules file at the root of cwd's repo, if it has one."""
+def project_root(cwd: str | None) -> tuple[Path | None, Path | None]:
+    """(project root, business repo): cwd's repo when it has its own `.loome/config/`; else the
+    project whose registry lists cwd's repo, from the map `loome repos sync` writes in this
+    install (`local/repos.json`), with cwd's repo as the business repo. Never raises."""
     top = _toplevel(cwd)
+    if top is None:
+        return None, None
+    if (top / ".loome" / "config").is_dir():
+        return top, None
+    install = CORE.parent
+    try:
+        sys.path.insert(0, str(install / "install"))
+        from loome_install import repos  # noqa: PLC0415
+        mapped = repos.project_for(install, top)
+    except Exception:  # noqa: BLE001 - a broken map must not block sessions
+        mapped = None
+    finally:
+        sys.path.pop(0)
+    return (mapped, top) if mapped else (top, None)
+
+
+def project_rules(cwd: str | None) -> str | None:
+    """The project's own rules file at the root of cwd's repo, if it has one; for a business
+    repo the project's registry lists, that project's rules file."""
+    top, member = project_root(cwd)
     if top is None:
         return None
     path = top / PROJECT_RULES
@@ -133,15 +155,29 @@ def project_rules(cwd: str | None) -> str | None:
     text = text.strip()
     if not text:
         return None
-    return (f"Project rules (from {path.as_posix()}): this project's own conventions; they "
-            f"apply here together with loome's.\n\n{_absolute_links(text, path.parent)}\n")
+    return (f"Project rules (from {path.as_posix()}): {_whose(top, member)} they apply here "
+            f"together with loome's{_and_own(member)}.\n\n{_absolute_links(text, path.parent)}\n")
+
+
+def _whose(top: Path, member: Path | None) -> str:
+    if member is None:
+        return "this project's own conventions;"
+    return (f"the conventions of the project {top.as_posix()}, whose repository registry lists "
+            f"this repo (its project config: {(top / '.loome/config/project.json').as_posix()});")
+
+
+def _and_own(member: Path | None) -> str:
+    return "" if member is None else " and this repo's own rules (its AGENTS.md or CLAUDE.md), which win where they are more specific"
 
 
 def project_pointer(cwd: str | None) -> str:
-    path = (_toplevel(cwd) or Path(".")) / PROJECT_RULES
-    return (f"Project rules: this repo has its own conventions in {path.as_posix()} (too long "
-            f"to include here). Read that file in full before your first change in this repo; "
-            f"its rules apply together with loome's.\n")
+    top, member = project_root(cwd)
+    path = (top or Path(".")) / PROJECT_RULES
+    where = "this repo has its own conventions" if member is None else \
+        f"this repo belongs to the project {(top or Path('.')).as_posix()}, whose conventions are"
+    return (f"Project rules: {where} in {path.as_posix()} (too long to include here). Read that "
+            f"file in full before your first change in this repo; its rules apply together with "
+            f"loome's.\n")
 
 
 def personal_pointer(cwd: str | None) -> str | None:

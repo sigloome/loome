@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from . import ledger as ledger_mod
-from . import extensions, pointers
+from . import extensions, pointers, repos
 from .common import (
     CONFIG_NAME,
     LEDGER_NAME,
@@ -109,6 +109,8 @@ def diagnose(scope: Scope) -> tuple[list[str], list[str]]:
         if user_scope().ledger.is_file():
             warnings.append("a user-level install also exists; inside this repo the repo "
                             "install is in use (records go to its local/)")
+    if scope.kind == "user":
+        problems.extend(repos.problems(root))
     problems.extend(machine_data_shared(scope))
     warnings.extend(machine_only_data(scope))
     return problems, warnings
