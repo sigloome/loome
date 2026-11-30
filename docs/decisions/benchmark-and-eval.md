@@ -2,6 +2,33 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (benchmark task source: hand-written v1 set vs user-described mining loop)
+
+Labels: `type: process`, `scope: loome`, `repos: []`.
+
+Factual reconciliation against "2026-11-28 (validating loome v1 against the current workspace)" below and the user's 2026-11-27 direction in eval session `f9226180-b061-4cdd-a2b1-4b97b8c88dfd` ("choose some repetitive problems... there should be a loop to add things into the benchmark automatically... a schedule that just logs what I'm trying to do... Orchestrate on the agents, take skills, manage tools, and review sites").
+
+- **What exists now:** the A/B benchmark runs 24 hand-written tasks in the local private repo `loome-bench` (18 `screen`, 6 `heldout`, no remote yet), rather than ~60 auto-mined tasks (40 tuning + 20 held-out in `eval-loop.md` §7.1). The four focus categories (orchestration, skill-use, tool-mgmt, code-review) are covered alongside decision-lookup, intake-flow, ask-when-needed, portability, doc-edit and code-change. Full runs use Claude only; Codex runs only on the 6 held-out tasks (agent-decided 2026-11-28 below).
+- **What is still owed:**
+  1. Tasks derived from real user feedback and corrections (tracked in workspace `local/research/coding-benchmark-survey/real-feedback-candidates.md` and `eval-loop.md` §12; being built in Task 07).
+  2. The scheduled automatic mining loop over session ledgers and merged MRs (with pre-squash atomic-commit capture).
+  3. The user-approval queue (human review for redaction and grading) plus 3x reference-solution and bare-arm stability checks before admission.
+  4. A private remote for `loome-bench`.
+- **Confirmation needed:** whether the user accepts the hand-written 24-task set for v1 validation while real-feedback tasks and automatic mining follow.
+
+## 2026-11-30 (benchmark runner: direct agent SDKs instead of promptfoo, recorded from eval session)
+
+Labels: `type: technical`, `scope: loome`, `repos: []`.
+
+Recorded retroactively from evidence in Claude Code eval session `f9226180-b061-4cdd-a2b1-4b97b8c88dfd` (2026-11-28) and `dev/bench/SPEC.md` on `feat/ab-bench`. The 2026-11-26 decision in [principles-and-process.md](principles-and-process.md#2026-11-26) stated "Evals use promptfoo first, without depending on Docker", while Q1 in `eval-loop.md` ("Adopt promptfoo as the runner?") remained unconfirmed. During A/B bench implementation the eval session built direct runners instead; this was an agent implementation choice and can be overturned by the user.
+
+- **Claude runner (`dev/bench/run/run_trial.mjs`):** calls `query()` from `@anthropic-ai/claude-agent-sdk` directly (pinned to 0.3.332 to match Claude CLI 2.1.332) instead of promptfoo.
+  - **Why:** A/B interruption measurement requires direct `canUseTool` interception under `permissionMode: "default"` to answer `AskUserQuestion` from a per-task `answers.toml` sheet (logging `unanswered_question` on misses; promptfoo's fixed answer sheet via `can_use_tool` was untested) and to count every non-allowed tool request as a `permission_prompt` while still letting the trial proceed. Direct SDK invocation also gives exact control over per-arm fake `HOME`/`CLAUDE_CONFIG_DIR` isolation, in-memory `CLAUDE_CODE_OAUTH_TOKEN` injection, full trial scrubbing, and structured `trial.json` / resumable JSONL spooling without promptfoo's 4 spike workarounds (W1–W4 in `eval-loop.md` §2.3) or 1.4 GB wrapper overhead.
+- **Codex runner (`dev/bench/run/run_trial_codex.mjs`):** drives `codex app-server` over stdio (CLI 0.163.0, `--dangerously-bypass-hook-trust`) rather than promptfoo or `@openai/codex-sdk`.
+  - **Why:** `@openai/codex-sdk` (and promptfoo's Codex provider built on it) wraps `codex exec`, which cannot interactively answer `request_user_input` questions or approval prompts. `@openai/codex-sdk` is kept only as a version pin checked equal to the installed CLI.
+- **Orchestration (`dev/bench/run/run_matrix.py`):** builds fresh arms outside temp dirs, runs `graders/safety.py` and task graders, appends to a resumable `trials.jsonl` spool, and enforces quota caps (`--max-runs`, Codex usage-limit stop). Harbor remains deferred (no local macOS host runner; requires Docker).
+- **Confirmation needed:** whether the user confirms direct SDK / `codex app-server` runners in place of promptfoo.
+
 ## 2026-11-30 (the bench is a runner of the shared engineering core)
 
 Labels: type=process, scope=loome
@@ -80,7 +107,7 @@ Labels: type=process, scope=loome
 
 - **loome's first version is validated with a benchmark.** Once a first version exists, it is compared with the current workspace to check that it works as intended.
 - **The comparison is between two harnesses, not two versions of one:** loome against the current workspace. 〔Agent's reading: arm A is the current workspace setup and arm B is the same repo snapshots with loome installed, with the same tasks, graders, models and budget, so that only the harness differs.〕
-- **It uses the same benchmark as the harness benchmark.** 〔Agent's reading: "the highest" is probably a mistranscribed word; "the benchmark of the highest I have mentioned" is taken as the harness benchmark the user described for the eval loop on 2026-11-27, with tasks mined from sessions and merge requests, a focus on orchestration, skills, tools and code review, and runs on several models.〕
+- **It uses the same benchmark as the harness benchmark.** 〔Agent's reading: "the highest" is probably a mistranscribed word; "the benchmark of the highest I have mentioned" is taken as the harness benchmark the user described for the eval loop on 2026-11-27, with tasks mined from sessions and merge requests, a focus on orchestration, skills, tools and code review, and runs on several models. Current implementation uses 24 hand-written tasks while automatic mining and real-feedback tasks remain owed; see "2026-11-30 (benchmark task source: hand-written v1 set vs user-described mining loop)" above.〕
 - The comparison design is in workspace `project/research/harness-skills-framework/eval-loop.md`, §11.
 
 ### 用户原话

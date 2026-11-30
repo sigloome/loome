@@ -8,6 +8,9 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-11-30 [personal main branch: prefix `loome/<user>/master`, rebuilt on each sync](decisions/codex-and-hosts.md#2026-11-30-personal-main-branch-prefix-loomeusermaster-rebuilt-on-each-sync)
+- 2026-11-30 [benchmark task source: hand-written v1 set vs user-described mining loop](decisions/benchmark-and-eval.md#2026-11-30-benchmark-task-source-hand-written-v1-set-vs-user-described-mining-loop)
+- 2026-11-30 [benchmark runner: direct agent SDKs instead of promptfoo, recorded from eval session](decisions/benchmark-and-eval.md#2026-11-30-benchmark-runner-direct-agent-sdks-instead-of-promptfoo-recorded-from-eval-session)
 - 2026-11-30 [process|loome] [unified intake: absorb to-dos, direct chore completion, lineage and dependencies](decisions/delivery-workflow.md#2026-11-30-unified-intake-absorb-to-dos-direct-chore-completion-lineage-and-dependencies)
 - 2026-11-30 [process|loome] [parallel work by default, switchable: decided by the agent](decisions/rules-skills-and-hooks.md#2026-11-30-parallel-work-by-default-switchable-decided-by-the-agent)
 - 2026-11-30 [technical|loome] [Antigravity adapter](decisions/codex-and-hosts.md#2026-11-30-antigravity-adapter)

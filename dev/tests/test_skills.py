@@ -81,6 +81,19 @@ class SkillTests(unittest.TestCase):
                 with self.subTest(file=f.relative_to(REPO).as_posix(), path=needle):
                     self.assertNotIn(needle, text)
 
+    def test_writing_agent_clis_is_rubric(self):
+        skill = REPO / "core/skills/writing-agent-clis/SKILL.md"
+        text = skill.read_text(encoding="utf-8")
+        self.assertIn("| ID | Check: passes when | When | Level |", text)
+        for cid in ("CLI-1", "CLI-2", "CLI-4", "CLI-6", "CLI-7", "CLI-8", "CLI-12"):
+            self.assertIn(f"| {cid} |", text)
+
+    def test_personal_main_branch_uses_loome_prefix(self):
+        doc = REPO / "core/skills/following-development-process/references/development-process.md"
+        text = doc.read_text(encoding="utf-8")
+        self.assertIn("loome/<username>/master", text)
+        self.assertNotRegex(text, r"(?<![/a-z>])<username>/master")
+
 
 if __name__ == "__main__":
     unittest.main()

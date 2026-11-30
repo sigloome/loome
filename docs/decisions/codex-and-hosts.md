@@ -2,6 +2,17 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-11-30 (personal main branch: prefix `loome/<user>/master`, rebuilt on each sync)
+
+Labels: `type: process`, `scope: loome`, `repos: []`.
+
+Corrects the agent's reading in "2026-11-28 (Codex hook trust, bot manifest pin, branch merging)" below, which wrote `<user>/master` instead of what the user decided on 2026-11-27 (recorded in workspace `project/research/harness-skills-framework/provenance.md` §1.5).
+
+- **Naming:** `<prefix>/<user>/master`, with default prefix `loome` (`loome/<user>/master`); `<prefix>` is configurable per repo in `.loome/config/`, and `<user>` is the user's username as defined by project rules (e.g. DingTalk email prefix). Session branches follow `<prefix>/<user>/<feature>`.
+- **Sync behaviour:** rebuilt on each sync from `origin/<main>` plus unmerged session branches (`merge --no-ff` of each unmerged session branch onto fresh `origin/<main>`, pushed with `--force-with-lease`), rather than accumulating merges. Conflicts are resolved once on the session branch when rebasing onto upstream main.
+- **Workflow doc updated:** `core/skills/following-development-process/references/development-process.md` now specifies `<prefix>/<username>/master` (default `loome/<username>/master`) and rebuild-on-sync. The automated rebuild/archive/SHA-reconciliation script remains part of provenance (N1).
+- **Still open (P5(b)):** what "under control" means in the 2026-11-28 user words ("if the real main branch of the repository is under control") keeps the agent's reading ("controlled by others") pending user confirmation.
+
 ## 2026-11-30 (Antigravity adapter)
 
 Labels: type=technical, scope=loome
@@ -48,7 +59,7 @@ Labels: type=product, scope=loome
 
 - loome marks its own Codex hooks as trusted at install time, so cloud and other unattended environments don't stall on a hook-review prompt.
 - The bot manifest is pinned at deploy time (deploy is the bot's review step).
-- Finished, verified branches are merged automatically. When the repository's real main branch is controlled by others, work integrates into a personal main branch by default. 〔Agent's reading: personal main = the `<user>/master` style branch from the provenance proposal; to be written into the development workflow.〕
+- Finished, verified branches are merged automatically. When the repository's real main branch is controlled by others, work integrates into a personal main branch by default. 〔Agent's reading: personal main = `<prefix>/<user>/master`, default `loome/<user>/master`, rebuilt on each sync per the 2026-11-27 provenance decision; corrected 2026-11-30 from `<user>/master` above and written into the development workflow.〕
 
 ### 用户原话
 

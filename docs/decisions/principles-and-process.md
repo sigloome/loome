@@ -163,7 +163,7 @@ Labels: type=technical, scope=loome
 - Hook event names follow Spec Kit's 6 common events (session_start, pre_tool_use, post_tool_use, user_prompt_submit, stop, session_end); each host adapter maps them to its own event names.
 - Adapters are written by hand first; generating them is considered once there are 2 or more adapters of the same kind with obvious duplication.
 - Asking directly in the session counts as the second real implementation of the human-interaction port, alongside DingTalk.
-- Evals use promptfoo first, without depending on Docker. The first batch to land is the session ledger and commit trailers.
+- Evals use promptfoo first, without depending on Docker. 〔Revised in implementation 2026-11-28, recorded 2026-11-30: the A/B bench uses `@anthropic-ai/claude-agent-sdk` and `codex app-server` directly instead of promptfoo; see [benchmark-and-eval.md](benchmark-and-eval.md#2026-11-30-benchmark-runner-direct-agent-sdks-instead-of-promptfoo-recorded-from-eval-session).〕 The first batch to land is the session ledger and commit trailers.
 - The distribution repo's directory is `loome/`; once installed into a target repo, the install directory is `.loome/`.
 - The harness is developed only in this repo. Work repos that use it install and upgrade it once features are developed, and don't double as places to develop it.
 - 〔Superseded by the 2026-11-27 install scope〕 Don't create `~/.loome` for now. The harness's results and side effects go under the `.loome/` of the repo they are in, unless stated otherwise or truly necessary. Machine state (record store, ledger, run records, local repo paths) goes in `.loome/local/`.

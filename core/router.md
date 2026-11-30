@@ -46,6 +46,7 @@ Read this before starting a task in an environment that uses loome. It holds the
 | Setting up or recovering a loome environment (new machine, a project repo, an old workspace brought over) | `setting-up-loome` |
 | A user adds, lists, turns off or removes their own skill, hook, rule, connector or git-hosted add-on; doctor reports a missing or clashing extension | `managing-user-extensions` |
 | Polishing Chinese prose or bot outbound replies to remove boilerplate and repetition (manual-only: `/humanizer-zh`) | `humanizer-zh` |
+| Designing, implementing, updating or reviewing a CLI that agents will invoke (plain commands, output flags, stable exit codes) | `writing-agent-clis` |
 
 Each skill's own description is the trigger; this table is the overview. Skills of other kinds (project, user, external) are listed by their own installers, not here.
 
