@@ -6,9 +6,9 @@ caller to hold an open transaction on `db` (backend.tx()).
 
 from __future__ import annotations
 
-import fnmatch
 import hashlib
 import json
+import re
 import uuid
 
 from model import (KINDS, PRIVATE_KINDS, ModelError, alias_of, canonical, is_private,
@@ -329,11 +329,37 @@ def _in_repo(data: dict, repo: str) -> bool:
         scope.partition(":")[0] == repo for scope in data.get("scopes", []))
 
 
+def _glob_re(pattern: str) -> re.Pattern:
+    """Path glob: `**/` zero or more dirs, `**` any chars, `*` and `?` within one segment."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
 def _matches_path(scopes: list[str], path: str) -> bool:
-    repo, _, rel = path.partition(":")
-    for scope in scopes:
-        s_repo, _, glob = scope.partition(":")
-        if s_repo == repo and (fnmatch.fnmatchcase(rel, glob) or glob in ("", "**")):
+    repo, sep, rel = path.partition(":")
+    if not sep or not repo or not rel:
+        return False
+    for scope in scopes or ():
+        if not isinstance(scope, str):
+            continue
+        s_repo, s_sep, glob = scope.partition(":")
+        if s_sep and s_repo == repo and (glob in ("", "**") or _glob_re(glob).match(rel)):
             return True
     return False
 

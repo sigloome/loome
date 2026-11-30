@@ -194,11 +194,13 @@ def _decisions(root, d, code, it_key, project, repos, issues):
                                "(lookup by that number is ambiguous), renumber by hand",
                                "text": question[:80]})
             body = f"{words}\n\n状态：{status}"
-            data = {"title": title, "project": project, "date": date, "body": body,
+            data = {"title": title, "question": title, "project": project, "date": date, "body": body,
                     "words": words, "status_text": status,
                     "status": "decided" if ("已决定" in status or "取代" in status) else "proposed",
                     "legacy": [f"{code}/{dnum}", f"{code}/{ref}"] if ref != dnum else [f"{code}/{dnum}"],
                     "source": f"{rel}:{n}"}
+            if words:
+                data["decision"] = words
             if dec_type:
                 data["type"] = dec_type
                 data["scope"] = "project"

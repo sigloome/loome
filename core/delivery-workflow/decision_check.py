@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 
 from data import label, numbers
+import testing
 
 
 class DecisionCheckError(ValueError):
@@ -55,10 +56,17 @@ def check(db, iteration: str, paths: list[str] | None = None) -> dict:
 
     # Superseded ones too: an iteration still linked to a replaced decision is a finding.
     take(db.run("q", "--kind", "decision", "--linked", it["id"], "--include-superseded"), "linked")
+    by_repo: dict[str, list[str]] = {}
     for p in paths or []:
-        if ":" not in p:
+        repo, sep, rel = p.partition(":")
+        if not sep or not repo or not rel:
             raise DecisionCheckError(f"--path {p!r} must be <repo>:<path>", "usage")
-        take(db.run("q", "--kind", "decision", "--path", p), f"path {p}")
+        by_repo.setdefault(repo, []).append(rel)
+    for repo, rels in by_repo.items():
+        for rec, hits in testing.scope_aliases(db, repo, rels, kinds=("decision",),
+                                               closed_statuses=()).values():
+            for rel in hits:
+                take([rec], f"path {repo}:{rel}")
 
     findings, in_force = [], []
     for ident, rec in found.items():

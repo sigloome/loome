@@ -205,15 +205,33 @@ def scan(root: Path, files: list[str]) -> dict:
     return out
 
 
-def scope_aliases(db, repo: str, paths: list[str]) -> dict:
-    """{ALIAS: (record, [paths])} for open iterations and tasks whose scopes (`<repo>:<glob>`) match a path."""
-    out: dict[str, list] = {}
-    for kind in ("iteration", "task"):
+def scope_matches(scopes: list[str], repo: str, rel: str) -> bool:
+    """True when any `<repo>:<glob>` scope in `scopes` covers `repo:rel`."""
+    if not repo or not rel:
+        return False
+    for s in scopes or ():
+        if not isinstance(s, str):
+            continue
+        s_repo, sep, g = s.partition(":")
+        if sep and s_repo == repo and (g in ("", "**") or glob_re(g).match(rel)):
+            return True
+    return False
+
+
+def scope_aliases(db, repo: str, paths: list[str], *,
+                  kinds: tuple[str, ...] = ("iteration", "task"),
+                  closed_statuses: tuple[str, ...] = ("done", "cancelled")) -> dict:
+    """{ALIAS: (record, [paths])} for records of `kinds` whose scopes (`<repo>:<glob>`) match a path."""
+    unique_paths = list(dict.fromkeys(paths))
+    if not repo or not unique_paths:
+        return {}
+    out: dict[str, tuple[dict, list[str]]] = {}
+    for kind in kinds:
         for rec in db.q(kind=kind):
-            if rec["data"].get("status") in ("done", "cancelled"):
+            if closed_statuses and rec["data"].get("status") in closed_statuses:
                 continue
-            globs = [s.partition(":")[2] for s in rec["data"].get("scopes", []) if s.partition(":")[0] == repo]
-            hit = [p for p in paths if any(g in ("", "**") or glob_re(g).match(p) for g in globs)]
+            scopes = rec["data"].get("scopes", [])
+            hit = [p for p in unique_paths if scope_matches(scopes, repo, p)]
             if hit:
                 out[rec["alias"].upper()] = (rec, hit)
     return out
