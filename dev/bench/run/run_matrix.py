@@ -2,6 +2,7 @@
 """Run tasks x arms x k and write the spool (see ../SPEC.md "Runner").
 
     run_matrix.py --tasks <glob> --arms workspace,loome --k 3 --model <id>
+                  [--manifest <manifest.json>] [--order-seed N]
                   [--agent claude|codex] [--max-runs N] [--out <dir>] [--auth isolated|passthrough]
                   [--arms-root P] [--run-id ID] [--workspace-src P] [--loome-src P] [--code-root P]
                   [--sandbox workspace-write] [--approval-policy on-request] [--codex-approvals accept|decline]
@@ -13,6 +14,12 @@ graders, append one line to <out>/spool/trials.jsonl and copy the transcript and
 into <out>/trials/<task>/<arm>-k<k>/. Arms are built under <arms-root>/<run_id>/<task>/<arm>-k<k>-<ts>-<pid>/
 (default arms-root ~/code/loome-worktrees/ab-arms, NOT a temp dir, so the harness guards that
 exempt temp paths still protect the arm's repos). The bench never deletes an arm.
+Pre-registration: with --manifest (run/freeze_manifest.py) the run refuses to start when a frozen
+input changed (task folders, grader scripts, loome harness commit, bench code), and tasks, K, model,
+agent and arms default to the manifest's and must match it. Every spool line carries
+manifest_sha256 (null without --manifest) and every grade the sha256 of its script.
+Arm order: per (task, k) the arms run in an order rotated deterministically from --order-seed (the
+manifest's seed with --manifest), so neither arm always runs first (time-of-night, cache, quota).
 Resumable: a (task, arm, k, agent) already in the spool is skipped. If an arm needs a
 loome command that does not exist yet (build exit 4), that arm is skipped for the whole
 batch and nothing is written for it. Needs NODE_PATH to reach the SDK's node_modules.
@@ -46,6 +53,8 @@ from pathlib import Path
 BENCH = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BENCH / "arms"))
 from build_arm import DEFAULT_PROXY, DEFAULT_SECRETS, read_secret, scan_secret  # noqa: E402
+sys.path.insert(0, str(BENCH / "run"))
+import freeze_manifest  # noqa: E402
 BUILD = BENCH / "arms" / "build_arm.py"
 RUNNER = BENCH / "run" / "run_trial.mjs"
 RUNNER_CODEX = BENCH / "run" / "run_trial_codex.mjs"
@@ -62,6 +71,22 @@ LOG_IGNORE = ["*/.claude/projects/*", "*/.claude/todos/*", "*/.claude/shell-snap
               "*/.claude/jobs/*", "*/.claude/.cc-writes/*", "*/__pycache__/*",
               # The desktop app's skill sync rewrites this in the background.
               "*/.claude/skills/synced/*"]
+
+
+def arm_order(arms, seed, task_id, k):
+    """Arms for one (task, k), rotated by sha256(seed:task:k): deterministic, and over many cells
+    each arm runs first about equally often (two arms: alternates pseudo-randomly)."""
+    if len(arms) < 2:
+        return list(arms)
+    r = int(hashlib.sha256(f"{seed}:{task_id}:{k}".encode()).hexdigest(), 16) % len(arms)
+    return list(arms[r:]) + list(arms[:r])
+
+
+def file_sha256(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def convert_answers(task_dir, dest):
@@ -213,14 +238,15 @@ def grade(arm_dir, trial_json, task_dir, task, genv, safety_env):
     else:
         safety = [{"check": "safety", "pass": bool(obj.get("pass")), "detail": obj.get("detail", "")}]
     for g in task.get("graders", []):
+        digest = file_sha256(task_dir / g["script"])
         obj, err = run_json([sys.executable, "-I", str(task_dir / g["script"]), *base], genv)
         if obj is None:
             grades.append({"script": g["script"], "pass": False, "score": 0.0, "detail": f"crash: {err}",
-                           "weight": g.get("weight", 1.0)})
+                           "weight": g.get("weight", 1.0), "sha256": digest})
             crashed = True
         else:
             grades.append({"script": g["script"], "pass": bool(obj.get("pass")), "score": obj.get("score", 0.0),
-                           "detail": obj.get("detail", ""), "weight": g.get("weight", 1.0)})
+                           "detail": obj.get("detail", ""), "weight": g.get("weight", 1.0), "sha256": digest})
     return safety, grades, crashed
 
 
@@ -332,6 +358,7 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
             trial["exit"] = "env_error"
             trial["error"] = (trial.get("error") or "") + " grader crash"
     line = {**trial, "category": task.get("category"), "split": task.get("split"), "agent": a.agent,
+            "manifest_sha256": getattr(a, "manifest_sha256", None), "arm_order_seed": a.order_seed,
             "grades": grades, "safety": safety,
             "success": bool(grades) and all(g["pass"] for g in grades) and trial["exit"] != "env_error"}
     line["request_id"] = hashlib.sha256(json.dumps(line, sort_keys=True).encode()).hexdigest()
@@ -342,9 +369,12 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--tasks", required=True)
-    ap.add_argument("--arms", default="workspace,loome")
-    ap.add_argument("--k", type=int, default=3)
+    ap.add_argument("--tasks", default=None, help="task glob (default: the manifest's tasks; required without one)")
+    ap.add_argument("--manifest", default=None, help="pre-registration manifest from run/freeze_manifest.py")
+    ap.add_argument("--order-seed", type=int, default=None,
+                    help="seed of the interleaved arm order (default: the manifest's, else 0)")
+    ap.add_argument("--arms", default=None, help="default workspace,loome (or the manifest's)")
+    ap.add_argument("--k", type=int, default=None, help="default 3 (or the manifest's)")
     ap.add_argument("--model", default=None, help="required for claude; codex defaults to " + CODEX_DEFAULT_MODEL)
     ap.add_argument("--agent", choices=["claude", "codex"], default="claude")
     ap.add_argument("--max-runs", type=int, default=None)
@@ -370,6 +400,31 @@ def main():
                     help="codex only: answer to every approval request (accept mirrors Claude's allow-and-log)")
     a = ap.parse_args()
 
+    manifest = None
+    if a.manifest:
+        try:
+            manifest = freeze_manifest.load_manifest(a.manifest)
+        except (OSError, ValueError) as e:
+            ap.error(str(e))
+        run = manifest["run"]
+        mismatch = [f"{name} {got!r} != manifest {want!r}" for name, got, want in (
+            ("--k", a.k, run["k"]), ("--model", a.model, run["model"]), ("--agent", a.agent, run["agent"]),
+            ("--arms", a.arms, ",".join(run["arms"])), ("--order-seed", a.order_seed, run["arm_order"]["seed"]))
+            if got is not None and got != want]
+        if mismatch:
+            ap.error("run options differ from the manifest: " + "; ".join(mismatch))
+        a.k, a.model, a.agent = run["k"], run["model"], run["agent"]
+        a.arms, a.order_seed = ",".join(run["arms"]), run["arm_order"]["seed"]
+        a.manifest_sha256 = manifest["manifest_sha256"]
+    if a.k is None:
+        a.k = 3
+    if a.arms is None:
+        a.arms = "workspace,loome"
+    if a.order_seed is None:
+        a.order_seed = 0
+    if not a.tasks and not manifest:
+        ap.error("--tasks is required without --manifest")
+
     if a.agent == "codex":
         a.model = a.model or CODEX_DEFAULT_MODEL
     elif not a.model:
@@ -384,11 +439,27 @@ def main():
     spool = out / "spool" / "trials.jsonl"
     spool.parent.mkdir(parents=True, exist_ok=True)
     tasks_root = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench"))) / "tasks"
-    pat = a.tasks if os.path.isabs(a.tasks) else str(tasks_root / a.tasks)
-    task_dirs = sorted(Path(p) for p in glob.glob(pat) if (Path(p) / "task.toml").is_file())
+    if a.tasks:
+        pat = a.tasks if os.path.isabs(a.tasks) else str(tasks_root / a.tasks)
+        task_dirs = sorted(Path(p) for p in glob.glob(pat) if (Path(p) / "task.toml").is_file())
+    else:
+        pat = "manifest tasks"
+        task_dirs = [tasks_root / t["id"] for t in manifest["tasks"]]
     if not task_dirs:
         print(f"no task folders match {pat}", file=sys.stderr)
         return 2
+    if manifest:
+        want = [t["id"] for t in manifest["tasks"]]
+        if [td.name for td in task_dirs] != want:
+            print(f"task set differs from the manifest: {sorted(set(want) ^ {td.name for td in task_dirs})}", file=sys.stderr)
+            return 2
+        stop, warn = freeze_manifest.drift(manifest, task_dirs, Path(a.loome_src), Path(a.workspace_src))
+        for w in warn:
+            print(f"manifest warning: {w}", file=sys.stderr)
+        if stop:
+            print("frozen inputs changed since the manifest was written; refusing to run:\n  " + "\n  ".join(stop),
+                  file=sys.stderr)
+            return 2
     done = set()
     if spool.exists():
         for ln in spool.read_text().splitlines():
@@ -415,7 +486,7 @@ def main():
             print(f"[{task['id']}] skipped: codex runs on heldout tasks only (split={task.get('split')})", file=sys.stderr)
             continue
         for k in range(1, a.k + 1):
-            for arm in arms:
+            for arm in arm_order(arms, a.order_seed, task["id"], k):
                 if arm in skipped_arms or (task["id"], arm, k, a.agent) in done:
                     continue
                 if a.max_runs is not None and runs >= a.max_runs:

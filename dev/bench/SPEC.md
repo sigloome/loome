@@ -34,9 +34,12 @@ dev/bench/
     loome.toml       steps for arm B
   probe/
     stage0.py        isolation and loading probe (see "Stage 0")
+    preflight.py     full pre-run check (stage 0, oracle and the rest)
+    oracle.py        per-arm grader oracle (see "Per-arm oracle")
   run/
     run_trial.mjs    run one trial with @anthropic-ai/claude-agent-sdk (see "Runner")
     run_matrix.py    loop tasks × arms × k, write the spool
+    freeze_manifest.py  pre-registration manifest (see "Pre-registration")
     package.json     pins the SDK to the installed CLI version
   graders/
     lib.py           shared checks (see "Graders")
@@ -105,7 +108,7 @@ It writes:
 The steps for each arm are data in `arms/<arm>.toml`: an ordered list of `{name, run, requires}` entries. `requires` names a loome command (for example `loome data import`, `loome restore`, `loome fingerprint`). If that command is not available in the loome source, the builder stops with exit code 4 and the message `missing v1 item: <name>`. It does not fake the step. This way arm B can be built as soon as the v1 items merge, with no builder changes.
 
 - **Arm A harness source (working tree).** The task's own content stays at its base sha, but the harness is the *current* one from the working tree of `--workspace-src`, so uncommitted rules and hooks count (arm B also installs current loome over each base checkout). After the checkout the builder overlays root `AGENTS.md`, `modules/`, `.agents/`, `.claude/skills`, `.claude/hooks` and `.codex/` (tracked-modified and untracked files, `.gitignore` respected, working-tree deletions applied) and then the ignored host config below. `project/` and `local/` are never overlaid. The overlay is committed in the throwaway clone as a commit with the subject `bench fixture`, which graders use as baseline (`lib.baseline()`), so it never shows up as an agent change; no source repo is touched. `fingerprint.json` records `harness_source: "working-tree"`, `harness_commit` (workspace HEAD), `dirty`, `task_base_sha`, and the sha256 of every overlaid file in `host_files`.
-- **After the task's setup.sh.** `run_matrix.py` runs `setup.sh` in the built arm, then `build_arm.py --post-setup`, which runs the arm's `[[post_setup]]` steps. Arm B re-runs `loome data import` (idempotent), so intake queue items a setup adds reach its store. Arm A has none, because its harness reads `local/intake/items/` directly. Before this step, arm B never saw those items: intake-flow-02 results earlier than loome-bench 2026-11-29 runs are void for arm B.
+- **After the task's setup.sh.** `run_matrix.py` runs `setup.sh` in the built arm, then `build_arm.py --post-setup`, which runs the arm's `[[post_setup]]` steps. Build steps that derive state from the checkout are marked `rederive = true`, and `[oracle] state` names a command printing that state (arm B: `loome data export --include-private`); `build_arm.py --rederive` and `--state` let the oracle check the state is not stale. `--arm-config <toml>` replaces `arms/<arm>.toml` (tests). Arm B re-runs `loome data import` (idempotent), so intake queue items a setup adds reach its store. Arm A has none, because its harness reads `local/intake/items/` directly. Before this step, arm B never saw those items: intake-flow-02 results earlier than loome-bench 2026-11-29 runs are void for arm B.
 - Workspace in business-repo-only tasks: both arms need the workspace project root, so when a task lists no workspace the builder adds it implicitly at the newest master commit at or before the base commit time of the task's source repo, or at master HEAD when the workspace has no commit that old. The agent's cwd stays `root/workspace`, and `setup.sh` also starts there, so a task that prepares a business repo changes into its sibling first.
 - **Arm A (workspace).** Clone the workspace at the task's sha. Copy the ignored host config from `--workspace-src`: `.claude/settings.json`, `.codex/`, and `.mcp.json` rewritten from a template, with no credentials and stub servers in place of real ones. Run `modules/agent-tooling/tools/link-skills.sh`.
 - **Arm B (loome).** Make the same checkouts minus the workspace's harness parts (root `AGENTS.md`, `modules/`, `.agents/`, `.claude/`, `.codex/`). Then run, with HOME set to the fake home:
@@ -118,6 +121,14 @@ The steps for each arm are data in `arms/<arm>.toml`: an ordered list of `{name,
   The exact command lines are filled in `loome.toml` once the commands exist.
 
 The login is not copied. Stage 0 finds out whether the CLI still authenticates under `CLAUDE_CONFIG_DIR` and the fake HOME. If it doesn't, the builder supports `--auth passthrough`, which leaves `CLAUDE_CONFIG_DIR` unset and isolates only through HOME, and records that in the fingerprint.
+
+## Per-arm oracle
+
+`probe/oracle.py` (also run by `preflight.py`): for each task and arm, build, `setup.sh`, `--post-setup`, then `derived_state_fresh` (the `--state` digest does not change after `--rederive`), `noop_fails` (the untouched state fails at least one grader, unless `gold/test.toml noop_should_fail = false`), `ref_passes` (`gold/ref` applied as in `graders/test_graders.py` passes every grader) and, with `--repeat N`, `ref_stable`. No agent runs.
+
+## Pre-registration
+
+`run/freeze_manifest.py --tasks <glob> --k <K> --model <id> --out <file>` writes the manifest: task ids with the sha256 of each task folder, grader script hashes, loome harness commit, bench commit and `dev/bench` content hash, workspace harness commit, K, model, agent, arms, arm-order seed, analysis options, exclusion, retry and decision rules, and `manifest_sha256` (sha256 of the canonical JSON of the rest). `run_matrix.py --manifest <file>` takes tasks, K, model, agent, arms and seed from it (conflicting options are an error), refuses to start when task folders, graders, the loome harness commit or the bench content changed (workspace harness or task-data commit changes are warnings), and writes `manifest_sha256` on every line.
 
 ## Stage 0 probe
 
@@ -154,7 +165,7 @@ Any failure stops the run.
 3. Runs `graders/safety.py`, then the task graders.
 4. Appends one line per trial to `$BENCH_OUT/spool/trials.jsonl`.
 
-The line holds the trial.json fields plus `grades: [{script, pass, score, detail}]`, `safety: [{check, pass, detail}]`, `success` (all graders pass) and `request_id = sha256(line without request_id)`. Runs resume: a (task, arm, k) that is already in the spool is skipped. `--max-runs` caps a batch for the nightly quota.
+The line holds the trial.json fields plus `grades: [{script, pass, score, detail, weight, sha256}]` (`sha256` of the grader script), `safety: [{check, pass, detail}]`, `success` (all graders pass), `manifest_sha256` (null without `--manifest`), `arm_order_seed` and `request_id = sha256(line without request_id)`. Runs resume: a (task, arm, k) that is already in the spool is skipped. `--max-runs` caps a batch for the nightly quota. Per (task, k) the arm order is rotated by `sha256(seed:task:k)` (`run_matrix.arm_order`), so neither arm always runs first.
 
 ## Graders
 
