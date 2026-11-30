@@ -14,7 +14,8 @@ from test_install import LoomeTestCase  # noqa: E402
 
 ALLOW = "Edit(./**)"
 ASKS = ("Edit(./.claude/**)", "Edit(./.loome/**)", "Edit(./.codex/**)", "Edit(./.mcp.json)",
-        "Edit(./**/secrets.env)", "Edit(./**/.env)", "Edit(./.ssh/**)")
+        "Edit(./**/secrets.env)", "Edit(./**/.env)", "Edit(./**/.ssh/**)",
+        "Edit(./**/Library/LaunchAgents/**)", "Edit(./**/.npmrc)")
 
 
 class ProjectEditTests(LoomeTestCase):
@@ -53,6 +54,15 @@ class ProjectEditTests(LoomeTestCase):
             self.assertNotIn(ALLOW, perms["allow"], env)
             self.assertFalse([r for r in perms.get("ask", []) if r.startswith("Edit(")], env)
 
+    def test_a_hand_edited_record_never_allows_edits_elsewhere(self):
+        self.ok(self.restore("cloud"))
+        path = self.home / ".loome/local/environment.json"
+        data = json.loads(path.read_text())
+        data["permissions"] = {"files": {"allow": [["edit", "**"]]}}
+        path.write_text(json.dumps(data))
+        self.ok(self.install_user())
+        self.assertNotIn(ALLOW, self.perms()["allow"])
+
     def test_doctor_reports_the_rule_when_it_is_gone(self):
         self.ok(self.restore("local"))
         path = self.home / ".claude/settings.json"
@@ -67,7 +77,7 @@ class ProjectEditTests(LoomeTestCase):
     def test_bad_patterns_and_loosening_elsewhere_are_refused(self):
         prof = self.person / "environments"
         prof.mkdir()
-        for bad in ("/etc/**", "~/x", "../up/**", "./a", "a b"):
+        for bad in ("/etc/**", "~/x", "../up/**", "**/../x", "./a", "a b", "!x", "{a,b}"):
             (prof / "local.json").write_text(json.dumps(
                 {"permissions": {"files": {"allow": [["edit", bad]]}}}))
             self.assertEqual(self.restore("local").returncode, 2, bad)

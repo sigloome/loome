@@ -26,8 +26,10 @@
       "ask": [
         ["edit", ".claude/**"], ["edit", ".codex/**"], ["edit", ".loome/**"], ["edit", ".mcp.json"],
         ["edit", "**/secrets.env"], ["edit", "**/.env"], ["edit", "**/.env.*"],
-        ["edit", ".ssh/**"], ["edit", ".gnupg/**"], ["edit", ".aws/**"], ["edit", ".config/**"],
-        ["edit", ".docker/**"], ["edit", ".kube/**"], ["edit", ".netrc"], ["edit", ".git-credentials"]
+        ["edit", "**/.ssh/**"], ["edit", "**/.gnupg/**"], ["edit", "**/.aws/**"], ["edit", "**/.config/**"],
+        ["edit", "**/.docker/**"], ["edit", "**/.kube/**"], ["edit", "**/.netrc"], ["edit", "**/.git-credentials"],
+        ["edit", "**/.npmrc"], ["edit", "**/.pypirc"], ["edit", "**/.local/bin/**"],
+        ["edit", "**/Library/LaunchAgents/**"]
       ]
     }
   }

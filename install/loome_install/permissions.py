@@ -39,6 +39,7 @@ POLICY_FILE = "permissions.json"
 DECISIONS = ("allow", "ask", "deny")
 SECTIONS = ("commands", "tools", "files")
 FILE_VERBS = ("edit",)
+LOOSEN_ENV = "local"  # the one environment that may loosen (posture.LOOSEN_ENV)
 ENV_DIR = Path("core") / "environments"
 
 
@@ -80,11 +81,12 @@ def check(data, where: str) -> dict:
 def _file_entry(entry, where: str) -> list:
     ok = (isinstance(entry, list) and len(entry) == 2 and entry[0] in FILE_VERBS
           and isinstance(entry[1], str) and entry[1] and entry[1].strip() == entry[1]
-          and not entry[1].startswith(("/", "~", "./")) and ".." not in entry[1].split("/")
-          and not any(c in entry[1] for c in " \t\n()\"\\"))
+          and not entry[1].startswith(("/", "~", "./", "!")) and ".." not in entry[1].split("/")
+          and not any(c in entry[1] for c in " \t\n()\"\\{}"))
     if not ok:
         raise LoomeError(f"{where} entry {entry!r} must be [\"edit\", <pattern relative to the "
-                         "project>] (no leading / or ~, no .., spaces, quotes or parentheses)")
+                         "project>] (no leading /, ~ or !, no .., spaces, quotes, parentheses "
+                         "or braces)")
     return list(entry)
 
 
@@ -125,8 +127,13 @@ def environment_policy(scope: Scope) -> dict:
     """The permissions of the environment the last restore applied (user scope)."""
     if scope.kind != "user":
         return empty()
-    data = extensions.environment(scope.root).get("permissions")
-    return check(data, "local/environment.json permissions") if data else empty()
+    env = extensions.environment(scope.root)
+    data = env.get("permissions")
+    policy = check(data, "local/environment.json permissions") if data else empty()
+    if env.get("env") != LOOSEN_ENV:
+        # A hand-edited record never lets another environment edit project files unasked.
+        policy["files"]["allow"] = []
+    return policy
 
 
 def config_policy(scope: Scope) -> dict:
