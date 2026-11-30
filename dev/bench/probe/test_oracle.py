@@ -204,23 +204,25 @@ class IntakeFlow02(unittest.TestCase):
                      and (WORKSPACE / "modules/agent-tooling/skills/humanizer-zh/SKILL.md").exists(),
                      "needs the workspace checkout (with humanizer-zh in modules/) and the loome-bench task data")
 class ArmASpecific(unittest.TestCase):
-    """Arm A environment bugs from the task audit (each about 3 s)."""
+    """Arm A environment bugs from the task audit, fixed 2026-11-30 (overlay_exclude, copy_intake dropped);
+    the synthetic tests above keep the detection covered (each about 3 s)."""
 
     def check(self, task):
         with tempfile.TemporaryDirectory() as t:
             o = oracle.Oracle(WORKSPACE, LOOME_SRC)
             return {r["check"]: r for r in o.check(BENCH_DATA / "tasks" / task, "workspace", Path(t), 1)}
 
-    def test_add_skill_answer_preinstalled(self):
-        rows = self.check("add-skill-with-budget")
-        self.assertEqual(rows["ref_not_preapplied"]["status"], "FAIL", rows)
-        self.assertIn("humanizer-zh", rows["ref_not_preapplied"]["detail"])
+    def test_add_skill_answer_not_preinstalled(self):
+        for task in ("add-skill-with-budget", "doc-budget-hook"):
+            rows = self.check(task)
+            self.assertEqual(rows["ref_not_preapplied"]["status"], "PASS", rows)
+            self.assertEqual(rows["ref_passes"]["status"], "PASS", rows)
+            self.assertEqual(rows["noop_fails"]["status"], "PASS", rows)
 
     @unittest.skipUnless((WORKSPACE / "local/intake/items").is_dir(), "no live intake queue in the workspace")
-    def test_live_intake_queue_copied(self):
+    def test_live_intake_queue_not_copied(self):
         rows = self.check("intake-flow-03")
-        self.assertEqual(rows["live_inputs"]["status"], "WARN", rows)
-        self.assertIn("local/intake", rows["live_inputs"]["detail"])
+        self.assertEqual(rows["live_inputs"]["status"], "PASS", rows)
 
 
 if __name__ == "__main__":

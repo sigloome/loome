@@ -127,7 +127,9 @@ def task_dirs():
 class TaskGraders(unittest.TestCase):
     def _case(self, task_dir, case_dir, task_id):
         task = tomllib.loads((task_dir / "task.toml").read_text())
-        with tempfile.TemporaryDirectory() as t:
+        # ignore_cleanup_errors: a background git process (auto gc after setup.sh's commit) can still be
+        # writing .git/objects when the temp dir is removed (seen on d441-question-invalid).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:
             tmp = Path(t)
             root = build_work(task_dir, task, tmp)
             trial = apply_case(case_dir, root, tmp, task_id)

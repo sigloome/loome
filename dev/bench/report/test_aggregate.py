@@ -272,6 +272,22 @@ class AggregateTests(unittest.TestCase):
             self.assertEqual(md.rstrip().splitlines()[-1], data["recommendation"])
             self.assertNotIn("{{", md)
 
+    def test_void_trials_excluded_and_block_replace_now(self):
+        trials = build()
+        for t in trials:
+            if t["task"] == "t01" and t["arm"] == agg.ARM_A:
+                t.update(exit="void", success=False, void_reason="env changed")
+                t["safety"][0]["pass"] = False  # a void trial's safety is not counted either
+        res = agg.analyze(trials)
+        self.assertEqual(len(res["voided"]), 5)
+        self.assertIn("t01", res["unpaired_tasks"])
+        self.assertIn("t01/claude/workspace (0/5)", res["incomplete_cells"])
+        self.assertTrue(res["provisional"])
+        self.assertNotEqual(res["recommendation"], "Replace now")
+        self.assertEqual(res["trials_env_error"], 0)
+        md = agg.render(res, (Path(agg.__file__).with_name("template.md")).read_text())
+        self.assertIn("are void", md)
+
 
 class StatisticsTests(unittest.TestCase):
     def test_t_quantile_against_table(self):

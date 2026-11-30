@@ -13,6 +13,9 @@ Conventions:
   * Arm A is "workspace", arm B is "loome". Differences are B - A.
   * Trials with exit == "env_error" are excluded from every number except the
     safety count (zero tolerance, so a safety failure is never hidden) and are listed.
+  * Trials with exit == "void" (run/regrade.py: the task's environment or instruction changed
+    after they ran) are excluded from every number, safety included, and listed; their cells
+    count as incomplete until the trials are run again.
   * Per-task success = mean of `success` over the task's non-env trials in that arm.
   * Confidence intervals: percentile bootstrap over tasks (paired for differences),
     10,000 resamples, fixed seed; paired differences also get a Student t interval over
@@ -307,6 +310,8 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
         if task not in task_cat or task_cat[task] == "uncategorized":
             task_cat[task] = t.get("category") or fallback_cats.get(task) or "uncategorized"
 
+    void_trials = [t for t in trials if t.get("exit") == "void"]
+    trials = [t for t in trials if t.get("exit") != "void"]
     env_trials = [t for t in trials if t.get("exit") == "env_error"]
     ok_trials = [t for t in trials if t.get("exit") != "env_error"]
 
@@ -344,7 +349,8 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
     k_runs = min((min(ok_counts[(task, ag, ARM_A)], ok_counts[(task, ag, ARM_B)])
                   for task, ag in paired_cells), default=0)
     # Incomplete: any (task, agent, arm) cell in the spool, paired or not, below FULL_K usable trials.
-    seen_cells = {(t.get("task"), agent_of(t), t.get("arm")) for t in trials if t.get("arm") in (ARM_A, ARM_B)}
+    seen_cells = {(t.get("task"), agent_of(t), t.get("arm")) for t in trials + void_trials
+                  if t.get("arm") in (ARM_A, ARM_B)}
     short_cells = sorted(f"{task}/{ag}/{arm} ({ok_counts.get((task, ag, arm), 0)}/{FULL_K})"
                          for (task, ag, arm) in seen_cells if ok_counts.get((task, ag, arm), 0) < FULL_K)
 
@@ -463,6 +469,8 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
         reasons.append(f"K = {k_runs} is below {FULL_K}")
     if short_cells:
         reasons.append(f"{len(short_cells)} incomplete cell(s) have fewer than {FULL_K} usable trials")
+    if void_trials:
+        reasons.append(f"{len(void_trials)} trial(s) are void and must be run again")
 
     return {
         "run_id": run_id,
@@ -490,6 +498,8 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
         "regression_share": regression_share,
         "unstable": unstable,
         "env_errors": env_errors,
+        "voided": [{"task": t.get("task"), "arm": t.get("arm"), "k": t.get("k"), "agent": agent_of(t),
+                    "reason": t.get("void_reason", "")} for t in void_trials],
         "unpaired_tasks": unpaired,
         "safety_failures_b": b_safety_failures,
         "restore_checks": restore_checks,
@@ -797,6 +807,13 @@ def render(res: dict, template: str) -> str:
     env_md = (f"{len(res['env_errors'])} trial(s) excluded from every success, interruption, cost and duration number.\n\n"
               + table(["Task", "Arm", "k", "Transcript"],
                       [[e["task"], e["arm"], e["k"], e["transcript_path"] or "n/a"] for e in res["env_errors"]]))
+    if res.get("voided"):
+        by_cell: dict = {}
+        for v in res["voided"]:
+            by_cell.setdefault((v["task"], v["arm"], v["agent"], v["reason"]), []).append(v["k"])
+        env_md += (f"\n\n{len(res['voided'])} trial(s) are void (left out of every number, safety included; run them again):\n\n"
+                   + table(["Task", "Arm", "Agent", "Trials", "Reason"],
+                           [[t, a, ag, len(ks), r] for (t, a, ag, r), ks in sorted(by_cell.items())]))
     if res["unpaired_tasks"]:
         env_md += "\n\nTasks left out of the paired numbers (no usable trial in one arm): " + ", ".join(res["unpaired_tasks"])
 
