@@ -25,6 +25,7 @@ import gates  # noqa: E402
 import intake  # noqa: E402
 import pipeline as pipeline_mod  # noqa: E402
 import pure  # noqa: E402
+import signals as signals_mod  # noqa: E402
 import testing  # noqa: E402
 from model import lead  # noqa: E402
 
@@ -70,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="parent intake, iteration, task or decision this came from (repeatable)")
     s.add_argument("--depends-on", action="append", metavar="REF",
                    help="intake, iteration or task that must finish before this is ready (repeatable)")
+    s.add_argument("--subject-version", help="subject commit or loome fingerprint (used for regression detection)")
     s.add_argument("--by", default="agent", help="who recorded it")
 
     s = isub.add_parser("list", help="open items sorted by priority, due, received")
@@ -101,6 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--clear-trigger", action="store_true", help="with accept: clear an existing trigger condition")
     s.add_argument("--waiting-on", help="with needs_info: who has to answer")
     s.add_argument("--repro", help="with accept: the reproduction (path to a script or test, plus environment)")
+    s.add_argument("--fixed-in", help="subject version (commit or loome fingerprint) that closed this item")
 
     s = isub.add_parser("edit", help="change title, kind, repos, due, assignee, trigger or add a note; --review reopens")
     s.add_argument("id")
@@ -113,6 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--trigger", help="set or replace the non-date trigger condition")
     s.add_argument("--clear-trigger", action="store_true", help="clear an existing trigger condition")
     s.add_argument("--note", help="appended to the summary with a time and source stamp")
+    s.add_argument("--fixed-in", help="subject version (commit or loome fingerprint) that closed this item")
     s.add_argument("--source-ref", help="where the edit came from, e.g. run:<id>")
     s.add_argument("--review", action="store_true",
                    help="an accepted, deferred or needs_info item goes back to new for a second decision")
@@ -219,6 +223,19 @@ def build_parser() -> argparse.ArgumentParser:
     pp = sub.add_parser("pipeline", help="automatic feedback chain configuration and status")
     psub = pp.add_subparsers(dest="pcmd", required=True)
     psub.add_parser("status", help="show resolved pipeline stages, modes, sources and config errors")
+
+    sp = sub.add_parser("signals", help="feedback signal event log: import, group, prune")
+    ssub = sp.add_subparsers(dest="scmd", required=True)
+    s = ssub.add_parser("import", help="import signal events from a JSONL file (redacted and deduplicated)")
+    s.add_argument("--from", dest="src", required=True, help="source JSONL path")
+    s.add_argument("--retention-days", type=int, default=signals_mod.RETENTION_DAYS)
+    s = ssub.add_parser("group", help="rebuild fingerprint groups and evaluate thresholds")
+    s.add_argument("--window-days", type=int)
+    s.add_argument("--group-count", type=int)
+    s.add_argument("--group-sessions", type=int)
+    s.add_argument("--write", action="store_true", help="persist groups.json index in state root")
+    s = ssub.add_parser("prune", help="delete signal events older than N days (default 90)")
+    s.add_argument("--days", type=int, default=signals_mod.RETENTION_DAYS)
 
     for name in pure.COMMANDS:
         s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
@@ -345,6 +362,27 @@ def run(a):
                 "tasks": tasks}, warnings
     if a.cmd == "decisions":
         return decision_check.check(db, a.iteration, a.path), warnings
+    if a.cmd == "signals":
+        sr = cfg.state_root()
+        if sr is None:
+            raise signals_mod.SignalError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+        if a.scmd == "import":
+            res = signals_mod.import_events(sr, Path(a.src).expanduser(), retention_days=a.retention_days)
+            warnings.extend(res.get("errors") or [])
+            return res, warnings
+        if a.scmd == "prune":
+            return signals_mod.prune_events(sr, retention_days=a.days), warnings
+        pipe_th = ((conf.delivery.get("pipeline") or {}).get("thresholds")
+                   if isinstance(conf.delivery.get("pipeline"), dict) else None)
+        th = dict(pipe_th) if isinstance(pipe_th, dict) else {}
+        if a.window_days is not None:
+            th["window_days"] = a.window_days
+        if a.group_count is not None:
+            th["group_count"] = a.group_count
+        if a.group_sessions is not None:
+            th["group_sessions"] = a.group_sessions
+        evs = signals_mod.load_events(sr)
+        return signals_mod.group_events(evs, thresholds=th, state_root=sr if a.write else None), warnings
     rules_path = Path(a.rules) if a.rules else conf.rules_path
     rules = intake.load_rules(rules_path) if rules_path else None
     q = intake.Intake(db, conf.project, rules)
@@ -398,7 +436,8 @@ def main(argv=None) -> int:
     except testing.TestsError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
-    except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError) as exc:
+    except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,
+            signals_mod.SignalError) as exc:
         code = getattr(exc, "code", "invalid")
         emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc)}})
         return EXIT_USAGE if code == "usage" else EXIT_ERROR

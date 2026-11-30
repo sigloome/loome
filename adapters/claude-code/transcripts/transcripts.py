@@ -239,3 +239,179 @@ def count(path: Path) -> dict:
     m["permission_prompts"] = (m["permission_approved"] + m["permission_denied"]
                                + m["permission_unattended"])
     return m
+
+
+# --- automatic feedback chain: signal event emission (design §5.1, §12 step 3) ---
+
+_NUDGE_RE = re.compile(
+    r"^\s*(继续|继续吧|接着|接着做|接着来|然后呢|好的?[，,]?\s*继续|嗯[，,]?继续|你停了|怎么停了|"
+    r"go on|continue|keep going|carry on|proceed|ok,? continue)[。.!！~]*\s*$",
+    re.I,
+)
+_CORRECTION_RE = re.compile(
+    r"^\s*(不对|错了|不是这样|别这样|不要这样|你搞错了|搞错了|不是这个|停止|停下|"
+    r"wrong|no[,.!]?\s+(?:don't|do not|stop|that's wrong|not like that)|"
+    r"stop doing that|that's not what i asked)",
+    re.I,
+)
+
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_AUTH_HDR_RE = re.compile(r"(?i)(authorization[\s:=]+(?:(?:bearer|basic|token)\s+))[^\s\"',;]+")
+_SEC_RE = re.compile(
+    r"(?i)((?:token|secret|password|passwd|cookie|authorization|api[_-]?key|bearer|private[_-]?key)"
+    r"[\s=:\"']+)[^\s\"',;]+"
+)
+_TOK_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{25,}|xox[baprs]-[A-Za-z0-9-]{16,})\b"
+)
+_LSEC_RE = re.compile(r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{32,}\b")
+_MAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_PH_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:1[3-9]\d{9}|\d{3}[-.\s]\d{3}[-.\s]\d{4})(?!\d)")
+_HOME_RE = re.compile(r"/(?:Users|home)/[^/\s\"']+")
+
+
+def _redact_text(text: str, max_len: int = 200) -> str:
+    """Redact full text BEFORE truncating so secrets straddling the boundary are never leaked."""
+    s = str(text or "")
+    for h in sorted({str(Path.home()), str(Path.home().resolve())}, key=len, reverse=True):
+        if h and h != "/":
+            s = re.sub(re.escape(h) + r"(?=[/'\"\s]|$)", "~", s)
+    s = _HOME_RE.sub("~", s)
+    s = _AUTH_HDR_RE.sub(r"\1<redacted>", s)
+    s = _SEC_RE.sub(r"\1<redacted>", s)
+    s = _TOK_RE.sub("<token>", s)
+    s = _MAIL_RE.sub("<email>", s)
+    s = _PH_RE.sub("<phone>", s)
+    s = _LSEC_RE.sub("<id>", s)
+    return " ".join(s.split())[:max_len]
+
+
+def _cmd_head(tool_input) -> str:
+    if not isinstance(tool_input, dict):
+        return ""
+    cmd = tool_input.get("command") or ""
+    if not isinstance(cmd, str) or not cmd.strip():
+        return ""
+    tokens = cmd.strip().split()
+    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+        tokens.pop(0)
+    return _redact_text(" ".join(tokens[:2]), 40) if tokens else ""
+
+
+def discover_transcripts(env, *, since_days: int = 14) -> list[Path]:
+    """Return top-level Claude Code session JSONL files modified within `since_days`."""
+    import time  # noqa: PLC0415
+    root = config_dir(env) / "projects"
+    if root.is_symlink() or not root.is_dir():
+        return []
+    cutoff = time.time() - since_days * 86400
+    found = []
+    for proj in sorted(root.iterdir()):
+        if proj.is_symlink() or not proj.is_dir():
+            continue
+        for p in sorted(proj.iterdir()):
+            if p.is_symlink() or not p.is_file() or p.suffix != ".jsonl":
+                continue
+            try:
+                if p.stat().st_mtime >= cutoff:
+                    found.append(p)
+            except OSError:
+                continue
+    return found
+
+
+def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "") -> list[dict]:
+    """Extract normalized, redacted signal events from one Claude Code transcript (PV-2, PV-3)."""
+    meta = describe(path)
+    session_id = meta.get("session_id") or path.stem
+    derived_repo = repo if repo is not None else (Path(meta["cwd"]).name if meta.get("cwd") else "")
+    tool_calls: dict[str, tuple[str, str]] = {}
+    events: list[dict] = []
+
+    def _scan_file(file_path: Path, *, include_prompts: bool) -> None:
+        for rec in read_jsonl(file_path):
+            ts = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else ""
+            t = rec.get("type")
+            content = (rec.get("message") or {}).get("content")
+            if t == "assistant" and isinstance(content, list):
+                for b in content:
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        tid = b.get("id")
+                        if tid:
+                            tool_calls[tid] = (b.get("name") or "unknown", _cmd_head(b.get("input")))
+                continue
+            if t != "user":
+                continue
+            results = _tool_results(content)
+            if results:
+                names = [tool_calls.get(b.get("tool_use_id"), ("unknown", "")) for b in results]
+                if any(n == ASK_TOOL for n, _ in names):
+                    continue
+                pd = rec.get("permissionDecision")
+                source = str(pd.get("source") or "") if isinstance(pd, dict) else ""
+                if source.startswith("user"):
+                    tname, chead = names[0] if names else ("unknown", "")
+                    feats = {"tool": tname, "mech": "permission"}
+                    if chead:
+                        feats["command_head"] = chead
+                    events.append({
+                        "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                        "kind": "permission", "features": feats, "subject_version": subject_version,
+                        "detail": _redact_text(f"permission prompt for {tname}" + (f" ({chead})" if chead else "")),
+                    })
+                    continue
+                for b in results:
+                    tname, chead = tool_calls.get(b.get("tool_use_id"), ("unknown", ""))
+                    rtext = _result_text(b).lstrip()
+                    if b.get("is_error") and rtext.startswith(UNATTENDED_DENIAL):
+                        feats = {"tool": tname, "mech": "permission"}
+                        if chead:
+                            feats["command_head"] = chead
+                        events.append({
+                            "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                            "kind": "permission", "features": feats, "subject_version": subject_version,
+                            "detail": _redact_text(f"unattended permission denial for {tname}"),
+                        })
+                    elif b.get("is_error"):
+                        feats = {"tool": tname, "error_class": "tool_error"}
+                        if chead:
+                            feats["command_head"] = chead
+                        events.append({
+                            "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                            "kind": "tool_error", "features": feats, "subject_version": subject_version,
+                            "detail": _redact_text(f"{tname}: {rtext}"),
+                        })
+                continue
+            if not include_prompts:
+                continue
+            raw_text = _text(content).lstrip()
+            if raw_text.startswith(INTERRUPT_PREFIX):
+                events.append({
+                    "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                    "kind": "correction", "features": {"mech": "user_interrupt"},
+                    "subject_version": subject_version,
+                    "detail": "user interrupted agent turn",
+                })
+            elif _is_human(rec):
+                stripped = raw_text.strip()
+                if _NUDGE_RE.match(stripped):
+                    events.append({
+                        "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                        "kind": "nudge", "features": {"mech": "continue_nudge"},
+                        "subject_version": subject_version,
+                        "detail": "user sent a continue nudge",
+                    })
+                elif _CORRECTION_RE.match(stripped):
+                    events.append({
+                        "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                        "kind": "correction", "features": {"mech": "user_correction"},
+                        "subject_version": subject_version,
+                        "detail": "user corrected previous agent action",
+                    })
+
+    _scan_file(path, include_prompts=True)
+    for sub in subagent_transcripts(path):
+        _scan_file(sub, include_prompts=False)
+    return events

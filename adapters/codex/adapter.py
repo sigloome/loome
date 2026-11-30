@@ -127,7 +127,8 @@ _STORE_COMMANDS = {("config",), ("pipeline", "status"), ("tasks",), ("test", "st
                    ("data", "update"), ("data", "link"), ("data", "unlink"),
                    ("intake", "list"), ("intake", "show"), ("intake", "add"), ("intake", "decide"),
                    ("intake", "edit"), ("intake", "repro"), ("intake", "start"),
-                   ("intake", "apply-rules")}
+                   ("intake", "apply-rules"), ("signals", "group"), ("signals", "import"),
+                   ("signals", "prune")}
 
 
 def _own_store_command(words: list[str], store: list[str]) -> bool:

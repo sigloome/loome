@@ -52,6 +52,30 @@
       "event": "post_tool_use",
       "matcher": "AskUserQuestion",
       "command": "f=\"{loome}/core/hooks/capture_ledger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" ask"
+    },
+    {
+      "kind": "hook",
+      "id": "signal-post-tool",
+      "event": "post_tool_use",
+      "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" tool"
+    },
+    {
+      "kind": "hook",
+      "id": "signal-tool-failure",
+      "event": "post_tool_use_failure",
+      "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" tool-failure"
+    },
+    {
+      "kind": "hook",
+      "id": "signal-prompt",
+      "event": "user_prompt_submit",
+      "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" prompt"
+    },
+    {
+      "kind": "hook",
+      "id": "signal-permission",
+      "event": "permission_request",
+      "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" permission"
     }
   ]
 }

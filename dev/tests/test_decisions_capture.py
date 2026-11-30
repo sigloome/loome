@@ -129,7 +129,9 @@ class CaptureLoopTests(LoomeTestCase):
         else:
             hooks = json.loads((self.codex_home / "hooks.json").read_text())["hooks"]
         entries = hooks[event]
-        cmd = entries[-1]["hooks"][0]["command"]
+        want = "session_rules.py" if event == "SessionStart" else "capture_ledger.py"
+        cmds = [h["command"] for e in entries for h in e.get("hooks", [])]
+        cmd = next((c for c in cmds if want in c), cmds[-1])
         return subprocess.run(
             ["sh", "-c", cmd], input=json.dumps(payload), text=True,
             capture_output=True, cwd=cwd, env=self.env,

@@ -30,6 +30,9 @@ def git_toplevel(cwd: Path) -> Path | None:
 
 
 def state_root() -> Path | None:
+    env = os.environ.get("LOOME_STATE_ROOT")
+    if env:
+        return Path(env).expanduser()
     sys.path.insert(0, str(LOOME_ROOT / "install"))
     try:
         from loome_install.common import active_scope, resolve_state_root  # noqa: E402

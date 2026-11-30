@@ -1,0 +1,491 @@
+"""Tests for automatic feedback chain Step 3:
+- Event log, redaction (PV-2), fingerprints, 90-day deletion (PV-4), 0700/0600 perms, symlink refusal;
+- Transcript readers (Claude Code & Codex) emitting redacted events + PV-1/PV-6 consent gating;
+- `delivery.py signals import|group|prune`;
+- `intake` `telemetry` source, `fixed_in`, and `regressed` reopen (semver, prior opaque versions,
+  timezone-safe event_at, duplicate/declined/linked-done, post-regression re-close);
+- `signal` hook pointer & privacy/stage/provider gating (PV-1, PV-6, PS-1, PS-5) + common events
+  `permission_request` and `post_tool_use_failure`.
+
+Uses fake HOME / CODEX_HOME / CLAUDE_CONFIG_DIR and temporary directories only.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+DELIVERY_DIR = ROOT / "core" / "delivery-workflow"
+DELIVERY_CLI = DELIVERY_DIR / "delivery.py"
+STORE_CLI = ROOT / "core" / "store" / "loome_data.py"
+HOOKS_DIR = ROOT / "core" / "hooks"
+SIGNAL_HOOK = HOOKS_DIR / "signal_hook.py"
+
+sys.path.insert(0, str(DELIVERY_DIR))
+import signals  # noqa: E402
+
+
+def _clean_env(home: Path, state_root: Path, db: Path) -> dict[str, str]:
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("LOOME_", "GIT_"))
+        and k not in ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
+    }
+    env.update({
+        "HOME": str(home),
+        "CODEX_HOME": str(home / ".codex"),
+        "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+        "LOOME_STATE_ROOT": str(state_root),
+        "LOOME_DATA_DB": str(db),
+        "LOOME_DATA_CLI": str(STORE_CLI),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    })
+    return env
+
+
+class SignalsUnitTests(unittest.TestCase):
+    def test_redaction_strips_auth_headers_secrets_emails_phones_home_and_caps_200(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp).resolve() / "fakehome"
+            fake_home.mkdir()
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                raw = (
+                    f"failed in {fake_home}/secret/proj "
+                    "Authorization: Bearer eyJhbGciOi.payload.sig123 "
+                    "Authorization: Basic dXNlcjpwYXNz "
+                    "token=supersecret123 ghp_abcdefghijklmnopqrstuvwxyz123456 "
+                    "user@example.com 13800138000 /Users/alice/private/key.pem "
+                )
+                out = signals.redact(raw, max_len=200)
+                self.assertLessEqual(len(out), 200)
+                self.assertNotIn(str(fake_home), out)
+                self.assertNotIn("eyJhbGciOi", out)
+                self.assertNotIn("dXNlcjpwYXNz", out)
+                self.assertNotIn("supersecret123", out)
+                self.assertNotIn("ghp_abcdefghijklmnopqrstuvwxyz123456", out)
+                self.assertNotIn("user@example.com", out)
+                self.assertNotIn("13800138000", out)
+                self.assertNotIn("/Users/alice", out)
+                # Negative max_len clamps to 0.
+                self.assertEqual(signals.redact("abc", max_len=-5), "")
+
+    def test_features_redacted_before_persistence_and_fingerprinting(self):
+        ev = signals.validate_event({
+            "kind": "tool_error",
+            "features": {
+                "tool": "Bash",
+                "command_head": "cat /Users/alice/secret token=xyz999",
+            },
+            "detail": "err",
+        })
+        self.assertNotIn("/Users/alice", ev["features"]["command_head"])
+        self.assertNotIn("xyz999", ev["features"]["command_head"])
+        fp1 = signals.fingerprint("tool_error", {"tool": "Bash", "command_head": "git  push", "raw_text": "ignored"})
+        fp2 = signals.fingerprint("tool_error", {"tool": "bash", "command_head": "git push"})
+        fp3 = signals.fingerprint("permission", {"tool": "bash", "command_head": "git push"})
+        self.assertEqual(fp1, fp2)
+        self.assertNotEqual(fp1, fp3)
+        self.assertEqual(len(fp1), 12)
+
+    def test_append_prune_90_days_partial_month_perms_symlinks_and_grouping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            sr = base / "state"
+            now = dt.datetime(2026, 11, 30, 12, 0, 0, tzinfo=dt.timezone.utc)
+            # Expired month (2026-07), boundary month (2026-09) with one old + one kept event.
+            signals.append_event(
+                sr,
+                {"at": "2026-07-10T10:00:00Z", "host": "claude-code", "session": "s0",
+                 "repo": "loome", "kind": "tool_error", "features": {"tool": "Bash"}, "detail": "old"},
+                retention_days=0,
+            )
+            signals.append_event(
+                sr,
+                {"at": "2026-09-01T00:00:00Z", "host": "claude-code", "session": "s0",
+                 "repo": "loome", "kind": "tool_error", "features": {"tool": "Bash"}, "detail": "boundary-old"},
+                retention_days=0,
+            )
+            signals.append_event(
+                sr,
+                {"at": "2026-09-10T00:00:00Z", "host": "claude-code", "session": "s0",
+                 "repo": "loome", "kind": "tool_error", "features": {"tool": "Bash"}, "detail": "boundary-kept"},
+                retention_days=0,
+            )
+            # Bogus month filename (2026-99.jsonl) must not crash prune_events.
+            (signals.events_dir(sr) / "2026-99.jsonl").write_text("{}\n", encoding="utf-8")
+
+            # Three recent events across two sessions (crosses default 3 events / 2 sessions / 14d).
+            for sid, day in (("s1", "2026-11-25"), ("s1", "2026-11-26"), ("s2", "2026-11-28")):
+                signals.append_event(
+                    sr,
+                    {"at": f"{day}T10:00:00Z", "host": "claude-code", "session": sid,
+                     "repo": "loome", "kind": "tool_error",
+                     "features": {"tool": "Bash", "command_head": "pytest"},
+                     "subject_version": "abc1234", "detail": "pytest failed"},
+                    retention_days=0,
+                )
+
+            # Verify 0700 dir and 0600 file permissions.
+            self.assertEqual(stat.S_IMODE(signals.feedback_dir(sr).stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(signals.events_dir(sr).stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((signals.events_dir(sr) / "2026-11.jsonl").stat().st_mode), 0o600)
+
+            pruned = signals.prune_events(sr, retention_days=90, now_dt=now)
+            self.assertEqual(pruned["removed_files"], 1)  # 2026-07 deleted; 2026-09 partially kept
+            self.assertEqual(pruned["removed_events"], 2)  # 1 in 2026-07 + 1 in 2026-09
+            self.assertFalse((signals.events_dir(sr) / "2026-07.jsonl").exists())
+            self.assertTrue((signals.events_dir(sr) / "2026-09.jsonl").exists())
+
+            evs = signals.load_events(sr)
+            self.assertEqual(len(evs), 4)  # 1 boundary-kept + 3 recent
+            grouped = signals.group_events(evs, now_dt=now, state_root=sr)
+            self.assertEqual(len(grouped["crossing"]), 1)
+            self.assertEqual(grouped["crossing"][0]["window_count"], 3)
+            self.assertEqual(grouped["crossing"][0]["window_sessions"], ["s1", "s2"])
+            self.assertEqual(stat.S_IMODE(signals.groups_path(sr).stat().st_mode), 0o600)
+
+            # Bool threshold rejected.
+            with self.assertRaises(signals.SignalError):
+                signals.group_events(evs, thresholds={"group_count": True})
+
+            # Symlink refusal on feedback/events and monthly file.
+            sym_sr = base / "sym-state"
+            outside = base / "outside"
+            outside.mkdir()
+            (sym_sr / "feedback").mkdir(parents=True)
+            (sym_sr / "feedback" / "events").symlink_to(outside)
+            with self.assertRaises(signals.SignalError):
+                signals.append_event(sym_sr, {"kind": "nudge", "detail": "x"}, retention_days=0)
+
+
+class TranscriptReadersAndCliTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name).resolve()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.state = self.tmp / "state"
+        self.db = self.tmp / "loome.db"
+        self.env = _clean_env(self.home, self.state, self.db)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run(self, cmd: list[str], *, cwd: Path | None = None, stdin_text: str | None = None,
+             expect: int = 0) -> subprocess.CompletedProcess:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd or self.tmp,
+            env=self.env,
+            input=stdin_text,
+            stdin=None if stdin_text is not None else subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, expect, f"cmd={cmd}\nstdout={proc.stdout}\nstderr={proc.stderr}")
+        return proc
+
+    def _delivery(self, *args: str, expect: int = 0) -> dict:
+        proc = self._run([sys.executable, "-B", str(DELIVERY_CLI), *args], expect=expect)
+        return json.loads(proc.stdout)
+
+    def _set_env(self, env_name: str, pipeline_cfg: dict) -> None:
+        env_file = self.home / ".loome" / "local" / "environment.json"
+        env_file.parent.mkdir(parents=True, exist_ok=True)
+        env_file.write_text(json.dumps({
+            "env": env_name,
+            "delivery": {"pipeline": pipeline_cfg},
+        }), encoding="utf-8")
+
+    def test_claude_and_codex_transcript_readers_consent_and_redaction(self):
+        # Claude Code transcript fixture with a secret straddling char 160.
+        cdir = self.home / ".claude" / "projects" / "demo"
+        cdir.mkdir(parents=True)
+        claude_tx = cdir / "sess-c1.jsonl"
+        straddle_err = ("x" * 145) + " ghp_abcdefghijklmnopqrstuvwxyz123456 end"
+        claude_lines = [
+            {"type": "assistant", "timestamp": "2026-11-30T10:00:00Z", "cwd": "/tmp/demo",
+             "message": {"content": [{"type": "tool_use", "id": "tu1", "name": "Bash",
+                                      "input": {"command": "API_KEY=leakenv1 git push origin main"}}]}},
+            {"type": "user", "timestamp": "2026-11-30T10:00:01Z",
+             "permissionDecision": {"source": "user", "decision": "accept"},
+             "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}},
+            {"type": "assistant", "timestamp": "2026-11-30T10:00:02Z",
+             "message": {"content": [{"type": "tool_use", "id": "tu2", "name": "Bash",
+                                      "input": {"command": "curl https://api.test"}}]}},
+            {"type": "user", "timestamp": "2026-11-30T10:00:03Z",
+             "message": {"content": [{"type": "tool_result", "tool_use_id": "tu2", "is_error": True,
+                                      "content": straddle_err}]}},
+            {"type": "user", "timestamp": "2026-11-30T10:00:04Z", "origin": {"kind": "human"},
+             "message": {"content": "继续"}},
+            {"type": "user", "timestamp": "2026-11-30T10:00:05Z", "origin": {"kind": "human"},
+             "message": {"content": "不对，不要删那个secret_file"}},
+        ]
+        claude_tx.write_text("\n".join(json.dumps(x) for x in claude_lines) + "\n", encoding="utf-8")
+
+        # Codex rollout fixture.
+        xdir = self.home / ".codex" / "sessions" / "2026" / "11" / "30"
+        xdir.mkdir(parents=True)
+        codex_tx = xdir / "rollout-20261130-sess-x1.jsonl"
+        codex_lines = [
+            {"type": "session_meta", "timestamp": "2026-11-30T11:00:00Z",
+             "payload": {"id": "sess-x1", "cwd": "/tmp/demo"}},
+            {"type": "event_msg", "timestamp": "2026-11-30T11:00:01Z",
+             "payload": {"type": "exec_approval_request"}},
+            {"type": "response_item", "timestamp": "2026-11-30T11:00:02Z",
+             "payload": {"type": "function_call", "call_id": "c1", "name": "shell",
+                         "arguments": json.dumps({"cmd": "SECRET=hide1 pytest tests/"})}},
+            {"type": "response_item", "timestamp": "2026-11-30T11:00:03Z",
+             "payload": {"type": "function_call_output", "call_id": "c1",
+                         "output": "Process exited with code 2\npassword=topsecret"}},
+            # Non-shell tool mentioning "exit code: 1" in output should NOT falsely fire tool_error.
+            {"type": "response_item", "timestamp": "2026-11-30T11:00:03Z",
+             "payload": {"type": "function_call", "call_id": "c2", "name": "read_file"}},
+            {"type": "response_item", "timestamp": "2026-11-30T11:00:03Z",
+             "payload": {"type": "function_call_output", "call_id": "c2",
+                         "output": "docs mention exit code: 1 means failure"}},
+            {"type": "response_item", "timestamp": "2026-11-30T11:00:04Z",
+             "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue"}]}},
+            {"type": "event_msg", "timestamp": "2026-11-30T11:00:05Z",
+             "payload": {"type": "turn_aborted", "reason": "interrupted"}},
+        ]
+        codex_tx.write_text("\n".join(json.dumps(x) for x in codex_lines) + "\n", encoding="utf-8")
+
+        # PV-1: without sessions: true consent, collect_transcript_events returns [].
+        self.assertEqual(signals.collect_transcript_events(ROOT, env=self.env, since_days=30), [])
+
+        # PV-6: in bot or cloud env even with sessions: true, returns [].
+        for bad_env in ("bot", "cloud"):
+            self._set_env(bad_env, {"sessions": True})
+            self.assertEqual(signals.collect_transcript_events(ROOT, env=self.env, since_days=30), [])
+
+        # With sessions: true in local env, collects redacted events from both hosts.
+        self._set_env("local", {"sessions": True})
+        evs = signals.collect_transcript_events(ROOT, env=self.env, since_days=30)
+        by_host = {(e["host"], e["kind"]) for e in evs}
+        self.assertEqual(by_host, {
+            ("claude-code", "permission"),
+            ("claude-code", "tool_error"),
+            ("claude-code", "nudge"),
+            ("claude-code", "correction"),
+            ("codex", "permission"),
+            ("codex", "tool_error"),
+            ("codex", "nudge"),
+            ("codex", "correction"),
+        })
+        # Non-shell read_file was not falsely counted as tool_error.
+        codex_errs = [e for e in evs if e["host"] == "codex" and e["kind"] == "tool_error"]
+        self.assertEqual(len(codex_errs), 1)
+        self.assertEqual(codex_errs[0]["features"]["command_head"], "pytest tests/")
+
+        # PV-2 / PV-3: no secrets, tokens, env assignments, or raw prompt text leak anywhere.
+        dumped = json.dumps(evs)
+        for secret in ("ghp_abcdefghijklmnopqrstuvwxyz", "leakenv1", "hide1", "topsecret", "secret_file"):
+            self.assertNotIn(secret, dumped)
+
+    def test_signals_cli_import_group_prune_and_intake_telemetry_regression(self):
+        now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        src_jsonl = self.tmp / "ext-signals.jsonl"
+        rows = [
+            {"at": now_iso, "host": "claude-code", "session": "s1", "repo": "app",
+             "kind": "tool_error", "features": {"tool": "Bash", "command_head": "npm test"},
+             "subject_version": "v1.0.0", "detail": "token=leak123 failed"},
+            {"at": now_iso, "host": "claude-code", "session": "s2", "repo": "app",
+             "kind": "tool_error", "features": {"tool": "Bash", "command_head": "npm test"},
+             "subject_version": "v1.0.0", "detail": "npm test failed again"},
+            {"at": now_iso, "host": "codex", "session": "s3", "repo": "app",
+             "kind": "tool_error", "features": {"tool": "Bash", "command_head": "npm test"},
+             "subject_version": "v1.0.0", "detail": "npm test failed third"},
+        ]
+        src_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        imp = self._delivery("signals", "import", "--from", str(src_jsonl))["data"]
+        self.assertEqual((imp["imported"], imp["skipped"]), (3, 0))
+        imp2 = self._delivery("signals", "import", "--from", str(src_jsonl))["data"]
+        self.assertEqual((imp2["imported"], imp2["skipped"]), (0, 3))
+
+        # Symlink source rejected.
+        sym_src = self.tmp / "sym.jsonl"
+        sym_src.symlink_to(src_jsonl)
+        self._delivery("signals", "import", "--from", str(sym_src), expect=2)
+
+        grp = self._delivery("signals", "group", "--write")["data"]
+        self.assertEqual(len(grp["crossing"]), 1)
+        fp = grp["crossing"][0]["fingerprint"]
+        self.assertNotIn("leak123", json.dumps(grp))
+
+        # Prune CLI path works cleanly.
+        pr = self._delivery("signals", "prune", "--days", "90")["data"]
+        self.assertEqual(pr["removed_events"], 0)
+
+        # Intake telemetry + fixed_in + regression reopen rules.
+        self._delivery("data", "init")
+        added = self._delivery(
+            "intake", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
+            "--title", "npm test fails repeatedly", "--kind", "bug", "--subject-version", "v1.0.0",
+        )["data"]
+        self.assertEqual(added["status"], "new")
+
+        # Decline with fixed_in=v1.0.1.
+        self._delivery(
+            "intake", "decide", added["alias"], "--decision", "decline",
+            "--by", "alice", "--reason", "fixed upstream", "--fixed-in", "v1.0.1",
+        )
+        # Non-fixed_in edit on closed item is rejected.
+        self._delivery("intake", "edit", added["alias"], "--by", "alice", "--title", "new title", expect=1)
+
+        # Older version (v1.0.0) and same version (v1.0.1) do NOT reopen.
+        for non_reg_ver in ("v1.0.0", "v1.0.1"):
+            res = self._delivery(
+                "intake", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
+                "--title", "npm test fails repeatedly", "--subject-version", non_reg_ver,
+            )["data"]
+            self.assertEqual(res["status"], "declined")
+            self.assertNotIn("regressed", res)
+
+        # Older received_at timestamp does NOT reopen even with newer version string.
+        old_ts = self._delivery(
+            "intake", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
+            "--title", "npm test fails repeatedly", "--subject-version", "v1.0.2",
+            "--received-at", "2020-01-01T00:00:00+00:00",
+        )["data"]
+        self.assertEqual(old_ts["status"], "declined")
+
+        # Newer version v1.0.2 reopens back to `new` and clears fixed_in so a later re-decline won't loop.
+        reg = self._delivery(
+            "intake", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
+            "--title", "npm test fails repeatedly", "--subject-version", "v1.0.2",
+        )["data"]
+        self.assertEqual(reg["status"], "new")
+        self.assertTrue(reg["regressed"])
+        reopened = self._delivery("intake", "show", added["alias"])["data"]
+        self.assertNotIn("fixed_in", reopened)
+        self.assertEqual(reopened["regressed_from"], "v1.0.1")
+
+        # Re-decline without --fixed-in -> subsequent event does NOT reopen again.
+        self._delivery("intake", "decide", added["alias"], "--decision", "decline",
+                       "--by", "alice", "--reason", "wontfix")
+        no_loop = self._delivery(
+            "intake", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
+            "--title", "npm test fails repeatedly", "--subject-version", "v1.0.9",
+        )["data"]
+        self.assertEqual(no_loop["status"], "declined")
+
+        # Duplicate item with fixed_in also reopens on newer version.
+        other = self._delivery("intake", "add", "--source", "manual", "--ref", "m-1",
+                               "--title", "keeper")["data"]
+        dup_item = self._delivery("intake", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
+                                  "--title", "dup issue", "--subject-version", "commit-a")["data"]
+        self._delivery("intake", "decide", dup_item["alias"], "--decision", "duplicate",
+                       "--duplicate-of", other["alias"], "--by", "alice", "--reason", "same",
+                       "--fixed-in", "commit-b")
+        # Prior opaque version commit-a does not reopen; new commit-c DOES reopen.
+        r_old = self._delivery("intake", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
+                               "--title", "dup issue", "--subject-version", "commit-a")["data"]
+        self.assertEqual(r_old["status"], "duplicate")
+        r_new = self._delivery("intake", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
+                               "--title", "dup issue", "--subject-version", "commit-c")["data"]
+        self.assertEqual(r_new["status"], "new")
+        self.assertTrue(r_new["regressed"])
+
+        # Linked item: does NOT reopen while linked iteration is open, DOES reopen once done.
+        self._delivery("intake", "decide", dup_item["alias"], "--decision", "accept",
+                       "--priority", "P1", "--by", "alice")
+        started = self._delivery("intake", "start", dup_item["alias"], "--by", "alice", "--key", "REQ-REG")["data"]
+        self._delivery("intake", "edit", dup_item["alias"], "--by", "alice", "--fixed-in", "v2.0.0")
+        still_linked = self._delivery("intake", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
+                                      "--title", "dup issue", "--subject-version", "v2.0.1")["data"]
+        self.assertEqual(still_linked["status"], "linked")
+        self._delivery("data", "update", started["iteration"]["id"], "--status", "done")
+        reg_linked = self._delivery("intake", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
+                                    "--title", "dup issue", "--subject-version", "v2.0.1")["data"]
+        self.assertEqual(reg_linked["status"], "new")
+        self.assertTrue(reg_linked["regressed"])
+
+    def test_signal_hook_privacy_modes_provider_and_all_event_modes(self):
+        proj = self.tmp / "proj"
+        (proj / ".loome" / "config").mkdir(parents=True)
+        (proj / ".git").mkdir()
+
+        payload_err = json.dumps({
+            "cwd": str(proj),
+            "session_id": "s-hook",
+            "tool_name": "Bash",
+            "tool_input": {"command": "TOKEN=sec1 pytest tests/"},
+            "error": "exit 1 token=abc123secret",
+        })
+        # Default (no sessions: true) -> silent (PV-1, PS-1).
+        self._run([sys.executable, str(SIGNAL_HOOK), "tool-failure"], stdin_text=payload_err)
+        self.assertEqual(signals.load_events(self.state), [])
+
+        # Unknown preset stays off (PS-1).
+        self._set_env("local", {"sessions": True})
+        (proj / ".loome" / "config" / "project.json").write_text(
+            json.dumps({"delivery": {"pipeline": {"preset": "bogus@9"}}}), encoding="utf-8"
+        )
+        self._run([sys.executable, str(SIGNAL_HOOK), "tool-failure"], stdin_text=payload_err)
+        self.assertEqual(signals.load_events(self.state), [])
+
+        # provider: "external" stays silent (PS-5).
+        (proj / ".loome" / "config" / "project.json").write_text(
+            json.dumps({"delivery": {"pipeline": {"preset": "standard@1",
+                                                  "stages": {"signals": {"provider": "external"}}}}}),
+            encoding="utf-8",
+        )
+        self._run([sys.executable, str(SIGNAL_HOOK), "tool-failure"], stdin_text=payload_err)
+        self.assertEqual(signals.load_events(self.state), [])
+
+        # Bot and cloud environments stay silent even with standard@1 (PV-6).
+        (proj / ".loome" / "config" / "project.json").write_text(
+            json.dumps({"delivery": {"pipeline": {"preset": "standard@1"}}}), encoding="utf-8"
+        )
+        for bad_env in ("bot", "cloud"):
+            self._set_env(bad_env, {"sessions": True, "stages": {"signals": {"mode": "observe"}}})
+            self._run([sys.executable, str(SIGNAL_HOOK), "tool-failure"], stdin_text=payload_err)
+        self.assertEqual(signals.load_events(self.state), [])
+
+        # Enabled in local env -> test all 4 hook modes + AskUserQuestion skip + normal prompt skip.
+        self._set_env("local", {"sessions": True})
+        self._run([sys.executable, str(SIGNAL_HOOK), "tool-failure"], stdin_text=payload_err)
+        self._run([sys.executable, str(SIGNAL_HOOK), "tool"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "tool_name": "Bash",
+            "tool_input": {"command": "ls /missing"},
+            "tool_response": {"exit_code": 2, "stderr": "No such file"},
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "permission"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "tool_name": "AskUserQuestion",
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "permission"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "tool_name": "Bash",
+            "tool_input": {"command": "git push origin main"},
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "prompt": "继续",
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "prompt": "不对，不要碰secret_pw",
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "prompt": "please explain this function",
+        }))
+
+        evs = signals.load_events(self.state)
+        self.assertEqual(len(evs), 5)
+        self.assertEqual({e["kind"] for e in evs}, {"tool_error", "permission", "nudge", "correction"})
+        dumped = json.dumps(evs)
+        for leak in ("abc123secret", "sec1", "secret_pw"):
+            self.assertNotIn(leak, dumped)
+
+
+if __name__ == "__main__":
+    unittest.main()

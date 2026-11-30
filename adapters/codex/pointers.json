@@ -12,6 +12,7 @@
         "session_start": "SessionStart",
         "pre_tool_use": "PreToolUse",
         "post_tool_use": "PostToolUse",
+        "permission_request": "PermissionRequest",
         "user_prompt_submit": "UserPromptSubmit",
         "stop": "Stop",
         "session_end": "SessionEnd"

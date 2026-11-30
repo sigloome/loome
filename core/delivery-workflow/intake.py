@@ -12,6 +12,7 @@ import datetime as dt
 import hashlib
 import json
 import random
+import re
 import time
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from data import Data, DataError, label, numbers
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
 
-CORE_SOURCES = ("bot", "chat", "manual", "other")
+CORE_SOURCES = ("bot", "chat", "manual", "telemetry", "other")
 KINDS = ("bug", "feature", "improvement", "chore")
 CONDITIONS = ("source", "requester", "assignee", "kind", "project", "text_any")
 PRIORITIES = ("P0", "P1", "P2", "P3")
@@ -228,7 +229,7 @@ def brief(item: dict) -> dict:
     out = {**ident(item), "status": item["status"]}
     for key in ("priority", "auto_start", "source", "ref", "kind", "title", "requester", "assignee",
                 "received_at", "due", "revisit_at", "waiting_on", "trigger", "blocked_by",
-                "work_items", "rule_match", "done_at", "result"):
+                "work_items", "rule_match", "done_at", "result", "fixed_in"):
         if item.get(key) not in (None, [], ""):
             out[key] = item[key]
     if item["status"] in ("deferred", "needs_info") and item.get("revisit_at") and item["revisit_at"] <= now():
@@ -442,6 +443,7 @@ class Intake:
         received = iso_time(a.received_at, "--received-at") if a.received_at else None
         due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
         trigger = parse_trigger(getattr(a, "trigger", None))
+        subject_version = getattr(a, "subject_version", None)
         self.data.ensure()
         derived_targets = list({
             t["id"]: t for r in (getattr(a, "derived_from", None) or [])
@@ -453,7 +455,8 @@ class Intake:
         }.values())
         for item in self.all():
             if item.get("source") == a.source and item.get("ref") == a.ref:
-                return self._seen(item["_id"], a.summary)
+                return self._seen(item["_id"], a.summary, subject_version=subject_version,
+                                  event_at=received, by=a.by)
         ts = now()
         item = {
             "title": a.title, "summary": a.summary or "", "project": self.project, "source": a.source,
@@ -463,6 +466,10 @@ class Intake:
             "updated_at": ts, "status": "new", "auto_start": False, "work_items": [],
             "history": [{"at": ts, "by": a.by, "state": "new"}],
         }
+        if isinstance(subject_version, str) and subject_version.strip():
+            sv = subject_version.strip()
+            item["subject_version"] = sv
+            item["seen_versions"] = [sv]
         matched = apply_rules(item, self.rules)
         # The same source+ref always gets the same op-id, so two concurrent adds make one record.
         op = "intake-add-" + hashlib.sha256(f"{self.project}\0{a.source}\0{a.ref}".encode()).hexdigest()[:32]
@@ -475,10 +482,12 @@ class Intake:
             found = [i for i in self.all() if i.get("source") == a.source and i.get("ref") == a.ref]
             if not found:
                 raise
-            return self._seen(found[0]["_id"], a.summary)
+            return self._seen(found[0]["_id"], a.summary, subject_version=subject_version,
+                              event_at=received, by=a.by)
         rec = out["record"]
         if out.get("replayed"):
-            return self._seen(rec["id"], a.summary)
+            return self._seen(rec["id"], a.summary, subject_version=subject_version,
+                              event_at=received, by=a.by)
         for t in derived_targets:
             self.data.link(rec["id"], "derived_from", t["id"])
         for t in dep_targets:
@@ -492,11 +501,105 @@ class Intake:
             res["depends_on"] = [ref_summary(t) for t in dep_targets]
         return res
 
-    def _seen(self, item_id: str, note: str | None) -> dict:
+    def _linked_work_done(self, item: dict) -> bool:
+        """True when a linked intake item has no open work items remaining."""
+        work_items = item.get("work_items") or []
+        if not work_items:
+            return True
+        for wi in work_items:
+            try:
+                rec = self.data.get(wi)
+            except DataError as exc:
+                if exc.code == "not_found":
+                    continue
+                raise
+            if rec["data"].get("status") not in ("done", "released", "cancelled"):
+                return False
+        return True
+
+    @staticmethod
+    def _semver_tuple(ver: str) -> tuple[int, ...] | None:
+        m = re.fullmatch(r"v?(\d+(?:\.\d+)*)", ver.strip(), re.I)
+        if not m:
+            return None
+        return tuple(int(part) for part in m.group(1).split("."))
+
+    @classmethod
+    def _is_newer_version(cls, incoming: str, fixed_in: str, prior_versions: set[str]) -> bool:
+        inc, fix = incoming.strip(), fixed_in.strip()
+        if not inc or not fix or inc == fix:
+            return False
+        t_inc, t_fix = cls._semver_tuple(inc), cls._semver_tuple(fix)
+        if t_inc is not None and t_fix is not None:
+            # Pad shorter tuple with zeros so v1.0 < v1.0.1 and v1.0 == v1.0.0.
+            n = max(len(t_inc), len(t_fix))
+            return t_inc + (0,) * (n - len(t_inc)) > t_fix + (0,) * (n - len(t_fix))
+        # Opaque version (commit hash / fingerprint): reject versions already seen before fixed_in.
+        return inc not in prior_versions
+
+    @staticmethod
+    def _is_older_time(event_at: str | None, fixed_at: str | None) -> bool:
+        if not event_at or not fixed_at:
+            return False
+        try:
+            e_dt = dt.datetime.fromisoformat(event_at.replace("Z", "+00:00"))
+            f_dt = dt.datetime.fromisoformat(fixed_at.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if e_dt.tzinfo is None:
+            e_dt = e_dt.replace(tzinfo=dt.timezone.utc)
+        if f_dt.tzinfo is None:
+            f_dt = f_dt.replace(tzinfo=dt.timezone.utc)
+        return e_dt <= f_dt
+
+    def _seen(self, item_id: str, note: str | None, *, subject_version: str | None = None,
+              event_at: str | None = None, by: str = "agent") -> dict:
         def fn(item):
             ts = now()
-            item.setdefault("seen", []).append({"at": ts, **({"note": note} if note else {})})
+            sv = subject_version.strip() if isinstance(subject_version, str) and subject_version.strip() else None
+            entry = {"at": ts}
+            if note:
+                entry["note"] = note
+            if sv:
+                entry["subject_version"] = sv
+            prior_versions = set(item.get("seen_versions") or [])
+            if item.get("subject_version"):
+                prior_versions.add(item["subject_version"])
+            item.setdefault("seen", []).append(entry)
             item["updated_at"] = ts
+
+            fixed_in = item.get("fixed_in")
+            fixed_at = item.get("fixed_in_at")
+            can_regress = (
+                item["status"] not in OPEN_STATES
+                and isinstance(fixed_in, str) and bool(fixed_in.strip())
+                and sv is not None
+                and self._is_newer_version(sv, fixed_in, prior_versions)
+                and not self._is_older_time(event_at, fixed_at)
+                and (item["status"] != "linked" or self._linked_work_done(item))
+            )
+            if sv and sv not in prior_versions:
+                item.setdefault("seen_versions", []).append(sv)
+            if can_regress:
+                prev = item["status"]
+                item["status"] = "new"
+                item["auto_start"] = False
+                item["regressed_from"] = fixed_in
+                # Clear fixed_in/fixed_in_at so a subsequent close without a new fixed_in won't loop.
+                for key in ("decided_at", "duplicate_of", "rule_match", "fixed_in", "fixed_in_at"):
+                    item.pop(key, None)
+                item["history"].append({
+                    "at": ts,
+                    "by": by,
+                    "state": "new",
+                    "event": "regressed",
+                    "from": prev,
+                    "fixed_in": fixed_in,
+                    "subject_version": sv,
+                    "reason": f"regressed in {sv} after fix in {fixed_in}",
+                })
+                return {**ident(item), "status": "new", "duplicate_ref": True, "regressed": True,
+                        "fixed_in": fixed_in, "subject_version": sv}
             return {**ident(item), "status": item["status"], "duplicate_ref": True}
         return self.mutate(item_id, fn)
 
@@ -616,9 +719,16 @@ class Intake:
                                   "with `intake repro` (docs/bug-workflow.md)", "gate")
             if a.repro:
                 item["repro"] = {"evidence": a.repro, "by": a.by, "at": now()}
+            raw_fixed = getattr(a, "fixed_in", None)
+            if raw_fixed is not None and not str(raw_fixed).strip():
+                raise IntakeError("--fixed-in must be non-empty", "usage")
+            fixed_in = str(raw_fixed).strip() if raw_fixed is not None else None
             fields = {"priority": a.priority, "reason": a.reason, "due": due, "revisit_at": revisit,
                       "waiting_on": a.waiting_on, "trigger": trigger,
                       "duplicate_of": target["id"] if target else None}
+            if fixed_in:
+                fields["fixed_in"] = fixed_in
+                item["fixed_in_at"] = now()
             if a.decision == "accept":
                 # Re-accepting to change priority keeps an earlier auto_start unless given again.
                 keep = item["status"] == "accepted" and item.get("auto_start", False)
@@ -659,20 +769,29 @@ class Intake:
         clear_trigger = bool(getattr(a, "clear_trigger", False))
         if trigger and clear_trigger:
             raise IntakeError("cannot combine --trigger and --clear-trigger", "usage")
-        if not any((a.title, a.kind, a.repo, due, a.assignee, a.note, trigger, clear_trigger)):
+        raw_fixed = getattr(a, "fixed_in", None)
+        if raw_fixed is not None and not str(raw_fixed).strip():
+            raise IntakeError("--fixed-in must be non-empty", "usage")
+        fixed_in = str(raw_fixed).strip() if raw_fixed is not None else None
+        if not any((a.title, a.kind, a.repo, due, a.assignee, a.note, trigger, clear_trigger, fixed_in)):
             raise IntakeError("edit needs at least one of --title, --kind, --repo, --due, --assignee, --note, "
-                              "--trigger or --clear-trigger", "usage")
+                              "--trigger, --clear-trigger or --fixed-in", "usage")
 
         def fn(item):
-            if item["status"] not in EDITABLE:
+            only_fixed_in = bool(fixed_in) and not any(
+                (a.title, a.kind, a.repo, due, a.assignee, a.note, trigger, clear_trigger, a.review)
+            )
+            if item["status"] not in EDITABLE and not only_fixed_in:
                 raise IntakeError(f"{label(ident(item))} is {item['status']}; only new, needs_info, accepted or "
                                   "deferred items can be edited", "state")
             ref = a.source_ref or "manual"
             changed = []
             for field, value in (("title", a.title), ("kind", a.kind), ("repos", a.repo), ("due", due),
-                                 ("assignee", a.assignee), ("trigger", trigger)):
+                                 ("assignee", a.assignee), ("trigger", trigger), ("fixed_in", fixed_in)):
                 if value and item.get(field) != value:
                     item[field] = value
+                    if field == "fixed_in":
+                        item["fixed_in_at"] = now()
                     changed.append(field)
             if clear_trigger and "trigger" in item:
                 item.pop("trigger", None)

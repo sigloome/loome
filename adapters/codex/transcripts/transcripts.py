@@ -200,3 +200,172 @@ def count(path: Path) -> dict:
     else:
         m["permission_prompts"] = None
     return m
+
+
+# --- automatic feedback chain: signal event emission (design §5.1, §12 step 3) ---
+
+_NUDGE_RE = re.compile(
+    r"^\s*(继续|继续吧|接着|接着做|接着来|然后呢|好的?[，,]?\s*继续|嗯[，,]?继续|你停了|怎么停了|"
+    r"go on|continue|keep going|carry on|proceed|ok,? continue)[。.!！~]*\s*$",
+    re.I,
+)
+_CORRECTION_RE = re.compile(
+    r"^\s*(不对|错了|不是这样|别这样|不要这样|你搞错了|搞错了|不是这个|停止|停下|"
+    r"wrong|no[,.!]?\s+(?:don't|do not|stop|that's wrong|not like that)|"
+    r"stop doing that|that's not what i asked)",
+    re.I,
+)
+_NONZERO_EXIT_RE = re.compile(r"(?:^|\n)\s*(?:Process exited with code|exit code[: ]+)\s*([1-9]\d*)", re.I)
+_SHELL_TOOLS = ("shell", "exec_command", "bash", "run_shell", "local_shell")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_AUTH_HDR_RE = re.compile(r"(?i)(authorization[\s:=]+(?:(?:bearer|basic|token)\s+))[^\s\"',;]+")
+_SEC_RE = re.compile(
+    r"(?i)((?:token|secret|password|passwd|cookie|authorization|api[_-]?key|bearer|private[_-]?key)"
+    r"[\s=:\"']+)[^\s\"',;]+"
+)
+_TOK_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{25,}|xox[baprs]-[A-Za-z0-9-]{16,})\b"
+)
+_LSEC_RE = re.compile(r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{32,}\b")
+_MAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_PH_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:1[3-9]\d{9}|\d{3}[-.\s]\d{3}[-.\s]\d{4})(?!\d)")
+_HOME_RE = re.compile(r"/(?:Users|home)/[^/\s\"']+")
+
+
+def _redact_text(text: str, max_len: int = 200) -> str:
+    s = str(text or "")
+    for h in sorted({str(Path.home()), str(Path.home().resolve())}, key=len, reverse=True):
+        if h and h != "/":
+            s = re.sub(re.escape(h) + r"(?=[/'\"\s]|$)", "~", s)
+    s = _HOME_RE.sub("~", s)
+    s = _AUTH_HDR_RE.sub(r"\1<redacted>", s)
+    s = _SEC_RE.sub(r"\1<redacted>", s)
+    s = _TOK_RE.sub("<token>", s)
+    s = _MAIL_RE.sub("<email>", s)
+    s = _PH_RE.sub("<phone>", s)
+    s = _LSEC_RE.sub("<id>", s)
+    return " ".join(s.split())[:max_len]
+
+
+def _extract_cmd_head(args_raw) -> str:
+    try:
+        args = json.loads(args_raw) if isinstance(args_raw, str) else (args_raw or {})
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(args, dict):
+        return ""
+    cmd = args.get("cmd") or args.get("command") or ""
+    if isinstance(cmd, list):
+        cmd = " ".join(str(x) for x in cmd)
+    if not isinstance(cmd, str) or not cmd.strip():
+        return ""
+    tokens = cmd.strip().split()
+    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+        tokens.pop(0)
+    return _redact_text(" ".join(tokens[:2]), 40) if tokens else ""
+
+
+def discover_transcripts(env, *, since_days: int = 14) -> list[Path]:
+    """Return Codex rollout JSONL files modified within `since_days`."""
+    import time  # noqa: PLC0415
+    home = codex_home(env)
+    if home.is_symlink():
+        return []
+    cutoff = time.time() - since_days * 86400
+    found = []
+    for sub in ("sessions", "archived_sessions"):
+        root = home / sub
+        if root.is_symlink() or not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if not (Path(dirpath) / d).is_symlink())
+            for name in sorted(filenames):
+                if not (name.startswith("rollout-") and name.endswith(".jsonl")):
+                    continue
+                p = Path(dirpath) / name
+                if p.is_symlink() or not p.is_file():
+                    continue
+                try:
+                    if p.stat().st_mtime >= cutoff:
+                        found.append(p)
+                except OSError:
+                    continue
+    return sorted(found)
+
+
+def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "") -> list[dict]:
+    """Extract normalized, redacted signal events from one Codex rollout (PV-2, PV-3)."""
+    meta = describe(path)
+    session_id = meta.get("session_id") or path.stem
+    derived_repo = repo if repo is not None else (Path(meta["cwd"]).name if meta.get("cwd") else "")
+    call_info: dict[str, tuple[str, str]] = {}
+    events: list[dict] = []
+
+    for rec in read_jsonl(path):
+        ts = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else ""
+        t, p = rec.get("type"), rec.get("payload")
+        if not isinstance(p, dict):
+            continue
+        if t == "event_msg":
+            et = str(p.get("type") or "")
+            if et == "turn_aborted" and p.get("reason") == "interrupted":
+                events.append({
+                    "at": ts, "host": "codex", "session": session_id, "repo": derived_repo,
+                    "kind": "correction", "features": {"mech": "user_interrupt"},
+                    "subject_version": subject_version,
+                    "detail": "user interrupted agent turn",
+                })
+            elif et.endswith(APPROVAL_SUFFIX):
+                tool_kind = et[: -len(APPROVAL_SUFFIX)] or "unknown"
+                events.append({
+                    "at": ts, "host": "codex", "session": session_id, "repo": derived_repo,
+                    "kind": "permission", "features": {"tool": tool_kind, "mech": "permission"},
+                    "subject_version": subject_version,
+                    "detail": _redact_text(f"approval requested for {tool_kind}"),
+                })
+        elif t == "response_item":
+            pt = p.get("type")
+            if pt in ("function_call", "custom_tool_call"):
+                cid = p.get("call_id") or p.get("id")
+                if cid:
+                    call_info[str(cid)] = (str(p.get("name") or "unknown"), _extract_cmd_head(p.get("arguments")))
+            elif pt in ("function_call_output", "custom_tool_call_output"):
+                cid = str(p.get("call_id") or p.get("id") or "")
+                tname, chead = call_info.get(cid, ("unknown", ""))
+                out_text = str(p.get("output") or "")
+                is_shell = tname.lower() in _SHELL_TOOLS or "shell" in tname.lower() or "exec" in tname.lower()
+                m = _NONZERO_EXIT_RE.search(out_text) if is_shell else None
+                if m or p.get("is_error") is True:
+                    feats = {"tool": tname, "error_class": "tool_error"}
+                    if chead:
+                        feats["command_head"] = chead
+                    events.append({
+                        "at": ts, "host": "codex", "session": session_id, "repo": derived_repo,
+                        "kind": "tool_error",
+                        "features": feats,
+                        "subject_version": subject_version,
+                        "detail": _redact_text(f"{tname}: {out_text}"),
+                    })
+            elif pt == "message" and p.get("role") == "user":
+                text = _text(p.get("content")).lstrip()
+                if not text or text.startswith(INJECTED_PREFIXES) \
+                        or text.startswith(QUESTION_REPLY_PREFIX) \
+                        or text.startswith(ATTACHMENT_PREFIXES):
+                    continue
+                stripped = text.strip()
+                if _NUDGE_RE.match(stripped):
+                    events.append({
+                        "at": ts, "host": "codex", "session": session_id, "repo": derived_repo,
+                        "kind": "nudge", "features": {"mech": "continue_nudge"},
+                        "subject_version": subject_version,
+                        "detail": "user sent a continue nudge",
+                    })
+                elif _CORRECTION_RE.match(stripped):
+                    events.append({
+                        "at": ts, "host": "codex", "session": session_id, "repo": derived_repo,
+                        "kind": "correction", "features": {"mech": "user_correction"},
+                        "subject_version": subject_version,
+                        "detail": "user corrected previous agent action",
+                    })
+    return events
