@@ -4,7 +4,7 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 ## 2026-11-30 (benchmark task source: hand-written v1 set vs user-described mining loop)
 
-Labels: `type: process`, `scope: loome`, `repos: []`.
+Labels: type=process, scope=loome
 
 Factual reconciliation against "2026-11-28 (validating loome v1 against the current workspace)" below and the user's 2026-11-27 direction in eval session `f9226180-b061-4cdd-a2b1-4b97b8c88dfd` ("choose some repetitive problems... there should be a loop to add things into the benchmark automatically... a schedule that just logs what I'm trying to do... Orchestrate on the agents, take skills, manage tools, and review sites").
 
@@ -18,7 +18,7 @@ Factual reconciliation against "2026-11-28 (validating loome v1 against the curr
 
 ## 2026-11-30 (benchmark runner: direct agent SDKs instead of promptfoo, recorded from eval session)
 
-Labels: `type: technical`, `scope: loome`, `repos: []`.
+Labels: type=technical, scope=loome
 
 Recorded retroactively from evidence in Claude Code eval session `f9226180-b061-4cdd-a2b1-4b97b8c88dfd` (2026-11-28) and `dev/bench/SPEC.md` on `feat/ab-bench`. The 2026-11-26 decision in [principles-and-process.md](principles-and-process.md#2026-11-26) stated "Evals use promptfoo first, without depending on Docker", while Q1 in `eval-loop.md` ("Adopt promptfoo as the runner?") remained unconfirmed. During A/B bench implementation the eval session built direct runners instead; this was an agent implementation choice and can be overturned by the user.
 

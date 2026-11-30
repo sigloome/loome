@@ -4,7 +4,7 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 ## 2026-11-30 (personal main branch: prefix `loome/<user>/master`, rebuilt on each sync)
 
-Labels: `type: process`, `scope: loome`, `repos: []`.
+Labels: type=process, scope=loome
 
 Corrects the agent's reading in "2026-11-28 (Codex hook trust, bot manifest pin, branch merging)" below, which wrote `<user>/master` instead of what the user decided on 2026-11-27 (recorded in workspace `project/research/harness-skills-framework/provenance.md` §1.5).
 
