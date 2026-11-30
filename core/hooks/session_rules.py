@@ -47,7 +47,9 @@ PROJECT_RULES = Path(".loome") / "config" / "rules.md"
 # hook message (developers.openai.com/codex/hooks), so a conservative token
 # estimate must stay under TOKEN_BUDGET too.
 BUDGET = 9000
-TOKEN_BUDGET = 2300
+# 3 ASCII characters per token overcounts English Markdown by about a quarter, so
+# 2,450 estimated tokens stays under Codex's 2,500 with room to spare.
+TOKEN_BUDGET = 2450
 
 
 def estimated_tokens(text: str) -> int:
