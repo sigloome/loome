@@ -133,6 +133,7 @@ class InitTests(InitTestCase):
         self.assertEqual([r["number"] for r in intake], ["IN-20260101-001"])
         # Review hints, the business repo's clone command, and the summary.
         self.assertIn("REVIEW  modules/mixed", p.stdout)
+        self.assertIn("--drop modules/mixed --keep modules/mixed/skills/team-chat;", p.stdout)
         self.assertIn("REVIEW  modules/notes", p.stdout)
         self.assertIn("left out modules/review  (every skill in it is a loome skill)", p.stdout)
         self.assertIn(f"missing svc_a: git clone {self.tmp / 'remote' / 'svc_a'}", p.stdout)

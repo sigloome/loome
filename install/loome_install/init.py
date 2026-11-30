@@ -34,6 +34,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -581,9 +582,12 @@ def run(source: Path, target: Path, src: Path | None, project: str | None, drop,
             print(f"  left out {len(u)} untracked file(s) (copy one with --keep PATH): "
                   f"{', '.join(u[:5])}{' …' if len(u) > 5 else ''}", file=out)
         for c in rep["partial_containers"]:
-            print(f"  REVIEW  {c['path']}: loome replaces {', '.join(c['replaced'])}; copied the rest "
-                  f"(skills {', '.join(c['kept'])}). --drop {c['path']} leaves it out, "
-                  f"--keep <skill dir> keeps one skill of it", file=out)
+            q = shlex.quote
+            only = " ".join(f"--keep {q(c['path'] + '/skills/' + s)}" for s in c["kept"])
+            print(f"  REVIEW  {c['path']}: loome replaces its skills {', '.join(c['replaced'])}, and "
+                  f"may replace its other files (docs, tools) too; copied all but those skills. To keep "
+                  f"only its other skills: --drop {q(c['path'])} {only}; to keep the rest as well: "
+                  f"--keep {q(c['path'])}", file=out)
         for r in rep["review"]:
             print(f"  REVIEW  {r}: holds no skills, next to modules loome replaces; --drop {r} "
                   "if loome replaces it too, --keep it otherwise", file=out)
