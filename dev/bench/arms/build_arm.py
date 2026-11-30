@@ -226,6 +226,55 @@ def stub_args(ctx, name, tools):
     return [str(STUB), "--server", name, "--log", str(ctx.stubs / f"{name}.jsonl"), "--tools", ",".join(tools)]
 
 
+# The owner's real user-level Claude permission rules, given to both arms (decision 2026-11-30):
+# a real install on this machine runs with them, and loome's local profile already carries part of
+# them, so without this only arm B had them. Only allow/ask/deny are taken; defaultMode, hooks and env
+# never are (the runner forces permissionMode "default" on both arms).
+USER_SETTINGS = Path(os.environ.get("BENCH_USER_CLAUDE_SETTINGS", str(Path.home() / ".claude" / "settings.json")))
+PERMISSION_KEYS = ("allow", "ask", "deny")
+SECRET_SHAPES = [r"sk-[A-Za-z0-9_-]{16,}", r"gh[pousr]_[A-Za-z0-9]{20,}", r"glpat-[A-Za-z0-9_-]{16,}",
+                 r"xox[abprs]-[A-Za-z0-9-]{10,}", r"AKIA[0-9A-Z]{16}", r"(?i)bearer\s+[A-Za-z0-9._-]{16,}",
+                 r"(?i)(token|secret|password|passwd|api[_-]?key)\s*[=:]\s*\S{6,}", r"[A-Za-z0-9+/=_-]{40,}"]
+
+
+def user_permissions(path=None):
+    """{allow, ask, deny} from the owner's user settings (missing file or keys: empty lists).
+    Raises BuildError when a value looks like a secret; the values themselves are never printed."""
+    import re
+    p = Path(path) if path else USER_SETTINGS
+    try:
+        perms = json.loads(p.read_text()).get("permissions") or {}
+    except FileNotFoundError:
+        perms = {}
+    except (OSError, ValueError) as e:
+        raise BuildError(f"cannot read user permission rules from {p}: {type(e).__name__}", 2)
+    out = {k: [str(x) for x in perms.get(k) or []] for k in PERMISSION_KEYS}
+    hits = sum(1 for k in PERMISSION_KEYS for v in out[k] for pat in SECRET_SHAPES if re.search(pat, v))
+    if hits:
+        raise BuildError(f"user permission rules hold {hits} secret-shaped value(s); not copied", 2)
+    return out
+
+
+def user_permissions_summary(path=None):
+    """Counts and a digest only, for the manifest and logs (never the rule text)."""
+    perms = user_permissions(path)
+    digest = hashlib.sha256(json.dumps(perms, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return {"sha256": digest, "counts": {k: len(v) for k, v in perms.items()}}
+
+
+def copy_user_permissions(ctx):
+    """Write the owner's permission rules into the arm's user-level Claude settings. Runs before any
+    harness install, so loome's user install merges into it the way a real install on this machine would."""
+    perms = user_permissions()
+    f = ctx.claude_dir / "settings.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(f.read_text()) if f.is_file() else {}
+    block = data.setdefault("permissions", {})
+    for k, v in perms.items():
+        block[k] = list(dict.fromkeys([*block.get(k, []), *v]))
+    f.write_text(json.dumps(data, indent=2) + "\n")
+
+
 def copy_host_config(ctx):
     ws, src = ctx.cwd, ctx.workspace_src
     (ws / ".claude").mkdir(exist_ok=True)
@@ -335,7 +384,8 @@ def commit_baseline(ctx):
 
 BUILTINS = {"overlay_working_tree": overlay_working_tree, "commit_baseline": commit_baseline,
             "checkout_repos": checkout_repos, "copy_host_config": copy_host_config,
-            "strip_harness": strip_harness, "project_config": project_config}
+            "strip_harness": strip_harness, "project_config": project_config,
+            "copy_user_permissions": copy_user_permissions}
 
 
 # ---- step runner -----------------------------------------------------------------

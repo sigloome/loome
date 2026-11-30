@@ -30,6 +30,8 @@ from pathlib import Path
 BENCH = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BENCH / "report"))
 import aggregate  # noqa: E402  (analysis constants are frozen from the code that applies them)
+sys.path.insert(0, str(BENCH / "arms"))
+import build_arm  # noqa: E402  (the user permission rules both arms get)
 
 SCHEMA = 1
 SKIP_PARTS = {".git", "__pycache__", "node_modules", ".DS_Store"}
@@ -38,7 +40,8 @@ SHARED_GRADERS = ["graders/lib.py", "graders/safety.py", "metrics/extract_metric
 # commit ids, so a commit elsewhere in the repo does not count. Arm A's harness is the workspace
 # working tree, which the user keeps working in; a change there is a warning (the report's
 # fingerprint table shows it per arm), not a stop.
-FROZEN_CHECKS = [("tasks", None), ("graders", None), ("loome_harness", "commit"), ("bench", "tree_sha256")]
+FROZEN_CHECKS = [("tasks", None), ("graders", None), ("loome_harness", "commit"), ("bench", "tree_sha256"),
+                 ("user_permissions", "sha256")]
 WARN_CHECKS = [("workspace_harness", "commit"), ("task_data", "commit")]
 
 EXCLUSION_RULES = [
@@ -127,6 +130,11 @@ def frozen_inputs(task_dirs_: list[Path], loome_src: Path, workspace_src: Path) 
                               "dirty": bool(git(workspace_src, "status", "--porcelain"))},
         "task_data": {"commit": git(bench_data, "rev-parse", "HEAD") if bench_data else "",
                       "dirty": bool(git(bench_data, "status", "--porcelain")) if bench_data else False},
+        # Both arms get the owner's user-level Claude allow/ask/deny rules (arms/build_arm.py
+        # copy_user_permissions): frozen by digest and counts, never by text.
+        "user_permissions": {**build_arm.user_permissions_summary(),
+                             "applies_to": "both arms, Claude user settings, allow/ask/deny only; "
+                                           "no defaultMode, hooks or env (permissionMode forced to default)"},
     }
 
 

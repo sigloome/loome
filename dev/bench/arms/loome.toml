@@ -9,6 +9,12 @@
 cwd = "root/workspace"
 
 [[steps]]
+# The owner's user-level Claude permission rules (allow/ask/deny only), the same for both arms.
+# Written before `loome install --user`, which merges into them as on the owner's machine.
+name = "user permission rules"
+run = "builtin:copy_user_permissions"
+
+[[steps]]
 name = "checkout repos"
 run = "builtin:checkout_repos"
 

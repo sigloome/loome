@@ -8,6 +8,11 @@
 cwd = "root/workspace"
 
 [[steps]]
+# The owner's user-level Claude permission rules (allow/ask/deny only), the same for both arms.
+name = "user permission rules"
+run = "builtin:copy_user_permissions"
+
+[[steps]]
 name = "checkout repos"
 run = "builtin:checkout_repos"
 
