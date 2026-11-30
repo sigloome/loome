@@ -174,6 +174,22 @@ class InitTests(InitTestCase):
         self.assertEqual(self.snapshot(self.target), before)
         self.assertEqual((self.home / ".loome/secrets.env").read_text().count("SVC_TOKEN"), 1)
 
+    def test_rerun_imports_nothing_when_two_decisions_share_a_number(self):
+        self.put("project/iterations/9.9.9-demo/decisions/decided-D001-D200.md",
+                 "# 已决定\n\n| 编号 | 日期 | 问题 | 决定（原话） | 状态 |\n|---|---|---|---|---|\n"
+                 "| D-01 | 2026-01-01 | 问题 | “答” | 已决定 |\n"
+                 "| D-01 | 2026-01-02 | 撞号的问题 | “另答” | 已决定 |\n")
+        def heads():
+            return {r["alias"]: r["head"] for r in self.data("q", "--kind", "decision")["data"]
+                    if r.get("number") == "D-01"}
+        self.init()
+        before = heads()
+        self.assertEqual(len(before), 2)
+        for _ in range(2):
+            p = self.init()
+            self.assertIn("0 created, 0 updated", p.stdout, p.stdout + p.stderr)
+        self.assertEqual(heads(), before)
+
     def test_file_changed_in_project_repo_is_kept(self):
         self.init()
         mine = self.target / "project/repositories.md"

@@ -770,6 +770,38 @@ class TestImport(DataStoreCase):
         d2 = self.cli("get", "9.9.9/D-02", db=self.a)["data"]
         self.assertEqual((d2["rev"], d2["data"]["words"]), (rev + 1, "“改，并通知”"))
 
+    def test_two_decisions_sharing_a_number_import_idempotently(self):
+        f = next((self.ws / "project" / "iterations").glob("*/decisions/decided-D001-D200.md"))
+        with f.open("a", encoding="utf-8") as fh:
+            fh.write("| D-02 | 2026-01-04 | 撞号的另一条 | “另答” | 已决定 |\n")
+        first = self.run_import()["data"]
+        self.assertTrue(any("D-02" in i["reason"] and "more than one row" in i["reason"]
+                            for i in first["issues"]))
+        rows = [r for r in self.cli("q", "--kind", "decision", db=self.a)["data"]
+                if r.get("number") == "D-02"]
+        self.assertEqual(sorted(r["data"]["title"] for r in rows), ["撞号的另一条", "改 svc_a 的接口？"])
+        self.assertEqual(len({r["alias"] for r in rows}), 2)
+        heads = {r["alias"]: r["head"] for r in rows}
+        for _ in range(2):
+            again = self.run_import()["data"]
+            self.assertEqual((again["created"], again["updated"], again["links_added"],
+                              again["links_removed"]), (0, 0, 0, 0))
+        for alias, head in heads.items():
+            self.assertEqual(self.cli("get", alias, db=self.a)["data"]["head"], head)
+        err = self.cli("get", "9.9.9/D-02", db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "ambiguous")
+
+    def test_duplicate_key_in_one_run_is_reported_and_stays_stable(self):
+        f = self.ws / "project" / "iterations" / "9.9.9-示例迭代" / "index.md"
+        with f.open("a", encoding="utf-8") as fh:
+            fh.write("| T-01 | 撞号的设计项 | 要点 | 草稿 |\n")
+        first = self.run_import()["data"]
+        self.assertTrue(any("duplicate import key" in i["reason"] for i in first["issues"]))
+        again = self.run_import()["data"]
+        self.assertEqual((again["created"], again["updated"]), (0, 0))
+        tasks = self.cli("q", "--kind", "task", db=self.a)["data"]
+        self.assertEqual(sorted(t["data"]["title"] for t in tasks), ["T-01 第一项", "子需求乙", "子需求甲"])
+
     def test_imports_on_two_machines_converge(self):
         self.cli("init", db=self.b)
         self.run_import()

@@ -135,6 +135,7 @@ def read(root: Path, project: str) -> dict:
 
 def _decisions(root, d, code, it_key, project, repos, issues):
     out = []
+    seen: dict[str, int] = {}  # decision key -> rows of this iteration that already used it
     files = sorted((d / "decisions").glob("decided-*.md")) if (d / "decisions").is_dir() else []
     for f in files:
         rel = str(f.relative_to(root))
@@ -149,7 +150,7 @@ def _decisions(root, d, code, it_key, project, repos, issues):
                 continue
             ref, date, question, words, status = cells
             dnum = _norm_d(ref)
-            key = f"decision:{code}/{dnum}"
+            base_key = key = f"decision:{code}/{dnum}"
             title = question
             if question.startswith("同上"):
                 rest = question[2:].lstrip("：:，, ").strip()
@@ -165,6 +166,18 @@ def _decisions(root, d, code, it_key, project, repos, issues):
                 issues.append({"source": f"{rel}:{n}", "key": key, "reason": "empty question; skipped"})
                 continue
             previous_title = title
+            seen[base_key] = seen.get(base_key, 0) + 1
+            if seen[base_key] > 1:
+                # Two rows share a number. Keep both under distinct, order-based keys so each import
+                # maps every row to the same record; renumbering stays the user's choice. Links
+                # written against the number resolve to the first row; a lookup by the shared
+                # number is ambiguous until the user renumbers. Rows inserted or reordered above
+                # a duplicate swap which record each one maps to.
+                key = f"{base_key}#{seen[base_key]}"
+                issues.append({"source": f"{rel}:{n}", "key": key, "reason":
+                               f"{dnum} is used by more than one row; kept as separate records "
+                               "(lookup by that number is ambiguous), renumber by hand",
+                               "text": question[:80]})
             body = f"{words}\n\n状态：{status}"
             data = {"title": title, "project": project, "date": date, "body": body,
                     "words": words, "status_text": status,

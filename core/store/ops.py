@@ -579,7 +579,18 @@ def import_items(db, parsed: dict, project: str) -> dict:
         key = head_data(db, rec).get("import_key")
         if key:
             by_key[key] = rec["id"]
+    # Two items with one key would overwrite each other on every run: keep the first, report the rest
+    # (links of a skipped item are dropped with it).
+    items, run_keys = [], set()
     for item in parsed["items"]:
+        if not item.get("merge_only"):
+            if item["key"] in run_keys:
+                report["issues"].append({"key": item["key"], "reason":
+                                         "duplicate import key in the source; later item skipped"})
+                continue
+            run_keys.add(item["key"])
+        items.append(item)
+    for item in items:
         key, kind = item["key"], item["kind"]
         fields = dict(item["data"])
         if item.get("merge_only"):
@@ -622,7 +633,7 @@ def import_items(db, parsed: dict, project: str) -> dict:
     # pruned because another item stopped naming it.
     wanted: dict[tuple, bool] = {}
     owners: dict[str, set] = {}
-    for item in parsed["items"]:
+    for item in items:
         src = by_key.get(item["key"])
         if src is None or item.get("merge_only"):
             continue
