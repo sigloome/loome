@@ -22,6 +22,7 @@ import checks as checks_mod  # noqa: E402
 import config as cfg  # noqa: E402
 import data as data_mod  # noqa: E402
 import decision_check  # noqa: E402
+import feedback as feedback_mod  # noqa: E402
 import gates  # noqa: E402
 import intake  # noqa: E402
 import pipeline as pipeline_mod  # noqa: E402
@@ -299,6 +300,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--findings", action="append", help="structured findings JSONL file (repeatable)")
     s.add_argument("--results", help="JSON map (or @file) of check results {CK-...: {outcome, ...}}")
 
+    fp = sub.add_parser("feedback", help="automatic feedback chain maintenance: reconcile")
+    fsub = fp.add_subparsers(dest="fcmd", required=True)
+    s = fsub.add_parser("reconcile", help="collect signals, group, update telemetry intake, sync checks, list next_actions")
+    s.add_argument("--retention-days", type=int, default=signals_mod.RETENTION_DAYS)
+
     for name in pure.COMMANDS:
         s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
         s.add_argument("--payload", help="JSON, '-' for stdin (default), or @file")
@@ -497,6 +503,13 @@ def run(a):
                 result=out,
             )
         return out, warnings
+    if a.cmd == "feedback":
+        sr = cfg.state_root()
+        if sr is None:
+            raise feedback_mod.FeedbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+        out = feedback_mod.reconcile(conf, db, sr, retention_days=a.retention_days)
+        warnings.extend(out.pop("warnings", []) or [])
+        return out, warnings
     rules_path = Path(a.rules) if a.rules else conf.rules_path
     rules = intake.load_rules(rules_path) if rules_path else None
     q = intake.Intake(db, conf.project, rules)
@@ -551,7 +564,7 @@ def main(argv=None) -> int:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,
-            signals_mod.SignalError) as exc:
+            signals_mod.SignalError, feedback_mod.FeedbackError) as exc:
         code = getattr(exc, "code", "invalid")
         emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc)}})
         return EXIT_USAGE if code == "usage" else EXIT_ERROR

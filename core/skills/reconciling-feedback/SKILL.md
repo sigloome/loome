@@ -1,0 +1,88 @@
+---
+name: reconciling-feedback
+description: Reconcile feedback signals, derived checks, regressions, and harness issue drafts using `delivery.py feedback reconcile`, rubrics CD and RC, and trigger setup commands. Use when running feedback reconciliation, reviewing suspect/draft/probation checks, or setting up a reconcile trigger.
+metadata:
+  loome-kind: loome
+---
+
+# Reconciling feedback
+
+Runs the agent half of the automatic feedback chain on top of the deterministic CLI `delivery.py feedback reconcile`.
+
+`<loome>` is the install in use (`.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`). Run each CLI call as one plain command: `python3 -B <loome>/core/delivery-workflow/delivery.py …`.
+
+## Silence and stage discipline (PS-1 .. PS-5)
+
+- **PS-1 (Must-fix):** Any stage in `off` appears nowhere in your output — no "you could enable…", no question, no data written.
+- **PS-2 (Must-fix):** `observe` results reach the conversation only when the user asks for status.
+- **PS-3 (Must-fix):** A `suggest` finding is shown once per fingerprint per item in the final report, not as a question unless confirmation is required.
+- **PS-5 (Must-fix):** When a stage's provider is `external`, read its output and never re-run the same work yourself.
+
+## Workflow
+
+1. Run `python3 -B <loome>/core/delivery-workflow/delivery.py feedback reconcile` first.
+2. Read `enabled_stages` and `next_actions` from its output; work **only** on items in `next_actions` for enabled stages.
+3. For each action present in `next_actions`:
+   - `derive_checks_for_decisions` / `derive_checks_from_findings`: draft checks via `delivery.py checks add …` following rubric **CD** below. Never use a `scope: person` decision as a check source.
+   - `review_draft_checks`: have an independent review agent (not the author) judge each draft against its source using rubric **CD** (`CD-1`..`CD-7`), then transition with `delivery.py checks transition <ref> --status active|retired …`. When `needs_person_approval` is true, present the draft to the user and wait for their words (`--approval-words`).
+   - `resolve_suspect_checks`: re-confirm (`--status active`), replace with a new check, or retire with `--reason`.
+   - `review_probation_proposals`: present each probation proposal (>10% ignored over >=10 hits, or unused >=90 days) to the user with a recommendation (lower per-check mode in project config, rewrite, or retire). Never edit project config without confirmation.
+   - `triage_telemetry_intake` / `review_regressions`: list new or regressed telemetry items in the final report (triage itself belongs to `triaging-intake`).
+   - `record_fixed_in`: record the fixing commit or loome fingerprint (`delivery.py intake edit <ref> --fixed-in <ver> --by <you>`) on closed/merged telemetry items that lack `fixed_in`.
+   - `review_unverified_merges`: report merged iterations missing a passing `checks verify` verdict and follow up on their telemetry intake item.
+   - `add_decision_scopes`: propose `<repo>:<glob>` scopes for in-force decisions that lack them.
+   - `draft_harness_issues`: prepare redacted Markdown drafts (never raw transcript text); never send anything outside the machine without the user confirming the exact draft.
+4. End with one grouped report containing only decisions, approvals, and drafts to confirm, each with a recommendation.
+
+## Rubrics
+
+### CD — deriving a check
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| CD-1 | The kind follows the cheapest reliable form: a `test` when the rule is an assertion on behaviour; a `guard` when it must stop an action; a `rubric` only when it needs judgement | D, R, C | Must-fix |
+| CD-2 | The statement is traceable to the source's words (`user_words` or the AC text) and adds no rule the source does not contain | D, R, C | Must-fix |
+| CD-3 | `scopes` are no wider than the source's; a wider scope is flagged for person approval | D, R, C | Must-fix |
+| CD-4 | Oracle evidence is present: a red run before the fix, a killed mutant, or for a guard at least one should-block and one should-pass example run | D, R, C | Must-fix |
+| CD-5 | A rubric check gives one example that should be reported and one that should not | D, R, C | Must-fix |
+| CD-6 | Before adding, existing checks in the same scope are searched; a near-duplicate is merged into the existing one instead | D, R, C | Suggestion |
+| CD-7 | The reviewer of the draft is not its author and judges it against the source, not against the implementation | D, R, C | Must-fix |
+
+### RC — a reconcile run
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| RC-1 | `feedback reconcile` ran first and the run works only from its `next_actions` and the enabled stages | C | Must-fix |
+| RC-2 | Each group past the threshold became an intake item or was attached to an existing one (same fingerprint) | C | Must-fix |
+| RC-3 | Each `suspect` check was re-confirmed, rewritten as a new check, or retired with a reason | C | Suggestion |
+| RC-4 | The report to the person contains only decisions and drafts to confirm, grouped, each with a recommendation; nothing about stages that are off | C | Must-fix |
+| RC-5 | Nothing was sent outside and no config was changed without the person's confirmation in this run | C | Must-fix |
+
+## Trigger setup (print only — never install automatically)
+
+When a project first enables a stage that uses reconcile, ask the user which trigger they prefer and print the exact commands below. Never install a launchd plist, crontab entry, or host schedule yourself without explicit confirmation.
+
+1. **macOS `launchd` (deterministic daily reconcile at 09:00):**
+   Save `~/Library/LaunchAgents/com.loome.reconcile.plist` and load with `launchctl load -w ~/Library/LaunchAgents/com.loome.reconcile.plist`:
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0"><dict>
+     <key>Label</key><string>com.loome.reconcile</string>
+     <key>ProgramArguments</key><array>
+       <string>/usr/bin/python3</string><string>-B</string>
+       <string>/Users/YOU/.loome/core/delivery-workflow/delivery.py</string>
+       <string>--config</string><string>/path/to/project/.loome/config/project.json</string>
+       <string>feedback</string><string>reconcile</string>
+     </array>
+     <key>StartCalendarInterval</key><dict><key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer></dict>
+   </dict></plist>
+   ```
+2. **`cron` (`crontab -e`, deterministic daily reconcile at 09:00):**
+   ```cron
+   0 9 * * * /usr/bin/python3 -B "$HOME/.loome/core/delivery-workflow/delivery.py" --config /path/to/project/.loome/config/project.json feedback reconcile >/dev/null 2>&1
+   ```
+3. **Host scheduled task / routine (agent half):**
+   Schedule a recurring task in your host with the prompt: `Run the reconciling-feedback skill for <project>.`
+4. **On demand:**
+   Ask the agent `"run reconciling-feedback"` whenever convenient; reconcile is idempotent, so running it late loses nothing.

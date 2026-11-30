@@ -283,6 +283,46 @@ def append_event(state_root: Path, event: dict, *, retention_days: int = RETENTI
     return clean
 
 
+def append_events(state_root: Path, events: list[dict], *, retention_days: int = RETENTION_DAYS,
+                  now_dt: dt.datetime | None = None) -> dict:
+    """Validate, redact, deduplicate, and append a batch of events under one lock."""
+    if isinstance(retention_days, bool) or not isinstance(retention_days, int) or retention_days < 0:
+        raise SignalError("retention_days must be a non-negative integer", "usage")
+    ref_now = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    cutoff = (ref_now - dt.timedelta(days=retention_days)) if retention_days > 0 else None
+    with _feedback_lock(state_root):
+        _, edir = _check_feedback_dirs(state_root, create=True)
+        existing = {_event_dedup_key(e) for e in load_events(state_root)}
+        appended = 0
+        skipped = 0
+        by_month: dict[str, list[dict]] = {}
+        for raw in events:
+            try:
+                ev = validate_event(raw)
+            except SignalError:
+                skipped += 1
+                continue
+            ev_dt = parse_iso(ev["at"])
+            if cutoff is not None and ev_dt < cutoff:
+                skipped += 1
+                continue
+            key = _event_dedup_key(ev)
+            if key in existing:
+                skipped += 1
+                continue
+            existing.add(key)
+            month = ev_dt.strftime("%Y-%m")
+            by_month.setdefault(month, []).append(ev)
+            appended += 1
+        for month, items in sorted(by_month.items()):
+            payload = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items)
+            _append_jsonl_nofollow(edir / f"{month}.jsonl", payload)
+        pruned = _prune_unlocked(state_root, retention_days=retention_days, now_dt=now_dt) if retention_days > 0 else {
+            "removed_files": 0, "removed_events": 0
+        }
+    return {"appended": appended, "skipped": skipped, "pruned": pruned}
+
+
 def _prune_unlocked(state_root: Path, *, retention_days: int = RETENTION_DAYS,
                     now_dt: dt.datetime | None = None) -> dict:
     _, edir = _check_feedback_dirs(state_root, create=False)

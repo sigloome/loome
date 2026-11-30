@@ -28,6 +28,7 @@ Read this before starting a task in an environment that uses loome. It holds the
 - **Code comments are in English.** loome docs and skills are in English by default.
 - **No secrets in docs**: never store passwords, tokens, private keys, cookies, full auth config or real user data in docs.
 - **Skill outputs** ([rules/artifact-placement.md](rules/artifact-placement.md)): skill dirs are read-only; outputs go to tracked project docs, state root, user state or temp dirs by audience and lifetime.
+- **Feedback chain without hooks**: in hosts without session-start hooks, run `python3 -B <loome>/core/delivery-workflow/delivery.py pipeline status` at the start of chain-related work.
 
 ## Skills
 
@@ -36,6 +37,7 @@ Read this before starting a task in an environment that uses loome. It holds the
 | Starting, continuing or handing off implementation; preparing a test deployment, merge or release; reporting whether work is built, tested, deployed or verified | `following-development-process` |
 | Reviewing code or a merge request, self-checking before committing, or the change touches frontend, UI layout, dialogs, pages with designs, or code comments | `reviewing-changes` |
 | Pending captured user turns need batched review, collecting missed decisions, flagging agent deferrals or missing `用户原话`, or labelling decisions | `reviewing-decisions` |
+| Reconciling feedback signals, derived checks, regressions, probation proposals, or harness issue drafts, or setting up a reconcile trigger | `reconciling-feedback` |
 | Collecting requests, personal todos, deferred items or follow-ups into intake; triaging intake (do it or not, priority, links, triggers); starting accepted items, completing small chores, or pulling ready auto-start items when idle | `triaging-intake` |
 | Querying, breaking down, linking or progressing requirements and tasks; daily person-day timesheets | `requirements-management` |
 | Starting, continuing, integrating or preparing delivery of a requirement across repos, by engineering phases and gate evidence | `development-workflow` |

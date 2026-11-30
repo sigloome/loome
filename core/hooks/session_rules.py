@@ -318,6 +318,144 @@ def pending_decision_notice(core: Path = CORE) -> str | None:
             f"Run `python3 {loome_ref}/install/loome.py decisions review` (skill `reviewing-decisions`).\n")
 
 
+def _resolve_state_root(install: Path) -> Path:
+    sr_env = os.environ.get("LOOME_STATE_ROOT")
+    if sr_env:
+        p = Path(sr_env).expanduser()
+        return p if p.is_absolute() else (install.parent / p).resolve()
+    loome_cfg = install / "config" / "loome.json"
+    if not loome_cfg.is_symlink() and loome_cfg.is_file():
+        cfg_doc = json.loads(loome_cfg.read_text(encoding="utf-8"))
+        if isinstance(cfg_doc, dict) and isinstance(cfg_doc.get("state_root"), str) and cfg_doc["state_root"].strip():
+            p = Path(cfg_doc["state_root"].strip()).expanduser()
+            return p if p.is_absolute() else (install.parent / p).resolve()
+    return install / "local"
+
+
+def feedback_notice(cwd: str | None, core: Path = CORE) -> tuple[str | None, object]:
+    """Return (notice_text_or_none, commit_ps4_callback_or_none).
+
+    PS-1: silent and writes nothing when all stages are off (unless transitioning down from a previously
+          noticed active state).
+    PS-2: pending reconcile notices include only stages currently in `suggest` or `enforce`.
+    PS-4: one-line summary shown once after install or a preset/mode change, persisted only once shown.
+    Never raises or blocks session start.
+    """
+    install = core.parent
+    workflow_dir = core / "delivery-workflow"
+    if not workflow_dir.is_dir():
+        return None, None
+    try:
+        env_file = install / "local" / "environment.json"
+        if not env_file.is_symlink() and env_file.is_file():
+            env_doc = json.loads(env_file.read_text(encoding="utf-8"))
+            if isinstance(env_doc, dict) and env_doc.get("env") in ("bot", "cloud"):
+                return None, None
+
+        top, _ = project_root(cwd)
+        proj_pipe = None
+        proj_key = str(top.resolve()) if top is not None else "default"
+        if top is not None:
+            proj_cfg = top / ".loome" / "config" / "project.json"
+            if (not any(p.is_symlink() for p in (top / ".loome", proj_cfg.parent, proj_cfg))
+                    and proj_cfg.is_file()):
+                raw = json.loads(proj_cfg.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    delivery = raw.get("delivery")
+                    if isinstance(delivery, dict) and isinstance(delivery.get("pipeline"), dict):
+                        proj_pipe = delivery["pipeline"]
+
+        sys.path.insert(0, str(workflow_dir))
+        try:
+            import pipeline as pipeline_mod  # noqa: PLC0415
+            import signals as signals_mod  # noqa: PLC0415
+            user_root = Path(os.path.expanduser("~")) / ".loome"
+            person_pipe, env_name, _, _ = pipeline_mod.load_person_layer(user_root)
+            if env_name in ("bot", "cloud"):
+                return None, None
+            resolved = pipeline_mod.resolve(proj_pipe, person_pipe, env_name=env_name)
+        finally:
+            if sys.path and sys.path[0] == str(workflow_dir):
+                sys.path.pop(0)
+
+        enabled = {s: st["mode"] for s, st in resolved["stages"].items() if st["mode"] != "off"}
+        actionable = {s for s, st in resolved["stages"].items() if st["mode"] in ("suggest", "enforce")}
+        state_root = _resolve_state_root(install)
+        fb_dir = state_root / "feedback"
+        noticed_file = fb_dir / "noticed-pipeline.json"
+
+        noticed: dict = {}
+        if not fb_dir.is_symlink() and not noticed_file.is_symlink() and noticed_file.is_file():
+            try:
+                loaded = json.loads(noticed_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    noticed = loaded
+            except (OSError, ValueError):
+                noticed = {}
+
+        # PS-1: when all stages are off, stay completely silent and write nothing unless
+        # transitioning down from a previously noticed active configuration.
+        prev_sig = noticed.get(proj_key)
+        if not enabled and not prev_sig:
+            return None, None
+
+        lines: list[str] = []
+        commit_ps4 = None
+
+        # PS-4: one-line summary shown once after install or a preset/mode change.
+        sig = f"{resolved['preset']['id']}|" + ",".join(
+            f"{s}={resolved['stages'][s]['mode']}" for s in pipeline_mod.STAGES
+        )
+        if not fb_dir.is_symlink() and not noticed_file.is_symlink() and prev_sig != sig:
+            if enabled:
+                lines.append(resolved["summary"] + "\n")
+
+            def _commit(sr=state_root, nf=noticed_file, pk=proj_key, s=sig, sig_mod=signals_mod):
+                with sig_mod._feedback_lock(sr):
+                    cur: dict = {}
+                    if not nf.is_symlink() and nf.is_file():
+                        try:
+                            loaded_cur = json.loads(nf.read_text(encoding="utf-8"))
+                            if isinstance(loaded_cur, dict):
+                                cur = loaded_cur
+                        except (OSError, ValueError):
+                            cur = {}
+                    cur[pk] = s
+                    sig_mod._write_atomic(nf, json.dumps(cur, indent=2, ensure_ascii=False) + "\n", mode=0o600)
+
+            commit_ps4 = _commit
+
+        # Pending reconcile reviews notice: strictly actionable (suggest/enforce) stages and scoped to proj_key.
+        if actionable:
+            rec_file = fb_dir / "last-reconcile.json"
+            if not fb_dir.is_symlink() and not rec_file.is_symlink() and rec_file.is_file():
+                rec_doc = json.loads(rec_file.read_text(encoding="utf-8"))
+                if isinstance(rec_doc, dict):
+                    projects = rec_doc.get("projects")
+                    if isinstance(projects, dict):
+                        proj_rec = projects.get(proj_key)
+                    else:
+                        proj_rec = rec_doc
+                    if isinstance(proj_rec, dict):
+                        summaries = proj_rec.get("next_actions_summary")
+                        if isinstance(summaries, list):
+                            active_count = sum(
+                                int(a.get("count") or 0)
+                                for a in summaries
+                                if isinstance(a, dict) and a.get("stage") in actionable
+                            )
+                        else:
+                            active_count = int(proj_rec.get("pending_review_count") or 0)
+                        if active_count > 0:
+                            lines.append(
+                                f"Feedback review: {active_count} item(s) awaiting review. "
+                                "Run skill `reconciling-feedback`.\n"
+                            )
+        return ("".join(lines) or None), commit_ps4
+    except Exception:  # noqa: BLE001 - feedback notice must never block sessions
+        return None, None
+
+
 def combined(rules: str | None, project: str | None, personal: str | None,
              project_ptr, personal_ptr, notice: str | None = None) -> str | None:
     """loome's rules whole, then project and personal rules in full if they fit
@@ -350,9 +488,16 @@ def main() -> int:
     rules = rules_text()
     if rules:
         rules = f"{rules}\n{parallelism_text(cwd)}"
+    fb_text, commit_ps4 = feedback_notice(cwd)
+    notices = "".join(n for n in (pending_decision_notice(), fb_text) if n) or None
     text = combined(rules, project_rules(cwd), personal_rules(cwd),
                     lambda: project_pointer(cwd), lambda: personal_pointer(cwd),
-                    notice=pending_decision_notice())
+                    notice=notices)
+    if commit_ps4 is not None and (not fb_text or (text and fb_text in text)):
+        try:
+            commit_ps4()
+        except Exception:  # noqa: BLE001
+            pass
     if not text:
         return 0
     event = payload.get("hook_event_name")

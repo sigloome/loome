@@ -1,0 +1,303 @@
+"""Tests for Step 6: `delivery.py feedback reconcile`, `reconciling-feedback` skill, and session-start notices."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_testing import TestsTestCase, write_json  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+SESSION_RULES = REPO / "core" / "hooks" / "session_rules.py"
+
+
+class ReconcileTests(TestsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.state_root = self.tmp / "state-root"
+        self.state_root.mkdir()
+        self.env["LOOME_STATE_ROOT"] = str(self.state_root)
+
+    def set_pipeline(self, pipe: dict) -> None:
+        path = self.repo / ".loome" / "config" / "project.json"
+        conf = json.loads(path.read_text(encoding="utf-8"))
+        conf["delivery"]["pipeline"] = pipe
+        write_json(path, conf)
+
+    def test_minimal_preset_is_silent_and_collects_nothing(self):
+        self.set_pipeline({"preset": "minimal@1"})
+        # Even if a findings file exists, signals=off collects nothing.
+        req_dir = self.state_root / "requirements" / "IT-1"
+        req_dir.mkdir(parents=True)
+        (req_dir / "review.findings.jsonl").write_text(json.dumps({
+            "id": "CR-1", "location": "a.py:1", "level": "must-fix",
+            "fixed_here": False, "reusable": True,
+        }) + "\n", encoding="utf-8")
+
+        res = self.ok("feedback", "reconcile")
+        self.assertEqual(res["enabled_stages"], {})
+        self.assertEqual(res["signals"]["collected"], 0)
+        self.assertEqual(res["next_actions"], [])
+        self.assertEqual(res["pending_review_count"], 0)
+        self.assertTrue((self.state_root / "feedback" / "last-reconcile.json").is_file())
+
+    def test_reconcile_collects_shared_sources_creates_intake_syncs_checks_and_is_idempotent(self):
+        self.set_pipeline({
+            "preset": "full@1",
+            "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14},
+        })
+        it = self.item("iteration", "Checkout")
+
+        # 1. Two failed testruns (2 sessions) + one passed run on same commit -> test_failure + flake.
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest",
+                  "--outcome", "failed", "--commit", "abc111", "--transcript", "s1", "--total", "2", "--failed", "1")
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest",
+                  "--outcome", "failed", "--commit", "abc111", "--transcript", "s2", "--total", "2", "--failed", "1")
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest",
+                  "--outcome", "passed", "--commit", "abc111", "--transcript", "s3", "--total", "2", "--passed", "2")
+
+        # 2. Structured findings with one reusable candidate.
+        req_dir = self.state_root / "requirements" / "IT-1"
+        req_dir.mkdir(parents=True)
+        (req_dir / "review.findings.jsonl").write_text(json.dumps({
+            "id": "CR-9", "location": "src/pay.py:10", "level": "must-fix",
+            "fixed_here": False, "reusable": True, "repo": "app",
+            "summary": "Missing timeout on HTTP call",
+        }) + "\n", encoding="utf-8")
+
+        # 3. Bot feedback failure.
+        bot_dir = self.state_root / "bot"
+        bot_dir.mkdir()
+        (bot_dir / "feedback.jsonl").write_text(
+            json.dumps({"at": "2026-11-30T10:00:00Z", "run_id": "run-1", "thumb": "down",
+                        "repo": "loome", "detail": "loome delivery.py timeout"}) + "\n"
+            + json.dumps({"at": "2026-11-30T11:00:00Z", "run_id": "run-2", "thumb": "down",
+                          "repo": "loome", "detail": "loome delivery.py timeout"}) + "\n",
+            encoding="utf-8",
+        )
+
+        # 4. Active check whose upstream decision changed -> sync marks suspect; plus uncovered decision.
+        dec1 = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "Use UTC", "status": "decided", "scope": "project",
+            "scopes": ["app:src/pay.py"], "project": "demo",
+        }))["record"]
+        ck = self.ok(
+            "checks", "add", "--kind", "rubric", "--title", "UTC check",
+            "--statement", "passes when UTC used", "--derived-from", dec1["alias"],
+            "--oracle-evidence", "examples",
+        )
+        self.ok("checks", "transition", ck["alias"], "--status", "active", "--approved-by", "rev-1")
+        self.data_cli("update", dec1["id"], "--set", 'decision="UTC everywhere"')
+
+        uncovered = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "No bare except", "status": "decided", "scope": "project",
+            "scopes": ["app:src/pay.py"], "project": "demo",
+        }))["record"]
+
+        # First reconcile run.
+        r1 = self.ok("feedback", "reconcile")
+        self.assertGreaterEqual(r1["signals"]["appended"], 5)
+        self.assertGreaterEqual(r1["grouping"]["crossing"], 2)
+        self.assertGreaterEqual(len(r1["intake"]["created"]), 2)
+        self.assertEqual([c["alias"] for c in r1["checks"]["marked_suspect"]], [ck["alias"]])
+        self.assertTrue(any(d["alias"] == uncovered["alias"] for d in r1["stalled"]["decisions_without_checks"]))
+        # Harness group (loome bot_failure) appears in report_candidates.
+        self.assertTrue(any(c["kind"] == "bot_failure" for c in r1["report_candidates"]))
+
+        actions = {a["action"] for a in r1["next_actions"]}
+        self.assertIn("resolve_suspect_checks", actions)
+        self.assertIn("derive_checks_for_decisions", actions)
+        self.assertIn("derive_checks_from_findings", actions)
+        self.assertIn("triage_telemetry_intake", actions)
+        self.assertIn("draft_harness_issues", actions)
+
+        # Second reconcile run is idempotent: 0 newly appended events, 0 newly created/updated intake items.
+        r2 = self.ok("feedback", "reconcile")
+        self.assertEqual(r2["signals"]["appended"], 0)
+        self.assertEqual(r2["intake"]["created"], [])
+        self.assertEqual(r2["intake"]["updated"], 0)
+        # Store-level idempotency: seen list on created intake item stayed untouched.
+        first_in = r1["intake"]["created"][0]
+        shown = self.ok("intake", "show", first_in["alias"])
+        self.assertEqual(shown.get("seen", []), [])
+        # Summary uses integer session count (not a Python list literal) and includes non-empty detail.
+        self.assertIn("across 2 session(s)", shown["summary"])
+        self.assertNotIn("['", shown["summary"])
+        # Review findings were NOT double-counted when conf.workdir == state_root/requirements.
+        rf_action = next(a for a in r1["next_actions"] if a["action"] == "derive_checks_from_findings")
+        self.assertEqual(rf_action["count"], 1)
+
+    def test_reconcile_regression_reopen_distinct_fps_dirty_non_flake_and_external_ps5(self):
+        self.set_pipeline({
+            "preset": "full@1",
+            "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14},
+        })
+        it = self.item("iteration", "Payments")
+        # Dirty fail + clean pass on same commit must NOT produce a flake.
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest a",
+                  "--outcome", "failed", "--commit", "c001", "--transcript", "s1", "--total", "1", "--failed", "1")
+        # Mark that run dirty directly to simulate uncommitted edit before commit.
+        runs = self.data_cli("q", "--kind", "testrun")
+        self.data_cli("update", runs[0]["id"], "--set", "dirty=true")
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest a",
+                  "--outcome", "passed", "--commit", "c001", "--transcript", "s2", "--total", "1", "--passed", "1")
+
+        # Two distinct test failures in different commands -> two distinct fingerprints.
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest b",
+                  "--outcome", "failed", "--commit", "v1.0.0", "--transcript", "s3", "--total", "1", "--failed", "1")
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest b",
+                  "--outcome", "failed", "--commit", "v1.0.0", "--transcript", "s4", "--total", "1", "--failed", "1")
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest c",
+                  "--outcome", "failed", "--commit", "v1.0.0", "--transcript", "s5", "--total", "1", "--failed", "1")
+
+        r1 = self.ok("feedback", "reconcile")
+        groups_doc = json.loads((self.state_root / "feedback" / "groups.json").read_text(encoding="utf-8"))
+        kinds = [g["kind"] for g in groups_doc["groups"]]
+        self.assertNotIn("flake", kinds)
+        tf_groups = [g for g in groups_doc["groups"] if g["kind"] == "test_failure"]
+        self.assertEqual(len(tf_groups), 3)
+
+        # Close the crossing intake item with fixed_in=v1.0.0, then record a newer failure in v1.1.0 -> regressed!
+        created = r1["intake"]["created"][0]
+        self.ok("intake", "decide", created["alias"], "--decision", "decline",
+                "--by", "alice", "--reason", "fixed", "--fixed-in", "v1.0.0")
+        time.sleep(1.1)
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest b",
+                  "--outcome", "failed", "--commit", "v1.1.0", "--transcript", "s6", "--total", "1", "--failed", "1")
+        r2 = self.ok("feedback", "reconcile")
+        self.assertEqual(len(r2["intake"]["regressed"]), 1)
+        self.assertEqual(r2["intake"]["regressed"][0]["alias"], created["alias"])
+        self.assertEqual(r2["intake"]["regressed"][0]["status"], "new")
+
+        # PS-5: provider=external on checks skips derive_checks_for_decisions.
+        self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "External check dec", "status": "decided", "scope": "project",
+            "scopes": ["app:src/x.py"], "project": "demo",
+        }))
+        self.set_pipeline({
+            "preset": "standard@1",
+            "stages": {"checks": {"mode": "suggest", "provider": "external"}},
+        })
+        r3 = self.ok("feedback", "reconcile")
+        self.assertNotIn("derive_checks_for_decisions", {a["action"] for a in r3["next_actions"]})
+
+    def test_session_rules_ps2_downgrade_and_cross_project_isolation(self):
+        def run_session(cwd_path: Path):
+            proc = subprocess.run(
+                [sys.executable, "-B", str(SESSION_RULES)],
+                input=json.dumps({"hook_event_name": "SessionStart", "cwd": str(cwd_path)}),
+                text=True, capture_output=True, env=self.env, check=True,
+            )
+            return json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+
+        # Reconcile pending items scoped to self.repo on intake (suggest in full@1, observe in standard@1).
+        fb_dir = self.state_root / "feedback"
+        fb_dir.mkdir(parents=True, exist_ok=True)
+        write_json(fb_dir / "last-reconcile.json", {
+            "at": "2026-11-30T12:00:00Z",
+            "projects": {
+                str(self.repo.resolve()): {
+                    "at": "2026-11-30T12:00:00Z",
+                    "preset": "full@1",
+                    "pending_review_count": 2,
+                    "next_actions_summary": [{"action": "triage_telemetry_intake", "stage": "intake", "count": 2}],
+                }
+            },
+        })
+        # In full@1 (intake=suggest), notice is shown.
+        self.set_pipeline({"preset": "full@1"})
+        self.assertIn("Feedback review: 2 item(s)", run_session(self.repo))
+
+        # Downgrading to standard@1 (intake=observe) hides intake pending notice (PS-2).
+        self.set_pipeline({"preset": "standard@1"})
+        self.assertNotIn("Feedback review:", run_session(self.repo))
+
+        # Another project repo does not see self.repo's pending reviews.
+        other = self.tmp / "other-proj"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=other, env=self.env, check=True)
+        write_json(other / ".loome" / "config" / "project.json", {"delivery": {"pipeline": {"preset": "full@1"}}})
+        self.assertNotIn("Feedback review:", run_session(other))
+
+    def test_observe_intake_does_not_surface_in_next_actions_ps2(self):
+        # standard@1 has intake=observe, checks=suggest, report=suggest.
+        self.set_pipeline({
+            "preset": "standard@1",
+            "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14},
+        })
+        it = self.item("iteration", "Obs")
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest",
+                  "--outcome", "failed", "--commit", "c1", "--transcript", "s1", "--total", "1", "--failed", "1")
+        self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest",
+                  "--outcome", "failed", "--commit", "c1", "--transcript", "s2", "--total", "1", "--failed", "1")
+
+        res = self.ok("feedback", "reconcile")
+        self.assertEqual(len(res["intake"]["created"]), 1)
+        actions = {a["action"] for a in res["next_actions"]}
+        # PS-2: intake is observe, so telemetry intake items stay out of next_actions.
+        self.assertNotIn("triage_telemetry_intake", actions)
+
+    def test_session_rules_ps4_once_and_pending_feedback_notice(self):
+        # 1. Default (no pipeline config -> minimal@1): silent and creates no noticed file (PS-1).
+        def run_session():
+            proc = subprocess.run(
+                [sys.executable, "-B", str(SESSION_RULES)],
+                input=json.dumps({"hook_event_name": "SessionStart", "cwd": str(self.repo)}),
+                text=True, capture_output=True, env=self.env, check=True,
+            )
+            return json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+
+        ctx0 = run_session()
+        self.assertNotIn("pipeline (", ctx0)
+        self.assertNotIn("Feedback review:", ctx0)
+        self.assertFalse((self.state_root / "feedback" / "noticed-pipeline.json").exists())
+
+        # 2. Switch to standard@1 -> PS-4 one-line notice shown ONCE, not on next session.
+        self.set_pipeline({"preset": "standard@1"})
+        ctx1 = run_session()
+        self.assertIn("pipeline (standard@1):", ctx1)
+        ctx2 = run_session()
+        self.assertNotIn("pipeline (standard@1):", ctx2)
+
+        # 3. Changing preset to full@1 shows the one-line notice once again.
+        self.set_pipeline({"preset": "full@1"})
+        ctx3 = run_session()
+        self.assertIn("pipeline (full@1):", ctx3)
+        ctx4 = run_session()
+        self.assertNotIn("pipeline (full@1):", ctx4)
+
+        # 4. Pending reconcile review items trigger the one-line feedback notice; turning off silences it.
+        fb_dir = self.state_root / "feedback"
+        fb_dir.mkdir(parents=True, exist_ok=True)
+        write_json(fb_dir / "last-reconcile.json", {
+            "at": "2026-11-30T12:00:00Z",
+            "preset": "full@1",
+            "pending_review_count": 3,
+            "next_actions_summary": [{"action": "review_draft_checks", "stage": "checks", "count": 3}],
+        })
+        ctx5 = run_session()
+        self.assertIn("Feedback review: 3 item(s) awaiting review.", ctx5)
+
+        self.set_pipeline({"preset": "minimal@1"})
+        ctx6 = run_session()
+        self.assertNotIn("Feedback review:", ctx6)
+
+    def test_reconciling_feedback_skill_has_cd_and_rc_rubrics_and_triggers(self):
+        skill = (REPO / "core" / "skills" / "reconciling-feedback" / "SKILL.md").read_text(encoding="utf-8")
+        for cid in ("CD-1", "CD-2", "CD-3", "CD-4", "CD-5", "CD-6", "CD-7",
+                    "RC-1", "RC-2", "RC-3", "RC-4", "RC-5"):
+            self.assertIn(f"| {cid} |", skill)
+        self.assertIn("launchd", skill)
+        self.assertIn("crontab", skill)
+        router = (REPO / "core" / "router.md").read_text(encoding="utf-8")
+        self.assertIn("| `reconciling-feedback` |", router)
+        self.assertIn("pipeline status", router)
+
+
+if __name__ == "__main__":
+    unittest.main()
