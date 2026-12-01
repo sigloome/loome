@@ -2,6 +2,24 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (benchmark-gated harness design for uncertain research-derived pipelines)
+
+Labels: type=process, scope=loome
+
+Applies to harness design and modification whenever a pipeline lacks clear external reference details or the trade-offs between candidate approaches are uncertain — especially when the proposed implementation comes from research recommendations rather than an explicit user-mandated specification.
+
+- **Do not commit directly to one unverified pipeline.** When changing or designing harness logic whose external reference logic is under-specified or whose competing options have unclear real-world trade-offs, agents must not lock into a single speculative implementation on paper alone.
+- **Required four-step selection loop:**
+  1. **Survey feasible methods** for the uncertain pipeline.
+  2. **Implement competing pipeline variants** across the candidate approaches.
+  3. **Add or extend a benchmark** reflecting actual usage scenarios for that pipeline.
+  4. **Select the final implementation from benchmark scores**, rather than from unvalidated design preference.
+- **Scope boundary.** Deterministic infrastructure or plumbing with unambiguous mechanics — or an implementation explicitly specified by the user — does not require multi-variant benchmarking; this gate governs uncertain pipelines where real-world trade-offs must be measured, particularly research-recommended designs.
+
+### 用户原话
+
+> 但其实有一些链路实际上并没有明确的外部逻辑细节可以参考，以及方案的优劣并不明确，可能涉及这部分的情况在修改的时候都需要调研可行的方法，用不不同链路实现，再根据实际情况增加 benchmark，然后跑分确定最后的实际方案（这个可以添加到 harness 设计的 decision 中，特别是对于用户没有明确说明实现方案，而是通过调研得到的推荐结论时）
+
 ## 2026-12-01 (benchmark hardening before confirmatory run: improvements 1 to 4)
 
 Labels: type=process, scope=loome
