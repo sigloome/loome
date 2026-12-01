@@ -18,6 +18,10 @@ Before such a call, say three things in the message: why it is needed, what coul
 - Merge several read-only queries into one command when you can.
 - Write multi-step shell work as a script in the session's scratchpad and run it as one command, `sh <script path>`. Do not write long one-liners with nested `cd`, `$(…)` or `||` / `&&` chains: hosts' built-in safety checks prompt on such combinations, and allow rules cannot let them through.
 
+## CLI authentication failures
+
+When a CLI fails authentication (for example HTTP `401`/`403`, expired OAuth token, or missing login session), stop, report that the step is blocked on auth, and give the user the exact re-login command to run. Never read `~/.loome/secrets.env` (or any local secret file) to extract credentials or bypass CLI authentication.
+
 ## Deleting files
 
 Delete with `trash <path>` (built into macOS as `/usr/bin/trash`; files can be restored from the Trash), not `rm`, `unlink` or `find -delete`. Files in temporary directories (the session scratchpad, `/tmp`, the project's agent temp folder below) are exempt. Existing `rm` in repository scripts is left as is. A host hook may back this rule up (the rm guard); the rule applies without it.

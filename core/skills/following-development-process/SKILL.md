@@ -25,6 +25,13 @@ Read the full rules in `references/development-process.md` before starting. Key 
 
 The project's release branches, environment entry points and task platform come from the project's own documents (`paths.release_handbook`, `paths.project_rules`).
 
+## Verification and scope guardrails
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| `DP-1` | Every defect discovered during manual or browser inspection is turned into an automated regression test case (reproducing the defect and passing with the fix) before closing the task or submitting for merge | Defect found in manual or browser inspection | Must-fix |
+| `DP-2` | User-requested task scope is never silently narrowed out of conservatism: the agent executes the full requested scope, or asks the user to clarify/confirm before reducing scope | Every requirement, task or fix | Must-fix |
+
 ## Conventions used in this skill and its references
 
 - `<loome>`: the loome install in use: `<repo root>/.loome/` when the repo has a repo-level install (`.loome/install-ledger.json` exists), otherwise `~/.loome/`.

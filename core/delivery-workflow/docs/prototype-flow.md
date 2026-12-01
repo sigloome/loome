@@ -65,7 +65,9 @@ The handoff is the move from `prototype` to `selected`. Write the evidence file 
 python3 -B <loome>/core/delivery-workflow/delivery.py gate advance <iteration> --phase selected --evidence <file> --by <who>
 ```
 
-`gate advance` refuses while the iteration has no acceptance criteria or a product decision linked to it is still `proposed`, whatever the file says. Open product questions are answered or rejected by the product owner first; "decide before release" is not an answer, it is a product decision with a date.
+`gate advance` refuses while the iteration has no acceptance criteria or a product decision linked to it is still `proposed`, whatever the file says. Open product questions and product TBDs are answered or rejected by the product owner first (zero open product TBDs before handoff); "decide before release" is not an answer, it is a product decision with a date.
+
+Handoff specs and "copy to AI" summaries also include a mandatory two-column **Change Attribution List** (`Requested` / `Self-added`, writing `None` when empty) so engineering can tell what the product owner asked for from what the agent added on its own. Keep the prototype's product UI clean: never inject explanatory micro-copy or demo badges inside the real product UI itself—put all annotations in the external review shell or handoff list. When distilling review corrections back into skills or rules, classify each correction first as a one-off requirement change, a scenario rule, or a standing preference, and persist only scenario rules and standing preferences at their matching scope.
 
 ## Engineering
 
@@ -86,3 +88,7 @@ From `selected` the normal lifecycle runs ([stages.md](stages.md)), on the repo'
 | PF-04 | engineering changed no decided product decision on its own; changes went back to the product owner as new proposed product decisions | engineering | must |
 | PF-05 | every technical decision from the prototype is settled (`promotes` / `supersedes` / `revises` in `stage: dev`, or `rejected`) with a `reason` when changed before `planned` | engineering, plan | must |
 | PF-06 | no technical-only decision was surfaced to the product manager during prototyping: each meaningful technical-only choice was surveyed autonomously, picked for easy switching, and recorded as `type: technical`, `stage: prototype`, `status: proposed` with `chosen` and `candidates` comparisons | prototype | must |
+| PF-07 | the handoff spec and any "copy to AI" export carry a two-column Change Attribution List (`Requested` / `Self-added`), writing `None` when a column is empty | handoff | must |
+| PF-08 | zero open product TBDs remain: no linked `type: product` decision is `proposed` and no unresolved product TBD appears in the handoff spec or review shell | before handoff | must |
+| PF-09 | UI restraint: no explanatory micro-copy, review hints, or demo badges were added inside the real product UI itself; all annotations live in the external review shell or handoff list | prototype and handoff | must |
+| PF-10 | feedback distilled into skills or rules was classified first as one-off requirement change, scenario rule, or standing preference, persisting only scenario rules and standing preferences at their matching scope | after review / feedback | must |

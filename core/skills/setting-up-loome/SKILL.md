@@ -23,6 +23,8 @@ One rerun-safe command sets up or recovers a loome environment from a loome sour
 | `SU-8` | Keep secrets out of agent context | Never ask for, type, print, paste, or copy secret values, and never run `loome secret set`; hand missing secret names to the user (`python3 ~/.loome/install/loome.py secret set NAME` or a password-manager resolver in `~/.loome/config/loome.json`) | Whenever `NEEDS YOU` lists missing secrets | Must |
 | `SU-9` | Surface all remaining `NEEDS YOU` and `NOTE` items | Report missing secrets, uncloned repos, untrusted business repos (open once in host and accept trust dialog), missing hook executables, missing host CLIs on `PATH`, and first-machine private remote commands | Every completed `init` run | Must |
 | `SU-10` | Finish with healthy `doctor` | `python3 ~/.loome/install/loome.py doctor` ends with `loome doctor: ok` (exit 0); if not, follow the `loome-doctor` skill and rerun `init` | End of every setup or recovery | Must |
+| `SU-11` | Never install from a worktree into real `$HOME` | Never run `loome install --repo .` (or `loome install`) inside a git worktree against the real `$HOME`—it pollutes host configs (such as `~/.codex/config.toml`) and corrupts the worktree's `core.hooksPath`; always pass an isolated temporary `HOME` (and host config dir overrides) when testing installs from a worktree | Testing or installing from a git worktree | Must |
+| `SU-12` | Clean-container dogfooding for onboarding templates | Before shipping a colleague or role env template or onboarding guide, test its README end-to-end in a clean container (e.g. Docker) as a non-root user with an empty `$HOME` | Shipping a colleague/role env template or onboarding guide | Must |
 
 ## Reference notes
 
