@@ -122,7 +122,28 @@ def remap_scopes(scopes: list[str] | None, target_branch: str) -> list[str]:
     return out
 
 
-def build_online_proposal(src_data: dict, target_branch: str) -> dict:
+def _normalize_promoted_decided_by(src_data: dict) -> tuple[str, str | None]:
+    """Return a valid structured `decided_by` for a promoted online clone plus an optional warning."""
+    raw = src_data.get("decided_by")
+    if store_model.is_valid_decided_by(raw):
+        return raw, None
+    fallback = store_model.LEGACY_UNATTRIBUTED
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return fallback, (
+            f"missing decided_by on source; cloned online decision attributed to {fallback!r} (source untouched)"
+        )
+    return fallback, (
+        f"legacy non-conforming decided_by {raw!r} on source; "
+        f"cloned online decision attributed to {fallback!r} (source untouched)"
+    )
+
+
+def build_online_proposal(
+    src_data: dict,
+    target_branch: str,
+    *,
+    warnings_out: list[str] | None = None,
+) -> dict:
     """Build and validate the proposed `online` decision data cloned from `src_data`."""
     proposed: dict = {
         "title": src_data["title"],
@@ -130,14 +151,20 @@ def build_online_proposal(src_data: dict, target_branch: str) -> dict:
         "stage": "online",
     }
     for key in PRESERVED_FIELDS:
+        if key == "decided_by":
+            continue
         if key in src_data and src_data[key] is not None:
             proposed[key] = copy.deepcopy(src_data[key])
+    actor, actor_warning = _normalize_promoted_decided_by(src_data)
+    proposed["decided_by"] = actor
+    if actor_warning and warnings_out is not None:
+        warnings_out.append(actor_warning)
     if src_data.get("repos"):
         proposed["repos"] = remap_repos(src_data["repos"], target_branch)
     if src_data.get("scopes"):
         proposed["scopes"] = remap_scopes(src_data["scopes"], target_branch)
     try:
-        return store_model.validate("decision", proposed)
+        return store_model.validate("decision", proposed, require_decided_by=True)
     except store_model.ModelError as exc:
         raise DecisionPromoteError(f"cannot build online decision for {src_data.get('title')!r}: {exc}", exc.code) from exc
 
@@ -317,7 +344,10 @@ def promote(
                 f"{label(rec)} has an open conflicts_with link; review before relying on promoted online rule"
             )
 
-        proposed = build_online_proposal(data, target)
+        prop_warnings: list[str] = []
+        proposed = build_online_proposal(data, target, warnings_out=prop_warnings)
+        for pw in prop_warnings:
+            warnings.append(f"{label(rec)}: {pw}")
         ancestry = check_branch_ancestry(conf, data, target, repo_roots=repo_roots)
         for check_item in ancestry:
             if check_item["status"] == "not_ancestor":

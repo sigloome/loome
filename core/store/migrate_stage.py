@@ -95,7 +95,7 @@ def migrate(db, *, project: str | None = None, default_stage: str = "dev",
                 f"{rec['id']} has unresolved merge conflicts; run `resolve` before migrating",
             )
         target = infer_stage(db, rec, links, default_stage=default_stage)
-        model.validate(rec["kind"], {**data, "stage": target})
+        model.validate(rec["kind"], {**data, "stage": target}, allow_legacy_decided_by=data.get("decided_by"))
         report["by_stage"][target] += 1
         if not dry_run:
             ops.update(db, rec["id"], {"stage": target}, None)

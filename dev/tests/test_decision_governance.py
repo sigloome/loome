@@ -269,6 +269,81 @@ class DecidedByGovernanceTests(_IsolatedStoreMixin, unittest.TestCase):
         self.assertEqual(again_j["updated"], 0)
         self.assertTrue(again_j["clean"])
 
+    def test_preexisting_legacy_decided_by_stays_editable_linkable_migratable_while_new_invalid_rejected(self):
+        """Regression for legacy records created before structured `decided_by` enforcement (#36)."""
+        import loome_data  # noqa: PLC0415
+
+        self.data_cli("init")
+        it = self.data_cli("add", "iteration", "--title", "Legacy it", "--project", "p")["data"]["record"]
+
+        # Seed two pre-existing legacy records bypassing new validate() (as created by older loome).
+        adapter = loome_data.load_adapter()
+        db = adapter.open_store(self.db_path)
+        legacy_ids = []
+        try:
+            with db.tx():
+                for title, actor in (("Legacy alice", "alice"), ("Legacy user", "user")):
+                    ident = store_model.new_id("decision")
+                    raw_data = {
+                        "title": title,
+                        "status": "decided",
+                        "project": "p",
+                        "decided_by": actor,
+                    }
+                    ver = store_model.make_version(ident, "decision", [], [], raw_data, db.device_id())
+                    db.put_version(ver)
+                    db.set_head(ident, "decision", store_model.alias_of(ident), ver["hash"])
+                    legacy_ids.append(ident)
+        finally:
+            db.close()
+
+        for ident, orig_actor in zip(legacy_ids, ("alice", "user")):
+            # Updating another field succeeds and preserves the unchanged legacy actor.
+            upd = self.data_cli(
+                "update", ident, "--expect-rev", "1",
+                "--data", json.dumps({"user_words": "hello"}),
+            )["data"]["record"]
+            self.assertEqual(upd["data"]["user_words"], "hello")
+            self.assertEqual(upd["data"]["decided_by"], orig_actor)
+
+            # Linking works cleanly.
+            self.data_cli("link", ident, "applies_to", it["id"])
+
+            # Explicitly setting an invalid decided_by on update is STILL rejected.
+            bad_upd = self.data_cli(
+                "update", ident, "--set", "decided_by=bob", expect=1,
+            )
+            self.assertEqual(bad_upd["error"]["code"], "invalid")
+            bad_same = self.data_cli(
+                "update", ident, "--set", f"decided_by={orig_actor}", expect=1,
+            )
+            self.assertEqual(bad_same["error"]["code"], "invalid")
+
+        # Stage migration script (dry-run and real run) succeeds on pre-existing legacy records.
+        mig_script = STORE_DIR / "migrate_stage.py"
+        dry_mig = subprocess.run(
+            [sys.executable, "-B", str(mig_script), "--db", str(self.db_path), "--project", "p", "--dry-run"],
+            capture_output=True, text=True, check=True, env=self.env,
+        )
+        self.assertEqual(json.loads(dry_mig.stdout)["data"]["updated"], 2)
+        real_mig = subprocess.run(
+            [sys.executable, "-B", str(mig_script), "--db", str(self.db_path), "--project", "p"],
+            capture_output=True, text=True, check=True, env=self.env,
+        )
+        self.assertEqual(json.loads(real_mig.stdout)["data"]["updated"], 2)
+        self.assertEqual(self.data_cli("get", legacy_ids[0])["data"]["data"]["stage"], "dev")
+
+        # Updating a legacy record to a valid structured decided_by succeeds.
+        fixed = self.data_cli("update", legacy_ids[0], "--set", "decided_by=human:alice")["data"]["record"]
+        self.assertEqual(fixed["data"]["decided_by"], "human:alice")
+
+        # New add with non-conforming decided_by is rejected.
+        bad_add = self.data_cli(
+            "add", "decision", "--title", "New invalid", "--status", "decided",
+            "--set", "decided_by=alice", expect=1,
+        )
+        self.assertEqual(bad_add["error"]["code"], "invalid")
+
 
 class CrossStagePreFilterTests(_IsolatedStoreMixin, unittest.TestCase):
     def setUp(self):
@@ -702,6 +777,75 @@ class DecisionPromoteTests(_IsolatedStoreMixin, unittest.TestCase):
         self.assertTrue(check_out["clean"])
         self.assertEqual(len(check_out["decisions"]), 1)
         self.assertIn("cross_stage_candidates", check_out)
+
+    def test_promote_normalizes_legacy_or_missing_decided_by_without_blocking_and_keeps_source_untouched(self):
+        """Regression for promoting legacy dev decisions with plain or missing decided_by (#37)."""
+        import loome_data  # noqa: PLC0415
+
+        it = self.data_cli("add", "iteration", "--title", "Legacy promote it", "--project", "demo")["data"]["record"]
+        # One normal modern dev decision.
+        modern = self.data_cli(
+            "add", "decision", "--title", "Modern dev rule", "--status", "decided",
+            "--project", "demo", "--set", "stage=dev", "--set", "decided_by=human:bob",
+            "--set", 'repos=["app:feat/modern"]',
+        )["data"]["record"]
+        # One dev decision with missing decided_by.
+        missing_actor = self.data_cli(
+            "add", "decision", "--title", "Missing actor rule", "--status", "decided",
+            "--project", "demo", "--set", "stage=dev",
+            "--set", 'repos=["app:feat/missing"]',
+        )["data"]["record"]
+
+        # Seed one pre-existing legacy dev decision with plain `decided_by: "alice"`.
+        adapter = loome_data.load_adapter()
+        db = adapter.open_store(self.db_path)
+        try:
+            with db.tx():
+                legacy_id = store_model.new_id("decision")
+                raw_data = {
+                    "title": "Legacy plain actor rule",
+                    "status": "decided",
+                    "stage": "dev",
+                    "project": "demo",
+                    "decided_by": "alice",
+                    "repos": ["app:feat/legacy"],
+                }
+                ver = store_model.make_version(legacy_id, "decision", [], [], raw_data, db.device_id())
+                db.put_version(ver)
+                db.set_head(legacy_id, "decision", store_model.alias_of(legacy_id), ver["hash"])
+        finally:
+            db.close()
+
+        for d_id in (modern["id"], missing_actor["id"], legacy_id):
+            self.data_cli("link", d_id, "applies_to", it["id"])
+
+        # Dry-run succeeds for ALL 3 decisions, normalizing missing/legacy actors with warnings.
+        dry_env = self.delivery_cli("decisions", "promote", "--iteration", it["alias"])
+        dry = dry_env["data"]
+        self.assertTrue(dry["dry_run"])
+        by_src = {c["source"]["id"]: c for c in dry["candidates"]}
+        self.assertEqual(set(by_src.keys()), {modern["id"], missing_actor["id"], legacy_id})
+        self.assertEqual(by_src[modern["id"]]["proposed"]["decided_by"], "human:bob")
+        self.assertEqual(by_src[missing_actor["id"]]["proposed"]["decided_by"], "legacy:unattributed")
+        self.assertEqual(by_src[legacy_id]["proposed"]["decided_by"], "legacy:unattributed")
+        self.assertTrue(any("alice" in w and "legacy:unattributed" in w for w in dry_env["warnings"]))
+        self.assertTrue(any("missing decided_by" in w for w in dry_env["warnings"]))
+
+        # Confirmed promotion creates valid online clones and leaves source legacy record untouched.
+        conf_env = self.delivery_cli("decisions", "promote", "--iteration", it["alias"], "--confirm")
+        promoted = {p["source"]["id"]: p for p in conf_env["data"]["promoted"]}
+        self.assertEqual(len(promoted), 3)
+        self.assertEqual(
+            self.data_cli("get", promoted[legacy_id]["online"]["id"])["data"]["data"]["decided_by"],
+            "legacy:unattributed",
+        )
+        self.assertEqual(
+            self.data_cli("get", promoted[missing_actor["id"]]["online"]["id"])["data"]["data"]["decided_by"],
+            "legacy:unattributed",
+        )
+        # Source records remain untouched!
+        self.assertEqual(self.data_cli("get", legacy_id)["data"]["data"]["decided_by"], "alice")
+        self.assertNotIn("decided_by", self.data_cli("get", missing_actor["id"])["data"]["data"])
 
 
 if __name__ == "__main__":

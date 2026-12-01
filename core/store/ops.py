@@ -101,7 +101,8 @@ def update(db, ref: str, changes: dict, expect_rev: int | None, replace: bool = 
                              current_rev=cur["rev"], current=view(db, rec))
         merged = dict(changes) if replace else {**cur["data"], **changes}
         merged = {k: v for k, v in merged.items() if v is not None}
-        clean = validate(rec["kind"], merged)
+        prior_actor = None if (replace or "decided_by" in changes) else cur["data"].get("decided_by")
+        clean = validate(rec["kind"], merged, allow_legacy_decided_by=prior_actor)
         old_stage = cur["data"].get("stage")
         new_stage = clean.get("stage")
         if rec["kind"] == "decision" and old_stage is not None and new_stage != old_stage:
@@ -531,7 +532,12 @@ def resolve_conflict(db, ref: str, take: str | None = None, data: dict | None = 
         chosen = versions[1]["data"]
     else:
         raise ModelError("invalid", "pass --take ours|theirs or --data")
-    clean = validate(rec["kind"], chosen)
+    prior_actors = {
+        v["data"].get("decided_by") for v in versions if isinstance(v["data"].get("decided_by"), str)
+    }
+    chosen_actor = chosen.get("decided_by") if isinstance(chosen, dict) else None
+    allow_legacy = chosen_actor if chosen_actor in prior_actors else None
+    clean = validate(rec["kind"], chosen, allow_legacy_decided_by=allow_legacy)
     if rec["kind"] == "decision":
         existing_stages = {v["data"].get("stage") for v in versions if v["data"].get("stage") is not None}
         if len(existing_stages) == 1:

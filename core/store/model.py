@@ -249,7 +249,13 @@ def check_decided_by(data: dict) -> str | None:
     return None
 
 
-def validate(kind: str, data: dict, *, require_decided_by: bool = False) -> dict:
+def validate(
+    kind: str,
+    data: dict,
+    *,
+    require_decided_by: bool = False,
+    allow_legacy_decided_by=None,
+) -> dict:
     """Check and normalize a record's data; returns a new dict."""
     if kind not in KINDS:
         raise ModelError("invalid", f"unknown kind {kind!r}; known: {', '.join(KINDS)}")
@@ -327,6 +333,12 @@ def validate(kind: str, data: dict, *, require_decided_by: bool = False) -> dict
         if "decided_by" in out:
             if out["decided_by"] is None:
                 del out["decided_by"]
+            elif (
+                allow_legacy_decided_by is not None
+                and isinstance(out["decided_by"], str)
+                and out["decided_by"] == allow_legacy_decided_by
+            ):
+                pass  # Preserve unchanged pre-existing legacy actor during non-decided_by updates/migrations.
             else:
                 out["decided_by"] = validate_decided_by(out["decided_by"])
         if require_decided_by and out.get("status") == "decided" and "decided_by" not in out:
