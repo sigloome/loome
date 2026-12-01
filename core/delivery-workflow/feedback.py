@@ -11,7 +11,11 @@ Python standard library only; names no host tool.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
+import os
+import re
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,6 +31,11 @@ HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
 
 LAST_RECONCILE_NAME = "last-reconcile.json"
+REPORTS_INDEX_NAME = "reports.json"
+DRAFTS_DIR_NAME = "drafts"
+_URL_RE = re.compile(r"https?://[^\s<>)\"']+")
+_FIELD_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,47}$")
+_SAFE_FP_RE = re.compile(r"^[A-Za-z0-9_.-]{4,64}$")
 HARNESS_DETAIL_TOKENS = (
     "loome", "delivery.py", "loome.py", "loome_data.py",
     "commit_gate", "rm_guard", "signal_hook", "session_rules",
@@ -686,13 +695,40 @@ def reconcile(
         if added_stalled:
             existing_intake = intake_q.all()
 
-    # 7. Report stage candidates (harness groups past threshold without recorded issue_url).
+    # 7. Report stage candidates (harness groups past threshold without recorded issue_url,
+    #    or with new occurrences since the last reported count/last_seen -> comment draft).
+    #    Skip entirely when report.destination == "local" (§7: keep everything in intake).
     report_candidates: list[dict] = []
-    if stages["report"]["mode"] != "off":
+    if stages["report"]["mode"] != "off" and stages["report"].get("destination") != "local":
+        reports_idx = _load_reports_index(sr)
         for g in groups_data.get("crossing") or []:
-            if is_harness_group(g) and not g.get("issue_url"):
+            if not is_harness_group(g):
+                continue
+            fp = g["fingerprint"]
+            rec_rep = reports_idx.get(fp) or {}
+            issue_url = rec_rep.get("issue_url") or g.get("issue_url")
+            last_sent_count = int(rec_rep.get("last_sent_count") or 0)
+            last_sent_seen = rec_rep.get("last_sent_last_seen")
+            cur_seen = g.get("last_seen")
+            newer_seen = bool(
+                cur_seen and last_sent_seen
+                and (checks_mod._parse_iso(cur_seen) or dt.datetime.min.replace(tzinfo=dt.timezone.utc))
+                > (checks_mod._parse_iso(last_sent_seen) or dt.datetime.min.replace(tzinfo=dt.timezone.utc))
+            )
+            if not issue_url:
                 report_candidates.append({
-                    "fingerprint": g["fingerprint"],
+                    "fingerprint": fp,
+                    "action": "new_issue",
+                    "kind": g["kind"],
+                    "window_count": g["window_count"],
+                    "window_sessions": _group_session_count(g),
+                    "sample_detail": _group_sample_detail(g),
+                })
+            elif int(g.get("count") or 0) > last_sent_count or newer_seen:
+                report_candidates.append({
+                    "fingerprint": fp,
+                    "action": "comment",
+                    "issue_url": issue_url,
                     "kind": g["kind"],
                     "window_count": g["window_count"],
                     "window_sessions": _group_session_count(g),
@@ -814,3 +850,809 @@ def reconcile(
         )
 
     return result
+
+
+# -- Step 8: harness feedback report (draft & confirmed send, §7) ------------
+
+
+def reports_index_path(state_root: Path) -> Path:
+    return signals_mod.feedback_dir(state_root) / REPORTS_INDEX_NAME
+
+
+def drafts_dir(state_root: Path) -> Path:
+    return signals_mod.feedback_dir(state_root) / DRAFTS_DIR_NAME
+
+
+def _load_reports_index(state_root: Path) -> dict:
+    p = reports_index_path(state_root)
+    if p.is_symlink() or not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_reports_index_locked(state_root: Path, data: dict) -> None:
+    signals_mod._write_atomic(
+        reports_index_path(state_root),
+        json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+        mode=0o600,
+    )
+
+
+def _clean_fp(raw_fp: str) -> str:
+    fp = raw_fp.strip()
+    if fp.startswith("fp:"):
+        fp = fp[3:]
+    if not _SAFE_FP_RE.match(fp) or "/" in fp or "\\" in fp or ".." in fp:
+        raise FeedbackError(f"invalid fingerprint {raw_fp!r}", "usage")
+    return fp
+
+
+_SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)+$")
+_PLACEHOLDER_TOKEN = "<fill before sending>"
+
+
+def _strip_url_creds(raw: str) -> str:
+    """Strip any embedded user[:pass]@ from an HTTP(S)/SSH URL."""
+    return re.sub(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@", r"\1", raw)
+
+
+def _clean_repo_slug(path: str) -> str:
+    slug = re.split(r"[?#]", path, maxsplit=1)[0].strip("/")
+    for suffix in ("/-/issues", "/issues", ".git"):
+        if slug.endswith(suffix):
+            slug = slug[:-len(suffix)].rstrip("/")
+    return slug
+
+
+def parse_tracker_url(url: str) -> dict:
+    """Parse a git remote / tracker URL or `github:org/repo` / `gitlab:group/repo` into tracker info."""
+    raw = url.strip()
+    if raw.startswith("github:"):
+        slug = _clean_repo_slug(raw[len("github:"):])
+        if not _SAFE_REPO_RE.match(slug):
+            raise FeedbackError(f"invalid github tracker repo slug {raw!r}", "invalid")
+        return {"provider": "github", "host": "github.com", "repo": slug, "url": f"https://github.com/{slug}"}
+    if raw.startswith("gitlab:"):
+        slug = _clean_repo_slug(raw[len("gitlab:"):])
+        if not _SAFE_REPO_RE.match(slug):
+            raise FeedbackError(f"invalid gitlab tracker repo slug {raw!r}", "invalid")
+        return {"provider": "gitlab", "host": "gitlab.com", "repo": slug, "url": f"https://gitlab.com/{slug}"}
+
+    host, path = "", ""
+    m_http = re.match(r"^https?://([^/\s]+)/(.+)$", raw)
+    m_ssh_scheme = re.match(r"^ssh://(?:[^/@\s]+@)?([^/:\s]+)(?::\d+)?/(.+)$", raw)
+    m_scp = re.match(r"^(?:[^/@\s]+@)?([^/:\s]+):([^/\s].*)$", raw)
+    if m_http:
+        host, path = m_http.group(1).lower(), m_http.group(2)
+    elif m_ssh_scheme:
+        host, path = m_ssh_scheme.group(1).lower(), m_ssh_scheme.group(2)
+    elif m_scp and "://" not in raw:
+        host, path = m_scp.group(1).lower(), m_scp.group(2)
+    else:
+        sanitized = _strip_url_creds(raw)
+        return {"provider": "unknown", "host": "", "repo": "", "url": sanitized}
+
+    # Strip any embedded credentials and port from host (user:pass@host:port -> host).
+    if "@" in host:
+        host = host.rsplit("@", 1)[1]
+    if ":" in host:
+        host = host.split(":", 1)[0]
+    slug = _clean_repo_slug(path)
+    if not host or not _SAFE_REPO_RE.match(slug):
+        sanitized = _strip_url_creds(raw)
+        return {"provider": "unknown", "host": host, "repo": "", "url": sanitized}
+    https_url = f"https://{host}/{slug}"
+    if "github" in host:
+        provider = "github"
+        repo_arg = slug if host == "github.com" else f"{host}/{slug}"
+    elif "gitlab" in host:
+        provider = "gitlab"
+        repo_arg = slug if host == "gitlab.com" else f"{host}/{slug}"
+    else:
+        provider = "unknown"
+        repo_arg = f"{host}/{slug}"
+    return {"provider": provider, "host": host, "repo": repo_arg, "url": https_url}
+
+
+def _git_remote_urls(repo_dir: Path) -> list[str]:
+    urls: list[str] = []
+    for args in (("remote", "get-url", "origin"), ("remote", "get-url", "--push", "--all", "origin")):
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_dir), *args],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0:
+            for ln in proc.stdout.splitlines():
+                u = ln.strip()
+                if u and u not in urls:
+                    urls.append(u)
+    return urls
+
+
+def _has_symlink_component(path: Path, stop_at: Path | None = None) -> bool:
+    cur = path
+    stop_res = stop_at.resolve() if stop_at is not None else None
+    while True:
+        if cur.is_symlink():
+            return True
+        if stop_res is not None:
+            try:
+                if cur.resolve() == stop_res:
+                    return False
+            except OSError:
+                return True
+        if cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+def _validate_checkout_path(raw: str, *, cand_root: Path) -> Path | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    sp = Path(raw.strip()).expanduser()
+    if not sp.is_absolute() or sp.is_symlink() or not sp.is_dir():
+        return None
+    # Refuse a repo-level install pointing back into its own project repo.
+    try:
+        sp_res = sp.resolve()
+        if cand_root.name == ".loome" and cand_root.parent != Path.home():
+            repo_parent = cand_root.parent.resolve()
+            if sp_res == repo_parent or sp_res.is_relative_to(repo_parent):
+                return None
+    except OSError:
+        return None
+    return sp
+
+
+def _loome_source_checkout(loome_root: Path = LOOME_ROOT, user_root: Path | None = None) -> Path | None:
+    """Locate the loome source git checkout from `<root>/local/install-source.json` or LOOME_ROOT."""
+    uroot = user_root if user_root is not None else (Path.home() / ".loome")
+    for cand_root in dict.fromkeys((uroot, loome_root)):
+        if cand_root.is_symlink():
+            continue
+        # Real loome installs record the checkout path in `<install-root>/local/install-source.json`.
+        local_dir = cand_root / "local"
+        src_file = local_dir / "install-source.json"
+        if not local_dir.is_symlink() and not src_file.is_symlink() and src_file.is_file():
+            try:
+                doc = json.loads(src_file.read_text(encoding="utf-8"))
+                if isinstance(doc, dict):
+                    sp = _validate_checkout_path(doc.get("path"), cand_root=cand_root)
+                    if sp is not None:
+                        return sp
+            except (OSError, ValueError):
+                pass
+        # Fallback if a string source path was recorded directly in install-ledger.json.
+        led = cand_root / "install-ledger.json"
+        if not led.is_symlink() and led.is_file():
+            try:
+                doc = json.loads(led.read_text(encoding="utf-8"))
+                if isinstance(doc, dict) and isinstance(doc.get("source"), str):
+                    sp = _validate_checkout_path(doc.get("source"), cand_root=cand_root)
+                    if sp is not None:
+                        return sp
+            except (OSError, ValueError):
+                pass
+    if not loome_root.is_symlink() and (loome_root / ".git").exists():
+        return loome_root
+    return None
+
+
+def _extension_source_url(extension: str, user_root: Path | None = None) -> str | None:
+    """Look up an installed user extension's git source URL in `<user-root>/user/extensions.json`."""
+    uroot = user_root if user_root is not None else (Path.home() / ".loome")
+    if uroot.is_symlink():
+        return None
+    for sub in ("user", "config"):
+        parent = uroot / sub
+        cand = parent / "extensions.json"
+        if parent.is_symlink() or cand.is_symlink() or not cand.is_file():
+            continue
+        try:
+            doc = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        exts = doc.get("extensions") if isinstance(doc.get("extensions"), dict) else doc
+        entry = exts.get(extension)
+        if not isinstance(entry, dict):
+            continue
+        src = entry.get("source")
+        if isinstance(src, str) and src.strip():
+            return src.strip()
+        if isinstance(src, dict):
+            for k in ("git", "url", "repo"):
+                v = src.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    return None
+
+
+def resolve_destination(
+    conf,
+    *,
+    extension: str | None = None,
+    user_root: Path | None = None,
+    loome_root: Path = LOOME_ROOT,
+) -> dict:
+    """Resolve where a harness or extension feedback report goes (§7)."""
+    pipe = pipeline_mod.status(conf, user_root=user_root)
+    dest = pipe["stages"]["report"].get("destination", pipeline_mod.DEFAULT_DESTINATION)
+    if dest == "local":
+        return {"mode": "local", "provider": "local", "url": None, "repo": None, "alternatives": [],
+                "reason": "report.destination is 'local'; keep in project intake"}
+
+    if extension:
+        ext_url = _extension_source_url(extension, user_root=user_root)
+        if not ext_url:
+            raise FeedbackError(f"extension {extension!r} has no git source recorded in extensions.json", "invalid")
+        parsed = parse_tracker_url(ext_url)
+        return {"mode": "extension", "extension": extension, "alternatives": [], **parsed}
+
+    if dest == "origin":
+        src_checkout = _loome_source_checkout(loome_root=loome_root, user_root=user_root)
+        urls = _git_remote_urls(src_checkout) if src_checkout is not None else []
+        if not urls:
+            raise FeedbackError(
+                "cannot resolve 'origin' destination: no git remote found on loome source checkout",
+                "invalid",
+            )
+        primary = parse_tracker_url(urls[0])
+        alts = [parse_tracker_url(u)["url"] for u in urls[1:]]
+        return {"mode": "origin", "alternatives": alts, **primary}
+
+    parsed = parse_tracker_url(dest)
+    return {"mode": "custom", "alternatives": [], **parsed}
+
+
+def _parse_skill_feedback_fields(md_path: Path) -> list[dict]:
+    """Extract declared feedback fields from a SKILL.md (`## Feedback fields` section or `feedback-fields:`)."""
+    if md_path.is_symlink() or not md_path.is_file():
+        return []
+    try:
+        text = md_path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    skill_name = md_path.parent.name
+    fields: list[dict] = []
+    seen: set[str] = set()
+
+    # 1. Optional frontmatter `feedback-fields:` list (`  - field_name`).
+    fm_match = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    if fm_match:
+        in_ff = False
+        for line in fm_match.group(1).splitlines():
+            if re.match(r"^feedback[-_]fields\s*:\s*$", line):
+                in_ff = True
+                continue
+            if in_ff:
+                m_item = re.match(r"^\s+-\s+([A-Za-z][A-Za-z0-9_.-]{0,47})\s*$", line)
+                if m_item:
+                    name = m_item.group(1)
+                    if name not in seen:
+                        seen.add(name)
+                        fields.append({"name": name, "skill": skill_name, "description": ""})
+                elif line.strip() and not line.startswith(" "):
+                    in_ff = False
+
+    # 2. Markdown section `## Feedback fields` (bullet list or table).
+    sec_match = re.search(r"(?m)^##\s+Feedback\s+fields\s*$", text, re.I)
+    if sec_match:
+        body = text[sec_match.end():]
+        nxt = re.search(r"(?m)^##\s+", body)
+        if nxt:
+            body = body[:nxt.start()]
+        for raw in body.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            # Table row: | `field` | description |
+            if line.startswith("|"):
+                cols = [c.strip().strip("`") for c in line.strip("|").split("|")]
+                if cols and cols[0].lower() not in ("field", "name", "---", "") and not set(cols[0]) <= set("-:"):
+                    name = cols[0]
+                    if _FIELD_NAME_RE.match(name) and name not in seen:
+                        seen.add(name)
+                        desc = cols[1] if len(cols) > 1 else ""
+                        fields.append({"name": name, "skill": skill_name, "description": desc})
+                continue
+            # Bullet row: - `field`: description
+            m_bul = re.match(r"^[-*]\s+`?([A-Za-z][A-Za-z0-9_.-]{0,47})`?(?:\s*[:—-]\s*(.*))?$", line)
+            if m_bul:
+                name = m_bul.group(1)
+                if name not in seen:
+                    seen.add(name)
+                    fields.append({"name": name, "skill": skill_name, "description": (m_bul.group(2) or "").strip()})
+    return fields
+
+
+def collect_skill_fields(
+    *,
+    loome_root: Path = LOOME_ROOT,
+    user_root: Path | None = None,
+    project_root: Path | None = None,
+) -> list[dict]:
+    """Discover feedback fields declared across installed loome, user, external, and project skills."""
+    uroot = user_root if user_root is not None else (Path.home() / ".loome")
+    search_dirs: list[tuple[Path, Path]] = [
+        (loome_root / "core" / "skills", loome_root),
+        (uroot / "user" / "skills", uroot),
+        (uroot / "local" / "external", uroot),
+    ]
+    if project_root is not None:
+        proot = Path(project_root)
+        search_dirs.append((proot / ".loome" / "config" / "skills", proot))
+        search_dirs.append((proot / ".agents" / "skills", proot))
+    found: list[dict] = []
+    seen_names: set[str] = set()
+    for base, anchor in search_dirs:
+        if _has_symlink_component(base, stop_at=anchor) or not base.is_dir():
+            continue
+        try:
+            base_res = base.resolve()
+        except OSError:
+            continue
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dp = Path(dirpath)
+            dirnames[:] = sorted(d for d in dirnames if not (dp / d).is_symlink())
+            if "SKILL.md" not in filenames:
+                continue
+            md = dp / "SKILL.md"
+            if md.is_symlink():
+                continue
+            try:
+                if not md.resolve().is_relative_to(base_res):
+                    continue
+            except OSError:
+                continue
+            for item in _parse_skill_feedback_fields(md):
+                if item["name"] not in seen_names:
+                    seen_names.add(item["name"])
+                    found.append(item)
+    return found
+
+
+def _loome_version_info(loome_root: Path = LOOME_ROOT, user_root: Path | None = None) -> str:
+    src = _loome_source_checkout(loome_root=loome_root, user_root=user_root)
+    if src is not None:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(src), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    uroot = user_root if user_root is not None else (Path.home() / ".loome")
+    for cand_root in dict.fromkeys((uroot, loome_root)):
+        led = cand_root / "install-ledger.json"
+        if not cand_root.is_symlink() and not led.is_symlink() and led.is_file():
+            try:
+                doc = json.loads(led.read_text(encoding="utf-8"))
+                src_info = doc.get("source") if isinstance(doc, dict) else None
+                if isinstance(src_info, dict):
+                    commit = src_info.get("commit")
+                    if isinstance(commit, str) and commit.strip():
+                        return commit.strip()[:12]
+            except (OSError, ValueError):
+                pass
+    return "unknown"
+
+
+def _load_group(state_root: Path, fp: str, thresholds: dict) -> dict:
+    gp = signals_mod.groups_path(state_root)
+    groups: list[dict] = []
+    if not gp.is_symlink() and gp.is_file():
+        try:
+            doc = json.loads(gp.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and isinstance(doc.get("groups"), list):
+                groups = doc["groups"]
+        except (OSError, ValueError):
+            groups = []
+    if not groups:
+        evs = signals_mod.load_events(state_root)
+        if evs:
+            groups = signals_mod.group_events(evs, thresholds=thresholds)["groups"]
+    for g in groups:
+        if isinstance(g, dict) and g.get("fingerprint") == fp:
+            return g
+    raise FeedbackError(f"signal group {fp!r} not found in feedback state", "not_found")
+
+
+def draft_issue(
+    conf,
+    state_root: Path,
+    raw_fp: str,
+    *,
+    title: str | None = None,
+    extension: str | None = None,
+    extra_fields: dict[str, str] | None = None,
+    user_root: Path | None = None,
+    loome_root: Path = LOOME_ROOT,
+) -> dict:
+    """Create a redacted Markdown issue/comment draft in `<state-root>/feedback/drafts/` (§7)."""
+    sr = Path(state_root)
+    fp = _clean_fp(raw_fp)
+    pipe = pipeline_mod.status(conf, user_root=user_root)
+    if pipe["stages"]["report"]["mode"] == "off":
+        raise FeedbackError("report stage is off in pipeline configuration (PS-1)", "state")
+
+    group = _load_group(sr, fp, pipe["thresholds"])
+    if not extension and not is_harness_group(group):
+        raise FeedbackError(
+            f"signal group {fp} points at business code, not the harness; keep it in project intake (§7)",
+            "invalid",
+        )
+
+    provided: dict[str, str] = {}
+    for k, v in (extra_fields or {}).items():
+        if not isinstance(k, str) or not _FIELD_NAME_RE.match(k.strip()):
+            raise FeedbackError(f"invalid --field key {k!r}", "usage")
+        provided[k.strip()] = signals_mod.redact(str(v), signals_mod.MAX_DETAIL)
+
+    dest = resolve_destination(conf, extension=extension, user_root=user_root, loome_root=loome_root)
+    reports_idx = _load_reports_index(sr)
+    prev_rep = reports_idx.get(fp) or {}
+    existing_issue_url = prev_rep.get("issue_url") or group.get("issue_url")
+    draft_kind = "comment" if existing_issue_url else "issue"
+
+    sample = _group_sample_detail(group)
+    raw_title = (title.strip() if isinstance(title, str) and title.strip()
+                 else f"[{group['kind']}] {sample or fp}")
+    clean_title = signals_mod.redact(raw_title, 120)
+
+    loome_ver = _loome_version_info(loome_root=loome_root, user_root=user_root)
+    versions = group.get("versions") or []
+    version_range = (f"{versions[0]}..{versions[-1]}" if len(versions) > 1
+                     else (versions[0] if versions else loome_ver))
+
+    declared = collect_skill_fields(
+        loome_root=loome_root, user_root=user_root,
+        project_root=getattr(conf, "root", None),
+    )
+    auto_defaults = {
+        "project": str(getattr(conf, "project", None) or ""),
+        "preset": pipe["preset"]["id"],
+        "env": str(pipe.get("env") or "local"),
+        "loome_fingerprint": loome_ver,
+        "hosts": ", ".join(group.get("hosts") or []),
+        "repos": ", ".join(group.get("repos") or []),
+    }
+    filled_fields: dict[str, str] = {}
+    for item in declared:
+        fname = item["name"]
+        if fname in provided:
+            filled_fields[fname] = provided[fname]
+        elif auto_defaults.get(fname):
+            filled_fields[fname] = signals_mod.redact(auto_defaults[fname], signals_mod.MAX_DETAIL)
+        else:
+            filled_fields[fname] = _PLACEHOLDER_TOKEN
+    for k, v in sorted(provided.items()):
+        filled_fields.setdefault(k, v)
+
+    samples = [signals_mod.redact(str(s), signals_mod.MAX_DETAIL)
+               for s in (group.get("sample_details") or ([sample] if sample else [])) if s]
+
+    lines = [
+        f"# {clean_title}",
+        "",
+        f"- **Draft kind:** {draft_kind}" + (f" on {existing_issue_url}" if existing_issue_url else ""),
+        f"- **Destination:** {dest.get('url') or dest.get('mode')}",
+        f"- **Kind:** `{group['kind']}`",
+        f"- **Fingerprint:** `{fp}`",
+        f"- **Counts:** {group.get('count', 0)} total ({group.get('window_count', 0)} in window across {_group_session_count(group)} session(s))",
+        f"- **Hosts:** {', '.join(group.get('hosts') or []) or 'unknown'}",
+        f"- **Loome version:** `{loome_ver}` (observed range: `{version_range}`)",
+        f"- **First / last seen:** {group.get('first_seen', '')} / {group.get('last_seen', '')}",
+        "",
+        "## Redacted details",
+        "",
+    ]
+    if samples:
+        for s in samples:
+            lines.append(f"- {s}")
+    else:
+        lines.append("- (no redacted detail captured)")
+
+    if filled_fields:
+        lines += ["", "## Skill-declared context", ""]
+        for k, v in filled_fields.items():
+            lines.append(f"- **{k}:** {v}")
+
+    lines += ["", "---", "_Generated by loome feedback draft (no raw transcript text; confirm before sending)._", ""]
+    markdown = "\n".join(lines)
+    draft_sha = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+
+    ddir = drafts_dir(sr)
+    if draft_kind == "comment":
+        n = len(prev_rep.get("comments") or []) + 1
+        dpath = ddir / f"{fp}-comment-{n}.md"
+    else:
+        dpath = ddir / f"{fp}.md"
+
+    with signals_mod._feedback_lock(sr):
+        signals_mod._ensure_private_dir(ddir)
+        signals_mod._write_atomic(dpath, markdown, mode=0o600)
+        idx = _load_reports_index(sr)
+        entry = dict(idx.get(fp) or {})
+        entry.update({
+            "fingerprint": fp,
+            "draft_kind": draft_kind,
+            "draft_path": str(dpath),
+            "draft_sha256": draft_sha,
+            "title": clean_title,
+            "destination": dest,
+            "extension": extension,
+            "group_count_at_draft": int(group.get("count") or 0),
+            "group_last_seen_at_draft": str(group.get("last_seen") or ""),
+            "updated_at": signals_mod.iso_now(),
+        })
+        if existing_issue_url:
+            entry["issue_url"] = existing_issue_url
+        idx[fp] = entry
+        _save_reports_index_locked(sr, idx)
+
+    return {
+        "fingerprint": fp,
+        "draft_kind": draft_kind,
+        "issue_url": existing_issue_url,
+        "title": clean_title,
+        "destination": dest,
+        "draft_path": str(dpath),
+        "draft_sha256": draft_sha,
+        "skill_fields": filled_fields,
+        "markdown": markdown,
+        "confirmation_required": True,
+    }
+
+
+def _extract_gitlab_issue_iid(issue_url: str) -> str:
+    m = re.search(r"/issues/(\d+)(?:[/?#]|$)", issue_url)
+    if m:
+        return m.group(1)
+    raise FeedbackError(f"cannot extract numeric GitLab issue IID from {issue_url!r}", "invalid")
+
+
+def _extract_tracker_url(stdout: str, stderr: str, *, host: str = "") -> str:
+    """Prefer an issue URL on `stdout` (matching destination host / `/issues/`), falling back to `stderr`."""
+    def _pick(text: str) -> str:
+        urls = _URL_RE.findall(text or "")
+        if not urls:
+            return ""
+        if host:
+            host_issue = [u for u in urls if host in u.lower() and "/issues/" in u]
+            if host_issue:
+                return host_issue[-1]
+            host_any = [u for u in urls if host in u.lower()]
+            if host_any:
+                return host_any[-1]
+        issue_urls = [u for u in urls if "/issues/" in u]
+        return issue_urls[-1] if issue_urls else urls[-1]
+
+    return _pick(stdout) or _pick(stderr)
+
+
+def _resolve_draft_path(state_root: Path, draft_path: str | None, entry: dict) -> Path:
+    """Resolve and validate that the draft file lives inside `<state-root>/feedback/drafts/` without symlinks."""
+    fdir = signals_mod.feedback_dir(state_root)
+    ddir = drafts_dir(state_root)
+    if fdir.is_symlink() or ddir.is_symlink():
+        raise FeedbackError(f"{ddir}: refusing to traverse symlink", "invalid")
+    if not ddir.is_dir():
+        raise FeedbackError(f"draft directory {ddir} not found; run `feedback draft` first", "not_found")
+    raw_target = draft_path if draft_path else entry.get("draft_path")
+    if not raw_target:
+        raise FeedbackError("no draft recorded; run `feedback draft` first", "not_found")
+    dpath = Path(raw_target).expanduser()
+    if dpath.is_symlink():
+        raise FeedbackError(f"{dpath}: refusing to read symlink", "invalid")
+    try:
+        ddir_res = ddir.resolve()
+        dpath_res = dpath.resolve()
+    except OSError as exc:
+        raise FeedbackError(f"cannot resolve draft path {dpath}: {exc}", "invalid") from exc
+    if not dpath_res.is_relative_to(ddir_res):
+        raise FeedbackError(f"draft {dpath} must be inside {ddir}", "invalid")
+    if _has_symlink_component(dpath, stop_at=ddir):
+        raise FeedbackError(f"{dpath}: refusing to traverse symlink", "invalid")
+    if not dpath.is_file():
+        raise FeedbackError(f"draft not found at {dpath}; run `feedback draft` first", "not_found")
+    return dpath
+
+
+def send_issue(
+    conf,
+    state_root: Path,
+    raw_fp: str,
+    *,
+    confirm: bool = False,
+    draft_path: str | None = None,
+    draft_sha256: str | None = None,
+    dry_run: bool = False,
+    user_root: Path | None = None,
+    loome_root: Path = LOOME_ROOT,
+) -> dict:
+    """Send a confirmed feedback draft via `gh` or `glab` and record the issue link (§7, PV-5)."""
+    sr = Path(state_root)
+    fp = _clean_fp(raw_fp)
+    pipe = pipeline_mod.status(conf, user_root=user_root)
+    if pipe["stages"]["report"]["mode"] == "off":
+        raise FeedbackError("report stage is off in pipeline configuration (PS-1)", "state")
+    if not confirm:
+        raise FeedbackError(
+            "sending feedback outside the machine requires explicit --confirm after the person reviews the draft (PV-5)",
+            "confirmation_required",
+        )
+
+    idx = _load_reports_index(sr)
+    entry = idx.get(fp)
+    if not isinstance(entry, dict):
+        raise FeedbackError(f"no draft recorded for {fp!r}; run `feedback draft {fp}` first", "not_found")
+
+    dpath = _resolve_draft_path(sr, draft_path, entry)
+    body = dpath.read_text(encoding="utf-8")
+    if not body.strip():
+        raise FeedbackError(f"draft {dpath} is empty", "invalid")
+
+    body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    expected_sha = (draft_sha256.strip() if isinstance(draft_sha256, str) and draft_sha256.strip()
+                    else entry.get("draft_sha256"))
+    if expected_sha and body_sha != expected_sha:
+        raise FeedbackError(
+            f"draft {dpath} content changed since drafting (sha256 {body_sha[:12]} != {expected_sha[:12]}); "
+            "review the updated file and pass --draft-sha256 or re-draft before sending",
+            "invalid",
+        )
+    sent_shas = set(entry.get("sent_shas") or [])
+    if entry.get("last_sent_sha256"):
+        sent_shas.add(entry["last_sent_sha256"])
+    if body_sha in sent_shas:
+        raise FeedbackError(
+            f"draft {dpath} (sha256 {body_sha[:12]}) was already sent; create a new draft for new occurrences",
+            "state",
+        )
+
+    if _PLACEHOLDER_TOKEN in body:
+        raise FeedbackError(
+            f"draft {dpath} still contains unfilled placeholder {_PLACEHOLDER_TOKEN!r}; fill or remove it before sending",
+            "invalid",
+        )
+
+    # PV-2/PV-3 defense-in-depth: refuse to send if unredacted secrets/emails/home paths appear in title or body.
+    for lineno, line in enumerate(body.splitlines(), 1):
+        kind = signals_mod.find_sensitive_data(line)
+        if kind is not None:
+            raise FeedbackError(
+                f"draft {dpath}:{lineno} contains unredacted sensitive data ({kind}); redact before sending (PV-2)",
+                "invalid",
+            )
+
+    # Always re-resolve destination live so switching report.destination to `local` after drafting blocks sending.
+    dest = resolve_destination(
+        conf, extension=entry.get("extension"), user_root=user_root, loome_root=loome_root,
+    )
+    provider = dest.get("provider")
+    if dest.get("mode") == "local" or provider == "local":
+        raise FeedbackError("report.destination is 'local'; nothing is sent outside the machine", "state")
+    repo_slug = str(dest.get("repo") or "").strip()
+    if provider not in ("github", "gitlab") or not repo_slug or repo_slug.startswith("-") or any(c.isspace() for c in repo_slug):
+        raise FeedbackError(
+            f"unsupported tracker destination {dest.get('url') or dest!r}; file manually or configure github/gitlab",
+            "invalid",
+        )
+
+    existing_issue_url = entry.get("issue_url")
+    if existing_issue_url is not None:
+        existing_issue_url = str(existing_issue_url).strip()
+        if not re.match(r"^https?://\S+$", existing_issue_url):
+            raise FeedbackError(f"invalid recorded issue_url {existing_issue_url!r}", "invalid")
+
+    title = str(entry.get("title") or "").strip() or body.splitlines()[0].lstrip("# ").strip() or f"loome feedback {fp}"
+    title_kind = signals_mod.find_sensitive_data(title)
+    if title_kind is not None:
+        raise FeedbackError(
+            f"draft title contains unredacted sensitive data ({title_kind}); redact before sending (PV-2)",
+            "invalid",
+        )
+
+    if provider == "github":
+        if existing_issue_url:
+            cmd = ["gh", "issue", "comment", f"--body-file={dpath}", "--", existing_issue_url]
+        else:
+            cmd = ["gh", "issue", "create", f"--repo={repo_slug}", f"--title={title}", f"--body-file={dpath}"]
+    else:
+        if existing_issue_url:
+            iid = _extract_gitlab_issue_iid(existing_issue_url)
+            cmd = ["glab", "issue", "note", f"--repo={repo_slug}", f"--message={body}", "--", iid]
+        else:
+            cmd = ["glab", "issue", "create", f"--repo={repo_slug}", f"--title={title}", f"--description={body}", "--yes"]
+
+    if dry_run:
+        return {
+            "fingerprint": fp,
+            "dry_run": True,
+            "action": "comment" if existing_issue_url else "create",
+            "destination": dest,
+            "draft_path": str(dpath),
+            "draft_sha256": body_sha,
+            "command": cmd,
+        }
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    except FileNotFoundError as exc:
+        raise FeedbackError(f"tracker CLI {cmd[0]!r} not found on PATH", "missing_cli") from exc
+    except subprocess.SubprocessError as exc:
+        raise FeedbackError(f"tracker CLI {cmd[0]!r} failed: {exc}", "external") from exc
+
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout).strip()[:300]
+        raise FeedbackError(f"{cmd[0]} exited {proc.returncode}: {err_msg}", "external")
+
+    returned_url = _extract_tracker_url(proc.stdout, proc.stderr, host=str(dest.get("host") or "")) or (existing_issue_url or "")
+    issue_url = existing_issue_url or returned_url
+    sent_at = signals_mod.iso_now()
+
+    with signals_mod._feedback_lock(sr):
+        cur_idx = _load_reports_index(sr)
+        rec = dict(cur_idx.get(fp) or entry)
+        rec["fingerprint"] = fp
+        if issue_url:
+            rec["issue_url"] = issue_url
+        rec["last_sent_at"] = sent_at
+        rec["last_sent_sha256"] = body_sha
+        shas_list = list(rec.get("sent_shas") or [])
+        if body_sha not in shas_list:
+            shas_list.append(body_sha)
+        rec["sent_shas"] = shas_list
+        if rec.get("group_count_at_draft"):
+            rec["last_sent_count"] = int(rec["group_count_at_draft"])
+        if rec.get("group_last_seen_at_draft"):
+            rec["last_sent_last_seen"] = str(rec["group_last_seen_at_draft"])
+        if existing_issue_url:
+            comments = list(rec.get("comments") or [])
+            comments.append({"at": sent_at, "url": returned_url, "draft_path": str(dpath), "sha256": body_sha})
+            rec["comments"] = comments
+        cur_idx[fp] = rec
+        _save_reports_index_locked(sr, cur_idx)
+
+        # Also record `issue_url` directly on the group in groups.json when present.
+        gp = signals_mod.groups_path(sr)
+        if issue_url and not gp.is_symlink() and gp.is_file():
+            try:
+                gdoc = json.loads(gp.read_text(encoding="utf-8"))
+                if isinstance(gdoc, dict) and isinstance(gdoc.get("groups"), list):
+                    changed = False
+                    for g in gdoc["groups"]:
+                        if isinstance(g, dict) and g.get("fingerprint") == fp:
+                            g["issue_url"] = issue_url
+                            changed = True
+                    for g in gdoc.get("crossing") or []:
+                        if isinstance(g, dict) and g.get("fingerprint") == fp:
+                            g["issue_url"] = issue_url
+                    if changed:
+                        signals_mod._write_atomic(
+                            gp, json.dumps(gdoc, indent=2, ensure_ascii=False) + "\n", mode=0o600
+                        )
+            except (OSError, ValueError):
+                pass
+
+    return {
+        "fingerprint": fp,
+        "action": "comment" if existing_issue_url else "create",
+        "issue_url": issue_url,
+        "comment_url": returned_url if existing_issue_url else None,
+        "destination": dest,
+        "draft_path": str(dpath),
+        "draft_sha256": body_sha,
+        "sent_at": sent_at,
+    }

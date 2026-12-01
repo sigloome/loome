@@ -302,10 +302,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--findings", action="append", help="structured findings JSONL file (repeatable)")
     s.add_argument("--results", help="JSON map (or @file) of check results {CK-...: {outcome, ...}}")
 
-    fp = sub.add_parser("feedback", help="automatic feedback chain maintenance: reconcile")
+    fp = sub.add_parser("feedback", help="automatic feedback chain maintenance: reconcile, draft, send")
     fsub = fp.add_subparsers(dest="fcmd", required=True)
     s = fsub.add_parser("reconcile", help="collect signals, group, update telemetry intake, sync checks, list next_actions")
     s.add_argument("--retention-days", type=int, default=signals_mod.RETENTION_DAYS)
+    s = fsub.add_parser("draft", help="write a redacted Markdown issue/comment draft for a harness signal group")
+    s.add_argument("fingerprint", help="signal group fingerprint (bare or fp:<fingerprint>)")
+    s.add_argument("--title", help="override draft title (redacted)")
+    s.add_argument("--extension", help="installed user extension name (routes destination to its source git repo)")
+    s.add_argument("--field", action="append", metavar="KEY=VALUE",
+                   help="fill a skill-declared feedback field (repeatable; redacted)")
+    s = fsub.add_parser("send", help="file a confirmed feedback draft via gh/glab and record its issue link")
+    s.add_argument("fingerprint", help="signal group fingerprint (bare or fp:<fingerprint>)")
+    s.add_argument("--confirm", action="store_true",
+                   help="required: confirm the person reviewed the exact draft before sending (PV-5)")
+    s.add_argument("--draft", help="explicit draft Markdown path inside <state-root>/feedback/drafts/")
+    s.add_argument("--draft-sha256", help="SHA-256 of an edited draft confirmed by the person")
+    s.add_argument("--dry-run", action="store_true", help="show tracker command without executing it")
 
     for name in pure.COMMANDS:
         s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
@@ -510,9 +523,25 @@ def run(a):
         sr = cfg.state_root()
         if sr is None:
             raise feedback_mod.FeedbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
-        out = feedback_mod.reconcile(conf, db, sr, retention_days=a.retention_days)
-        warnings.extend(out.pop("warnings", []) or [])
-        return out, warnings
+        if a.fcmd == "reconcile":
+            out = feedback_mod.reconcile(conf, db, sr, retention_days=a.retention_days)
+            warnings.extend(out.pop("warnings", []) or [])
+            return out, warnings
+        if a.fcmd == "draft":
+            extra: dict[str, str] = {}
+            for pair in a.field or []:
+                if "=" not in pair:
+                    raise feedback_mod.FeedbackError(f"--field {pair!r} must be KEY=VALUE", "usage")
+                k, v = pair.split("=", 1)
+                extra[k] = v
+            return feedback_mod.draft_issue(
+                conf, sr, a.fingerprint,
+                title=a.title, extension=a.extension, extra_fields=extra,
+            ), warnings
+        return feedback_mod.send_issue(
+            conf, sr, a.fingerprint,
+            confirm=a.confirm, draft_path=a.draft, draft_sha256=a.draft_sha256, dry_run=a.dry_run,
+        ), warnings
     rules_path = Path(a.rules) if a.rules else conf.rules_path
     rules = intake.load_rules(rules_path) if rules_path else None
     q = intake.Intake(db, conf.project, rules)

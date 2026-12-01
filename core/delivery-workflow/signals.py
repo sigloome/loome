@@ -106,6 +106,42 @@ def redact(text: str | None, max_len: int = MAX_DETAIL) -> str:
     return s[:limit]
 
 
+_PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def find_sensitive_data(text: str) -> str | None:
+    """Return a short category name if `text` contains unredacted sensitive data, else None.
+
+    Non-truncating and whitespace-preserving (for scanning multi-line Markdown drafts before send).
+    Plain 40-char lowercase hex git commit SHAs are allowed; secrets/tokens/emails/phones/home paths are not.
+    """
+    if not text:
+        return None
+    homes = {str(Path.home()), str(Path.home().resolve())}
+    for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
+        if re.search(re.escape(home) + r"(?=[/'\"\s]|$)", text):
+            return "home path"
+    if _HOME_UNIX_RE.search(text):
+        return "home path"
+    if _PEM_RE.search(text):
+        return "private key"
+    if _AUTH_HEADER_RE.search(text):
+        return "authorization header"
+    if _SECRET_RE.search(text):
+        return "secret assignment"
+    if _KNOWN_TOKEN_RE.search(text):
+        return "token"
+    if _EMAIL_RE.search(text):
+        return "email address"
+    if _PHONE_RE.search(text):
+        return "phone number"
+    for m in _LONG_SECRET_RE.finditer(text):
+        if not _HEX_SHA_RE.match(m.group(0)):
+            return "long credential-like string"
+    return None
+
+
 def normalize_features(features: dict | None) -> dict[str, str]:
     """Keep only normalized, redacted non-text feature keys used for fingerprinting (PV-2)."""
     if not isinstance(features, dict):

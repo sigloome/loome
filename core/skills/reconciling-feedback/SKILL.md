@@ -31,7 +31,7 @@ Runs the agent half of the automatic feedback chain on top of the deterministic 
    - `record_fixed_in`: record the fixing commit or loome fingerprint (`delivery.py intake edit <ref> --fixed-in <ver> --by <you>`) on closed/merged telemetry items that lack `fixed_in`.
    - `review_unverified_merges`: report merged iterations missing a passing `checks verify` verdict and follow up on their telemetry intake item.
    - `add_decision_scopes`: propose `<repo>:<glob>` scopes for in-force decisions that lack them.
-   - `draft_harness_issues`: prepare redacted Markdown drafts (never raw transcript text); never send anything outside the machine without the user confirming the exact draft.
+   - `draft_harness_issues`: run `delivery.py feedback draft <fp>` (passing `--extension <name>` for user extension issues and `--field KEY=VALUE` for any skill-declared context fields) to write a redacted Markdown draft (never raw transcript text), show the exact draft to the person and ask; only after their explicit yes run `delivery.py feedback send <fp> --confirm`.
 4. End with one grouped report containing only decisions, approvals, and drafts to confirm, each with a recommendation.
 
 ## Rubrics

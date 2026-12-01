@@ -23,6 +23,7 @@
       ["adb", "devices"]
     ],
     "ask": [
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "feedback", "send"],
       ["git", "push"],
       ["git", "reset", "--hard"],
       ["git", "checkout", "--"], ["git", "checkout", "."], ["git", "checkout", "-f"],

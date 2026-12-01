@@ -1,0 +1,249 @@
+"""Tests for Step 8: `delivery.py feedback draft|send`, destination resolution, skill-declared fields, PV-5."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_testing import TestsTestCase, write_json  # noqa: E402
+
+
+class FeedbackReportTests(TestsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.state_root = self.tmp / "state-root"
+        self.state_root.mkdir()
+        self.env["LOOME_STATE_ROOT"] = str(self.state_root)
+        self.fake_bin = self.tmp / "fake-bin"
+        self.fake_bin.mkdir()
+        self.env["PATH"] = f"{self.fake_bin}:{self.env.get('PATH', '')}"
+
+    def set_pipeline(self, pipe: dict) -> None:
+        path = self.repo / ".loome" / "config" / "project.json"
+        conf = json.loads(path.read_text(encoding="utf-8"))
+        conf["delivery"]["pipeline"] = pipe
+        write_json(path, conf)
+
+    def _install_mock_cli(self, name: str, log_file: Path, url_out: str, *, stderr_out: str = "") -> None:
+        script = self.fake_bin / name
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"if {stderr_out!r}:\n"
+            f"    sys.stderr.write({stderr_out!r} + '\\n')\n"
+            f"print({url_out!r})\n",
+            encoding="utf-8",
+        )
+        script.chmod(stat.S_IRWXU)
+
+    def _seed_group(self, kind: str, detail: str, *, repo: str = "loome") -> str:
+        ev_file = self.tmp / f"ev-{kind}-{repo}.jsonl"
+        events = [
+            {"at": "2026-11-30T10:00:00Z", "host": "claude-code", "session": "s1",
+             "repo": repo, "kind": kind, "features": {"tool": "bash", "error_class": "perm"},
+             "subject_version": "abc1111", "detail": detail},
+            {"at": "2026-11-30T11:00:00Z", "host": "codex", "session": "s2",
+             "repo": repo, "kind": kind, "features": {"tool": "bash", "error_class": "perm"},
+             "subject_version": "def2222", "detail": detail},
+            {"at": "2026-11-30T12:00:00Z", "host": "codex", "session": "s3",
+             "repo": repo, "kind": kind, "features": {"tool": "bash", "error_class": "perm"},
+             "subject_version": "def2222", "detail": detail},
+        ]
+        ev_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+        self.ok("signals", "import", "--from", str(ev_file))
+        grouped = self.ok("signals", "group", "--write")
+        return next(
+            g["fingerprint"] for g in grouped["groups"]
+            if g["kind"] == kind and (not repo or repo in (g.get("repos") or []))
+        )
+
+    def test_draft_skill_fields_redaction_and_business_rejection(self):
+        # Register a user skill declaring feedback fields in ~/.loome/user/skills/ext-feedback/SKILL.md.
+        skill_dir = self.home / ".loome" / "user" / "skills" / "ext-feedback"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: ext-feedback\ndescription: test\nfeedback-fields:\n  - ext_env\n---\n\n"
+            "## Feedback fields\n\n"
+            "| Field | Description |\n| --- | --- |\n"
+            "| `project` | Project slug |\n"
+            "| `team_channel` | Channel name |\n",
+            encoding="utf-8",
+        )
+
+        # Fake loome source checkout using real local/install-source.json + dict install-ledger.json.
+        fake_src = self.tmp / "fake-loome-src"
+        fake_src.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=fake_src, env=self.env, check=True)
+        subprocess.run(["git", "remote", "add", "origin", "git@github.com:org/loome.git"],
+                       cwd=fake_src, env=self.env, check=True)
+        subprocess.run(["git", "remote", "set-url", "--add", "--push", "origin",
+                        "ssh://git@gitlab.example.com:2222/team/loome.git"],
+                       cwd=fake_src, env=self.env, check=True)
+        write_json(self.home / ".loome" / "local" / "install-source.json", {"path": str(fake_src)})
+        write_json(self.home / ".loome" / "install-ledger.json", {
+            "source": {"commit": "a1b2c3d4e5f60123456789abcdef0123456789ab", "dirty": False},
+        })
+
+        # External extension skill in ~/.loome/local/external/.../SKILL.md also contributes fields.
+        ext_skill = self.home / ".loome" / "local" / "external" / "ext-pkg" / "skills" / "ext-one"
+        ext_skill.mkdir(parents=True)
+        (ext_skill / "SKILL.md").write_text(
+            "---\nname: ext-one\ndescription: test\n---\n\n## Feedback fields\n\n- `ext_slot`: slot id\n",
+            encoding="utf-8",
+        )
+
+        fp_harness = self._seed_group("permission", "loome delivery.py prompted for token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        fp_biz = self._seed_group("test_failure", "checkout tax calc mismatch", repo="app")
+
+        # 1. report: off -> refused (PS-1).
+        self.set_pipeline({"preset": "minimal@1"})
+        self.fails("feedback", "draft", fp_harness, code=1, error="state")
+
+        # 2. standard@1 (report: suggest, destination: origin): business group refused; harness group drafted.
+        self.set_pipeline({"preset": "standard@1"})
+        self.fails("feedback", "draft", fp_biz, code=1, error="invalid")
+
+        draft = self.ok(
+            "feedback", "draft", fp_harness,
+            "--field", "ext_env=staging",
+            "--field", f"team_channel=contact alice@example.com at {self.home}/secret",
+        )
+        self.assertEqual(draft["draft_kind"], "issue")
+        self.assertEqual(draft["destination"]["provider"], "github")
+        self.assertEqual(draft["destination"]["repo"], "org/loome")
+        self.assertIn("https://gitlab.example.com/team/loome", draft["destination"]["alternatives"])
+        self.assertEqual(draft["skill_fields"]["ext_env"], "staging")
+        self.assertEqual(draft["skill_fields"]["project"], "demo")
+        self.assertEqual(draft["skill_fields"]["ext_slot"], "<fill before sending>")
+        # Secrets, emails, and home paths are redacted in the draft (PV-2), and install-ledger commit is used.
+        md = Path(draft["draft_path"]).read_text(encoding="utf-8")
+        self.assertIn("a1b2c3d4e5f6", md)
+        self.assertNotIn("ghp_ABCDEF", md)
+        self.assertNotIn("alice@example.com", md)
+        self.assertNotIn(str(self.home), md)
+        self.assertEqual(Path(draft["draft_path"]).stat().st_mode & 0o777, 0o600)
+        # Sending a draft with an unfilled placeholder is refused.
+        self.fails("feedback", "send", fp_harness, "--confirm", code=1, error="invalid")
+
+    def test_send_requires_confirm_files_github_and_comments_on_recurrence(self):
+        self.set_pipeline({
+            "preset": "standard@1",
+            "stages": {"report": {"mode": "suggest", "destination": "github:org/loome"}},
+        })
+        fp = self._seed_group("permission", "loome hook prompt on delivery.py")
+        # Never-drafted fingerprint cannot be sent.
+        self.fails("feedback", "send", fp, "--confirm", code=1, error="not_found")
+
+        draft = self.ok("feedback", "draft", fp)
+
+        # PV-5: sending without --confirm is ALWAYS refused.
+        self.fails("feedback", "send", fp, code=1, error="confirmation_required")
+
+        # --draft outside drafts/ is refused.
+        outside = self.tmp / "outside.md"
+        outside.write_text("# forged\n", encoding="utf-8")
+        self.fails("feedback", "send", fp, "--confirm", "--draft", str(outside), code=1, error="invalid")
+
+        # Hand-editing draft without passing updated --draft-sha256 is refused (TOCTOU guard).
+        dpath = Path(draft["draft_path"])
+        orig_md = dpath.read_text(encoding="utf-8")
+        long_sha_note = "\n" + ("word " * 55) + "commit 0123456789abcdef0123456789abcdef01234567\n"
+        edited_md = orig_md + long_sha_note
+        dpath.write_text(edited_md, encoding="utf-8")
+        self.fails("feedback", "send", fp, "--confirm", code=1, error="invalid")
+
+        # Defense-in-depth PV-2: hand-editing an unredacted email into draft blocks send even with matching sha256.
+        leak_md = orig_md + "\nleak: bob@example.com\n"
+        dpath.write_text(leak_md, encoding="utf-8")
+        leak_sha = hashlib.sha256(leak_md.encode("utf-8")).hexdigest()
+        self.fails("feedback", "send", fp, "--confirm", "--draft-sha256", leak_sha, code=1, error="invalid")
+
+        # Valid >200-char line + 40-char git SHA succeeds when reviewed --draft-sha256 is supplied;
+        # stderr upgrade URL does not hijack the stdout issue URL.
+        dpath.write_text(edited_md, encoding="utf-8")
+        edited_sha = hashlib.sha256(edited_md.encode("utf-8")).hexdigest()
+        gh_log = self.tmp / "gh.log"
+        self._install_mock_cli(
+            "gh", gh_log, "https://github.com/org/loome/issues/42",
+            stderr_out="A new release of gh is available: https://github.com/cli/cli/releases/tag/v9.9.9",
+        )
+        sent = self.ok("feedback", "send", fp, "--confirm", "--draft-sha256", edited_sha)
+        self.assertEqual(sent["action"], "create")
+        self.assertEqual(sent["issue_url"], "https://github.com/org/loome/issues/42")
+        logged = [json.loads(ln) for ln in gh_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(logged[0][:3], ["issue", "create", "--repo=org/loome"])
+
+        # Re-sending the already-sent draft SHA is refused.
+        self.fails("feedback", "send", fp, "--confirm", "--draft-sha256", edited_sha, code=1, error="state")
+
+        groups_doc = json.loads((self.state_root / "feedback" / "groups.json").read_text(encoding="utf-8"))
+        matched_g = next(g for g in groups_doc["groups"] if g["fingerprint"] == fp)
+        self.assertEqual(matched_g["issue_url"], "https://github.com/org/loome/issues/42")
+
+        # Next occurrence -> draft becomes a comment draft, send calls `gh issue comment`.
+        draft2 = self.ok("feedback", "draft", fp)
+        self.assertEqual(draft2["draft_kind"], "comment")
+        self.assertEqual(draft2["issue_url"], "https://github.com/org/loome/issues/42")
+        sent2 = self.ok("feedback", "send", fp, "--confirm")
+        self.assertEqual(sent2["action"], "comment")
+        logged = [json.loads(ln) for ln in gh_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(logged[1][:2], ["issue", "comment"])
+        self.assertEqual(logged[1][-2:], ["--", "https://github.com/org/loome/issues/42"])
+
+    def test_extension_gitlab_destination_and_local_destination(self):
+        # User extension in ~/.loome/user/extensions.json routed to its GitLab source.
+        write_json(self.home / ".loome" / "user" / "extensions.json", {
+            "extensions": {
+                "my-ext": {"source": {"git": "https://user:secret@gitlab.example.com/group/my-ext.git"}}
+            }
+        })
+        self.set_pipeline({"preset": "standard@1"})
+        fp = self._seed_group("tool_error", "my-ext skill failed", repo="my-ext")
+
+        draft = self.ok("feedback", "draft", fp, "--extension", "my-ext")
+        self.assertEqual(draft["destination"]["mode"], "extension")
+        self.assertEqual(draft["destination"]["provider"], "gitlab")
+        self.assertEqual(draft["destination"]["repo"], "gitlab.example.com/group/my-ext")
+        self.assertNotIn("secret", draft["destination"]["url"])
+
+        glab_log = self.tmp / "glab.log"
+        self._install_mock_cli("glab", glab_log, "https://gitlab.example.com/group/my-ext/-/issues/7")
+        sent = self.ok("feedback", "send", fp, "--confirm")
+        self.assertEqual(sent["issue_url"], "https://gitlab.example.com/group/my-ext/-/issues/7")
+        logged = [json.loads(ln) for ln in glab_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(logged[0][:3], ["issue", "create", "--repo=gitlab.example.com/group/my-ext"])
+
+        # Follow-up comment on GitLab issue calls `glab issue note --repo=... -- 7`.
+        self.ok("feedback", "draft", fp, "--extension", "my-ext")
+        self.ok("feedback", "send", fp, "--confirm")
+        logged = [json.loads(ln) for ln in glab_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(logged[1][:3], ["issue", "note", "--repo=gitlab.example.com/group/my-ext"])
+        self.assertEqual(logged[1][-2:], ["--", "7"])
+
+        # Switching destination to `local` AFTER drafting blocks send and suppresses report_candidates in reconcile.
+        fp2 = self._seed_group("nudge", "loome continue nudge")
+        self.set_pipeline({
+            "preset": "standard@1",
+            "stages": {"report": {"mode": "suggest", "destination": "github:org/loome"}},
+        })
+        self.ok("feedback", "draft", fp2)
+        self.set_pipeline({
+            "preset": "standard@1",
+            "stages": {"report": {"mode": "suggest", "destination": "local"}},
+        })
+        self.fails("feedback", "send", fp2, "--confirm", code=1, error="state")
+        rec = self.ok("feedback", "reconcile")
+        self.assertEqual(rec["report_candidates"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
