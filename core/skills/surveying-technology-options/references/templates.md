@@ -66,7 +66,7 @@ One-sentence recommendation, stating whether it is a "recommendation" or "decide
 Each detail file opens with its scope and update date, and the body is appended by date; new conclusions also update the summary.
 
 - `context.md`: scenarios in three groups, "existing", "expected (confirmed)", "to confirm"; each environment limit gives its source; hard conditions and desired items each get a table, with the date written.
-- `competitors.md`: one comparison table (the same questions asked of every competitor), followed by "how evidence was obtained" and "not covered".
-- `candidates.md`: one list table (version, date checked, licence, latest release, status: finalist / eliminated with reason), followed by the key points of each finalist.
+- `competitors.md`: a health/adoption metrics table for referenced projects (repo URL, stars, forks, open issues, licence, latest push/release, archived or commercial/closed-source status, with check date), followed by one comparison table (the same questions asked of every competitor), "how evidence was obtained", and "not covered".
+- `candidates.md`: one list table (repo URL / product, version, date checked, stars/forks/open issues or closed-source status, licence, latest release/push, maintenance/archived state, status: finalist / eliminated with reason), followed by the key points of each finalist.
 - `existing-components.md`: one table (existing component, location, and for each candidate whether it is reuse / adapt / replace / unrelated), followed by notes on what can and cannot be reused.
 - `benchmark.md`: per "How to write results" in [benchmarking.md](benchmarking.md).
