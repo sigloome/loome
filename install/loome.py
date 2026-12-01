@@ -349,7 +349,8 @@ def main(argv: list[str] | None = None) -> int:
     _merge_args(p)
     p.add_argument("--answers", type=Path, metavar="FILE",
                    help="JSON file holding init choices (drop, keep, person_skill, rules, "
-                        "clone_repos, scan, register_repos, strategy); CLI flags override it")
+                        "clone_repos, scan, register_repos, strategy, reconcile_trigger); "
+                        "CLI flags override it")
     p.add_argument("--scan", action="append", default=[], metavar="DIR",
                    help="scan DIR for git repos to detect, register, sync and prepare (repeatable)")
     p.add_argument("--register-repo", action="append", default=[], metavar="NAME|PATH",
@@ -372,6 +373,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="also leave out this path of the workspace (repeatable)")
     p.add_argument("--keep", action="append", default=[], metavar="PATH",
                    help="copy this path even where a drop rule covers it (repeatable)")
+    p.add_argument("--reconcile-trigger", choices=init.RECONCILE_TRIGGERS, default=None,
+                   help="feedback reconcile trigger when pipeline stages are active "
+                        "(default: agent-cron; print-only, never installs OS schedules)")
     p.add_argument("--dry-run", action="store_true", help="show the plan; write nothing")
     p = sub.add_parser("repos", help="map a project's registered business repos so sessions there "
                                      "get the project's rules and config (user install)")
@@ -432,7 +436,8 @@ def main(argv: list[str] | None = None) -> int:
                             skip_conflicts=args.skip_conflicts,
                             merge=_m.Merge(args.strategy, args.replace),
                             answers_file=args.answers, scan=args.scan,
-                            register_repos=args.register_repo, yes=args.yes)
+                            register_repos=args.register_repo, yes=args.yes,
+                            reconcile_trigger=args.reconcile_trigger)
         if args.command == "repos":
             root = user_scope().root
             if not user_scope().ledger.is_file():

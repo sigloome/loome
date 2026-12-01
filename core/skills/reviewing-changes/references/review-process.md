@@ -32,7 +32,8 @@ By default, review only **what the current branch adds relative to the target br
    - Scope: repository path, the command to get the diff, the list of changed files with line statistics;
    - Summary of the requirement and acceptance criteria, the scope declaration (if any), and the original paths;
    - `ui_basis` (required): the design basis for each page the change touches: the design node registered in the iteration entry (including an Agent first draft), the UI chapter node of the tech design, and the path of the improvement proposal table; for changes with no UI, write "none" and the reason. A context pack lacking `ui_basis` cannot start review;
-   - The `AGENTS.md` and specialized standards paths applicable to the repositories the change touches, and, for cross-repository calls, the other repository and branch.
+   - The `AGENTS.md` and specialized standards paths applicable to the repositories the change touches, and, for cross-repository calls, the other repository and branch;
+   - Derived checks and scoped decisions (when `delivery.py pipeline status` shows `review_selection != off`): run `delivery.py checks select --repo <repo> --diff <base>` (or read the external review tool's output when `provider: "external"`, PS-5) and include the selected active checks, their reasons, and scoped decisions. When `review_selection` is `off`, skip silently and say nothing about it (PS-1).
 
    The context pack is a starting point for investigation, not a boundary: review Agents must still open the source themselves to confirm.
 2. **Select review documents**: decide, document by document using the table below, whether each is enabled, recording "enabled / not enabled" and the reason; when unsure, enable.
@@ -44,7 +45,16 @@ By default, review only **what the current branch adds relative to the target br
 
    Do not give it other candidate issues, other review documents or the main Agent's conversation. The verification Agent confirms that the issue really exists, the clause really applies, it lies within this change, and the fix suggestion is feasible; issues that cannot be confirmed are deleted, or marked pending verification with the missing evidence stated.
 5. **Summarize**: the main Agent de-duplicates, merges issues at the same location, unifies levels, and outputs per the conclusion format in [General standards](standards.md#review-conclusion); code issues, delivery to-dos and out-of-scope findings are listed separately. Beside the Markdown conclusion, write the structured findings JSONL file (`<review>.findings.jsonl` or `findings.jsonl`, rubric RF-1 to RF-4 in [General standards](standards.md#structured-findings-jsonl)) with one line per confirmed finding (`id`, `location`, `level`, `fixed_here`, `reusable`).
-6. **Re-check**: after fixes, the Agent corresponding to the review document that raised the issue re-checks the relevant items and updates `fixed_here` (and `reason` / `waived_by` for unfixed findings with a stated rationale or waiver decision) in the structured findings file.
+6. **Re-check**: after fixes, the Agent corresponding to the review document that raised the issue re-checks the relevant items and updates `fixed_here` (and `reason` / `waived_by` for unfixed findings with a stated rationale or waiver decision) in the structured findings file. When `review_selection != off`, run `delivery.py checks record --from <findings.jsonl>` (plus `--check <ref> --outcome passed` for selected checks with no findings, and `--evidence <gate-evidence.json>` when applicable) to update check `hit`/`acted`/`ignored` counts and persist results for pre-merge verification.
+
+### Derived check selection and recording (RS-1 .. RS-4)
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| RS-1 | When `review_selection` is `off`, no selection or recording runs and nothing about derived checks appears in review output (PS-1) | R | Must-fix |
+| RS-2 | When `review_selection != off` and `provider != external`, `delivery.py checks select --repo <repo> --diff <base>` ran and its selected active checks and scoped decisions are included in the context pack | R | Must-fix |
+| RS-3 | When `review_selection` has `provider: "external"`, the external output is read/imported via `delivery.py checks record --from <jsonl>` without re-running loome selection (PS-5) | R | Must-fix |
+| RS-4 | After confirmation and re-check (when `review_selection != off`), `delivery.py checks record --from <findings.jsonl>` (plus `--check <ref> --outcome passed` for selected checks with zero findings, and `--evidence <gate-evidence.json>` when applicable) updated behavioral counts (`hit`/`acted`/`ignored`) and recorded verdicts for selected checks | R | Must-fix |
 
 ### Pass conditions
 

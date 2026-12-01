@@ -2,6 +2,22 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (automatic feedback chain: default agent cronjob trigger and rollout)
+
+Labels: type=product, scope=loome
+
+Follows [docs/design/automatic-feedback-chain.md](../design/automatic-feedback-chain.md) (§6, §12 Step 10) and updates the reconcile trigger default from "2026-11-30 (automatic feedback chain: the user's answers)" below.
+
+- **Sequence:** finish Steps 7–10 first (checks in review/merge, `feedback draft`/`send`, Antigravity telemetry, rollout & scheduling), then design the Phase 2 closed-loop artifact-drafting flow (auto-PR drafts for skills/rules/bench from recurring feedback).
+- **Rollout:** enable `standard@1` in both `loome` (`dev/loome-project.json`) and `loome-workspace` (`.loome/config/project.json`), plus `delivery.pipeline.sessions: true` in the owner's personal `local.json`.
+- **Default reconcile trigger:** use an **agent cronjob** (host scheduled task / scheduled agent session) by default, configured with a prompt (no OS `launchd`/`cron` required by default). Users can choose or change the trigger during `loome init` or later via `reconciling-feedback`; for the owner, configure it to run daily in Claude.
+
+### 用户原话
+
+> A1: (Recommended) Finish Steps 7–10 first (checks in review/merge, feedback draft/send, Antigravity telemetry, enable & schedule), then design the auto-PR/skill/bench loop as Phase 2
+> A2: (Recommended) Enable standard@1 in both loome and loome-workspace, plus sessions: true in my personal local.json
+> A3: use cronjob in agents by default, and this can be set in when user init it or want to change it, with a prompt is sufficient, and for me, do it in claude daily
+
 ## 2026-11-30 (unified intake: absorb to-dos, direct chore completion, lineage and dependencies)
 
 Labels: type=process, scope=loome

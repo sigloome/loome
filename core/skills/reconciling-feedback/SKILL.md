@@ -60,9 +60,22 @@ Runs the agent half of the automatic feedback chain on top of the deterministic 
 
 ## Trigger setup (print only — never install automatically)
 
-When a project first enables a stage that uses reconcile, ask the user which trigger they prefer and print the exact commands below. Never install a launchd plist, crontab entry, or host schedule yourself without explicit confirmation.
+### RT — reconcile trigger setup rubric
 
-1. **macOS `launchd` (deterministic daily reconcile at 09:00):**
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| RT-1 | Trigger setup is offered only when at least one pipeline stage is enabled (never when all stages are `off`, PS-1) or when the user asks to configure or change the trigger | Trigger setup | Must-fix |
+| RT-2 | Agent cronjob (host scheduled task with the single prompt) is recommended as the default; OS `launchd`, `cron`, and on-demand are offered as optional alternatives | Trigger setup | Suggestion |
+| RT-3 | Commands and prompts are printed for confirmation only; no `launchd` plist, crontab entry, or host schedule is installed automatically without explicit confirmation | Trigger setup | Must-fix |
+
+Users can set or change their trigger during `loome init` (`--reconcile-trigger agent-cron|launchd|cron|manual`) or at any time through this skill.
+
+1. **Agent cronjob / host scheduled task (Default, recommended):**
+   A single prompt is sufficient — no OS `launchd` or `cron` entry is required. Schedule a recurring task in any host that supports scheduled tasks, routines, or automations (for example, a host's `/schedule` command or recurring automation UI) with the prompt:
+   ```text
+   Run the reconciling-feedback skill for <project>.
+   ```
+2. **macOS `launchd` (optional — deterministic daily reconcile at 09:00):**
    Save `~/Library/LaunchAgents/com.loome.reconcile.plist` and load with `launchctl load -w ~/Library/LaunchAgents/com.loome.reconcile.plist`:
    ```xml
    <?xml version="1.0" encoding="UTF-8"?>
@@ -78,11 +91,9 @@ When a project first enables a stage that uses reconcile, ask the user which tri
      <key>StartCalendarInterval</key><dict><key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer></dict>
    </dict></plist>
    ```
-2. **`cron` (`crontab -e`, deterministic daily reconcile at 09:00):**
+3. **`cron` (optional — `crontab -e`, deterministic daily reconcile at 09:00):**
    ```cron
    0 9 * * * /usr/bin/python3 -B "$HOME/.loome/core/delivery-workflow/delivery.py" --config /path/to/project/.loome/config/project.json feedback reconcile >/dev/null 2>&1
    ```
-3. **Host scheduled task / routine (agent half):**
-   Schedule a recurring task in your host with the prompt: `Run the reconciling-feedback skill for <project>.`
-4. **On demand:**
+4. **On demand (optional):**
    Ask the agent `"run reconciling-feedback"` whenever convenient; reconcile is idempotent, so running it late loses nothing.

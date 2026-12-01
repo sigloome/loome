@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-12-01 [product|loome] [automatic feedback chain: default agent cronjob trigger and rollout](decisions/delivery-workflow.md#2026-12-01-automatic-feedback-chain-default-agent-cronjob-trigger-and-rollout)
 - 2026-12-01 [process|loome] [personal main branch: sync and push automatically via `delivery.py personal-main`](decisions/codex-and-hosts.md#2026-12-01-personal-main-branch-sync-and-push-automatically-via-deliverypy-personal-main)
 - 2026-12-01 [technical|loome] [repo-scope store stays in gitignored local directory](decisions/data-store.md#2026-12-01-repo-scope-store-stays-in-gitignored-local-directory)
 - 2026-12-01 [process|loome] [benchmark hardening before confirmatory run: improvements 1 to 4](decisions/benchmark-and-eval.md#2026-12-01-benchmark-hardening-before-confirmatory-run-improvements-1-to-4)
