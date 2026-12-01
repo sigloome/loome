@@ -2,6 +2,22 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (harness forbids enumerating natural-language copy)
+
+Labels: type=technical, scope=loome
+
+Raised after the DingTalk bot rejected the owner's short consent `"记一条"` because `bot_intake.py` enumerated consent phrases in `CONSENT_ACT` (missing `"记一条"`) and required a 6-character minimum quote for owners.
+
+- **No enumerating natural-language copy in harness code (both `loome` and `bot`).** Harness code must not use hardcoded phrase lists, keyword sets, or natural-language regex enumerations to classify or gate free-text copy or intent (user messages, agent replies, or prose docs). Natural-language phrasing is open-ended; enumerations inevitably miss valid wording and cause brittle false rejections.
+- 〔Agent's reading of the boundary: let the LLM judge natural-language intent under rubric prompts, while harness code enforces only **structural and protocol invariants** — caller identity and role permissions, explicit protocol syntax (slash commands such as `/help`, `/projects`, `/dev`, CLI flags, structured IDs), secret/format validation, and verbatim containment checks (for example, verifying that a quoted consent slice actually appears in the current user message rather than chat history).〕
+- 〔Agent's note on existing copy-enumeration regexes in `loome`: `core/hooks/signal_hook.py` and host transcript collectors (`NUDGE_RE`/`CORRECTION_RE`), `core/decisions/review.py` (`DEFERRAL_RE`/`GENERIC_REPLIES`), and `core/skills/auditing-permission-prompts/scripts/audit.py` (`NUDGE`/`ASKS`/`USER_ACT`) must not be extended with more words and need separate follow-up cleanup.〕
+
+### 用户原话
+
+Replying to the quoted note mentioning `CONSENT_ACT 正则本身也漏了「记一条」…`:
+
+> 记一下 harness 禁止在文案相关的部分中使用枚举，包括 loome 以及 bot，其他的问题也修复并复测
+
 ## 2026-11-30 (switch to loome now, and build the rest with it)
 
 Labels: type=process, scope=loome
