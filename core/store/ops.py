@@ -6,14 +6,15 @@ caller to hold an open transaction on `db` (backend.tx()).
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
 import uuid
 
-from model import (KINDS, PRIVATE_KINDS, STAGE_ORDER, UNSTAGED, UNTYPED, ModelError, alias_of,
-                   canonical, is_private, kind_of, make_version, new_id, now, user_number, uuid7,
-                   validate, validate_rel)
+from model import (KINDS, PRIVATE_KINDS, PROMOTED_INTAKE_STATES, STAGE_ORDER, UNSTAGED, UNTYPED,
+                   ModelError, alias_of, canonical, deterministic_id, is_private, kind_of,
+                   make_version, new_id, now, user_number, uuid7, validate, validate_id, validate_rel)
 
 EXPORT_SCHEMA = 1
 
@@ -72,20 +73,32 @@ def _idempotent(db, op_id, payload, fn):
     return result
 
 
-def add(db, kind: str, data: dict, op_id: str | None = None, ident: str | None = None) -> dict:
+def add(db, kind: str, data: dict, op_id: str | None = None, ident: str | None = None,
+        key: str | None = None) -> dict:
     def run():
         clean = validate(kind, data)
         _check_parent(db, clean)
         nonlocal ident
+        if key is not None and ident is not None:
+            raise ModelError("invalid", "pass at most one of ident or key")
+        if key is not None:
+            ident = deterministic_id(kind, key)
         if ident is None:
             ident = new_id(kind)
-        elif db.get_record(ident):
-            raise ModelError("conflict", f"{ident} already exists")
+        else:
+            validate_id(kind, ident)
+            if db.get_record(ident):
+                raise ModelError("conflict", f"{ident} already exists")
         v = make_version(ident, kind, [], [], clean, db.device_id())
         db.put_version(v)
         db.set_head(ident, kind, alias_of(ident), v["hash"])
         return {"created": True, "record": view(db, db.get_record(ident))}
-    return _idempotent(db, op_id, {"op": "add", "kind": kind, "data": data}, run)
+    payload = {"op": "add", "kind": kind, "data": data}
+    if key is not None:
+        payload["key"] = key
+    if ident is not None:
+        payload["ident"] = ident
+    return _idempotent(db, op_id, payload, run)
 
 
 def update(db, ref: str, changes: dict, expect_rev: int | None, replace: bool = False,
@@ -431,7 +444,7 @@ def merge(dst, src, include_private: bool = False) -> dict:
     Records: fast-forward when one side is behind; both changed -> keep ours and
     record a conflict. Links: union of events, so links never conflict.
     """
-    report = {"added": [], "fast_forwarded": [], "unchanged": 0, "conflicts": [],
+    report = {"added": [], "fast_forwarded": [], "auto_merged": [], "unchanged": 0, "conflicts": [],
               "skipped_private": 0, "versions": 0, "link_events": 0}
     at = now()
     for rec in src.records():
@@ -463,6 +476,10 @@ def merge(dst, src, include_private: bool = False) -> dict:
             if outcome == "fast_forward":
                 report["fast_forwarded"].append(rec["id"])
                 mine = dst.get_record(rec["id"])
+            elif outcome == "auto_merged":
+                report["fast_forwarded"].append(rec["id"])
+                report["auto_merged"].append(rec["id"])
+                mine = dst.get_record(rec["id"])
             elif outcome == "conflict":
                 report["conflicts"].append(rec["id"])
             else:
@@ -472,9 +489,76 @@ def merge(dst, src, include_private: bool = False) -> dict:
             continue
         report["link_events"] += int(dst.put_link_event(e))
     report["fast_forwarded"] = sorted(set(report["fast_forwarded"]))
+    report["auto_merged"] = sorted(set(report["auto_merged"]))
     report["conflicts"] = sorted(set(report["conflicts"]))
     report["open_conflicts"] = len({c["id"] for c in dst.conflicts()})
     return report
+
+
+_INTAKE_ADDITIVE_KEYS = frozenset(("seen", "seen_versions", "updated_at"))
+
+
+def _ts_sort_key(ts: str) -> tuple[int, float, str]:
+    """Chronological sort key for ISO-8601 timestamps across mixed offsets."""
+    try:
+        parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return (1, parsed.timestamp(), ts)
+    except ValueError:
+        return (0, 0.0, ts)
+
+
+def _try_auto_merge_intake(dst, mine: dict, theirs: str) -> str | None:
+    """Auto-merge divergent intake heads when they differ only in additive seen metadata.
+
+    Sorting the union of `seen` and `seen_versions` and picking the chronologically latest
+    `updated_at` makes the merged data commutative and deterministic across machines.
+    """
+    if mine["kind"] != "intake" or dst.conflicts(mine["id"]):
+        return None
+    ours_v = dst.get_version(mine["head"])
+    theirs_v = dst.get_version(theirs)
+    if not ours_v or not theirs_v:
+        return None
+    ours_d, theirs_d = ours_v["data"], theirs_v["data"]
+    ours_base = {k: v for k, v in ours_d.items() if k not in _INTAKE_ADDITIVE_KEYS}
+    theirs_base = {k: v for k, v in theirs_d.items() if k not in _INTAKE_ADDITIVE_KEYS}
+    if ours_base != theirs_base:
+        return None
+    for side in (ours_d, theirs_d):
+        for field in ("seen", "seen_versions"):
+            val = side.get(field)
+            if val is not None and not isinstance(val, list):
+                return None
+    merged = dict(ours_base)
+    seen_map: dict[str, dict] = {}
+    for entry in (ours_d.get("seen") or []) + (theirs_d.get("seen") or []):
+        if isinstance(entry, dict):
+            seen_map[canonical(entry)] = entry
+    if seen_map:
+        merged["seen"] = [
+            seen_map[k]
+            for k in sorted(seen_map, key=lambda key: (_ts_sort_key(str(seen_map[key].get("at") or "")), key))
+        ]
+    seen_versions = sorted({
+        v for v in (ours_d.get("seen_versions") or []) + (theirs_d.get("seen_versions") or [])
+        if isinstance(v, str) and v
+    })
+    if seen_versions:
+        merged["seen_versions"] = seen_versions
+    timestamps = [t for t in (ours_d.get("updated_at"), theirs_d.get("updated_at")) if isinstance(t, str) and t]
+    if timestamps:
+        merged["updated_at"] = max(timestamps, key=_ts_sort_key)
+    v = make_version(
+        mine["id"], "intake",
+        [ours_v["hash"], theirs_v["hash"]],
+        [ours_v["rev"], theirs_v["rev"]],
+        merged, dst.device_id(),
+    )
+    dst.put_version(v)
+    dst.set_head(mine["id"], "intake", mine["alias"], v["hash"])
+    return "auto_merged"
 
 
 def _merge_head(dst, mine: dict, theirs: str, at: str) -> str:
@@ -491,6 +575,9 @@ def _merge_head(dst, mine: dict, theirs: str, at: str) -> str:
             for c in remaining:
                 dst.add_conflict(mine["id"], c["theirs"], c["detected_at"])
         return "fast_forward"
+    auto = _try_auto_merge_intake(dst, mine, theirs)
+    if auto is not None:
+        return auto
     open_ = dst.conflicts(mine["id"])
     theirs_line = _ancestors(dst, theirs)
     if any(theirs in _ancestors(dst, c["theirs"]) for c in open_):
@@ -581,12 +668,29 @@ def part_of(db, rec: dict) -> str:
     return "project"
 
 
-def selector(db, part: str | None, project: str | None = None):
+def is_local_only_telemetry(db, rec: dict) -> bool:
+    """Raw high-frequency telemetry intake stays local unless it was ever promoted or regressed."""
+    if rec["kind"] != "intake":
+        return False
+    d = head_data(db, rec)
+    if d.get("source") != "telemetry":
+        return False
+    for v in db.versions(rec["id"]):
+        vd = v.get("data") or {}
+        st = vd.get("status") or vd.get("state") or "new"
+        if st in PROMOTED_INTAKE_STATES or vd.get("regressed_from"):
+            return False
+    return True
+
+
+def selector(db, part: str | None, project: str | None = None, include_telemetry: bool = False):
     """A record filter for export: None (everything), "user", or "project" with its slug."""
     if part is None:
         return None
     if part == "user":
-        return lambda rec: part_of(db, rec) == "user"
+        return lambda rec: part_of(db, rec) == "user" and (
+            include_telemetry or not is_local_only_telemetry(db, rec)
+        )
     return lambda rec: part_of(db, rec) == "project" and project in projects_of(head_data(db, rec))
 
 

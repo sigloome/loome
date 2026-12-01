@@ -52,9 +52,9 @@ new ──┬─ accept ─────> accepted ──┬─ start ───�
 | `result` | recorded by `complete` when a small chore finishes directly as `done` |
 | `work_items` | the iterations it led to |
 
-Times are stored as ISO 8601 in the machine's local time zone so they sort. A date alone means local midnight, or 23:59:59 for `due`.
+Times are stored as ISO 8601: timezone-aware inputs normalize to UTC so machines in different time zones converge to identical hashes, while naive dates use the machine's local time zone (midnight, or 23:59:59 for `due`). Sorting and overdue checks compare parsed epochs.
 
-Items are private records: they stay on this machine, and export and merge leave them out. They hold chat text and personal data; never copy them into committed files.
+Items are private records: they stay on this machine and sync across the user's machines (primary, bot host, secondary/cloud) through `records.loome.jsonl` in the private env repo (`loome sync --records-only`), never into project repos. Intake IDs are deterministic UUIDv5 values derived from `(project, source, ref)` with initial timestamps aligned to `--received-at` when provided, so offline collection on two machines converges cleanly. Raw unpromoted `telemetry` items stay machine-local unless promoted (`accepted`/`linked`/`done`). Reads auto-pull when stale (`sync.pull_ttl_seconds`, default 60s), writes auto-push (immediately in `bot`, debounced in `local`/`cloud`), `seen` metadata auto-merges without conflicts, and `intake start` runs a live `pull -> start -> push` optimistic claim (returning exit 3 with `code: "claimed"` and `next_item` if another machine wins). Pass `intake --no-sync` (or set `sync.intake_auto: false`) to disable automatic sync. They hold chat text and personal data; never copy them into committed project files.
 
 ## Relationships
 

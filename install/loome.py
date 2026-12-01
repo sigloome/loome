@@ -394,6 +394,11 @@ def main(argv: list[str] | None = None) -> int:
     # init's own run: a conflict init has already reported stays open (kept as the repo's).
     p.add_argument("--keep-conflicts", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-push", action="store_true", help="commit locally; pull and push nothing")
+    p.add_argument("--records-only", action="store_true",
+                   help="sync only records.loome.jsonl in the env repo (safe for bot and dirty config trees)")
+    p.add_argument("--pull-only", action="store_true",
+                   help="with --records-only: pull and merge remote records without committing or pushing")
+    p.add_argument("--debounce", type=float, default=None, help=argparse.SUPPRESS)
     p.add_argument("--yes", action="store_true", help="no questions: conflicts are merged (--strategy merge)")
     _merge_args(p)
     p = sub.add_parser("secret", help="set a secret's value without showing it, or check which "
@@ -488,6 +493,25 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "secret":
             return _secret(args, out)
         if args.command == "sync":
+            import math  # noqa: PLC0415
+            if args.pull_only and not args.records_only:
+                raise LoomeError("--pull-only requires --records-only")
+            if args.debounce is not None and not args.records_only:
+                raise LoomeError("--debounce requires --records-only")
+            if args.pull_only and args.debounce is not None:
+                raise LoomeError("--pull-only cannot be combined with --debounce")
+            if args.debounce is not None and (not math.isfinite(args.debounce) or args.debounce < 0):
+                raise LoomeError("--debounce must be a finite non-negative number")
+            if args.records_only:
+                if args.debounce is not None:
+                    res = sync.debounced_records_sync(
+                        user_scope(), args.debounce, no_push=args.no_push, out=out
+                    )
+                else:
+                    res = sync.records_sync(
+                        user_scope(), pull_only=args.pull_only, no_push=args.no_push, out=out
+                    )
+                return res["exit_code"]
             if args.yes and not args.strategy:
                 args.strategy = "merge"
             provisional = bool((args.hook or args.keep_conflicts) and not args.strategy

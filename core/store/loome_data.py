@@ -220,6 +220,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--stage", choices=model.STAGES, help="lifecycle stage (prototype, dev, online)")
     a.add_argument("--data", help="JSON object, '-' for stdin, or @file")
     a.add_argument("--set", action="append", metavar="KEY=VALUE")
+    id_grp = a.add_mutually_exclusive_group()
+    id_grp.add_argument("--id", dest="ident", help="explicit record ID (<prefix>-<uuid>)")
+    id_grp.add_argument("--key", help="deterministic key for a UUIDv5 ID (converges across machines)")
     a.add_argument("--op-id", help="idempotency key")
     a.add_argument("--dry-run", action="store_true")
 
@@ -316,6 +319,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="only this project's records (what its project repo keeps)")
     e.add_argument("--stable", action="store_true",
                    help="no device or time in the meta line: the same records give the same bytes")
+    e.add_argument("--include-telemetry", action="store_true",
+                   help="with --user: also include raw unpromoted telemetry intake items")
     return p
 
 
@@ -445,7 +450,8 @@ def run(args, adapter) -> tuple[object, list[str], int]:
     dry = getattr(args, "dry_run", False)
     with db.tx(dry_run=dry or readonly):
         if args.cmd == "add":
-            out = ops.add(db, args.kind, fields_from(args), args.op_id)
+            out = ops.add(db, args.kind, fields_from(args), args.op_id,
+                          ident=args.ident, key=args.key)
         elif args.cmd == "update":
             out = ops.update(db, args.ref, fields_from(args), args.expect_rev, args.replace, args.op_id)
         elif args.cmd == "get":
@@ -479,7 +485,9 @@ def run(args, adapter) -> tuple[object, list[str], int]:
             part = "user" if args.user else "project" if args.project else None
             lines = [json.dumps(x, ensure_ascii=False, sort_keys=True)
                      for x in ops.export_lines(db, args.include_private or args.user,
-                                               ops.selector(db, part, args.project), args.stable)]
+                                               ops.selector(db, part, args.project,
+                                                            include_telemetry=args.include_telemetry),
+                                               args.stable)]
             if args.out:
                 body = "\n".join(lines) + "\n"
                 target = Path(args.out)

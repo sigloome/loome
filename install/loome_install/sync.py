@@ -31,17 +31,24 @@ clone-local; a repo whose hooks belong to a hook manager gets a NOTE with the li
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import io
 import json
 import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 
 from . import extensions, migrate, retention
 from .common import CONFIG_NAME, LEDGER_NAME, LOCAL_NAME, LOOME_DIRNAME, USER_NAME, LoomeError, Scope, \
-    resolve_state_root, sha256_file
+    dump_json, resolve_state_root, sha256_file, write_atomic
 
 USER_RECORDS = "records.loome.jsonl"  # at the env repo root
 PROJECT_RECORDS = f"{LOOME_DIRNAME}/records.loome.jsonl"  # in a project repo
@@ -49,17 +56,75 @@ PERSON_FILES = ("connectors.json", "environments", USER_RECORDS)  # what sync co
 HOOK_MARK = "# loome sync hook"
 ACTIVE = "LOOME_SYNC_ACTIVE"  # set while loome itself commits: the hooks then do nothing
 HOOKS = ("pre-commit", "pre-push")
+SYNC_LOCK_NAME = "sync.lock"
+DEBOUNCE_LOCK_NAME = "sync-debounce.lock"
+SYNC_STATE_NAME = "records-sync-state.json"
+PENDING_STATE_NAME = "records-sync-pending.json"
+DEFAULT_PULL_TTL_SECONDS = 60.0
+DEFAULT_PUSH_DEBOUNCE_SECONDS = 3.0
 EXIT_OK, EXIT_PROBLEM, EXIT_INPUT, EXIT_NEEDS_USER = 0, 1, 2, 3
 
 
+def _non_negative_float(value, default: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return default
+    return float(value)
+
+
 def settings(root: Path) -> dict:
-    """`sync` in the user install's config/loome.json: auto (the hooks) and push, both on."""
+    """`sync` in the user install's config/loome.json: auto (the hooks), push, and intake sync."""
     try:
         data = json.loads((root / CONFIG_NAME / "loome.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
     cfg = data.get("sync") if isinstance(data, dict) and isinstance(data.get("sync"), dict) else {}
-    return {"auto": cfg.get("auto", True) is not False, "push": cfg.get("push", True) is not False}
+    auto = cfg.get("auto", True) is not False
+    return {
+        "auto": auto,
+        "push": cfg.get("push", True) is not False,
+        "intake_auto": auto and (cfg.get("intake_auto", True) is not False),
+        "pull_ttl_seconds": _non_negative_float(cfg.get("pull_ttl_seconds"), DEFAULT_PULL_TTL_SECONDS),
+        "push_debounce_seconds": _non_negative_float(cfg.get("push_debounce_seconds"), DEFAULT_PUSH_DEBOUNCE_SECONDS),
+    }
+
+
+@contextmanager
+def sync_lock(user: Scope):
+    """Process-level advisory file lock serializing git sync and store exports on this machine."""
+    state_root = resolve_state_root(user)[0]
+    lock_path = state_root / SYNC_LOCK_NAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:  # pragma: no cover - non-POSIX fallback
+        yield
+        return
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def read_records_sync_state(user: Scope) -> dict:
+    path = resolve_state_root(user)[0] / SYNC_STATE_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_records_sync_state(user: Scope, **updates) -> dict:
+    state = read_records_sync_state(user)
+    state.update(updates)
+    write_atomic(resolve_state_root(user)[0] / SYNC_STATE_NAME, dump_json(state))
+    return state
+
+
+def touch_pending_sync(user: Scope) -> Path:
+    path = resolve_state_root(user)[0] / PENDING_STATE_NAME
+    write_atomic(path, dump_json({"pending_at": time.time()}))
+    return path
 
 
 # Repo-local variables set by git hooks / git -C that must not leak into another repo.
@@ -147,26 +212,26 @@ def store_exists(user: Scope) -> bool:
     return (resolve_state_root(user)[0] / "data" / "loome.db").is_file()
 
 
-def records(user: Scope, repo: Path, part: str, slug: str | None = None,
-            export: bool = True) -> tuple[bool, list[str]]:
+def _records_core(user: Scope, repo: Path, part: str, slug: str | None = None,
+                  export: bool = True) -> tuple[bool, list[str], list[str]]:
     """Merge the repo's records file into the store, then (export=True) write the store's part
-    back. Returns (file changed, notes)."""
+    back. Returns (file changed, info notes, errors)."""
     rel = USER_RECORDS if part == "user" else PROJECT_RECORDS
     path = repo / rel
-    notes = []
+    notes: list[str] = []
     # A committed link could send the export outside the repo: the file must be the repo's own.
     if any(p.is_symlink() for p in (path, path.parent)) or not _inside(path.parent, repo):
-        return False, [f"{path}: a symlink or outside the repo; not read or written"]
+        return False, notes, [f"{path}: a symlink or outside the repo; not read or written"]
     if not store_exists(user):
         if not path.is_file():
-            return False, notes  # no records anywhere yet
+            return False, notes, []  # no records anywhere yet
         code, res = _store(user, "init")
         if code != 0:
-            return False, [f"cannot create the data store: {res.get('error')}"]
+            return False, notes, [f"cannot create the data store: {res.get('error')}"]
     if path.is_file():
         code, res = _store(user, "merge", str(path), *(["--include-private"] if part == "user" else []))
         if code != 0 or not res.get("ok"):
-            return False, [f"{path}: not merged ({(res.get('error') or {}).get('message')})"]
+            return False, notes, [f"{path}: not merged ({(res.get('error') or {}).get('message')})"]
         d = res["data"]
         if d.get("added") or d.get("fast_forwarded"):
             notes.append(f"{len(d.get('added', []))} record(s) added and "
@@ -177,7 +242,7 @@ def records(user: Scope, repo: Path, part: str, slug: str | None = None,
     # The merge driver for this file, clone-local (store_merge.setup; tracked files untouched).
     _store(user, "setup-merge", "--repo", str(repo), "--pattern", rel)
     if not export:
-        return False, notes
+        return False, notes, []
     slug = slug or project_slug(repo)
     flag = ["--user"] if part == "user" else ["--project", slug]
     before = path.read_text(encoding="utf-8") if path.is_file() else None
@@ -189,13 +254,21 @@ def records(user: Scope, repo: Path, part: str, slug: str | None = None,
                             "--stable"], capture_output=True, text=True, env=_clean_env(),
                            stdin=subprocess.DEVNULL)
         if p.returncode == 0 and not _record_count(p.stdout):
-            return False, notes + [f"{path}: the store has none of {'the user' if part == 'user' else slug}'s "
-                                   "records, so the file was left as it is (check delivery.project in "
-                                   ".loome/config/project.json)"]
+            return False, notes, [f"{path}: the store has none of {'the user' if part == 'user' else slug}'s "
+                                  "records, so the file was left as it is (check delivery.project in "
+                                  ".loome/config/project.json)"]
     code, res = _store(user, "export", *flag, "--stable", "--out", str(path))
     if code != 0 or not res.get("ok"):
-        return False, notes + [f"{path}: not exported ({(res.get('error') or {}).get('message')})"]
-    return bool(res["data"].get("changed")), notes
+        return False, notes, [f"{path}: not exported ({(res.get('error') or {}).get('message')})"]
+    return bool(res["data"].get("changed")), notes, []
+
+
+def records(user: Scope, repo: Path, part: str, slug: str | None = None,
+            export: bool = True) -> tuple[bool, list[str]]:
+    """Merge the repo's records file into the store, then (export=True) write the store's part
+    back. Returns (file changed, notes)."""
+    changed, notes, errors = _records_core(user, repo, part, slug=slug, export=export)
+    return changed, notes + errors
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -483,16 +556,57 @@ def _upstream_ref(repo: Path) -> tuple[str, str] | None:
     return (remote, merge) if remote and merge and remote != "." else None
 
 
-def pull(repo: Path) -> str | None:
+def _dirty_tracked(repo: Path) -> set[str]:
+    """Tracked paths with unstaged or staged modifications relative to HEAD."""
+    unstaged = git(repo, "diff", "--name-only", "HEAD").stdout.splitlines()
+    staged = git(repo, "diff", "--cached", "--name-only").stdout.splitlines()
+    return {line.strip() for line in unstaged + staged if line.strip()}
+
+
+def pull(repo: Path, *, records_only: bool = False, pull_only: bool = False) -> str | None:
     """Rebase onto the upstream when there is one; None when fine, else why not."""
     # Check _busy before upstream(): a real rebase detaches HEAD so @{u} is empty.
     if _busy(repo):
         return "has a rebase or merge in progress; not pulled"
     if not upstream(repo):
         return None
-    if git(repo, "status", "--porcelain", "--untracked-files=no").stdout.strip():
-        return "has uncommitted changes; not pulled"
-    p = git(repo, "pull", "-q", "--rebase")
+    already_fetched = False
+    dirty = _dirty_tracked(repo)
+    if dirty:
+        if not records_only:
+            return "has uncommitted changes; not pulled"
+        # In push-capable records-only mode, commit a dirty records file first; in pull-only mode
+        # never create a commit and treat all dirty tracked files as protected WIP.
+        if not pull_only and USER_RECORDS in dirty:
+            _ok, err = commit(repo, [USER_RECORDS], "loome sync: records")
+            if err:
+                return f"cannot commit local {USER_RECORDS} before pull: {err}"
+            dirty = _dirty_tracked(repo)
+        other_dirty = dirty if pull_only else (dirty - {USER_RECORDS})
+        if other_dirty:
+            ref = _upstream_ref(repo)
+            if not ref:
+                return None
+            remote, _merge = ref
+            fetched = git(repo, "fetch", "-q", remote)
+            if fetched.returncode != 0:
+                return f"fetch failed ({fetched.stderr.strip()[-160:]}); left as it was"
+            behind = git(repo, "rev-list", "--count", "HEAD..@{u}").stdout.strip()
+            if behind in ("", "0"):
+                return None
+            changed = {line.strip() for line in git(repo, "diff", "--name-only", "HEAD..@{u}").stdout.splitlines()
+                       if line.strip()}
+            overlap = sorted(other_dirty & changed)
+            if overlap:
+                return (f"has uncommitted changes overlapping upstream ({', '.join(overlap[:3])}); "
+                        "not pulled")
+            already_fetched = True
+    # Rebase directly onto the already-fetched @{u} when using --autostash so no second fetch
+    # can introduce an unscreened overlap with dirty user files (avoids TOCTOU).
+    if already_fetched:
+        p = git(repo, "rebase", "-q", "--autostash", "@{u}")
+    else:
+        p = git(repo, "pull", "-q", "--rebase")
     if p.returncode != 0:
         while _busy(repo):
             unmerged = [line.strip() for line in
@@ -521,7 +635,7 @@ def pull(repo: Path) -> str | None:
     return None
 
 
-def push(repo: Path) -> tuple[bool, str]:
+def push(repo: Path, *, records_only: bool = False) -> tuple[bool, str]:
     """Push the branch to the upstream the user set (never forced, never another remote or
     branch: push.default and pushRemote do not apply). (pushed, note)."""
     up, ref = upstream(repo), _upstream_ref(repo)
@@ -533,7 +647,7 @@ def push(repo: Path) -> tuple[bool, str]:
     remote, merge = ref
     p = git(repo, "push", "-q", remote, f"HEAD:{merge}")
     if p.returncode != 0:
-        why = pull(repo)
+        why = pull(repo, records_only=True) if records_only else pull(repo)
         if why is None and any(_conflict_count(repo / rel) for rel in (USER_RECORDS, PROJECT_RECORDS)):
             return False, f"push to {up} paused: remote record conflict(s) pulled"
         if why is None:
@@ -645,8 +759,216 @@ def hook_problems(user: Scope) -> list[str]:
 # --- the command ---------------------------------------------------------------------------
 
 
+def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False, out=None) -> dict:
+    """Sync only the user's records file (`records.loome.jsonl`) in the env repo.
+
+    Safe across local, cloud, and bot environments: never captures host settings, never touches
+    project repos, and never modifies any other file in the env repo.
+    """
+    cfg = settings(user.root)
+    person = env_repo(user)
+    notes: list[str] = []
+    problems: list[str] = []
+    needs: list[str] = []
+    res = {
+        "exit_code": EXIT_OK,
+        "skipped": None,
+        "pulled": False,
+        "pushed": False,
+        "changed": False,
+        "conflicts": 0,
+        "race_conflict": False,
+        "notes": notes,
+        "problems": problems,
+        "needs": needs,
+    }
+    if person is None:
+        res["skipped"] = "no_env_repo"
+        return res
+
+    def say(text: str) -> None:
+        if out is not None:
+            print(f"  {text}", file=out)
+
+    def finish() -> dict:
+        if out is not None:
+            for p in problems:
+                print(f"PROBLEM {p}", file=out)
+            for n in needs:
+                print(f"NEEDS YOU {n}", file=out)
+        res["exit_code"] = EXIT_PROBLEM if problems else (EXIT_NEEDS_USER if needs else EXIT_OK)
+        return res
+
+    with sync_lock(user):
+        has_up = bool(upstream(person))
+        do_pull = pull_only or not no_push
+        if out is not None:
+            mode = "pull-only" if pull_only else ("no push" if (no_push or not cfg["push"]) else "push")
+            print(f"loome sync: records-only ({mode})", file=out)
+
+        # Register the merge driver BEFORE pulling so fresh hosts (including bot) never hit
+        # git's line-based 3-way merge on their first diverged pull.
+        if not _busy(person):
+            sm_code, sm_res = _store(user, "setup-merge", "--repo", str(person), "--pattern", USER_RECORDS)
+            if sm_code != 0 or not sm_res.get("ok"):
+                msg = f"{person}: cannot register merge driver ({(sm_res.get('error') or {}).get('message')})"
+                problems.append(msg)
+                write_records_sync_state(user, last_error=msg)
+                return finish()
+
+        pulled_ok = False
+        if do_pull and has_up:
+            why = pull(person, records_only=True, pull_only=pull_only)
+            if why:
+                problems.append(f"{person}: {why}")
+                write_records_sync_state(user, last_error=why)
+                return finish()
+            pulled_ok = True
+
+        if _busy(person):
+            msg = f"{person}: has a rebase or merge in progress; skipped"
+            problems.append(msg)
+            write_records_sync_state(user, last_error=msg)
+            return finish()
+
+        changed, rec_notes, rec_errors = _records_core(user, person, "user", export=not pull_only)
+        notes.extend(rec_notes)
+        res["changed"] = changed
+        for note in rec_notes:
+            say(f"records {note}")
+        if changed:
+            say(f"records: {person / USER_RECORDS} updated")
+        if rec_errors:
+            problems.extend(rec_errors)
+            write_records_sync_state(user, last_error="; ".join(rec_errors))
+            return finish()
+
+        if pulled_ok:
+            res["pulled"] = True
+            write_records_sync_state(user, last_pull_at=time.time(), last_error=None)
+
+        n_conflicts = _conflict_count(person / USER_RECORDS)
+        if pull_only and store_exists(user):
+            code, c_res = _store(user, "conflicts")
+            if code == 0 and c_res.get("ok") and isinstance(c_res.get("data"), list):
+                n_conflicts = max(n_conflicts, len(c_res["data"]))
+        res["conflicts"] = n_conflicts
+        if n_conflicts:
+            needs.append(f"{person}: {n_conflicts} record(s) have unresolved merge conflicts; "
+                         "settle them with `loome data conflicts` and `loome data resolve`")
+
+        if pull_only:
+            return finish()
+
+        ok_c, err = commit(person, [USER_RECORDS], "loome sync: records")
+        if err:
+            problems.append(f"{person}: commit failed: {err}")
+            write_records_sync_state(user, last_error=err)
+            return finish()
+        if ok_c:
+            say(f"committed {USER_RECORDS} in {person}")
+
+        if not no_push and cfg["push"]:
+            if n_conflicts:
+                say(f"{person}: not pushed (resolve record conflicts first)")
+            else:
+                head_before_push = git(person, "rev-parse", "HEAD").stdout.strip()
+                done, note = push(person, records_only=True)
+                say(f"{'pushed ' if done else ''}{person}: {note}")
+                if done:
+                    res["pushed"] = True
+                    # If push() rebased onto new remote commits before succeeding, merge those into DB.
+                    if git(person, "rev-parse", "HEAD").stdout.strip() != head_before_push:
+                        _ch, extra_notes, extra_errors = _records_core(user, person, "user", export=False)
+                        notes.extend(extra_notes)
+                        if extra_errors:
+                            problems.extend(extra_errors)
+                            write_records_sync_state(user, last_error="; ".join(extra_errors))
+                            return finish()
+                    now_ts = time.time()
+                    write_records_sync_state(user, last_pull_at=now_ts, last_push_at=now_ts, last_error=None)
+                elif note.startswith("push to "):
+                    if _conflict_count(person / USER_RECORDS):
+                        res["race_conflict"] = True
+                        _ch, c_notes, c_errors = _records_core(user, person, "user", export=True)
+                        notes.extend(c_notes)
+                        problems.extend(c_errors)
+                        res["conflicts"] = _conflict_count(person / USER_RECORDS)
+                        _ok, c_err = commit(person, [USER_RECORDS], "loome sync: records")
+                        if c_err:
+                            problems.append(f"{person}: commit failed: {c_err}")
+                        needs.append(f"{person}: record(s) changed on both sides; settle them with "
+                                     "`loome data conflicts` and `loome data resolve`")
+                    else:
+                        problems.append(f"{person}: {note}")
+                        write_records_sync_state(user, last_error=note)
+                elif note.startswith("in step with"):
+                    now_ts = time.time()
+                    write_records_sync_state(user, last_pull_at=now_ts, last_push_at=now_ts, last_error=None)
+
+    return finish()
+
+
+def _read_pending_at(pending_path: Path, default: float) -> float:
+    try:
+        return float(json.loads(pending_path.read_text(encoding="utf-8")).get("pending_at", default))
+    except (OSError, ValueError, TypeError):
+        return default
+
+
+def debounced_records_sync(user: Scope, delay: float, *, no_push: bool = False, out=None) -> dict:
+    """Coalesce rapid writes into one records-only sync using a non-blocking debounce lock.
+
+    Re-checks `pending_at` after each sync pass while still holding the lock so writes that
+    arrive during an in-flight push are never lost.
+    """
+    state_root = resolve_state_root(user)[0]
+    lock_path = state_root / DEBOUNCE_LOCK_NAME
+    pending_path = state_root / PENDING_STATE_NAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:  # pragma: no cover - non-POSIX fallback
+        if delay > 0:
+            time.sleep(delay)
+        return records_sync(user, pull_only=False, no_push=no_push, out=out)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"exit_code": EXIT_OK, "skipped": "debouncer_active", "pulled": False,
+                    "pushed": False, "changed": False, "conflicts": 0, "race_conflict": False,
+                    "notes": [], "problems": [], "needs": []}
+        try:
+            max_passes = 5
+            res = None
+            for _ in range(max_passes):
+                start = time.time()
+                deadline = start + max(delay * 5.0, 15.0)
+                while delay > 0:
+                    pending_at = _read_pending_at(pending_path, start)
+                    target = min(pending_at + delay, deadline)
+                    remaining = target - time.time()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.2, remaining))
+                synced_pending_at = _read_pending_at(pending_path, start)
+                res = records_sync(user, pull_only=False, no_push=no_push, out=out)
+                if res["exit_code"] != EXIT_OK:
+                    break
+                if _read_pending_at(pending_path, synced_pending_at) <= synced_pending_at:
+                    break
+            return res
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push: bool,
         merge, out) -> int:
+    with sync_lock(user):
+        return _run_locked(source, user, repo, hook, no_push, merge, out)
+
+
+def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push: bool,
+                merge, out) -> int:
     cfg = settings(user.root)
     if hook and (not cfg["auto"] or os.environ.get(ACTIVE)):
         return EXIT_OK
@@ -686,6 +1008,8 @@ def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push:
                 say(f"PROBLEM {r}: {why}")
                 problems.append(f"{r}: {why}")
                 pulled_failed.add(r)
+            elif r == person and upstream(r):
+                write_records_sync_state(user, last_pull_at=time.time(), last_error=None)
 
     # Never mutate or commit to repos whose pull failed or that have a merge/rebase in progress.
     blocked = set(pulled_failed)
@@ -775,6 +1099,9 @@ def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push:
                 continue
             done, note = push(r)
             say(f"{'pushed ' if done else ''}{r}: {note}")
+            if done and r == person:
+                now_ts = time.time()
+                write_records_sync_state(user, last_pull_at=now_ts, last_push_at=now_ts, last_error=None)
             if not done and note.startswith("push to "):
                 part = "user" if r == person else "project"
                 rel = USER_RECORDS if part == "user" else PROJECT_RECORDS

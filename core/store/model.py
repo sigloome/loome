@@ -29,6 +29,7 @@ PREFIX_KIND = {prefix: kind for kind, (prefix, _, _) in KINDS.items()}
 PRIVATE_KINDS = frozenset(k for k, (_, _, private) in KINDS.items() if private)
 
 WORK_STATES = ("draft", "ready", "in_progress", "verifying", "released", "done", "cancelled")
+PROMOTED_INTAKE_STATES = frozenset(("accepted", "linked", "done"))
 STATES = {
     "iteration": WORK_STATES,
     "task": WORK_STATES,
@@ -127,8 +128,34 @@ def uuid7() -> uuid.UUID:
     return uuid.UUID(int=value)
 
 
+KEY_NAMESPACE = uuid.UUID("7f3b8c1e-4d2a-4c9b-8e5a-1a6f9c2d3e4f")
+
+
 def new_id(kind: str) -> str:
     return f"{KINDS[kind][0]}-{uuid7()}"
+
+
+def deterministic_id(kind: str, key: str) -> str:
+    """Derive a deterministic UUIDv5 record ID from (kind, key) so machines converge."""
+    if kind not in KINDS:
+        raise ModelError("invalid", f"unknown kind {kind!r}; known: {', '.join(KINDS)}")
+    if not isinstance(key, str) or not key:
+        raise ModelError("invalid", "deterministic key must be a non-empty string")
+    return f"{KINDS[kind][0]}-{uuid.uuid5(KEY_NAMESPACE, kind + chr(0) + key)}"
+
+
+def validate_id(kind: str, ident: str) -> str:
+    """Verify an explicit record ID matches its kind and carries a canonical UUID."""
+    if not isinstance(ident, str) or kind_of(ident) != kind:
+        raise ModelError("invalid", f"id {ident!r} does not match kind {kind!r}")
+    _, rest = ident.split("-", 1)
+    try:
+        parsed = uuid.UUID(rest)
+    except ValueError as exc:
+        raise ModelError("invalid", f"id {ident!r} must end with a canonical UUID") from exc
+    if str(parsed) != rest:
+        raise ModelError("invalid", f"id {ident!r} must use canonical lowercase hyphenated UUID form")
+    return ident
 
 
 def kind_of(ident: str) -> str | None:

@@ -2,6 +2,28 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (multi-device intake sync via git rebase, deterministic IDs and optimistic claim)
+
+Labels: type=technical, scope=loome
+
+Extends "2026-11-30 (records synced into the env repo and the project repo)" for multi-device intake sync across primary Mac, DingTalk bot host, and secondary/cloud machines:
+
+- **Keep `records.loome.jsonl` in the existing env repo for now** (splitting into a standalone data repo or orphan branch is deferred). `loome sync --records-only` (and `--pull-only`) syncs only `records.loome.jsonl` under `<state-root>/sync.lock`, works in `bot` without touching config files, and safely handles dirty non-records edits in the env repo (`--autostash` only when upstream does not overlap them).
+- **Deterministic cross-machine intake IDs (`UUIDv5`).** `loome data add --key` derives a deterministic UUIDv5 ID; `intake add` keys on `(project, source, ref)` and aligns initial timestamps to `--received-at` when provided so concurrent offline collection converges without duplicates or false conflicts.
+- **Additive `seen` auto-merge and local-only raw telemetry.** Divergent intake heads differing only in `seen`, `seen_versions` and `updated_at` auto-merge deterministically in `loome data merge`; raw unpromoted `telemetry` intake items stay local and are excluded from `export --user` unless `--include-telemetry` is passed.
+- **Triggering and optimistic claim.** `delivery.py intake` auto-pulls on read when stale (`pull_ttl_seconds`, default 60s), pushes immediately after write in `bot` or via a debounced background worker in `local`/`cloud`, and runs a live `pull -> start -> push` optimistic claim on `intake start` (rolling back and returning `code: "claimed"` with `next_item` if another machine wins the race).
+
+### 用户原话
+
+On target topology (primary Mac + DingTalk bot host + secondary/cloud machine):
+
+> 暂时以这个场景为主
+
+On whether to split a standalone data repo/branch vs keeping the current env repo layout, and whether to include multi-machine optimistic claim on `intake start` in phase 1:
+
+> 先保持现状，以后再改
+> 可以加上
+
 ## 2026-12-01 (repo-scope store stays in gitignored local directory)
 
 Labels: type=technical, scope=loome

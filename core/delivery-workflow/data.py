@@ -65,10 +65,12 @@ class Data:
         """Create the store when missing; an existing one is left as it is."""
         return self.run("init")
 
-    def add(self, kind: str, data: dict, op_id: str | None = None) -> dict:
+    def add(self, kind: str, data: dict, op_id: str | None = None, key: str | None = None) -> dict:
         args = ["add", kind, "--data", "-"]
         if op_id:
             args += ["--op-id", op_id]
+        if key:
+            args += ["--key", key]
         return self.run(*args, stdin=json.dumps(data, ensure_ascii=False))
 
     def update(self, ref: str, data: dict, expect_rev: int | None = None, replace: bool = False) -> dict:
@@ -113,3 +115,14 @@ class Data:
 
     def unlink(self, src: str, rel: str, dst: str) -> dict:
         return self.run("unlink", src, rel, dst)
+
+    def conflicts(self) -> list:
+        try:
+            return self.run("conflicts")
+        except DataError as exc:
+            if exc.code == "uninitialized":
+                return []
+            raise
+
+    def resolve(self, ref: str, data: dict) -> dict:
+        return self.run("resolve", ref, "--data", "-", stdin=json.dumps(data, ensure_ascii=False))

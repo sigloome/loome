@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-12-01 [technical|loome] [multi-device intake sync via git rebase, deterministic IDs and optimistic claim](decisions/data-store.md#2026-12-01-multi-device-intake-sync-via-git-rebase-deterministic-ids-and-optimistic-claim)
 - 2026-12-01 [product|loome] [intake callbacks, HITL routing, and tiered input manageability](decisions/delivery-workflow.md#2026-12-01-intake-callbacks-hitl-routing-and-tiered-input-manageability)
 - 2026-12-01 [process|loome] [chain-level test coverage, benchmark-gated rubric rollout, and workspace test config](decisions/delivery-workflow.md#2026-12-01-chain-level-test-coverage-benchmark-gated-rubric-rollout-and-workspace-test-config)
 - 2026-12-01 [product|loome] [built-in scheduled full-suite test trigger](decisions/principles-and-process.md#2026-12-01-built-in-scheduled-full-suite-test-trigger)

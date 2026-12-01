@@ -32,6 +32,7 @@ import feedback as feedback_mod  # noqa: E402
 import gates  # noqa: E402
 import inputs as inputs_mod  # noqa: E402
 import intake  # noqa: E402
+import intake_sync  # noqa: E402
 import leases  # noqa: E402
 import observations as observations_mod  # noqa: E402
 import personal_main  # noqa: E402
@@ -42,7 +43,7 @@ import signals as signals_mod  # noqa: E402
 import testing  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
-from model import lead  # noqa: E402
+from model import PROMOTED_INTAKE_STATES, lead  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
 
@@ -66,9 +67,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     ip = sub.add_parser("intake", help="the intake queue (docs/intake.md)")
     ip.add_argument("--rules", help="rules file (default: config paths.intake_rules)")
+    ip.add_argument("--no-sync", action="store_true", help="skip automatic cross-machine records sync")
     isub = ip.add_subparsers(dest="icmd", required=True)
 
-    s = isub.add_parser("add", help="record an incoming request (deduplicated by source+ref)")
+    def _intake_sub(name: str, **kwargs):
+        sp = isub.add_parser(name, **kwargs)
+        sp.add_argument("--no-sync", action="store_true", default=argparse.SUPPRESS,
+                        help="skip automatic cross-machine records sync")
+        return sp
+
+    s = _intake_sub("add", help="record an incoming request (deduplicated by source+ref)")
     s.add_argument("--source", required=True, help=f"one of: {', '.join(intake.sources())}")
     s.add_argument("--ref", required=True, help="stable id within the source")
     s.add_argument("--title", required=True)
@@ -93,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--input-id", help="Tier-1 input ledger id that originated this intake")
     s.add_argument("--by", default="agent", help="who recorded it")
 
-    s = isub.add_parser("list", help="open items sorted by priority, due, received")
+    s = _intake_sub("list", help="open items sorted by priority, due, received")
     s.add_argument("--status", action="append", choices=intake.STATES)
     s.add_argument("--bucket", choices=(*intake.BUCKETS, "all"),
                    help="queue bucket (default: work unless --view or --source telemetry)")
@@ -106,14 +114,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="only accepted items with no unresolved depends_on, open trigger or missing bug repro")
     s.add_argument("--auto-start", action="store_true", help="only items with auto_start enabled")
 
-    s = isub.add_parser("next", help="top ready auto-start item for immediate or idle pickup, or null")
+    s = _intake_sub("next", help="top ready auto-start item for immediate or idle pickup, or null")
     s.add_argument("--assignee", action="append", help="only items assigned to this username (repeatable)")
     s.add_argument("--repo", action="append", help="only items touching this repo (repeatable)")
 
-    s = isub.add_parser("show")
+    s = _intake_sub("show")
     s.add_argument("id")
 
-    s = isub.add_parser("decide", help="human decision on an item")
+    s = _intake_sub("decide", help="human decision on an item")
     s.add_argument("id")
     s.add_argument("--decision", required=True, choices=list(intake.DECISIONS))
     s.add_argument("--by", required=True, help="username of the decider")
@@ -129,7 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--repro", help="with accept: the reproduction (path to a script or test, plus environment)")
     s.add_argument("--fixed-in", help="subject version (commit or loome fingerprint) that closed this item")
 
-    s = isub.add_parser("edit", help="change title, kind, repos, due, assignee, trigger or add a note; --review reopens")
+    s = _intake_sub("edit", help="change title, kind, repos, due, assignee, trigger or add a note; --review reopens")
     s.add_argument("id")
     s.add_argument("--by", required=True)
     s.add_argument("--title")
@@ -145,12 +153,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--review", action="store_true",
                    help="an accepted, deferred or needs_info item goes back to new for a second decision")
 
-    s = isub.add_parser("repro", help="record a bug reproduction; matching rules then accept it")
+    s = _intake_sub("repro", help="record a bug reproduction; matching rules then accept it")
     s.add_argument("id")
     s.add_argument("--evidence", required=True, help="repro script or failing test, and the environment")
     s.add_argument("--by", required=True)
 
-    s = isub.add_parser("start", help="lead an accepted item to an iteration")
+    s = _intake_sub("start", help="lead an accepted item to an iteration")
     s.add_argument("id")
     s.add_argument("--by", required=True)
     s.add_argument("--key", help="requirement id for a new iteration (platform id or short name)")
@@ -160,22 +168,22 @@ def build_parser() -> argparse.ArgumentParser:
                    help="new iteration status: draft when the requirement doc is still to be written")
     s.add_argument("--external-ref", action="append", help="platform reference, e.g. <provider>:<ws>:story:<id>")
 
-    s = isub.add_parser("complete", help="complete a small accepted chore directly as done without an iteration")
+    s = _intake_sub("complete", help="complete a small accepted chore directly as done without an iteration")
     s.add_argument("id")
     s.add_argument("--by", required=True)
     s.add_argument("--result", required=True, help="what was done, with commit or evidence")
 
-    s = isub.add_parser("link", help="link an intake item to a parent, prerequisite or related record")
+    s = _intake_sub("link", help="link an intake item to a parent, prerequisite or related record")
     s.add_argument("id")
     s.add_argument("rel", choices=intake.LINK_RELS)
     s.add_argument("target", help="target intake, iteration, task or decision reference")
 
-    s = isub.add_parser("unlink", help="remove a relationship from an intake item")
+    s = _intake_sub("unlink", help="remove a relationship from an intake item")
     s.add_argument("id")
     s.add_argument("rel", choices=intake.LINK_RELS)
     s.add_argument("target", help="target record reference")
 
-    s = isub.add_parser("attach-report", help="attach an N:1 user report to an open or linked intake item")
+    s = _intake_sub("attach-report", help="attach an N:1 user report to an open or linked intake item")
     s.add_argument("id")
     s.add_argument("--source", required=True, help=f"one of: {', '.join(intake.sources())}")
     s.add_argument("--ref", required=True, help="stable report id within the source")
@@ -187,12 +195,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--note")
     s.add_argument("--by", default="agent")
 
-    s = isub.add_parser("archive", help="archive an open intake item (reversible on recurrence)")
+    s = _intake_sub("archive", help="archive an open intake item (reversible on recurrence)")
     s.add_argument("id")
     s.add_argument("--by", required=True)
     s.add_argument("--reason", required=True)
 
-    s = isub.add_parser("archive-stale", help="archive idle new items (telemetry by default; work requires --include-work --confirm)")
+    s = _intake_sub("archive-stale", help="archive idle new items (telemetry by default; work requires --include-work --confirm)")
     s.add_argument("--bucket", choices=(*intake.BUCKETS, "all"), default="telemetry")
     s.add_argument("--days", type=int, default=30)
     s.add_argument("--by", default="reconcile")
@@ -200,12 +208,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--include-work", action="store_true")
     s.add_argument("--confirm", action="store_true")
 
-    s = isub.add_parser("callback-add", help="attach or replace a declarative callback on an intake item")
+    s = _intake_sub("callback-add", help="attach or replace a declarative callback on an intake item")
     s.add_argument("id")
     s.add_argument("--callback", required=True, help="JSON (or @file) callback specification")
     s.add_argument("--by", default="agent")
 
-    isub.add_parser("apply-rules", help="re-run rules over items still in new")
+    _intake_sub("apply-rules", help="re-run rules over items still in new")
 
     inpp = sub.add_parser("inputs", help="Tier-1 private input ledger: add, q, promote, prune")
     inpsub = inpp.add_subparsers(dest="inpcmd", required=True)
@@ -1200,7 +1208,13 @@ def run(a):
     rules_path = Path(a.rules) if a.rules else conf.rules_path
     rules = intake.load_rules(rules_path) if rules_path else None
     q = intake.Intake(db, conf.project, rules)
-    sr = cfg.state_root()
+    try:
+        sr = cfg.state_root()
+    except Exception as exc:  # noqa: BLE001 - callbacks are optional when loome.json is malformed
+        if exc.__class__.__name__ != "LoomeError":
+            raise
+        sr = None
+    do_sync = not getattr(a, "no_sync", False)
     if a.icmd == "add":
         res = q.add(a)
         if sr is not None and not res.get("duplicate_ref"):
@@ -1211,15 +1225,32 @@ def run(a):
                 fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.accepted", intake_item=item).get("fired") or [])
             if fired:
                 res["callbacks"] = fired
+        if do_sync:
+            raw_tel = (a.source == "telemetry" and not res.get("regressed")
+                       and res.get("status") not in PROMOTED_INTAKE_STATES)
+            warnings.extend(intake_sync.after_write(a.db, raw_telemetry=raw_tel))
         return res, warnings
     if a.icmd == "list":
-        return q.list(
+        if do_sync:
+            _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
+            warnings.extend(sync_warn)
+        out = q.list(
             a.status, a.assignee, ready=a.ready, auto_start=a.auto_start, repos=a.repo,
             bucket=a.bucket, view=a.view, sources_filter=a.source,
-        ), warnings
+        )
+        warnings.extend(intake_sync.conflict_warnings(db))
+        return out, warnings
     if a.icmd == "next":
-        return q.next(assignees=a.assignee, repos=a.repo), warnings
+        if do_sync:
+            _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
+            warnings.extend(sync_warn)
+        out = q.next(assignees=a.assignee, repos=a.repo)
+        warnings.extend(intake_sync.conflict_warnings(db))
+        return out, warnings
     if a.icmd == "show":
+        if do_sync:
+            _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
+            warnings.extend(sync_warn)
         return q.show(a.id), warnings
     if a.icmd == "decide":
         res = q.decide(a)
@@ -1229,13 +1260,25 @@ def run(a):
             cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, intake_item=item)
             if cb_res.get("fired"):
                 res["callbacks"] = cb_res["fired"]
+        if do_sync:
+            warnings.extend(intake_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "edit":
-        return q.edit(a), warnings
+        out = q.edit(a)
+        if do_sync:
+            warnings.extend(intake_sync.after_write(a.db))
+        return out, warnings
     if a.icmd == "repro":
-        return q.repro(a), warnings
+        out = q.repro(a)
+        if do_sync:
+            warnings.extend(intake_sync.after_write(a.db))
+        return out, warnings
     if a.icmd == "start":
-        res = q.start(a, conf.workdir, conf.root)
+        if do_sync:
+            res, sync_warn = intake_sync.claim_start(q, a, conf.workdir, conf.root, a.db)
+            warnings.extend(sync_warn)
+        else:
+            res = q.start(a, conf.workdir, conf.root)
         if sr is not None:
             item, _ = q.load(res["id"])
             it_rec = db.get(res["iteration"]["id"]) if (res.get("iteration") or {}).get("id") else None
@@ -1250,28 +1293,51 @@ def run(a):
             cb_res = callbacks_mod.emit_event(conf, db, sr, "intake.done", intake_item=item)
             if cb_res.get("fired"):
                 res["callbacks"] = cb_res["fired"]
+        if do_sync:
+            warnings.extend(intake_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "attach-report":
-        return q.attach_report(
+        res = q.attach_report(
             a.id, source=a.source, report_ref=a.ref, input_id=a.input_id,
             requester=a.requester, display_name=a.display_name,
             channel_origin=a.channel_origin, received_at=a.received_at,
             note=a.note, by=a.by,
-        ), warnings
+        )
+        if do_sync:
+            warnings.extend(intake_sync.after_write(a.db))
+        return res, warnings
     if a.icmd == "archive":
-        return q.archive(a.id, by=a.by, reason=a.reason), warnings
+        res = q.archive(a.id, by=a.by, reason=a.reason)
+        if do_sync:
+            warnings.extend(intake_sync.after_write(a.db))
+        return res, warnings
     if a.icmd == "archive-stale":
-        return q.archive_stale(
+        res = q.archive_stale(
             bucket=a.bucket, days=a.days, by=a.by, dry_run=a.dry_run,
             include_work=a.include_work, confirm=a.confirm,
-        ), warnings
+        )
+        if do_sync and not a.dry_run and res.get("archived"):
+            warnings.extend(intake_sync.after_write(a.db))
+        return res, warnings
     if a.icmd == "callback-add":
-        return q.add_callback(a.id, a.callback, by=a.by), warnings
+        res = q.add_callback(a.id, a.callback, by=a.by)
+        if do_sync:
+            warnings.extend(intake_sync.after_write(a.db))
+        return res, warnings
     if a.icmd == "link":
-        return q.link(a, remove=False), warnings
+        out = q.link(a, remove=False)
+        if do_sync:
+            warnings.extend(intake_sync.after_write(a.db))
+        return out, warnings
     if a.icmd == "unlink":
-        return q.link(a, remove=True), warnings
-    return q.apply_all(), warnings
+        out = q.link(a, remove=True)
+        if do_sync:
+            warnings.extend(intake_sync.after_write(a.db))
+        return out, warnings
+    out = q.apply_all()
+    if do_sync and out:
+        warnings.extend(intake_sync.after_write(a.db))
+    return out, warnings
 
 
 def lease_dir(a, required: bool = True) -> Path | None:
@@ -1353,10 +1419,11 @@ def main(argv=None) -> int:
             inputs_mod.InputLedgerError, callbacks_mod.CallbackError, handoff_routing.RoutingError,
             observations_mod.ObservationError) as exc:
         code = getattr(exc, "code", "invalid")
-        emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc)}})
+        extra = getattr(exc, "extra", {})
+        emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc), **extra}})
         if code == "usage":
             return EXIT_USAGE
-        return EXIT_CONFLICT if code == "conflict" else EXIT_ERROR
+        return EXIT_CONFLICT if code in ("conflict", "claimed") else EXIT_ERROR
     except ValueError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": "invalid", "message": str(exc)}})
         return EXIT_ERROR

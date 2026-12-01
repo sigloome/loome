@@ -53,9 +53,10 @@ RETRIES = 6
 
 
 class IntakeError(Exception):
-    def __init__(self, message: str, code: str = "invalid"):
+    def __init__(self, message: str, code: str = "invalid", extra: dict | None = None):
         super().__init__(message)
         self.code = code
+        self.extra = extra or {}
 
 
 def adapter_sources() -> tuple[str, ...]:
@@ -80,17 +81,30 @@ def now() -> str:
 
 
 def iso_time(value: str, flag: str, end_of_day: bool = False) -> str:
-    """Parse ISO input and store it in local time so stored strings sort correctly.
-
-    A date-only value means local midnight, or 23:59:59 when end_of_day (deadlines).
+    """Parse ISO input. Tz-aware values normalize to UTC so machines in different timezones
+    produce identical version hashes; naive dates keep local timezone (23:59:59 when end_of_day).
     """
     try:
-        t = dt.datetime.fromisoformat(value)
+        t = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         raise IntakeError(f"{flag} is not an ISO time: {value!r}")
+    if t.tzinfo is not None:
+        return t.astimezone(dt.timezone.utc).isoformat(timespec="seconds")
     if end_of_day and len(value) == 10:
         t = t.replace(hour=23, minute=59, second=59)
     return t.astimezone().isoformat(timespec="seconds")
+
+
+def _iso_epoch(value: str | None, default: float) -> float:
+    if not value:
+        return default
+    try:
+        t = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.astimezone()
+        return t.timestamp()
+    except ValueError:
+        return default
 
 
 # -- rules -------------------------------------------------------------------
@@ -139,7 +153,7 @@ def rule_matches(rule: dict, item: dict, owner: str | None) -> bool:
     return True
 
 
-def apply_rules(item: dict, rules: dict | None) -> str | None:
+def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str | None:
     """Auto-accept a new item if a rule matches. Returns the matched rule id or None.
 
     A bug without a reproduction is not accepted: the match is kept as `rule_match`
@@ -157,11 +171,11 @@ def apply_rules(item: dict, rules: dict | None) -> str | None:
                 pending = {"rule": rule["id"], "priority": priority, "auto_start": auto}
                 if item.get("rule_match") != pending:
                     item["rule_match"] = pending
-                    item["history"].append({"at": now(), "by": f"rule:{rule['id']}", "state": "new",
+                    item["history"].append({"at": at or now(), "by": f"rule:{rule['id']}", "state": "new",
                                             "reason": f"matched rule {rule['id']}; waiting for a reproduction"})
                 return None
             item.pop("rule_match", None)
-            transition(item, "accepted", f"rule:{rule['id']}", priority=priority, auto_start=auto,
+            transition(item, "accepted", f"rule:{rule['id']}", at=at, priority=priority, auto_start=auto,
                        reason=f"matched rule {rule['id']}")
             return rule["id"]
     return None
@@ -169,8 +183,8 @@ def apply_rules(item: dict, rules: dict | None) -> str | None:
 
 # -- item state ----------------------------------------------------------------
 
-def transition(item: dict, state: str, by: str, **fields) -> None:
-    entry = {"at": now(), "by": by, "state": state}
+def transition(item: dict, state: str, by: str, *, at: str | None = None, **fields) -> None:
+    entry = {"at": at or now(), "by": by, "state": state}
     # Clear the old state's fields first, so values given for the new state survive.
     if item["status"] in ("deferred", "needs_info") and state != item["status"]:
         item.pop("revisit_at", None)
@@ -249,7 +263,8 @@ def brief(item: dict) -> dict:
         out["report_count"] = len(item["reports"])
     if item.get("channel_origin"):
         out["has_channel_origin"] = True
-    if item["status"] in ("deferred", "needs_info") and item.get("revisit_at") and item["revisit_at"] <= now():
+    if (item["status"] in ("deferred", "needs_info") and item.get("revisit_at")
+            and _iso_epoch(item["revisit_at"], float("inf")) <= _iso_epoch(now(), float("-inf"))):
         out["overdue"] = True
     return out
 
@@ -330,7 +345,11 @@ def is_ready(item: dict, blockers: list[dict]) -> bool:
 
 def sort_key(item: dict):
     # Same priority: earlier due first (items without due last), then earlier received.
-    return (item.get("priority") or "P9", item.get("due") or "9999", item.get("received_at") or "")
+    return (
+        item.get("priority") or "P9",
+        _iso_epoch(item.get("due"), float("inf")),
+        _iso_epoch(item.get("received_at"), float("-inf")),
+    )
 
 
 class Intake:
@@ -534,12 +553,14 @@ class Intake:
             if item.get("source") == a.source and item.get("ref") == a.ref:
                 return self._seen(item["_id"], a.summary, subject_version=subject_version,
                                   event_at=received, by=a.by)
-        ts = now()
+        # Align initial timestamps to external received_at when provided so two machines
+        # collecting the same external item independently produce identical version hashes.
+        ts = received or now()
         item = {
             "title": a.title, "summary": a.summary or "", "project": self.project, "source": a.source,
             "bucket": bucket, "ref": a.ref, "requester": a.requester, "assignee": a.assignee,
             "kind": a.kind, "repos": a.repo or [], "priority": a.priority, "links": a.link or [],
-            "received_at": received or ts, "created_at": ts, "due": due, "trigger": trigger,
+            "received_at": ts, "created_at": ts, "due": due, "trigger": trigger,
             "updated_at": ts, "status": "new", "auto_start": False, "work_items": [],
             "reports": [], "callbacks": callbacks_list,
             "history": [{"at": ts, "by": a.by, "state": "new"}],
@@ -552,12 +573,13 @@ class Intake:
             sv = subject_version.strip()
             item["subject_version"] = sv
             item["seen_versions"] = [sv]
-        matched = apply_rules(item, self.rules)
-        # The same source+ref always gets the same op-id, so two concurrent adds make one record.
-        op = "intake-add-" + hashlib.sha256(f"{self.project}\0{a.source}\0{a.ref}".encode()).hexdigest()[:32]
+        matched = apply_rules(item, self.rules, at=received)
+        # Shared deterministic key: JSON array is injective and safe as a POSIX CLI argument.
+        det_key = json.dumps([self.project or "", a.source, a.ref], ensure_ascii=False, separators=(",", ":"))
+        op = "intake-add-" + hashlib.sha256(det_key.encode("utf-8")).hexdigest()[:32]
         clean = {k: v for k, v in item.items() if v is not None}
         try:
-            out = self.data.add("intake", clean, op_id=op)
+            out = self.data.add("intake", clean, op_id=op, key=det_key)
         except DataError as exc:
             if exc.code != "conflict":
                 raise
@@ -766,7 +788,7 @@ class Intake:
             is_overdue = bool(
                 item["status"] in ("deferred", "needs_info")
                 and item.get("revisit_at")
-                and item["revisit_at"] <= now_iso
+                and _iso_epoch(item["revisit_at"], float("inf")) <= _iso_epoch(now_iso, float("-inf"))
             )
             if view == "triage":
                 if item["status"] in ("deferred", "needs_info") and not is_overdue:
