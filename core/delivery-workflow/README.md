@@ -40,7 +40,7 @@ Python standard library only.
 `<loome>` is the install in use: `.loome` at the repo root when the repo has a repo-scope install (`.loome/install-ledger.json` exists), otherwise `~/.loome`.
 
 - Delivery CLI: `python3 -B <loome>/core/delivery-workflow/delivery.py <command> …`
-- Tests: `python3 -B <loome>/core/delivery-workflow/delivery.py test select|run|record|status|policy …` ([docs/tests.md](docs/tests.md))
+- Tests: `python3 -B <loome>/core/delivery-workflow/delivery.py test select|run|record|status|policy|trigger …` ([docs/tests.md](docs/tests.md))
 - Project records: `python3 -B <loome>/core/delivery-workflow/delivery.py data <command> …`, the `loome data` command line (`core/store/README.md`) passed through unchanged to whichever store is installed
 
 ## Project config
@@ -94,6 +94,7 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | `intake add/list/next/show/decide/edit/repro/start/complete/link/unlink/apply-rules …` | the intake queue (requests, personal to-dos, follow-ups); see [docs/intake.md](docs/intake.md) |
 | `gate check --evidence FILE [--phase P]` | check a phase's gates against an evidence file; writes nothing |
 | `gate advance <iteration> --phase P --evidence FILE --by WHO [--rework-reason R]` | check, then record the phase and work-item status on the iteration |
+| `test select\|run\|record\|status\|policy\|trigger …` | select/run/record/check work-item tests, check full-suite policy, or print scheduled full-suite trigger setup (`agent-cron` default; `launchd`/`cron`/`manual` optional, print-only; [docs/tests.md](docs/tests.md)) |
 | `ports list`, `ports preflight <service>`, `ports run <service>` | dev server ports: validate and show them, pick a free one before starting, or pick and start ([docs/ports.md](docs/ports.md)) |
 | `lease acquire/renew/release/release-all/preempt/check/status …` | advisory leases on scarce shared resources, such as a singleton dev server ([docs/ports.md](docs/ports.md)) |
 | `allocate`, `prepare-sync`, `summary`, `snapshot`, `check-specs` | pure helpers, JSON on stdin; see [docs/interaction-protocol.md](docs/interaction-protocol.md) |

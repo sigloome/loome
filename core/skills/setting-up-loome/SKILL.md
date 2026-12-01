@@ -29,5 +29,6 @@ One rerun-safe command sets up or recovers a loome environment from a loome sour
 ## Reference notes
 
 - **Person skills:** a personal skill from an old workspace (such as a weekly report) moves to the env repo via `--person-skill <skill dir>`, not the project repo.
+- **Scheduled triggers (print-only):** `--reconcile-trigger` (when feedback pipeline stages are active) and `--test-trigger` (when any repo in `delivery.tests` sets `full_suite: "scheduled"`) accept `agent-cron|launchd|cron|manual` via CLI flags or `--answers`, default to `agent-cron`, print setup notes only, and never install OS schedules automatically. Reconfigure test triggers later with `delivery.py test trigger --repo <repo> --mode <mode>`.
 - **Staying in sync:** restore installs `pre-commit` and `pre-push` sync hooks in the project repo; `python3 ~/.loome/install/loome.py sync` runs the same sync by hand. After cloning a newly registered repo later, run `python3 ~/.loome/install/loome.py repos sync`.
 - **Exit codes:** `0` done; `3` done with `NEEDS YOU` items; `1` blocked (later steps skipped); `2` bad input (nothing changed).

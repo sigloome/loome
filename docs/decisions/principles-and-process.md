@@ -2,6 +2,22 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (built-in scheduled full-suite test trigger)
+
+Labels: type=product, scope=loome
+
+Extends "2026-12-01 (parallel test runner, diff-scoped pre-merge check and scheduled full suite)" below, mirroring the print-only trigger architecture of `--reconcile-trigger`.
+
+- **Default scheduled test trigger (`agent-cron`):** recommend a host scheduled task (for example `/schedule` or recurring automation) that runs the repo's full-suite command (`sh dev/check.sh --full` for loome) on its configured schedule and records any test failure or newly skipped test into `loome intake`.
+- **Built into `loome init` and `delivery.py`:** `loome init --test-trigger agent-cron|launchd|cron|manual` activates automatically when any repo in `.loome/config/project.json` sets `full_suite: "scheduled"` (and stays silent otherwise unless the flag is passed), persisting the choice in clone-local recorded answers. For manual setup or reconfiguration later, `delivery.py test trigger --repo <repo> [--mode agent-cron|launchd|cron|manual] [--repo-dir <path>]` outputs the print-only prompt, `launchd` plist, `cron` line, or on-demand instructions.
+- **Print-only safety:** neither `loome init` nor `delivery.py test trigger` installs OS plists, crontab entries, or host schedules automatically.
+
+### 用户原话
+
+Replying to the recommendation to use a host scheduled task (`/schedule`) for daily full-suite runs (`sh dev/check.sh --full`) that log failures or newly skipped tests to loome intake, and asking whether to build it into loome:
+
+> 我建议是这个，且内置到 loome 中，方便初始化和后续手动配置
+
 ## 2026-12-01 (parallel test runner, diff-scoped pre-merge check and scheduled full suite)
 
 Labels: type=process, scope=loome

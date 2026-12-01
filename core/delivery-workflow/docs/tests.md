@@ -86,10 +86,21 @@ Each repo sets `full_suite` in its test config:
 | --- | --- |
 | `on_merge` (default) | run the full suite before any merge into a main branch (the repo's main or a personal main), and after merging parallel sub-branches |
 | `manual` | only when someone asks |
-| `scheduled` | on `schedule` (a cron expression), run by the host's scheduler: `delivery.py test run --repo <r> --full --for <item> --trigger schedule` |
+| `scheduled` | on `schedule` (e.g. `daily`, `weekly`, or a 5-field cron expression), configured via `loome init --test-trigger` or `delivery.py test trigger --repo <r> [--mode agent-cron\|launchd\|cron\|manual] [--repo-dir <path>]` (print-only) |
 | `never` | never; the reason belongs in the project's notes |
 
 `delivery.py test policy --repo <r> --trigger merge` answers whether a full run is required. When the full suite already fails on the base commit, record a full run there too. That run's failures are the baseline: list them in the merge report, and they don't block. Any new failure blocks. The records keep counts and a short tail, so compare the failing test names in the two runs' full logs (`log`).
+
+### Scheduled full-suite trigger (print only — never install automatically)
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| TT-1 | Trigger setup is offered only when a repo sets `full_suite: "scheduled"` or when the user asks to configure or change it (silent otherwise) | Init / trigger setup | Must-fix |
+| TT-2 | `agent-cron` (host scheduled task running `commands.full` and recording any failure or newly skipped test in `loome intake`) is recommended as the default; `launchd`, `cron`, and `manual` are optional alternatives | Init / trigger setup | Suggestion |
+| TT-3 | Output is strictly print-only; neither `loome init --test-trigger` nor `delivery.py test trigger` installs OS plists, crontab entries, or host schedules automatically | Init / trigger setup | Must-fix |
+
+- **During setup:** `loome init` checks `.loome/config/project.json` for repos with `full_suite: "scheduled"`, defaults to `agent-cron` (override with `--test-trigger agent-cron|launchd|cron|manual` or `test_trigger` in `--answers`), saves the choice clone-locally, and prints a concise setup note.
+- **Manual reconfiguration:** run `python3 -B <loome>/core/delivery-workflow/delivery.py test trigger --repo <r> [--mode agent-cron|launchd|cron|manual] [--repo-dir <path>]` to print the structured prompt, `launchd` XML plist + `launchctl` command, `crontab` entry, or on-demand instructions.
 
 ## Recording runs
 

@@ -271,6 +271,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = tsub.add_parser("policy", help="the repo's full-suite policy, and whether a trigger needs it")
     s.add_argument("--repo", required=True)
     s.add_argument("--trigger", choices=("merge", "schedule", "manual"))
+    s = tsub.add_parser("trigger", help="print-only setup for scheduled full-suite runs (never installs OS jobs)")
+    s.add_argument("--repo", required=True, help="logical repo in delivery.tests")
+    s.add_argument("--mode", choices=testing.TEST_TRIGGERS, default=testing.DEFAULT_TEST_TRIGGER,
+                   help=f"trigger mode (default: {testing.DEFAULT_TEST_TRIGGER})")
+    s.add_argument("--repo-dir", help="repository path to include in the printed prompt or schedule entry")
 
     pp = sub.add_parser("pipeline", help="automatic feedback chain configuration and status")
     psub = pp.add_subparsers(dest="pcmd", required=True)
@@ -511,6 +516,8 @@ def checkout(a) -> Path:
 def test_command(conf, db, a):
     if a.tcmd == "policy":
         return testing.policy(conf, a.repo, a.trigger)
+    if a.tcmd == "trigger":
+        return testing.trigger_setup(conf, a.repo, a.mode, repo_dir=a.repo_dir)
     if a.tcmd == "status":
         return testing.status(conf, db, a.item, a.repo, checkout(a) if a.repo else None)
     if a.tcmd == "record":

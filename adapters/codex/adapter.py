@@ -123,6 +123,7 @@ _CODEX_DECISION = {"allow": "allow", "ask": "prompt", "deny": "forbidden"}
 # file, which the sandbox allows anyway.) Known gap: a repo install's project
 # layer can still allow the record writes listed here.
 _STORE_COMMANDS = {("config",), ("pipeline", "status"), ("tasks",), ("test", "status"), ("test", "policy"),
+                   ("test", "trigger"),
                    ("data", "q"), ("data", "get"), ("data", "history"), ("data", "add"),
                    ("data", "update"), ("data", "link"), ("data", "unlink"),
                    ("intake", "list"), ("intake", "show"), ("intake", "add"), ("intake", "decide"),

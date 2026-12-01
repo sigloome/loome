@@ -20,10 +20,13 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 from data import label, numbers
 
 FULL_SUITE_POLICIES = ("on_merge", "manual", "scheduled", "never")
+TEST_TRIGGERS = ("agent-cron", "launchd", "cron", "manual")
+DEFAULT_TEST_TRIGGER = "agent-cron"
 OUTCOMES = ("passed", "failed", "no_tests", "error")
 TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,3}-[0-9a-fA-F]{8})(?:\.([Aa][Cc]\d+))?(?![0-9a-fA-F])")
 COUNT_KEYS = ("total", "passed", "failed", "errors", "skipped")
@@ -88,6 +91,102 @@ def policy(conf, repo: str, trigger: str | None = None) -> dict:
             raise TestsError(f"unknown trigger {trigger!r}; use merge, schedule or manual", "usage")
         out["trigger"] = trigger
         out["full_required"] = required[trigger]
+    return out
+
+
+def _schedule_spec(schedule: str) -> tuple[str, dict[str, int]]:
+    """Turn a schedule string ('daily', 'weekly', or 5-field cron) into (cron_expr, launchd_cal)."""
+    parts = schedule.strip().split()
+    if len(parts) == 5:
+        cal: dict[str, int] = {}
+        if parts[1].isdigit():
+            cal["Hour"] = int(parts[1])
+        if parts[0].isdigit():
+            cal["Minute"] = int(parts[0])
+        if parts[4].isdigit():
+            cal["Weekday"] = int(parts[4])
+        return schedule.strip(), (cal or {"Hour": 3, "Minute": 0})
+    if schedule.strip().lower() == "weekly":
+        return "0 3 * * 0", {"Hour": 3, "Minute": 0, "Weekday": 0}
+    return "0 3 * * *", {"Hour": 3, "Minute": 0}
+
+
+def trigger_setup(conf, repo: str, mode: str = DEFAULT_TEST_TRIGGER,
+                  repo_dir: str | None = None) -> dict:
+    """Print-only setup payload for scheduled full-suite runs; never writes OS or host schedules."""
+    rc = repo_config(conf, repo)
+    if mode not in TEST_TRIGGERS:
+        raise TestsError(f"unknown trigger mode {mode!r}; use {', '.join(TEST_TRIGGERS)}", "usage")
+    command = rc["commands"]["full"]
+    schedule = rc.get("schedule") or "daily"
+    full_suite = rc["full_suite"]
+    out: dict = {
+        "repo": repo,
+        "mode": mode,
+        "schedule": schedule,
+        "full_suite": full_suite,
+        "command": command,
+        "print_only": True,
+    }
+    if repo_dir:
+        out["repo_dir"] = repo_dir
+    where = repo_dir or f"the {repo} repository"
+    work_dir = repo_dir or f"/path/to/{repo}"
+    if mode == "agent-cron":
+        out["prompt"] = (
+            f"Run the scheduled ({schedule}) full test suite for {repo} in {where}: `{command}`. "
+            "If any test fails or a newly skipped test appears, record a follow-up item in loome intake "
+            "(`delivery.py intake add --source manual ...`) with the failing or skipped test names and "
+            "error summary, and report the failure details."
+        )
+        out["instructions"] = (
+            f"Print-only (not installed). Schedule a recurring ({schedule}) task in your host "
+            "(for example via `/schedule` or recurring automation) using the prompt above. "
+            f"Reconfigure anytime with `delivery.py test trigger --repo {repo} --mode <mode>`."
+        )
+        return out
+    cron_expr, cal = _schedule_spec(schedule)
+    if mode == "launchd":
+        safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "-", repo).strip("-.") or "repo"
+        label_name = f"com.loome.test.{safe_repo}"
+        plist_path = f"~/Library/LaunchAgents/{label_name}.plist"
+        cal_xml = "".join(f"<key>{k}</key><integer>{v}</integer>" for k, v in cal.items())
+        out["path"] = plist_path
+        out["content"] = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0">\n'
+            "<dict>\n"
+            f"  <key>Label</key><string>{xml_escape(label_name)}</string>\n"
+            f"  <key>WorkingDirectory</key><string>{xml_escape(work_dir)}</string>\n"
+            "  <key>ProgramArguments</key>\n"
+            "  <array>\n"
+            "    <string>/bin/sh</string>\n"
+            "    <string>-c</string>\n"
+            f"    <string>{xml_escape(command)}</string>\n"
+            "  </array>\n"
+            f"  <key>StartCalendarInterval</key><dict>{cal_xml}</dict>\n"
+            "</dict>\n"
+            "</plist>\n"
+        )
+        out["load_command"] = f"launchctl load -w {plist_path}"
+        out["instructions"] = (
+            f"Print-only (not installed). Save `content` to {plist_path} (adjust WorkingDirectory if needed) "
+            f"and run `{out['load_command']}`."
+        )
+        return out
+    if mode == "cron":
+        out["entry"] = f"{cron_expr} cd {shlex.quote(work_dir)} && {command} >/dev/null 2>&1"
+        out["instructions"] = (
+            f"Print-only (not installed). Run `crontab -e` and add the entry above "
+            f"to execute the {schedule} full test suite for {repo}."
+        )
+        return out
+    out["instructions"] = (
+        f"Run on demand in {where}: `{command}`. "
+        "If any test fails or a newly skipped test appears, record it in loome intake and investigate."
+    )
     return out
 
 

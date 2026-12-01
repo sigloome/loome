@@ -17,4 +17,5 @@ sh dev/check.sh --changed          # diff-scoped parallel suite (pre-merge)
 sh dev/check.sh --full             # full parallel suite (daily / manual)
 sh dev/check.sh --full --jobs 4    # override parallel worker count
 python3 -B dev/run_tests.py --changed --dry-run
+python3 -B core/delivery-workflow/delivery.py --config dev/loome-project.json test trigger --repo loome
 ```

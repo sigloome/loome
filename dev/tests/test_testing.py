@@ -11,6 +11,7 @@ import json
 import subprocess
 import sys
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 # Run by module path too (python3 -m unittest dev.tests.test_testing), not only by discover.
@@ -314,6 +315,77 @@ class PolicyTests(TestsTestCase):
         self.assertEqual((p["full_required"], p["schedule"]), (True, "0 2 * * *"))
         self.write_config(full_suite="sometimes")
         self.fails("test", "policy", "--repo", "app", error="invalid")
+
+
+class TriggerTests(TestsTestCase):
+    def test_trigger_all_modes_and_custom_repo_dir(self):
+        self.write_config(full_suite="scheduled", schedule="daily")
+        # Default mode is agent-cron.
+        default_out = self.tcli("trigger", "--repo", "app")
+        self.assertEqual(default_out["repo"], "app")
+        self.assertEqual(default_out["mode"], "agent-cron")
+        self.assertEqual(default_out["schedule"], "daily")
+        self.assertEqual(default_out["full_suite"], "scheduled")
+        self.assertEqual(default_out["command"], self.tests_conf["commands"]["full"])
+        self.assertTrue(default_out["print_only"])
+        self.assertIn(self.tests_conf["commands"]["full"], default_out["prompt"])
+        self.assertIn("loome intake", default_out["prompt"])
+        self.assertIn("instructions", default_out)
+
+        # launchd produces valid XML plist (even with XML-special chars in repo_dir) and writes nothing to disk.
+        custom_dir = "/tmp/my & repo"
+        ld = self.tcli("trigger", "--repo", "app", "--mode", "launchd", "--repo-dir", custom_dir)
+        self.assertEqual(ld["mode"], "launchd")
+        self.assertEqual(ld["repo_dir"], custom_dir)
+        self.assertEqual(ld["path"], "~/Library/LaunchAgents/com.loome.test.app.plist")
+        self.assertEqual(ld["load_command"], "launchctl load -w ~/Library/LaunchAgents/com.loome.test.app.plist")
+        self.assertTrue(ld["print_only"])
+        root = ET.fromstring(ld["content"])
+        self.assertEqual(root.tag, "plist")
+        strings = [el.text for el in root.iter("string")]
+        self.assertIn("com.loome.test.app", strings)
+        self.assertIn(custom_dir, strings)
+        self.assertIn(self.tests_conf["commands"]["full"], strings)
+        self.assertFalse((self.home / "Library" / "LaunchAgents").exists())
+
+        # cron with explicit 5-field schedule and custom repo_dir.
+        self.write_config(full_suite="scheduled", schedule="30 2 * * 1")
+        cr = self.tcli("trigger", "--repo", "app", "--mode", "cron", "--repo-dir", "/tmp/work/app")
+        self.assertEqual(cr["mode"], "cron")
+        self.assertTrue(cr["print_only"])
+        self.assertTrue(cr["entry"].startswith("30 2 * * 1 "))
+        self.assertIn("/tmp/work/app", cr["entry"])
+        self.assertIn(self.tests_conf["commands"]["full"], cr["entry"])
+        self.assertIn("crontab -e", cr["instructions"])
+
+        # manual mode.
+        man = self.tcli("trigger", "--repo", "app", "--mode", "manual", "--repo-dir", "/tmp/work/app")
+        self.assertEqual(man["mode"], "manual")
+        self.assertTrue(man["print_only"])
+        self.assertEqual(man["command"], self.tests_conf["commands"]["full"])
+        self.assertIn("/tmp/work/app", man["instructions"])
+
+        # Invalid mode and unknown repo exit 2.
+        self.fails("test", "trigger", "--repo", "app", "--mode", "bogus", code=2, error="usage")
+        self.fails("test", "trigger", "--repo", "unknown", code=2, error="usage")
+
+    def test_trigger_against_loome_project_json(self):
+        conf = str(REPO / "dev" / "loome-project.json")
+        out = self.ok("--config", conf, "test", "trigger", "--repo", "loome")
+        self.assertEqual(out["repo"], "loome")
+        self.assertEqual(out["mode"], "agent-cron")
+        self.assertEqual(out["schedule"], "daily")
+        self.assertEqual(out["full_suite"], "scheduled")
+        self.assertEqual(out["command"], "sh dev/check.sh --full")
+        self.assertTrue(out["print_only"])
+        self.assertIn("sh dev/check.sh --full", out["prompt"])
+        self.assertIn("loome intake", out["prompt"])
+
+        ld = self.ok("--config", conf, "test", "trigger", "--repo", "loome", "--mode", "launchd")
+        self.assertEqual(ld["path"], "~/Library/LaunchAgents/com.loome.test.loome.plist")
+        root = ET.fromstring(ld["content"])
+        self.assertEqual(root.tag, "plist")
+        self.assertIn("sh dev/check.sh --full", [el.text for el in root.iter("string")])
 
 
 if __name__ == "__main__":

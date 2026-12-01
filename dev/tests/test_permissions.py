@@ -91,6 +91,8 @@ class ParityTests(PermissionTestCase):
         rules = codex_rules(self.codex_home / "rules/loome.rules")
         # loome's own commands only: its launcher and its delivery/store CLI.
         self.assertIn(("python3", "~/.loome/install/loome.py", "doctor"), rules["allow"])
+        self.assertIn(("python3", "-B", "~/.loome/core/delivery-workflow/delivery.py", "test", "trigger"),
+                      rules["allow"])
         self.assertEqual([w for w in rules["allow"] if w[:2] != ("python3", "~/.loome/install/loome.py")
                           and w[:3] != ("python3", "-B", "~/.loome/core/delivery-workflow/delivery.py")], [])
         prompts = ["Bash(" + " ".join(w) + ":*)" for w in rules["prompt"]]

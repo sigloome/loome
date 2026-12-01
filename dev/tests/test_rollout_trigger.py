@@ -221,6 +221,132 @@ class RolloutAndTriggerTests(LoomeTestCase):
         self.assertIn("## 2026-12-01 (automatic feedback chain: default agent cronjob trigger and rollout)", topic)
         self.assertIn("use cronjob in agents by default", topic)
 
+    def _scheduled_tests_cfg(self, full_suite: str = "scheduled") -> dict:
+        cfg = {
+            "files": ["tests/test_*.py"],
+            "commands": {"files": "python3 -m unittest {files}", "full": "sh dev/check.sh --full"},
+            "full_suite": full_suite,
+        }
+        if full_suite == "scheduled":
+            cfg["schedule"] = "daily"
+        return cfg
+
+    def test_init_test_trigger_silent_without_scheduled_repo_or_flag(self):
+        proj = self._make_project(
+            "onmerge-tests-proj",
+            {"delivery": {
+                "project": "onmerge-tests-proj",
+                "pipeline": {"preset": "minimal@1"},
+                "tests": {"app": self._scheduled_tests_cfg("on_merge")},
+            }},
+        )
+        p = self.loome("init", "--to", str(proj), "--yes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("test trigger", p.stdout)
+        ans_path = proj / ".git" / "loome" / "init-answers.json"
+        if ans_path.is_file():
+            self.assertNotIn("test_trigger", json.loads(ans_path.read_text(encoding="utf-8")))
+        self.assertFalse((self.home / "Library" / "LaunchAgents").exists())
+        self.ok(self.loome("doctor", "--user"))
+
+    def test_init_test_trigger_activates_persists_coexists_and_silences_on_change(self):
+        proj = self._make_project(
+            "sched-tests-proj",
+            {"delivery": {
+                "project": "sched-tests-proj",
+                "pipeline": {"preset": "standard@1"},
+                "tests": {"app": self._scheduled_tests_cfg("scheduled")},
+            }},
+        )
+        p1 = self.loome("init", "--to", str(proj), "--yes")
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        self.assertIn("reconcile trigger (agent-cron, default)", p1.stdout)
+        self.assertIn("test trigger [app] (agent-cron, default)", p1.stdout)
+        self.assertIn("sh dev/check.sh --full", p1.stdout)
+        self.assertIn("delivery.py test trigger --repo app --mode agent-cron", p1.stdout)
+        ans_path = proj / ".git" / "loome" / "init-answers.json"
+        saved = json.loads(ans_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["reconcile_trigger"], "agent-cron")
+        self.assertEqual(saved["test_trigger"], "agent-cron")
+        self.assertFalse((self.home / "Library" / "LaunchAgents").exists())
+
+        # Override to launchd, verify persistence on a plain rerun, and verify no plist installed.
+        p2 = self.loome("init", "--to", str(proj), "--yes", "--test-trigger", "launchd")
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertIn("test trigger [app] (launchd, print only", p2.stdout)
+        self.assertIn("com.loome.test.app.plist", p2.stdout)
+        self.assertIn("delivery.py test trigger --repo app --mode launchd", p2.stdout)
+        self.assertFalse((self.home / "Library" / "LaunchAgents").exists())
+        saved2 = json.loads(ans_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved2["reconcile_trigger"], "agent-cron")
+        self.assertEqual(saved2["test_trigger"], "launchd")
+
+        # Plain rerun keeps saved launchd choice.
+        p3 = self.loome("init", "--to", str(proj), "--yes")
+        self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+        self.assertIn("test trigger [app] (launchd, print only", p3.stdout)
+
+        # Switching full_suite away from scheduled silences test trigger note.
+        cfg = proj / ".loome" / "config" / "project.json"
+        cfg.write_text(json.dumps({"delivery": {
+            "project": "sched-tests-proj",
+            "pipeline": {"preset": "minimal@1"},
+            "tests": {"app": self._scheduled_tests_cfg("manual")},
+        }}) + "\n", encoding="utf-8")
+        sh(proj, "git", "add", "-A", env=self.env)
+        sh(proj, "git", "commit", "-qm", "switch tests to manual", env=self.env)
+        p4 = self.loome("init", "--to", str(proj), "--yes")
+        self.assertEqual(p4.returncode, 0, p4.stdout + p4.stderr)
+        self.assertNotIn("test trigger", p4.stdout)
+        self.ok(self.loome("doctor", "--user"))
+
+    def test_init_test_trigger_explicit_modes_answers_and_validation(self):
+        proj = self._make_project("explicit-test-trigger", {"delivery": {"project": "explicit-test-trigger"}})
+        ans_path = proj / ".git" / "loome" / "init-answers.json"
+
+        # Explicit cron via CLI flag when no repo is scheduled yet prints generic print-only note.
+        p_cron = self.loome("init", "--to", str(proj), "--yes", "--test-trigger", "cron")
+        self.assertEqual(p_cron.returncode, 0, p_cron.stdout + p_cron.stderr)
+        self.assertIn("test trigger (cron, print only", p_cron.stdout)
+        self.assertIn("delivery.py test trigger --repo <repo> --mode cron", p_cron.stdout)
+        self.assertEqual(json.loads(ans_path.read_text(encoding="utf-8"))["test_trigger"], "cron")
+
+        # Manual via --answers JSON file.
+        answers_file = self.tmp / "test-trigger-answers.json"
+        answers_file.write_text(json.dumps({"test_trigger": "manual"}), encoding="utf-8")
+        p_man = self.loome("init", "--to", str(proj), "--yes", "--answers", str(answers_file))
+        self.assertEqual(p_man.returncode, 0, p_man.stdout + p_man.stderr)
+        self.assertIn("test trigger (manual)", p_man.stdout)
+        self.assertEqual(json.loads(ans_path.read_text(encoding="utf-8"))["test_trigger"], "manual")
+
+        # Invalid test_trigger in --answers JSON exits 2.
+        bad_answers = self.tmp / "bad-test-trigger-answers.json"
+        bad_answers.write_text(json.dumps({"test_trigger": "bogus"}), encoding="utf-8")
+        p_bad_ans = self.loome("init", "--to", str(proj), "--yes", "--answers", str(bad_answers))
+        self.assertEqual(p_bad_ans.returncode, 2, p_bad_ans.stdout + p_bad_ans.stderr)
+        self.assertIn("test_trigger", p_bad_ans.stderr)
+
+        # Invalid CLI flag exits 2.
+        p_bad = self.loome("init", "--to", str(proj), "--yes", "--test-trigger", "bogus")
+        self.assertEqual(p_bad.returncode, 2, p_bad.stdout + p_bad.stderr)
+        self.assertFalse((self.home / "Library" / "LaunchAgents").exists())
+        self.ok(self.loome("doctor", "--user"))
+
+    def test_scheduled_test_trigger_docs_and_decision_record(self):
+        tests_doc = (REPO / "core" / "delivery-workflow" / "docs" / "tests.md").read_text(encoding="utf-8")
+        for cid in ("TT-1", "TT-2", "TT-3"):
+            self.assertIn(f"| {cid} |", tests_doc)
+        self.assertIn("delivery.py test trigger", tests_doc)
+        for host_name in ("Claude", "Codex", "Antigravity"):
+            self.assertNotIn(host_name, tests_doc)
+
+        index = (REPO / "docs" / "decisions.md").read_text(encoding="utf-8")
+        topic = (REPO / "docs" / "decisions" / "principles-and-process.md").read_text(encoding="utf-8")
+        slug = "2026-12-01-built-in-scheduled-full-suite-test-trigger"
+        self.assertIn(f"decisions/principles-and-process.md#{slug}", index)
+        self.assertIn("## 2026-12-01 (built-in scheduled full-suite test trigger)", topic)
+        self.assertIn("我建议是这个，且内置到 loome 中，方便初始化和后续手动配置", topic)
+
 
 if __name__ == "__main__":
     unittest.main()
