@@ -29,6 +29,11 @@ TEST_TRIGGERS = ("agent-cron", "launchd", "cron", "manual")
 DEFAULT_TEST_TRIGGER = "agent-cron"
 OUTCOMES = ("passed", "failed", "no_tests", "error")
 TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,3}-[0-9a-fA-F]{8})(?:\.([Aa][Cc]\d+))?(?![0-9a-fA-F])")
+SMOKE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:@smoke|\[smoke\]|loome:\s*smoke|@Tag\(\s*[\"']smoke[\"']\s*\)|pytest\.mark\.smoke)(?![A-Za-z0-9_-])",
+    re.I,
+)
+RISK_TAG_RE = re.compile(r"(?<![A-Za-z0-9_-])risk:([a-z][a-z0-9_-]*)(?![A-Za-z0-9_-])", re.I)
 COUNT_KEYS = ("total", "passed", "failed", "errors", "skipped")
 TAIL_LINES = 30
 
@@ -71,6 +76,17 @@ def repo_config(conf, repo: str) -> dict:
             raise TestsError(f"delivery.tests.{repo}.map to {rule['to']!r} names a group `from` doesn't have")
     if rc.get("count"):
         compile_re(rc["count"], f"delivery.tests.{repo}.count")
+    risk = rc.get("risk", [])
+    if not isinstance(risk, list):
+        raise TestsError(f"delivery.tests.{repo}.risk must be a list")
+    for entry in risk:
+        if not (isinstance(entry, dict) and isinstance(entry.get("glob"), str) and entry["glob"]
+                and isinstance(entry.get("tags"), list) and entry["tags"]
+                and all(isinstance(t, str) and t for t in entry["tags"])):
+            raise TestsError(f"delivery.tests.{repo}.risk entries need `glob` and non-empty `tags` list")
+    quarantine = rc.get("quarantine", [])
+    if not isinstance(quarantine, list) or not all(isinstance(q, str) and q for q in quarantine):
+        raise TestsError(f"delivery.tests.{repo}.quarantine must be a list of path globs")
     return {**rc, "full_suite": policy}
 
 
@@ -351,6 +367,48 @@ def scan(root: Path, files: list[str]) -> dict:
     return out
 
 
+def scan_tags(root: Path, files: list[str]) -> dict:
+    """{path: {"smoke": bool, "risk": [tags]}} for test files carrying smoke or risk:<tag> markers."""
+    out = {}
+    for name in files:
+        try:
+            text = (root / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        smoke = bool(SMOKE_RE.search(text))
+        risk = sorted({m.group(1).lower() for m in RISK_TAG_RE.finditer(text)})
+        if smoke or risk:
+            out[name] = {"smoke": smoke, "risk": risk}
+    return out
+
+
+def last_failed_files(db, repo: str, stage: str = "diff") -> set[str]:
+    """Files that failed or flaked in the latest non-red run of `stage` for `repo` (SEL-4)."""
+    runs = sorted(
+        (r for r in db.q(kind="testrun")
+         if r["data"].get("repo") == repo
+         and r["data"].get("mode") == stage
+         and r["data"].get("expect") != "fail"),
+        key=lambda r: r["id"],
+    )
+    if not runs:
+        return set()
+    last = runs[-1]["data"]
+    out: set[str] = set()
+    run_files = [f for f in (last.get("files") or ()) if isinstance(f, str)]
+    failed_files = last.get("failed_files")
+    if isinstance(failed_files, (list, tuple, set)):
+        out.update(f for f in failed_files if isinstance(f, str))
+    elif last.get("outcome") == "failed":
+        out.update(run_files)
+    flaky = last.get("flaky")
+    if flaky is True:
+        out.update(run_files)
+    elif isinstance(flaky, (list, tuple, set)):
+        out.update(f for f in flaky if isinstance(f, str))
+    return out
+
+
 def scope_matches(scopes: list[str], repo: str, rel: str) -> bool:
     """True when any `<repo>:<glob>` scope in `scopes` covers `repo:rel`."""
     if not repo or not rel:
@@ -392,12 +450,25 @@ def select(conf, db, repo: str, root: Path, item: str | None = None, base: str |
     if sum(bool(x) for x in (item, base, full)) != 1:
         raise TestsError("choose exactly one of --item, --diff or --full", "usage")
     test_files = [f for f in repo_files(root) if matches(f, rc["files"])]
+    quarantine_globs = rc.get("quarantine") or []
+    quarantined = sorted(f for f in test_files if matches(f, quarantine_globs))
+    quarantine_set = set(quarantined)
     out = {"repo": repo, "root": str(root), "full_suite": rc["full_suite"], "items": [], "files": [],
-           "reasons": {}, "unmapped": [], "criteria": {}}
+           "reasons": {}, "sel_reasons": {}, "unmapped": [], "criteria": {},
+           "quarantined": quarantined, "risk_omitted": 0}
     if full:
         out.update(mode="full", command=rc["commands"]["full"])
         return out
     reasons: dict[str, list] = {}
+    sel_ids: dict[str, set[str]] = {}
+
+    def pick(path: str, sel_id: str, why: str) -> bool:
+        if path in quarantine_set:
+            return False
+        reasons.setdefault(path, []).append(why)
+        sel_ids.setdefault(path, set()).add(sel_id)
+        return True
+
     if item:
         rec, tokens = item_tokens(db, item)
         out.update(mode="item", items=sorted(r["alias"] for r in tokens.values()),
@@ -405,10 +476,11 @@ def select(conf, db, repo: str, root: Path, item: str | None = None, base: str |
         for path, hits in scan(root, test_files).items():
             for key in sorted(set(hits) & set(tokens)):
                 alias = tokens[key]["alias"]
-                reasons.setdefault(path, []).append(f"names {spoken(tokens[key])}")
-                for c in hits[key]:
-                    out["criteria"].setdefault(f"{alias}.{c}", []).append(path)
+                if pick(path, "SEL-2", f"names {spoken(tokens[key])}"):
+                    for c in hits[key]:
+                        out["criteria"].setdefault(f"{alias}.{c}", []).append(path)
     else:
+        direct_or_risk: set[str] = set()
         out.update(mode="diff", base=base)
         changed = changed_files(root, base)
         out["changed"] = changed
@@ -421,7 +493,7 @@ def select(conf, db, repo: str, root: Path, item: str | None = None, base: str |
         sources = []
         for path in changed:
             if path in test_set:
-                reasons.setdefault(path, []).append("changed")
+                pick(path, "SEL-2", "changed")
             elif not matches(path, ignore) and (root / path).is_file():  # a deleted file needs no test
                 sources.append(path)
         for path in sources:
@@ -434,12 +506,12 @@ def select(conf, db, repo: str, root: Path, item: str | None = None, base: str |
                     target = m.expand(rule["to"])
                 except (re.error, IndexError) as exc:
                     raise TestsError(f"delivery.tests.{repo}.map to {rule['to']!r}: {exc}") from exc
-                if target in test_set:
-                    reasons.setdefault(target, []).append(f"maps from {path}")
+                if target in test_set and pick(target, "SEL-2", f"maps from {path}"):
                     mapped = True
             if not mapped:
                 out["unmapped"].append(path)
         scoped = scope_aliases(db, repo, sources)
+        # Only in-force shared decisions and active derived checks participate in SEL-2 scope matching.
         dec_scoped = {
             k: v for k, v in scope_aliases(db, repo, sources, kinds=("decision",),
                                            closed_statuses=("proposed", "rejected")).items()
@@ -455,15 +527,47 @@ def select(conf, db, repo: str, root: Path, item: str | None = None, base: str |
             for path, hits in scan(root, test_files).items():
                 for key in sorted(set(hits) & set(scoped)):
                     rec, paths = scoped[key]
-                    reasons.setdefault(path, []).append(f"names {spoken(rec)}, whose scope has the change")
-                    covered.update(paths)
+                    if pick(path, "SEL-2", f"names {spoken(rec)}, whose scope has the change"):
+                        covered.update(paths)
             out["unmapped"] = [p for p in out["unmapped"] if p not in covered]
+        direct_or_risk.update(reasons)
+        # SEL-6: risk-tagged tests matching changed source paths' risk tags.
+        hit_risk_tags: set[str] = set()
+        for path in sources:
+            for rr in rc.get("risk", []):
+                if glob_re(rr["glob"]).match(path):
+                    hit_risk_tags.update(t.lower() for t in rr["tags"])
+        if hit_risk_tags:
+            out["risk_tags_hit"] = sorted(hit_risk_tags)
+        tag_hits = scan_tags(root, test_files)
+        all_risk_files = {p for p, t in tag_hits.items() if t["risk"] and p not in quarantine_set}
+        for path, tags in tag_hits.items():
+            overlap = sorted(set(tags["risk"]) & hit_risk_tags)
+            if overlap and pick(path, "SEL-6", f"risk tag {', '.join(overlap)}"):
+                direct_or_risk.add(path)
+        # SEL-4: tests that failed or flaked in the last diff run.
+        for path in sorted(last_failed_files(db, repo, stage="diff")):
+            if path in test_set:
+                pick(path, "SEL-4", "failed in last run")
+        # SEL-5: main-usage smoke set.
+        for path, tags in tag_hits.items():
+            if tags["smoke"]:
+                pick(path, "SEL-5", "smoke")
+        out["risk_omitted"] = len(all_risk_files - set(reasons))
     out["files"] = sorted(reasons)
     out["reasons"] = {k: reasons[k] for k in out["files"]}
-    if not out["files"]:
-        raise TestsError("no tests selected: write the item's tests first, or run the full suite"
-                         if item else "no tests selected for this diff; see unmapped", "empty_selection",
-                         unmapped=out["unmapped"], items=out["items"], item_names=out.get("item_names", []))
+    out["sel_reasons"] = {k: sorted(sel_ids[k]) for k in out["files"]}
+    # SEL-12: empty selection, or only smoke/last-failures matched while unmapped sources exist.
+    if not out["files"] or (not item and out["unmapped"] and not direct_or_risk):
+        if item:
+            msg = "no tests selected: write the item's tests first, or run the full suite"
+        elif out["files"]:
+            msg = "no change-covering tests selected for this diff (smoke/last-failures cannot mask unmapped sources); see unmapped"
+        else:
+            msg = "no tests selected for this diff; see unmapped"
+        raise TestsError(msg, "empty_selection",
+                         unmapped=out["unmapped"], items=out["items"], item_names=out.get("item_names", []),
+                         quarantined=quarantined)
     out["command"] = render(rc["commands"]["files"], out["files"])
     return out
 
@@ -531,6 +635,11 @@ def run(conf, db, sel: dict, *, verifies: list[str], expect: str, by: str | None
             "files": sel.get("files", []), "command": sel["command"], "exit_code": code, "counts": counts,
             "outcome": outcome, "expect": expect, "commit": commit, "dirty": dirty,
             "duration_s": duration, "output_tail": output.splitlines()[-TAIL_LINES:]}
+    for extra_key in ("sel_reasons", "unmapped", "quarantined", "risk_tags_hit"):
+        if sel.get(extra_key):
+            data[extra_key] = sel[extra_key]
+    if sel.get("mode") == "diff" and "risk_omitted" in sel:
+        data["risk_omitted"] = sel["risk_omitted"]
     return record(conf, db, data, verifies=verifies, by=by, transcript=transcript, trigger=trigger,
                   log_text=output, log_dir=log_dir)
 

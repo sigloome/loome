@@ -4,8 +4,8 @@ A feature is ready, and a bug is fixed, exactly when the tests that encode it pa
 
 Basis: decisions.md, "2026-11-28 (tests as the definition of done for project work)" (the user's request) and "… the user's answers". The survey is kept in the workspace that asked for it.
 
-- **Enforcement.** The agent follows the flow below, and the reviewer applies the [rubric](test-rubric.md). This is the way Superpowers' TDD skill works: a drawn flow and natural-language rules. No stage gate is changed for it. `delivery.py test status` gives the mechanical part of the rubric to cite.
-- **Bugs.** A bug uses the same flow, plus its red run ([bug-workflow.md](bug-workflow.md)).
+- **Enforcement.** The agent follows the flow below, and independent reviewers apply both [test-rubric.md](test-rubric.md) (`TD-1`..`TD-12`, process and run evidence) and [test-coverage-rubric.md](test-coverage-rubric.md) (`TC-1`..`TC-4` and `TA-1`..`TA-12`, chain fidelity, mock discipline and authoring completeness). This keeps Superpowers-style flow + rubric enforcement without tightening stage gates; `delivery.py test status` gives the mechanical part of `TD` to cite.
+- **Bugs.** A bug uses the same flow, plus its red run at the exposed seam (`TC-3`, [bug-workflow.md](bug-workflow.md)).
 
 ## The flow
 
@@ -73,10 +73,10 @@ Tests live where the repo already keeps them, in its own framework and style (th
 | Mode | Picks |
 | --- | --- |
 | `--item <ref>` | test files naming the item or, for an iteration, any of its tasks |
-| `--diff <base>` | changes since the merge base with `<base>`, plus uncommitted and untracked files. Picked: changed test files; test files that a `map` rule derives from a changed file and that exist; test files naming an open item whose `scopes` (`<repo>:<glob>`) cover a changed file. Changed files that match `full_triggers` switch to the full suite. Files nothing covers are listed in `unmapped` |
+| `--diff <base>` | changes since the merge base with `<base>`, plus uncommitted and untracked files. Applies `SEL-1`, `SEL-2`, `SEL-4`..`SEL-8`, `SEL-11`, `SEL-12` (`SEL-3` transitive dependents and `SEL-10` escape comparison remain build-tool/full-run follow-ups): `full_triggers` escalate to the full suite (`SEL-1`); union of changed test files, `map`-derived tests and open-item/decision/check `scopes` (`SEL-2`), last diff-run failures (`SEL-4`), `@smoke`/`[smoke]` tests (`SEL-5`), and `risk:<tag>` tests matching changed paths' `risk` tags (`SEL-6`). Quarantined files are excluded and always listed in `quarantined` (`SEL-8`). Each selected file records `sel_reasons`, and unselected risk-tagged tests are counted in `risk_omitted` (`SEL-11`). Files nothing covers are listed in `unmapped` (`SEL-7`). |
 | `--full` | the repo's full-suite command |
 
-An empty selection is an error (`empty_selection`), never a pass. With `--item` it means the tests aren't written yet. With `--diff`, cover each `unmapped` file with a test, a `map` rule or an item `scopes` entry, or run the full suite and say why.
+An empty selection is an error (`empty_selection`), never a pass (`SEL-12`). With `--item` it means the tests aren't written yet. With `--diff`, if only `smoke` or `last_failures` matched while `unmapped` sources exist (zero direct `SEL-2` or `SEL-6` matches), `select` still fails with `empty_selection` so smoke tests never mask missing coverage. Cover each `unmapped` file with a test, a `map` rule or an item `scopes` entry, or run the full suite and say why.
 
 ## The full suite
 
@@ -137,7 +137,11 @@ A run passes only with exit code 0 and at least one non-skipped test. A run whos
 | `map` | `[{"from": <regex on a changed path>, "to": <test path, \1 for groups>}]` |
 | `full_triggers` | globs whose change means the full suite: build files, lockfiles, test config |
 | `ignore` | globs never counted as unmapped, e.g. docs |
+| `risk` | `[{"glob": <path glob>, "tags": ["authz", "money", …]}]` — touching a matched path pulls in every test carrying `risk:<tag>` (`SEL-6`) |
+| `quarantine` | globs of quarantined test files excluded from selection and listed in every run (`SEL-8`) |
 | `full_suite`, `schedule` | the full-suite policy above |
+
+Test files opt into `SEL-5` and `SEL-6` via explicit markers in file text: `@smoke`, `[smoke]`, `@Tag("smoke")`, `@pytest.mark.smoke`, or `loome: smoke` for smoke tests; `risk:<tag>` (e.g. `[risk:authz]`, `@Tag("risk:money")`) for risk-tagged suites.
 
 Commands run in the checkout given by `--root` (default: the current git top level). Recipes for common runners are in `adapters/test-runners/README.md`.
 

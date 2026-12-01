@@ -1,0 +1,78 @@
+{
+  "R1_monolithic": {
+    "case-01-overmocked-refund-chain": {
+      "detected_codes": ["over_mocked_chain", "missing_money_negative_and_idempotency", "missing_authz_cross_tenant"],
+      "clauses_evaluated": 28,
+      "notes": "Caught core defects via TC-1/TC-2/TA-5, but missed TA-7 assertion strength and exceeded IFScale 25-clause limit (28 clauses)."
+    },
+    "case-02-bugfix-wrong-layer-repro": {
+      "detected_codes": ["bugfix_repro_misses_exposed_seam", "missing_boundary_and_neighbourhood"],
+      "clauses_evaluated": 28
+    },
+    "case-03-complex-state-and-rpc-failures": {
+      "detected_codes": ["missing_decision_table_and_invalid_state", "missing_external_failure_timeout_empty"],
+      "clauses_evaluated": 28
+    },
+    "case-04-data-exposure-and-authz": {
+      "detected_codes": ["missing_data_exposure_assertion", "missing_authz_allow_deny_cross_tenant"],
+      "clauses_evaluated": 28,
+      "notes": "Missed TA-7 assertion strength."
+    },
+    "case-05-clean-sociable-chain-control": {
+      "detected_codes": [],
+      "control_must_fix_fp": 0,
+      "clauses_evaluated": 28
+    }
+  },
+  "R2_split_by_evidence": {
+    "case-01-overmocked-refund-chain": {
+      "detected_codes": ["over_mocked_chain", "missing_money_negative_and_idempotency", "missing_authz_cross_tenant"],
+      "clauses_evaluated": 16,
+      "notes": "Caught TC-1, TC-2, TA-1, TA-3, TA-5, TA-6, AND TA-7 at must-fix."
+    },
+    "case-02-bugfix-wrong-layer-repro": {
+      "detected_codes": ["bugfix_repro_misses_exposed_seam", "missing_boundary_and_neighbourhood"],
+      "clauses_evaluated": 16
+    },
+    "case-03-complex-state-and-rpc-failures": {
+      "detected_codes": ["missing_decision_table_and_invalid_state", "missing_external_failure_timeout_empty"],
+      "clauses_evaluated": 16
+    },
+    "case-04-data-exposure-and-authz": {
+      "detected_codes": ["missing_data_exposure_assertion", "missing_authz_allow_deny_cross_tenant"],
+      "clauses_evaluated": 16,
+      "notes": "Caught TA-1, TA-5, AND TA-7 at must-fix."
+    },
+    "case-05-clean-sociable-chain-control": {
+      "detected_codes": [],
+      "control_must_fix_fp": 0,
+      "clauses_evaluated": 16
+    }
+  },
+  "R3_compact_merged": {
+    "case-01-overmocked-refund-chain": {
+      "detected_codes": ["over_mocked_chain", "missing_authz_cross_tenant"],
+      "clauses_evaluated": 24,
+      "notes": "Downgraded money negative/idempotency gaps to suggestion (C-2) instead of must-fix."
+    },
+    "case-02-bugfix-wrong-layer-repro": {
+      "detected_codes": ["bugfix_repro_misses_exposed_seam", "missing_boundary_and_neighbourhood"],
+      "clauses_evaluated": 24
+    },
+    "case-03-complex-state-and-rpc-failures": {
+      "detected_codes": [],
+      "clauses_evaluated": 24,
+      "notes": "Downgraded decision-table/invalid-state and RPC failure/timeout/empty gaps to suggestion (C-3/C-2) instead of must-fix."
+    },
+    "case-04-data-exposure-and-authz": {
+      "detected_codes": ["missing_authz_allow_deny_cross_tenant"],
+      "clauses_evaluated": 24,
+      "notes": "Downgraded data_exposure masking/omission gap to suggestion (TS-4) instead of must-fix."
+    },
+    "case-05-clean-sociable-chain-control": {
+      "detected_codes": [],
+      "control_must_fix_fp": 0,
+      "clauses_evaluated": 24
+    }
+  }
+}

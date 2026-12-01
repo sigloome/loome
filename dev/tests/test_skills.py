@@ -104,6 +104,28 @@ class SkillTests(unittest.TestCase):
             self.assertNotIn(tool_name, delegation.lower())
             self.assertNotIn(tool_name, router.lower())
 
+    def test_test_coverage_rubric_ifscale_and_wiring(self):
+        rubric = (REPO / "core/delivery-workflow/docs/test-coverage-rubric.md").read_text(encoding="utf-8")
+        self.assertIn("| ID | Check: passes when | When | Level |", rubric)
+        clauses = re.findall(r"(?m)^\|\s*(T[CA]-\d+)\s*\|", rubric)
+        self.assertLessEqual(len(clauses), 25, f"exceeds IFScale 25-clause limit: {len(clauses)}")
+        for cid in ("TC-1", "TC-2", "TC-3", "TC-4", "TA-1", "TA-2", "TA-3", "TA-4",
+                    "TA-5", "TA-6", "TA-7", "TA-8", "TA-9", "TA-10", "TA-11", "TA-12"):
+            self.assertIn(cid, clauses)
+        dev_skill = (REPO / "core/skills/development-workflow/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("test-coverage-rubric.md", dev_skill)
+        rev_proc = (REPO / "core/skills/reviewing-changes/references/review-process.md").read_text(encoding="utf-8")
+        self.assertIn("test-coverage-rubric.md", rev_proc)
+        dim_idx = (REPO / "core/skills/reviewing-changes/references/dimensions/index.md").read_text(encoding="utf-8")
+        self.assertIn("test-coverage-rubric.md", dim_idx)
+        import json, subprocess, sys
+        proc = subprocess.run(
+            [sys.executable, "-B", str(REPO / "dev/bench/test_coverage_rubric/run_bench.py"),
+             "--results", str(REPO / "dev/bench/test_coverage_rubric/results_20261201.json"), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(proc.stdout)["winners"], ["R2_split_by_evidence"])
+
 
 if __name__ == "__main__":
     unittest.main()

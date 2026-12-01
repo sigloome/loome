@@ -2,6 +2,22 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (chain-level test coverage, benchmark-gated rubric rollout, and workspace test config)
+
+Labels: type=process, scope=loome
+
+Extends "2026-11-28 (tests as the definition of done: the user's answers)" and "2026-11-30 (shared engineering core: the user's answers)" (Q3).
+
+- **Full rollout:** land the test-selection engine (`SEL-1`..`SEL-12`) in `testing.py`, land the chain-coverage & authoring-completeness rubric (`TA` + chain/mock discipline) across `development-workflow` and `reviewing-changes`, reinstall `~/.loome`, and configure `delivery.tests` for `loome-workspace` business repos.
+- **Benchmark-gated for uncertain choices:** apply "2026-12-01 (benchmark-gated harness design for uncertain research-derived pipelines)" to ambiguous design trade-offs (e.g., `SEL` unmapped/smoke edge semantics and rubric split/wording) before finalizing.
+- **Keep lightweight `gates.py`:** retain the 2026-11-28 Superpowers-style flow graph + independent review Must-fix rubric enforcement; hard mechanical blocking stays opt-in via `merge_check: enforce`.
+- **Notify running sessions:** send a prompt notice to active peer sessions immediately so in-flight work maintains chain-level and regression tests.
+
+### 用户原话
+
+> A1: 完整落地，并且选型模糊的部分需要先用 benmark 验证再落地，并且先通知其他当前运行的 session 需要有对应的用例等维护（先用 prompt 发送就行）
+> A2: (Recommended) 保持 11-28 决策：用流程图 + 独立评审 Must-fix rubric 约束，gates.py 维持轻量（后续需要强阻断时走 merge_check: enforce）
+
 ## 2026-12-01 (automatic feedback chain: default agent cronjob trigger and rollout)
 
 Labels: type=product, scope=loome

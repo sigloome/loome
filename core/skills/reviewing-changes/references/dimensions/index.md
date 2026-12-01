@@ -7,6 +7,7 @@ Each document is a review document that can be issued independently to a review 
 - [consistency.md](consistency.md): consistency and reuse (CS). Mainly based on similar implementations repo-wide and written conventions.
 - [verification.md](verification.md): tests and delivery evidence: tests (TS), requirement conformance and delivery (DV), including decision conformance (DV-11). Mainly based on test code, requirement sources and records, the recorded decisions, and build artifacts.
 - `<loome>/core/delivery-workflow/docs/test-rubric.md`: tests as the definition of done (TD): each acceptance criterion and bug has its named test, red-then-green for bugs, recorded runs for the item, the diff and the full-suite policy. Mainly based on `delivery.py test status` output and `testrun` records. It lives with the delivery workflow because the development flow applies the same checks.
+- `<loome>/core/delivery-workflow/docs/test-coverage-rubric.md`: test coverage, chain fidelity and authoring completeness (TC, TA): sociable chain tests across changed seams, external-only mock discipline, bugfix seam-layer reproduction, layer/boundary plan, equivalence classes, boundaries, complex decision tables/state machines, risk-tag negative cases, external-call failure handling, and assertion strength. Kept separate from `test-rubric.md` by evidence source (diff + production/test code) and to stay within the 25-clause limit.
 
 ## Numbering and corresponding standards
 

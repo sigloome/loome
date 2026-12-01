@@ -1,0 +1,252 @@
+{
+  "manifest": {
+    "id": "bench-test-selection-sel-v1",
+    "created": "2026-12-01",
+    "purpose": "Compare SEL-1..SEL-12 unmapped/smoke/risk/quarantine selection policies across realistic business & harness repo change scenarios."
+  },
+  "scenarios": [
+    {
+      "id": "01-mapped-plus-smoke",
+      "description": "Normal feature change mapped via map rule; smoke test also selected alongside mapped test.",
+      "repo": "app",
+      "config": {
+        "files": ["tests/test_*.py"],
+        "map": [{"from": "src/(.*)\\.py", "to": "tests/test_\\1.py"}],
+        "full_triggers": ["requirements.txt"],
+        "ignore": ["**/*.md"],
+        "risk": [{"glob": "src/pay/**", "tags": ["money"]}],
+        "quarantine": []
+      },
+      "test_files": ["tests/test_cart.py", "tests/test_smoke_journey.py", "tests/test_pay_risk.py"],
+      "test_tags": {
+        "tests/test_smoke_journey.py": {"smoke": true},
+        "tests/test_pay_risk.py": {"risk": ["money"]}
+      },
+      "changed": ["src/cart.py"],
+      "expected": {
+        "mode": "diff",
+        "error": null,
+        "must_include": ["tests/test_cart.py", "tests/test_smoke_journey.py"],
+        "must_exclude": ["tests/test_pay_risk.py"],
+        "unmapped": [],
+        "risk_omitted": 1
+      }
+    },
+    {
+      "id": "02-smoke-must-not-mask-unmapped",
+      "description": "SEL-12: Changed source is unmapped; smoke test exists but must NOT mask missing coverage.",
+      "repo": "app",
+      "config": {
+        "files": ["tests/test_*.py"],
+        "map": [{"from": "src/(.*)\\.py", "to": "tests/test_\\1.py"}],
+        "full_triggers": [],
+        "ignore": [],
+        "risk": [],
+        "quarantine": []
+      },
+      "test_files": ["tests/test_smoke_journey.py"],
+      "test_tags": {
+        "tests/test_smoke_journey.py": {"smoke": true}
+      },
+      "changed": ["src/new_untested_feature.py"],
+      "expected": {
+        "mode": "diff",
+        "error": "empty_selection",
+        "unmapped": ["src/new_untested_feature.py"]
+      }
+    },
+    {
+      "id": "03-partial-mapped-plus-unmapped-warning",
+      "description": "One changed file has a mapped test, another helper is unmapped: select mapped + smoke and report unmapped without blocking selection.",
+      "repo": "app",
+      "config": {
+        "files": ["tests/test_*.py"],
+        "map": [{"from": "src/(.*)\\.py", "to": "tests/test_\\1.py"}],
+        "full_triggers": [],
+        "ignore": [],
+        "risk": [],
+        "quarantine": []
+      },
+      "test_files": ["tests/test_cart.py", "tests/test_smoke.py"],
+      "test_tags": {
+        "tests/test_smoke.py": {"smoke": true}
+      },
+      "changed": ["src/cart.py", "src/helper.py"],
+      "expected": {
+        "mode": "diff",
+        "error": null,
+        "must_include": ["tests/test_cart.py", "tests/test_smoke.py"],
+        "unmapped": ["src/helper.py"]
+      }
+    },
+    {
+      "id": "04-risk-tag-pull-in-authz-money",
+      "description": "SEL-6: Changed file in authz middleware has no 1:1 map rule, but pulls in all risk:authz tests across the repo.",
+      "repo": "demo-app",
+      "config": {
+        "files": ["tests/test_*.py"],
+        "map": [{"from": "src/(.*)\\.py", "to": "tests/test_\\1.py"}],
+        "full_triggers": [],
+        "ignore": [],
+        "risk": [
+          {"glob": "src/auth/**", "tags": ["authz"]},
+          {"glob": "src/billing/**", "tags": ["money"]}
+        ],
+        "quarantine": []
+      },
+      "test_files": ["tests/test_tenant_guard.py", "tests/test_refund.py", "tests/test_smoke.py"],
+      "test_tags": {
+        "tests/test_tenant_guard.py": {"risk": ["authz"]},
+        "tests/test_refund.py": {"risk": ["money"]},
+        "tests/test_smoke.py": {"smoke": true}
+      },
+      "changed": ["src/auth/jwt_filter.py"],
+      "expected": {
+        "mode": "diff",
+        "error": null,
+        "must_include": ["tests/test_tenant_guard.py", "tests/test_smoke.py"],
+        "must_exclude": ["tests/test_refund.py"],
+        "unmapped": ["src/auth/jwt_filter.py"],
+        "risk_omitted": 1
+      }
+    },
+    {
+      "id": "05-quarantine-excluded-and-visible",
+      "description": "SEL-8: Quarantined test is never selected (even when tagged smoke/risk) but stays listed in quarantined.",
+      "repo": "app",
+      "config": {
+        "files": ["tests/test_*.py"],
+        "map": [{"from": "src/(.*)\\.py", "to": "tests/test_\\1.py"}],
+        "full_triggers": [],
+        "ignore": [],
+        "risk": [{"glob": "src/pay/**", "tags": ["money"]}],
+        "quarantine": ["tests/test_flaky_pay.py"]
+      },
+      "test_files": ["tests/test_pay.py", "tests/test_flaky_pay.py"],
+      "test_tags": {
+        "tests/test_pay.py": {"risk": ["money"]},
+        "tests/test_flaky_pay.py": {"smoke": true, "risk": ["money"]}
+      },
+      "changed": ["src/pay/charge.py"],
+      "expected": {
+        "mode": "diff",
+        "error": null,
+        "must_include": ["tests/test_pay.py"],
+        "must_exclude": ["tests/test_flaky_pay.py"],
+        "quarantined": ["tests/test_flaky_pay.py"],
+        "risk_omitted": 0
+      }
+    },
+    {
+      "id": "06-last-failures-reselected",
+      "description": "SEL-4: Previously failed test is re-selected alongside mapped change, but does not mask an unmapped-only diff.",
+      "repo": "app",
+      "config": {
+        "files": ["tests/test_*.py"],
+        "map": [{"from": "src/(.*)\\.py", "to": "tests/test_\\1.py"}],
+        "full_triggers": [],
+        "ignore": [],
+        "risk": [],
+        "quarantine": []
+      },
+      "test_files": ["tests/test_cart.py", "tests/test_prev_fail.py"],
+      "last_failures": ["tests/test_prev_fail.py"],
+      "changed": ["src/cart.py"],
+      "expected": {
+        "mode": "diff",
+        "error": null,
+        "must_include": ["tests/test_cart.py", "tests/test_prev_fail.py"],
+        "unmapped": []
+      }
+    },
+    {
+      "id": "07-last-failure-cannot-mask-unmapped",
+      "description": "SEL-12: Only a stale last_failure exists while changed file is completely unmapped -> must fail empty_selection.",
+      "repo": "app",
+      "config": {
+        "files": ["tests/test_*.py"],
+        "map": [{"from": "src/(.*)\\.py", "to": "tests/test_\\1.py"}],
+        "full_triggers": [],
+        "ignore": [],
+        "risk": [],
+        "quarantine": []
+      },
+      "test_files": ["tests/test_prev_fail.py"],
+      "last_failures": ["tests/test_prev_fail.py"],
+      "changed": ["src/brand_new.py"],
+      "expected": {
+        "mode": "diff",
+        "error": "empty_selection",
+        "unmapped": ["src/brand_new.py"]
+      }
+    },
+    {
+      "id": "08-full-trigger-overrides",
+      "description": "SEL-1: Build/config trigger forces full suite.",
+      "repo": "app",
+      "config": {
+        "files": ["tests/test_*.py"],
+        "map": [],
+        "full_triggers": ["pom.xml", "**/pom.xml"],
+        "ignore": [],
+        "risk": [],
+        "quarantine": ["tests/test_q.py"]
+      },
+      "test_files": ["tests/test_a.py", "tests/test_q.py"],
+      "changed": ["sub/pom.xml", "src/x.py"],
+      "expected": {
+        "mode": "full",
+        "error": null,
+        "quarantined": ["tests/test_q.py"]
+      }
+    },
+    {
+      "id": "09-scoped-item-covers-unmapped",
+      "description": "SEL-2: Item scopes cover changed file and pull in tagged test even without 1:1 map rule.",
+      "repo": "app",
+      "config": {
+        "files": ["tests/test_*.py"],
+        "map": [],
+        "full_triggers": [],
+        "ignore": [],
+        "risk": [],
+        "quarantine": []
+      },
+      "test_files": ["tests/test_checkout_flow.py"],
+      "test_tags": {
+        "tests/test_checkout_flow.py": {"aliases": ["IT-12345678"]}
+      },
+      "scoped_items": [
+        {"alias": "IT-12345678", "scopes": ["app:src/checkout/**"]}
+      ],
+      "changed": ["src/checkout/order_flow.py"],
+      "expected": {
+        "mode": "diff",
+        "error": null,
+        "must_include": ["tests/test_checkout_flow.py"],
+        "unmapped": []
+      }
+    },
+    {
+      "id": "10-changed-test-plus-unmapped-helper",
+      "description": "Changed test file in diff + unmapped helper -> runs changed test and lists unmapped helper.",
+      "repo": "app",
+      "config": {
+        "files": ["tests/test_*.py"],
+        "map": [],
+        "full_triggers": [],
+        "ignore": [],
+        "risk": [],
+        "quarantine": []
+      },
+      "test_files": ["tests/test_chain.py"],
+      "changed": ["tests/test_chain.py", "src/new_helper.py"],
+      "expected": {
+        "mode": "diff",
+        "error": null,
+        "must_include": ["tests/test_chain.py"],
+        "unmapped": ["src/new_helper.py"]
+      }
+    }
+  ]
+}

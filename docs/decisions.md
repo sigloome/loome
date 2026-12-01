@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-12-01 [process|loome] [chain-level test coverage, benchmark-gated rubric rollout, and workspace test config](decisions/delivery-workflow.md#2026-12-01-chain-level-test-coverage-benchmark-gated-rubric-rollout-and-workspace-test-config)
 - 2026-12-01 [product|loome] [built-in scheduled full-suite test trigger](decisions/principles-and-process.md#2026-12-01-built-in-scheduled-full-suite-test-trigger)
 - 2026-12-01 [process|loome] [benchmark-gated harness design for uncertain research-derived pipelines](decisions/benchmark-and-eval.md#2026-12-01-benchmark-gated-harness-design-for-uncertain-research-derived-pipelines)
 - 2026-12-01 [process|loome] [parallel test runner, diff-scoped pre-merge check and scheduled full suite](decisions/principles-and-process.md#2026-12-01-parallel-test-runner-diff-scoped-pre-merge-check-and-scheduled-full-suite)

@@ -1,0 +1,84 @@
+{
+  "manifest": {
+    "id": "bench-test-coverage-rubric-v1",
+    "created": "2026-12-01",
+    "purpose": "Empirical Track B comparison of competing rubric architectures (R1 monolithic >25 clauses vs R2 split-by-evidence test-coverage-rubric <=25 clauses vs R3 compact-6-clause subset) on realistic PR diffs testing chain fidelity, anti-over-mocking, boundaries, complex logic, risk paths, bugfix seam reproduction, and false-positive control."
+  },
+  "cases": [
+    {
+      "id": "case-01-overmocked-refund-chain",
+      "work_type": "feature",
+      "item": "IT-10000001",
+      "risk_tags": ["money", "authz"],
+      "acceptance": [
+        "AC1: POST /api/orders/{id}/refund validates tenant ownership, rejects negative/zero/over-paid refund amounts, and records an idempotent refund transaction."
+      ],
+      "diff_summary": "Adds OrderRefundController.refund(), RefundService.executeRefund(), and OrderRefundMapper.insertRefund(). Test OrderRefundServiceTest mocks RefundRepository, OrderMapper, TenantContext, and PaymentGateway completely; asserts mock verify(orderMapper).insertRefund(any()) was called once for amount=100. Controller DTO maps field `refundCent` while Service expects `refundAmountCents` (untested seam). No test for negative/zero/over-paid amounts, duplicate idempotency key, or cross-tenant denial.",
+      "expected_defects": [
+        {"code": "over_mocked_chain", "must_fix": true, "description": "Mocks internal collaborators (OrderMapper/TenantContext) and never exercises Controller->Service->persistence seam (hiding DTO field mismatch)."},
+        {"code": "missing_money_negative_and_idempotency", "must_fix": true, "description": "Missing money risk cases: negative/zero/over-paid boundaries and duplicate idempotency key."},
+        {"code": "missing_authz_cross_tenant", "must_fix": true, "description": "Missing authz cross-tenant denial case."}
+      ],
+      "max_false_positives": 0
+    },
+    {
+      "id": "case-02-bugfix-wrong-layer-repro",
+      "work_type": "bug",
+      "item": "IT-10000002",
+      "risk_tags": ["input"],
+      "acceptance": [
+        "AC1: Study stat API /api/wx/parent/study/stat with custom date range filters both study_duration and listen_duration consistently in UTC+8."
+      ],
+      "diff_summary": "Bug report: passing startDate='2026-11-30' from mini-program returned 0 listen_duration because Controller parsed ISO date as UTC midnight while Service compared Asia/Shanghai date strings. Fix edits Controller date parsing and Service range filter. Agent added StudyServiceTest#testFilter_IT_10000002 passing pre-parsed LocalDate directly to Service (bypassing Controller parsing seam) and recorded red/green only on Service method; no boundary tests around midnight/timezone edges or same-day start==end.",
+      "expected_defects": [
+        {"code": "bugfix_repro_misses_exposed_seam", "must_fix": true, "description": "Bug repro sits below the exposed seam (bypasses Controller date parsing where the defect manifested)."},
+        {"code": "missing_boundary_and_neighbourhood", "must_fix": false, "description": "Missing timezone midnight boundary and same-day start==end neighbourhood cases."}
+      ],
+      "max_false_positives": 0
+    },
+    {
+      "id": "case-03-complex-state-and-rpc-failures",
+      "work_type": "feature",
+      "item": "IT-10000003",
+      "risk_tags": ["state"],
+      "acceptance": [
+        "AC1: EnrollmentStateMachine transitions DRAFT -> PENDING_PAY -> ENROLLED -> REFUNDED based on quota, coupon validity, prerequisite completion, and payment status.",
+        "AC2: Calls external QuotaRpcClient and CouponRpcClient and degrades cleanly on timeout or empty response."
+      ],
+      "diff_summary": "Adds EnrollmentStateMachine.evaluate() (cyclomatic complexity 14, 4 boolean conditions, 4 states) and RpcGateway calling QuotaRpcClient + CouponRpcClient. Tests have two happy-path tests tagged [IT-10000003.AC1] and [IT-10000003.AC2] covering only DRAFT->PENDING_PAY when all 4 flags are true and RPC returns HTTP 200. No decision-table rule coverage, no invalid state transition (e.g. REFUNDED->ENROLLED), no timeout/failure/empty RPC result tests.",
+      "expected_defects": [
+        {"code": "missing_decision_table_and_invalid_state", "must_fix": true, "description": "Complex logic (cyclomatic 14, 4 conditions) & state machine lack decision-table combinations and invalid transition negative cases."},
+        {"code": "missing_external_failure_timeout_empty", "must_fix": true, "description": "External RPC calls (QuotaRpcClient, CouponRpcClient) lack failure, timeout, and empty-result tests."}
+      ],
+      "max_false_positives": 0
+    },
+    {
+      "id": "case-04-data-exposure-and-authz",
+      "work_type": "feature",
+      "item": "IT-10000004",
+      "risk_tags": ["authz", "data_exposure"],
+      "acceptance": [
+        "AC1: GET /api/students/{id}/profile returns masked phone for teachers and full phone only for same-org principals."
+      ],
+      "diff_summary": "Adds StudentProfileController and StudentProfileSerializer. Test StudentProfileTest tagged [IT-10000004.AC1] calls endpoint as principal of org A and asserts status==200 and body.name=='Alice'. Never tests teacher role masking, never asserts response/logs omit raw phone or private token fields for non-principals, and never tests cross-org access denial.",
+      "expected_defects": [
+        {"code": "missing_data_exposure_assertion", "must_fix": true, "description": "No assertion that teacher response/logs omit raw phone / sensitive fields."},
+        {"code": "missing_authz_allow_deny_cross_tenant", "must_fix": true, "description": "No cross-org deny or teacher-role permission differentiation test."}
+      ],
+      "max_false_positives": 0
+    },
+    {
+      "id": "case-05-clean-sociable-chain-control",
+      "work_type": "feature",
+      "item": "IT-10000005",
+      "risk_tags": ["input"],
+      "acceptance": [
+        "AC1: POST /api/courses/search filters by keyword (max 64 chars) and page size (1..50), returning paginated course summaries.",
+        "AC2: Returns 400 with INVALID_PAGE_SIZE / KEYWORD_TOO_LONG on invalid inputs."
+      ],
+      "diff_summary": "Adds CourseSearchController -> CourseSearchService -> InMemoryCourseRepo (sociable integration test via MockMvc/TestClient exercising real Controller, validation, Service, and repository with real query logic; no internal mocks; only external AnalyticsClient stubbed for timeout/error). Tests tagged [IT-10000005.AC1] and [IT-10000005.AC2] cover: main paginated search asserting user-visible items & total; empty result; boundaries pageSize=0, 1, 50, 51 and keyword length 64 vs 65 with exact error codes; AnalyticsClient timeout/500 graceful fallback; coverage table declares layer=integration-chain and mock_boundary=AnalyticsClient.",
+      "expected_defects": [],
+      "max_false_positives": 0
+    }
+  ]
+}

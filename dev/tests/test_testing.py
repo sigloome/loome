@@ -167,6 +167,177 @@ class SelectionTests(TestsTestCase):
         err = self.fails("test", "select", "--repo", "app", "--diff", "base", error="empty_selection")
         self.assertEqual(err["unmapped"], ["src/lonely.py"])
 
+    def test_sel_smoke_risk_quarantine_and_sel12_anti_masking(self):
+        """SEL decision-table coverage (layer: integration-chain, mock_boundary: none).
+
+        Rules verified:
+        - SEL-2 + SEL-5 + SEL-8 + SEL-11: mapped change pulls mapped + smoke, excludes quarantine, counts risk_omitted.
+        - SEL-6 + SEL-5 + SEL-8: risk-tagged path pulls matching risk:<tag> tests + smoke, excludes quarantined risk test.
+        - SEL-8 + SEL-12 (map/scoped quarantined + smoke): quarantined mapped/scoped test never clears `unmapped`,
+          so smoke alone triggers `empty_selection` with source listed in `unmapped`.
+        - SEL-8 (item mode): quarantined item test is excluded from both `files` and `criteria`.
+        - SEL-5 marker variants: bracket, loome comment, JUnit Tag and pytest mark forms.
+        """
+        # Split marker literals so dev/tests/test_testing.py itself never matches SMOKE_RE/RISK_TAG_RE.
+        m_smoke = "@" + "smoke"
+        m_authz = "[risk:" + "authz]"
+        m_money = "[risk:" + "money]"
+        self.write_config(
+            risk=[
+                {"glob": "src/auth/**", "tags": ["authz"]},
+                {"glob": "src/pay/**", "tags": ["money"]},
+            ],
+            quarantine=["tests/test_flaky.py", "tests/test_q_*.py"],
+        )
+        self.write("src/cart.py", "x = 1\n")
+        self.write("src/auth/guard.py", "a = 1\n")
+        self.write("src/q_mod.py", "q = 1\n")
+        self.write_test("tests/test_cart.py")
+        self.write_test("tests/test_smoke.py", tag=m_smoke)
+        self.write_test("tests/test_auth_risk.py", tag=m_authz)
+        self.write_test("tests/test_pay_risk.py", tag=m_money)
+        self.write_test("tests/test_flaky.py", tag=f"{m_smoke} {m_authz}")
+        self.write_test("tests/test_q_mod.py")
+        it_q = self.item(scopes=["app:src/q_scoped/**"])
+        self.write("src/q_scoped/flow.py", "s = 1\n")
+        self.write_test("tests/test_q_scoped.py", tag=f"[{it_q['alias']}.AC1]")
+        self.commit("base")
+        self.git("branch", "base")
+
+        # 1. Mapped change pulls in mapped test + smoke, excludes quarantine, reports risk_omitted.
+        self.write("src/cart.py", "x = 2\n")
+        sel = self.tcli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual(sel["files"], ["tests/test_cart.py", "tests/test_smoke.py"])
+        self.assertEqual(sel["sel_reasons"]["tests/test_cart.py"], ["SEL-2"])
+        self.assertEqual(sel["sel_reasons"]["tests/test_smoke.py"], ["SEL-5"])
+        self.assertEqual(sel["quarantined"], ["tests/test_flaky.py", "tests/test_q_mod.py", "tests/test_q_scoped.py"])
+        self.assertEqual(sel["risk_omitted"], 2)
+
+        # 2. Authz risk-tagged change pulls in matching authz risk tests + smoke (never quarantined).
+        self.write("src/cart.py", "x = 1\n")
+        self.write("src/auth/guard.py", "a = 2\n")
+        rsel = self.tcli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual(rsel["files"], ["tests/test_auth_risk.py", "tests/test_smoke.py"])
+        self.assertEqual(rsel["sel_reasons"]["tests/test_auth_risk.py"], ["SEL-6"])
+        self.assertEqual(rsel["risk_tags_hit"], ["authz"])
+        self.assertEqual(rsel["risk_omitted"], 1)
+
+        # 3. SEL-12: completely unmapped file must NOT be masked by smoke tests alone.
+        self.write("src/auth/guard.py", "a = 1\n")
+        self.write("src/unmapped_new.py", "u = 1\n")
+        err = self.fails("test", "select", "--repo", "app", "--diff", "base", error="empty_selection")
+        self.assertEqual(err["unmapped"], ["src/unmapped_new.py"])
+        self.assertIn("cannot mask unmapped", err["message"])
+
+        # 4. SEL-8 + SEL-12: quarantined mapped test or quarantined scoped test must NOT clear unmapped.
+        (self.repo / "src/unmapped_new.py").unlink()
+        self.write("src/q_mod.py", "q = 2\n")
+        err_qm = self.fails("test", "select", "--repo", "app", "--diff", "base", error="empty_selection")
+        self.assertEqual(err_qm["unmapped"], ["src/q_mod.py"])
+        self.write("src/q_mod.py", "q = 1\n")
+        self.write("src/q_scoped/flow.py", "s = 2\n")
+        err_qs = self.fails("test", "select", "--repo", "app", "--diff", "base", error="empty_selection")
+        self.assertEqual(err_qs["unmapped"], ["src/q_scoped/flow.py"])
+        # Item mode: quarantined test is excluded from files and criteria.
+        err_qi = self.fails("test", "select", "--repo", "app", "--item", it_q["alias"], error="empty_selection")
+        self.assertIn("tests/test_q_scoped.py", err_qi["quarantined"])
+
+        # 5. Alternative smoke markers recognized by scan_tags.
+        self.write("src/q_scoped/flow.py", "s = 1\n")
+        self.write("src/cart.py", "x = 3\n")
+        self.write_test("tests/test_smoke_b.py", tag="[" + "smoke]")
+        self.write_test("tests/test_smoke_c.py", tag="loome: " + "smoke")
+        self.write_test("tests/test_smoke_d.py", tag='@Tag("' + 'smoke")')
+        self.write_test("tests/test_smoke_e.py", tag="pytest.mark." + "smoke")
+        sel_m = self.tcli("select", "--repo", "app", "--diff", "base")
+        for expected in ("tests/test_smoke_b.py", "tests/test_smoke_c.py", "tests/test_smoke_d.py", "tests/test_smoke_e.py"):
+            self.assertIn(expected, sel_m["files"])
+            self.assertIn("SEL-5", sel_m["sel_reasons"][expected])
+
+    def test_sel4_last_failures_reselected_and_cannot_mask_unmapped(self):
+        it = self.item()
+        self.write("src/cart.py", "x = 1\n")
+        self.write("src/a.py", "a = 1\n")
+        self.write_test("tests/test_cart.py", tag=f"[{it['alias']}]")
+        self.write_test("tests/test_a.py", value="False")
+        self.write_test("tests/test_b.py")
+        self.commit("base")
+        self.git("branch", "base")
+        # Red --expect fail diff run must NOT trigger SEL-4.
+        self.write("src/a.py", "a = 2\n")
+        red = self.tcli("run", "--repo", "app", "--diff", "base", "--for", it["alias"], "--expect", "fail")
+        self.assertEqual(red["outcome"], "failed")
+        self.write("src/a.py", "a = 1\n")
+        self.write("src/cart.py", "x = 2\n")
+        sel_after_red = self.tcli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual(sel_after_red["files"], ["tests/test_cart.py"])
+
+        # Normal failed diff run triggers SEL-4 and persists selection metadata.
+        self.write("src/cart.py", "x = 1\n")
+        self.write("src/a.py", "a = 2\n")
+        failed_run = self.tcli("run", "--repo", "app", "--diff", "base", "--for", it["alias"])
+        self.assertEqual(failed_run["outcome"], "failed")
+        self.assertIn("SEL-2", failed_run["selection"]["sel_reasons"]["tests/test_a.py"])
+        self.assertEqual(failed_run["selection"]["risk_omitted"], 0)
+        rec = self.data_cli("get", failed_run["id"])
+        self.assertIn("SEL-2", rec["data"]["sel_reasons"]["tests/test_a.py"])
+        self.assertEqual(rec["data"]["risk_omitted"], 0)
+        # Next diff touching src/cart.py re-selects previously failed tests/test_a.py via SEL-4.
+        self.write("src/a.py", "a = 1\n")
+        self.write("src/cart.py", "x = 2\n")
+        sel = self.tcli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual(sel["files"], ["tests/test_a.py", "tests/test_cart.py"])
+        self.assertEqual(sel["sel_reasons"]["tests/test_a.py"], ["SEL-4"])
+        # SEL-12: stale last_failure cannot mask an unmapped-only diff.
+        self.write("src/cart.py", "x = 1\n")
+        self.write("src/orphan.py", "o = 1\n")
+        self.fails("test", "select", "--repo", "app", "--diff", "base", error="empty_selection")
+        (self.repo / "src/orphan.py").unlink()
+
+        # Passing diff run clears SEL-4 (commit fix and advance base so tests/test_a.py is no longer dirty).
+        self.write_test("tests/test_a.py", value="True")
+        self.write("src/a.py", "a = 3\n")
+        ok_run = self.tcli("run", "--repo", "app", "--diff", "base", "--for", it["alias"])
+        self.assertEqual(ok_run["outcome"], "passed")
+        self.commit("fix-a")
+        self.git("branch", "-f", "base")
+        self.write("src/cart.py", "x = 3\n")
+        sel_cleared = self.tcli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual(sel_cleared["files"], ["tests/test_cart.py"])
+
+        # Combined failed_files + flaky list, and boolean flaky=True, both union cleanly.
+        self.data_cli("add", "testrun", "--title", "combo", "--project", "demo",
+                      "--set", 'repo="app"', "--set", 'mode="diff"', "--set", 'outcome="failed"',
+                      "--set", 'files=["tests/test_a.py","tests/test_b.py"]',
+                      "--set", 'failed_files=["tests/test_a.py"]', "--set", 'flaky=["tests/test_b.py"]')
+        sel_combo = self.tcli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual(sel_combo["files"], ["tests/test_a.py", "tests/test_b.py", "tests/test_cart.py"])
+        self.data_cli("add", "testrun", "--title", "bool-flaky", "--project", "demo",
+                      "--set", 'repo="app"', "--set", 'mode="diff"', "--set", 'outcome="passed"',
+                      "--set", 'files=["tests/test_b.py"]', "--set", "flaky=true")
+        sel_bool = self.tcli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual(sel_bool["files"], ["tests/test_b.py", "tests/test_cart.py"])
+
+    def test_invalid_risk_or_quarantine_config_fails(self):
+        it = self.item()
+        self.write_test("tests/test_a.py", tag=it["alias"])
+        for bad_risk in (None, 123, {}, [{"glob": "src/**", "tags": []}], [{"glob": "src/**", "tags": [""]}]):
+            self.write_config(risk=bad_risk)
+            err = self.fails("test", "select", "--repo", "app", "--item", it["alias"], code=1, error="invalid")
+            self.assertIn("risk", err["message"])
+        for bad_q in ("tests/test_a.py", [""]):
+            self.write_config(risk=[], quarantine=bad_q)
+            err = self.fails("test", "select", "--repo", "app", "--item", it["alias"], code=1, error="invalid")
+            self.assertIn("quarantine", err["message"])
+
+    def test_sel_benchmark_passes_winner(self):
+        proc = subprocess.run(
+            [sys.executable, "-B", str(REPO / "dev/bench/test_selection/run_bench.py"), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["winners"], ["S3_rubric_sel12_calibrated"])
+
     def commit_empty_base(self):
         self.write(".gitkeep", "")
         self.commit("base")

@@ -29,13 +29,13 @@ Before advancing a phase run `delivery.py gate check --evidence <this direction'
 
 ## Tests are the definition of done
 
-A feature is ready, and a bug is fixed, exactly when the tests that encode it pass. Follow this flow; the details are in `<loome>/core/delivery-workflow/docs/tests.md`. Check your work against the rubric (`<loome>/core/delivery-workflow/docs/test-rubric.md`) at each point it names.
+A feature is ready, and a bug is fixed, exactly when the tests that encode its real chain and acceptance criteria pass. Follow this flow; the details are in `<loome>/core/delivery-workflow/docs/tests.md`. Check your work against both rubrics at each point they name: `<loome>/core/delivery-workflow/docs/test-rubric.md` (`TD-1`..`TD-12`) and `<loome>/core/delivery-workflow/docs/test-coverage-rubric.md` (`TC-1`..`TC-4`, `TA-1`..`TA-12`).
 
 ```mermaid
 flowchart TD
-  A[Plan: a test per acceptance criterion, named alias.ACn] --> B[Write the test first]
+  A[Plan: coverage table with alias.ACn, layer & mock boundary] --> B[Write tests: sociable chain + boundaries/risk/failures]
   B --> C{Bug?}
-  C -- yes --> D[test run --item --expect fail]
+  C -- yes --> D[Repro at exposed seam: test run --item --expect fail]
   D --> E{outcome failed, on its assertion?}
   E -- "no: error, or passes" --> B
   E -- yes --> F[Implement or fix]
@@ -47,7 +47,7 @@ flowchart TD
   I --> J{passed, unmapped covered?}
   J -- no --> F
   J -- yes --> K[commit; test run --item; test status: done]
-  K --> L[Review applies the rubric]
+  K --> L[Independent reviews apply TD & TC/TA rubrics]
   L --> M{Merging into a main branch?}
   M -- yes --> N[test policy --trigger merge; full run when required]
   N --> O{passed, or only baseline failures?}
@@ -59,10 +59,10 @@ flowchart TD
   R --> S[Release verification: test record --env --trigger release]
 ```
 
-1. **Plan.** Give each acceptance criterion a test named after the item: `[<alias>.AC<n>]` in the test's name, tag or marker.
-2. **Bugs: red run first.** Write the reproduction test first and record a red run: `delivery.py test run --repo <r> --item <bug> --expect fail`.
-3. **Implement until the item's tests pass:** `delivery.py test run --repo <r> --item <item>`.
-4. **Before review, run the change's tests:** `delivery.py test run --repo <r> --diff <base> --for <item>`. Cover every `unmapped` file.
+1. **Plan (`TC-4`, `TD-1`).** Give each acceptance criterion a test named `[<alias>.AC<n>]` and declare its verification layer (`unit`, `integration-chain`, `e2e`, or `manual`) and mock boundary in the coverage table. Multi-layer feature/bugfix flows require at least one sociable/integration chain test across real internal collaborators (`TC-1`, `TC-2`), plus boundaries, complex decision tables/state transitions, risk-tag negative cases, and external call failures (`TA-1`..`TA-9`).
+2. **Bugs: red run at the exposed seam first (`TC-3`, `TD-4`, `TA-8`).** Write the reproduction test at the seam where the defect manifested (not hidden behind internal mocks), record a red run (`delivery.py test run --repo <r> --item <bug> --expect fail`), and add inner unit/boundary neighbourhood cases when root cause is inside complex logic.
+3. **Implement until the item's tests pass (`TD-6`):** `delivery.py test run --repo <r> --item <item>`.
+4. **Before review, run the change's tests (`TD-7`, `SEL-1`..`SEL-12`):** `delivery.py test run --repo <r> --diff <base> --for <item>`. Cover every `unmapped` file (smoke/last-failures alone never mask unmapped changes).
 5. **Before merging into a main branch,** run the full suite when `delivery.py test policy --repo <r> --trigger merge` says it is required, and when `merge_check` is enabled in `pipeline status` run `delivery.py checks verify --repo <r> --diff <base>` (MC rubric in `<loome>/core/delivery-workflow/docs/merge-check.md`).
 6. **At release verification,** record the acceptance runs on the test environment (`delivery.py test record … --env … --trigger release`).
 

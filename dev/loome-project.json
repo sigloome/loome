@@ -188,6 +188,8 @@
           {"from": "(AGENTS\\.md|README\\.md|dev/README\\.md|\\.gitignore)", "to": "dev/tests/test_doc_budget.py"},
           {"from": "(AGENTS\\.md|README\\.md|dev/README\\.md|\\.gitignore)", "to": "dev/tests/test_skills.py"},
 
+          {"from": "dev/bench/test_selection/.*", "to": "dev/tests/test_testing.py"},
+          {"from": "dev/bench/test_coverage_rubric/.*", "to": "dev/tests/test_skills.py"},
           {"from": "dev/bench/.*", "to": "dev/tests/test_bench.py"},
           {"from": "dev/research/config_layers/.*", "to": "dev/tests/test_config_layers.py"},
           {"from": "dev/tests/fixtures/.*", "to": "dev/tests/test_permissions.py"},
