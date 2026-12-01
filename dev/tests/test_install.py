@@ -20,7 +20,7 @@ REPO = Path(__file__).resolve().parents[2]
 SOURCE_ITEMS = ("core", "profiles", "practices", "install", "adapters")
 SKILL = "core/skills/loome-doctor"
 CORE_HOOKS = "core/hooks"
-HOST_HOME_VARS = ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
+HOST_HOME_VARS = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")
 
 
 def sh(cwd, *args, env=None, check=True):

@@ -59,9 +59,9 @@ class PointerAndHookTests(AntigravityTestCase):
         # Never writes Desktop App's protected config.json.
         self.assertFalse((self.gemini_cfg / "config.json").exists())
 
-        # Hooks live under top-level "loome" with flat SessionStart and grouped PreToolUse.
+        # Hooks live under top-level "loome" with flat SessionStart and grouped PreToolUse/PostToolUse.
         hooks = json.loads((self.gemini_cfg / "hooks.json").read_text())["loome"]
-        self.assertEqual(sorted(hooks), ["PreToolUse", "SessionStart"])
+        self.assertEqual(sorted(hooks), ["PostToolUse", "PreToolUse", "SessionStart"])
         self.assertEqual(len(hooks["SessionStart"]), 1)
         self.assertIn("command", hooks["SessionStart"][0])
         self.assertNotIn("hooks", hooks["SessionStart"][0])  # flat handler
@@ -74,8 +74,10 @@ class PointerAndHookTests(AntigravityTestCase):
                 "multi_replace_file_content|NotebookEdit|Grep|Glob|run_command",
             ],
         )
-        # doc-size (PostToolUse) is skipped on Antigravity.
-        self.assertNotIn("PostToolUse", hooks)
+        # signal-post-tool runs on PostToolUse while doc-size stays skipped on Antigravity.
+        post_cmds = [g["hooks"][0]["command"] for g in hooks["PostToolUse"]]
+        self.assertTrue(any("signal_hook.py" in c for c in post_cmds))
+        self.assertFalse(any("doc_size.py" in c for c in post_cmds))
 
         # CLI settings.json is created private (0600) with allow/ask/deny plus root read & secrets deny.
         self.assertEqual(self.cli_settings.stat().st_mode & 0o777, 0o600)
@@ -210,7 +212,7 @@ class PointerAndHookTests(AntigravityTestCase):
     def test_repo_install_hooks_and_optional_agents_md(self):
         self.ok(self.install_repo())
         hooks = json.loads((self.repo / ".agents/hooks.json").read_text())["loome"]
-        self.assertEqual(sorted(hooks), ["PreToolUse", "SessionStart"])
+        self.assertEqual(sorted(hooks), ["PostToolUse", "PreToolUse", "SessionStart"])
         self.assertIn("$(git rev-parse --show-toplevel)/.loome/adapters/antigravity/hook_bridge.py",
                       hooks["SessionStart"][0]["command"])
         # Repo-install rm-guard must still fire even when toolCall.args.Cwd is outside the repo

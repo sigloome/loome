@@ -46,7 +46,8 @@ class DeliveryTestCase(unittest.TestCase):
         self.home = self.tmp / "home"
         self.home.mkdir()
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith(("LOOME_", "GIT_")) and k not in ("CODEX_HOME", "CLAUDE_CONFIG_DIR")}
+                    if not k.startswith(("LOOME_", "GIT_"))
+                    and k not in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")}
         self.env.update(HOME=str(self.home), GIT_CONFIG_NOSYSTEM="1", LOOME_DATA_DB=str(self.tmp / "data.db"),
                         LOOME_DATA_CLI=DATA_CLI)
         self.repo = self.tmp / "repo"

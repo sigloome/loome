@@ -33,7 +33,11 @@ Adapter for Google Antigravity (Antigravity App and the `agy` CLI). Tested again
 | `user_prompt_submit` | *(not mapped)* | `PreInvocation` fires before every model call in a turn, not once per user prompt |
 | `session_end` | *(not mapped)* | Antigravity has no `SessionEnd` event |
 
-Of `core/hooks/`, Antigravity registers `session-rules` (`SessionStart`), `commit-gate` (`PreToolUse`, `run_command`), and `rm-guard` (`PreToolUse`, `run_command`). It skips `doc-size` (`PostToolUse` expects `{}` and cannot surface warnings back to the agent; `commit-gate` still enforces doc-size BLOCK budgets at commit time), `capture-ask` (Antigravity has no `AskUserQuestion` tool), and `capture-stop` (`Stop` stdin does not expose `last_assistant_message`). `capture-prompt` (`user_prompt_submit`) is unmapped.
+Of `core/hooks/`, Antigravity registers `session-rules` (`SessionStart`), `commit-gate` (`PreToolUse`, `run_command`), `rm-guard` (`PreToolUse`, `run_command`), and `signal-post-tool` (`PostToolUse`, `*`, silent append-only signal logging via `hook_bridge.py`). It skips `doc-size` (`PostToolUse` expects `{}` and cannot surface warnings back to the agent; `commit-gate` still enforces doc-size BLOCK budgets at commit time), `capture-ask` (Antigravity has no `AskUserQuestion` tool), and `capture-stop` (`Stop` stdin does not expose `last_assistant_message`). Unmapped events (`capture-prompt`, `signal-prompt`, `signal-tool-failure`, `signal-permission`) fall back to the transcript reader at reconcile.
+
+## Transcripts
+
+`transcripts/transcripts.py` implements the transcripts port (`locate`, `detect`, `companions`, `describe`, `count`) and the automatic feedback chain signal emitter (`discover_transcripts`, `emit_events`) across both Desktop App (`~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`) and CLI (`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`) transcripts.
 
 ## Migration
 

@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+
+_NONZERO_EXIT_RE = re.compile(r"(?:^|\n)\s*(?:Command exited with code|Process exited with code|exit code[: ]+)\s*([1-9]\d*)", re.I)
 
 _EVENT_NAMES = {
     "session_start": "SessionStart",
@@ -80,10 +83,62 @@ def _session_cwd(event: str, payload: dict) -> str:
     return base
 
 
+def _translate_post_tool_response(payload: dict, tool_name: str, out: dict) -> None:
+    """Forward Antigravity PostToolUse error/response fields to loome's standard hook JSON."""
+    if payload.get("isError") is True or payload.get("is_error") is True:
+        out["is_error"] = True
+    err = payload.get("error")
+    if isinstance(err, str) and err.strip():
+        out["error"] = err
+        out["is_error"] = True
+    elif isinstance(err, dict) and err:
+        msg = err.get("message") or err.get("error")
+        out["error"] = str(msg) if msg else json.dumps(err, ensure_ascii=False)
+        out["is_error"] = True
+
+    resp = None
+    for key in ("toolResponse", "toolResult", "tool_response", "response"):
+        if key in payload and payload[key] is not None:
+            resp = payload[key]
+            break
+    if isinstance(resp, dict):
+        norm = dict(resp)
+        if "isError" in norm and "is_error" not in norm:
+            norm["is_error"] = norm["isError"]
+        if "exitCode" in norm and "exit_code" not in norm:
+            norm["exit_code"] = norm["exitCode"]
+        out["tool_response"] = norm
+    elif isinstance(resp, str) and resp:
+        out["tool_response"] = resp
+        if tool_name == "Bash" and _NONZERO_EXIT_RE.search(resp):
+            out["is_error"] = True
+            # Never slice raw text before signal_hook/signals.redact runs (PV-2).
+            out.setdefault("error", resp)
+
+    rc = payload.get("exitCode")
+    if rc is None:
+        rc = payload.get("exit_code")
+    if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+        if isinstance(out.get("tool_response"), dict):
+            out["tool_response"].setdefault("exit_code", rc)
+        else:
+            out["tool_response"] = {"exit_code": rc, "output": str(resp or "")}
+        if "error" not in out:
+            if isinstance(resp, dict):
+                detail = resp.get("stderr") or resp.get("output") or resp.get("message") or ""
+            else:
+                detail = str(resp or "")
+            out["error"] = f"exit {rc}: {detail}" if detail else f"exit {rc}"
+            out["is_error"] = True
+
+
 def to_loome_input(event: str, payload: dict) -> tuple[dict, str]:
     """Translate an Antigravity hook stdin payload into loome's standard hook JSON and cwd."""
     cwd = _session_cwd(event, payload)
-    out: dict = {"hook_event_name": _EVENT_NAMES.get(event, event), "cwd": cwd}
+    out: dict = {"hook_event_name": _EVENT_NAMES.get(event, event), "cwd": cwd, "host": "antigravity"}
+    conv_id = payload.get("conversationId") or payload.get("sessionId") or payload.get("session_id")
+    if isinstance(conv_id, str) and conv_id.strip():
+        out["session_id"] = conv_id.strip()
     if event in ("pre_tool_use", "post_tool_use"):
         call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         raw_name = call.get("name") if isinstance(call.get("name"), str) else ""
@@ -91,6 +146,8 @@ def to_loome_input(event: str, payload: dict) -> tuple[dict, str]:
         tool_name, tool_input = _translate_tool(raw_name, raw_args)
         out["tool_name"] = tool_name
         out["tool_input"] = tool_input
+        if event == "post_tool_use":
+            _translate_post_tool_response(payload, tool_name, out)
     return out, cwd
 
 
@@ -180,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
     run_cwd = cwd if cwd and os.path.isdir(cwd) else None
     # Pass this install's root in LOOME_ROOT so repo-install inner commands do not
     # re-run `git rev-parse` inside a tool Cwd outside the install repo.
-    env = dict(os.environ, LOOME_ROOT=str(Path(__file__).resolve().parents[2]))
+    env = dict(os.environ, LOOME_ROOT=str(Path(__file__).resolve().parents[2]), LOOME_HOST="antigravity")
     try:
         proc = subprocess.run(
             ["sh", "-c", command],
