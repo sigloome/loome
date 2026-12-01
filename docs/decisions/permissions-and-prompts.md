@@ -2,13 +2,27 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (doctor auto-allow is a user setting, not a built-in rule)
+
+Labels: type=product, scope=loome
+
+Refines "2026-12-01 (loome doctor prompt-free command plus agent slash command, and secrets.env template)" below:
+
+- **`loome doctor` auto-allow belongs in user settings, not loome's built-in core permission rules.** Prompt-free `loome doctor` is still desired for the user (alongside the agent slash command), and `doctor` was already hardened on 2026-11-30 not to execute untrusted repo adapter code, but auto-allow itself should be configured as a user-layer setting (e.g. in the user's env repo / host settings) rather than enforced as a built-in loome rule. Follow-up code change needed to move the doctor allow entry out of `core/permissions.json` / default host pointers.
+
+### 用户原话
+
+On `doctor` auto-allow exposure:
+
+> I don't think auto-allow should be in rule, it's just a user setting
+
 ## 2026-12-01 (loome doctor prompt-free command plus agent slash command, and secrets.env template)
 
 Labels: type=product, scope=loome
 
 Confirmed by the user after Task 02 landed (`0083142`):
 
-- **`loome doctor` needs both a prompt-free CLI command and an agent slash command.** Keep `python3 ~/.loome/install/loome.py doctor` in the prompt-free allow list, and also provide a slash command for agents that includes running the prompt-free `loome doctor` command (tracked in intake as `IN-18a97c2e`).
+- **`loome doctor` needs both a prompt-free CLI command and an agent slash command.** Keep `python3 ~/.loome/install/loome.py doctor` in the prompt-free allow list, and also provide a slash command for agents that includes running the prompt-free `loome doctor` command (tracked in intake as `IN-18a97c2e`). 〔Refined 2026-12-01 above: kept as a user setting rather than a built-in loome rule.〕
 - **`~/.loome/secrets.env` template on `init`:** Confirmed keeping the commented-out `0600` `# NAME=` template created during `loome init` (Docker feedback #10).
 
 ### 用户原话

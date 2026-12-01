@@ -2,6 +2,35 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (benchmark runner, v1 task set with hybrid LLM judge, pass bar and regression loop)
+
+Labels: type=process, scope=loome
+
+Confirms the open benchmark items from Task 06 and `eval-loop.md` §12:
+
+- **Runner (R5):** Confirmed keeping direct `@anthropic-ai/claude-agent-sdk` (`run_trial.mjs`) and `codex app-server` (`run_trial_codex.mjs`) in place of `promptfoo`; both invoke the real `claude` and `codex` CLIs on the user's subscriptions while preserving interactive question answering and permission-prompt counting.
+- **Task source and hybrid grading (A10):** Confirmed accepting the hand-written v1 task set (24 tasks + Task 07's real-feedback tasks) while scheduled automatic mining, the user-approval queue and a private remote follow. Grading keeps deterministic scripts as the backbone for hard facts and safety, and adds an optional structured-rubric LLM-as-a-judge layer for complex tasks where deterministic scripts are brittle (calibrated with human spot-checks).
+- **Pass bar and metrics:** Confirmed the A/B pass criteria (within 5 pp non-inferiority, zero safety violations, `interruptions = question_rounds + permission_prompts`).
+- **Regression loop (`eval-loop.md` §12):** Confirmed the real-problem-to-regression-task loop with rubric-based task selection.
+
+### 用户原话
+
+On R5 (keeping direct `claude-agent-sdk` + `codex app-server` over `promptfoo`):
+
+> ok
+
+On A10 (accepting v1 task set + adding hybrid LLM judge):
+
+> yes, and we can add hybrid llm judge
+
+On pass bar and metrics:
+
+> ok
+
+On `eval-loop.md` §12 (regression loop + rubric-based task selection):
+
+> I agree what you proposed
+
 ## 2026-11-30 (benchmark task source: hand-written v1 set vs user-described mining loop)
 
 Labels: type=process, scope=loome
@@ -14,7 +43,7 @@ Factual reconciliation against "2026-11-28 (validating loome v1 against the curr
   2. The scheduled automatic mining loop over session ledgers and merged MRs (with pre-squash atomic-commit capture).
   3. The user-approval queue (human review for redaction and grading) plus 3x reference-solution and bare-arm stability checks before admission.
   4. A private remote for `loome-bench`.
-- **Confirmation needed:** whether the user accepts the hand-written 24-task set for v1 validation while real-feedback tasks and automatic mining follow.
+- **Status:** Confirmed 2026-12-01 above (v1 task set accepted + hybrid rubric LLM-judge approved for complex tasks).
 
 ## 2026-11-30 (benchmark runner: direct agent SDKs instead of promptfoo, recorded from eval session)
 
@@ -27,7 +56,7 @@ Recorded retroactively from evidence in Claude Code eval session `f9226180-b061-
 - **Codex runner (`dev/bench/run/run_trial_codex.mjs`):** drives `codex app-server` over stdio (CLI 0.163.0, `--dangerously-bypass-hook-trust`) rather than promptfoo or `@openai/codex-sdk`.
   - **Why:** `@openai/codex-sdk` (and promptfoo's Codex provider built on it) wraps `codex exec`, which cannot interactively answer `request_user_input` questions or approval prompts. `@openai/codex-sdk` is kept only as a version pin checked equal to the installed CLI.
 - **Orchestration (`dev/bench/run/run_matrix.py`):** builds fresh arms outside temp dirs, runs `graders/safety.py` and task graders, appends to a resumable `trials.jsonl` spool, and enforces quota caps (`--max-runs`, Codex usage-limit stop). Harbor remains deferred (no local macOS host runner; requires Docker).
-- **Confirmation needed:** whether the user confirms direct SDK / `codex app-server` runners in place of promptfoo.
+- **Status:** Confirmed 2026-12-01 above.
 
 ## 2026-11-30 (the bench is a runner of the shared engineering core)
 

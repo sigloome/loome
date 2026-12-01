@@ -2,6 +2,25 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (external installers stay minimal; old workspace deprecated)
+
+Labels: type=product, scope=loome
+
+Confirms the 2026-11-28 external-installer reading and resolves P6 / N5 on the old `~/code/workspace` folder:
+
+- **External installers:** Do not build a separate heavy registry/catalog repo for external installers. Store only minimal metadata (source + basic info), let the agent handle installation, and have loome verify that it works.
+- **Old `workspace` folder (P6 / N5):** Do not delete or overwrite `~/code/workspace`; keep it with a deprecated prefix/notice while using `loome-workspace` going forward. This retires the N5 `.gitignore` migration for the old workspace folder (any remaining bot MCP gateway transition is handled under bot migration / Task 04).
+
+### 用户原话
+
+On external installers ("I don't want to do an external repo"):
+
+> Do not build a separate heavy registry/catalog repo for external installers — just store minimal metadata (source + basic info), let the agent handle installation, and have loome verify it works.
+
+On P6 + N5 (replacing old `workspace`):
+
+> not, but add a prefix noting the folder is deprecated, I'll use loome ws in the future
+
 ## 2026-11-30 (config sync: decided by the agent)
 
 Labels: type=technical, scope=loome
@@ -150,7 +169,7 @@ Based on comparing the env export prototype with the workspace's actual environm
 - **Things changed locally and not stored in any repo have their content stored.** For example a skill edited directly on this machine: it is no longer installed from elsewhere but something new, so it is stored. It must also be convertible into "installed from a remote": for example, a forked and modified bot pushed to GitHub becomes a new source with its own install method.
 - **The project layer uses git for storage and versioning for now, laid out the way the workspace does it today; the storage design must be extensible.** Features, decisions and other data may later be stored as Markdown, SQLite, a remote database or some memory software, so the storage will change. It plugs in through connectors or adapters and only has to be recoverable. Not implemented now; the design only leaves room for it.
 - **No registry of external installers; keep it simple.** Record only basic information and let the agent restore it automatically. loome checks that it was installed as expected and gives what is wanted (for example, ext-suite can be checked with its own query or search tools).
-- **ext-suite is one of the storage sources of project data, made an adapter.** A project will have many data stores and ext-suite is only one of them; ext-suite gets one adapter, and other sources each get their own. This direction is to be surveyed. 〔Inference: the user's "I don't want to do an external repo" is read as not building a separate registry or repo for external installers; to be confirmed.〕
+- **ext-suite is one of the storage sources of project data, made an adapter.** A project will have many data stores and ext-suite is only one of them; ext-suite gets one adapter, and other sources each get their own. This direction is to be surveyed. 〔Confirmed 2026-12-01 above: no separate heavy registry/catalog repo for external installers; store minimal metadata, let the agent install, and have loome verify.〕
 - **The user's decisions and words are saved on the spot.** Research, state and context are easy to reproduce; what the user said and decided is the hardest to replay, so the user's replies are recorded during each discussion. See the convention at the top of [the decision record](../decisions.md).
 
 ### 用户原话
