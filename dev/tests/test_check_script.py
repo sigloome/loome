@@ -62,6 +62,19 @@ class CheckScriptTests(unittest.TestCase):
         r = self.run_check(self.tree("        pass\nimport nonexistent_module_xyz\n"))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
+    def test_fallback_changed_still_labels_full_suite(self):
+        root = self.tree("        self.assertTrue(True)\n")
+        r = subprocess.run(["sh", str(root / "dev/check.sh"), "--changed", "main"],
+                           cwd=root.parent, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("dev/check.sh: PASS (full suite, 1 tests, 0 skipped)", r.stdout)
+
+    def test_empty_jobs_exits_2(self):
+        root = self.tree("        self.assertTrue(True)\n")
+        r = subprocess.run(["sh", str(root / "dev/check.sh"), "--jobs="],
+                           cwd=root.parent, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
 
 class CheckScriptParallelTests(unittest.TestCase):
     """dev/check.sh wired to dev/run_tests.py (--full, --changed, --jobs)."""

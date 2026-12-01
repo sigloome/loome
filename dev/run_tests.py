@@ -107,10 +107,10 @@ def default_base(root: Path) -> str:
 
 def changed_files(root: Path, base: str) -> list[str]:
     """Changed since merge base with `base`, plus uncommitted and untracked files."""
-    p1 = _git(root, "diff", "-z", "--relative", "--name-only", f"{base}...HEAD")
+    p1 = _git(root, "diff", "--no-renames", "-z", "--relative", "--name-only", f"{base}...HEAD")
     if p1.returncode != 0:
         raise RuntimeError(f"git diff {base}...HEAD failed: {p1.stderr.strip()[:200]}")
-    p2 = _git(root, "diff", "-z", "--relative", "--name-only", "HEAD")
+    p2 = _git(root, "diff", "--no-renames", "-z", "--relative", "--name-only", "HEAD")
     if p2.returncode != 0:
         raise RuntimeError(f"git diff HEAD failed: {p2.stderr.strip()[:200]}")
     p3 = _git(root, "ls-files", "-z", "--others", "--exclude-standard")
@@ -174,6 +174,15 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
             "escalation": str(exc),
         }
 
+    if not changed:
+        return {
+            "mode": "full",
+            "base": resolved_base,
+            "changed": [],
+            "files": test_files,
+            "escalation": f"no changed files vs {resolved_base}",
+        }
+
     triggers = [p for p in changed if matches(p, rc.get("full_triggers"))]
     if triggers:
         return {
@@ -190,13 +199,13 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
     unmapped: list[str] = []
 
     for path in changed:
-        if path in test_set:
+        in_tests = path in test_set
+        if in_tests:
             selected.add(path)
-            continue
-        if matches(path, file_globs) and not (root / path).is_file():
+        elif matches(path, file_globs) and not (root / path).is_file():
             # Deleted test file needs no test run.
             continue
-        if matches(path, ignore):
+        elif matches(path, ignore):
             continue
         mapped = False
         for rule in rules:
@@ -207,7 +216,7 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
             if target in test_set:
                 selected.add(target)
                 mapped = True
-        if not mapped:
+        if not in_tests and not mapped:
             unmapped.append(path)
 
     if unmapped:
@@ -219,10 +228,6 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
             "escalation": f"unmapped changed files ({', '.join(unmapped)})",
         }
 
-    for guard in STATIC_GUARDRAILS:
-        if guard in test_set:
-            selected.add(guard)
-
     if not selected:
         return {
             "mode": "full",
@@ -231,6 +236,10 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
             "files": test_files,
             "escalation": f"no tests selected for diff vs {resolved_base}",
         }
+
+    for guard in STATIC_GUARDRAILS:
+        if guard in test_set:
+            selected.add(guard)
 
     return {
         "mode": "changed",
@@ -316,6 +325,7 @@ def run_worker(tests_dir: Path) -> int:
         failures: list[list[str]] = []
         errors: list[list[str]] = []
         unexpected: list[str] = []
+        was_skipped = False
         skip_reason = ""
         tests_run = 0
 
@@ -329,6 +339,7 @@ def run_worker(tests_dir: Path) -> int:
                 errors = [[str(t), tb] for t, tb in res.errors]
                 unexpected = [str(t) for t in res.unexpectedSuccesses]
                 if res.skipped:
+                    was_skipped = True
                     skip_reason = res.skipped[0][1]
             except BaseException:
                 tests_run = 1
@@ -344,7 +355,7 @@ def run_worker(tests_dir: Path) -> int:
             status = "fail"
             if captured and failures:
                 failures[-1][1] = f"{failures[-1][1]}\n--- captured output ---\n{captured}\n"
-        elif skip_reason:
+        elif was_skipped:
             status = "skip"
         else:
             status = "ok"
@@ -402,11 +413,12 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
         return proc, stderr_file
 
     def close_worker(proc, stderr_file) -> str:
-        try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-        except OSError:
-            pass
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream and not stream.closed:
+                    stream.close()
+            except OSError:
+                pass
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -468,19 +480,37 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
                     completed_on_proc = 0
                     continue
 
+                malformed = None
                 try:
                     data = json.loads(reply)
+                    if not isinstance(data, dict) or data.get("id") != tid:
+                        got = data.get("id") if isinstance(data, dict) else type(data).__name__
+                        malformed = f"Mismatched worker response id (expected {tid!r}, got {got!r})\n"
                 except ValueError as exc:
-                    data = {
-                        "id": tid,
-                        "status": "error",
-                        "tests_run": 1,
-                        "duration": round(time.monotonic() - t0, 4),
-                        "skip_reason": "",
-                        "failures": [],
-                        "errors": [[tid, f"Invalid JSON from worker: {exc}: {reply[:300]}\n"]],
-                        "unexpected_successes": [],
-                    }
+                    malformed = f"Invalid JSON from worker: {exc}: {reply[:300]}\n"
+
+                if malformed is not None:
+                    err_text = close_worker(proc, stderr_file)
+                    if err_text.strip():
+                        malformed += f"--- worker stderr ---\n{err_text.strip()[-2000:]}\n"
+                    with lock:
+                        results.append({
+                            "id": tid,
+                            "status": "error",
+                            "tests_run": 1,
+                            "duration": round(time.monotonic() - t0, 4),
+                            "skip_reason": "",
+                            "failures": [],
+                            "errors": [[tid, malformed]],
+                            "unexpected_successes": [],
+                        })
+                    proc = None
+                    if work.empty():
+                        break
+                    proc, stderr_file = spawn_worker()
+                    completed_on_proc = 0
+                    continue
+
                 with lock:
                     results.append(data)
                 completed_on_proc += 1
@@ -521,7 +551,8 @@ def print_report(results: list[dict], load_errors: list[tuple[str, str]],
     total_ran = len(load_errors)
 
     for r in results:
-        total_ran += max(r.get("tests_run", 0), 1 if (r["errors"] or r["failures"] or r["unexpected_successes"]) else 0)
+        has_outcome = bool(r["errors"] or r["failures"] or r["unexpected_successes"] or r["status"] == "skip")
+        total_ran += max(int(r.get("tests_run", 0)), 1 if has_outcome else 0)
         errors.extend((d, tb) for d, tb in r["errors"])
         failures.extend((d, tb) for d, tb in r["failures"])
         unexpected.extend(r["unexpected_successes"])

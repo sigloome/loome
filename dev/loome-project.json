@@ -15,6 +15,7 @@
         ],
         "map": [
           {"from": "core/store/.*", "to": "dev/tests/test_data_store.py"},
+          {"from": "core/store/.*", "to": "dev/tests/test_delivery.py"},
           {"from": "core/store/.*", "to": "dev/tests/test_machine_data.py"},
           {"from": "core/store/.*", "to": "dev/tests/test_sync.py"},
           {"from": "core/store/.*", "to": "dev/tests/test_importer_scopes.py"},
@@ -74,6 +75,7 @@
           {"from": "core/router\\.md", "to": "dev/tests/test_project_rules.py"},
 
           {"from": "core/skills/auditing-permission-prompts/.*", "to": "dev/tests/test_permission_audit.py"},
+          {"from": "core/skills/development-workflow/scripts/check_gate\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/skills/.*", "to": "dev/tests/test_skills.py"},
 
           {"from": "core/environments/.*", "to": "dev/tests/test_environment_profiles.py"},
@@ -186,7 +188,35 @@
 
           {"from": "dev/bench/.*", "to": "dev/tests/test_bench.py"},
           {"from": "dev/research/config_layers/.*", "to": "dev/tests/test_config_layers.py"},
-          {"from": "dev/tests/fixtures/.*", "to": "dev/tests/test_permissions.py"}
+          {"from": "dev/tests/fixtures/.*", "to": "dev/tests/test_permissions.py"},
+
+          {"from": "dev/tests/test_init\\.py", "to": "dev/tests/test_sync.py"},
+          {"from": "dev/tests/test_init\\.py", "to": "dev/tests/test_upgrade_init.py"},
+          {"from": "dev/tests/test_init\\.py", "to": "dev/tests/test_cloud_colleague.py"},
+          {"from": "dev/tests/test_sync\\.py", "to": "dev/tests/test_cloud_colleague.py"},
+          {"from": "dev/tests/test_restore\\.py", "to": "dev/tests/test_retention_enforcement.py"},
+          {"from": "dev/tests/test_restore\\.py", "to": "dev/tests/test_clone_permissions.py"},
+          {"from": "dev/tests/test_restore\\.py", "to": "dev/tests/test_antigravity.py"},
+          {"from": "dev/tests/test_restore\\.py", "to": "dev/tests/test_antigravity_feedback.py"},
+          {"from": "dev/tests/test_restore\\.py", "to": "dev/tests/test_permissions.py"},
+          {"from": "dev/tests/test_restore\\.py", "to": "dev/tests/test_project_rules.py"},
+          {"from": "dev/tests/test_restore\\.py", "to": "dev/tests/test_upgrade_init.py"},
+          {"from": "dev/tests/test_delivery\\.py", "to": "dev/tests/test_testing.py"},
+          {"from": "dev/tests/test_delivery\\.py", "to": "dev/tests/test_checks.py"},
+          {"from": "dev/tests/test_delivery\\.py", "to": "dev/tests/test_feedback_report.py"},
+          {"from": "dev/tests/test_delivery\\.py", "to": "dev/tests/test_reconcile.py"},
+          {"from": "dev/tests/test_delivery\\.py", "to": "dev/tests/test_merge_check.py"},
+          {"from": "dev/tests/test_delivery\\.py", "to": "dev/tests/test_antigravity_feedback.py"},
+          {"from": "dev/tests/test_testing\\.py", "to": "dev/tests/test_checks.py"},
+          {"from": "dev/tests/test_testing\\.py", "to": "dev/tests/test_feedback_report.py"},
+          {"from": "dev/tests/test_testing\\.py", "to": "dev/tests/test_reconcile.py"},
+          {"from": "dev/tests/test_testing\\.py", "to": "dev/tests/test_merge_check.py"},
+          {"from": "dev/tests/test_testing\\.py", "to": "dev/tests/test_antigravity_feedback.py"},
+          {"from": "dev/tests/test_extensions\\.py", "to": "dev/tests/test_always_on_rules.py"},
+          {"from": "dev/tests/test_antigravity\\.py", "to": "dev/tests/test_antigravity_feedback.py"},
+          {"from": "dev/tests/test_permissions\\.py", "to": "dev/tests/test_project_rules.py"},
+          {"from": "dev/tests/test_permissions\\.py", "to": "dev/tests/test_upgrade_init.py"},
+          {"from": "dev/tests/test_environment_profiles\\.py", "to": "dev/tests/test_profiles.py"}
         ],
         "commands": {
           "files": "python3 -B dev/run_tests.py --files {files}",

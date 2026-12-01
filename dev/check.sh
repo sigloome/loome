@@ -30,7 +30,7 @@ while [ "$#" -gt 0 ]; do
       fi
       ;;
     --jobs|-j)
-      if [ "$#" -lt 2 ]; then
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         echo "dev/check.sh: --jobs requires a number" >&2
         exit 2
       fi
@@ -39,6 +39,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --jobs=*)
       jobs="${1#--jobs=}"
+      if [ -z "$jobs" ]; then
+        echo "dev/check.sh: --jobs requires a number" >&2
+        exit 2
+      fi
       shift
       ;;
     *)
@@ -49,8 +53,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 out=$(mktemp "${TMPDIR:-/tmp}/loome-check.XXXXXX")
+trap 'rm -f "$out"' EXIT HUP INT TERM
 status=0
+used_runner=0
 if [ -f "$root/dev/run_tests.py" ]; then
+  used_runner=1
   set -- python3 -B "$root/dev/run_tests.py"
   if [ "$mode" = "changed" ]; then
     set -- "$@" --changed
@@ -70,10 +77,9 @@ cat "$out"
 ran=$(sed -n 's/^Ran \([0-9][0-9]*\) tests\{0,1\} in .*/\1/p' "$out" | tail -n 1)
 skipped=$(sed -n 's/.*skipped=\([0-9][0-9]*\).*/\1/p' "$out" | tail -n 1)
 label="full suite"
-if [ "$mode" = "changed" ] && ! grep -q '^escalated to full suite:' "$out"; then
+if [ "$used_runner" -eq 1 ] && [ "$mode" = "changed" ] && ! grep -q '^escalated to full suite:' "$out"; then
   label="changed suite"
 fi
-rm -f "$out"
 
 # Python < 3.12 exits 0 when no tests are found, so check the count too.
 if [ "$status" -ne 0 ] || [ -z "$ran" ] || [ "$ran" -eq 0 ]; then

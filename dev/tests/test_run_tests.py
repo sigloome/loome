@@ -102,6 +102,34 @@ class ParallelRunnerTests(unittest.TestCase):
         self.assertIn("Ran 1 test in ", r.stdout)
         self.assertIn("OK (skipped=1)", r.stdout)
 
+    def test_empty_reason_skip_and_setupclass_skip(self):
+        root = self.make_tree({
+            "dev/tests/test_empty_skip.py": (
+                "import unittest\n"
+                "class EmptySkip(unittest.TestCase):\n"
+                "    def test_empty_reason(self): self.skipTest('')\n"
+            ),
+        })
+        r1 = self.run_runner(root, "--jobs", "2")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertIn("Ran 1 test in ", r1.stdout)
+        self.assertIn("OK (skipped=1)", r1.stdout)
+
+        root2 = self.make_tree({
+            "dev/tests/test_cls_skip.py": (
+                "import unittest\n"
+                "class ClsSkip(unittest.TestCase):\n"
+                "    @classmethod\n"
+                "    def setUpClass(cls):\n"
+                "        raise unittest.SkipTest('class skipped')\n"
+                "    def test_one(self): self.assertTrue(True)\n"
+            ),
+        })
+        r2 = self.run_runner(root2, "--jobs", "2")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("Ran 1 test in ", r2.stdout)
+        self.assertIn("OK (skipped=1)", r2.stdout)
+
     def test_import_error_fails_cleanly(self):
         root = self.make_tree({
             "dev/tests/test_bad.py": "import nonexistent_module_for_run_tests_xyz\n",
@@ -146,6 +174,7 @@ class ChangedSelectionTests(ParallelRunnerTests):
                         "map": [
                             {"from": r"core/store/.*", "to": "dev/tests/test_data_store.py"},
                             {"from": r"core/skills/.*", "to": "dev/tests/test_skills.py"},
+                            {"from": r"dev/tests/test_other\.py", "to": "dev/tests/test_data_store.py"},
                         ],
                         "commands": {
                             "files": "python3 -B dev/run_tests.py --files {files}",
@@ -185,7 +214,7 @@ class ChangedSelectionTests(ParallelRunnerTests):
             "dev/tests/test_skills.py",
         ])
 
-    def test_changed_test_file_selects_itself(self):
+    def test_changed_test_file_selects_itself_and_mapped_subclasses(self):
         root = self.make_mapped_repo()
         (root / "dev/tests/test_other.py").write_text(
             "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n",
@@ -196,10 +225,42 @@ class ChangedSelectionTests(ParallelRunnerTests):
         self.assertIn("mode: changed", r.stdout)
         lines = [line.strip() for line in r.stdout.splitlines() if line.startswith("dev/tests/")]
         self.assertEqual(lines, [
+            "dev/tests/test_data_store.py",
             "dev/tests/test_doc_budget.py",
             "dev/tests/test_other.py",
             "dev/tests/test_skills.py",
         ])
+
+    def test_empty_diff_escalates_to_full_suite(self):
+        root = self.make_mapped_repo()
+        r = self.run_runner(root, "--changed", "main", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("escalated to full suite: no changed files vs main", r.stdout)
+        self.assertIn("mode: full", r.stdout)
+        self.assertIn("dev/tests/test_other.py", r.stdout)
+
+    def test_rename_emits_old_and_new_paths(self):
+        root = self.make_mapped_repo()
+        subprocess.run(["git", "mv", "core/store/ops.py", "core/skills/demo/moved.py"],
+                       cwd=root, check=True, capture_output=True)
+        r = self.run_runner(root, "--changed", "main", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("mode: changed", r.stdout)
+        lines = [line.strip() for line in r.stdout.splitlines() if line.startswith("dev/tests/")]
+        self.assertEqual(lines, [
+            "dev/tests/test_data_store.py",
+            "dev/tests/test_doc_budget.py",
+            "dev/tests/test_skills.py",
+        ])
+
+        # Renaming a full_trigger file still triggers full suite via its old path.
+        root2 = self.make_mapped_repo()
+        subprocess.run(["git", "mv", "dev/check.sh", "core/skills/demo/check_moved.sh"],
+                       cwd=root2, check=True, capture_output=True)
+        r2 = self.run_runner(root2, "--changed", "main", "--dry-run")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("escalated to full suite: full_trigger matched (dev/check.sh)", r2.stdout)
+        self.assertIn("mode: full", r2.stdout)
 
     def test_full_trigger_escalates_to_full_suite(self):
         root = self.make_mapped_repo()
