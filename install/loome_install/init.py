@@ -976,31 +976,32 @@ def _test_trigger_notes(mode: str, scheduled_tests: list[dict]) -> list[str]:
     notes: list[str] = []
     for item in scheduled_tests:
         repo = item["repo"]
+        repo_q = shlex.quote(repo)
         cmd = item["command"] or "<full-suite command>"
         sched = item["schedule"]
         if mode == "agent-cron":
             notes.append(
                 f"test trigger [{repo}] (agent-cron, default): schedule a recurring ({sched}) agent task "
                 f"in your host to run `{cmd}` and log any failures or newly skipped tests to loome intake "
-                f"(reconfigure: `delivery.py test trigger --repo {repo} --mode agent-cron` or --test-trigger)"
+                f"(reconfigure: `delivery.py test trigger --repo {repo_q} --mode agent-cron` or --test-trigger)"
             )
         elif mode == "launchd":
-            safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "-", repo).strip("-.") or "repo"
+            safe_repo = re.sub(r"[^A-Za-z0-9_-]+", "-", repo).strip("-") or "repo"
             notes.append(
                 f"test trigger [{repo}] (launchd, print only — not installed): save "
                 f"~/Library/LaunchAgents/com.loome.test.{safe_repo}.plist and load with "
                 f"`launchctl load -w ~/Library/LaunchAgents/com.loome.test.{safe_repo}.plist` "
-                f"(generate plist: `delivery.py test trigger --repo {repo} --mode launchd`)"
+                f"(generate plist: `delivery.py test trigger --repo {repo_q} --mode launchd`)"
             )
         elif mode == "cron":
             notes.append(
                 f"test trigger [{repo}] (cron, print only — not installed): add a {sched} entry for `{cmd}` "
-                f"to `crontab -e` (generate entry: `delivery.py test trigger --repo {repo} --mode cron`)"
+                f"to `crontab -e` (generate entry: `delivery.py test trigger --repo {repo_q} --mode cron`)"
             )
         else:
             notes.append(
                 f"test trigger [{repo}] (manual): run `{cmd}` on demand "
-                f"(reconfigure: `delivery.py test trigger --repo {repo} --mode manual` or --test-trigger)"
+                f"(reconfigure: `delivery.py test trigger --repo {repo_q} --mode manual` or --test-trigger)"
             )
     return notes
 

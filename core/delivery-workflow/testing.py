@@ -94,21 +94,46 @@ def policy(conf, repo: str, trigger: str | None = None) -> dict:
     return out
 
 
-def _schedule_spec(schedule: str) -> tuple[str, dict[str, int]]:
-    """Turn a schedule string ('daily', 'weekly', or 5-field cron) into (cron_expr, launchd_cal)."""
-    parts = schedule.strip().split()
-    if len(parts) == 5:
-        cal: dict[str, int] = {}
-        if parts[1].isdigit():
-            cal["Hour"] = int(parts[1])
-        if parts[0].isdigit():
-            cal["Minute"] = int(parts[0])
-        if parts[4].isdigit():
-            cal["Weekday"] = int(parts[4])
-        return schedule.strip(), (cal or {"Hour": 3, "Minute": 0})
-    if schedule.strip().lower() == "weekly":
-        return "0 3 * * 0", {"Hour": 3, "Minute": 0, "Weekday": 0}
-    return "0 3 * * *", {"Hour": 3, "Minute": 0}
+_CRON_TOKEN_RE = re.compile(r"[0-9*,/-]+")
+
+
+def _safe_repo_id(repo: str) -> str:
+    """Sanitize repo name for LaunchAgent label/filename (no path separators or '..')."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", repo).strip("-") or "repo"
+
+
+def _schedule_spec(schedule: str) -> tuple[str, dict[str, int], bool, bool]:
+    """Turn a schedule string ('daily', 'weekly', 'hourly', or 5-field cron) into
+    (cron_expr, launchd_cal, cron_fallback, launchd_fallback)."""
+    raw = schedule.strip()
+    low = raw.lower()
+    if low == "daily":
+        return "0 3 * * *", {"Hour": 3, "Minute": 0}, False, False
+    if low == "weekly":
+        return "0 3 * * 0", {"Hour": 3, "Minute": 0, "Weekday": 0}, False, False
+    if low == "hourly":
+        return "0 * * * *", {"Minute": 0}, False, False
+    if "\n" not in schedule and "\r" not in schedule:
+        parts = raw.split()
+        if len(parts) == 5 and all(_CRON_TOKEN_RE.fullmatch(p) for p in parts):
+            cron_expr = " ".join(parts)
+            cal: dict[str, int] = {}
+            exact = True
+            for tok, key in (
+                (parts[3], "Month"),
+                (parts[2], "Day"),
+                (parts[4], "Weekday"),
+                (parts[1], "Hour"),
+                (parts[0], "Minute"),
+            ):
+                if tok.isdigit():
+                    cal[key] = int(tok)
+                elif tok != "*":
+                    exact = False
+            if exact and cal:
+                return cron_expr, cal, False, False
+            return cron_expr, {"Hour": 3, "Minute": 0}, False, True
+    return "0 3 * * *", {"Hour": 3, "Minute": 0}, True, True
 
 
 def trigger_setup(conf, repo: str, mode: str = DEFAULT_TEST_TRIGGER,
@@ -132,6 +157,7 @@ def trigger_setup(conf, repo: str, mode: str = DEFAULT_TEST_TRIGGER,
         out["repo_dir"] = repo_dir
     where = repo_dir or f"the {repo} repository"
     work_dir = repo_dir or f"/path/to/{repo}"
+    repo_q = shlex.quote(repo)
     if mode == "agent-cron":
         out["prompt"] = (
             f"Run the scheduled ({schedule}) full test suite for {repo} in {where}: `{command}`. "
@@ -142,12 +168,12 @@ def trigger_setup(conf, repo: str, mode: str = DEFAULT_TEST_TRIGGER,
         out["instructions"] = (
             f"Print-only (not installed). Schedule a recurring ({schedule}) task in your host "
             "(for example via `/schedule` or recurring automation) using the prompt above. "
-            f"Reconfigure anytime with `delivery.py test trigger --repo {repo} --mode <mode>`."
+            f"Reconfigure anytime with `delivery.py test trigger --repo {repo_q} --mode <mode>`."
         )
         return out
-    cron_expr, cal = _schedule_spec(schedule)
+    cron_expr, cal, cron_fallback, launchd_fallback = _schedule_spec(schedule)
     if mode == "launchd":
-        safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "-", repo).strip("-.") or "repo"
+        safe_repo = _safe_repo_id(repo)
         label_name = f"com.loome.test.{safe_repo}"
         plist_path = f"~/Library/LaunchAgents/{label_name}.plist"
         cal_xml = "".join(f"<key>{k}</key><integer>{v}</integer>" for k, v in cal.items())
@@ -171,17 +197,35 @@ def trigger_setup(conf, repo: str, mode: str = DEFAULT_TEST_TRIGGER,
             "</plist>\n"
         )
         out["load_command"] = f"launchctl load -w {plist_path}"
-        out["instructions"] = (
+        instr = (
             f"Print-only (not installed). Save `content` to {plist_path} (adjust WorkingDirectory if needed) "
             f"and run `{out['load_command']}`."
         )
+        if launchd_fallback:
+            out["schedule_fallback"] = True
+            instr += (
+                f" Note: schedule {schedule!r} could not be mapped exactly to launchd StartCalendarInterval; "
+                "defaulted to daily 03:00 (Hour=3, Minute=0) — adjust manually."
+            )
+        out["instructions"] = instr
         return out
     if mode == "cron":
-        out["entry"] = f"{cron_expr} cd {shlex.quote(work_dir)} && {command} >/dev/null 2>&1"
-        out["instructions"] = (
+        for field_name, val in (("repo_dir", work_dir), ("command", command),
+                                ("schedule", schedule), ("cron_expr", cron_expr)):
+            if "\n" in val or "\r" in val:
+                raise TestsError(f"cron {field_name} must be single-line (CR/LF not allowed)", "usage")
+        out["entry"] = f"{cron_expr} cd {shlex.quote(work_dir)} && ({command}) >/dev/null 2>&1"
+        instr = (
             f"Print-only (not installed). Run `crontab -e` and add the entry above "
             f"to execute the {schedule} full test suite for {repo}."
         )
+        if cron_fallback:
+            out["schedule_fallback"] = True
+            instr += (
+                f" Note: schedule {schedule!r} could not be mapped to a 5-field cron expression; "
+                "defaulted to `0 3 * * *` (daily 03:00) — adjust manually."
+            )
+        out["instructions"] = instr
         return out
     out["instructions"] = (
         f"Run on demand in {where}: `{command}`. "

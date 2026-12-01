@@ -286,6 +286,15 @@ class RolloutAndTriggerTests(LoomeTestCase):
         self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
         self.assertIn("test trigger [app] (launchd, print only", p3.stdout)
 
+        # Reverse coexistence: overriding --reconcile-trigger preserves existing saved test_trigger.
+        p3b = self.loome("init", "--to", str(proj), "--yes", "--reconcile-trigger", "cron")
+        self.assertEqual(p3b.returncode, 0, p3b.stdout + p3b.stderr)
+        self.assertIn("reconcile trigger (cron, print only", p3b.stdout)
+        self.assertIn("test trigger [app] (launchd, print only", p3b.stdout)
+        saved3b = json.loads(ans_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved3b["reconcile_trigger"], "cron")
+        self.assertEqual(saved3b["test_trigger"], "launchd")
+
         # Switching full_suite away from scheduled silences test trigger note.
         cfg = proj / ".loome" / "config" / "project.json"
         cfg.write_text(json.dumps({"delivery": {

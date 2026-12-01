@@ -387,6 +387,122 @@ class TriggerTests(TestsTestCase):
         self.assertEqual(root.tag, "plist")
         self.assertIn("sh dev/check.sh --full", [el.text for el in root.iter("string")])
 
+    def _plist_calendar(self, xml_text: str) -> dict[str, int]:
+        root = ET.fromstring(xml_text)
+        top = root.find("dict")
+        children = list(top)
+        for i, el in enumerate(children):
+            if el.tag == "key" and el.text == "StartCalendarInterval":
+                cal_el = children[i + 1]
+                cal_items = list(cal_el)
+                return {cal_items[j].text: int(cal_items[j + 1].text)
+                        for j in range(0, len(cal_items), 2)}
+        raise AssertionError("StartCalendarInterval missing")
+
+    def test_trigger_launchd_xml_escaping_and_safe_repo_sanitization(self):
+        # Command with XML-special characters (&&, <, >) produces valid escaped plist.
+        cmd = "pytest -q && check < in.txt > out.txt"
+        self.write_config(
+            full_suite="scheduled",
+            schedule="daily",
+            commands={"files": "pytest {files}", "full": cmd},
+        )
+        ld = self.tcli("trigger", "--repo", "app", "--mode", "launchd")
+        root = ET.fromstring(ld["content"])
+        self.assertIn(cmd, [el.text for el in root.iter("string")])
+
+        # Repo names with '/' and '..' cannot traverse out of LaunchAgents.
+        path = self.repo / ".loome" / "config" / "project.json"
+        conf = json.loads(path.read_text(encoding="utf-8"))
+        conf["delivery"]["tests"]["../../etc/passwd"] = {
+            **self.tests_conf, "full_suite": "scheduled", "schedule": "daily",
+        }
+        conf["delivery"]["tests"]["my app"] = {
+            **self.tests_conf, "full_suite": "scheduled", "schedule": "daily",
+        }
+        write_json(path, conf)
+        ld_bad = self.tcli("trigger", "--repo", "../../etc/passwd", "--mode", "launchd")
+        self.assertEqual(ld_bad["path"], "~/Library/LaunchAgents/com.loome.test.etc-passwd.plist")
+        self.assertNotIn("..", ld_bad["path"])
+        self.assertEqual(ld_bad["path"].count("/"), 3)
+        self.assertIn("--repo 'my app'", self.tcli("trigger", "--repo", "my app")["instructions"])
+
+    def test_trigger_schedule_variants_and_fallbacks(self):
+        # weekly
+        self.write_config(full_suite="scheduled", schedule="weekly")
+        cr_w = self.tcli("trigger", "--repo", "app", "--mode", "cron")
+        self.assertTrue(cr_w["entry"].startswith("0 3 * * 0 "))
+        self.assertNotIn("schedule_fallback", cr_w)
+        ld_w = self.tcli("trigger", "--repo", "app", "--mode", "launchd")
+        self.assertEqual(self._plist_calendar(ld_w["content"]), {"Hour": 3, "Minute": 0, "Weekday": 0})
+        self.assertNotIn("schedule_fallback", ld_w)
+
+        # hourly
+        self.write_config(full_suite="scheduled", schedule="hourly")
+        cr_h = self.tcli("trigger", "--repo", "app", "--mode", "cron")
+        self.assertTrue(cr_h["entry"].startswith("0 * * * * "))
+        self.assertNotIn("schedule_fallback", cr_h)
+        ld_h = self.tcli("trigger", "--repo", "app", "--mode", "launchd")
+        self.assertEqual(self._plist_calendar(ld_h["content"]), {"Minute": 0})
+        self.assertNotIn("schedule_fallback", ld_h)
+
+        # 5-field cron with Day, Month, and extra whitespace normalization.
+        self.write_config(full_suite="scheduled", schedule="0   4\t15 6 *")
+        cr_dm = self.tcli("trigger", "--repo", "app", "--mode", "cron")
+        self.assertTrue(cr_dm["entry"].startswith("0 4 15 6 * "))
+        self.assertNotIn("schedule_fallback", cr_dm)
+        ld_dm = self.tcli("trigger", "--repo", "app", "--mode", "launchd")
+        self.assertEqual(self._plist_calendar(ld_dm["content"]), {"Month": 6, "Day": 15, "Hour": 4, "Minute": 0})
+        self.assertNotIn("schedule_fallback", ld_dm)
+
+        # 5-word prose is NOT treated as cron; both cron and launchd report fallback.
+        self.write_config(full_suite="scheduled", schedule="every morning at nine sharp")
+        cr_prose = self.tcli("trigger", "--repo", "app", "--mode", "cron")
+        self.assertTrue(cr_prose["entry"].startswith("0 3 * * * "))
+        self.assertTrue(cr_prose["schedule_fallback"])
+        self.assertIn("defaulted", cr_prose["instructions"])
+        ld_prose = self.tcli("trigger", "--repo", "app", "--mode", "launchd")
+        self.assertEqual(self._plist_calendar(ld_prose["content"]), {"Hour": 3, "Minute": 0})
+        self.assertTrue(ld_prose["schedule_fallback"])
+        self.assertIn("defaulted", ld_prose["instructions"])
+
+        # Non-integer 5-field cron (*/15 * * * *): cron keeps it, launchd falls back with explicit note.
+        self.write_config(full_suite="scheduled", schedule="*/15 * * * *")
+        cr_step = self.tcli("trigger", "--repo", "app", "--mode", "cron")
+        self.assertTrue(cr_step["entry"].startswith("*/15 * * * * "))
+        self.assertNotIn("schedule_fallback", cr_step)
+        ld_step = self.tcli("trigger", "--repo", "app", "--mode", "launchd")
+        self.assertEqual(self._plist_calendar(ld_step["content"]), {"Hour": 3, "Minute": 0})
+        self.assertTrue(ld_step["schedule_fallback"])
+        self.assertIn("defaulted", ld_step["instructions"])
+
+    def test_trigger_cron_quoting_grouping_and_newline_rejection(self):
+        # Spaces/quotes in --repo-dir and compound commands are safely quoted & grouped.
+        self.write_config(
+            full_suite="scheduled",
+            schedule="daily",
+            commands={"files": "pytest {files}", "full": "cmd1; cmd2 && cmd3"},
+        )
+        cr = self.tcli("trigger", "--repo", "app", "--mode", "cron", "--repo-dir", "/tmp/my 'quoted' dir")
+        self.assertEqual(
+            cr["entry"],
+            "0 3 * * * cd '/tmp/my '\"'\"'quoted'\"'\"' dir' && (cmd1; cmd2 && cmd3) >/dev/null 2>&1",
+        )
+
+        # Reject CR/LF in --repo-dir, commands.full, or schedule in cron mode.
+        self.fails("test", "trigger", "--repo", "app", "--mode", "cron", "--repo-dir", "/tmp/a\n* * * * * evil",
+                   code=2, error="usage")
+        self.fails("test", "trigger", "--repo", "app", "--mode", "cron", "--repo-dir", "/tmp/a\rb",
+                   code=2, error="usage")
+        self.write_config(
+            full_suite="scheduled",
+            schedule="daily",
+            commands={"files": "pytest {files}", "full": "echo ok\n* * * * * evil"},
+        )
+        self.fails("test", "trigger", "--repo", "app", "--mode", "cron", code=2, error="usage")
+        self.write_config(full_suite="scheduled", schedule="0 3 * * *\n* * * * * evil")
+        self.fails("test", "trigger", "--repo", "app", "--mode", "cron", code=2, error="usage")
+
 
 if __name__ == "__main__":
     unittest.main()
