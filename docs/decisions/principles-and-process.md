@@ -2,6 +2,20 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (default-continue autonomy: stop only at hard HITL gates)
+
+Labels: type=process, scope=loome
+
+Refines "2026-11-28 (core principles)" (principle 2) after agents paused mid-chain to ask whether to continue or offered optional next-step menus on already-authorized work.
+
+- **Default-continue until a hard HITL gate.** Once the user has authorized a goal or plan, the agent executes the full authorized chain (research, design, reversible local edits, tests, independent review, verification, and implied follow-up/cleanup steps) without stopping at phase boundaries to ask "shall I continue?" or presenting optional next-step menus.
+- **Stop only at hard HITL gates (`HITL-1`..`HITL-6` in `core/rules/asking-the-user.md`).** Stop and ask (with a recommendation) only when hitting an explicit user pause request, an unauthorized irreversible external side effect (pushing a shared branch, external sends/publishes, deploys, deleting persistent data), genuine unresolved ambiguity or an unmade product/architecture/framework-wide decision, a conflict with recorded decisions or the user's words, a risky database operation, or a credential/security/quota/platform-safety boundary.
+- **Aligned across always-on rules and delivery skills.** `core/rules/asking-the-user.md` is converted to rubric checks (`HITL-1`..`HITL-6`), `core/router.md` carries the crisp default-continue boundary within the `session_rules.py` token budget, and `core/rules/change-scope.md`, `core/skills/following-development-process/`, and `core/skills/development-workflow/SKILL.md` remove ambiguous phase-stop phrasing while staying within the 200-line / 8,000-char `SKILL.md` budget.
+
+### 用户原话
+
+> 另外还看看这种情况怎么调整 loome 才能让 agent 直接自动进行，而不是停下来询问，默认需要在遇到必须 hitl 的地方才停下来，这里应该自动继续，调研测试后直接改到 loome 并应用
+
 ## 2026-12-01 (parallel test runner, diff-scoped pre-merge check and scheduled full suite)
 
 Labels: type=process, scope=loome
