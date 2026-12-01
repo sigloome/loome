@@ -4,7 +4,7 @@
   "environment": "colleague",
   "rules": "README.md",
   "skills": {
-    "use": ["triaging-intake", "requirements-management", "reviewing-changes", "tracking-deferred-work",
+    "use": ["triaging-intake", "requirements-management", "reviewing-changes",
             "checking-mcp-servers", "setting-up-loome", "loome-doctor"],
     "not_for": ["development-workflow", "following-development-process"]
   },

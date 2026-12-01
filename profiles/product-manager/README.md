@@ -12,7 +12,7 @@ The project points its product managers at this README from its own rules (`path
 
 ## Skills
 
-- Use: `triaging-intake` (requests coming in), `requirements-management` (the iteration, its acceptance cases and decisions), `reviewing-changes` (self-check of the prototype's UI changes), `tracking-deferred-work`, `checking-mcp-servers`, `setting-up-loome`, `loome-doctor`.
+- Use: `triaging-intake` (requests coming in and deferred work), `requirements-management` (the iteration, its acceptance cases and decisions), `reviewing-changes` (self-check of the prototype's UI changes), `checking-mcp-servers`, `setting-up-loome`, `loome-doctor`.
 - Not for this role: `development-workflow` and `following-development-process` (engineering phases after the handoff; the engineer's agent runs them).
 
 ## Permission posture
