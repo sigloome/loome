@@ -2,6 +2,26 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (benchmark hardening before confirmatory run: improvements 1 to 4)
+
+Labels: type=process, scope=loome
+
+Resolves P4 from workspace `local/research/coding-benchmark-survey/README.md`:
+
+- **Before the next confirmatory A/B run, adopt improvements 1–4:**
+  1. Report paired-t / BCa CI statistics alongside the percentile bootstrap in `aggregate.py` (plus non-saturated count, `pass^5`, safety rule-of-three bound, and diagnostic per-category checks).
+  2. Freeze a pre-registered confirmatory run manifest (loome/bench SHAs, grader hashes, task list, `K`, analysis and exclusion rules, interleaved arm order).
+  3. Run per-arm oracle (`gold/ref`) and no-op checks inside each built arm in preflight (`test_graders.py`).
+  4. Apply the fixes for the 5 audited suspect tasks (`d441-question-invalid`, `add-skill-with-budget`, `portability-01`, `portability-03`, `intake-flow-03`).
+- **Continue improvement 5** (expanding real held-out tasks toward 40–60) through Task 07 and subsequent real-feedback mining.
+- **Improvement 6** (default-mode vs. bypass-mode interruption measurement) stays optional for a later decision.
+
+### 用户原话
+
+On adopting improvements 1–4 before the next confirmatory run, continuing 5 via Task 07, and leaving 6 optional:
+
+> do as you recommend
+
 ## 2026-12-01 (benchmark runner, v1 task set with hybrid LLM judge, pass bar and regression loop)
 
 Labels: type=process, scope=loome

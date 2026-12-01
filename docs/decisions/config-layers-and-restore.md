@@ -9,7 +9,7 @@ Labels: type=product, scope=loome
 Confirms the 2026-11-28 external-installer reading and resolves P6 / N5 on the old `~/code/workspace` folder:
 
 - **External installers:** Do not build a separate heavy registry/catalog repo for external installers. Store only minimal metadata (source + basic info), let the agent handle installation, and have loome verify that it works.
-- **Old `workspace` folder (P6 / N5):** Do not delete or overwrite `~/code/workspace`; keep it with a deprecated prefix/notice while using `loome-workspace` going forward. This retires the N5 `.gitignore` migration for the old workspace folder (any remaining bot MCP gateway transition is handled under bot migration / Task 04).
+- **Old `workspace` folder (P6 / N5):** Do not delete or overwrite `~/code/workspace`; keep it with a deprecated prefix/notice while using `loome-workspace` going forward (rename waits until parallel tasks referencing `~/code/workspace` finish, e.g. `~/code/deprecated-workspace`). This retires the N5 `.gitignore` migration for the old workspace folder (any remaining bot MCP gateway transition is handled under bot migration / Task 04).
 
 ### 用户原话
 
@@ -20,6 +20,10 @@ On external installers ("I don't want to do an external repo"):
 On P6 + N5 (replacing old `workspace`):
 
 > not, but add a prefix noting the folder is deprecated, I'll use loome ws in the future
+
+On waiting until parallel tasks referencing `~/code/workspace` finish before renaming it:
+
+> do as you recommend
 
 ## 2026-11-30 (config sync: decided by the agent)
 

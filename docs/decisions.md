@@ -8,6 +8,8 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-12-01 [technical|loome] [repo-scope store stays in gitignored local directory](decisions/data-store.md#2026-12-01-repo-scope-store-stays-in-gitignored-local-directory)
+- 2026-12-01 [process|loome] [benchmark hardening before confirmatory run: improvements 1 to 4](decisions/benchmark-and-eval.md#2026-12-01-benchmark-hardening-before-confirmatory-run-improvements-1-to-4)
 - 2026-12-01 [process|loome] [benchmark runner, v1 task set with hybrid LLM judge, pass bar and regression loop](decisions/benchmark-and-eval.md#2026-12-01-benchmark-runner-v1-task-set-with-hybrid-llm-judge-pass-bar-and-regression-loop)
 - 2026-12-01 [process|loome] [personal main rule: "under control" means controlled by others](decisions/codex-and-hosts.md#2026-12-01-personal-main-rule-under-control-means-controlled-by-others)
 - 2026-12-01 [product|loome] [doctor auto-allow is a user setting, not a built-in rule](decisions/permissions-and-prompts.md#2026-12-01-doctor-auto-allow-is-a-user-setting-not-a-built-in-rule)

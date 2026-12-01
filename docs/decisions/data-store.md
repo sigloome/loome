@@ -2,6 +2,24 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (repo-scope store stays in gitignored local directory)
+
+Labels: type=technical, scope=loome
+
+Confirms P5(a) from "2026-11-30 (records synced into the env repo and the project repo)" below:
+
+- **Repo-level installs keep the live SQLite store at `<repo>/.loome/local/data/loome.db`** (gitignored, never committed), matching the state root of the install in use. Reproducibility across machines comes from the git-synced JSONL exports in the project repo (`.loome/records.loome.jsonl`) and the user's env repo (`records.loome.jsonl`).
+
+### 用户原话
+
+On P5(a) (repo-scope store location):
+
+> I think it should stay in .loome/, but I don't know what you worry about, tell me if the decision may not be the best
+
+After reviewing the gitignored `.loome/local/data/loome.db` trade-off and recommendation:
+
+> do as you recommend
+
 ## 2026-11-30 (records synced into the env repo and the project repo)
 
 Labels: type=product, scope=loome
