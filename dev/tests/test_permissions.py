@@ -271,7 +271,8 @@ class LayerTests(PermissionTestCase):
         self.ok(self.install_repo())
         self.assertIn("Bash(make test:*)", self.claude_permissions(self.repo)["allow"])
         self.git("add", "-A")
-        self.git("commit", "-qm", "install loome")
+        # Disable background git maintenance so auto-repack does not race the local clone below.
+        self.git("-c", "maintenance.auto=0", "commit", "-qm", "install loome")
         other = self.tmp / "other"
         subprocess.run(["git", "clone", "-q", str(self.repo), str(other)], check=True, env=self.env)
         self.write_json(other / cfg.relative_to(self.repo), {})
