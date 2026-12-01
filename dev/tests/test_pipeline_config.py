@@ -28,7 +28,7 @@ def _clean_env(home: Path) -> dict[str, str]:
     env = {
         k: v for k, v in os.environ.items()
         if not k.startswith(("LOOME_", "GIT_"))
-        and k not in ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
+        and k not in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")
     }
     env.update({
         "HOME": str(home),
@@ -491,6 +491,32 @@ class PipelineCliAndDoctorTests(unittest.TestCase):
         self.assertEqual(d3.returncode, 1, d3.stdout + d3.stderr)
         self.assertIn("PROBLEM pipeline", d3.stdout)
         self.assertIn("signals.mode", d3.stdout)
+
+    def test_loome_own_project_config_resolves_standard_preset(self):
+        cfg = ROOT / "dev" / "loome-project.json"
+        r = self._run(
+            [sys.executable, "-B", str(DELIVERY_CLI), "--config", str(cfg), "pipeline", "status"],
+            cwd=ROOT,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        env = json.loads(r.stdout)
+        self.assertTrue(env["ok"])
+        data = env["data"]
+        self.assertEqual(data["errors"], [])
+        self.assertEqual(data["preset"]["id"], "standard@1")
+        expected = {
+            "signals": "observe",
+            "grouping": "observe",
+            "intake": "observe",
+            "decisions": "observe",
+            "checks": "suggest",
+            "review_selection": "suggest",
+            "merge_check": "observe",
+            "regression": "observe",
+            "report": "suggest",
+        }
+        self.assertEqual({k: v["mode"] for k, v in data["stages"].items()}, expected)
+        self.assertEqual(data["stages"]["report"]["destination"], "origin")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,9 @@
 {
   "delivery": {
     "project": "loome",
+    "pipeline": {
+      "preset": "standard@1"
+    },
     "tests": {
       "loome": {
         "files": ["dev/tests/test_*.py"],
