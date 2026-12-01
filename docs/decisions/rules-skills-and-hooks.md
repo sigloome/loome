@@ -2,6 +2,24 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (parallel browser verification and reviews, plus opt-in host auto-swarm)
+
+Labels: type=process, scope=loome
+
+After observing an Antigravity PM-demo session serialize multi-surface browser checks into one reused browser subagent (10–12 minutes per round) and bundle multi-repo reviews into one reviewer, the user asked to fix loome's parallelism rules for browser/review fan-out and also add an opt-in Antigravity auto-swarm skill with clear thresholds and model policy.
+
+- **`core/rules/delegation.md` ("Parallel browser verification and reviews", `PAR-1`..`PAR-4`):** Host-neutral rubric requiring parallel test-runner workers for automated browser E2E (`PAR-1`), parallel browser subagents/sessions per independent surface/flow instead of reusing one session across surfaces (`PAR-2`), avoiding concurrent calls to stateful single-instance browser tools (`PAR-3`), and per-repo/per-dimension parallel reviews (`PAR-4`).
+- **`core/router.md` ("Parallel work" always-on bullet):** Tightened to name test workers, browser checks per surface, and reviews per repo while staying strictly within the `session_rules.py` token budget so project rules remain inlined.
+- **Person-layer / host-specific extensions (in `loome-env`, not loome core):** `browser-default` documents the single-instance `edge-devtools` exception for parallel checks, and an opt-in `agy-auto-swarm` skill (`hosts: ["antigravity"]`) governs when Antigravity may invoke its native `swarm` tool automatically on high-threshold multi-track work.
+
+### 用户原话
+
+> for the parallelism in loome, I think sometimes the agents like agy fail to follow it, it didn't split thing like tests on browser into parallelizable tasks, like in the pms demo session, how can I fix it, if I let agent use swarm in agy, would it benefits? and can I let agent use it automatically?
+
+After the agent proposed (1) updating `delegation.md` + `router.md` + personal `browser-default.md` with explicit parallel browser/review fan-out rules, and (2) adding an opt-in Antigravity auto-swarm skill with a size threshold and worker model policy:
+
+> do both
+
 ## 2026-11-30 (parallel work uses git worktrees)
 
 Labels: type=process, scope=loome

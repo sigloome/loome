@@ -30,6 +30,21 @@ How much independent work runs at the same time is a setting, `parallelism`, so 
 
 The setting changes only how much runs at once. It does not widen the task's scope, lift the write-ownership rules below, or override a project's own limit on parallel worktrees.
 
+### Parallel browser verification and reviews
+
+When `parallelism` is `max`, agents frequently serialize browser checks (by reusing one browser session across unrelated pages) and multi-repo reviews (by sending all repos to one reviewer). Apply every applicable check below:
+
+When: `E` execution, `R` review.
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| PAR-1 | **Parallel test-runner workers for automated browser E2E:** automated browser or E2E suites split independent specs/surfaces across parallel test-runner workers rather than running one sequential shell chain or driving an interactive browser step by step. | E, R | Must-fix |
+| PAR-2 | **One browser subagent/session per independent surface or flow:** interactive or visual checks covering two or more independent surfaces, apps, or scenarios (for example admin, app, and mini-program previews) launch one parallel browser subagent/session per surface in a single turn with direct URLs or deep links, rather than sending a multi-surface checklist to one reused session. Reuse an existing session only for a single-surface follow-up or final user handoff. | E, R | Must-fix |
+| PAR-3 | **No concurrent calls to stateful single-instance browser tools:** if a browser automation tool shares a single active page/tab selection across callers, never invoke it concurrently from parallel subagents; either use isolated parallel browser workers/subagents for parallel verification, or serialize calls to that stateful tool. | E, R | Must-fix |
+| PAR-4 | **Fan-out independent reviews:** reviews spanning multiple repositories or distinct review dimensions dispatch one independent reviewer per repository or dimension in parallel rather than bundling all repositories into one sequential reviewer. | E, R | Must-fix |
+
+Under `conservative`, apply `PAR-1`..`PAR-4` when each slice is large enough to repay coordination; under `off`, run sequentially while still keeping `PAR-3` (no shared-state races).
+
 ### Worktrees for concurrent edits
 
 Whenever several tasks or sessions write to the same repository at the same time — or whenever another task already has uncommitted/staged edits or an active branch in the shared checkout — isolate each editing task in its own git worktree instead of editing the shared checkout in place (this applies under every `parallelism` setting, including `off`, whenever another task is already active in the repo):

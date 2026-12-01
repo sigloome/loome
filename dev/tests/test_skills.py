@@ -94,6 +94,16 @@ class SkillTests(unittest.TestCase):
         self.assertIn("loome/<username>/master", text)
         self.assertNotRegex(text, r"(?<![/a-z>])<username>/master")
 
+    def test_delegation_parallel_browser_rubric_is_host_neutral(self):
+        delegation = (REPO / "core/rules/delegation.md").read_text(encoding="utf-8")
+        self.assertIn("| ID | Check: passes when | When | Level |", delegation)
+        for cid in ("PAR-1", "PAR-2", "PAR-3", "PAR-4"):
+            self.assertIn(f"| {cid} |", delegation)
+        router = (REPO / "core/router.md").read_text(encoding="utf-8")
+        for tool_name in ("edge-devtools", "antigravity", "run_workflow", "/swarm"):
+            self.assertNotIn(tool_name, delegation.lower())
+            self.assertNotIn(tool_name, router.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
