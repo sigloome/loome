@@ -2,6 +2,25 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (loome doctor prompt-free command plus agent slash command, and secrets.env template)
+
+Labels: type=product, scope=loome
+
+Confirmed by the user after Task 02 landed (`0083142`):
+
+- **`loome doctor` needs both a prompt-free CLI command and an agent slash command.** Keep `python3 ~/.loome/install/loome.py doctor` in the prompt-free allow list, and also provide a slash command for agents that includes running the prompt-free `loome doctor` command (tracked in intake as `IN-18a97c2e`).
+- **`~/.loome/secrets.env` template on `init`:** Confirmed keeping the commented-out `0600` `# NAME=` template created during `loome init` (Docker feedback #10).
+
+### 用户原话
+
+On `loome doctor` (prompt-free allow rule):
+
+> I think we need both, a prompt-free command, and a slash command for agents (which include the prompt-free one)
+
+On Docker #10 (`Keep creating the commented-out 0600 template`):
+
+> this one
+
 ## 2026-11-30 (permission-prompt audit across Claude Code, Codex and Antigravity, with short single-prompt mode)
 
 Labels: type=technical, scope=loome
