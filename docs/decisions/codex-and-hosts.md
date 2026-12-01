@@ -2,6 +2,20 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (personal main branch: sync and push automatically via `delivery.py personal-main`)
+
+Labels: type=process, scope=loome
+
+After a colleague hit `not our ref` fetching submodule commits that sat only on four local unmerged feature branches, the user asked why they were split across branches and required the personal main branch to sync their work together and push automatically in the harness (quoted verbatim below).
+
+- **Auto-push personal main branch by default:** In repositories whose upstream `main`/`master` is controlled by others, integrating verified work into `<prefix>/<user>/master` (default `loome/<user>/master`) rebuilds the branch from upstream main plus unmerged local branches (`merge --no-ff`) and **pushes it automatically** with `--force-with-lease`, with no per-time asking (superseding the "merging is not pushing" restriction for `<prefix>/<user>/master` in `development-process.md`; shared upstream branches still follow `core/rules/asking-the-user.md`). Opt out with `--no-push` or `"personal_main": {"push": false}` / `"sync": {"push": false}` in `~/.loome/config/loome.json`.
+- **Runnable CLI (`delivery.py personal-main <status|sync>`):** Added `core/delivery-workflow/personal_main.py` and wired `delivery.py personal-main status` (read-only) and `delivery.py personal-main sync` (rebuilds inside a temporary detached worktree so shared checkouts and active agent worktrees are untouched, deduplicates subsumed ancestor/same-commit branches, validates the 3-segment `<prefix>/<user>/master` target name, and pushes with `--force-with-lease`). Allowed by default in `core/permissions.json` while keeping raw `git push --force-with-lease` denied.
+- **Always-on visibility:** Added a concise personal-main sync/auto-push sentence to `core/router.md` and `core/rules/asking-the-user.md` so every session receives it within the hook budget.
+
+### 用户原话
+
+> why are they in different branches, I'd like there is a main user branch sync my work together and push automatically, this should have been in the harness, check it and add it if it doesn't exist. then do it
+
 ## 2026-12-01 (personal main rule: "under control" means controlled by others)
 
 Labels: type=process, scope=loome

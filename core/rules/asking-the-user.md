@@ -15,7 +15,7 @@ When the user says to stop for now, discuss first, not do it yet, wait until the
 
 ## Otherwise, just do it
 
-Do everything else without waiting for confirmation, and say in the reply what you did and on what basis when that is useful. Examples: reversible local changes, details that existing decisions or your recommendation settle, document wording, temporary files.
+Do everything else without waiting for confirmation, and say in the reply what you did and on what basis when that is useful. Examples: reversible local changes, details that existing decisions or your recommendation settle, document wording, temporary files, and rebuilding and pushing the user's own personal main branch (`<prefix>/<user>/master`, default `loome/<user>/master`) via `delivery.py personal-main sync` (`--force-with-lease` on that personal main branch only, unless disabled in `~/.loome/config/loome.json`; pushing shared upstream branches still asks first).
 
 This does not relax the platform's safety rules on payments, credentials and the like; those still need their confirmations.
 

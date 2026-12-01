@@ -94,7 +94,7 @@ class Config:
                 "entrypoints": self.delivery.get("entrypoints", {})}
 
 
-def load(explicit: str | None = None) -> Config:
+def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
     """--config, then LOOME_PROJECT_CONFIG, then <git top level>/.loome/config/project.json,
     then, for a business repo a project's registry lists (`loome repos sync`), that project's.
 
@@ -102,7 +102,8 @@ def load(explicit: str | None = None) -> Config:
     top level (or the current directory), so intake works before a project is set up.
     """
     value = explicit or os.environ.get("LOOME_PROJECT_CONFIG")
-    top = git_toplevel(Path.cwd())
+    base_cwd = cwd or Path.cwd()
+    top = git_toplevel(base_cwd)
     if value:
         path = Path(value).expanduser().resolve()
         if not path.is_file():
@@ -114,7 +115,7 @@ def load(explicit: str | None = None) -> Config:
             if mapped is not None:
                 path = mapped / CONFIG_REL
         if path is None or not path.is_file():
-            return Config(None, {}, top or Path.cwd())
+            return Config(None, {}, top or base_cwd)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as exc:

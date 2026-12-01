@@ -1,5 +1,5 @@
 {
-  "description": "loome's default permission policy: loome's own read-only commands, and local commands that neither run project code nor discard work, run without asking; pushes, commands that discard changes or branches, and recursive deletes ask; force-pushes are refused. Linters and test runners execute project code, so they are in the local environment profile. Format and layers: install/loome_install/permissions.py.",
+  "description": "loome's default permission policy: loome's own read-only commands, local commands that neither run project code nor discard work, and the scoped `delivery.py personal-main sync` command (which only updates and pushes the user's own `<prefix>/<user>/master` branch) run without asking; raw pushes, commands that discard changes or branches, and recursive deletes ask; raw force-pushes are refused. Linters and test runners execute project code, so they are in the local environment profile. Format and layers: install/loome_install/permissions.py.",
   "commands": {
     "allow": [
       ["python3", "{loome}/install/loome.py", "doctor"], ["python3", "{loome}/install/loome.py", "state-root"],
@@ -11,6 +11,7 @@
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "list"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "show"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "next"],
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "tasks"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "test", "status"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "test", "policy"],
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "signals", "group"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "select"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "personal-main", "status"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "personal-main", "sync"],
       ["git", "add"], ["git", "apply"], ["git", "branch"], ["git", "bundle"],
       ["git", "cat-file"], ["git", "check-ignore"], ["git", "checkout"], ["git", "commit"],
       ["git", "commit-tree"], ["git", "diff"], ["git", "fetch"], ["git", "format-patch"],

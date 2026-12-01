@@ -25,6 +25,7 @@ import decision_check  # noqa: E402
 import feedback as feedback_mod  # noqa: E402
 import gates  # noqa: E402
 import intake  # noqa: E402
+import personal_main  # noqa: E402
 import pipeline as pipeline_mod  # noqa: E402
 import pure  # noqa: E402
 import signals as signals_mod  # noqa: E402
@@ -320,6 +321,39 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--draft-sha256", help="SHA-256 of an edited draft confirmed by the person")
     s.add_argument("--dry-run", action="store_true", help="show tracker command without executing it")
 
+    pm_epilog = "Exit codes: 0 ok, 1 error/state, 2 usage, 3 merge conflict."
+    pmp = sub.add_parser(
+        "personal-main",
+        help="personal main branch (<prefix>/<user>/master): status, rebuild and auto-push",
+        epilog=pm_epilog,
+    )
+    pmsub = pmp.add_subparsers(dest="pmcmd", required=True)
+
+    def _pm_common(sp):
+        sp.add_argument("--repo", help="target git repo path (default: current directory)")
+        sp.add_argument("--remote", default="origin", help="remote name (default: origin)")
+        sp.add_argument("--base", help="upstream base ref (default: auto-detect origin/HEAD, main, master)")
+        sp.add_argument("--prefix", help="branch prefix (default: config or 'loome')")
+        sp.add_argument("--user", help="username segment (default: config or git user.email prefix)")
+        sp.add_argument(
+            "--branch", action="append",
+            help="specific branch to integrate (repeatable; replaces auto-discovery when given)",
+        )
+
+    _pm_common(pmsub.add_parser(
+        "status", help="inspect personal main branch and unmerged work (read-only)", epilog=pm_epilog,
+    ))
+    s = pmsub.add_parser(
+        "sync",
+        help="rebuild <prefix>/<user>/master from upstream main + unmerged branches and push",
+        epilog=pm_epilog,
+    )
+    _pm_common(s)
+    s.add_argument("--dry-run", action="store_true", help="print sync plan without changing refs or pushing")
+    s.add_argument("--no-fetch", action="store_true", help="skip git fetch before rebuilding")
+    s.add_argument("--no-push", action="store_true", help="rebuild locally without pushing to remote")
+    s.add_argument("--archive", action="store_true", help="tag previous personal main tip under archive/<user>/master/<UTC>-<sha7>")
+
     for name in pure.COMMANDS:
         s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
         s.add_argument("--payload", help="JSON, '-' for stdin (default), or @file")
@@ -418,6 +452,19 @@ def run(a):
         if not ok:
             raise gates.GateError("gate", message)
         return {"pass": True, "message": message}, warnings
+    if a.cmd == "personal-main":
+        repo_path = personal_main.resolve_repo(a.repo)
+        pm_conf = cfg.load(a.config, cwd=repo_path)
+        if a.pmcmd == "status":
+            return personal_main.status(
+                pm_conf, repo_arg=str(repo_path), remote=a.remote, base=a.base,
+                prefix=a.prefix, user=a.user, branches=a.branch,
+            )
+        return personal_main.sync(
+            pm_conf, repo_arg=str(repo_path), remote=a.remote, base=a.base,
+            prefix=a.prefix, user=a.user, branches=a.branch,
+            dry_run=a.dry_run, no_fetch=a.no_fetch, no_push=a.no_push, archive=a.archive,
+        )
     conf = cfg.load(a.config)
     db = data_mod.Data(a.db)
     if a.cmd == "config":
@@ -592,6 +639,11 @@ def main(argv=None) -> int:
     except data_mod.DataError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_CONFLICT if exc.exit_code == 3 else EXIT_ERROR
+    except personal_main.PersonalMainError as exc:
+        emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
+        if exc.code == "usage":
+            return EXIT_USAGE
+        return EXIT_CONFLICT if exc.code == "conflict" else EXIT_ERROR
     except (testing.TestsError, checks_mod.ChecksError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
