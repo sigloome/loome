@@ -23,6 +23,7 @@ import checks as checks_mod  # noqa: E402
 import config as cfg  # noqa: E402
 import data as data_mod  # noqa: E402
 import decision_check  # noqa: E402
+import decision_promote  # noqa: E402
 import feedback as feedback_mod  # noqa: E402
 import gates  # noqa: E402
 import intake  # noqa: E402
@@ -173,8 +174,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("tasks", help="the tasks of an iteration (records whose parent is it)")
     s.add_argument("iteration")
-    s = sub.add_parser("decisions", help="review: the decisions binding an iteration and changed paths, "
-                                         "with replaced, revised, undecided and conflicting ones flagged")
+    s = sub.add_parser("decisions", help="review: check decisions binding an iteration (`decisions <iteration>`), "
+                                         "or promote decided prototype/dev decisions (`decisions promote --iteration <id>`)")
     s.add_argument("iteration")
     s.add_argument("--path", action="append", metavar="REPO:PATH",
                    help="a changed path; decisions whose scopes cover it are included (repeatable)")
@@ -409,6 +410,25 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def build_decisions_promote_parser() -> argparse.ArgumentParser:
+    p = Parser(
+        prog="delivery decisions promote",
+        description="Preview (default) or execute (--confirm) post-merge promotion of iteration decisions to online.",
+    )
+    p.add_argument("--config", help="project config (default: <repo>/.loome/config/project.json)")
+    p.add_argument("--db", help="data store path, passed to `loome data --db`")
+    p.add_argument("--iteration", required=True, help="iteration ref whose prototype/dev decisions are promoted")
+    p.add_argument("--release", help="optional release ref to link promoted online decisions via ships_in")
+    p.add_argument("--target-branch", default=decision_promote.DEFAULT_TARGET_BRANCH,
+                   help=f"target online branch or release tag (default: {decision_promote.DEFAULT_TARGET_BRANCH})")
+    p.add_argument("--repo-root", action="append", metavar="REPO=PATH",
+                   help="local git checkout path for branch merge ancestry verification (repeatable)")
+    p.add_argument("--confirm", action="store_true",
+                   help="create online decisions, add promotes/ships_in links, and run checks.sync()")
+    p.set_defaults(cmd="decisions_promote")
+    return p
+
+
 def read_payload(value):
     text = sys.stdin.read() if value in (None, "-") else (
         Path(value[1:]).read_text(encoding="utf-8") if value.startswith("@") else value)
@@ -589,6 +609,24 @@ def run(a):
                 "tasks": tasks}, warnings
     if a.cmd == "decisions":
         return decision_check.check(db, a.iteration, a.path), warnings
+    if a.cmd == "decisions_promote":
+        repo_roots: dict[str, Path] = {}
+        for item in a.repo_root or []:
+            rname, sep, rpath = item.partition("=")
+            if not sep or not rname or not rpath:
+                raise decision_promote.DecisionPromoteError(
+                    f"--repo-root {item!r} must be REPO=PATH", "usage"
+                )
+            repo_roots[rname] = Path(rpath).expanduser()
+        res, p_warnings = decision_promote.promote(
+            conf, db, a.iteration,
+            release=a.release,
+            target_branch=a.target_branch,
+            confirm=a.confirm,
+            repo_roots=repo_roots or None,
+        )
+        warnings.extend(p_warnings)
+        return res, warnings
     if a.cmd == "signals":
         sr = cfg.state_root()
         if sr is None:
@@ -757,12 +795,21 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     # `data` passes everything after it through; global flags before it still apply.
     head, rest = [], list(argv)
-    while rest[:1] in (["--db"], ["--config"]) and len(rest) >= 2:
-        head, rest = head + rest[:2], rest[2:]
+    while rest:
+        if rest[0] in ("--db", "--config") and len(rest) >= 2:
+            head, rest = head + rest[:2], rest[2:]
+        elif rest[0].startswith(("--db=", "--config=")):
+            flag, val = rest[0].split("=", 1)
+            head, rest = head + [flag, val], rest[1:]
+        else:
+            break
     if rest[:1] == ["data"]:
         db = head[head.index("--db") + 1] if "--db" in head else None
         return passthrough((["--db", db] if db else []) + rest[1:])
-    a = build_parser().parse_args(argv)
+    if rest[:2] == ["decisions", "promote"]:
+        a = build_decisions_promote_parser().parse_args(head + rest[2:])
+    else:
+        a = build_parser().parse_args(argv)
     try:
         out, warnings = run(a)
     except data_mod.DataError as exc:
@@ -780,7 +827,7 @@ def main(argv=None) -> int:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,
-            signals_mod.SignalError, feedback_mod.FeedbackError) as exc:
+            decision_promote.DecisionPromoteError, signals_mod.SignalError, feedback_mod.FeedbackError) as exc:
         code = getattr(exc, "code", "invalid")
         emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc)}})
         return EXIT_USAGE if code == "usage" else EXIT_ERROR

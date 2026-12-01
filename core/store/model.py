@@ -44,6 +44,11 @@ DEFAULT_STATE = {"iteration": "draft", "task": "draft", "decision": "proposed", 
 DECISION_TYPES = ("product", "technical", "process")
 DECISION_SCOPES = ("loome", "project", "person")
 UNTYPED = "none"  # `q --type none`: decisions not labelled yet
+# Actor provenance for decisions (docs/design/sedimentation-and-handoff-layer.md §8.2):
+# `human:<user_slug>`, `agent:<role>`, or `legacy:unattributed` for backfilled legacy records.
+DECIDED_BY_PREFIXES = ("human", "agent", "legacy")
+LEGACY_UNATTRIBUTED = "legacy:unattributed"
+DECIDED_BY_RE = re.compile(r"^(?:(?:human|agent):[A-Za-z0-9][A-Za-z0-9._-]{0,63}|legacy:unattributed)$")
 CHECK_KINDS = ("test", "guard", "rubric")
 CHECK_LEVELS = ("must-fix", "suggestion")
 CHECK_WHEN_CODES = ("P", "D", "R", "M", "V", "C", "S")
@@ -215,7 +220,36 @@ def derive_stage(kind: str, data: dict) -> str | None:
     return inferred
 
 
-def validate(kind: str, data: dict) -> dict:
+def is_valid_decided_by(value) -> bool:
+    """Return True if `value` matches `human:<slug>`, `agent:<role>`, or `legacy:unattributed`."""
+    return isinstance(value, str) and bool(DECIDED_BY_RE.match(value))
+
+
+def validate_decided_by(value) -> str:
+    """Validate and return a structured `decided_by` value, or raise ModelError."""
+    if not is_valid_decided_by(value):
+        raise ModelError(
+            "invalid",
+            f"decision decided_by {value!r} must be 'human:<slug>', 'agent:<role>', or '{LEGACY_UNATTRIBUTED}'",
+        )
+    return value
+
+
+def check_decided_by(data: dict) -> str | None:
+    """Return an error message when a decided decision lacks a valid `decided_by`, else None."""
+    if data.get("status") != "decided":
+        if "decided_by" in data and data["decided_by"] is not None and not is_valid_decided_by(data["decided_by"]):
+            return f"invalid decided_by {data['decided_by']!r}"
+        return None
+    actor = data.get("decided_by")
+    if not actor:
+        return "missing decided_by on decided decision"
+    if not is_valid_decided_by(actor):
+        return f"invalid decided_by {actor!r}"
+    return None
+
+
+def validate(kind: str, data: dict, *, require_decided_by: bool = False) -> dict:
     """Check and normalize a record's data; returns a new dict."""
     if kind not in KINDS:
         raise ModelError("invalid", f"unknown kind {kind!r}; known: {', '.join(KINDS)}")
@@ -290,6 +324,16 @@ def validate(kind: str, data: dict) -> dict:
                 del out[key]  # `--set type=null` clears a label
             elif key in out and (not isinstance(out[key], str) or out[key] not in allowed):
                 raise ModelError("invalid", f"decision {key} must be one of {', '.join(allowed)}")
+        if "decided_by" in out:
+            if out["decided_by"] is None:
+                del out["decided_by"]
+            else:
+                out["decided_by"] = validate_decided_by(out["decided_by"])
+        if require_decided_by and out.get("status") == "decided" and "decided_by" not in out:
+            raise ModelError(
+                "invalid",
+                f"decided decision requires decided_by ('human:<slug>', 'agent:<role>', or '{LEGACY_UNATTRIBUTED}')",
+            )
         if "chosen" in out:
             if out["chosen"] is None:
                 del out["chosen"]
