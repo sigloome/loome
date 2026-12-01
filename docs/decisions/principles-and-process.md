@@ -2,6 +2,22 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (parallel test runner, diff-scoped pre-merge check and scheduled full suite)
+
+Labels: type=process, scope=loome
+
+Revises "2026-11-28 (loome's own pre-merge check: decided by the agent)" below, because the serial full suite grew past 25 minutes as integration tests expanded.
+
+- **Pre-merge check runs only relevant tests (`sh dev/check.sh --changed`).** Diff-scoped selection maps changed source files through `dev/loome-project.json` (`map`), runs changed test files plus fast static guardrails (`test_skills.py`, `test_doc_budget.py`, `test_always_on_rules.py`), and automatically escalates to the full suite whenever a `full_triggers` file or an unmapped file changes.
+- **Full suite runs periodically on schedule.** `dev/loome-project.json` sets `full_suite: "scheduled"` and `schedule: "daily"` for `sh dev/check.sh --full`.
+- **Parallel execution by default.** `dev/run_tests.py` (Python stdlib only) distributes individual test methods across a persistent worker pool (LPT ordering so heavy integration modules queue first).
+
+### 用户原话
+
+> 另外 loome 现在全量测试跑的太慢了，看看能不能加速
+> 1. 合 master 时只跑相关的测试，定期跑全量
+> 2. 并行
+
 ## 2026-12-01 (harness forbids enumerating natural-language copy)
 
 Labels: type=technical, scope=loome

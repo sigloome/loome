@@ -12,8 +12,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_install import sh  # noqa: E402
+from test_install import REPO, sh  # noqa: E402
 from test_restore import RestoreTestCase  # noqa: E402
+
+if str(REPO / "install") not in sys.path:
+    sys.path.insert(0, str(REPO / "install"))
+from loome_install import retention  # noqa: E402
 
 
 class RetentionEnforcementTests(RestoreTestCase):
@@ -246,8 +250,6 @@ class RetentionEnforcementTests(RestoreTestCase):
         self.assertNotIn("# loome", (clone_stale / "lefthook.yml").read_text())
 
         # 4. Unsafe YAML shapes (next-line flow, merge key <<:, tabs, multi-doc, existing id)
-        sys.path.insert(0, str(self.source / "install"))
-        from loome_install import retention  # noqa: PLC0415
         for manager, sample in (
             ("lefthook", "pre-commit:\n  commands:\n    { lint: { run: npm test } }\n"),
             ("lefthook", "pre-commit:\n  <<: *base\n  parallel: true\n"),

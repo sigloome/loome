@@ -44,7 +44,16 @@ class LoomeTestCase(unittest.TestCase):
         # they would point the tests at the developer's real config.
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("LOOME_", "GIT_")) and k not in HOST_HOME_VARS}
-        self.env.update(HOME=str(self.home), GIT_CONFIG_NOSYSTEM="1")
+        self.env.update(
+            HOME=str(self.home),
+            GIT_CONFIG_NOSYSTEM="1",
+            PYTHONDONTWRITEBYTECODE="1",
+            GIT_CONFIG_COUNT="2",
+            GIT_CONFIG_KEY_0="maintenance.auto",
+            GIT_CONFIG_VALUE_0="0",
+            GIT_CONFIG_KEY_1="gc.auto",
+            GIT_CONFIG_VALUE_1="0",
+        )
         # A private copy of the source so tests can simulate upgrades.
         self.source = self.tmp / "source"
         self.source.mkdir()
@@ -72,7 +81,7 @@ class LoomeTestCase(unittest.TestCase):
 
     def loome(self, *args, cwd=None, script=None, env=None):
         script = script or self.source / "install" / "loome.py"
-        return sh(cwd or self.outside, sys.executable, str(script), *args,
+        return sh(cwd or self.outside, sys.executable, "-B", str(script), *args,
                   env=env or self.env, check=False)
 
     def ok(self, proc):

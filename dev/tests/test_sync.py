@@ -14,7 +14,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_init import InitTestCase  # noqa: E402
-from test_install import sh  # noqa: E402
+from test_install import REPO, sh  # noqa: E402
+
+if str(REPO / "install") not in sys.path:
+    sys.path.insert(0, str(REPO / "install"))
+from loome_install import common, confmerge, sync  # noqa: E402
 
 USER_RECORDS = "records.loome.jsonl"
 PROJECT_RECORDS = ".loome/records.loome.jsonl"
@@ -207,10 +211,7 @@ class SafetyTests(SyncTestCase):
     def setUp(self):
         super().setUp()
         self.first_machine()
-        sys.path.insert(0, str(self.home / ".loome/install"))
-        from loome_install import confmerge, sync  # noqa: PLC0415
         self.sync_mod, self.confmerge = sync, confmerge
-        self.addCleanup(sys.path.remove, str(self.home / ".loome/install"))
 
     def test_a_partial_commit_leaves_the_real_index_alone(self):
         data = self.home / ".loome/core/store/loome_data.py"
@@ -449,7 +450,6 @@ class SafetyTests(SyncTestCase):
         sh(target_b, sys.executable, "-B", str(data_b), "update", "9.9.9/D-01",
            "--title", "race B", env=env_b)
         import io, os  # noqa: E401, PLC0415
-        from loome_install import common  # noqa: PLC0415
         buf = io.StringIO()
         orig_pull = self.sync_mod.pull
         pushed_a = False

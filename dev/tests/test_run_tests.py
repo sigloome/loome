@@ -1,0 +1,265 @@
+"""Tests for dev/run_tests.py (parallel worker pool, diff-scoped selection, mapping guard)."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+RUNNER = REPO / "dev" / "run_tests.py"
+PROJECT_CONF = REPO / "dev" / "loome-project.json"
+
+sys.path.insert(0, str(REPO / "dev"))
+import run_tests  # noqa: E402
+
+
+class ParallelRunnerTests(unittest.TestCase):
+    def make_tree(self, files: dict[str, str], *, git: bool = False) -> Path:
+        base = Path(tempfile.mkdtemp(prefix="loome-runtests-")).resolve()
+        self.addCleanup(shutil.rmtree, base, True)
+        root = base / "repo"
+        (root / "dev/tests").mkdir(parents=True)
+        shutil.copy(RUNNER, root / "dev/run_tests.py")
+        for rel, content in files.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        if git:
+            for cmd in (
+                ["git", "init", "-q", "-b", "main"],
+                ["git", "config", "user.email", "t@example.invalid"],
+                ["git", "config", "user.name", "t"],
+                ["git", "add", "-A"],
+                ["git", "commit", "-qm", "base"],
+            ):
+                subprocess.run(cmd, cwd=root, check=True, capture_output=True)
+        return root
+
+    def run_runner(self, root: Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-B", str(root / "dev/run_tests.py"), *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_parallel_passing_and_timings(self):
+        root = self.make_tree({
+            "dev/tests/test_one.py": (
+                "import unittest\n"
+                "class T1(unittest.TestCase):\n"
+                "    def test_a(self): self.assertEqual(1 + 1, 2)\n"
+                "    def test_b(self): print('noisy stdout'); self.assertTrue(True)\n"
+            ),
+            "dev/tests/test_two.py": (
+                "import unittest\n"
+                "class T2(unittest.TestCase):\n"
+                "    def test_c(self): self.assertTrue(True)\n"
+            ),
+        })
+        r = self.run_runner(root, "--jobs", "2", "--timings")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Ran 3 tests in ", r.stdout)
+        self.assertIn("\nOK\n", r.stdout)
+        self.assertIn("Slowest 3 tests:", r.stdout)
+
+    def test_failure_error_subtest_and_skip_reporting(self):
+        root = self.make_tree({
+            "dev/tests/test_mix.py": (
+                "import unittest\n"
+                "class Mix(unittest.TestCase):\n"
+                "    def test_ok(self): self.assertTrue(True)\n"
+                "    def test_skip(self): self.skipTest('not applicable')\n"
+                "    def test_fail(self): self.fail('boom')\n"
+                "    def test_err(self): raise RuntimeError('kaboom')\n"
+            ),
+        })
+        r = self.run_runner(root, "--jobs", "2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Ran 4 tests in ", r.stdout)
+        self.assertIn("FAIL: test_fail", r.stdout)
+        self.assertIn("boom", r.stdout)
+        self.assertIn("ERROR: test_err", r.stdout)
+        self.assertIn("kaboom", r.stdout)
+        self.assertIn("FAILED (failures=1, errors=1, skipped=1)", r.stdout)
+
+    def test_skip_only_reports_ok_skipped(self):
+        root = self.make_tree({
+            "dev/tests/test_sk.py": (
+                "import unittest\n"
+                "class S(unittest.TestCase):\n"
+                "    def test_skip(self): self.skipTest('env')\n"
+            ),
+        })
+        r = self.run_runner(root, "--jobs", "2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Ran 1 test in ", r.stdout)
+        self.assertIn("OK (skipped=1)", r.stdout)
+
+    def test_import_error_fails_cleanly(self):
+        root = self.make_tree({
+            "dev/tests/test_bad.py": "import nonexistent_module_for_run_tests_xyz\n",
+        })
+        r = self.run_runner(root, "--jobs", "2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("ERROR:", r.stdout)
+        self.assertIn("nonexistent_module_for_run_tests_xyz", r.stdout)
+        self.assertIn("FAILED (errors=1)", r.stdout)
+
+    def test_zero_tests_fails(self):
+        root = self.make_tree({})
+        r = self.run_runner(root, "--jobs", "2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Ran 0 tests in ", r.stdout)
+        self.assertIn("FAILED (no tests ran)", r.stdout)
+
+    def test_worker_crash_reports_error_without_hanging(self):
+        root = self.make_tree({
+            "dev/tests/test_crash.py": (
+                "import os, unittest\n"
+                "class C(unittest.TestCase):\n"
+                "    def test_1_crash(self): os._exit(42)\n"
+                "    def test_2_survive(self): self.assertTrue(True)\n"
+            ),
+        })
+        r = self.run_runner(root, "--jobs", "1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Ran 2 tests in ", r.stdout)
+        self.assertIn("exited unexpectedly (code 42)", r.stdout)
+        self.assertIn("FAILED (errors=1)", r.stdout)
+
+
+class ChangedSelectionTests(ParallelRunnerTests):
+    def make_mapped_repo(self) -> Path:
+        conf = {
+            "delivery": {
+                "tests": {
+                    "loome": {
+                        "files": ["dev/tests/test_*.py"],
+                        "full_triggers": ["dev/check.sh", "dev/run_tests.py", "dev/tests/test_install.py"],
+                        "map": [
+                            {"from": r"core/store/.*", "to": "dev/tests/test_data_store.py"},
+                            {"from": r"core/skills/.*", "to": "dev/tests/test_skills.py"},
+                        ],
+                        "commands": {
+                            "files": "python3 -B dev/run_tests.py --files {files}",
+                            "full": "sh dev/check.sh --full",
+                        },
+                        "full_suite": "scheduled",
+                        "schedule": "daily",
+                    }
+                }
+            }
+        }
+        pass_test = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n"
+        return self.make_tree({
+            "dev/loome-project.json": json.dumps(conf, indent=2) + "\n",
+            "dev/check.sh": "#!/bin/sh\n",
+            "core/store/ops.py": "X = 1\n",
+            "core/skills/demo/SKILL.md": "# demo\n",
+            "misc/unmapped.py": "U = 1\n",
+            "dev/tests/test_data_store.py": pass_test,
+            "dev/tests/test_skills.py": pass_test,
+            "dev/tests/test_doc_budget.py": pass_test,
+            "dev/tests/test_install.py": pass_test,
+            "dev/tests/test_other.py": pass_test,
+        }, git=True)
+
+    def test_targeted_source_change_selects_mapped_and_guardrails(self):
+        root = self.make_mapped_repo()
+        (root / "core/store/ops.py").write_text("X = 2\n", encoding="utf-8")
+        r = self.run_runner(root, "--changed", "main", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("mode: changed", r.stdout)
+        self.assertNotIn("escalated to full suite:", r.stdout)
+        lines = [line.strip() for line in r.stdout.splitlines() if line.startswith("dev/tests/")]
+        self.assertEqual(lines, [
+            "dev/tests/test_data_store.py",
+            "dev/tests/test_doc_budget.py",
+            "dev/tests/test_skills.py",
+        ])
+
+    def test_changed_test_file_selects_itself(self):
+        root = self.make_mapped_repo()
+        (root / "dev/tests/test_other.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n",
+            encoding="utf-8",
+        )
+        r = self.run_runner(root, "--changed", "main", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("mode: changed", r.stdout)
+        lines = [line.strip() for line in r.stdout.splitlines() if line.startswith("dev/tests/")]
+        self.assertEqual(lines, [
+            "dev/tests/test_doc_budget.py",
+            "dev/tests/test_other.py",
+            "dev/tests/test_skills.py",
+        ])
+
+    def test_full_trigger_escalates_to_full_suite(self):
+        root = self.make_mapped_repo()
+        (root / "dev/tests/test_install.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(2, 2)\n",
+            encoding="utf-8",
+        )
+        r = self.run_runner(root, "--changed", "main", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("escalated to full suite: full_trigger matched", r.stdout)
+        self.assertIn("mode: full", r.stdout)
+        self.assertIn("dev/tests/test_other.py", r.stdout)
+
+    def test_unmapped_source_escalates_to_full_suite(self):
+        root = self.make_mapped_repo()
+        (root / "misc/unmapped.py").write_text("U = 2\n", encoding="utf-8")
+        r = self.run_runner(root, "--changed", "main", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("escalated to full suite: unmapped changed files (misc/unmapped.py)", r.stdout)
+        self.assertIn("mode: full", r.stdout)
+
+
+class LoomeProjectMappingGuardTests(unittest.TestCase):
+    """Guard dev/loome-project.json map rules and schedule policy against drift."""
+
+    def test_map_rules_compile_and_point_to_existing_tests(self):
+        conf = json.loads(PROJECT_CONF.read_text(encoding="utf-8"))
+        rc = conf["delivery"]["tests"]["loome"]
+        self.assertEqual(rc["full_suite"], "scheduled")
+        self.assertEqual(rc["schedule"], "daily")
+        self.assertTrue(rc["map"])
+        for rule in rc["map"]:
+            pat = re.compile(rule["from"])
+            refs = [int(n) for n in re.findall(r"\\(\d+)", rule["to"])]
+            if refs:
+                self.assertLessEqual(max(refs), pat.groups, rule)
+            else:
+                target = REPO / rule["to"]
+                self.assertTrue(target.is_file(), f"mapped test does not exist: {rule['to']}")
+                self.assertTrue(run_tests.matches(rule["to"], rc["files"]), rule["to"])
+
+    def test_every_tracked_file_is_mapped_or_triggers_full(self):
+        conf = json.loads(PROJECT_CONF.read_text(encoding="utf-8"))
+        rc = conf["delivery"]["tests"]["loome"]
+        tracked = subprocess.run(
+            ["git", "-C", str(REPO), "ls-files", "-z"],
+            capture_output=True, text=True, check=True,
+        ).stdout.split("\0")
+        unmapped = []
+        for path in tracked:
+            if not path:
+                continue
+            if run_tests.matches(path, rc["files"]) or run_tests.matches(path, rc.get("full_triggers")):
+                continue
+            if run_tests.matches(path, rc.get("ignore")):
+                continue
+            if not any(re.fullmatch(rule["from"], path) for rule in rc["map"]):
+                unmapped.append(path)
+        self.assertEqual(unmapped, [], f"Tracked files missing from dev/loome-project.json map: {unmapped}")
+
+
+if __name__ == "__main__":
+    unittest.main()

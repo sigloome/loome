@@ -1,20 +1,83 @@
 #!/bin/sh
-# Pre-merge check for loome itself: the full test suite must pass before a
-# branch merges into main (AGENTS.md). Run from anywhere: sh dev/check.sh
+# Pre-merge and scheduled full-suite check for loome itself (AGENTS.md).
+# Run from anywhere:
+#   sh dev/check.sh                     # full parallel suite
+#   sh dev/check.sh --full              # full parallel suite
+#   sh dev/check.sh --changed [base]    # diff-scoped parallel suite (auto-escalates to full)
+#   sh dev/check.sh --jobs N ...        # override worker count
 set -eu
 here=$(dirname -- "$0")
 root=$(CDPATH= cd -- "$here/.." && pwd)
 cd "$root"
+
+mode="full"
+base=""
+jobs=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --full)
+      mode="full"
+      shift
+      ;;
+    --changed)
+      mode="changed"
+      shift
+      if [ "$#" -gt 0 ]; then
+        case "$1" in
+          -*) ;;
+          *) base="$1"; shift ;;
+        esac
+      fi
+      ;;
+    --jobs|-j)
+      if [ "$#" -lt 2 ]; then
+        echo "dev/check.sh: --jobs requires a number" >&2
+        exit 2
+      fi
+      jobs="$2"
+      shift 2
+      ;;
+    --jobs=*)
+      jobs="${1#--jobs=}"
+      shift
+      ;;
+    *)
+      echo "dev/check.sh: unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
 out=$(mktemp "${TMPDIR:-/tmp}/loome-check.XXXXXX")
 status=0
-python3 -m unittest discover -s dev/tests >"$out" 2>&1 || status=$?
+if [ -f "$root/dev/run_tests.py" ]; then
+  set -- python3 -B "$root/dev/run_tests.py"
+  if [ "$mode" = "changed" ]; then
+    set -- "$@" --changed
+    if [ -n "$base" ]; then
+      set -- "$@" "$base"
+    fi
+  fi
+  if [ -n "$jobs" ]; then
+    set -- "$@" --jobs "$jobs"
+  fi
+  "$@" >"$out" 2>&1 || status=$?
+else
+  python3 -B -m unittest discover -s dev/tests >"$out" 2>&1 || status=$?
+fi
+
 cat "$out"
 ran=$(sed -n 's/^Ran \([0-9][0-9]*\) tests\{0,1\} in .*/\1/p' "$out" | tail -n 1)
 skipped=$(sed -n 's/.*skipped=\([0-9][0-9]*\).*/\1/p' "$out" | tail -n 1)
+label="full suite"
+if [ "$mode" = "changed" ] && ! grep -q '^escalated to full suite:' "$out"; then
+  label="changed suite"
+fi
 rm -f "$out"
+
 # Python < 3.12 exits 0 when no tests are found, so check the count too.
 if [ "$status" -ne 0 ] || [ -z "$ran" ] || [ "$ran" -eq 0 ]; then
-  echo "dev/check.sh: FAIL (full suite, exit $status, ${ran:-no} tests ran); do not merge" >&2
+  echo "dev/check.sh: FAIL ($label, exit $status, ${ran:-no} tests ran); do not merge" >&2
   exit 1
 fi
-echo "dev/check.sh: PASS (full suite, $ran tests, ${skipped:-0} skipped)"
+echo "dev/check.sh: PASS ($label, $ran tests, ${skipped:-0} skipped)"

@@ -11,7 +11,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_install import LoomeTestCase, sh  # noqa: E402
+from test_install import REPO, LoomeTestCase, sh  # noqa: E402
+
+if str(REPO / "install") not in sys.path:
+    sys.path.insert(0, str(REPO / "install"))
+from loome_install.installer import source_info  # noqa: E402
 
 
 class SourceInfoTests(LoomeTestCase):
@@ -67,9 +71,6 @@ class SourceInfoTests(LoomeTestCase):
 
 class SourceInfoEdgeTests(LoomeTestCase):
     def info(self, path: Path) -> dict:
-        sys.path.insert(0, str(self.source / "install"))
-        self.addCleanup(sys.path.remove, str(self.source / "install"))
-        from loome_install.installer import source_info
         return source_info(path)
 
     def test_not_a_git_checkout(self):

@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-12-01 [process|loome] [parallel test runner, diff-scoped pre-merge check and scheduled full suite](decisions/principles-and-process.md#2026-12-01-parallel-test-runner-diff-scoped-pre-merge-check-and-scheduled-full-suite)
 - 2026-12-01 [technical|loome] [harness forbids enumerating natural-language copy](decisions/principles-and-process.md#2026-12-01-harness-forbids-enumerating-natural-language-copy)
 - 2026-12-01 [process|loome] [parallel browser verification and reviews, plus opt-in host auto-swarm](decisions/rules-skills-and-hooks.md#2026-12-01-parallel-browser-verification-and-reviews-plus-opt-in-host-auto-swarm)
 - 2026-12-01 [product|loome] [automatic feedback chain: default agent cronjob trigger and rollout](decisions/delivery-workflow.md#2026-12-01-automatic-feedback-chain-default-agent-cronjob-trigger-and-rollout)

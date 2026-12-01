@@ -179,6 +179,7 @@ class LoomeOwnTestsConfig(TestsTestCase):
         conf = str(REPO / "dev" / "loome-project.json")
         it = self.item()
         # A loome test imports its siblings by bare name, as dev/tests does.
+        self.write("dev/run_tests.py", (REPO / "dev" / "run_tests.py").read_text(encoding="utf-8"))
         self.write("dev/tests/test_base.py", "VALUE = True\n")
         self.write("dev/tests/test_mall.py", f"# [{it['alias']}]\nimport unittest\n\nfrom test_base import VALUE\n\n"
                    "class T(unittest.TestCase):\n    def test_it(self):\n        self.assertTrue(VALUE)\n")
@@ -187,8 +188,11 @@ class LoomeOwnTestsConfig(TestsTestCase):
         self.assertEqual(sel["files"], ["dev/tests/test_mall.py"])
         run = self.ok("--config", conf, "test", "run", "--repo", "loome", "--item", it["alias"])
         self.assertEqual((run["outcome"], run["counts"]["total"]), ("passed", 1), run)
-        policy = self.ok("--config", conf, "test", "policy", "--repo", "loome", "--trigger", "merge")
-        self.assertEqual((policy["full_suite"], policy["full_required"]), ("on_merge", True))
+        merge_policy = self.ok("--config", conf, "test", "policy", "--repo", "loome", "--trigger", "merge")
+        self.assertEqual((merge_policy["full_suite"], merge_policy["full_required"]), ("scheduled", False))
+        sched_policy = self.ok("--config", conf, "test", "policy", "--repo", "loome", "--trigger", "schedule")
+        self.assertEqual((sched_policy["full_suite"], sched_policy["full_required"], sched_policy["schedule"]),
+                         ("scheduled", True, "daily"))
 
 
 class RunAndStatusTests(TestsTestCase):

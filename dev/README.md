@@ -8,10 +8,13 @@ Put here: tests (`tests/`), development helper scripts, evaluation config (`benc
 
 Not here: anything a target repository needs at runtime (by nature it goes in `core/`, `profiles/`, `practices/`, `install/` or `adapters/`).
 
-Before merging into `main`, run `sh dev/check.sh` (the full test suite; it must print PASS; see the root `AGENTS.md`).
+Before merging into `main`, run `sh dev/check.sh --changed` (diff-scoped parallel test suite; auto-escalates to the full suite on unmapped or global changes, and must print `PASS`; see the root `AGENTS.md`). The full suite (`sh dev/check.sh --full`) runs on a daily schedule (configured in `dev/loome-project.json`, `full_suite: "scheduled"`, `schedule: "daily"`).
 
 Run the tests:
 
 ```bash
-python3 -m unittest discover -s dev/tests -v
+sh dev/check.sh --changed          # diff-scoped parallel suite (pre-merge)
+sh dev/check.sh --full             # full parallel suite (daily / manual)
+sh dev/check.sh --full --jobs 4    # override parallel worker count
+python3 -B dev/run_tests.py --changed --dry-run
 ```
