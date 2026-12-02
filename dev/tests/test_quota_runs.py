@@ -746,5 +746,79 @@ class CliTest(Base):
         self.assertEqual([r["wait_reason"] for r in env["data"]["runs"]], ["quota"])
 
 
+class SlotLimitTest(Base):
+    """[AP-TICK.AC20-23] `run start` and `resume-due` hold the background slot limit (default 1)."""
+
+    def occupy(self):
+        self.store().open_background("busy", "implement", status="running")
+
+    def test_ap_tick_ac20_run_start_stays_queued_without_a_free_slot(self):
+        """[AP-TICK.AC20] no free slot: the row stays queued, nothing runs, then it starts once freed."""
+        self.occupy()
+        out = self.start()
+        self.assertFalse(out["started"])
+        self.assertEqual(out["queue_reason"], "no_slot")
+        row = self.store().get_run(out["run"]["run_id"])
+        self.assertEqual(row["status"], "queued")
+        self.assertEqual(self.calls(), [])
+        self.store().set_fields("busy", status="ready")
+        self.assertTrue(self.start()["started"])
+
+    def test_ap_tick_ac20_concurrent_starts_never_exceed_the_limit(self):
+        """[AP-TICK.AC20] two simultaneous starts with one slot: one runs, one stays queued."""
+        self.set_plan([{"sleep": 0.8, "out": {"text": "a"}}, {"sleep": 0.8, "out": {"text": "b"}}])
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(self.start())) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(r["started"] for r in results), [False, True])
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(sorted(r["status"] for r in self.store().list_runs()), ["queued", "ready"])
+
+    def test_ap_tick_ac21_resume_due_without_a_slot_keeps_waiting_and_attempts(self):
+        """[AP-TICK.AC21] a missing slot is not a failed resume."""
+        rid = self.stop_for_quota(hours=1)["run"]["run_id"]
+        before = self.store().get_run(rid)["attempts"]
+        self.occupy()
+        n = len(self.calls())
+        out = self.resume(NOW + datetime.timedelta(hours=2))
+        self.assertIsNone(out["resumed"])
+        self.assertTrue(out["no_slot"])
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["wait_reason"], row["attempts"]), ("waiting", "quota", before))
+        self.assertEqual(len(self.calls()), n)
+        self.store().set_fields("busy", status="ready")
+        self.set_plan([{"out": {"text": "ok", "session_id": "sess-1"}}])
+        self.assertIsNotNone(self.resume(NOW + datetime.timedelta(hours=2))["resumed"])
+        self.assertEqual(self.store().get_run(rid)["attempts"], before + 1)
+
+    def test_ap_tick_ac22_no_eligible_pool_waits_without_taking_a_slot(self):
+        """[AP-TICK.AC22] waiting/quota with the earliest reset, even when every slot is taken."""
+        self.occupy()
+        self.set_quota([bucket("pa", "5h", 0.0, datetime.timedelta(hours=1)),
+                        bucket("pb", "5h", 0.0, datetime.timedelta(hours=2))])
+        out = self.start()
+        row = self.store().get_run(out["run"]["run_id"])
+        self.assertEqual((row["status"], row["wait_reason"]), ("waiting", "quota"))
+        self.assertEqual(row["resume_after"], iso(NOW + datetime.timedelta(hours=1)))
+        self.assertNotIn("queue_reason", out)
+
+    def test_ap_tick_ac23_agent_pid_identity_and_dev_run_are_recorded(self):
+        """[AP-TICK.AC23] the row records pid_started_at and boot_time; a background write run is a dev run."""
+        out = self.start(write_access=True)
+        row = self.store().get_run(out["run"]["run_id"])
+        self.assertTrue(row["pid"])
+        self.assertTrue(row["start_args"]["dev_run"])
+        req = quota_runs._start_request(row["start_args"], "p", None)
+        self.assertFalse(req.restricted)
+        self.assertTrue(req.sandbox)
+        self.assertIn("Bash", req.tools)
+        chat = quota_runs._start_request({"cwd": "/x", "dev_run": False}, "p", None)
+        self.assertTrue(chat.restricted)
+        self.assertFalse(chat.sandbox)
+
+
 if __name__ == "__main__":
     unittest.main()

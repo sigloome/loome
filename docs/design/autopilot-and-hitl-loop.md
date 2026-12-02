@@ -1,6 +1,6 @@
 # Autopilot and the HITL loop: run accepted work unattended within machine limits
 
-**Status: decided in principle (decisions.md, "2026-12-02 (autopilot scheduler and HITL loop: phase-1 boundaries)"); not built; open questions in §11.** Drafted 2026-12-02.
+**Status: decided in principle (decisions.md, "2026-12-02 (autopilot scheduler and HITL loop: phase-1 boundaries)"); the foundation and the tick are built, outlets and the bot are not; open questions in §11.** Drafted 2026-12-02.
 
 **Builds on.** [automatic-feedback-chain.md](automatic-feedback-chain.md) (triggers print commands; state in the store and CLI; hooks only accelerate); [sedimentation-and-handoff-layer.md](sedimentation-and-handoff-layer.md) and decisions.md "2026-12-01 (intake callbacks, HITL routing, …)" (six `HITLType`s, `core/handoff/routing.py`, the callbacks outbox, handoff G1–G4); "2026-12-01 (multi-device intake sync …)"; [principles.md](../principles.md). Evidence (memory history, a watchdog panic, prior art, host matrix) is in the project research that started this work.
 
@@ -91,7 +91,7 @@ Run status (one column, §5): `queued` → `running` → `waiting` (human or quo
 
 Shared code names no host, channel, outlet or platform; it loads adapters by path, as `core/handoff/drafts.py` already loads `adapters/<adapter>/handoff/sender.py`. Phase 1 has one reader and one runner variant, so there is no config key for them: core uses the single installed adapter that provides the port (`adapters/*/admission/`; the runner adapter with the phase-1 port additions), with an environment override (`LOOME_ADMISSION_READER`, `LOOME_AUTOPILOT_RUNNER`), as `core/store/loome_data.py` picks its store adapter. Outlets can be several, so they stay a list. The new port directories `admission/` and `trigger/` are added to `adapters/README.md` in phase 1.
 
-Phase-1 CLI: `delivery.py autopilot tick`, `delivery.py autopilot status` (admission state and reasons, slots, runs by status), `delivery.py hitl list`, `delivery.py hitl answer <id> <choice> [--text …]`.
+Phase-1 CLI: `delivery.py autopilot tick`, `delivery.py autopilot status [--json]` (admission state and reasons, slots, runs by status, open HITL items, last tick), `delivery.py autopilot trigger --print` (prints the platform job, never installs), `delivery.py hitl list`, `delivery.py hitl answer <id> <choice> [--text …]`.
 
 **Config.** One machine-level file, `<state-root>/config/autopilot.json` (one loome per machine, decided), read by the tick and the bot: `enabled`, `slots`, admission thresholds, `resume.max_attempts` (3), model rules (item kind or repo → model), `ceiling` (`T1`), `gates.<name>.auto_pass` (default `false`), outlet order.
 
@@ -187,6 +187,10 @@ Adapter-specific details; core sections do not depend on them.
 | Codex CLI | not scheduled | no fixed session id, no `defer`, no needs-input hook; `rate_limits.resets_at` in rollouts |
 | Antigravity CLI | not scheduled | few hooks; headless resume unverified |
 | Desktop apps | hand-off only | not scriptable; items carry `claude --desktop --resume <id>`; the `claude://code/needs-input` link is unverified |
+
+**Background run permissions (design change, built in the tick track).** `--restricted` removes Bash and blocks git writes, so a background development run cannot use it. A background run with write access (`start_args.dev_run`) is built with `restricted=False`, `--permission-mode dontAsk` (the runner default), the host sandbox switched on (`RunnerRequest.sandbox`, which the Claude runner maps to `--settings '{"sandbox": {"enabled": true}}'`), `--tools Bash,Edit,Write,Read,Grep,Glob` and `--allowedTools Bash,Edit,Write`; the sandbox is the boundary, not the allow list. Chat runs keep `--restricted` and no settings. Unverified: that `dontAsk` with these allow rules lets a sandboxed `git commit` in a linked worktree through.
+
+**Tick implementation notes.** A tick-started row is created `queued` and claimed with `slots.acquire`, then the tick launches `delivery.py run start --run-id <id>` (or `run resume --run-id <id> --prompt-file <f>`) detached; the launched process adopts the `running` row and records its own pid, start time and boot time, then the agent's. `run start` without `--run-id` creates its own `queued` row and claims through `slots.claim`; with no free slot the row stays `queued` (start arguments kept) and the tick starts it later. Crash attempts are counted in `start_args.autopilot.crash_attempts`, not in `attempts` (quota). Answered waits and interrupted rows are queued with a prompt file and launched after admission, in the same tick. New work is chosen from `intake list --ready --auto-start` order, not `intake next`, so one unstartable item (no or several repos, unresolved path) cannot block the queue. A chat run that was queued gets its "started" notice through the outlet `reply`; the final reply of a queued chat run needs the run's result text, which the run table does not keep yet.
 
 Runner port, phase 1: `build_resume_argv(session_id, prompt, request)`; `RunnerResult.status` (`done`, `waiting`, `quota`, `failed`), `denials`, `resume_after`. Phase 2: `probe(session_id)`, `quota()`.
 

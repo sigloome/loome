@@ -24,11 +24,16 @@ import scheduling
 from core.runner.port import RunnerRequest, RunnerResult
 from core.runner.quota import discover_readers_with_errors
 from core.runner.registry import discover_runners
-from core.workflow.run_store import RunStore
+from core.workflow import autopilot_config, liveness, slots, wake
+from core.workflow.run_store import RunStore, default_db_path
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TIMEOUT = 3600
 WRITE_TASK_TYPES = frozenset({"implement", "chore"})  # task types whose runs may edit files
+# Background development runs need Bash, Edit and Write. `--restricted` removes Bash and blocks git
+# writes, so they run unrestricted inside the host sandbox instead (design section 9).
+DEV_TOOLS = ("Bash", "Edit", "Write", "Read", "Grep", "Glob")
+DEV_ALLOWED_TOOLS = ("Bash", "Edit", "Write")
 RESUME_PROMPT = ("You stopped because of a usage limit. Run `git status`, then continue "
                  "from the step where you stopped.")
 
@@ -70,8 +75,30 @@ def snapshot_path(state_root: Path) -> Path:
     return sched_dir(state_root) / "quota.json"
 
 
-def db_path(state_root: Path) -> Path:
-    return state_root / "workflow" / "runs.db"
+db_path = default_db_path
+
+
+def slot_limit(state_root: Path, kind: str) -> int:
+    """Slots for `kind` from the autopilot config (defaults when the file is missing or unusable)."""
+    try:
+        cfg = autopilot_config.load(state_root)
+    except autopilot_config.AutopilotConfigError:
+        cfg = autopilot_config.DEFAULTS
+    return int((cfg.get("slots") or {}).get(kind, 1))
+
+
+def _identity() -> dict:
+    """Process identity of the current process, recorded on a row so liveness can be checked."""
+    return {"pid": os.getpid(), "pid_started_at": liveness.process_started_at(os.getpid()),
+            "boot_time": liveness.boot_time()}
+
+
+def _on_pid_for(store: RunStore, run_id: str):
+    """Callback for `_execute`: record the agent pid with its start time and the boot time."""
+    def on_pid(pid: int) -> None:
+        store.set_fields(run_id, pid=pid, pid_started_at=liveness.process_started_at(pid),
+                         boot_time=liveness.boot_time())
+    return on_pid
 
 
 def load_config(user_root: Path | None = None) -> dict:
@@ -267,9 +294,12 @@ def _jitter(cfg: dict, rng: random.Random) -> datetime.timedelta:
 
 
 def _start_request(args: dict, prompt: str, resume_id: str | None) -> RunnerRequest:
+    dev = bool(args.get("dev_run"))  # background development run: unrestricted tools, host sandbox
     return RunnerRequest(
         prompt=prompt, cwd=Path(args["cwd"]), model=args.get("model") or "",
-        tools=tuple(args.get("tools") or ()), timeout=int(args.get("timeout") or DEFAULT_TIMEOUT),
+        tools=tuple(args.get("tools") or ()) or (DEV_TOOLS if dev else ()),
+        allowed_tools=DEV_ALLOWED_TOOLS if dev else (), restricted=not dev, sandbox=dev,
+        timeout=int(args.get("timeout") or DEFAULT_TIMEOUT),
         write_access=args.get("write_access"),
         session_id=None if resume_id else args.get("session_id"), resume_session_id=resume_id)
 
@@ -325,6 +355,11 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
     if res.session_id or res.cost_usd is not None:
         store.record_session(run_id, session_id=res.session_id, cost_usd=res.cost_usd)
     row = store.get_run(run_id)
+    sa = dict(row.get("start_args") or {})
+    denials = [dict(d) for d in getattr(res, "denials", ()) or ()]
+    if denials or sa.get("denials"):
+        sa["denials"] = denials  # structural; the autopilot maps them to HITL items (EQ/SKIP/GATE)
+        store.set_fields(run_id, start_args=sa)
     ac = cfg.get("auto_continue") or {}
     if res.status == "quota":
         base = (scheduling._parse(res.resume_after)
@@ -366,14 +401,36 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
               impl_host: str | None = None, write_access: bool | None = None,
               dry_run: bool = False, timeout: int | None = None, tools: tuple[str, ...] = (),
               now: datetime.datetime | None = None, rng: random.Random | None = None,
-              root: Path | None = None, out: str | None = None) -> dict:
+              root: Path | None = None, out: str | None = None, run_id: str | None = None) -> dict:
     """Pick a pool and run one task. An admission-free building block, called by the autopilot
     tick (which owns admission and the worktree HEAD check, and runs it detached) and by an
     off-host review (reviewing-changes RH-1), which passes `out` to read the agent's text back.
 
+    The row is created `queued` and takes a background slot (`slots.claim`, limit from the
+    autopilot config) before it goes `running`. With no free slot the row stays `queued`
+    (start arguments kept, so the tick starts it later) and nothing runs. With no eligible
+    pool the row waits for the earliest reset (`waiting`, reason `quota`) and takes no slot.
+    `run_id` adopts a row the tick already claimed (status `running`, slot held).
+
     `write_access` (default: true for the task types in WRITE_TASK_TYPES) tells the host whether
-    the run may edit files; it does not depend on `tools`, which may be empty.
+    the run may edit files; it does not depend on `tools`, which may be empty. A background
+    run with write access is a development run: unrestricted tools inside the host sandbox.
     """
+    try:
+        return _start_run(state_root, cfg, task_type=task_type, kind=kind, cwd=cwd, prompt_file=prompt_file,
+                          intake=intake, pool=pool, impl_host=impl_host, write_access=write_access,
+                          dry_run=dry_run, timeout=timeout, tools=tools, now=now, rng=rng, root=root,
+                          run_id=run_id, out=out)
+    except QuotaRunsError as exc:
+        if run_id and not dry_run:  # an adopted row must never be left `running` without a process
+            RunStore(db_path(state_root)).transition(run_id, ["running", "queued"], "manual",
+                                                     error_code=f"start_{exc.code}",
+                                                     error_detail=f"start_{exc.code}")
+        raise
+
+
+def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file, intake, pool, impl_host,
+               write_access, dry_run, timeout, tools, now, rng, root, run_id, out) -> dict:
     now, rng = _clock(now), rng or random.Random()
     tt = scheduling.task_type_for(kind, task_type, cfg)
     if not tt:
@@ -403,42 +460,65 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
     if dry_run:
         return {"dry_run": True, **plan}
 
-    run_id = f"run-{now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    args = {"cwd": str(work.resolve()), "prompt_file": str(pfile.resolve()), "task_type": tt,
+    adopt = run_id is not None
+    store = RunStore(db_path(state_root))
+    prior: dict = {}
+    dev = True
+    if adopt:
+        row = store.get_run(run_id)
+        if row is None or row["status"] != "running":
+            raise _usage(f"--run-id {run_id} is not a running row (the tick claims it first)")
+        prior, dev = dict(row.get("start_args") or {}), row["kind"] == "background"
+    else:
+        run_id = f"run-{now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    write = tt in WRITE_TASK_TYPES if write_access is None else bool(write_access)
+    args = {**prior, "cwd": str(work.resolve()), "prompt_file": str(pfile.resolve()), "task_type": tt,
             "pool": sel["pool"], "host": sel["host"], "model": model, "intake": intake,
             "impl_host": impl_host, "timeout": timeout or DEFAULT_TIMEOUT, "tools": list(tools),
-            "write_access": tt in WRITE_TASK_TYPES if write_access is None else bool(write_access),
-            "session_id": None}
+            "write_access": write, "dev_run": bool(dev and write), "session_id": None}
     runner = None
     if sel["pool"] is not None:
         runner = discover_runners(root or adapters_root()).get(sel["host"])
         if runner is None:
             raise QuotaRunsError(f"no runner for host {sel['host']!r}", "invalid")
         _fresh_session(runner, args)
-    store = RunStore(db_path(state_root))
     common = dict(task_type=tt, host=sel["host"], pool=sel["pool"], model=model or None,
-                  intake_ref=intake, worktree=args["cwd"], start_args=args)
-    if sel["pool"] is None:
-        store.open_background(run_id, status="waiting", wait_reason="quota",
-                              resume_after=_wait_without_pool(sel, cfg, now, rng), **common)
+                  worktree=args["cwd"], start_args=args)
+    if sel["pool"] is None:  # waits for the earliest reset; takes no slot
+        after = _wait_without_pool(sel, cfg, now, rng)
+        if adopt:
+            store.set_fields(run_id, status="waiting", wait_reason="quota", resume_after=after, **common)
+        else:
+            store.open_background(run_id, status="waiting", wait_reason="quota", resume_after=after,
+                                  intake_ref=intake, **common)
         return {"started": False, **plan, "run": _summary(store.get_run(run_id))}
-    store.open_background(run_id, status="running", **common)
+    ident = _identity()  # the launcher's identity until the agent pid is known
+    if adopt:
+        store.set_fields(run_id, **common, **ident)
+    else:
+        store.open_background(run_id, status="queued", intake_ref=intake, **common)
+        claimed = slots.claim(store, "background", slot_limit(state_root, "background"),
+                              lambda: store.transition(run_id, ["queued"], "running", **ident))
+        if not claimed:  # a missing slot is not a failure: the row stays queued for the tick
+            return {"started": False, "queued": True, "queue_reason": "no_slot", **plan,
+                    "run": _summary(store.get_run(run_id))}
     if out:  # never let an old file pass for this run's output
         Path(out).expanduser().unlink(missing_ok=True)
     try:
         if args["session_id"]:  # recorded before launch, so a crash can still resume it
             store.record_session(run_id, session_id=args["session_id"])
         res = _execute(runner, _start_request(args, pfile.read_text(encoding="utf-8"), None),
-                       lambda pid: store.set_fields(run_id, pid=pid))
+                       _on_pid_for(store, run_id))
         _merge_result(state_root, sel["pool"], res, now)
         if out and res.status == "done":  # only a finished run's text; never into the run table
             Path(out).expanduser().write_text(res.text or "", encoding="utf-8")
-        return {"started": True, **plan, "run": _record_result(store, run_id, res, cfg, snap, now, rng)}
+        result = {"started": True, **plan, "run": _record_result(store, run_id, res, cfg, snap, now, rng)}
     except ExecFailure as exc:
-        code = exc.code
+        result = {"started": False, **plan, "error": exc.code, "run": _manual(store, run_id, exc.code)}
     except Exception:  # noqa: BLE001 - never leave a claimed row `running`
-        code = "start_failed"
-    return {"started": False, **plan, "error": code, "run": _manual(store, run_id, code)}
+        result = {"started": False, **plan, "error": "start_failed", "run": _manual(store, run_id, "start_failed")}
+    wake.drop(state_root, run_id)
+    return result
 
 
 def _due_rows(rows: list[dict], now: datetime.datetime, max_attempts: int) -> tuple[list[dict], list[dict]]:
@@ -459,7 +539,7 @@ def resume_due(state_root: Path, cfg: dict, *, dry_run: bool = False,
     now, rng = _clock(now), rng or random.Random()
     ac = cfg.get("auto_continue") or {}
     out = {"enabled": bool(ac.get("enabled", True)), "dry_run": dry_run, "resumed": None,
-           "escalated": [], "due": []}
+           "escalated": [], "due": [], "no_slot": False}
     if not out["enabled"] or (dry_run and not db_path(state_root).exists()):
         return out
     max_attempts = int(ac.get("max_attempts", 3))
@@ -480,9 +560,14 @@ def resume_due(state_root: Path, cfg: dict, *, dry_run: bool = False,
         if not ready:
             return out
         row = ready[0]
-        if not store.claim_resume(row["run_id"]):
+        # Lock order: scheduling lock, then the slots lock (inside claim). A missing slot is not
+        # a failed resume: the row stays `waiting` and `attempts` is unchanged.
+        if not slots.claim(store, "background", slot_limit(state_root, "background"),
+                           lambda: store.claim_resume(row["run_id"])):
+            out["no_slot"] = store.get_run(row["run_id"])["status"] == "waiting"
             return out
     run_id = row["run_id"]
+    store.set_fields(run_id, **_identity())
     try:
         out["resumed"] = _resume_claimed(store, state_root, cfg, row, now, rng, root)
     except ExecFailure as exc:
@@ -490,11 +575,42 @@ def resume_due(state_root: Path, cfg: dict, *, dry_run: bool = False,
     except Exception:  # noqa: BLE001 - never leave a claimed row `running`
         out["resumed"] = {"started": False, "error": "resume_failed",
                           "run": _manual(store, run_id, "resume_failed")}
+    wake.drop(state_root, run_id)
+    return out
+
+
+def resume_run(state_root: Path, cfg: dict, run_id: str, prompt_file: str, *,
+               now: datetime.datetime | None = None, rng: random.Random | None = None,
+               root: Path | None = None) -> dict:
+    """Resume the session of a row the tick already claimed (`running`, slot held) with a prompt.
+
+    An admission-free building block (crash resume and answered human waits): the tick owns
+    admission, the worktree HEAD check and the slot, and launches this detached.
+    """
+    now, rng = _clock(now), rng or random.Random()
+    store = RunStore(db_path(state_root))
+    row = store.get_run(run_id)
+    if row is None or row["status"] != "running":
+        raise _usage(f"{run_id} is not a running row (the tick claims it first)")
+    pfile = Path(prompt_file).expanduser()
+    if not pfile.is_file():
+        _manual(store, run_id, "resume_usage")
+        raise _usage(f"--prompt-file not found: {pfile}")
+    store.set_fields(run_id, **_identity())
+    try:
+        out = {"resumed": _resume_claimed(store, state_root, cfg, row, now, rng, root,
+                                          prompt=pfile.read_text(encoding="utf-8"))}
+    except ExecFailure as exc:
+        out = {"resumed": {"started": False, "error": exc.code, "run": _manual(store, run_id, exc.code)}}
+    except Exception:  # noqa: BLE001 - never leave a claimed row `running`
+        out = {"resumed": {"started": False, "error": "resume_failed",
+                           "run": _manual(store, run_id, "resume_failed")}}
+    wake.drop(state_root, run_id)
     return out
 
 
 def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now: datetime.datetime,
-                    rng: random.Random, root: Path | None) -> dict:
+                    rng: random.Random, root: Path | None, prompt: str | None = None) -> dict:
     run_id = row["run_id"]
     args = dict(row.get("start_args") or {})
     snap = ensure_snapshot(state_root, cfg, now, refresh=_balancing_on(cfg), root=root)
@@ -521,13 +637,13 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
         session = row.get("session_id") or args.get("session_id")
         if not session:
             return {"started": False, "error": "no_session", "run": _manual(store, run_id, "no_session")}
-        request = _start_request(args, RESUME_PROMPT, session)
+        request = _start_request(args, prompt or RESUME_PROMPT, session)
     else:
         if _fresh_session(runner, args):
             store.record_session(run_id, session_id=args["session_id"])
         store.set_fields(run_id, start_args=args)
         request = _start_request(args, prompt_text, None)
-    res = _execute(runner, request, lambda pid: store.set_fields(run_id, pid=pid))
+    res = _execute(runner, request, _on_pid_for(store, run_id))
     _merge_result(state_root, row.get("pool") or args.get("pool"), res, now)
     return {"started": True, "resume_session_id": session,
             "run": _record_result(store, run_id, res, cfg, snap, now, rng)}
@@ -568,7 +684,9 @@ def dispatch(a, state_root: Path | None) -> tuple[dict, list[str]]:
         return start_run(state_root, cfg, task_type=a.task_type, kind=a.kind, cwd=a.cwd,
                          prompt_file=a.prompt_file, intake=a.intake, pool=a.pool,
                          impl_host=a.impl_host, write_access=a.write, dry_run=a.dry_run,
-                         timeout=a.timeout, tools=tools, out=a.out), warnings
+                         timeout=a.timeout, tools=tools, out=a.out, run_id=a.run_id), warnings
+    if a.rcmd == "resume":
+        return resume_run(state_root, cfg, a.run_id, a.prompt_file), warnings
     if a.rcmd == "resume-due":
         return resume_due(state_root, cfg, dry_run=a.dry_run), warnings
     return list_runs(state_root, a.status, a.limit), warnings

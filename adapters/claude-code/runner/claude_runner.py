@@ -49,8 +49,11 @@ class ClaudeRunner:
             argv.extend(["--add-dir", str(directory)])
         if request.mcp_config:
             argv.extend(["--mcp-config", json.dumps(request.mcp_config)])
-        if request.settings:
-            argv.extend(["--settings", json.dumps(request.settings)])
+        settings = dict(request.settings or {})
+        if request.sandbox:
+            settings["sandbox"] = {**(settings.get("sandbox") or {}), "enabled": True}
+        if settings:
+            argv.extend(["--settings", json.dumps(settings)])
         if request.allowed_tools:
             argv.extend(["--allowedTools", ",".join(request.allowed_tools)])
         if request.system_prompt:
@@ -161,6 +164,16 @@ def rate_limit_info(event: dict) -> dict | None:
     return None
 
 
+def _denials(result_event: dict | None) -> tuple[dict, ...]:
+    """Structural view of `permission_denials` in the result event (tool name only, no input)."""
+    raw = (result_event or {}).get("permission_denials")
+    out = []
+    for item in raw if isinstance(raw, list) else ():
+        if isinstance(item, dict) and isinstance(item.get("tool_name"), str):
+            out.append({"tool": item["tool_name"], "source": "policy"})
+    return tuple(out)
+
+
 def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
     """Parse Claude Code `--output-format stream-json` lines into a RunnerResult."""
     result_event = None
@@ -198,6 +211,7 @@ def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
                         tool_calls.append(name)
         elif event.get("type") == "result":
             result_event = event
+    denials = _denials(result_event)
     quota_fields: dict[str, Any] = {}
     if rejected is not None and (result_event is None or result_event.get("is_error") or exit_code):
         quota_fields = {
@@ -230,5 +244,6 @@ def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
         tool_calls=tuple(tool_calls),
         error_message=text if is_error else "",
         quota_windows=tuple(windows),
+        denials=denials,
         **({"status": "failed" if is_error else "done"} | quota_fields),
     )

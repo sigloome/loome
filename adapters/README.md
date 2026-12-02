@@ -11,8 +11,8 @@ Rules:
 - When a package needs host-specific rendering or health-check logic, point to a Python module inside the package (standard library only) with `module` at the top level of `pointers.json`.
 
 Port directories used by autopilot (one adapter per platform provides each; core loads the file by path, as `core/handoff/drafts.py` loads `handoff/sender.py`):
-- `admission/reader.py`: `read()` returns machine readings (disk, compressed memory, RAM, swap, pressure) for `core/workflow/admission.py`. Core uses the single installed reader; `LOOME_ADMISSION_READER` overrides.
-- `trigger/`: platform job template (printed, never installed by loome) that runs `autopilot tick` when the wake directory fills.
+- `admission/reader.py`: `read()` returns machine readings (disk, compressed memory, RAM, swap, pressure) for `core/workflow/admission.py`; an optional `boot_time()` gives the boot time for run liveness. Core uses the single installed reader; `LOOME_ADMISSION_READER` overrides.
+- `trigger/*.template`: platform job template (printed by `autopilot trigger --print`, never installed by loome) that runs `autopilot tick` when the wake directory fills. Core uses the single installed template; `LOOME_AUTOPILOT_TRIGGER` overrides.
 - `notify/`: optional desktop notification outlet.
 
 Existing adapters:

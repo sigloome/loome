@@ -28,6 +28,7 @@ class RunnerRequest:
     session_id: str | None = None
     resume_session_id: str | None = None  # resume this session instead of starting one
     write_access: bool | None = None  # may the run edit files; None = infer from `tools`
+    sandbox: bool = False  # run the agent inside the host's own sandbox, where the host has one
     slash_command: str | None = None
     disable_slash_commands: bool = False
     timeout: int = 480
@@ -52,6 +53,9 @@ class RunnerResult:
     # Quota windows the host reported during the run, e.g. {"window": "5h", "remaining_fraction": 0.88,
     # "reset_at": ISO, "status": "allowed"}; empty when the host reports none.
     quota_windows: tuple[dict[str, Any], ...] = ()
+    # Permission requests the host denied, as structural dicts: {"tool", "source", "class"?, "target"?}
+    # (`class` is EQ, SKIP or GATE when the adapter can judge it; `source` "user" marks a user deny).
+    denials: tuple[dict[str, Any], ...] = ()
 
 
 class HeadlessRunner(Protocol):

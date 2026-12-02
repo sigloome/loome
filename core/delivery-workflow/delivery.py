@@ -24,6 +24,7 @@ if str(LOOME_ROOT) not in sys.path:
     sys.path.append(str(LOOME_ROOT))
 sys.path.append(str(HERE.parent / "store"))
 
+import autopilot as autopilot_mod  # noqa: E402
 import callbacks as callbacks_mod  # noqa: E402
 import checks as checks_mod  # noqa: E402
 import config as cfg  # noqa: E402
@@ -47,6 +48,7 @@ import testing  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import hitl as hitl_items  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
+from core.workflow import wake as wake_files  # noqa: E402
 from model import PROMOTED_INTAKE_STATES, lead  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
@@ -458,11 +460,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--timeout", type=int, help="seconds before the run is killed (default 3600)")
     s.add_argument("--out", help="write the agent's final text to this file (e.g. an off-host review)")
     s.add_argument("--dry-run", action="store_true", help="show the choice; start nothing, write nothing")
+    s.add_argument("--run-id", help="adopt this running row (the autopilot tick claims it first)")
+    s = rsub.add_parser("resume", help="resume a running row's session with a prompt (the autopilot tick claims it)")
+    s.add_argument("--run-id", required=True)
+    s.add_argument("--prompt-file", required=True, help="file holding the resume prompt")
     s = rsub.add_parser("resume-due", help="resume one due quota-waiting run in its pinned pool and session")
     s.add_argument("--dry-run", action="store_true", help="list what is due; resume nothing")
     s = rsub.add_parser("list", help="list runs")
     s.add_argument("--status", help="only runs in this status")
     s.add_argument("--limit", type=int, default=50)
+
+    app = sub.add_parser("autopilot", help="unattended start, resume and status (docs/design/autopilot-and-hitl-loop.md)")
+    apsub = app.add_subparsers(dest="apcmd", required=True)
+    apsub.add_parser("tick", help="one tick: wake files, liveness, HITL defaults, resumes, new work (exit 0 when busy)")
+    s = apsub.add_parser("status", help="admission, slots, runs by status, open HITL items; writes nothing")
+    s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
+    s = apsub.add_parser("trigger", help="print the platform job that runs the tick (never installs it)")
+    s.add_argument("--print", dest="print_job", action="store_true", help="required: print the job text")
 
     tp = sub.add_parser("test", help="a work item's tests: select, run, record, status (docs/tests.md)")
     tsub = tp.add_subparsers(dest="tcmd", required=True)
@@ -1047,6 +1061,8 @@ def run(a):
             prefix=a.prefix, user=a.user, branches=a.branch,
             dry_run=a.dry_run, no_fetch=a.no_fetch, no_push=a.no_push, archive=a.archive,
         )
+    if a.cmd == "autopilot":
+        return run_autopilot(a)
     if a.cmd in ("quota", "run"):
         return quota_runs.dispatch(a, cfg.state_root())
     if a.cmd == "lease":
@@ -1473,6 +1489,8 @@ def run(a):
                 fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.accepted", intake_item=item).get("fired") or [])
             if fired:
                 res["callbacks"] = fired
+        if res.get("status") == "accepted":
+            wake_files.drop(sr, f"intake-{res.get('id')}")  # best effort: the tick may start it
         if do_sync:
             raw_tel = (a.source == "telemetry" and not res.get("regressed")
                        and res.get("status") not in PROMOTED_INTAKE_STATES)
@@ -1505,6 +1523,8 @@ def run(a):
     if a.icmd == "decide":
         res = q.decide(a)
         ev_name = f"intake.{res['status']}"
+        if res.get("status") == "accepted":
+            wake_files.drop(sr, f"intake-{res.get('id')}")
         if sr is not None and ev_name in callbacks_mod.EVENTS:
             item, _ = q.load(res["id"])
             cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, intake_item=item)
@@ -1648,17 +1668,21 @@ def _origin_summary(origin: dict) -> dict:
     return {k: origin[k] for k in keys if k in origin}
 
 
-def run_hitl(a):
-    """`hitl list|show|answer`: the private HITL item store (core/handoff/hitl.py)."""
-    sr = cfg.state_root()
-    if sr is None:
-        raise hitl_items.HitlError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+def _hitl_ctx(a) -> dict:
     try:  # routing and the G2 allowlist read project config; the commands still work without it
         delivery = cfg.load(a.config).delivery
     except cfg.ConfigError:
         delivery = {}
     handoff_cfg = delivery.get("handoff") if isinstance(delivery.get("handoff"), dict) else {}
-    ctx = {"loome_root": LOOME_ROOT, "handoff_cfg": handoff_cfg, "delivery_cfg": delivery}
+    return {"loome_root": LOOME_ROOT, "handoff_cfg": handoff_cfg, "delivery_cfg": delivery}
+
+
+def run_hitl(a):
+    """`hitl list|show|answer`: the private HITL item store (core/handoff/hitl.py)."""
+    sr = cfg.state_root()
+    if sr is None:
+        raise hitl_items.HitlError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    ctx = _hitl_ctx(a)
     if a.hitlcmd == "show":
         return hitl_items.get(sr, a.item_id)
     if a.hitlcmd == "answer":
@@ -1678,6 +1702,68 @@ def run_hitl(a):
             for i in items
         ],
     }
+
+
+def run_autopilot(a):
+    """`autopilot tick|status|trigger`: the tick wires intake, repositories and the launcher in here."""
+    sr = cfg.state_root()
+    if sr is None:
+        raise autopilot_mod.AutopilotError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    warnings: list[str] = []
+    if a.apcmd == "status":
+        return autopilot_mod.status(sr), warnings
+    if a.apcmd == "trigger":
+        if not a.print_job:
+            raise autopilot_mod.AutopilotError("trigger only prints the job; pass --print", "usage")
+        try:
+            workdir = cfg.load(a.config).root
+        except cfg.ConfigError:
+            workdir = None
+        return {"job": autopilot_mod.render_trigger(sr, workdir=workdir),
+                "note": "printed only; install it yourself (launchctl bootstrap)"}, warnings
+    glob = [x for flag, v in (("--config", a.config), ("--db", a.db)) if v for x in (flag, v)]
+    parts: dict = {}
+
+    def project() -> dict:
+        if not parts:
+            conf = cfg.load(a.config)
+            rules = intake.load_rules(conf.rules_path) if conf.rules_path else None
+            parts.update(conf=conf, q=intake.Intake(data_mod.Data(a.db), conf.project, rules))
+        return parts
+
+    def ready() -> list[dict]:
+        p = project()
+        intake_sync.pull_if_stale(a.db)  # best effort, like `intake next`
+        out = []
+        for b in p["q"].list(None, None, ready=True, auto_start=True):
+            item, _ = p["q"].load(b["id"])
+            out.append({"id": b["id"], "alias": b.get("alias"), "title": b.get("title"), "kind": b.get("kind"),
+                        "summary": item.get("summary"), "repos": list(item.get("repos") or [])})
+        return out
+
+    def start(item_id: str, key: str):
+        a2 = build_parser().parse_args([*glob, "intake", "start", item_id, "--by", "autopilot", "--key", key])
+        return run(a2)[0]
+
+    def resolve_repo(name: str):
+        root = project()["conf"].root
+        sys.path.insert(0, str(LOOME_ROOT / "install"))
+        try:
+            from loome_install import repos as repos_mod
+            rels = [rel for _u, rel, _off, _clone in repos_mod.registry_entries(root)]
+        except Exception:  # noqa: BLE001 - no registry: fall back to a sibling checkout
+            rels = []
+        finally:
+            sys.path.pop(0)
+        for rel in rels:
+            if Path(rel).name == name and (root / rel).is_dir():
+                return (root / rel).resolve()
+        sibling = root.parent / name
+        return sibling.resolve() if sibling.is_dir() else None
+
+    out = autopilot_mod.tick(sr, hitl_ctx=_hitl_ctx(a), intake_ready=ready, intake_start=start,
+                             resolve_repo=resolve_repo)
+    return out, warnings
 
 
 def passthrough(args) -> int:
@@ -1722,7 +1808,8 @@ def main(argv=None) -> int:
     except leases.LeaseError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return {"usage": EXIT_USAGE, "busy": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
-    except (ports.PortsError, handoff_drafts.HandoffError, quota_runs.QuotaRunsError) as exc:
+    except (ports.PortsError, handoff_drafts.HandoffError, quota_runs.QuotaRunsError,
+            autopilot_mod.AutopilotError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         if exc.code in ("lease_held", "lease_needed"):
             return EXIT_CONFLICT

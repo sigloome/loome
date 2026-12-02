@@ -50,6 +50,12 @@ def parse_int(text: str) -> int | None:
         return None
 
 
+def parse_boot_time(text: str) -> str | None:
+    """Boot time (epoch seconds) from `sysctl -n kern.boottime` ("{ sec = 1764..., usec = ... } ...")."""
+    m = re.search(r"sec\s*=\s*(\d+)", text)
+    return m.group(1) if m else None
+
+
 def _run(*argv: str) -> str | None:
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False)
@@ -91,3 +97,8 @@ def read(state_root: str | Path | None = None) -> dict[str, Any]:
         "swap_used": _sub(parse_swap_used, SYSCTL, "-n", "vm.swapusage"),
         "pressure": _sub(parse_pressure, SYSCTL, "-n", "kern.memorystatus_vm_pressure_level"),
     }
+
+
+def boot_time() -> str | None:
+    """Boot time as an opaque string, so core can tell that the machine rebooted (liveness)."""
+    return _sub(parse_boot_time, "sysctl", "-n", "kern.boottime")
