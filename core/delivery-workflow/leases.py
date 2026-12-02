@@ -334,33 +334,52 @@ def cmd_migrate(s, a):
         raise invalid(f"no such lease directory: {src_dir}")
     if src_dir.resolve() == s.dir.resolve():
         raise invalid("--from is this store's own directory")
-    old, t = Store(src_dir), now()
-    live = [r for r in old.resources() if (ls := old.lease(r)) and not is_expired(ls, t)]
-    if live and not a.confirmed_by_user:
+    with Lock(src_dir):  # the old tool uses the same <dir>/.lock, so no half-written old entry is read
+        return _migrate(s, Store(src_dir), src_dir, a)
+
+
+def _migrate(s, old, src_dir, a):
+    t = now()
+
+    def mine(r):
+        """This store's live lease on r, or None."""
+        ls = s.lease(r)
+        return ls if ls and not is_expired(ls, t) else None
+
+    def same(r, lease):
+        ours = s.lease(r)
+        return bool(ours) and (ours["holder"], ours["acquired_at"]) == (lease["holder"], lease["acquired_at"])
+
+    live = {r: ls for r in old.resources() if (ls := old.lease(r)) and not is_expired(ls, t)}
+    # Already migrated (same holder and acquired_at here) is not "still held": re-runs go through.
+    held = [{"resource": r, "holder": ls["holder"]} for r, ls in live.items() if not same(r, ls)]
+    if held and not a.confirmed_by_user:
         raise busy("old store still holds live leases; stop their holders or pass --confirmed-by-user",
-                   held=[{"resource": r, "holder": old.lease(r)["holder"]} for r in live])
+                   held=held)
     copied, skipped = {"leases": [], "queue": []}, []
     for r in old.resources():
         lease = old.lease(r)
         if lease and is_expired(lease, t):
             skipped.append({"resource": r, "kind": "lease", "reason": "expired"})
-        elif lease and s.lease(r):
+        elif lease and mine(r):
             skipped.append({"resource": r, "kind": "lease", "reason": "exists"})
-        elif lease:
+        elif lease:  # none here, or only an expired one: the live old lease is copied
             s.save_lease(r, lease)
             s.history("migrate", r, holder=lease["holder"], source=str(src_dir))
             copied["leases"].append({"resource": r, "holder": lease["holder"]})
-        mine = s.queue(r, t)
-        have = {e["holder"] for e in mine}
+        queue = s.queue(r, t)
+        have = {e["holder"] for e in queue}
+        owner = (mine(r) or {}).get("holder")
         new = []
         for e in old.queue(r, t):
-            if e["holder"] in have:
-                skipped.append({"resource": r, "kind": "queue", "holder": e["holder"], "reason": "exists"})
+            if e["holder"] in have or e["holder"] == owner:
+                skipped.append({"resource": r, "kind": "queue", "holder": e["holder"],
+                                "reason": "exists" if e["holder"] in have else "holds the lease"})
             else:
                 new.append(e)
                 copied["queue"].append({"resource": r, "holder": e["holder"]})
         if new:
-            s.save_queue(r, ordered(mine + new, t))
+            s.save_queue(r, ordered(queue + new, t))
             s.history("migrate_queue", r, holders=[e["holder"] for e in new], source=str(src_dir))
     return {"action": "migrate", "from": str(src_dir), "to": str(s.dir), "copied": copied, "skipped": skipped}
 

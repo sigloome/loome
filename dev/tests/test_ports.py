@@ -176,9 +176,9 @@ class PreflightTests(PortsCase):
         port = free_port()
         self.declare({"admin-web": {"ports": [port], "singleton": True}})
         self.data("lease", "acquire", "port-admin-web", "--holder", "alice", "--task", "demo", "--ttl", "60")
-        err = self.data("ports", "preflight", "admin-web", "--holder", "bob", expect=1)
+        err = self.data("ports", "preflight", "admin-web", "--holder", "bob", expect=3)
         self.assertEqual((err["code"], err["holder"]), ("lease_held", "alice"))
-        self.assertEqual(self.data("ports", "preflight", "admin-web", expect=1)["code"], "lease_held")
+        self.assertEqual(self.data("ports", "preflight", "admin-web", expect=3)["code"], "lease_held")
         ok = self.data("ports", "preflight", "admin-web", env={"LEASE_HOLDER": "alice"})
         self.assertEqual(ok["port"], port)
         self.data("lease", "release", "port-admin-web", "--holder", "alice")
@@ -195,7 +195,7 @@ class PreflightTests(PortsCase):
         self.assertEqual(json.loads(proc.stderr)["data"]["port"], a)
         self.listen(a)
         self.assertIn("port_busy", self.cli("ports", "run", "web", expect=1).stdout)  # never started
-        self.assertEqual(self.data("ports", "run", "target", expect=1)["code"], "lease_needed")
+        self.assertEqual(self.data("ports", "run", "target", expect=3)["code"], "lease_needed")
         self.data("lease", "acquire", "port-target", "--holder", "me", "--task", "t")
         self.assertEqual(self.data("ports", "run", "target", "--holder", "me", expect=2)["code"],
                          "usage")  # held, free, but declares no command
@@ -204,9 +204,9 @@ class PreflightTests(PortsCase):
         port = free_port()
         self.declare({"admin": {"ports": [port], "singleton": True,
                                 "command": [sys.executable, "-c", "print('started')"]}})
-        self.assertEqual(self.data("ports", "run", "admin", "--holder", "me", expect=1)["code"], "lease_needed")
+        self.assertEqual(self.data("ports", "run", "admin", "--holder", "me", expect=3)["code"], "lease_needed")
         self.data("lease", "acquire", "port-admin", "--holder", "other", "--task", "t")
-        self.assertEqual(self.data("ports", "run", "admin", "--holder", "me", expect=1)["code"], "lease_held")
+        self.assertEqual(self.data("ports", "run", "admin", "--holder", "me", expect=3)["code"], "lease_held")
         self.data("lease", "release", "port-admin", "--holder", "other")
         self.data("lease", "acquire", "port-admin", "--holder", "me", "--task", "t")
         self.assertEqual(self.cli("ports", "run", "admin", "--holder", "me").stdout.strip(), "started")
@@ -244,6 +244,10 @@ class LeaseTests(PortsCase):
         self.assertEqual(self.data("lease", "check", "r", expect=3)["code"], "busy")
         self.data("lease", "check", "r", "--holder", "a")  # free for the holder: 0
         self.assertEqual(self.data("lease", "renew", "none", "--holder", "a", expect=1)["code"], "invalid")
+        env = {k: v for k, v in self.env.items() if k != "LEASE_DIR"}  # no lease directory: usage
+        proc = subprocess.run([sys.executable, "-B", str(CLI), "--config", str(self.config), "lease", "check", "r"],
+                              capture_output=True, text=True, env=env, cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2, proc.stdout)
 
     def _store(self, name):
         d = self.tmp / name
@@ -284,6 +288,40 @@ class LeaseTests(PortsCase):
         again = self.data(*args)
         self.assertEqual(again["copied"], {"leases": [], "queue": []})
         self.assertEqual(len((new / "slot-0.queue.jsonl").read_text().splitlines()), 1)
+
+    def test_migrate_reruns_and_replaces_expired_LM1_AC2(self):
+        """[LM1.AC2] a re-run without the flag passes once copied; an expired destination lease is replaced;
+        the destination holder's own queue entry is not copied."""
+        self.declare({})
+        old, new = self._store("old"), self._store("leases")
+        self._put(old, "slot-0", "user", queue=("user", "w1"))
+        self._put(old, "slot-3", "live")
+        self._put(new, "slot-3", "stale", minutes_left=-120)
+        out = self.data("lease", "migrate", "--from", str(old), "--confirmed-by-user")
+        self.assertEqual({x["resource"] for x in out["copied"]["leases"]}, {"slot-0", "slot-3"})
+        self.assertEqual([x["holder"] for x in out["copied"]["queue"]], ["w1"])
+        self.assertEqual(json.loads((new / "slot-3.json").read_text())["holder"], "live")
+        again = self.data("lease", "migrate", "--from", str(old))  # no flag: already copied, not "held"
+        self.assertEqual(again["copied"], {"leases": [], "queue": []})
+
+    def test_doctor_warns_about_old_lease_leftovers_LM1_AC7(self):
+        """[LM1.AC7] doctor flags live leases in a project's old store and a non-stub lease.py."""
+        sys.path.insert(0, str(REPO / "install"))
+        from loome_install import doctor
+        from loome_install.common import Scope
+        proj = self.tmp / "proj"
+        scope = Scope("repo", proj, proj / ".loome")
+        self.assertEqual(doctor.old_lease_warnings(scope), [])
+        old = proj / "local" / "runtime" / "leases"
+        old.mkdir(parents=True)
+        self._put(old, "slot-0", "user")
+        tool = proj / "modules" / "m" / "parallel"
+        tool.mkdir(parents=True)
+        (tool / "lease.py").write_text("#!/usr/bin/env python3\n" + "x = 1\n" * 400)
+        got = doctor.old_lease_warnings(scope)
+        self.assertEqual(len(got), 2, got)
+        (tool / "lease.py").write_text("# stub: use delivery.py lease\n")
+        self.assertEqual(len(doctor.old_lease_warnings(scope)), 1)
 
     def test_migrate_refuses_while_held_without_confirmation_LM1_AC3(self):
         """[LM1.AC3] a live old lease blocks migration with exit 3 and copies nothing."""

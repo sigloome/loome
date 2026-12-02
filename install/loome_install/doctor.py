@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -178,6 +179,7 @@ def diagnose(scope: Scope, trusted_root: Path | None = None) -> tuple[list[str],
         warnings.extend(sync.hook_problems(scope))
     problems.extend(machine_data_shared(scope))
     warnings.extend(machine_only_data(scope))
+    warnings.extend(old_lease_warnings(scope))
     pipe_problems, pipe_warnings = pipeline_checks(scope)
     problems.extend(pipe_problems)
     warnings.extend(pipe_warnings)
@@ -219,6 +221,37 @@ def machine_data_shared(scope: Scope) -> list[str]:
             if f.endswith(_MACHINE_ONLY) or f.split("/", 1)[0] in (LOCAL_NAME, "data", "capture", "feedback")]
     return ([f"the env repo {person} tracks machine-only data, which syncing would copy to "
              f"other machines: {_listed(hits)}" + _UNTRACK] if hits else [])
+
+
+def old_lease_warnings(scope: Scope) -> list[str]:
+    """A project's own lease tool left behind: live leases in its old store, or a non-stub lease.py."""
+    from datetime import datetime, timedelta  # noqa: PLC0415
+    if scope.kind == "repo":
+        projects = [scope.host]
+    else:
+        from . import sync  # noqa: PLC0415
+        projects = sync.project_repos(scope)
+    out: list[str] = []
+    for proj in projects:
+        for f in sorted((proj / "local" / "runtime" / "leases").glob("*.json")):
+            try:
+                ls = json.loads(f.read_text(encoding="utf-8"))
+                live = datetime.fromisoformat(ls["renewed_at"]) + timedelta(minutes=ls["ttl_min"]) > \
+                    datetime.now().astimezone()
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if live:
+                out.append(f"old lease store {f.parent} still holds a live lease ({f.stem}); "
+                           f"copy it with `delivery.py lease migrate --from {f.parent}`")
+        for tool in sorted((proj / "modules").glob("**/parallel/lease.py")):
+            try:
+                stub = "delivery.py" in tool.read_text(encoding="utf-8") and tool.stat().st_size < 2000
+            except OSError:
+                continue
+            if not stub:
+                out.append(f"{tool} is a project copy of the lease tool; replace its callers with "
+                           "`delivery.py lease` and reduce it to a stub")
+    return out
 
 
 def machine_only_data(scope: Scope) -> list[str]:

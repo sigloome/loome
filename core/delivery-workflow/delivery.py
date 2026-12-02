@@ -1421,6 +1421,8 @@ def main(argv=None) -> int:
         return {"usage": EXIT_USAGE, "busy": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
     except (ports.PortsError, handoff_drafts.HandoffError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
+        if exc.code in ("lease_held", "lease_needed"):
+            return EXIT_CONFLICT
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,
             decision_promote.DecisionPromoteError, signals_mod.SignalError, feedback_mod.FeedbackError,
