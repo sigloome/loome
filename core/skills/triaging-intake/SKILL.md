@@ -1,6 +1,6 @@
 ---
 name: triaging-intake
-description: Use when collecting incoming requests from bots, chats or the task platform into the intake queue, recording a request, personal to-do, postponed work or follow-up ("记一下这个需求", "以后再做", "先记一下", "等…之后统一处理", "do this later", "收一下 bot/聊天/任务平台里的需求", "record this request"), checking pending or ready intake items ("看看 intake", "还有什么待办", "这个要不要做", "排一下优先级", "triage the intake"), pulling the next ready auto-start item when an agent is free, starting development on accepted items, or completing small chores directly as done. Not for work already under development in an iteration.
+description: Use when collecting incoming requests from bots, chats or the task platform into the intake queue, recording a request, personal to-do, postponed work or follow-up ("记一下这个需求", "以后再做", "先记一下", "等…之后统一处理", "do this later", "收一下 bot/聊天/任务平台里的需求", "record this request"), checking pending or ready intake items ("看看 intake", "还有什么待办", "这个要不要做", "排一下优先级", "triage the intake"), processing the owner's open items before triage — digesting duplicates and links, investigating bugs and researching features ("处理一下 intake", "预处理 intake", "process the intake"), pulling the next ready auto-start item when an agent is free, starting development on accepted items, or completing small chores directly as done. Not for work already under development in an iteration.
 metadata:
   loome-kind: loome
 ---
@@ -18,12 +18,13 @@ The single queue before development: incoming requests, personal to-dos, deferre
 - Query: `delivery.py intake list [--status …] [--assignee …] [--repo …] [--ready] [--auto-start]` and `delivery.py intake show <ref>`
 - Relationships: `delivery.py intake link|unlink <item> derived_from|depends_on|relates <target>`
 - Triage: `delivery.py intake decide <item> --decision accept|defer|decline|duplicate|needs_info --by <user> […]`, `edit`, `repro`, `apply-rules`
+- Process (before triage; follow [processing.md](processing.md)): `delivery.py intake list --view prep` (owner-related open items whose `prep` is missing or stale), then `delivery.py intake prep-record <item> --data @<file> --by <who>` per item, then the triage batch; confirmed suggestions are applied with `delivery.py intake prep-apply <item> --by <owner>`. Scheduled runs end with `delivery.py intake push --by <who>`; pushed items awaiting a decision are `delivery.py intake list --view decide`.
 - Pull when free: `delivery.py intake next [--assignee …] [--repo …]`
 - Execute: `delivery.py intake start <item> --by <user> (--key <id> | --iteration <ref>)` (features, bugs, multi-step work) or `delivery.py intake complete <item> --by <user> --result "…"` (small accepted non-bug chores)
 
 ## Rubric
 
-When: `C` collect, `T` triage, `E` execute / idle pickup, `A` always.
+When: `C` collect, `P` process, `T` triage, `E` execute / idle pickup, `A` always.
 
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
@@ -39,3 +40,8 @@ When: `C` collect, `T` triage, `E` execute / idle pickup, `A` always.
 | IN-10 | When an agent is free and checks for work, it calls `intake next`, verifies `derived_from` context, and routes by size: features, bugs and multi-step work run `intake start` (in their own worktree/session) and hand over to `delivery.entrypoints.development.skill`; small accepted non-bug chores run within normal safety rules (no destructive or external actions without approval) and finish via `intake complete --by <who> --result "<evidence/commit>"`. | E | Must-fix |
 | IN-11 | When an iteration reaches `released` or `done`, check incoming `depends_on` / `derived_from` intake items (via `intake list --ready` or `delivery.py data q --kind intake --linked <iteration>`) and surface newly unblocked follow-ups. | E | Suggestion |
 | IN-12 | After editing `paths.intake_rules`, run `intake apply-rules` and report which `new` items matched. | T | Suggestion |
+| IN-13 | Processing takes items only from `intake list --view prep` and stays suggestion-only and read-only: it runs no `decide`, `link`, `unlink`, `attach-report`, `repro`, `edit`, `start` or `complete`, changes no code, writes no failing tests and sends nothing outside; the only writes are `prep-record`, the detail files under `<state-root>/research/intake/`, and — in a scheduled run only — one `intake push` to the owner ([processing.md](processing.md) PR-11). Suggestions are applied only after the owner confirms the triage batch (IN-8). | P | Must-fix |
+| IN-14 | Processing digests before it preprocesses, following [processing.md](processing.md) PR-1..PR-4: every queued item is compared with all open work items and recent iterations; an item suggested as duplicate or attach-report, or of kind `chore`, gets no preprocessing subagent; `accepted` items get no decision or priority suggestion; a bug with a pending `rule_match` gets only suggested repro steps. | P | Must-fix |
+| IN-15 | Preprocessing uses one read-only subagent per item (at most 3 at once) that returns its result to the main session, which alone writes detail files and `prep-record` (as IN-6). Each result follows the bug or feature template in [processing.md](processing.md) PR-5..PR-7, separates evidence from inference, and gives a confidence with its basis. | P | Must-fix |
+| IN-16 | Processing output stays private: detail files only under `<state-root>/research/intake/<number or alias>/prep.md`, the `--data` file only under `<state-root>/tmp/`, and nothing from `prep` is copied into project repos, iteration records or messages to others (IN-3). | P | Must-fix |
+| IN-17 | After processing, the triage batch (IN-7) adds per item its group, digest suggestions, `prep.summary` with confidence, and the detail path; items of one group are shown together. | P, T | Must-fix |

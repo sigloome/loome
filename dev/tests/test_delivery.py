@@ -396,6 +396,178 @@ class IntakeTests(DeliveryTestCase):
         self.assertIn("derived_from", user_text)
         self.assertIn("depends_on", user_text)
 
+    # -- intake processor: prep view, fingerprint, prep-record
+    def prep(self, ref, data=None, by="agent:processor"):
+        path = self.tmp / "prep-input.json"
+        write_json(path, data or {"type": "feature", "summary": "looks small", "confidence": "medium"})
+        return self.ok("intake", "prep-record", ref, "--data", f"@{path}", "--by", by)
+
+    def prep_titles(self):
+        return sorted(i["title"] for i in self.ok("intake", "list", "--view", "prep"))
+
+    def test_prep_view_selects_owner_related_open_items(self):
+        self.add("p1", "by owner", "chat", "--requester", "alice")
+        self.add("p2", "assigned to owner", "chat", "--requester", "bob", "--assignee", "alice")
+        self.add("p3", "old personal todo", "manual")
+        self.add("p4", "someone else", "chat", "--requester", "bob")
+        self.add("p5", "manual by other", "manual", "--requester", "bob")
+        self.add("p6", "rule accepted", "tapd", "--assignee", "alice")
+        needs = self.add("p7", "needs info", "chat", "--requester", "alice")
+        self.ok("intake", "decide", needs["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        declined = self.add("p8", "declined", "chat", "--requester", "alice")
+        self.ok("intake", "decide", declined["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        linked = self.add("p9", "linked", "chat", "--requester", "alice")
+        self.ok("intake", "decide", linked["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        self.ok("intake", "start", linked["alias"], "--key", "p9-key", "--by", "alice")
+        self.add("p10", "waits for a trigger", "chat", "--requester", "alice", "--trigger", "after release")
+        dep = self.add("p11", "dependency", "chat", "--requester", "bob")
+        self.add("p12", "has open dependency", "chat", "--requester", "alice", "--depends-on", dep["alias"])
+        self.add("p13", "chore", "chat", "--requester", "alice", "--kind", "chore")
+        rows = self.ok("intake", "list", "--view", "prep")
+        self.assertEqual(sorted(r["title"] for r in rows),
+                         ["assigned to owner", "by owner", "chore", "needs info", "old personal todo", "rule accepted"])
+        by_title = {r["title"]: r for r in rows}
+        self.assertEqual(by_title["rule accepted"]["status"], "accepted")
+        self.assertEqual(by_title["chore"]["prep_kind"], "digest_only")
+        self.assertEqual(by_title["by owner"]["prep_kind"], "feature")
+        self.assertTrue(all(r["prep_state"] == "none" for r in rows))
+        bug = self.add("p14", "a bug", "chat", "--requester", "alice", "--kind", "bug")
+        self.assertEqual(self.ok("intake", "show", bug["alias"])["prep_state"], "none")
+        self.assertIn("bug", {r["prep_kind"] for r in self.ok("intake", "list", "--view", "prep")})
+
+    def test_prep_view_without_owner_is_empty_with_warning(self):
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", {"schema_version": 1, "rules": []})
+        self.add("q1", "anything", "manual")
+        code, env = self.run_cli("intake", "list", "--view", "prep")
+        self.assertEqual((code, env["data"]), (0, []))
+        self.assertTrue(any("owner" in w for w in env["warnings"]), env)
+
+    def test_prep_fingerprint_follows_content_not_status(self):
+        item = self.add("f1", "fingerprinted", "chat", "--requester", "alice", "--summary", "first")
+        ref = item["alias"]
+        self.prep(ref)
+        self.assertEqual(self.prep_titles(), [])
+        # A status change is not a content change.
+        self.ok("intake", "decide", ref, "--decision", "accept", "--priority", "P2", "--by", "alice")
+        self.assertEqual(self.prep_titles(), [])
+        self.assertEqual(self.ok("intake", "show", ref)["prep_state"], "fresh")
+        for label_, change in (
+            ("edit --note", lambda: self.ok("intake", "edit", ref, "--by", "alice", "--note", "more detail")),
+            ("attach-report", lambda: self.ok("intake", "attach-report", ref, "--source", "chat", "--ref", "r1",
+                                              "--by", "alice")),
+            ("repeated add", lambda: self.add("f1", "fingerprinted", "chat", "--summary", "seen again")),
+        ):
+            change()
+            self.assertEqual(self.prep_titles(), ["fingerprinted"], label_)
+            self.assertEqual(self.ok("intake", "show", ref)["prep_state"], "stale", label_)
+            self.prep(ref)
+            self.assertEqual(self.prep_titles(), [], label_)
+
+    def test_prep_record_validation_and_server_fields(self):
+        item = self.add("v1", "validate me", "chat", "--requester", "alice")
+        other = self.add("v2", "other item", "chat", "--requester", "bob")
+        ref = item["alias"]
+        base = {"type": "feature", "summary": "ok"}
+
+        def attempt(data, error="usage"):
+            path = self.tmp / "bad.json"
+            write_json(path, data)
+            return self.fails("intake", "prep-record", ref, "--data", f"@{path}", "--by", "agent", error=error)
+
+        attempt({**base, "surprise": 1})
+        attempt({**base, "type": "epic"})
+        attempt({**base, "summary": "x" * 301})
+        attempt({**base, "confidence": "certain"})
+        attempt({**base, "commits": {"web": 1}})
+        attempt({**base, "digest": {"mystery": 1}})
+        attempt({**base, "digest": {"priority": "P9"}})
+        attempt({**base, "digest": {"decision": "approve"}})
+        attempt({**base, "digest": {"relates": "not-a-list"}})
+        self.fails("intake", "prep-record", ref, "--data", f"@{self.tmp / 'bad.json'}x", "--by", "agent", error="usage")
+        # An unknown reference is refused.
+        path = self.tmp / "ref.json"
+        write_json(path, {**base, "digest": {"duplicate_of": "no-such-item"}})
+        code, env = self.run_cli("intake", "prep-record", ref, "--data", f"@{path}", "--by", "agent")
+        self.assertNotEqual(code, 0, env)
+        attempt({**base, "digest": {"depends_on": [item["alias"]]}})
+        before = self.ok("intake", "show", ref)
+        self.assertNotIn("prep", before)
+        # A valid record: server-set fields override the input; state and other fields stay.
+        digest = {"group": "exports", "duplicate_of": other["alias"], "relates": [other["alias"]],
+                  "priority": "P2", "decision": "duplicate", "reason": "same ask"}
+        out = self.prep(ref, {**base, "confidence": "high", "path": "research/intake/v1/prep.md", "commits": {"web": "abc123"},
+                              "digest": digest, "at": "1999-01-01T00:00:00Z", "by": "mallory",
+                              "host": "elsewhere", "basis": "forged"})
+        self.assertEqual(out["prep_state"], "fresh")
+        shown = self.ok("intake", "show", ref)
+        prep = shown["prep"]
+        self.assertEqual(prep["by"], "agent:processor")
+        self.assertNotEqual((prep["at"], prep["host"], prep["basis"]), ("1999-01-01T00:00:00Z", "elsewhere", "forged"))
+        self.assertEqual(prep["digest"]["decision"], "duplicate")
+        self.assertEqual(shown["status"], "new")
+        self.assertEqual(shown["history"][-1]["event"], "prep_recorded")
+        self.assertEqual(len(shown["history"]), len(before["history"]) + 1)
+        for key in ("title", "summary", "kind", "priority", "rev"):
+            if key != "rev":
+                self.assertEqual(shown.get(key), before.get(key), key)
+        # An accepted item is already decided: no decision or priority in the digest.
+        accepted = self.add("v3", "rule accepted", "tapd", "--assignee", "alice")
+        self.assertEqual(accepted["status"], "accepted")
+        for bad in ({"decision": "accept"}, {"priority": "P1"}):
+            path = self.tmp / "acc.json"
+            write_json(path, {**base, "digest": bad})
+            self.fails("intake", "prep-record", accepted["alias"], "--data", f"@{path}", "--by", "agent",
+                       error="usage")
+        self.prep(accepted["alias"], {**base, "digest": {"group": "g", "decision": None, "priority": None}})
+        # Stdin works; declined items refuse.
+        out = self.ok("intake", "prep-record", ref, "--data", "-", "--by", "agent", stdin=json.dumps(base))
+        self.assertEqual(out["prep_state"], "fresh")
+        self.ok("intake", "decide", other["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        path = self.tmp / "dec.json"
+        write_json(path, base)
+        self.fails("intake", "prep-record", other["alias"], "--data", f"@{path}", "--by", "agent", error="state")
+
+    def test_prep_view_reselects_after_edit_note(self):
+        item = self.add("r1", "cycle", "chat", "--requester", "alice")
+        self.assertEqual(self.prep_titles(), ["cycle"])
+        self.prep(item["alias"])
+        self.assertEqual(self.prep_titles(), [])
+        self.ok("intake", "edit", item["alias"], "--by", "alice", "--note", "new facts")
+        rows = self.ok("intake", "list", "--view", "prep")
+        self.assertEqual([(r["title"], r["prep_state"]) for r in rows], [("cycle", "stale")])
+
+    def test_prep_path_must_be_relative_under_research_intake(self):
+        item = self.add("pp", "path rules", "chat", "--requester", "alice")
+        for bad in ("/abs/prep.md", "prep.md", "research/other/prep.md", "research/intake/../../x", "~/prep.md"):
+            path = self.tmp / "bad-path.json"
+            write_json(path, {"type": "feature", "summary": "s", "path": bad})
+            self.fails("intake", "prep-record", item["alias"], "--data", f"@{path}", "--by", "agent", error="usage")
+
+    def test_start_reports_prep_path_where_the_file_exists(self):
+        state = self.tmp / "state"
+        self.env["LOOME_STATE_ROOT"] = str(state)
+        item = self.add("s1", "start with prep", "tapd", "--assignee", "alice")
+        rel = "research/intake/s1/prep.md"
+        details = state / rel
+        details.parent.mkdir(parents=True)
+        details.write_text("details\n", encoding="utf-8")
+        self.prep(item["alias"], {"type": "feature", "summary": "s", "path": rel})
+        out = self.ok("intake", "start", item["alias"], "--key", "with-prep", "--by", "alice")
+        self.assertEqual((out["prep_state"], out["prep_path"]), ("fresh", str(details.resolve())))
+        self.assertNotIn("prep_note", out)
+        it = self.data_cli("get", "with-prep")["data"]
+        self.assertNotIn("prep", it)
+        self.assertNotIn("prep", it["origin"])
+        # The file is missing here: no path, a note naming the host.
+        gone = self.add("s2", "details elsewhere", "tapd", "--assignee", "alice")
+        self.prep(gone["alias"], {"type": "bug", "summary": "s", "path": "research/intake/s2/prep.md"})
+        out = self.ok("intake", "start", gone["alias"], "--key", "no-details", "--by", "alice")
+        self.assertIsNone(out["prep_path"])
+        self.assertIn("not on this host", out["prep_note"])
+        plain = self.add("s3", "no prep", "tapd", "--assignee", "alice")
+        out = self.ok("intake", "start", plain["alias"], "--key", "no-prep", "--by", "alice")
+        self.assertEqual((out["prep_state"], out["prep_path"]), ("none", None))
+
     def test_readiness_depends_on_triggers_and_next(self):
         self.assertIsNone(self.ok("intake", "next"))
         self.data_cli("init")

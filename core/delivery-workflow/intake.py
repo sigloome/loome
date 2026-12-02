@@ -13,8 +13,11 @@ import hashlib
 import json
 import random
 import re
+import socket
+import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from data import Data, DataError, label, numbers
 import callbacks as callbacks_mod
@@ -26,7 +29,7 @@ LOOME_ROOT = HERE.parents[1]
 CORE_SOURCES = ("bot", "chat", "manual", "telemetry", "other")
 BUCKETS = ("work", "telemetry")
 DEFAULT_BUCKET = "work"
-VIEWS = ("triage", "ready", "waiting", "snoozed", "telemetry", "archived")
+VIEWS = ("triage", "ready", "waiting", "snoozed", "telemetry", "archived", "prep", "decide")
 KINDS = ("bug", "feature", "improvement", "chore")
 CONDITIONS = ("source", "requester", "assignee", "kind", "project", "text_any")
 PRIORITIES = ("P0", "P1", "P2", "P3")
@@ -50,6 +53,26 @@ RESOLVED_WORK_STATES = ("released", "done")
 # Imported workspace items use `state` and `started`; loome uses `status` and `linked`.
 LEGACY_STATE = {"started": "linked"}
 RETRIES = 6
+# `prep`: the intake processor's stored result (docs/intake.md, "Processing").
+PREP_STATES = ("new", "needs_info", "accepted")
+PREP_TYPES = ("bug", "feature", "digest_only")
+PREP_CONFIDENCE = ("high", "medium", "low")
+PREP_SUMMARY_MAX = 300
+PREP_KEYS = ("type", "summary", "confidence", "path", "commits", "digest")
+# Set by the CLI; values in the input are ignored.
+PREP_SERVER_KEYS = ("at", "by", "host", "basis")
+DIGEST_KEYS = ("group", "duplicate_of", "attach_to", "relates", "derived_from", "depends_on",
+               "kind", "priority", "decision", "reason")
+DIGEST_REF_LISTS = ("relates", "derived_from", "depends_on")
+# `delivery.intake_processor` (docs/intake.md, "Processing"): defaults when absent.
+PUSH_DEFAULTS = {"times": ["09:30", "13:30"], "weekdays_only": True, "renotify_days": 3,
+                 "auto_send_to_owner": False}
+PREP_PATH_PREFIX = "research/intake/"
+PUSH_LIMIT = 4
+# Fixed labels for the decision enum in the owner message (structural, not free-text copy).
+PUSH_DECISION_LABELS = {"accept": "接受", "defer": "推迟", "decline": "拒绝", "duplicate": "重复",
+                        "needs_info": "待补充"}
+_HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
 class IntakeError(Exception):
@@ -251,6 +274,161 @@ def ident(item: dict) -> dict:
     return {**item.get("_numbers", {}), "id": item["_id"], "alias": item["_alias"]}
 
 
+def fingerprint(item: dict) -> str:
+    """Content fingerprint of what a preprocess result was based on.
+
+    Covers the text and facts that change what a person would conclude: title, summary,
+    kind, repos, links, the number of reports and `seen` entries, and regressions.
+    Status, priority and other decision fields are left out on purpose: deciding an item
+    must not make its preprocess result stale.
+    """
+    regressions = sum(1 for h in item.get("history") or [] if h.get("event") == "regressed")
+    basis = {
+        "title": item.get("title") or "", "summary": item.get("summary") or "", "kind": item.get("kind"),
+        "repos": sorted(item.get("repos") or []), "links": list(item.get("links") or []),
+        "reports": len(item.get("reports") or []), "seen": len(item.get("seen") or []),
+        "regressed_from": item.get("regressed_from"), "regressions": regressions,
+    }
+    text = json.dumps(basis, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def prep_state(item: dict) -> str:
+    """none (no prep), fresh (prep matches the current fingerprint) or stale."""
+    prep = item.get("prep")
+    if not isinstance(prep, dict):
+        return "none"
+    return "fresh" if prep.get("basis") == fingerprint(item) else "stale"
+
+
+def prep_kind(item: dict) -> str:
+    """What the processor does with an item, from its kind alone."""
+    return {"chore": "digest_only", "bug": "bug"}.get(item.get("kind"), "feature")
+
+
+def owner_related(item: dict, owner: str) -> bool:
+    if owner in (item.get("requester"), item.get("assignee")):
+        return True
+    return item.get("source") == "manual" and not item.get("requester")
+
+
+def processor_config(raw) -> dict:
+    """Validate `delivery.intake_processor` and fill the defaults; a bad value is a usage error."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise IntakeError("delivery.intake_processor must be an object", "usage")
+    unknown = sorted(set(raw) - {"push"})
+    if unknown:
+        raise IntakeError(f"delivery.intake_processor: unknown keys: {', '.join(unknown)}", "usage")
+    push_raw = raw.get("push")
+    if push_raw is None:
+        push_raw = {}
+    if not isinstance(push_raw, dict):
+        raise IntakeError("delivery.intake_processor.push must be an object", "usage")
+    unknown = sorted(set(push_raw) - set(PUSH_DEFAULTS))
+    if unknown:
+        raise IntakeError(f"delivery.intake_processor.push: unknown keys: {', '.join(unknown)}", "usage")
+    push = {**PUSH_DEFAULTS, **push_raw}
+    if not (isinstance(push["times"], list) and push["times"]
+            and all(isinstance(t, str) and _HHMM.match(t) for t in push["times"])):
+        raise IntakeError("delivery.intake_processor.push.times must be a non-empty list of HH:MM strings",
+                          "usage")
+    push["times"] = list(push["times"])
+    for key in ("weekdays_only", "auto_send_to_owner"):
+        if not isinstance(push[key], bool):
+            raise IntakeError(f"delivery.intake_processor.push.{key} must be true or false", "usage")
+    days = push["renotify_days"]
+    if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+        raise IntakeError("delivery.intake_processor.push.renotify_days must be a non-negative integer", "usage")
+    return {"push": push}
+
+
+def prep_suggestion(item: dict) -> dict:
+    """The digest's suggested decision, priority and reason (each may be None)."""
+    digest = (item.get("prep") or {}).get("digest") or {}
+    return {"decision": digest.get("decision"), "priority": digest.get("priority"),
+            "reason": digest.get("reason")}
+
+
+def decided_after_prep(item: dict) -> bool:
+    """True when a state change (a decision or a reopening) came after the latest `prep-record`.
+
+    Such an item has been answered (or changed) since it was processed; it is offered again only
+    after it is processed again.
+    """
+    last_prep = last_state = -1
+    for i, entry in enumerate(item.get("history") or []):
+        if entry.get("event") == "prep_recorded":
+            last_prep = i
+        elif entry.get("state"):
+            last_state = i
+    return last_state > last_prep >= 0
+
+
+def _suggestion_changed(item: dict, pushed: dict) -> bool:
+    previous = pushed.get("suggestion")
+    if not isinstance(previous, dict):
+        return False
+    now_s = prep_suggestion(item)
+    return (previous.get("decision"), previous.get("priority")) != (now_s["decision"], now_s["priority"])
+
+
+def pushed_status(pushed: dict) -> str:
+    """pending (draft not sent yet), sent or local_queue; a record without a status counts as sent."""
+    return pushed.get("status") or "sent"
+
+
+def pushed_current(item: dict) -> bool:
+    """The owner has been told about exactly this prep and suggestion (sent or queued locally)."""
+    prep = item.get("prep") or {}
+    pushed = prep.get("pushed")
+    return (isinstance(pushed, dict) and pushed_status(pushed) in ("sent", "local_queue")
+            and pushed.get("basis") == prep.get("basis") and not _suggestion_changed(item, pushed))
+
+
+def push_due(item: dict, push_cfg: dict, now_dt: dt.datetime) -> bool:
+    """Whether an item with a fresh prep still needs a push: never pushed, changed since, or unanswered too long.
+
+    An item in a draft that is still pending is not due again.
+    """
+    prep = item.get("prep") or {}
+    pushed = prep.get("pushed")
+    if not isinstance(pushed, dict):
+        return True
+    if pushed_status(pushed) == "pending":
+        return False
+    if pushed.get("basis") != prep.get("basis") or _suggestion_changed(item, pushed):
+        return True
+    at = _parse_iso_dt(pushed.get("at"))
+    if at is None:
+        return True
+    return now_dt - at > dt.timedelta(days=push_cfg["renotify_days"])
+
+
+def push_message(rows: list[dict], remaining: int) -> str:
+    """The owner message, built only from structural fields: number, title, suggestion and its reason."""
+    def one_line(text) -> str:
+        return " ".join(str(text or "").split())
+
+    lines = [f"intake 待决定 {len(rows)} 条（回复'按建议'或逐条回复编号+决定）"]
+    for row in rows:
+        sug = row["prep"]["digest"]
+        head = f"{label(row)} {one_line(row.get('title'))}"
+        if sug.get("decision"):
+            head += f" — 建议 {PUSH_DECISION_LABELS[sug['decision']]}"
+            if sug.get("priority"):
+                head += f" {sug['priority']}"
+        else:
+            head += " — 无建议"
+        if sug.get("reason"):
+            head += f"：{one_line(sug['reason'])}"
+        lines.append(head)
+    if remaining > 0:
+        lines.append(f"另有 {remaining} 条待决定")
+    return "\n".join(lines)
+
+
 def brief(item: dict) -> dict:
     out = {**ident(item), "status": item["status"], "bucket": item.get("bucket") or DEFAULT_BUCKET}
     for key in ("priority", "auto_start", "source", "ref", "kind", "title", "requester", "assignee",
@@ -259,6 +437,8 @@ def brief(item: dict) -> dict:
                 "archived_at", "archived_reason"):
         if item.get(key) not in (None, [], ""):
             out[key] = item[key]
+    if item.get("prep"):
+        out["prep_state"] = prep_state(item)
     if item.get("reports"):
         out["report_count"] = len(item["reports"])
     if item.get("channel_origin"):
@@ -355,6 +535,7 @@ def sort_key(item: dict):
 class Intake:
     def __init__(self, data: Data, project: str | None, rules: dict | None):
         self.data, self.project, self.rules = data, project, rules
+        self.notes: list[str] = []  # warnings for the caller to show next to the result
 
     # -- reads
     def all(self) -> list[dict]:
@@ -732,9 +913,16 @@ class Intake:
 
     def list(self, statuses, assignees, ready: bool = False, auto_start: bool = False,
              repos: list[str] | None = None, *, bucket: str | None = None,
-             view: str | None = None, sources_filter: list[str] | None = None) -> list[dict]:
+             view: str | None = None, sources_filter: list[str] | None = None,
+             due_push: bool = False, push_cfg: dict | None = None,
+             now_dt: dt.datetime | None = None) -> list[dict]:
         if view is not None and view not in VIEWS:
             raise IntakeError(f"unknown view {view!r}; expected: {', '.join(VIEWS)}", "usage")
+        if due_push and view != "decide":
+            raise IntakeError("--due-push only goes with --view decide", "usage")
+        if due_push:
+            push_cfg = push_cfg or processor_config(None)["push"]
+            now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
         if bucket is not None and bucket not in (*BUCKETS, "all"):
             raise IntakeError(f"unknown bucket {bucket!r}; expected: {', '.join(BUCKETS)}, all", "usage")
 
@@ -758,6 +946,20 @@ class Intake:
         elif view == "archived":
             eff_bucket = bucket or "all"
             states = statuses or ["archived"]
+        elif view == "prep":
+            eff_bucket = bucket or DEFAULT_BUCKET
+            states = statuses or list(PREP_STATES)
+            owner = (self.rules or {}).get("owner")
+            if not owner:
+                self.notes.append("--view prep needs an owner in the rules file; returning no items")
+                return []
+        elif view == "decide":
+            eff_bucket = bucket or DEFAULT_BUCKET
+            states = statuses or ["new", "needs_info"]
+            owner = (self.rules or {}).get("owner")
+            if not owner:
+                self.notes.append("--view decide needs an owner in the rules file; returning no items")
+                return []
         else:
             if bucket is not None:
                 eff_bucket = bucket
@@ -795,6 +997,16 @@ class Intake:
                     continue
                 if item.get("trigger") or b:
                     continue
+            elif view == "prep":
+                if item.get("trigger") or b or item.get("work_items"):
+                    continue
+                if not owner_related(item, owner) or prep_state(item) == "fresh":
+                    continue
+            elif view == "decide":
+                if not owner_related(item, owner) or prep_state(item) != "fresh" or decided_after_prep(item):
+                    continue
+                if due_push and not push_due(item, push_cfg, now_dt):
+                    continue
             elif view == "snoozed":
                 is_snoozed = (
                     (item["status"] == "deferred" and not is_overdue)
@@ -804,7 +1016,17 @@ class Intake:
                 if not is_snoozed:
                     continue
             view_item = dict(item, blocked_by=b) if b else item
-            out.append(brief(view_item))
+            row = brief(view_item)
+            if view == "prep":
+                row["prep_state"] = prep_state(item)
+                row["prep_kind"] = prep_kind(item)
+            elif view == "decide":
+                pushed = item["prep"].get("pushed")
+                row["prep"] = {"summary": item["prep"].get("summary"), "digest": prep_suggestion(item),
+                               "pushed": ({"at": pushed.get("at"), "status": pushed_status(pushed),
+                                           "current": pushed_current(item)}
+                                          if isinstance(pushed, dict) else None)}
+            out.append(row)
         return out
 
     def next(self, assignees: list[str] | None = None, repos: list[str] | None = None) -> dict | None:
@@ -846,7 +1068,7 @@ class Intake:
             + [e["src"] for e in in_edges if e["rel"] in ("derived_from", "depends_on")]
         ))
         related = self._fetch_map(rel_ids)
-        res = {**stored(item), **ident(item), "rev": rev}
+        res = {**stored(item), **ident(item), "rev": rev, "prep_state": prep_state(item)}
         for rel_name in LINK_RELS:
             ids = [e["dst"] for e in out_edges if e["rel"] == rel_name]
             if ids:
@@ -1153,9 +1375,38 @@ class Intake:
             transition(cur, "linked", a.by, reason=f"led to {label(it)}")
             return {}
         self.mutate(item["_id"], fn)
-        return {**ident(item), "status": "linked",
-                "iteration": {**numbers(it), "id": it["id"], "alias": it["alias"],
-                              "workdir": str(workdir) if a.key and workdir else it["data"].get("workdir")}}
+        out = {**ident(item), "status": "linked",
+               "iteration": {**numbers(it), "id": it["id"], "alias": it["alias"],
+                             "workdir": str(workdir) if a.key and workdir else it["data"].get("workdir")}}
+        out.update(self._prep_start_info(item))
+        return out
+
+    @staticmethod
+    def _prep_start_info(item: dict) -> dict:
+        """`prep_state` and `prep_path` for `start`. Details exist only on the host that wrote them;
+        the prep itself is never copied into the (shared) iteration."""
+        info = {"prep_state": prep_state(item), "prep_path": None}
+        prep = item.get("prep")
+        if not isinstance(prep, dict):
+            return info
+        path, host = prep.get("path"), prep.get("host")
+        found = None
+        if isinstance(path, str) and path.startswith(PREP_PATH_PREFIX):
+            try:
+                import config as cfg_mod  # noqa: PLC0415 - only `start` needs the state root
+                root = cfg_mod.state_root()
+            except Exception:  # noqa: BLE001 - an unresolved state root just means no details here
+                root = None
+            if root is not None:
+                candidate = (Path(root).expanduser() / path).resolve()
+                inside = Path(root).expanduser().resolve() in candidate.parents
+                found = candidate if inside and candidate.is_file() else None
+        if found:
+            info["prep_path"] = str(found)
+        else:
+            info["prep_note"] = (f"prep details are not on this host (written on {host or 'another host'}); "
+                                 "rerun the intake processor locally to regenerate them")
+        return info
 
     def attach_report(self, ref: str, *, source: str, report_ref: str,
                       input_id: str | None = None, requester: str | None = None,
@@ -1223,6 +1474,270 @@ class Intake:
         out = self.mutate(ref, fn)
         out.pop("_unchanged", None)
         return out
+
+    # -- prep (the intake processor's stored result)
+    @staticmethod
+    def _prep_input(raw) -> dict:
+        """Parse and validate the processor's JSON; server-set keys are dropped."""
+        if isinstance(raw, str) and raw.strip() == "-":
+            raw = sys.stdin.read()
+        data = parse_json_arg(raw, "--data")
+        if not isinstance(data, dict):
+            raise IntakeError("--data must be a JSON object", "usage")
+        unknown = sorted(set(data) - set(PREP_KEYS) - set(PREP_SERVER_KEYS))
+        if unknown:
+            raise IntakeError(f"unknown prep keys: {', '.join(unknown)}; allowed: {', '.join(PREP_KEYS)}", "usage")
+        data = {k: v for k, v in data.items() if k not in PREP_SERVER_KEYS}
+        if data.get("type") not in PREP_TYPES:
+            raise IntakeError(f"prep type must be one of: {', '.join(PREP_TYPES)}", "usage")
+        summary = data.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            raise IntakeError("prep summary must be a non-empty string", "usage")
+        if len(summary) > PREP_SUMMARY_MAX:
+            raise IntakeError(f"prep summary is {len(summary)} characters; the limit is {PREP_SUMMARY_MAX}", "usage")
+        if data.get("confidence") is not None and data["confidence"] not in PREP_CONFIDENCE:
+            raise IntakeError(f"prep confidence must be one of: {', '.join(PREP_CONFIDENCE)}", "usage")
+        if data.get("path") is not None:
+            path = data["path"]
+            if not (isinstance(path, str) and path.startswith(PREP_PATH_PREFIX)
+                    and ".." not in Path(path).parts and not Path(path).is_absolute()):
+                raise IntakeError(f"prep path must be relative to the state root, under {PREP_PATH_PREFIX}"
+                                  "<ref>/ (for example research/intake/<ref>/prep.md)", "usage")
+        commits = data.get("commits")
+        if commits is not None and not (isinstance(commits, dict) and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in commits.items())):
+            raise IntakeError("prep commits must be an object of repo -> commit string", "usage")
+        digest = data.get("digest")
+        if digest is not None:
+            if not isinstance(digest, dict):
+                raise IntakeError("prep digest must be an object", "usage")
+            unknown = sorted(set(digest) - set(DIGEST_KEYS))
+            if unknown:
+                raise IntakeError(f"unknown digest keys: {', '.join(unknown)}; allowed: {', '.join(DIGEST_KEYS)}",
+                                  "usage")
+            for key in ("group", "reason", "duplicate_of", "attach_to"):
+                if digest.get(key) is not None and not (isinstance(digest[key], str) and digest[key].strip()):
+                    raise IntakeError(f"digest {key} must be a non-empty string", "usage")
+            for key in DIGEST_REF_LISTS:
+                value = digest.get(key)
+                if value is not None and not (isinstance(value, list) and all(
+                        isinstance(r, str) and r.strip() for r in value)):
+                    raise IntakeError(f"digest {key} must be a list of references", "usage")
+            for key, allowed in (("kind", KINDS), ("priority", PRIORITIES), ("decision", tuple(DECISIONS))):
+                if digest.get(key) is not None and digest[key] not in allowed:
+                    raise IntakeError(f"digest {key} must be one of: {', '.join(allowed)}", "usage")
+        return data
+
+    def _check_digest_refs(self, digest: dict, src_id: str) -> None:
+        """Every reference must resolve to an existing record; relations follow the rules of `link`."""
+        for rel in DIGEST_REF_LISTS:
+            for ref in digest.get(rel) or []:
+                self._validate_target(rel, ref, src_id=src_id)
+        for key in ("duplicate_of", "attach_to"):
+            ref = digest.get(key)
+            if not ref:
+                continue
+            target = self.data.get(ref)
+            if target["id"] == src_id:
+                raise IntakeError(f"digest {key} cannot be the item itself", "usage")
+            if key == "attach_to" and target["kind"] != "intake":
+                raise IntakeError(f"digest attach_to {ref!r} is a {target['kind']}; it must be an intake item",
+                                  "usage")
+
+    def prep_record(self, a) -> dict:
+        """Store the processor's result in `prep`. Only `prep` and one history entry change."""
+        data = self._prep_input(getattr(a, "data", None))
+        by = (getattr(a, "by", None) or "").strip()
+        if not by:
+            raise IntakeError("prep-record needs --by", "usage")
+        digest = data.get("digest")
+        if digest:
+            src, _ = self.load(a.id)
+            self._check_digest_refs(digest, src["_id"])
+
+        def fn(item):
+            if item["status"] not in PREP_STATES or item.get("work_items"):
+                raise IntakeError(f"{label(ident(item))} is {item['status']}; prep applies only to new, "
+                                  "needs_info or not-yet-started accepted items", "state")
+            if item["status"] == "accepted" and digest and (digest.get("decision") or digest.get("priority")):
+                raise IntakeError("an accepted item is already decided: digest decision and priority must be empty",
+                                  "usage")
+            ts = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            prep = {k: v for k, v in data.items() if v is not None}
+            prep.update(at=ts, by=by, host=socket.gethostname(), basis=fingerprint(item))
+            item["prep"] = prep
+            item["history"].append({"at": ts, "by": by, "event": "prep_recorded"})
+            return {**ident(item), "status": item["status"], "prep_state": "fresh", "prep": prep}
+
+        return self.mutate(a.id, fn)
+
+    def mark_pushed(self, ids: list[str], *, by: str, channel: str, draft_id: str | None = None,
+                    now_dt: dt.datetime | None = None, status: str = "sent") -> list[str]:
+        """Record `prep.pushed` on items whose prep is still fresh; returns the ids marked.
+
+        `status` is `sent`, `local_queue`, or `pending` (a draft waits for the owner to send it).
+        """
+        ts = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+        ts = ts.isoformat(timespec="seconds").replace("+00:00", "Z")
+        marked = []
+
+        def fn(item):
+            if prep_state(item) != "fresh":
+                return {"_unchanged": True, "marked": False}
+            prep = item["prep"]
+            prep["pushed"] = {"at": ts, "basis": prep["basis"], "channel": channel, "draft_id": draft_id,
+                              "status": status,
+                              "suggestion": {k: v for k, v in prep_suggestion(item).items() if k != "reason"}}
+            item["history"].append({"at": ts, "by": by, "event": "prep_pushed", "channel": channel,
+                                    "draft_id": draft_id, "status": status})
+            return {"marked": True}
+
+        for ref in ids:
+            res = self.mutate(ref, fn)
+            if res and res.get("marked"):
+                marked.append(ref)
+        return marked
+
+    def pending_pushed(self) -> list[tuple[str, str]]:
+        """(item id, draft id) of items whose push is a draft that was not sent when it was recorded."""
+        out = []
+        for item in self.all():
+            pushed = (item.get("prep") or {}).get("pushed")
+            if isinstance(pushed, dict) and pushed.get("status") == "pending" and pushed.get("draft_id"):
+                out.append((item["_id"], pushed["draft_id"]))
+        return out
+
+    def settle_pushed(self, ref: str, *, status: str | None, at: str | None = None, by: str = "agent") -> None:
+        """A pending push was sent (`status` sent, with the send time) or dropped (`status` None: due again)."""
+        def fn(item):
+            pushed = (item.get("prep") or {}).get("pushed")
+            if not isinstance(pushed, dict) or pushed.get("status") != "pending":
+                return {"_unchanged": True}
+            if status is None:
+                del item["prep"]["pushed"]
+            else:
+                pushed["status"] = status
+                if at:
+                    pushed["at"] = at
+            item["history"].append({"at": now(), "by": by, "event": "prep_push_settled",
+                                    "status": status or "dropped"})
+            return {}
+        self.mutate(ref, fn)
+
+    def prep_apply(self, a) -> dict:
+        """Carry out the stored suggestion (and the owner's overrides) with the existing commands.
+
+        Needs a fresh `prep`. Links, kind correction, attach-report and the decision go through
+        `link`, `edit`, `attach_report` and `decide`, so their rules still apply; links already
+        present are no-ops, so a rerun after a refused decision repeats nothing.
+        """
+        by = (getattr(a, "by", None) or "").strip()
+        if not by:
+            raise IntakeError("prep-apply needs --by", "usage")
+        item, _ = self.load(a.id)
+        state = prep_state(item)
+        if state != "fresh":
+            raise IntakeError(f"{label(ident(item))} has a {state} prep; process the item again before applying it",
+                              "stale", {"prep_state": state})
+        if getattr(a, "require_pushed", False) and not pushed_current(item):
+            raise IntakeError(f"{label(ident(item))} has no current push (the owner was not told about this "
+                              "prep and suggestion yet)", "stale", {"prep_state": "unpushed"})
+        digest = item["prep"].get("digest") or {}
+        explicit = getattr(a, "decision", None)
+        priority = getattr(a, "priority", None)
+        reason = getattr(a, "reason", None) or digest.get("reason")
+        applied: list[str] = []
+        skipped = None
+
+        decision = explicit or digest.get("decision")
+        target = digest.get("attach_to") or digest.get("duplicate_of")
+        if not explicit and target:
+            decision = "duplicate"
+        if item["status"] == "accepted" and not explicit:
+            decision = None
+            skipped = "decision skipped: already accepted"
+        elif decision is None:
+            skipped = "decision skipped: the suggestion has none"
+        links = [(rel, ref) for rel in DIGEST_REF_LISTS for ref in digest.get(rel) or []]
+        kind = digest.get("kind")
+        kind_change = bool(kind and kind != item.get("kind"))
+        duplicate_of = waiting_on = None
+
+        # Validate everything first: nothing is written unless every step can succeed.
+        if decision is not None:
+            if decision not in DECIDABLE.get(item["status"], ()):
+                raise IntakeError(f"{label(ident(item))} is {item['status']}; cannot {decision}", "state")
+            if decision == "accept":
+                priority = priority or digest.get("priority")
+                if not priority:
+                    raise IntakeError("accept needs a priority (--priority or the suggestion's priority)", "usage")
+                if "bug" in (item.get("kind"), kind) and not item.get("repro"):
+                    raise IntakeError("a bug is accepted only with a reproduction: record it with `intake repro` "
+                                      "first (docs/bug-workflow.md)", "gate")
+            if decision in ("decline", "defer", "duplicate") and not reason:
+                raise IntakeError(f"{decision} needs a reason (--reason or the suggestion's reason)", "usage")
+            if decision == "needs_info":
+                if not reason:
+                    raise IntakeError("needs_info needs a reason (--reason or the suggestion's reason)", "usage")
+                waiting_on = item.get("requester")
+                if not waiting_on:
+                    raise IntakeError("needs_info needs someone to answer and the item has no requester; "
+                                      "use `intake decide --waiting-on`", "usage")
+            if decision == "duplicate":
+                if not target:
+                    raise IntakeError("duplicate needs a kept item (the suggestion has no duplicate_of or "
+                                      "attach_to)", "usage")
+                kept = self.data.get(target)
+                if kept["id"] == item["_id"]:
+                    raise IntakeError("an item cannot duplicate itself", "usage")
+                if digest.get("attach_to") and item.get("ref"):
+                    kept_item, _ = self.load(digest["attach_to"])
+                    if kept_item["status"] not in (*OPEN_STATES, "linked"):
+                        raise IntakeError(f"{label(ident(kept_item))} is {kept_item['status']}; cannot attach "
+                                          "a report to a closed item", "state")
+                duplicate_of = target
+        for rel, ref in links:
+            linked = self._validate_target(rel, ref, src_id=item["_id"])
+            if rel == "depends_on" and linked["kind"] == "intake" and self._has_dep_path(linked["id"], item["_id"]):
+                raise IntakeError(f"dependency cycle: {label(linked)} already depends on {label(ident(item))}",
+                                  "invalid")
+        if kind_change and item["status"] not in EDITABLE:
+            raise IntakeError(f"{label(ident(item))} is {item['status']}; its kind cannot be corrected", "state")
+
+        # Apply: links, report, decision, and the kind correction last.
+        for rel, ref in links:
+            res = self.link(SimpleNamespace(id=item["_id"], rel=rel, target=ref))
+            if res["changed"]:
+                applied.append(f"link {rel} {ref}")
+        if decision is not None:
+            if decision == "duplicate" and digest.get("attach_to") and item.get("ref"):
+                self.attach_report(
+                    digest["attach_to"], source=item["source"], report_ref=item["ref"],
+                    requester=item.get("requester"), channel_origin=item.get("channel_origin"),
+                    received_at=item.get("received_at"), by=by)
+                applied.append(f"attach-report {digest['attach_to']}")
+            self.decide(SimpleNamespace(
+                id=item["_id"], decision=decision, by=by, priority=priority,
+                reason=reason, duplicate_of=duplicate_of, auto_start=False, due=None, revisit_at=None,
+                trigger=None, clear_trigger=False, waiting_on=waiting_on, repro=None, fixed_in=None))
+            applied.append(f"decision {decision}" + (f" {priority}" if priority else ""))
+        if kind_change:
+            if self.load(item["_id"])[0]["status"] in EDITABLE:
+                self.edit(SimpleNamespace(
+                    id=item["_id"], by=by, title=None, kind=kind, repo=None, due=None, assignee=None, trigger=None,
+                    clear_trigger=False, note=None, fixed_in=None, source_ref="prep-apply", review=False))
+                applied.append(f"kind {kind}")
+            else:
+                applied.append("kind skipped: the item is closed")
+        if skipped:
+            applied.append(skipped)
+
+        def fn(cur):
+            cur["history"].append({"at": now(), "by": by, "event": "prep_applied", "applied": applied})
+            return {}
+        self.mutate(item["_id"], fn)
+        final, _ = self.load(item["_id"])
+        return {**ident(final), "status": final["status"], "applied": applied}
 
     def archive(self, ref: str, *, by: str, reason: str, now_dt: dt.datetime | None = None) -> dict:
         """Archive an open intake item into `archived` (reversible by newer recurrence)."""

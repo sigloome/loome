@@ -8,6 +8,8 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-12-02 [product|loome] [intake processor: periodic HITL push to the owner](decisions/delivery-workflow.md#2026-12-02-intake-processor-periodic-hitl-push-to-the-owner)
+- 2026-12-02 [technical|loome] [intake processor: digest and preprocess owner-related intake before triage](decisions/delivery-workflow.md#2026-12-02-intake-processor-digest-and-preprocess-owner-related-intake-before-triage)
 - 2026-12-02 [process|loome] [apply loome changes after merge without asking](decisions/install-and-scope.md#2026-12-02-apply-loome-changes-after-merge-without-asking)
 - 2026-12-02 [technical|loome] [multi-subscription quota balancing across Claude Code, Codex and Antigravity](decisions/autopilot-and-hitl.md#2026-12-02-multi-subscription-quota-balancing-across-claude-code-codex-and-antigravity)
 - 2026-12-02 [technical|loome] [autopilot code placement under the core-skeleton standard](decisions/autopilot-and-hitl.md#2026-12-02-autopilot-code-placement-under-the-core-skeleton-standard)
