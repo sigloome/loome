@@ -2,6 +2,23 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-02 (autopilot code placement under the core-skeleton standard)
+
+Labels: type=technical, scope=loome
+
+Applies "2026-12-02 (harness core is a skeleton; capabilities are plugins; the bot is loome plus bot plugins)" to [autopilot-and-hitl-loop.md](../design/autopilot-and-hitl-loop.md).
+
+- **A new `adapters/macos/`** holds the macOS resource-signal reader, the launchd job template and the desktop notification; core names no platform. It is the first adapter per operating system rather than per host or tool.
+- **The tick and the `hitl` commands live in `core/delivery-workflow/` for now.** They reference only `core/workflow` contracts and ports, so they move out unchanged when delivery-workflow leaves core.
+
+### 用户原话
+
+Chosen options (recommended) to the two questions:
+
+> 新建 adapters/macos/ (Recommended)
+
+> 先放 core/delivery-workflow/ (Recommended)
+
 ## 2026-12-02 (after failed EQ retries, and a queue for non-blocking HITL items)
 
 Labels: type=process, scope=loome
