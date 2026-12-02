@@ -252,6 +252,29 @@ class AnswerTests(Base):
         self.assertFalse(out["dispatch"]["ok"])
         self.assertEqual(self.calls("reply"), [])
 
+    def test_reply_refuses_owner_device_target(self):  # [HITL1.AC4]
+        self.add_outlet("stubdev", extra='\ndef reply_target(origin, ctx):\n    return {"owner_device": True}\n')
+        origin = {"kind": "chat_thread", "outlet": "stubdev", "thread": {"kind": "dm", "id": "owner-1"}}
+        out = hitl.answer(self.sr, self.item(origin=origin)["id"], "yes", by="me", confirmed=True, **self.ctx())
+        self.assertFalse(out["dispatch"]["ok"])
+        self.assertEqual(self.calls("reply"), [])
+
+    def test_reanswer_retouches_wake_file(self):  # [HITL1.AC3]
+        it = self.item()
+        hitl.answer(self.sr, it["id"], "yes", by="me", **self.ctx())
+        wake = self.sr / "autopilot" / "wake" / it["id"]
+        wake.unlink()  # as if the process died before the file was written
+        hitl.answer(self.sr, it["id"], "yes", by="me", **self.ctx())
+        self.assertTrue(wake.is_file())
+
+    def test_bad_routing_config_is_a_per_outlet_error(self):  # [HITL1.AC7]
+        (self.sr / "identities.json").write_text("[not an object", encoding="utf-8")
+        self.config(outlets=["local", "stubchat"])
+        res = hitl.notify(self.sr, self.item(), **self.ctx())
+        self.assertEqual(res["sent"], ["local"])
+        self.assertIn("context failed", res["errors"]["stubchat"])
+        self.assertTrue(res["queued"])
+
     def test_concurrent_answers_dispatch_once(self):  # [HITL1.AC4]
         import threading
         results = []
@@ -264,8 +287,9 @@ class AnswerTests(Base):
             [t.start() for t in threads]
             [t.join() for t in threads]
         self.assertEqual(len(self.calls("reply")), 1)
-        kinds = [r["dispatch"]["kind"] for r in results[6:]]
-        self.assertEqual(kinds.count("run"), 1)
+        # a run answer is idempotent (wake file touched each time): one file, one answer
+        self.assertEqual(len(list((self.sr / "autopilot" / "wake").iterdir())), 1)
+        self.assertEqual({r["item"]["answer"] for r in results}, {"yes"})
 
 
 class NotifyTests(Base):

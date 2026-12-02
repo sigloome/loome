@@ -19,3 +19,6 @@ reuse `sender.send`. The owner DM is the routing owner's address (`ctx["owner_dm
 `(hitl_id, choice)` for the bot's card handler, which must check the clicker is the owner
 before calling `hitl answer`. Gap: the existing send path is text only, so the card is
 delivered as its text rendering (the receipt says `degraded: text`).
+
+G2 is fail-closed: the owner DM (and any thread a reply goes to) must be listed in
+`delivery.handoff.allowed_targets`, otherwise DingTalk sends and replies are refused.

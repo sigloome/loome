@@ -491,11 +491,16 @@ def _outlet_ctx(ctx: dict[str, Any]) -> dict[str, Any]:
     return {"owner_dm": ctx["owner_dm"]}
 
 
-def _check_target(tgt: Any, ctx: dict[str, Any], channel_origin: Any) -> tuple[bool, str | None]:
-    """G2 for a declared target; returns `(owner_only, error)`. A missing target fails closed."""
+def _check_target(tgt: Any, ctx: dict[str, Any], channel_origin: Any,
+                  allow_device: bool = True) -> tuple[bool, str | None]:
+    """G2 for a declared target; returns `(owner_only, error)`. A missing target fails closed.
+
+    Replies pass `allow_device=False`: a reply always goes through G2 and G3."""
     if not isinstance(tgt, dict):
         return False, "outlet declares no target (fail closed)"
     if tgt.get("owner_device") is True:
+        if not allow_device:
+            return False, "an owner-device target cannot receive a reply"
         return True, None  # the owner's own machine: no external recipient to allowlist
     adapter, kind, target = (str(tgt.get(k) or "") for k in ("adapter", "target_kind", "target"))
     g2 = drafts_mod.check_allowlist(adapter, kind, target, handoff_cfg=ctx["handoff"],
@@ -543,7 +548,10 @@ def _deliver(state_root: Path, item_id: str, loome_root: Path, ac: dict[str, Any
     item = get(state_root, item_id)  # re-read under the lock: another process may have sent already
     if item.get("status") != "open":
         return item
-    ctx = _context(state_root, item, handoff_cfg, delivery_cfg)
+    try:
+        ctx, ctx_err = _context(state_root, item, handoff_cfg, delivery_cfg), None
+    except Exception as exc:  # noqa: BLE001 - a bad routing or identities config must not abort the flush
+        ctx, ctx_err = None, f"context failed: {type(exc).__name__}: {exc}"
     sent = dict(item.get("sent") or {})
     errors: dict[str, str] = {}
     for name in configured_outlets(ac):
@@ -551,6 +559,9 @@ def _deliver(state_root: Path, item_id: str, loome_root: Path, ac: dict[str, Any
             continue  # G4: one receipt per (item id, outlet)
         if name == LOCAL_OUTLET:
             sent[name] = {"ok": True, "outlet": name, "visible": True, "sent_at": _now_iso()}
+            continue
+        if ctx is None:
+            errors[name] = ctx_err or "context failed"
             continue
         receipt = _send_one(item, name, ctx, loome_root, confirmed)
         if receipt.get("ok"):
@@ -686,9 +697,9 @@ def _reply(state_root: Path, item_id: str, loome_root: Path, handoff_cfg, delive
         if isinstance(prior, dict) and prior.get("ok"):
             return prior
         origin = item.get("origin") or {}
-        ctx = _context(state_root, item, handoff_cfg, delivery_cfg)
         dispatch: dict[str, Any] = {"kind": ORIGIN_CHAT, "outlet": origin["outlet"]}
         try:
+            ctx = _context(state_root, item, handoff_cfg, delivery_cfg)
             mod = load_outlet(loome_root, origin["outlet"])
             reply_fn = getattr(mod, "reply", None)
             target_fn = getattr(mod, "reply_target", None)
@@ -696,7 +707,7 @@ def _reply(state_root: Path, item_id: str, loome_root: Path, handoff_cfg, delive
                 raise HitlError(f"outlet {origin['outlet']!r} does not support reply", "adapter_invalid")
             owner_only, err = _check_target(
                 target_fn(origin, _outlet_ctx(ctx)) if callable(target_fn) else None,
-                ctx, origin.get("channel_origin") or origin.get("thread"),
+                ctx, origin.get("channel_origin") or origin.get("thread"), allow_device=False,
             )
             findings = _scan_text(reply_text, ctx)
             if err:
@@ -755,8 +766,8 @@ def answer(
     origin = closed.get("origin") or {}
     kind = origin.get("kind")
     if kind == ORIGIN_RUN:
-        if not did_close:
-            return {"item": closed, "dispatch": {"kind": "none", "note": "already answered"}}
+        # Touched on every identical re-answer too (idempotent): this closes the crash window
+        # between closing the item and dropping the wake file.
         path = _touch_wake(state_root, closed["id"])
         return {"item": closed, "dispatch": {"kind": ORIGIN_RUN, "mode": origin["mode"], "wake": str(path)}}
     if kind != ORIGIN_CHAT:

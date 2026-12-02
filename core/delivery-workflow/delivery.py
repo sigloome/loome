@@ -1393,7 +1393,7 @@ def ports_command(conf, a):
 
 
 def _origin_summary(origin: dict) -> dict:
-    keys = ("kind", "mode", "run_id", "outlet", "owner_only")
+    keys = ("kind", "mode", "run_id", "outlet")
     return {k: origin[k] for k in keys if k in origin}
 
 
