@@ -439,6 +439,8 @@ class RunStore:
 
     def create_run(self, run_id: str, *, kind: str, status: str = "queued", **fields: Any) -> None:
         """Insert a run row (default status `queued`); raises if run_id exists."""
+        if kind not in ("chat", "background"):
+            raise ValueError(f"run kind must be 'chat' or 'background', got {kind!r}")
         cols, vals = self._plain(fields, CREATE_FIELDS)
         now = _now()
         names = ["run_id", "kind", "status", "created_at", "updated_at", *cols]
@@ -454,12 +456,15 @@ class RunStore:
         run_id: str,
         from_statuses: list[str] | tuple[str, ...] | str,
         to_status: str,
+        *,
+        kind: str | None = None,
         **fields: Any,
     ) -> bool:
-        """Move a run to `to_status` if its status is in `from_statuses`.
+        """Move a run to `to_status` if its status is in `from_statuses` (and its kind is `kind`).
 
         One conditional UPDATE, so of several concurrent claimers exactly one gets True.
-        Also bumps updated_at. Not for quota-waiting rows (see claim_resume).
+        Also bumps updated_at. When `waiting` is a source status, quota-waiting rows
+        (wait_reason='quota') are excluded: only `claim_resume` takes those.
         """
         if isinstance(from_statuses, str):
             from_statuses = [from_statuses]
@@ -468,11 +473,15 @@ class RunStore:
         cols, vals = self._plain(fields, MUTABLE_FIELDS - {"status"})
         sets = ["status = ?", "updated_at = ?", *(f"{c} = ?" for c in cols)]
         marks = ", ".join("?" for _ in from_statuses)
+        where = f"run_id = ? AND status IN ({marks})"
+        params: list[Any] = [to_status, _now(), *vals, run_id, *from_statuses]
+        if kind is not None:
+            where += " AND kind = ?"
+            params.append(kind)
+        if "waiting" in from_statuses:
+            where += " AND (wait_reason IS NULL OR wait_reason != 'quota')"
         with self._connect() as conn:
-            cur = conn.execute(
-                f"UPDATE runs SET {', '.join(sets)} WHERE run_id = ? AND status IN ({marks})",
-                [to_status, _now(), *vals, run_id, *from_statuses],
-            )
+            cur = conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE {where}", params)
             return cur.rowcount > 0
 
     def count(self, kind: str, status: str = "running") -> int:

@@ -33,6 +33,16 @@ class AutopilotConfigError(ValueError):
     """The config file exists but cannot be used."""
 
 
+class AutopilotConfigSymlinkError(AutopilotConfigError):
+    """The config path (or its directory) is a symlink; refused."""
+
+
+_SECTION_TYPES = {
+    "enabled": bool, "slots": dict, "admission": dict, "resume": dict, "models": dict,
+    "ceiling": str, "gates": dict, "outlets": list,
+}
+
+
 def config_path(state_root: Path | str) -> Path:
     return Path(state_root) / "config" / "autopilot.json"
 
@@ -50,6 +60,8 @@ def _merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
 def load(state_root: Path | str) -> dict[str, Any]:
     """Defaults deep-merged with the config file; a missing file gives the defaults."""
     path = config_path(state_root)
+    if path.is_symlink() or path.parent.is_symlink():
+        raise AutopilotConfigSymlinkError(f"autopilot config {path}: refusing to read through a symlink")
     if not path.is_file():
         return copy.deepcopy(DEFAULTS)
     try:
@@ -58,4 +70,12 @@ def load(state_root: Path | str) -> dict[str, Any]:
         raise AutopilotConfigError(f"cannot read autopilot config {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise AutopilotConfigError(f"autopilot config {path} must be a JSON object")
+    for key, want in _SECTION_TYPES.items():
+        if key in data and not isinstance(data[key], want):
+            raise AutopilotConfigError(
+                f"autopilot config {path}: {key!r} must be {want.__name__}, got {type(data[key]).__name__}"
+            )
+    if "notify_policy" in data and data["notify_policy"] is not None and not isinstance(
+            data["notify_policy"], (str, dict, list)):
+        raise AutopilotConfigError(f"autopilot config {path}: 'notify_policy' has an unsupported type")
     return _merge(DEFAULTS, data)

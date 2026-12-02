@@ -183,7 +183,9 @@ def load_config(state_root: Path | None) -> dict[str, Any]:
         try:
             data = autopilot_config.load(state_root)
         except ValueError as exc:
-            raise HitlError(str(exc), "invalid") from exc
+            symlink = getattr(autopilot_config, "AutopilotConfigSymlinkError", ())
+            code = "security" if symlink and isinstance(exc, symlink) else "invalid"
+            raise HitlError(str(exc), code) from exc
         if not isinstance(data, dict):
             raise HitlError("invalid autopilot config: not an object", "invalid")
         return data

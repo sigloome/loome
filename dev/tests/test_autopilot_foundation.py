@@ -105,6 +105,46 @@ class SlotsTests(TmpCase):
         self.assertFalse(slots.acquire(self.store, "zz", "background", 0))
 
 
+def _mp_acquire(args):
+    db, run_id = args
+    from core.workflow import slots as s
+    from core.workflow.run_store import RunStore as R
+    return s.acquire(R(db), run_id, "background", 2)
+
+
+class SlotsProcessTests(TmpCase):
+    def test_ap1_ac3_two_process_acquire_respects_limit(self):
+        """[AP1.AC3] separate processes cannot exceed the limit."""
+        import multiprocessing
+        for i in range(6):
+            self.store.create_run(f"p{i}", kind="background")
+        ctx = multiprocessing.get_context("spawn")
+        with ctx.Pool(2) as pool:
+            got = pool.map(_mp_acquire, [(str(self.store.db_path), f"p{i}") for i in range(6)])
+        self.assertEqual(sum(got), 2)
+        self.assertEqual(self.store.count("background"), 2)
+
+    def test_ap1_ac3_claim_runs_fn_only_under_limit(self):
+        """[AP1.AC3] claim calls fn only when a slot is free and returns its result."""
+        self.store.create_run("q1", kind="background")
+        calls = []
+        self.assertEqual(slots.claim(self.store, "background", 1, lambda: calls.append(1) or "ok"), "ok")
+        self.store.transition("q1", ["queued"], "running")
+        self.assertIsNone(slots.claim(self.store, "background", 1, lambda: calls.append(2)))
+        self.assertEqual(calls, [1])
+
+    def test_ap1_ac3_acquire_checks_kind_and_quota_rows(self):
+        """[AP1.AC3] acquire and transition leave other kinds and quota-waiting rows alone."""
+        self.store.create_run("k1", kind="chat")
+        self.assertFalse(slots.acquire(self.store, "k1", "background", 5))
+        self.store.open_background("w1", "t", status="waiting", wait_reason="quota")
+        self.assertFalse(self.store.transition("w1", ["waiting", "interrupted"], "running"))
+        self.store.open_background("w2", "t", status="waiting", wait_reason=None)
+        self.assertTrue(self.store.transition("w2", ["waiting"], "running"))
+        with self.assertRaises(ValueError):
+            self.store.create_run("bad", kind="other")
+
+
 class ConfigTests(TmpCase):
     def test_ap1_ac4_defaults_merge_and_errors(self):
         """[AP1.AC4] missing file gives defaults; partial file deep-merges; bad JSON raises."""
@@ -121,6 +161,25 @@ class ConfigTests(TmpCase):
         path.write_text("{nope")
         with self.assertRaises(autopilot_config.AutopilotConfigError):
             autopilot_config.load(self.root)
+        for bad in ({"slots": 5}, {"admission": []}, {"enabled": "yes"}, {"outlets": "local"}, [1]):
+            with self.subTest(bad=bad):
+                path.write_text(json.dumps(bad))
+                with self.assertRaises(autopilot_config.AutopilotConfigError):
+                    autopilot_config.load(self.root)
+
+    def test_ap1_ac4_symlink_refused(self):
+        """[AP1.AC4] a symlinked config file or directory is refused with the symlink error."""
+        real = self.root / "real.json"
+        real.write_text("{}")
+        (self.root / "config").mkdir()
+        (self.root / "config" / "autopilot.json").symlink_to(real)
+        with self.assertRaises(autopilot_config.AutopilotConfigSymlinkError):
+            autopilot_config.load(self.root)
+        other = Path(tempfile.mkdtemp(dir=self.root))
+        (other / "config").symlink_to(self.root / "config")
+        with self.assertRaises(autopilot_config.AutopilotConfigSymlinkError):
+            autopilot_config.load(other)
+        self.assertTrue(issubclass(autopilot_config.AutopilotConfigSymlinkError, ValueError))
 
 
 def reading(**over):
@@ -171,10 +230,39 @@ class AdmissionTests(TmpCase):
         cfg["admission"]["pause_on_pressure"] = "warning"
         self.assertFalse(self.check(reading(pressure="warning"), config=cfg).admit)
 
-    def test_ap1_ac5_unknown_readings_do_not_fire(self):
-        """[AP1.AC5] None readings fire nothing."""
-        none = {k: None for k in reading()}
-        self.assertTrue(self.check(none).admit)
+    def test_ap1_ac5_unreadable_signals_fail_closed(self):
+        """[AP1.AC5] a None reading for an enabled signal is a pause reason; disabled ones skip."""
+        for key, text in (("disk_free", "disk free unreadable"), ("disk_total", "disk total unreadable"),
+                          ("compressed", "compressed memory unreadable"), ("ram", "RAM size unreadable"),
+                          ("swap_used", "swap usage unreadable"), ("pressure", "memory pressure unreadable")):
+            with self.subTest(key=key):
+                d = self.check(reading(**{key: None}))
+                self.assertFalse(d.admit)
+                self.assertIn(text, d.reasons)
+        cfg = autopilot_config.load(self.root)
+        cfg["admission"].update(disk_free_min_gib=None, disk_free_min_pct=None,
+                                compressed_max_pct_of_ram=None, swap_growth_gib=None,
+                                pause_on_pressure=None)
+        self.assertTrue(self.check({k: None for k in reading()}, config=cfg).admit)
+
+    def test_ap1_ac5_bad_types_and_config_fail_closed(self):
+        """[AP1.AC5] bad reading types, bad thresholds and a bad pressure level pause with a reason."""
+        d = self.check(reading(disk_free="lots"))
+        self.assertFalse(d.admit)
+        self.assertIn("admission check failed", d.reasons[0])
+        cfg = autopilot_config.load(self.root)
+        cfg["admission"]["compressed_max_pct_of_ram"] = "forty"
+        self.assertIn("admission check failed", self.check(reading(), config=cfg).reasons[0])
+        cfg = autopilot_config.load(self.root)
+        cfg["admission"]["pause_on_pressure"] = "severe"
+        d = self.check(reading(), config=cfg)
+        self.assertFalse(d.admit)
+        self.assertIn("invalid pause_on_pressure", d.reasons[0])
+        (self.root / "config").mkdir()
+        (self.root / "config" / "autopilot.json").write_text("{bad")
+        d = self.check(reading())
+        self.assertFalse(d.admit)
+        self.assertIn("config unavailable", d.reasons[0])
 
     def test_ap1_ac5_swap_growth_over_window(self):
         """[AP1.AC5] swap growth >= 1 GiB within 15 min pauses; old samples are pruned."""
@@ -186,10 +274,49 @@ class AdmissionTests(TmpCase):
         self.assertFalse(d.admit)
         self.assertIn("swap grew", d.reasons[0])
         # 20 minutes later every earlier sample is outside the window
-        d = self.check(reading(swap_used=int(5 * GIB)), now=t0 + 600 + 1200)
+        # 20 minutes later; the newest older sample (2.2 GiB) stays as the baseline
+        d = self.check(reading(swap_used=int(2.5 * GIB)), now=t0 + 600 + 1200)
         self.assertTrue(d.admit)
         lines = (self.root / "workflow" / "admission-samples.jsonl").read_text().splitlines()
-        self.assertEqual(len(lines), 1)
+        self.assertEqual(len(lines), 2)
+        d = self.check(reading(swap_used=int(3.6 * GIB)), now=t0 + 600 + 1500)
+        self.assertFalse(d.admit)
+
+    def test_ap1_ac5_sparse_ticks_use_older_baseline(self):
+        """[AP1.AC5] a single sample older than the window is still the baseline."""
+        t0 = 1_000_000.0
+        self.check(reading(swap_used=1 * GIB), now=t0)
+        d = self.check(reading(swap_used=int(2.5 * GIB)), now=t0 + 3600)
+        self.assertFalse(d.admit)
+        self.assertIn("swap grew", d.reasons[0])
+
+    def test_ap1_ac5_swap_shrink_and_reboot(self):
+        """[AP1.AC5] swap shrinking (or resetting after reboot) never pauses; baseline is the window minimum."""
+        t0 = 1_000_000.0
+        self.check(reading(swap_used=6 * GIB), now=t0)
+        self.assertTrue(self.check(reading(swap_used=0), now=t0 + 60).admit)  # reboot
+        self.assertTrue(self.check(reading(swap_used=int(0.5 * GIB)), now=t0 + 120).admit)
+        d = self.check(reading(swap_used=int(1.2 * GIB)), now=t0 + 180)  # +1.2 over the minimum (0)
+        self.assertFalse(d.admit)
+
+    def test_ap1_ac5_samples_file_private_symlink_and_write_failure(self):
+        """[AP1.AC5] samples file is 0600; a symlink is ignored; a write failure keeps the decision."""
+        t0 = 1_000_000.0
+        self.check(reading(swap_used=GIB), now=t0)
+        path = self.root / "workflow" / "admission-samples.jsonl"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with mock.patch.object(admission, "_write_samples", side_effect=OSError("disk full")):
+            d = self.check(reading(swap_used=GIB), now=t0 + 60)
+        self.assertTrue(d.admit)
+        self.assertTrue(any("not saved" in n for n in d.notes))
+        path.unlink()
+        target = self.root / "elsewhere.jsonl"
+        target.write_text(json.dumps({"t": t0, "swap_used": 0}) + "\n")
+        path.symlink_to(target)
+        d = self.check(reading(swap_used=5 * GIB), now=t0 + 60)
+        self.assertTrue(d.admit)  # the symlinked history is not trusted
+        self.assertTrue(any("symlink" in n for n in d.notes))
+        self.assertEqual(len(target.read_text().splitlines()), 1)  # and never written through
 
     def test_ap1_ac5_record_false_writes_nothing(self):
         """[AP1.AC5] record=False leaves no sample file and no workflow dir."""
@@ -294,6 +421,19 @@ class MacosReaderTests(unittest.TestCase):
         out = self.mod.read(tempfile.gettempdir())
         self.assertEqual(set(out), {"disk_free", "disk_total", "compressed", "ram", "swap_used", "pressure"})
         self.assertGreater(out["disk_total"], 0)
+
+
+class HitlMappingTests(TmpCase):
+    def test_ap1_ac4_hitl_maps_symlink_to_security(self):
+        """[AP1.AC4] hitl.load_config reports a symlinked config as code 'security'."""
+        from core.handoff import hitl
+        real = self.root / "real.json"
+        real.write_text("{}")
+        (self.root / "config").mkdir()
+        (self.root / "config" / "autopilot.json").symlink_to(real)
+        with self.assertRaises(hitl.HitlError) as ctx:
+            hitl.load_config(self.root)
+        self.assertEqual(ctx.exception.code, "security")
 
 
 class CoreNeutralityTests(unittest.TestCase):

@@ -6,18 +6,22 @@ A reader (a plugin under `adapters/*/admission/reader.py`) supplies raw readings
                "ram": bytes, "swap_used": bytes,
                "pressure": "normal" | "warning" | "critical" | None}
 
-Any key may be None when unknown. A reader may take an optional `state_root`
-keyword so the disk reading follows the state root's volume. Core only applies
-thresholds; it never reads system state itself. Fail closed: an unusable reader
-pauses admission. A run that is already running is never stopped by this module.
+A reader may take an optional `state_root` keyword so the disk reading follows the
+state root's volume. Core only applies thresholds; it never reads system state itself.
+
+Fail closed: a reading that is None for an enabled signal is itself a pause reason, and
+so is an unusable reader, a bad reading type or a bad config value. Only a disabled
+threshold (set to null in config) skips a signal. A run that is already running is
+never stopped by this module.
 """
 
 from __future__ import annotations
 
 import importlib.util
-import json
 import inspect
+import json
 import os
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -43,6 +47,7 @@ class Decision:
     admit: bool
     reasons: list[str] = field(default_factory=list)
     readings: dict[str, Any] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)  # non-pausing remarks (e.g. samples not saved)
 
 
 def installed_readers(adapters_root: Path | None = None) -> list[Path]:
@@ -67,7 +72,12 @@ def load_reader(adapters_root: Path | None = None):
     if spec is None or spec.loader is None:
         raise AdmissionError(f"cannot load admission reader {path}")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # loading a plugin must not leave bytecode in its tree
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = previous
     if not callable(getattr(mod, "read", None)):
         raise AdmissionError(f"admission reader {path} has no read()")
     return mod
@@ -89,7 +99,7 @@ def _samples_path(state_root: Path) -> Path:
     return Path(state_root) / "workflow" / SAMPLES_NAME
 
 
-def _load_samples(path: Path, since: float) -> list[dict[str, Any]]:
+def _load_samples(path: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -98,11 +108,9 @@ def _load_samples(path: Path, since: float) -> list[dict[str, Any]]:
     for line in lines:
         try:
             item = json.loads(line)
-            t, used = float(item["t"]), int(item["swap_used"])
+            out.append({"t": float(item["t"]), "swap_used": int(item["swap_used"])})
         except (ValueError, KeyError, TypeError):
             continue
-        if t >= since:
-            out.append({"t": t, "swap_used": used})
     return out
 
 
@@ -135,6 +143,107 @@ def _epoch(now: Any) -> float:
     return float(now)
 
 
+def _num(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number, got {value!r}")
+    return float(value)
+
+
+def _evaluate(
+    cfg: dict[str, Any], readings: dict[str, Any], state_root: Path, t_now: float,
+    record: bool, notes: list[str],
+) -> list[str]:
+    """Apply thresholds; returns pause reasons. May raise on bad types (caller fails closed)."""
+    reasons: list[str] = []
+
+    # Disk: floor is the larger of the GiB minimum and the percentage of the volume.
+    gib_min, pct_min = cfg.get("disk_free_min_gib"), cfg.get("disk_free_min_pct")
+    if gib_min is not None or pct_min is not None:
+        free = readings.get("disk_free")
+        total = readings.get("disk_total")
+        if free is None:
+            reasons.append("disk free unreadable")
+        elif pct_min is not None and total is None:
+            reasons.append("disk total unreadable")
+        else:
+            floor, label = 0.0, ""
+            if gib_min is not None:
+                floor, label = _num(gib_min, "disk_free_min_gib") * GIB, f"{gib_min} GiB"
+            if pct_min is not None:
+                pct_floor = _num(pct_min, "disk_free_min_pct") / 100 * _num(total, "disk_total")
+                if pct_floor > floor:
+                    floor, label = pct_floor, f"{pct_min}% of {_fmt_gib(total)}"
+            if _num(free, "disk_free") < floor:
+                reasons.append(f"disk free {_fmt_gib(free)} is below {_fmt_gib(floor)} (minimum {label})")
+
+    # Compressed memory.
+    comp_pct = cfg.get("compressed_max_pct_of_ram")
+    if comp_pct is not None:
+        compressed, ram = readings.get("compressed"), readings.get("ram")
+        if compressed is None:
+            reasons.append("compressed memory unreadable")
+        elif not ram:
+            reasons.append("RAM size unreadable")
+        else:
+            limit = _num(comp_pct, "compressed_max_pct_of_ram") / 100 * _num(ram, "ram")
+            if _num(compressed, "compressed") >= limit:
+                reasons.append(
+                    f"compressed memory {_fmt_gib(compressed)} is at or above {_fmt_gib(limit)} "
+                    f"({comp_pct}% of {_fmt_gib(ram)} RAM)"
+                )
+
+    # Swap growth over a window. Baseline is the smallest sample in the window, plus the
+    # newest sample older than the window, so sparse ticks still have a reference.
+    growth_gib = cfg.get("swap_growth_gib")
+    if growth_gib is not None:
+        swap = readings.get("swap_used")
+        if swap is None:
+            reasons.append("swap usage unreadable")
+        else:
+            swap = int(_num(swap, "swap_used"))
+            window = _num(cfg.get("swap_window_min"), "swap_window_min") * 60
+            limit = _num(growth_gib, "swap_growth_gib") * GIB
+            path = _samples_path(state_root)
+            if path.is_symlink():
+                notes.append(f"samples file is a symlink, ignored: {path}")
+                samples = []
+            else:
+                samples = _load_samples(path)
+            cutoff = t_now - window
+            inside = [s for s in samples if cutoff <= s["t"] <= t_now]
+            before = [s for s in samples if s["t"] < cutoff]
+            kept = ([max(before, key=lambda s: s["t"])] if before else []) + inside
+            if kept:
+                base = min(kept, key=lambda s: s["swap_used"])
+                growth = swap - base["swap_used"]
+                if growth >= limit:
+                    minutes = (t_now - base["t"]) / 60
+                    reasons.append(
+                        f"swap grew {_fmt_gib(growth)} in {minutes:.0f} min "
+                        f"(limit {growth_gib} GiB per {cfg['swap_window_min']} min)"
+                    )
+            if record and not path.is_symlink():
+                try:
+                    _write_samples(path, [*kept, {"t": t_now, "swap_used": swap}])
+                except OSError as exc:
+                    notes.append(f"swap samples not saved: {exc}")
+
+    # Memory pressure level.
+    level = cfg.get("pause_on_pressure")
+    if level is not None and level != "off":
+        if level not in _PRESSURE_RANK:
+            reasons.append(f"invalid pause_on_pressure {level!r} (expected normal, warning, critical or null)")
+        else:
+            pressure = readings.get("pressure")
+            if pressure is None:
+                reasons.append("memory pressure unreadable")
+            elif pressure not in _PRESSURE_RANK:
+                reasons.append(f"memory pressure reading {pressure!r} not recognised")
+            elif _PRESSURE_RANK[pressure] >= _PRESSURE_RANK[level]:
+                reasons.append(f"memory pressure is {pressure} (pause at {level})")
+    return reasons
+
+
 def check(
     kind: str,
     *,
@@ -147,12 +256,16 @@ def check(
     """Decide whether a new run of `kind` may start.
 
     `kind` is accepted for per-kind rules later; phase 1 applies the same signals to
-    all kinds. With record=False nothing is written (status views use this).
+    all kinds. With record=False nothing is written (status views use this). Any
+    failure while reading or evaluating pauses with a reason; this never raises.
     """
     state_root = Path(state_root)
-    cfg = (config if config is not None else autopilot_config.load(state_root))["admission"]
-    t_now = _epoch(now)
-
+    readings: dict[str, Any] = {}
+    try:
+        cfg = (config if config is not None else autopilot_config.load(state_root))["admission"]
+        t_now = _epoch(now)
+    except Exception as exc:
+        return Decision(False, [f"config unavailable: {exc}"], {})
     try:
         if reader is None:
             reader = load_reader()
@@ -160,49 +273,9 @@ def check(
     except Exception as exc:  # fail closed: any reader problem pauses admission
         return Decision(False, [f"reader unavailable: {exc}"], {})
 
-    reasons: list[str] = []
-    free, total = readings.get("disk_free"), readings.get("disk_total")
-    if free is not None:
-        floor = float(cfg["disk_free_min_gib"]) * GIB
-        label = f"{cfg['disk_free_min_gib']} GiB"
-        if total is not None:
-            pct_floor = float(cfg["disk_free_min_pct"]) / 100 * total
-            if pct_floor > floor:
-                floor, label = pct_floor, f"{cfg['disk_free_min_pct']}% of {_fmt_gib(total)}"
-        if free < floor:
-            reasons.append(f"disk free {_fmt_gib(free)} is below {_fmt_gib(floor)} (minimum {label})")
-
-    compressed, ram = readings.get("compressed"), readings.get("ram")
-    if compressed is not None and ram:
-        limit = float(cfg["compressed_max_pct_of_ram"]) / 100 * ram
-        if compressed >= limit:
-            reasons.append(
-                f"compressed memory {_fmt_gib(compressed)} is at or above {_fmt_gib(limit)} "
-                f"({cfg['compressed_max_pct_of_ram']}% of {_fmt_gib(ram)} RAM)"
-            )
-
-    swap = readings.get("swap_used")
-    if swap is not None:
-        window = float(cfg["swap_window_min"]) * 60
-        path = _samples_path(state_root)
-        samples = _load_samples(path, t_now - window)
-        if samples:
-            oldest = min(samples, key=lambda s: s["t"])
-            growth = swap - oldest["swap_used"]
-            if growth >= float(cfg["swap_growth_gib"]) * GIB:
-                minutes = (t_now - oldest["t"]) / 60
-                reasons.append(
-                    f"swap grew {_fmt_gib(growth)} in {minutes:.0f} min "
-                    f"(limit {cfg['swap_growth_gib']} GiB per {cfg['swap_window_min']} min)"
-                )
-        if record:
-            samples.append({"t": t_now, "swap_used": int(swap)})
-            _write_samples(path, samples)
-
-    level = cfg.get("pause_on_pressure")
-    pressure = readings.get("pressure")
-    if level in _PRESSURE_RANK and pressure in _PRESSURE_RANK:
-        if _PRESSURE_RANK[pressure] >= _PRESSURE_RANK[level]:
-            reasons.append(f"memory pressure is {pressure} (pause at {level})")
-
-    return Decision(not reasons, reasons, dict(readings))
+    notes: list[str] = []
+    try:
+        reasons = _evaluate(cfg, readings, state_root, t_now, record, notes)
+    except Exception as exc:  # bad reading types or config values
+        return Decision(False, [f"admission check failed: {exc}"], dict(readings), notes)
+    return Decision(not reasons, reasons, dict(readings), notes)

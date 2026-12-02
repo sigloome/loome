@@ -12,6 +12,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+VM_STAT = "/usr/bin/vm_stat"
+SYSCTL = "/usr/sbin/sysctl"
 _UNITS = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
 _PRESSURE_LEVELS = {1: "normal", 2: "warning", 4: "critical"}
 
@@ -84,8 +86,8 @@ def read(state_root: str | Path | None = None) -> dict[str, Any]:
     return {
         "disk_free": free,
         "disk_total": total,
-        "compressed": _sub(parse_vm_stat_compressed, "vm_stat"),
-        "ram": _sub(parse_int, "sysctl", "-n", "hw.memsize"),
-        "swap_used": _sub(parse_swap_used, "sysctl", "-n", "vm.swapusage"),
-        "pressure": _sub(parse_pressure, "sysctl", "-n", "kern.memorystatus_vm_pressure_level"),
+        "compressed": _sub(parse_vm_stat_compressed, VM_STAT),
+        "ram": _sub(parse_int, SYSCTL, "-n", "hw.memsize"),
+        "swap_used": _sub(parse_swap_used, SYSCTL, "-n", "vm.swapusage"),
+        "pressure": _sub(parse_pressure, SYSCTL, "-n", "kern.memorystatus_vm_pressure_level"),
     }
