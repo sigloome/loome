@@ -65,7 +65,7 @@ python3 -B <loome>/core/delivery-workflow/delivery.py data add decision --title 
   --data '{"type": "product", "scope": "project", "question": "…", "recommendation": "…"}'
 python3 -B <loome>/core/delivery-workflow/delivery.py data link <decision> applies_to <iteration>
 python3 -B <loome>/core/delivery-workflow/delivery.py data update <decision> --expect-rev 1 --status decided \
-  --data '{"decision": "…", "decided_by": "<username>", "decided_at": "2026-11-28", "user_words": "…"}'
+  --data '{"decision": "…", "decided_by": "human:<username>", "decided_at": "2026-11-28", "user_words": "…"}'
 ```
 
 To find what constrains a change: `q --kind decision --linked <iteration>` (add `--type product|technical|process` to keep one type), `q --kind decision --path <repo>:<path>`, `q --kind decision --repo <repo>`, or `q --kind decision --text <word>` (it searches the title, body, question, recommendation, decision and user_words). Superseded decisions drop out unless `--include-superseded`. Shape the output with the command's own flags, never a pipe, script or loop: `--brief` (number and full_number, or the alias for a record without a number; status, date, title, text and who revised it; `--clip N` sets the length, `0` keeps text whole), `--limit N` with `--offset N`, and `get <ref> <ref> …` for several records at once. When recording several decisions or links, run one command for each. A result with `revised_by` still matches but was narrowed later: read each reviser and keep only the part of the old decision it leaves standing.
