@@ -528,15 +528,39 @@ def _positive_int(value, name: str) -> int:
 
 
 def group_events(events: list[dict], *, thresholds: dict | None = None,
+                 thresholds_by_kind: dict | None = None,
                  now_dt: dt.datetime | None = None, state_root: Path | None = None) -> dict:
-    """Deterministically group events by fingerprint and evaluate thresholds (§5.2)."""
+    """Deterministically group events by fingerprint and evaluate thresholds (§5.2).
+
+    `thresholds_by_kind` optionally overrides `group_count`, `group_sessions`, or
+    `window_days` for specific signal kinds (for example raising the bar for noisy
+    `tool_error` events without suppressing high-signal kinds).
+    """
     th = {**DEFAULT_THRESHOLDS, **(thresholds or {})}
     group_count = _positive_int(th["group_count"], "group_count")
     group_sessions = _positive_int(th["group_sessions"], "group_sessions")
     window_days = _positive_int(th["window_days"], "window_days")
 
+    kind_overrides: dict[str, dict[str, int]] = {}
+    if thresholds_by_kind is not None:
+        if not isinstance(thresholds_by_kind, dict):
+            raise SignalError("thresholds_by_kind must be an object", "usage")
+        for kind_name, spec in thresholds_by_kind.items():
+            if kind_name not in KINDS:
+                raise SignalError(f"unknown signal kind in thresholds_by_kind: {kind_name!r}", "usage")
+            if not isinstance(spec, dict):
+                raise SignalError(f"thresholds_by_kind.{kind_name} must be an object", "usage")
+            merged = {
+                "group_count": group_count,
+                "group_sessions": group_sessions,
+                "window_days": window_days,
+            }
+            for k in ("group_count", "group_sessions", "window_days"):
+                if k in spec:
+                    merged[k] = _positive_int(spec[k], f"{kind_name}.{k}")
+            kind_overrides[kind_name] = merged
+
     ref_now = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
-    cutoff = ref_now - dt.timedelta(days=window_days)
 
     buckets: dict[str, list[dict]] = {}
     for ev in events:
@@ -545,6 +569,13 @@ def group_events(events: list[dict], *, thresholds: dict | None = None,
     groups: list[dict] = []
     for fp, evs in sorted(buckets.items()):
         evs_sorted = sorted(evs, key=lambda e: e["at"])
+        ev_kind = evs_sorted[0]["kind"]
+        eff = kind_overrides.get(ev_kind, {
+            "group_count": group_count,
+            "group_sessions": group_sessions,
+            "window_days": window_days,
+        })
+        cutoff = ref_now - dt.timedelta(days=eff["window_days"])
         win = [e for e in evs_sorted if parse_iso(e["at"]) >= cutoff]
         sessions = sorted({e["session"] for e in evs_sorted if e.get("session")})
         win_sessions = sorted({e["session"] for e in win if e.get("session")})
@@ -552,10 +583,10 @@ def group_events(events: list[dict], *, thresholds: dict | None = None,
         hosts = sorted({e["host"] for e in evs_sorted if e.get("host")})
         versions = list(dict.fromkeys(e["subject_version"] for e in evs_sorted if e.get("subject_version")))
         samples = list(dict.fromkeys(e["detail"] for e in evs_sorted if e.get("detail")))[:3]
-        crosses = len(win) >= group_count and len(win_sessions) >= group_sessions
+        crosses = len(win) >= eff["group_count"] and len(win_sessions) >= eff["group_sessions"]
         groups.append({
             "fingerprint": fp,
-            "kind": evs_sorted[0]["kind"],
+            "kind": ev_kind,
             "count": len(evs_sorted),
             "window_count": len(win),
             "sessions": sessions,
@@ -573,6 +604,7 @@ def group_events(events: list[dict], *, thresholds: dict | None = None,
     groups.sort(key=lambda g: (-int(g["crosses_threshold"]), -g["window_count"], g["fingerprint"]))
     result = {
         "thresholds": {"group_count": group_count, "group_sessions": group_sessions, "window_days": window_days},
+        **({"thresholds_by_kind": kind_overrides} if kind_overrides else {}),
         "total_events": len(events),
         "total_groups": len(groups),
         "crossing": [g for g in groups if g["crosses_threshold"]],

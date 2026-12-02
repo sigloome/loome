@@ -17,16 +17,21 @@ import time
 from pathlib import Path
 
 from data import Data, DataError, label, numbers
+import callbacks as callbacks_mod
+import inputs as inputs_mod
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
 
 CORE_SOURCES = ("bot", "chat", "manual", "telemetry", "other")
+BUCKETS = ("work", "telemetry")
+DEFAULT_BUCKET = "work"
+VIEWS = ("triage", "ready", "waiting", "snoozed", "telemetry", "archived")
 KINDS = ("bug", "feature", "improvement", "chore")
 CONDITIONS = ("source", "requester", "assignee", "kind", "project", "text_any")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 IMMEDIATE_PRIORITIES = ("P0", "P1")
-STATES = ("new", "needs_info", "accepted", "deferred", "declined", "duplicate", "linked", "done")
+STATES = ("new", "needs_info", "accepted", "deferred", "declined", "duplicate", "linked", "done", "archived")
 OPEN_STATES = ("new", "needs_info", "accepted", "deferred")
 DECISIONS = {"accept": "accepted", "decline": "declined", "defer": "deferred",
              "duplicate": "duplicate", "needs_info": "needs_info"}
@@ -182,6 +187,8 @@ def transition(item: dict, state: str, by: str, **fields) -> None:
         item["linked_at"] = entry["at"]
     elif state == "done":
         item["done_at"] = entry["at"]
+    elif state == "archived":
+        item["archived_at"] = entry["at"]
     elif state != "new":
         item["decided_at"] = entry["at"]
     item["history"].append(entry)
@@ -196,9 +203,14 @@ def normalize(rec: dict) -> tuple[dict, int]:
         item["history"] = list(item.pop("intake_history", []))
     else:
         item.pop("intake_history", None)
+    raw_bucket = item.get("bucket")
+    if raw_bucket not in BUCKETS:
+        item["bucket"] = "telemetry" if item.get("source") == "telemetry" else DEFAULT_BUCKET
     item.setdefault("work_items", [])
     item.setdefault("repos", [])
     item.setdefault("links", [])
+    item.setdefault("reports", [])
+    item.setdefault("callbacks", [])
     item["_id"], item["_alias"] = rec["id"], rec["alias"]
     item["_numbers"] = numbers(rec)
     return item, rec["rev"]
@@ -226,12 +238,17 @@ def ident(item: dict) -> dict:
 
 
 def brief(item: dict) -> dict:
-    out = {**ident(item), "status": item["status"]}
+    out = {**ident(item), "status": item["status"], "bucket": item.get("bucket") or DEFAULT_BUCKET}
     for key in ("priority", "auto_start", "source", "ref", "kind", "title", "requester", "assignee",
                 "received_at", "due", "revisit_at", "waiting_on", "trigger", "blocked_by",
-                "work_items", "rule_match", "done_at", "result", "fixed_in"):
+                "work_items", "rule_match", "done_at", "result", "fixed_in",
+                "archived_at", "archived_reason"):
         if item.get(key) not in (None, [], ""):
             out[key] = item[key]
+    if item.get("reports"):
+        out["report_count"] = len(item["reports"])
+    if item.get("channel_origin"):
+        out["has_channel_origin"] = True
     if item["status"] in ("deferred", "needs_info") and item.get("revisit_at") and item["revisit_at"] <= now():
         out["overdue"] = True
     return out
@@ -251,6 +268,44 @@ def ref_summary(rec: dict) -> dict:
     if st:
         out["status"] = st
     return out
+
+
+def parse_json_arg(raw, flag: str):
+    if raw is None:
+        return None
+    if isinstance(raw, (dict, list)):
+        return raw
+    if not isinstance(raw, str):
+        raise IntakeError(f"{flag} must be JSON", "usage")
+    text = raw.strip()
+    if text.startswith("@"):
+        try:
+            text = Path(text[1:]).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            raise IntakeError(f"cannot read {flag} file: {exc}", "usage")
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise IntakeError(f"{flag} is not valid JSON: {exc}", "usage")
+
+
+def _parse_iso_dt(value: str | None) -> dt.datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.timezone.utc)
+
+
+def _last_activity_dt(item: dict) -> dt.datetime | None:
+    candidates = [item.get("updated_at"), item.get("received_at"), item.get("created_at")]
+    for entry in item.get("seen") or []:
+        if isinstance(entry, dict) and entry.get("at"):
+            candidates.append(entry["at"])
+    parsed = [t for t in (_parse_iso_dt(c) for c in candidates) if t is not None]
+    return max(parsed) if parsed else None
 
 
 def parse_trigger(value: str | None) -> str | None:
@@ -440,6 +495,28 @@ class Intake:
     def add(self, a) -> dict:
         if a.source not in sources():
             raise IntakeError(f"unknown source {a.source!r}; known: {', '.join(sources())}", "usage")
+        raw_bucket = getattr(a, "bucket", None)
+        if raw_bucket is not None and raw_bucket not in BUCKETS:
+            raise IntakeError(f"unknown bucket {raw_bucket!r}; expected: {', '.join(BUCKETS)}", "usage")
+        bucket = raw_bucket or ("telemetry" if a.source == "telemetry" else DEFAULT_BUCKET)
+        raw_origin = parse_json_arg(getattr(a, "channel_origin", None), "--channel-origin")
+        try:
+            channel_origin = inputs_mod.validate_channel_origin(raw_origin) if raw_origin is not None else None
+        except inputs_mod.InputLedgerError as exc:
+            raise IntakeError(str(exc), "usage") from exc
+        raw_cbs = getattr(a, "callback", None) or []
+        callbacks_list: list[dict] = []
+        for raw_cb in raw_cbs:
+            parsed_cb = parse_json_arg(raw_cb, "--callback")
+            try:
+                callbacks_list.append(callbacks_mod.validate_callback(parsed_cb))
+            except callbacks_mod.CallbackError as exc:
+                raise IntakeError(str(exc), "usage") from exc
+        input_id = getattr(a, "input_id", None)
+        if input_id is not None and (not isinstance(input_id, str) or not input_id.strip()):
+            raise IntakeError("--input-id must be non-empty", "usage")
+        input_id = input_id.strip() if isinstance(input_id, str) else None
+
         received = iso_time(a.received_at, "--received-at") if a.received_at else None
         due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
         trigger = parse_trigger(getattr(a, "trigger", None))
@@ -460,12 +537,17 @@ class Intake:
         ts = now()
         item = {
             "title": a.title, "summary": a.summary or "", "project": self.project, "source": a.source,
-            "ref": a.ref, "requester": a.requester, "assignee": a.assignee, "kind": a.kind,
-            "repos": a.repo or [], "priority": a.priority, "links": a.link or [],
+            "bucket": bucket, "ref": a.ref, "requester": a.requester, "assignee": a.assignee,
+            "kind": a.kind, "repos": a.repo or [], "priority": a.priority, "links": a.link or [],
             "received_at": received or ts, "created_at": ts, "due": due, "trigger": trigger,
             "updated_at": ts, "status": "new", "auto_start": False, "work_items": [],
+            "reports": [], "callbacks": callbacks_list,
             "history": [{"at": ts, "by": a.by, "state": "new"}],
         }
+        if channel_origin is not None:
+            item["channel_origin"] = channel_origin
+        if input_id is not None:
+            item["input_ids"] = [input_id]
         if isinstance(subject_version, str) and subject_version.strip():
             sv = subject_version.strip()
             item["subject_version"] = sv
@@ -493,7 +575,7 @@ class Intake:
         for t in dep_targets:
             self.data.link(rec["id"], "depends_on", t["id"])
         res = {**numbers(rec), "id": rec["id"], "alias": rec["alias"],
-               "status": rec["data"]["status"], "rule": matched,
+               "status": rec["data"]["status"], "bucket": rec["data"].get("bucket", bucket), "rule": matched,
                **({"rule_match": rec["data"]["rule_match"]} if rec["data"].get("rule_match") else {})}
         if derived_targets:
             res["derived_from"] = [ref_summary(t) for t in derived_targets]
@@ -586,7 +668,8 @@ class Intake:
                 item["auto_start"] = False
                 item["regressed_from"] = fixed_in
                 # Clear fixed_in/fixed_in_at so a subsequent close without a new fixed_in won't loop.
-                for key in ("decided_at", "duplicate_of", "rule_match", "fixed_in", "fixed_in_at"):
+                for key in ("decided_at", "duplicate_of", "rule_match", "fixed_in", "fixed_in_at",
+                            "archived_at", "archived_reason"):
                     item.pop(key, None)
                 item["history"].append({
                     "at": ts,
@@ -600,25 +683,104 @@ class Intake:
                 })
                 return {**ident(item), "status": "new", "duplicate_ref": True, "regressed": True,
                         "fixed_in": fixed_in, "subject_version": sv}
+            # Archived telemetry without fixed_in reopens if a strictly newer event recurs.
+            archived_at = item.get("archived_at")
+            can_reopen_archived = (
+                item["status"] == "archived"
+                and item.get("source") == "telemetry"
+                and not (isinstance(fixed_in, str) and fixed_in.strip())
+                and (event_at is not None and not self._is_older_time(event_at, archived_at))
+            )
+            if can_reopen_archived:
+                item["status"] = "new"
+                item["auto_start"] = False
+                for key in ("archived_at", "archived_reason", "decided_at"):
+                    item.pop(key, None)
+                item["history"].append({
+                    "at": ts,
+                    "by": by,
+                    "state": "new",
+                    "event": "reopened_from_archive",
+                    "from": "archived",
+                    "reason": f"recurred at {event_at} after archive",
+                })
+                return {**ident(item), "status": "new", "duplicate_ref": True, "reopened": True}
             return {**ident(item), "status": item["status"], "duplicate_ref": True}
         return self.mutate(item_id, fn)
 
     def list(self, statuses, assignees, ready: bool = False, auto_start: bool = False,
-             repos: list[str] | None = None) -> list[dict]:
-        states = statuses or (["accepted"] if ready else list(OPEN_STATES))
+             repos: list[str] | None = None, *, bucket: str | None = None,
+             view: str | None = None, sources_filter: list[str] | None = None) -> list[dict]:
+        if view is not None and view not in VIEWS:
+            raise IntakeError(f"unknown view {view!r}; expected: {', '.join(VIEWS)}", "usage")
+        if bucket is not None and bucket not in (*BUCKETS, "all"):
+            raise IntakeError(f"unknown bucket {bucket!r}; expected: {', '.join(BUCKETS)}, all", "usage")
+
+        effective_ready = ready
+        if view == "triage":
+            eff_bucket = bucket or DEFAULT_BUCKET
+            states = statuses or ["new", "deferred", "needs_info"]
+        elif view == "ready":
+            eff_bucket = bucket or DEFAULT_BUCKET
+            states = statuses or ["accepted"]
+            effective_ready = True
+        elif view == "waiting":
+            eff_bucket = bucket or DEFAULT_BUCKET
+            states = statuses or ["needs_info"]
+        elif view == "snoozed":
+            eff_bucket = bucket or DEFAULT_BUCKET
+            states = statuses or list(OPEN_STATES)
+        elif view == "telemetry":
+            eff_bucket = bucket or "telemetry"
+            states = statuses or list(OPEN_STATES)
+        elif view == "archived":
+            eff_bucket = bucket or "all"
+            states = statuses or ["archived"]
+        else:
+            if bucket is not None:
+                eff_bucket = bucket
+            elif sources_filter and all(s == "telemetry" for s in sources_filter):
+                eff_bucket = "telemetry"
+            elif sources_filter:
+                eff_bucket = "all"
+            else:
+                eff_bucket = DEFAULT_BUCKET
+            states = statuses or (["accepted"] if ready else list(OPEN_STATES))
+
         items = [
             i for i in self.all()
             if i["status"] in states
+            and (eff_bucket == "all" or i.get("bucket") == eff_bucket)
+            and (not sources_filter or i.get("source") in sources_filter)
             and (not assignees or i.get("assignee") in assignees)
             and (not auto_start or i.get("auto_start") is True)
             and (not repos or any(r in i.get("repos", []) for r in repos))
         ]
         _, blockers = self._enrich_links(items)
+        now_iso = now()
         out = []
         for item in sorted(items, key=sort_key):
             b = blockers.get(item["_id"], [])
-            if ready and not is_ready(item, b):
+            if effective_ready and not is_ready(item, b):
                 continue
+            is_overdue = bool(
+                item["status"] in ("deferred", "needs_info")
+                and item.get("revisit_at")
+                and item["revisit_at"] <= now_iso
+            )
+            if view == "triage":
+                if item["status"] in ("deferred", "needs_info") and not is_overdue:
+                    continue
+                if item.get("trigger") or b:
+                    continue
+            elif view == "snoozed":
+                is_snoozed = (
+                    (item["status"] == "deferred" and not is_overdue)
+                    or bool(item.get("trigger"))
+                    or bool(b)
+                )
+                if not is_snoozed:
+                    continue
             view_item = dict(item, blocked_by=b) if b else item
             out.append(brief(view_item))
         return out
@@ -746,18 +908,45 @@ class Intake:
         return out
 
     def _merge_into(self, dup_id: str, target: dict, by: str) -> None:
-        """The kept side gets the duplicate's source and links; work items get a link."""
+        """The kept side gets the duplicate's source, reports, channel_origin and links; work items get a link."""
         dup, _ = self.load(dup_id)
         if target["kind"] == "intake":
             def fn(item):
+                ts = now()
                 entry = {"intake": dup_id, "source": dup.get("source"), "ref": dup.get("ref"),
-                         "links": dup.get("links", []), "at": now(), "by": by}
+                         "links": dup.get("links", []), "at": ts, "by": by}
                 if any(m.get("intake") == dup_id for m in item.get("merged", [])):
                     return {"_unchanged": True}
                 item.setdefault("merged", []).append(entry)
                 for url in dup.get("links", []):
                     if url not in item["links"]:
                         item["links"].append(url)
+                reports = item.setdefault("reports", [])
+                seen_keys = {(r.get("source"), r.get("ref")) for r in reports if r.get("ref")}
+                # Preserve duplicate's own origin/reporter for downstream multi-reporter callbacks.
+                if dup.get("channel_origin") or dup.get("requester"):
+                    dkey = (dup.get("source"), dup.get("ref"))
+                    if dkey not in seen_keys:
+                        rep = {
+                            "report_id": "rep-" + hashlib.sha256(f"{dup_id}".encode()).hexdigest()[:10],
+                            "source": dup.get("source"),
+                            "ref": dup.get("ref"),
+                            "requester": dup.get("requester"),
+                            "channel_origin": dup.get("channel_origin"),
+                            "received_at": dup.get("received_at") or ts,
+                            "attached_at": ts,
+                            "attached_by": by,
+                            "from_duplicate": dup_id,
+                        }
+                        reports.append({k: v for k, v in rep.items() if v is not None})
+                        seen_keys.add(dkey)
+                for r in dup.get("reports") or []:
+                    rkey = (r.get("source"), r.get("ref"))
+                    if r.get("ref") and rkey in seen_keys:
+                        continue
+                    reports.append(dict(r))
+                    if r.get("ref"):
+                        seen_keys.add(rkey)
                 return {}
             self.mutate(target["id"], fn)
         self.data.link(dup_id, "duplicate_of", target["id"])
@@ -945,6 +1134,178 @@ class Intake:
         return {**ident(item), "status": "linked",
                 "iteration": {**numbers(it), "id": it["id"], "alias": it["alias"],
                               "workdir": str(workdir) if a.key and workdir else it["data"].get("workdir")}}
+
+    def attach_report(self, ref: str, *, source: str, report_ref: str,
+                      input_id: str | None = None, requester: str | None = None,
+                      display_name: str | None = None, channel_origin=None,
+                      received_at: str | None = None, note: str | None = None,
+                      by: str = "agent") -> dict:
+        """Attach an N:1 user report to an open or linked intake item (idempotent)."""
+        if source not in sources():
+            raise IntakeError(f"unknown source {source!r}; known: {', '.join(sources())}", "usage")
+        if not isinstance(report_ref, str) or not report_ref.strip():
+            raise IntakeError("--ref must be non-empty", "usage")
+        report_ref = report_ref.strip()
+        raw_origin = parse_json_arg(channel_origin, "--channel-origin")
+        try:
+            origin = inputs_mod.validate_channel_origin(raw_origin) if raw_origin is not None else None
+        except inputs_mod.InputLedgerError as exc:
+            raise IntakeError(str(exc), "usage") from exc
+        recv = iso_time(received_at, "--received-at") if received_at else None
+
+        def fn(item):
+            if item["status"] not in (*OPEN_STATES, "linked"):
+                raise IntakeError(
+                    f"{label(ident(item))} is {item['status']}; cannot attach report to closed item",
+                    "state",
+                )
+            reports = item.setdefault("reports", [])
+            for existing in reports:
+                if (existing.get("source") == source and existing.get("ref") == report_ref) or (
+                    input_id and existing.get("input_id") == input_id
+                ):
+                    return {
+                        **ident(item),
+                        "report_id": existing.get("report_id"),
+                        "report_count": len(reports),
+                        "duplicate_report": True,
+                        "_unchanged": True,
+                    }
+            ts = now()
+            rid = "rep-" + hashlib.sha256(f"{item['_id']}\0{source}\0{report_ref}".encode()).hexdigest()[:10]
+            rep = {
+                "report_id": rid,
+                "input_id": input_id,
+                "source": source,
+                "ref": report_ref,
+                "requester": requester,
+                "display_name": display_name,
+                "channel_origin": origin,
+                "received_at": recv or ts,
+                "note": note,
+                "attached_at": ts,
+                "attached_by": by,
+            }
+            reports.append({k: v for k, v in rep.items() if v is not None})
+            if input_id:
+                iids = item.setdefault("input_ids", [])
+                if input_id not in iids:
+                    iids.append(input_id)
+            item["updated_at"] = ts
+            item["history"].append({
+                "at": ts, "by": by, "event": "report_attached",
+                "report_id": rid, "source": source, "ref": report_ref,
+            })
+            return {**ident(item), "report_id": rid, "report_count": len(reports), "duplicate_report": False}
+
+        out = self.mutate(ref, fn)
+        out.pop("_unchanged", None)
+        return out
+
+    def archive(self, ref: str, *, by: str, reason: str, now_dt: dt.datetime | None = None) -> dict:
+        """Archive an open intake item into `archived` (reversible by newer recurrence)."""
+        cleaned_reason = (reason or "").strip()
+        if not cleaned_reason:
+            raise IntakeError("archive needs a non-empty --reason", "usage")
+
+        def fn(item):
+            if item["status"] not in OPEN_STATES:
+                raise IntakeError(
+                    f"{label(ident(item))} is {item['status']}; only open items can be archived",
+                    "state",
+                )
+            transition(item, "archived", by, archived_reason=cleaned_reason, reason=cleaned_reason)
+            if now_dt is not None:
+                ts_override = now_dt.astimezone().isoformat(timespec="seconds")
+                item["archived_at"] = ts_override
+                item["updated_at"] = ts_override
+                item["history"][-1]["at"] = ts_override
+            return {
+                **ident(item),
+                "status": "archived",
+                "bucket": item.get("bucket"),
+                "archived_at": item["archived_at"],
+                "archived_reason": cleaned_reason,
+            }
+
+        return self.mutate(ref, fn)
+
+    def archive_stale(self, *, bucket: str = "telemetry", days: int = 30, by: str = "reconcile",
+                      dry_run: bool = False, include_work: bool = False, confirm: bool = False,
+                      now_dt: dt.datetime | None = None) -> dict:
+        """Archive idle `new` items older than `days`. Never archives `work` without include_work+confirm."""
+        if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+            raise IntakeError("--days must be a positive integer", "usage")
+        if bucket not in (*BUCKETS, "all"):
+            raise IntakeError(f"unknown bucket {bucket!r}; expected: {', '.join(BUCKETS)}, all", "usage")
+        touches_work = bucket in ("work", "all") or include_work
+        if touches_work and not (include_work and confirm):
+            raise IntakeError(
+                "archiving work items requires both --include-work and --confirm",
+                "confirm_required",
+            )
+        cur = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+        cutoff = cur - dt.timedelta(days=days)
+        candidates: list[dict] = []
+        for item in self.all():
+            if item["status"] != "new":
+                continue
+            ib = item.get("bucket") or DEFAULT_BUCKET
+            if bucket != "all" and ib != bucket:
+                continue
+            if ib == "work" and not (include_work and confirm):
+                continue
+            last_dt = _last_activity_dt(item)
+            if last_dt is not None and last_dt <= cutoff:
+                candidates.append(item)
+
+        archived: list[dict] = []
+        for item in sorted(candidates, key=sort_key):
+            reason = f"idle {item.get('bucket') or DEFAULT_BUCKET} item for >{days}d"
+            if dry_run:
+                archived.append({
+                    **ident(item),
+                    "bucket": item.get("bucket"),
+                    "title": item.get("title"),
+                    "ref": item.get("ref"),
+                    "updated_at": item.get("updated_at"),
+                })
+            else:
+                archived.append(self.archive(item["_id"], by=by, reason=reason, now_dt=now_dt))
+        return {
+            "dry_run": dry_run,
+            "bucket": bucket,
+            "days": days,
+            "count": len(archived),
+            "archived": archived,
+        }
+
+    def add_callback(self, ref: str, callback_spec, *, by: str = "agent") -> dict:
+        """Attach or replace a declarative callback on an intake item."""
+        parsed = parse_json_arg(callback_spec, "--callback")
+        try:
+            cb = callbacks_mod.validate_callback(parsed)
+        except callbacks_mod.CallbackError as exc:
+            raise IntakeError(str(exc), "usage") from exc
+
+        def fn(item):
+            cbs = item.setdefault("callbacks", [])
+            replaced = False
+            for idx, existing in enumerate(cbs):
+                if existing.get("id") == cb["id"]:
+                    cbs[idx] = cb
+                    replaced = True
+                    break
+            if not replaced:
+                cbs.append(cb)
+            ts = now()
+            item["updated_at"] = ts
+            item["history"].append({
+                "at": ts, "by": by, "event": "callback_added", "callback_id": cb["id"],
+            })
+            return {**ident(item), "callback": cb, "replaced": replaced, "callback_count": len(cbs)}
+
+        return self.mutate(ref, fn)
 
     def apply_all(self) -> list[dict]:
         if not self.rules:

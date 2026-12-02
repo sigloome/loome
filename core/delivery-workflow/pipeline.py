@@ -61,9 +61,14 @@ NO_SESSION_ENVS = ("bot", "cloud")
 PROVIDERS = ("default", "external")
 DEFAULT_PRESET = "minimal@1"
 DEFAULT_THRESHOLDS = {"group_count": 3, "group_sessions": 2, "window_days": 14}
+DEFAULT_HYGIENE = {"stale_telemetry_days": 30, "stale_work_days": 60, "needs_info_grace_days": 14}
 DEFAULT_DESTINATION = "origin"
 
-PROJECT_KEYS = {"preset", "stages", "checks", "thresholds", "person_approval"}
+PROJECT_KEYS = {"preset", "stages", "checks", "thresholds", "thresholds_by_kind", "hygiene", "person_approval"}
+SIGNAL_KINDS = (
+    "tool_error", "permission", "nudge", "correction", "bot_failure",
+    "test_failure", "flake", "review_finding", "decision_conflict",
+)
 PERSON_KEYS = {"stages", "sessions"}
 STAGE_KEYS_BASE = {"mode", "provider", "since"}
 STAGE_KEYS_REPORT = STAGE_KEYS_BASE | {"destination"}
@@ -407,6 +412,61 @@ def resolve(
                         thresholds[k] = v
                         threshold_sources[k] = "project"
 
+    # Per-kind threshold overrides (optional).
+    thresholds_by_kind: dict[str, dict[str, int]] = {}
+    proj_tbk = proj.get("thresholds_by_kind")
+    if proj_tbk is not None:
+        if not isinstance(proj_tbk, dict):
+            errors.append("delivery.pipeline.thresholds_by_kind must be an object")
+        else:
+            for kind_name, cfg_map in sorted(proj_tbk.items()):
+                if kind_name not in SIGNAL_KINDS:
+                    errors.append(
+                        f"delivery.pipeline.thresholds_by_kind: unknown signal kind {kind_name!r} "
+                        f"(valid: {', '.join(SIGNAL_KINDS)})"
+                    )
+                    continue
+                if not isinstance(cfg_map, dict):
+                    errors.append(f"delivery.pipeline.thresholds_by_kind.{kind_name} must be an object")
+                    continue
+                extra = sorted(set(cfg_map) - set(DEFAULT_THRESHOLDS))
+                if extra:
+                    errors.append(
+                        f"delivery.pipeline.thresholds_by_kind.{kind_name}: unknown key(s) {', '.join(extra)}"
+                    )
+                resolved_k: dict[str, int] = {}
+                for k in DEFAULT_THRESHOLDS:
+                    if k in cfg_map:
+                        v = cfg_map[k]
+                        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                            errors.append(
+                                f"delivery.pipeline.thresholds_by_kind.{kind_name}.{k} must be a positive integer"
+                            )
+                        else:
+                            resolved_k[k] = v
+                if resolved_k:
+                    thresholds_by_kind[kind_name] = resolved_k
+
+    # Hygiene settings (idle telemetry archive / stale work surfacing).
+    hygiene = dict(DEFAULT_HYGIENE)
+    hygiene_sources = {k: "default" for k in DEFAULT_HYGIENE}
+    proj_hygiene = proj.get("hygiene")
+    if proj_hygiene is not None:
+        if not isinstance(proj_hygiene, dict):
+            errors.append("delivery.pipeline.hygiene must be an object")
+        else:
+            extra = sorted(set(proj_hygiene) - set(DEFAULT_HYGIENE))
+            if extra:
+                errors.append(f"delivery.pipeline.hygiene: unknown key(s) {', '.join(extra)}")
+            for k in DEFAULT_HYGIENE:
+                if k in proj_hygiene:
+                    v = proj_hygiene[k]
+                    if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                        errors.append(f"delivery.pipeline.hygiene.{k} must be a positive integer")
+                    else:
+                        hygiene[k] = v
+                        hygiene_sources[k] = "project"
+
     # person_approval (§4.3, Q3).
     person_approval = bool(preset_data.get("person_approval", True))
     pa_source = f"preset:{preset_id}" if "person_approval" in preset_data else "default"
@@ -478,6 +538,8 @@ def resolve(
         "stages": stages,
         "checks": checks_out,
         "thresholds": {**thresholds, "sources": threshold_sources},
+        "thresholds_by_kind": thresholds_by_kind,
+        "hygiene": {**hygiene, "sources": hygiene_sources},
         "person_approval": {"value": person_approval, "source": pa_source},
         "sessions": {
             "value": sessions_val,

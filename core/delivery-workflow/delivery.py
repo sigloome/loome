@@ -16,15 +16,20 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+LOOME_ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
+if str(LOOME_ROOT) not in sys.path:
+    sys.path.append(str(LOOME_ROOT))
 sys.path.append(str(HERE.parent / "store"))
 
+import callbacks as callbacks_mod  # noqa: E402
 import checks as checks_mod  # noqa: E402
 import config as cfg  # noqa: E402
 import data as data_mod  # noqa: E402
 import decision_check  # noqa: E402
 import feedback as feedback_mod  # noqa: E402
 import gates  # noqa: E402
+import inputs as inputs_mod  # noqa: E402
 import intake  # noqa: E402
 import leases  # noqa: E402
 import personal_main  # noqa: E402
@@ -33,6 +38,8 @@ import ports  # noqa: E402
 import pure  # noqa: E402
 import signals as signals_mod  # noqa: E402
 import testing  # noqa: E402
+from core.handoff import drafts as handoff_drafts  # noqa: E402
+from core.handoff import routing as handoff_routing  # noqa: E402
 from model import lead  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
@@ -78,10 +85,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--depends-on", action="append", metavar="REF",
                    help="intake, iteration or task that must finish before this is ready (repeatable)")
     s.add_argument("--subject-version", help="subject commit or loome fingerprint (used for regression detection)")
+    s.add_argument("--bucket", choices=intake.BUCKETS, help="queue bucket (default: telemetry for telemetry source, else work)")
+    s.add_argument("--channel-origin", help="JSON (or @file) structured channel origin envelope (kept private on intake)")
+    s.add_argument("--callback", action="append", help="JSON (or @file) declarative post-lifecycle callback (repeatable)")
+    s.add_argument("--input-id", help="Tier-1 input ledger id that originated this intake")
     s.add_argument("--by", default="agent", help="who recorded it")
 
     s = isub.add_parser("list", help="open items sorted by priority, due, received")
     s.add_argument("--status", action="append", choices=intake.STATES)
+    s.add_argument("--bucket", choices=(*intake.BUCKETS, "all"),
+                   help="queue bucket (default: work unless --view or --source telemetry)")
+    s.add_argument("--view", choices=intake.VIEWS,
+                   help="curated view: triage, ready, waiting, snoozed, telemetry, archived")
+    s.add_argument("--source", action="append", help="only items from this source (repeatable)")
     s.add_argument("--assignee", action="append", help="only items assigned to this username (repeatable)")
     s.add_argument("--repo", action="append", help="only items touching this repo (repeatable)")
     s.add_argument("--ready", action="store_true",
@@ -157,7 +173,145 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("rel", choices=intake.LINK_RELS)
     s.add_argument("target", help="target record reference")
 
+    s = isub.add_parser("attach-report", help="attach an N:1 user report to an open or linked intake item")
+    s.add_argument("id")
+    s.add_argument("--source", required=True, help=f"one of: {', '.join(intake.sources())}")
+    s.add_argument("--ref", required=True, help="stable report id within the source")
+    s.add_argument("--input-id", help="optional Tier-1 input ledger id")
+    s.add_argument("--requester")
+    s.add_argument("--display-name")
+    s.add_argument("--channel-origin", help="JSON (or @file) structured channel origin envelope")
+    s.add_argument("--received-at", help="ISO time the report was made")
+    s.add_argument("--note")
+    s.add_argument("--by", default="agent")
+
+    s = isub.add_parser("archive", help="archive an open intake item (reversible on recurrence)")
+    s.add_argument("id")
+    s.add_argument("--by", required=True)
+    s.add_argument("--reason", required=True)
+
+    s = isub.add_parser("archive-stale", help="archive idle new items (telemetry by default; work requires --include-work --confirm)")
+    s.add_argument("--bucket", choices=(*intake.BUCKETS, "all"), default="telemetry")
+    s.add_argument("--days", type=int, default=30)
+    s.add_argument("--by", default="reconcile")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--include-work", action="store_true")
+    s.add_argument("--confirm", action="store_true")
+
+    s = isub.add_parser("callback-add", help="attach or replace a declarative callback on an intake item")
+    s.add_argument("id")
+    s.add_argument("--callback", required=True, help="JSON (or @file) callback specification")
+    s.add_argument("--by", default="agent")
+
     isub.add_parser("apply-rules", help="re-run rules over items still in new")
+
+    inpp = sub.add_parser("inputs", help="Tier-1 private input ledger: add, q, promote, prune")
+    inpsub = inpp.add_subparsers(dest="inpcmd", required=True)
+    s = inpsub.add_parser("add", help="record an inbound user input to <state-root>/inputs/<yyyy-mm>.jsonl")
+    s.add_argument("--adapter", default="manual", help="channel adapter name (e.g. manual, bot, im)")
+    s.add_argument("--source", default="manual", help="intake source category")
+    s.add_argument("--ref", default="", help="stable source reference")
+    s.add_argument("--summary", required=True, help="short redacted summary of user input")
+    s.add_argument("--actor", help="actor username or slug")
+    s.add_argument("--display-name", help="actor display name")
+    s.add_argument("--channel-origin", help="JSON (or @file) structured channel origin envelope")
+    s.add_argument("--repo", action="append", help="logical repo (repeatable)")
+    s.add_argument("--received-at", help="ISO timestamp")
+    s.add_argument("--disposition", default="pending")
+    s.add_argument("--input-id", help="explicit inp-... id")
+    s.add_argument("--retention-days", type=int, default=inputs_mod.RETENTION_DAYS)
+
+    s = inpsub.add_parser("q", help="query Tier-1 private input ledger")
+    s.add_argument("--adapter")
+    s.add_argument("--actor")
+    s.add_argument("--conversation-id")
+    s.add_argument("--disposition")
+    s.add_argument("--text")
+    s.add_argument("--since-days", type=int)
+    s.add_argument("--limit", type=int, default=50)
+
+    s = inpsub.add_parser("promote", help="promote a Tier-1 input into a new intake or attach to an existing intake")
+    s.add_argument("input_id")
+    s.add_argument("--to", dest="target_intake", help="existing intake ref to attach as N:1 report")
+    s.add_argument("--title", help="title for new intake (default: input summary)")
+    s.add_argument("--kind", choices=intake.KINDS)
+    s.add_argument("--repo", action="append")
+    s.add_argument("--by", default="agent")
+
+    s = inpsub.add_parser("prune", help="delete Tier-1 inputs older than N days (default 90)")
+    s.add_argument("--days", type=int, default=inputs_mod.RETENTION_DAYS)
+
+    hp = sub.add_parser("handoff", help="human-gated outbound handoff drafts (G1-G4)")
+    hsub = hp.add_subparsers(dest="hcmd", required=True)
+    s = hsub.add_parser("draft", help="create a pending outbound handoff draft")
+    s.add_argument("--adapter", required=True)
+    s.add_argument("--target-kind", required=True, choices=handoff_drafts.TARGET_KINDS)
+    s.add_argument("--target", required=True)
+    s.add_argument("--body", required=True)
+    s.add_argument("--title", default="")
+    s.add_argument("--trust-zone", choices=handoff_routing.TRUST_ZONES, default="internal_im")
+    s.add_argument("--mention", action="append")
+    s.add_argument("--intake-id")
+    s.add_argument("--callback-id")
+    s.add_argument("--event-name")
+    s.add_argument("--hitl-type", choices=handoff_routing.HITL_TYPES)
+    s.add_argument("--channel-origin", help="JSON (or @file) structured channel origin envelope")
+    s.add_argument("--idempotency-key")
+    s.add_argument("--by", default="agent")
+
+    s = hsub.add_parser("list", help="list handoff drafts")
+    s.add_argument("--status", choices=handoff_drafts.DRAFT_STATUSES)
+    s.add_argument("--intake-id")
+
+    s = hsub.add_parser("show", help="show a handoff draft")
+    s.add_argument("draft_id")
+
+    s = hsub.add_parser("edit", help="edit a pending handoff draft (updates payload_sha256)")
+    s.add_argument("draft_id")
+    s.add_argument("--body")
+    s.add_argument("--title")
+    s.add_argument("--mention", action="append")
+    s.add_argument("--by", default="user")
+
+    s = hsub.add_parser("reject", help="reject a handoff draft and enter suppression cooldown")
+    s.add_argument("draft_id")
+    s.add_argument("--reason", required=True)
+    s.add_argument("--cooldown-days", type=int, default=handoff_drafts.DEFAULT_REJECTION_COOLDOWN_DAYS)
+    s.add_argument("--by", default="user")
+
+    s = hsub.add_parser("defer", help="defer a handoff draft until a later time")
+    s.add_argument("draft_id")
+    s.add_argument("--revisit-at", required=True)
+    s.add_argument("--reason")
+    s.add_argument("--by", default="user")
+
+    s = hsub.add_parser("send", help="send a reviewed handoff draft (requires --confirm and exact --sha256)")
+    s.add_argument("draft_id")
+    s.add_argument("--confirm", action="store_true")
+    s.add_argument("--sha256")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--by", default="user")
+
+    hitlp = sub.add_parser("hitl", help="HITL escalation routing (who to contact and where)")
+    hitlsub = hitlp.add_subparsers(dest="hitlcmd", required=True)
+    s = hitlsub.add_parser("route", help="resolve HITL route for a given escalation type")
+    s.add_argument("--type", dest="hitl_type", required=True, choices=handoff_routing.HITL_TYPES)
+    s.add_argument("--intake", help="optional intake ref to pull channel_origin, repos and priority")
+    s.add_argument("--repo")
+    s.add_argument("--priority", choices=intake.PRIORITIES)
+    s.add_argument("--interactive", action="store_true", help="whether an interactive session is active")
+
+    cbp = sub.add_parser("callbacks", help="declarative callback outbox and manual emission")
+    cbsub = cbp.add_subparsers(dest="cbcmd", required=True)
+    s = cbsub.add_parser("list", help="list callback outbox records")
+    s.add_argument("--intake-id")
+    s.add_argument("--status")
+    s.add_argument("--event", choices=callbacks_mod.EVENTS)
+    s = cbsub.add_parser("emit", help="emit a lifecycle callback event manually")
+    s.add_argument("--event", required=True, choices=callbacks_mod.EVENTS)
+    s.add_argument("--intake", help="intake ref")
+    s.add_argument("--iteration", help="iteration ref")
+    s.add_argument("--context", help="JSON (or @file) event context")
 
     gp = sub.add_parser("gate", help="stage gates (docs/stages.md)")
     gsub = gp.add_subparsers(dest="gcmd", required=True)
@@ -499,9 +653,16 @@ def advance(conf, db, a):
                "phase_history": list(d.get("phase_history", [])) + [entry]}
     out = db.update(store["id"], changes, expect_rev=store["rev"])
     rec = out["record"]
-    return {**data_mod.numbers(rec), "id": rec["id"], "alias": rec["alias"], "phase": a.phase,
-            "status": status,
-            "verifying_stage": stage, "check": message}
+    res = {**data_mod.numbers(rec), "id": rec["id"], "alias": rec["alias"], "phase": a.phase,
+           "status": status, "verifying_stage": stage, "check": message}
+    ev_name = f"iteration.{a.phase}"
+    sr = cfg.state_root()
+    if sr is not None and ev_name in callbacks_mod.EVENTS:
+        full_rec = db.get(rec["id"])
+        cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, iteration_rec=full_rec)
+        if cb_res.get("fired"):
+            res["callbacks"] = cb_res["fired"]
+    return res
 
 
 def checkout(a) -> Path:
@@ -696,27 +857,273 @@ def run(a):
             conf, sr, a.fingerprint,
             confirm=a.confirm, draft_path=a.draft, draft_sha256=a.draft_sha256, dry_run=a.dry_run,
         ), warnings
+    if a.cmd == "inputs":
+        sr = cfg.state_root()
+        if sr is None:
+            raise inputs_mod.InputLedgerError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+        if a.inpcmd == "add":
+            origin = intake.parse_json_arg(a.channel_origin, "--channel-origin") if a.channel_origin else None
+            entry = {
+                "adapter": a.adapter,
+                "source": a.source,
+                "ref": a.ref,
+                "summary": a.summary,
+                "actor_slug": a.actor,
+                "display_name": a.display_name,
+                "channel_origin": origin,
+                "repos": a.repo or [],
+                "at": a.received_at,
+                "disposition": a.disposition,
+                "input_id": a.input_id,
+                "project": conf.project,
+            }
+            return inputs_mod.append_input(sr, entry, retention_days=a.retention_days), warnings
+        if a.inpcmd == "q":
+            return inputs_mod.query_inputs(
+                sr,
+                adapter=a.adapter,
+                actor=a.actor,
+                conversation_id=a.conversation_id,
+                disposition=a.disposition,
+                text=a.text,
+                since_days=a.since_days,
+                limit=a.limit,
+            ), warnings
+        if a.inpcmd == "prune":
+            return inputs_mod.prune_inputs(sr, retention_days=a.days), warnings
+        # promote
+        inp = inputs_mod.get_input(sr, a.input_id)
+        rules_path = conf.rules_path
+        rules = intake.load_rules(rules_path) if rules_path else None
+        q = intake.Intake(db, conf.project, rules)
+        origin = inp.get("channel_origin")
+        if a.target_intake:
+            rep = q.attach_report(
+                a.target_intake,
+                source=inp.get("source") if inp.get("source") in intake.sources() else "other",
+                report_ref=inp.get("ref") or inp["input_id"],
+                input_id=inp["input_id"],
+                requester=(origin or {}).get("actor_slug"),
+                display_name=(origin or {}).get("display_name"),
+                channel_origin=origin,
+                received_at=inp.get("at"),
+                note=inp.get("summary"),
+                by=a.by,
+            )
+            disp = inputs_mod.mark_disposition(
+                sr, inp["input_id"], f"attached_to:{rep['alias']}", intake_ref=rep["alias"],
+            )
+            return {"action": "attached", "input": disp, "intake": rep}, warnings
+        from types import SimpleNamespace
+        src = inp.get("source") if inp.get("source") in intake.sources() else "manual"
+        add_args = SimpleNamespace(
+            source=src,
+            ref=inp.get("ref") or inp["input_id"],
+            title=(a.title or inp.get("summary") or inp["input_id"])[:120],
+            summary=inp.get("summary") or "",
+            requester=(origin or {}).get("actor_slug"),
+            assignee=None,
+            kind=a.kind,
+            repo=a.repo or inp.get("repos") or [],
+            priority=None,
+            link=[],
+            received_at=inp.get("at"),
+            due=None,
+            trigger=None,
+            derived_from=[],
+            depends_on=[],
+            subject_version=None,
+            bucket="work",
+            channel_origin=origin,
+            callback=[],
+            input_id=inp["input_id"],
+            by=a.by,
+        )
+        created = q.add(add_args)
+        if not created.get("duplicate_ref"):
+            item_p, _ = q.load(created["id"])
+            cb_res = callbacks_mod.emit_event(conf, db, sr, "intake.created", intake_item=item_p)
+            if cb_res.get("fired"):
+                created["callbacks"] = cb_res["fired"]
+        disp = inputs_mod.mark_disposition(
+            sr, inp["input_id"], f"promoted_to:{created['alias']}", intake_ref=created["alias"],
+        )
+        return {"action": "promoted", "input": disp, "intake": created}, warnings
+    if a.cmd == "handoff":
+        sr = cfg.state_root()
+        if sr is None:
+            raise handoff_drafts.HandoffError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+        handoff_cfg = conf.delivery.get("handoff") if isinstance(conf.delivery.get("handoff"), dict) else {}
+        if a.hcmd == "draft":
+            raw_origin = intake.parse_json_arg(a.channel_origin, "--channel-origin") if a.channel_origin else None
+            validated_origin = inputs_mod.validate_channel_origin(raw_origin) if raw_origin is not None else None
+            # Never trust an unverified CLI --channel-origin to satisfy allow_origin_targets:
+            # only origins recorded on the referenced intake item may satisfy G2 origin matching.
+            trusted_origin = None
+            draft_repos: list[str] = []
+            if a.intake_id:
+                q_h = intake.Intake(db, conf.project, None)
+                ref_item, _ = q_h.load(a.intake_id)
+                draft_repos = list(ref_item.get("repos") or [])
+                stored_origins = [o for o in [ref_item.get("channel_origin")] if isinstance(o, dict)] + [
+                    r["channel_origin"] for r in (ref_item.get("reports") or [])
+                    if isinstance(r, dict) and isinstance(r.get("channel_origin"), dict)
+                ]
+                if validated_origin is not None:
+                    if any(
+                        so.get("adapter") == validated_origin.get("adapter")
+                        and so.get("conversation_type") == validated_origin.get("conversation_type")
+                        and (
+                            so.get("conversation_id") == validated_origin.get("conversation_id")
+                            or (validated_origin.get("actor_id") and so.get("actor_id") == validated_origin.get("actor_id"))
+                        )
+                        for so in stored_origins
+                    ):
+                        trusted_origin = validated_origin
+                elif stored_origins:
+                    trusted_origin = stored_origins[0]
+            return handoff_drafts.create_draft(
+                sr,
+                adapter=a.adapter,
+                target_kind=a.target_kind,
+                target=a.target,
+                body=a.body,
+                title=a.title,
+                trust_zone=a.trust_zone,
+                mention=a.mention,
+                intake_id=a.intake_id,
+                callback_id=a.callback_id,
+                event_name=a.event_name,
+                hitl_type=a.hitl_type,
+                channel_origin=trusted_origin,
+                idempotency_key=a.idempotency_key,
+                handoff_cfg=handoff_cfg,
+                repos=draft_repos,
+                by=a.by,
+            ), warnings
+        if a.hcmd == "list":
+            return handoff_drafts.list_drafts(sr, status=a.status, intake_id=a.intake_id), warnings
+        if a.hcmd == "show":
+            return handoff_drafts.get_draft(sr, a.draft_id), warnings
+        if a.hcmd == "edit":
+            return handoff_drafts.edit_draft(
+                sr, a.draft_id, body=a.body, title=a.title, mention=a.mention,
+                handoff_cfg=handoff_cfg, by=a.by,
+            ), warnings
+        if a.hcmd == "reject":
+            return handoff_drafts.reject_draft(
+                sr, a.draft_id, reason=a.reason, cooldown_days=a.cooldown_days, by=a.by,
+            ), warnings
+        if a.hcmd == "defer":
+            return handoff_drafts.defer_draft(
+                sr, a.draft_id, revisit_at=a.revisit_at, reason=a.reason, by=a.by,
+            ), warnings
+        return handoff_drafts.send_draft(
+            sr, a.draft_id, confirm=a.confirm, sha256=a.sha256, dry_run=a.dry_run,
+            loome_root=LOOME_ROOT, handoff_cfg=handoff_cfg, by=a.by,
+        ), warnings
+    if a.cmd == "hitl":
+        sr = cfg.state_root()
+        intake_item = None
+        if a.intake:
+            q = intake.Intake(db, conf.project, None)
+            intake_item, _ = q.load(a.intake)
+        return handoff_routing.resolve_hitl_route(
+            conf.delivery,
+            a.hitl_type,
+            intake=intake_item,
+            repo=a.repo,
+            priority=a.priority,
+            interactive_active=a.interactive,
+            state_root=sr,
+        ), warnings
+    if a.cmd == "callbacks":
+        sr = cfg.state_root()
+        if sr is None:
+            raise callbacks_mod.CallbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+        if a.cbcmd == "list":
+            return callbacks_mod.list_outbox(sr, intake_id=a.intake_id, status=a.status, event_name=a.event), warnings
+        intake_item = None
+        iteration_rec = None
+        if a.intake:
+            q = intake.Intake(db, conf.project, None)
+            intake_item, _ = q.load(a.intake)
+        if a.iteration:
+            iteration_rec = db.get(a.iteration)
+        ctx = intake.parse_json_arg(a.context, "--context") if a.context else None
+        return callbacks_mod.emit_event(
+            conf, db, sr, a.event, intake_item=intake_item, iteration_rec=iteration_rec, context=ctx,
+        ), warnings
     rules_path = Path(a.rules) if a.rules else conf.rules_path
     rules = intake.load_rules(rules_path) if rules_path else None
     q = intake.Intake(db, conf.project, rules)
+    sr = cfg.state_root()
     if a.icmd == "add":
-        return q.add(a), warnings
+        res = q.add(a)
+        if sr is not None and not res.get("duplicate_ref"):
+            item, _ = q.load(res["id"])
+            fired: list[dict] = []
+            fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.created", intake_item=item).get("fired") or [])
+            if res.get("status") == "accepted":
+                fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.accepted", intake_item=item).get("fired") or [])
+            if fired:
+                res["callbacks"] = fired
+        return res, warnings
     if a.icmd == "list":
-        return q.list(a.status, a.assignee, ready=a.ready, auto_start=a.auto_start, repos=a.repo), warnings
+        return q.list(
+            a.status, a.assignee, ready=a.ready, auto_start=a.auto_start, repos=a.repo,
+            bucket=a.bucket, view=a.view, sources_filter=a.source,
+        ), warnings
     if a.icmd == "next":
         return q.next(assignees=a.assignee, repos=a.repo), warnings
     if a.icmd == "show":
         return q.show(a.id), warnings
     if a.icmd == "decide":
-        return q.decide(a), warnings
+        res = q.decide(a)
+        ev_name = f"intake.{res['status']}"
+        if sr is not None and ev_name in callbacks_mod.EVENTS:
+            item, _ = q.load(res["id"])
+            cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, intake_item=item)
+            if cb_res.get("fired"):
+                res["callbacks"] = cb_res["fired"]
+        return res, warnings
     if a.icmd == "edit":
         return q.edit(a), warnings
     if a.icmd == "repro":
         return q.repro(a), warnings
     if a.icmd == "start":
-        return q.start(a, conf.workdir, conf.root), warnings
+        res = q.start(a, conf.workdir, conf.root)
+        if sr is not None:
+            item, _ = q.load(res["id"])
+            it_rec = db.get(res["iteration"]["id"]) if (res.get("iteration") or {}).get("id") else None
+            cb_res = callbacks_mod.emit_event(conf, db, sr, "intake.linked", intake_item=item, iteration_rec=it_rec)
+            if cb_res.get("fired"):
+                res["callbacks"] = cb_res["fired"]
+        return res, warnings
     if a.icmd == "complete":
-        return q.complete(a), warnings
+        res = q.complete(a)
+        if sr is not None:
+            item, _ = q.load(res["id"])
+            cb_res = callbacks_mod.emit_event(conf, db, sr, "intake.done", intake_item=item)
+            if cb_res.get("fired"):
+                res["callbacks"] = cb_res["fired"]
+        return res, warnings
+    if a.icmd == "attach-report":
+        return q.attach_report(
+            a.id, source=a.source, report_ref=a.ref, input_id=a.input_id,
+            requester=a.requester, display_name=a.display_name,
+            channel_origin=a.channel_origin, received_at=a.received_at,
+            note=a.note, by=a.by,
+        ), warnings
+    if a.icmd == "archive":
+        return q.archive(a.id, by=a.by, reason=a.reason), warnings
+    if a.icmd == "archive-stale":
+        return q.archive_stale(
+            bucket=a.bucket, days=a.days, by=a.by, dry_run=a.dry_run,
+            include_work=a.include_work, confirm=a.confirm,
+        ), warnings
+    if a.icmd == "callback-add":
+        return q.add_callback(a.id, a.callback, by=a.by), warnings
     if a.icmd == "link":
         return q.link(a, remove=False), warnings
     if a.icmd == "unlink":
@@ -786,11 +1193,12 @@ def main(argv=None) -> int:
     except (testing.TestsError, checks_mod.ChecksError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
-    except (ports.PortsError, leases.LeaseError) as exc:
+    except (ports.PortsError, leases.LeaseError, handoff_drafts.HandoffError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,
-            signals_mod.SignalError, feedback_mod.FeedbackError) as exc:
+            signals_mod.SignalError, feedback_mod.FeedbackError, inputs_mod.InputLedgerError,
+            callbacks_mod.CallbackError, handoff_routing.RoutingError) as exc:
         code = getattr(exc, "code", "invalid")
         emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc)}})
         return EXIT_USAGE if code == "usage" else EXIT_ERROR

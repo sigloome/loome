@@ -16,6 +16,7 @@ Put here:
 - `runner/`: headless agent runner port (`RunnerRequest`, `RunnerResult`, `HeadlessRunner`). See [runner/README.md](runner/README.md).
 - `connectors/`: outside-sandbox connector proxy port (project `connectors.json`, secret resolution, read-only tool filtering). See [connectors/README.md](connectors/README.md).
 - `workflow/`: channel-driven request workflow (`receive` -> `authorize` -> `route` -> `prepare` -> `run` -> `polish` -> `sanitize` -> `send` -> `record`) and local SQLite `RunStore`. See [workflow/README.md](workflow/README.md).
+- `handoff/`: channel-agnostic outbound handoff drafts, G1–G4 safety gates (trust-zone redaction, allowlist, SHA-256 + `--confirm`, idempotent receipts), and typed HITL routing (`clarification`, `triage_decision`, `code_review`, `permission_admin`, `outbound_confirm`, `acceptance_release`). See [handoff/README.md](handoff/README.md).
 
 Not here:
 - Any specific tool name or tool-specific logic (goes in `adapters/<tool>/`, including skills that only work on one host: `adapters/<tool>/skills/`).

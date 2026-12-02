@@ -40,12 +40,18 @@ class CoreNeutralityTests(unittest.TestCase):
     FORBIDDEN = ("claude", "codex", "dingtalk", "tapd", "figma", "gitlab")
 
     def test_core_ports_name_no_tools(self):
-        for subdir in ("core/channel", "core/runner", "core/connectors", "core/workflow"):
+        for subdir in ("core/channel", "core/runner", "core/connectors", "core/workflow", "core/handoff"):
             for path in sorted((REPO / subdir).rglob("*.py")):
                 text = path.read_text(encoding="utf-8").lower()
                 for tool in self.FORBIDDEN:
                     with self.subTest(file=path.relative_to(REPO).as_posix(), tool=tool):
                         self.assertNotIn(tool, text)
+        for rel in ("core/delivery-workflow/inputs.py", "core/delivery-workflow/callbacks.py",
+                    "core/handoff/README.md", "core/delivery-workflow/docs/intake.md"):
+            text = (REPO / rel).read_text(encoding="utf-8").lower()
+            for tool in (*self.FORBIDDEN, "dws", "glab"):
+                with self.subTest(file=rel, tool=tool):
+                    self.assertNotIn(tool, text)
 
     def test_bot_profile_has_skills_outbound_and_sessions_defaults(self):
         prof = json.loads((REPO / "core/environments/bot.json").read_text(encoding="utf-8"))

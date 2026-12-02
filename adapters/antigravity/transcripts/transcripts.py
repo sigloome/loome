@@ -260,9 +260,12 @@ def describe(path: Path) -> dict:
         if isinstance(model, str) and model.strip():
             models.add(model.strip())
         if meta["cwd"] is None and isinstance(rec.get("content"), str):
-            m = _WORKSPACE_RE.search(rec["content"])
-            if m:
-                meta["cwd"] = m.group(1).strip()
+            for m in _WORKSPACE_RE.finditer(rec["content"]):
+                cand = m.group(1).strip()
+                if (cand.startswith(("/", "~/"))
+                        and not any(ch in cand for ch in ("<", ">", '"', "'", "\n", "\r", "\\"))):
+                    meta["cwd"] = cand
+                    break
     meta["models"] = sorted(models)
     return meta
 

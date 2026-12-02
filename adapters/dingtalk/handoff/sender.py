@@ -1,0 +1,200 @@
+"""DingTalk outbound handoff sender adapter using the `dws` CLI.
+
+Always passes body text through `DingTalkChannel.prepare_outbound` (mandatory
+sanitize step) and never records success when `dws` times out, exits non-zero,
+or reports a JSON error payload.
+
+Python standard library only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+HERE = Path(__file__).resolve().parent
+LOOME_ROOT = HERE.parents[2]
+WORKFLOW_DIR = LOOME_ROOT / "core" / "delivery-workflow"
+if str(LOOME_ROOT) not in sys.path:
+    sys.path.insert(0, str(LOOME_ROOT))
+if str(WORKFLOW_DIR) not in sys.path:
+    sys.path.append(str(WORKFLOW_DIR))
+
+import signals as signals_mod  # noqa: E402
+from adapters.dingtalk.channel.outbound import DingTalkChannel  # noqa: E402
+from core.handoff.drafts import HandoffError  # noqa: E402
+
+DEFAULT_TIMEOUT = 120
+MAX_BODY_LEN = 4000
+
+
+def _redact_preserve_layout(text: str) -> str:
+    """Redact secrets/tokens/PII/home paths without 200-char clamp or collapsing newlines/indentation."""
+    s = str(text)
+    homes = {str(Path.home()), str(Path.home().resolve())}
+    for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
+        s = signals_mod.re.sub(signals_mod.re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
+    s = signals_mod._HOME_UNIX_RE.sub("~", s)
+    s = signals_mod._PEM_RE.sub("<private-key>", s)
+    s = signals_mod._AUTH_HEADER_RE.sub(r"\1<redacted>", s)
+    s = signals_mod._SECRET_RE.sub(r"\1<redacted>", s)
+    s = signals_mod._KNOWN_TOKEN_RE.sub("<token>", s)
+    s = signals_mod._EMAIL_RE.sub("<email>", s)
+    s = signals_mod._PHONE_RE.sub("<phone>", s)
+    s = signals_mod._LONG_SECRET_RE.sub(
+        lambda m: m.group(0) if signals_mod._HEX_SHA_RE.match(m.group(0)) else "<id>",
+        s,
+    )
+    return s[:MAX_BODY_LEN]
+
+
+def _sanitize_body(text: str) -> tuple[str, list[str]]:
+    hit = signals_mod.find_sensitive_data(text)
+    findings = [hit] if hit else []
+    cleaned = _redact_preserve_layout(text)
+    return cleaned, findings
+
+
+def _format_mentions(body: str, mentions: list[Any] | None) -> str:
+    if not mentions:
+        return body
+    tags: list[str] = []
+    for m in mentions:
+        if isinstance(m, dict):
+            name = m.get("display_name") or m.get("actor_slug") or m.get("username")
+        elif isinstance(m, str):
+            name = m.strip()
+        else:
+            name = None
+        if not name:
+            continue
+        tag = name if name.startswith("@") else f"@{name}"
+        if tag not in body and tag not in tags:
+            tags.append(tag)
+    if not tags:
+        return body
+    return f"{' '.join(tags)}\n{body}"
+
+
+def build_command(
+    draft: dict[str, Any],
+    content: str,
+    *,
+    dry_run: bool = False,
+    dws_bin: str = "dws",
+    send_mode: str = "cli",
+    robot_code: str | None = None,
+) -> list[str]:
+    target_kind = draft.get("target_kind")
+    target = str(draft.get("target") or "").strip()
+    if not target:
+        raise HandoffError("DingTalk handoff draft is missing target", "usage")
+    if target.startswith("-"):
+        raise HandoffError(f"refusing flag-like DingTalk target {target!r}", "usage")
+    if robot_code is not None and str(robot_code).startswith("-"):
+        raise HandoffError(f"refusing flag-like robot_code {robot_code!r}", "usage")
+
+    mode_flag = "--dry-run" if dry_run else "--yes"
+    if send_mode == "bot" and robot_code:
+        if target_kind == "group":
+            return [
+                dws_bin, "chat", "message", "send-by-bot",
+                f"--robot-code={robot_code}",
+                f"--open-conversation-id={target}",
+                f"--content={content}",
+                mode_flag,
+            ]
+        if target_kind == "dm":
+            return [
+                dws_bin, "chat", "message", "send-by-bot",
+                f"--robot-code={robot_code}",
+                f"--user-id={target}",
+                f"--content={content}",
+                mode_flag,
+            ]
+
+    if target_kind == "group":
+        return [dws_bin, "+send-to-group", f"--group={target}", f"--content={content}", mode_flag]
+    if target_kind == "dm":
+        return [dws_bin, "+dm", f"--to={target}", f"--content={content}", mode_flag]
+    raise HandoffError(f"unsupported DingTalk target_kind {target_kind!r}", "usage")
+
+
+def send(
+    draft: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    run_cmd: Callable[..., Any] = subprocess.run,
+    dws_bin: str | None = None,
+    send_mode: str | None = None,
+    robot_code: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> dict[str, Any]:
+    """Send (or dry-run) a confirmed handoff draft to DingTalk via `dws`."""
+    raw_body = str(draft.get("body") or "").strip()
+    if not raw_body:
+        raise HandoffError("DingTalk handoff draft has empty body", "usage")
+
+    formatted = _format_mentions(raw_body, draft.get("mention"))
+    channel = DingTalkChannel(sanitize_fn=_sanitize_body)
+    prepared = channel.prepare_outbound(formatted, context={"skip_polish": True})
+    content = prepared.text
+    redacted_kinds = list(prepared.redacted_kinds)
+
+    bin_name = dws_bin or os.environ.get("DWS_BIN") or "dws"
+    eff_mode = send_mode or os.environ.get("DWS_SEND_MODE") or "cli"
+    eff_robot = robot_code or os.environ.get("DWS_ROBOT_CODE") or None
+    cmd = build_command(
+        draft, content, dry_run=dry_run, dws_bin=bin_name, send_mode=eff_mode, robot_code=eff_robot,
+    )
+
+    try:
+        proc = run_cmd(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise HandoffError(f"DingTalk dws send timed out after {timeout}s", "send_timeout") from exc
+    except OSError as exc:
+        raise HandoffError(f"cannot run {bin_name}: {exc}", "send_failed") from exc
+
+    stdout = (getattr(proc, "stdout", None) or "").strip()
+    stderr = (getattr(proc, "stderr", None) or "").strip()
+    rc = getattr(proc, "returncode", 1)
+    if rc != 0:
+        detail = stderr or stdout or f"exit status {rc}"
+        raise HandoffError(f"DingTalk dws failed (exit {rc}): {detail}", "send_failed")
+
+    parsed: dict[str, Any] | None = None
+    if stdout:
+        try:
+            obj = json.loads(stdout)
+            if isinstance(obj, dict):
+                parsed = obj
+        except ValueError:
+            parsed = None
+
+    if parsed is not None:
+        if parsed.get("ok") is False or (parsed.get("errcode") not in (None, 0)):
+            msg = parsed.get("errmsg") or parsed.get("error") or stdout
+            raise HandoffError(f"DingTalk dws rejected message: {msg}", "send_failed")
+
+    external_ref = None
+    if parsed is not None:
+        external_ref = (
+            parsed.get("processQueryKey")
+            or parsed.get("messageId")
+            or parsed.get("message_id")
+            or parsed.get("id")
+        )
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "command": cmd,
+        "content": content,
+        "redacted_kinds": redacted_kinds,
+        "external_ref": external_ref,
+        "stdout": stdout,
+    }

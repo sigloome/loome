@@ -16,19 +16,23 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+HERE = Path(__file__).resolve().parent
+LOOME_ROOT = HERE.parents[1]
+if str(LOOME_ROOT) not in sys.path:
+    sys.path.insert(0, str(LOOME_ROOT))
+
 from data import DataError, numbers
+from core.handoff import drafts as handoff_drafts
 import checks as checks_mod
 import decision_check
 import findings as findings_mod
 import intake as intake_mod
 import pipeline as pipeline_mod
 import signals as signals_mod
-
-HERE = Path(__file__).resolve().parent
-LOOME_ROOT = HERE.parents[1]
 
 LAST_RECONCILE_NAME = "last-reconcile.json"
 REPORTS_INDEX_NAME = "reports.json"
@@ -357,10 +361,12 @@ def _add_intake_args(source: str, ref: str, title: str, summary: str, *,
 
 
 def _should_touch_existing_intake(prev: dict, group: dict, *, reg_on: bool) -> bool:
-    """True only when a new signal or a qualifying regression requires updating `prev`."""
+    """True only when a new signal or a qualifying regression/reopen requires updating `prev`."""
     latest_ver = _group_latest_version(group)
     last_seen = group.get("last_seen")
     if prev.get("status") not in intake_mod.OPEN_STATES:
+        if prev.get("status") == "archived" and prev.get("source") == "telemetry" and not prev.get("fixed_in"):
+            return bool(last_seen and not intake_mod.Intake._is_older_time(last_seen, prev.get("archived_at")))
         if not reg_on:
             return False
         fixed_in = prev.get("fixed_in")
@@ -567,7 +573,11 @@ def reconcile(
     if stages["grouping"]["mode"] != "off":
         evs = signals_mod.load_events(sr)
         groups_data = signals_mod.group_events(
-            evs, thresholds=pipe["thresholds"], state_root=sr, now_dt=now_dt,
+            evs,
+            thresholds=pipe["thresholds"],
+            thresholds_by_kind=pipe.get("thresholds_by_kind") or None,
+            state_root=sr,
+            now_dt=now_dt,
         )
         grouping_summary["total_groups"] = groups_data["total_groups"]
         grouping_summary["crossing"] = len(groups_data["crossing"])
@@ -586,6 +596,8 @@ def reconcile(
     intake_created: list[dict] = []
     intake_updated: list[dict] = []
     regressed_items: list[dict] = []
+    archived_telemetry: list[dict] = []
+    stale_work_candidates: list[dict] = []
 
     if (intake_q is not None
             and stages["intake"]["mode"] != "off"
@@ -620,17 +632,52 @@ def reconcile(
                 received_at=g.get("last_seen"),
                 subject_version=pass_ver,
             ))
-            if out.get("regressed"):
+            if out.get("regressed") or out.get("reopened"):
                 regressed_items.append(out)
             elif out.get("duplicate_ref"):
                 intake_updated.append(out)
             else:
                 intake_created.append(out)
+
+        # Hygiene pass: auto-archive idle telemetry `new` items; surface stale `work` items without mutating them.
+        hygiene_cfg = pipe.get("hygiene") or pipeline_mod.DEFAULT_HYGIENE
+        stale_res = intake_q.archive_stale(
+            bucket="telemetry",
+            days=int(hygiene_cfg.get("stale_telemetry_days", 30)),
+            by="reconcile",
+            now_dt=now_dt,
+        )
+        archived_telemetry = stale_res.get("archived") or []
+
         existing_intake = intake_q.all()
         existing_by_fp = {
             i.get("ref"): i for i in existing_intake
             if i.get("source") == "telemetry" and isinstance(i.get("ref"), str)
         }
+
+        cur_utc = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+        work_cutoff = cur_utc - dt.timedelta(days=int(hygiene_cfg.get("stale_work_days", 60)))
+        grace_cutoff = cur_utc - dt.timedelta(days=int(hygiene_cfg.get("needs_info_grace_days", 14)))
+        for item in existing_intake:
+            if item.get("bucket") != "work":
+                continue
+            st = item.get("status")
+            if st == "new":
+                last_dt = intake_mod._last_activity_dt(item)
+                if last_dt is not None and last_dt <= work_cutoff:
+                    stale_work_candidates.append({
+                        **item.get("_numbers", {}), "id": item["_id"], "alias": item["_alias"],
+                        "status": st, "title": item.get("title"), "reason": "idle_new",
+                        "updated_at": item.get("updated_at"),
+                    })
+            elif st == "needs_info" and item.get("revisit_at"):
+                rev_dt = intake_mod._parse_iso_dt(item.get("revisit_at"))
+                if rev_dt is not None and rev_dt <= grace_cutoff:
+                    stale_work_candidates.append({
+                        **item.get("_numbers", {}), "id": item["_id"], "alias": item["_alias"],
+                        "status": st, "title": item.get("title"), "reason": "overdue_needs_info",
+                        "revisit_at": item.get("revisit_at"),
+                    })
 
     # 4. Decisions stage: in `suggest` mode, list in-force decisions lacking `scopes` (§2).
     decisions_without_scopes: list[dict] = []
@@ -765,6 +812,9 @@ def reconcile(
         if new_telemetry:
             next_actions.append({"action": "triage_telemetry_intake", "stage": "intake",
                                  "count": len(new_telemetry), "items": new_telemetry})
+        if stale_work_candidates:
+            next_actions.append({"action": "review_stale_intake", "stage": "intake",
+                                 "count": len(stale_work_candidates), "items": stale_work_candidates})
     if stages["regression"]["mode"] == "suggest" and stages["regression"]["provider"] != "external":
         if regressed_items:
             next_actions.append({"action": "review_regressions", "stage": "regression",
@@ -787,6 +837,19 @@ def reconcile(
     pending_review_count = sum(a["count"] for a in next_actions)
     enabled_stages = {s: stages[s]["mode"] for s in pipeline_mod.STAGES if stages[s]["mode"] != "off"}
 
+    pending_drafts = [
+        {
+            "id": d["id"],
+            "adapter": d.get("adapter"),
+            "target_kind": d.get("target_kind"),
+            "target": d.get("target"),
+            "intake_id": d.get("intake_id"),
+            "event_name": d.get("event_name"),
+            "payload_sha256": d.get("payload_sha256"),
+        }
+        for d in handoff_drafts.list_drafts(sr, status="pending")
+    ]
+
     result = {
         "at": ts,
         "preset": pipe["preset"]["id"],
@@ -798,6 +861,8 @@ def reconcile(
             "created": intake_created,
             "updated": len(intake_updated),
             "regressed": regressed_items,
+            "archived": archived_telemetry,
+            "stale_work_candidates": stale_work_candidates,
         },
         "checks": {
             "mode": stages["checks"]["mode"],
@@ -809,6 +874,7 @@ def reconcile(
         },
         "stalled": stalled,
         "report_candidates": report_candidates,
+        "pending_handoffs": pending_drafts,
         "next_actions": next_actions,
         "pending_review_count": pending_review_count,
         "warnings": warnings,

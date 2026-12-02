@@ -2,6 +2,27 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-01 (intake callbacks, HITL routing, and tiered input manageability)
+
+Labels: type=product, scope=loome
+
+Extends [docs/design/sedimentation-and-handoff-layer.md](../design/sedimentation-and-handoff-layer.md) (D1–D11) and `IN-e7bed4ee` with six confirmed choices:
+
+- **Tiered full-input traceability (D-Q1):** All channel/bot/manual inputs append to a private machine-local Tier-1 ledger (`<state-root>/inputs/<yyyy-mm>.jsonl`, mode `0600`, 90d TTL, never Git-synced); actionable items promote into `intake` and duplicates attach N:1 as `reports[]` preserving every reporter's `channel_origin`.
+- **Intake buckets and telemetry hygiene (D-Q2):** `intake` gains `bucket` (`work` default | `telemetry`); `intake list` defaults to `work` (views: `triage|ready|waiting|snoozed|telemetry|archived`); `signals` applies kind-aware thresholds and clean repo extraction.
+- **Auto-archive vs human-proposed stale close (D-Q3):** `reconcile` auto-archives `telemetry` items idle > 30 days into `archived` while preserving fingerprint regression reopen; `work` items never auto-close and only surface as `stale_work_candidates` for human batch confirmation.
+- **Channel-agnostic callbacks and strict outbound gate (D-Q4):** `intake` declares `callbacks[]` and `channel_origin` (private, never copied onto shared `iteration`); `intake` and `gate advance` emit idempotent Outbox entries, run internal loome loops (`unblock_dependents`, `fixed_in`, closeout hints) automatically, and route all external/group notifications through `core/handoff/` (`HandoffDraft` G1–G4: trust-zone redaction, allowlist, SHA-256 + explicit `--confirm`, idempotent `sent.jsonl` receipt satisfying `reporter_notified`).
+- **HITL routing and identity binding (D-Q5):** `core/handoff/routing.py` resolves 6 structural `HITLType`s (`clarification`, `triage_decision`, `code_review`, `permission_admin`, `outbound_confirm`, `acceptance_release`) from project role/repo metadata + private local `identities.json` aliases, with fallback chains, quiet hours, cooldown, and strict trust-zone isolation; `bot-harness` captures structured `channel_origin` and logs authorized inputs to Tier-1.
+- **Sequencing (D-Q6):** Build core capabilities in a `loome` worktree first, then wire `bot-harness` and project configs in a workspace worktree.
+
+### 用户原话
+
+Original request (`IN-e7bed4ee`):
+> intake 处理后可能需要有一些对应的回调，比如在相关位置通知相关人，或者调用 loome 的一些 loop 能力等，以及遇到需要 hitl 的情况去什么地方找谁；另外最好用户的输入都用 intake 记录，便于追溯。但是 intake 太多又会难以管理，可以调研一下怎么设计
+
+Confirming D-Q1–D-Q6 recommended options:
+> 继续
+
 ## 2026-12-01 (chain-level test coverage, benchmark-gated rubric rollout, and workspace test config)
 
 Labels: type=process, scope=loome

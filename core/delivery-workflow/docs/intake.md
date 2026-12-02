@@ -119,8 +119,12 @@ Intake never writes outside: no platform items, no replies to the requester, no 
 
 | Command | Notes |
 | --- | --- |
-| `add --source --ref --title [--summary --requester --assignee --kind --repo … --priority --link … --received-at --due --trigger --derived-from … --depends-on … --by]` | deduplicated by source and ref; rules run; validates relationship targets before writing |
-| `list [--status …] [--assignee …] [--repo …] [--ready] [--auto-start]` | open items (`new`, `needs_info`, `accepted`, `deferred`) by default (or `accepted` with `--ready`), sorted as above; `overdue` marks a past `revisit_at`; `blocked_by` lists unresolved `depends_on` targets |
+| `add --source --ref --title [--bucket work\|telemetry --channel-origin JSON --callback JSON … --input-id ID --summary --requester --assignee --kind --repo … --priority --link … --received-at --due --trigger --derived-from … --depends-on … --by]` | deduplicated by source and ref; rules run; validates relationship targets before writing |
+| `list [--bucket work\|telemetry\|all] [--view triage\|ready\|waiting\|snoozed\|telemetry\|archived] [--source …] [--status …] [--assignee …] [--repo …] [--ready] [--auto-start]` | defaults to open items in the `work` bucket (isolating `telemetry` noise), sorted by priority/due/received; `overdue` marks a past `revisit_at`; `blocked_by` lists unresolved `depends_on` targets |
+| `attach-report <item> --source --ref [--input-id --requester --display-name --channel-origin JSON --received-at --note --by]` | idempotently attaches an N:1 user report to an open or linked intake item so multi-reporter callbacks can notify all reporters |
+| `archive <item> --by <who> --reason <why>` | moves an open item to `archived` (reversible if a newer telemetry recurrence arrives) |
+| `archive-stale [--bucket telemetry\|work\|all] [--days 30] [--dry-run] [--include-work --confirm]` | archives idle `new` telemetry items; never archives `work` items unless both `--include-work` and `--confirm` are passed |
+| `callback-add <item> --callback JSON [--by <who>]` | attaches or updates a declarative callback (`notify`, `loop`, `unblock`) on the intake item |
 | `next [--assignee …] [--repo …]` | top ready item with `auto_start: true` (or `null`), with `mode` (`immediate` / `when_idle`) and `derived_from` refs |
 | `show <item>` | the full record plus `derived_from`, `depends_on`, `relates`, incoming `derived`/`dependents`, `blocked_by`, and (for accepted items) `ready`. `<item>` is the user's number (`IN-<date>-<seq>`), the alias, or the ID |
 | `decide <item> --decision accept\|defer\|decline\|duplicate\|needs_info --by <username> […]` | accept needs `--priority` (bugs also `--repro` unless recorded; optional `--clear-trigger`); defer, decline, duplicate need `--reason`; duplicate needs `--duplicate-of`; needs_info needs `--waiting-on`; `--revisit-at` goes with defer and needs_info; `--trigger` goes with defer; `--auto-start` and `--due` may be set |

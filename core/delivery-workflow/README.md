@@ -16,6 +16,7 @@ Python standard library only.
 | --- | --- |
 | `delivery.py` | the agent CLI (below) |
 | `config.py`, `data.py`, `intake.py`, `gates.py` | config lookup, the `loome data` client, the intake queue, the stage gates |
+| `inputs.py`, `callbacks.py` | Tier-1 private input ledger (`inputs`), declarative post-lifecycle callbacks and outbox (`callbacks`) |
 | `decision_check.py` | the decision recheck behind `decisions`, for review |
 | `pipeline.py` | automatic feedback chain config parsing, presets and resolution (`pipeline status`) |
 | `personal_main.py` | personal main branch (`<prefix>/<user>/master`): status, rebuild from upstream main + unmerged branches, auto-push (`personal-main status\|sync`) |
@@ -91,7 +92,11 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | `data <command> …` | runs `loome data <command> …` with its own envelope and exit codes |
 | `tasks <iteration>` | the iteration's tasks (records whose `parent` is it) |
 | `decisions <iteration> [--path repo:path …]` | review: the decisions binding the iteration and the changed paths, with superseded, revised, undecided and conflicting ones flagged ([stages.md](docs/stages.md), DV-11) |
-| `intake add/list/next/show/decide/edit/repro/start/complete/link/unlink/apply-rules …` | the intake queue (requests, personal to-dos, follow-ups); see [docs/intake.md](docs/intake.md) |
+| `intake add/list/next/show/decide/edit/repro/start/complete/attach-report/archive/archive-stale/callback-add/link/unlink/apply-rules …` | the intake queue (requests, personal to-dos, follow-ups; `work` vs `telemetry` buckets, curated `--view`s); see [docs/intake.md](docs/intake.md) |
+| `inputs add/q/promote/prune …` | Tier-1 machine-local private input ledger (`<state-root>/inputs/<yyyy-mm>.jsonl`, 90d TTL, mode 0600) |
+| `callbacks list/emit …` | declarative post-lifecycle callbacks (`notify` -> handoff draft, internal `loop` / `unblock` hooks) |
+| `hitl route --type …` | channel-agnostic HITL routing (who to contact, where, fallback chain, quiet hours & cooldowns) |
+| `handoff draft/list/show/edit/reject/defer/send …` | human-gated outbound handoff drafts (G1 trust-zone scan, G2 allowlist, G3 `--confirm` + `--sha256`, G4 idempotent receipt) |
 | `gate check --evidence FILE [--phase P]` | check a phase's gates against an evidence file; writes nothing |
 | `gate advance <iteration> --phase P --evidence FILE --by WHO [--rework-reason R]` | check, then record the phase and work-item status on the iteration |
 | `test select\|run\|record\|status\|policy\|trigger …` | select/run/record/check work-item tests, check full-suite policy, or print scheduled full-suite trigger setup (`agent-cron` default; `launchd`/`cron`/`manual` optional, print-only; [docs/tests.md](docs/tests.md)) |
