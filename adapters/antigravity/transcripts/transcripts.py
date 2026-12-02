@@ -44,6 +44,7 @@ _CANONICAL_TOOLS = {
     "multi_replace_file_content": "MultiEdit",
     "view_file": "Read",
     "read_file": "Read",
+    "ask_question": "AskUserQuestion",
 }
 
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)

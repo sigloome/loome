@@ -28,12 +28,12 @@ Adapter for Google Antigravity (Antigravity App and the `agy` CLI). Tested again
 | --- | --- | --- |
 | `session_start` | `SessionStart` | Flat handler list under `loome.SessionStart` |
 | `pre_tool_use` | `PreToolUse` | Grouped `{matcher, hooks}` under `loome.PreToolUse` (`Bash` -> `run_command`) |
-| `post_tool_use` | `PostToolUse` | Grouped `{matcher, hooks}` under `loome.PostToolUse` |
-| `stop` | `Stop` | Flat handler list under `loome.Stop` |
-| `user_prompt_submit` | *(not mapped)* | `PreInvocation` fires before every model call in a turn, not once per user prompt |
+| `post_tool_use` | `PostToolUse` | Grouped `{matcher, hooks}` under `loome.PostToolUse` (`AskUserQuestion` -> `ask_question`) |
+| `user_prompt_submit` | `PreInvocation` | Flat handler list under `loome.PreInvocation` (forwards `lastUserInput` on first invocation per turn) |
+| `stop` | `Stop` | Flat handler list under `loome.Stop` (forwards assistant tail text or reads `transcriptPath`) |
 | `session_end` | *(not mapped)* | Antigravity has no `SessionEnd` event |
 
-Of `core/hooks/`, Antigravity registers `session-rules` (`SessionStart`), `commit-gate` (`PreToolUse`, `run_command`), `rm-guard` (`PreToolUse`, `run_command`), and `signal-post-tool` (`PostToolUse`, `*`, silent append-only signal logging via `hook_bridge.py`). It skips `doc-size` (`PostToolUse` expects `{}` and cannot surface warnings back to the agent; `commit-gate` still enforces doc-size BLOCK budgets at commit time), `capture-ask` (Antigravity has no `AskUserQuestion` tool), and `capture-stop` (`Stop` stdin does not expose `last_assistant_message`). Unmapped events (`capture-prompt`, `signal-prompt`, `signal-tool-failure`, `signal-permission`) fall back to the transcript reader at reconcile.
+Of `core/hooks/`, Antigravity registers `session-rules` (`SessionStart`), `commit-gate` / `rm-guard` / `secret-guard` (`PreToolUse`), `capture-ask` (`PostToolUse`, `ask_question` -> `AskUserQuestion`), `signal-post-tool` (`PostToolUse`, `*`), `capture-prompt` / `signal-prompt` (`PreInvocation`, deduplicated to the first model invocation per turn), and `capture-stop` (`Stop`). It skips `doc-size` (`PostToolUse` expects `{}` and cannot surface warnings back to the agent; `commit-gate` still enforces doc-size BLOCK budgets at commit time). Unmapped events (`signal-tool-failure`, `signal-permission`) fall back to the transcript reader at reconcile.
 
 ## Transcripts
 

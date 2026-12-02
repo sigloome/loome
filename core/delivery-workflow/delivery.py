@@ -32,6 +32,7 @@ import gates  # noqa: E402
 import inputs as inputs_mod  # noqa: E402
 import intake  # noqa: E402
 import leases  # noqa: E402
+import observations as observations_mod  # noqa: E402
 import personal_main  # noqa: E402
 import pipeline as pipeline_mod  # noqa: E402
 import ports  # noqa: E402
@@ -448,6 +449,51 @@ def build_parser() -> argparse.ArgumentParser:
     s = ssub.add_parser("prune", help="delete signal events older than N days (default 90)")
     s.add_argument("--days", type=int, default=signals_mod.RETENTION_DAYS)
 
+    op = sub.add_parser("observe", help="machine-local private observation staging queue")
+    osub = op.add_subparsers(dest="ocmd", required=True)
+    s = osub.add_parser("add", help="stage a redacted observation with deterministic fingerprint dedup")
+    s.add_argument("--kind", required=True, choices=observations_mod.KINDS)
+    s.add_argument("--summary", required=True, help="concise finding summary (redacted)")
+    s.add_argument("--source", choices=observations_mod.SOURCES, default="observation")
+    s.add_argument("--owner", dest="suggested_owner", choices=observations_mod.OWNERS, default="project")
+    s.add_argument("--severity", choices=observations_mod.SEVERITIES, default="medium")
+    s.add_argument("--evidence", dest="evidence_ref", default="", help="commit SHA, session ID, file path, or doc anchor")
+    s.add_argument("--repo", action="append", help="affected repo name (repeatable)")
+    s.add_argument("--scope", action="append", metavar="REPO:GLOB", help="affected scope (repeatable)")
+    s.add_argument("--fingerprint", help="optional explicit fingerprint override")
+    s.add_argument("--at", help="optional ISO-8601 UTC timestamp")
+    s.add_argument("--force", action="store_true", help="ignore active rejection suppression cooldown")
+
+    s = osub.add_parser("list", help="list staged observations")
+    s.add_argument("--status", action="append", choices=observations_mod.STATUSES)
+    s.add_argument("--kind", action="append", choices=observations_mod.KINDS)
+    s.add_argument("--owner", action="append", choices=observations_mod.OWNERS)
+    s.add_argument("--severity", action="append", choices=observations_mod.SEVERITIES)
+    s.add_argument("--repo", action="append")
+    s.add_argument("--limit", type=int)
+
+    s = osub.add_parser("update-status", help="update the status of a staged observation")
+    s.add_argument("id", help="observation ID (obs-...) or unique fingerprint")
+    s.add_argument("--status", required=True, choices=observations_mod.STATUSES)
+    s.add_argument("--reason", default="", help="optional reason for transition (redacted)")
+    s.add_argument("--promoted-to", default="", help="target record ref when promoted (e.g. D-12, IN-...)")
+    s.add_argument("--suppress", action="store_true", help="with dropped: record 30-day suppression cooldown")
+    s.add_argument("--cooldown-days", type=int, default=observations_mod.SUPPRESSION_COOLDOWN_DAYS)
+
+    s = osub.add_parser("drop", help="mark a staged observation as dropped (alias for update-status --status dropped)")
+    s.add_argument("id", help="observation ID (obs-...) or unique fingerprint")
+    s.add_argument("--reason", default="", help="optional drop/rejection reason (redacted)")
+    s.add_argument("--suppress", action="store_true", help="record 30-day suppression cooldown")
+    s.add_argument("--cooldown-days", type=int, default=observations_mod.SUPPRESSION_COOLDOWN_DAYS)
+
+    s = osub.add_parser("promote", help="mark a staged observation as promoted")
+    s.add_argument("id", help="observation ID (obs-...) or unique fingerprint")
+    s.add_argument("--to", dest="promoted_to", default="", help="target record ref (e.g. D-12, IN-...)")
+    s.add_argument("--reason", default="", help="optional promotion note (redacted)")
+
+    s = osub.add_parser("prune", help="delete staged observations older than N days (default 90)")
+    s.add_argument("--days", type=int, default=observations_mod.RETENTION_DAYS)
+
     cp = sub.add_parser("checks", help="derived checks: add, transition, sync, select, record, verify")
     csub = cp.add_subparsers(dest="ccmd", required=True)
 
@@ -731,6 +777,65 @@ def run(a):
         )
     if a.cmd == "lease":
         return leases.run(lease_dir(a), a.lcmd, a), warnings
+    if a.cmd == "observe":
+        sr = cfg.state_root()
+        if sr is None:
+            raise observations_mod.ObservationError(
+                "no state root found (set LOOME_STATE_ROOT or install loome)", "usage"
+            )
+        if a.ocmd == "add":
+            return observations_mod.add_observation(
+                sr,
+                kind=a.kind,
+                summary=a.summary,
+                source=a.source,
+                evidence_ref=a.evidence_ref,
+                repos=a.repo,
+                scopes=a.scope,
+                suggested_owner=a.suggested_owner,
+                severity=a.severity,
+                fingerprint=a.fingerprint,
+                at=a.at,
+                force=a.force,
+            ), warnings
+        if a.ocmd == "list":
+            return observations_mod.list_observations(
+                sr,
+                statuses=a.status,
+                kinds=a.kind,
+                owners=a.owner,
+                severities=a.severity,
+                repos=a.repo,
+                limit=a.limit,
+            ), warnings
+        if a.ocmd == "update-status":
+            return observations_mod.update_status(
+                sr,
+                a.id,
+                a.status,
+                reason=a.reason,
+                promoted_to=a.promoted_to,
+                suppress=a.suppress,
+                cooldown_days=a.cooldown_days,
+            ), warnings
+        if a.ocmd == "drop":
+            return observations_mod.update_status(
+                sr,
+                a.id,
+                "dropped",
+                reason=a.reason,
+                suppress=a.suppress,
+                cooldown_days=a.cooldown_days,
+            ), warnings
+        if a.ocmd == "promote":
+            return observations_mod.update_status(
+                sr,
+                a.id,
+                "promoted",
+                reason=a.reason,
+                promoted_to=a.promoted_to,
+            ), warnings
+        return observations_mod.prune_observations(sr, retention_days=a.days), warnings
     conf = cfg.load(a.config)
     if a.cmd == "ports":
         return ports_command(conf, a), warnings
@@ -1198,10 +1303,13 @@ def main(argv=None) -> int:
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,
             signals_mod.SignalError, feedback_mod.FeedbackError, inputs_mod.InputLedgerError,
-            callbacks_mod.CallbackError, handoff_routing.RoutingError) as exc:
+            callbacks_mod.CallbackError, handoff_routing.RoutingError,
+            observations_mod.ObservationError) as exc:
         code = getattr(exc, "code", "invalid")
         emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc)}})
-        return EXIT_USAGE if code == "usage" else EXIT_ERROR
+        if code == "usage":
+            return EXIT_USAGE
+        return EXIT_CONFLICT if code == "conflict" else EXIT_ERROR
     except ValueError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": "invalid", "message": str(exc)}})
         return EXIT_ERROR

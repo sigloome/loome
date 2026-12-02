@@ -59,9 +59,9 @@ class PointerAndHookTests(AntigravityTestCase):
         # Never writes Desktop App's protected config.json.
         self.assertFalse((self.gemini_cfg / "config.json").exists())
 
-        # Hooks live under top-level "loome" with flat SessionStart and grouped PreToolUse/PostToolUse.
+        # Hooks live under top-level "loome" with flat SessionStart/PreInvocation/Stop and grouped PreToolUse/PostToolUse.
         hooks = json.loads((self.gemini_cfg / "hooks.json").read_text())["loome"]
-        self.assertEqual(sorted(hooks), ["PostToolUse", "PreToolUse", "SessionStart"])
+        self.assertEqual(sorted(hooks), ["PostToolUse", "PreInvocation", "PreToolUse", "SessionStart", "Stop"])
         self.assertEqual(len(hooks["SessionStart"]), 1)
         self.assertIn("command", hooks["SessionStart"][0])
         self.assertNotIn("hooks", hooks["SessionStart"][0])  # flat handler
@@ -212,7 +212,7 @@ class PointerAndHookTests(AntigravityTestCase):
     def test_repo_install_hooks_and_optional_agents_md(self):
         self.ok(self.install_repo())
         hooks = json.loads((self.repo / ".agents/hooks.json").read_text())["loome"]
-        self.assertEqual(sorted(hooks), ["PostToolUse", "PreToolUse", "SessionStart"])
+        self.assertEqual(sorted(hooks), ["PostToolUse", "PreInvocation", "PreToolUse", "SessionStart", "Stop"])
         self.assertIn("$(git rev-parse --show-toplevel)/.loome/adapters/antigravity/hook_bridge.py",
                       hooks["SessionStart"][0]["command"])
         # Repo-install rm-guard must still fire even when toolCall.args.Cwd is outside the repo

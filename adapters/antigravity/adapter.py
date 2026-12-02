@@ -12,8 +12,9 @@ capability-map.md):
     trustedWorkspaces). App settings live in ~/.gemini/config/config.json, which
     the Language Server owns and must not be hand-edited.
   - Hooks use a named top-level object ("loome") with flat handler lists on
-    SessionStart/Stop and grouped {matcher, hooks} lists on PreToolUse/PostToolUse,
-    and run via adapters/antigravity/hook_bridge.py to translate camelCase payloads.
+    SessionStart/PreInvocation/Stop and grouped {matcher, hooks} lists on
+    PreToolUse/PostToolUse, and run via adapters/antigravity/hook_bridge.py to
+    translate camelCase payloads.
   - Stdio MCP servers start through `loome.py secret-exec`. HTTP servers are
     skipped because Antigravity has no dynamic headersHelper (doctor warns).
 """
@@ -47,6 +48,7 @@ _TOOL_MAP = {
     "Edit": ("replace_file_content", "edit_file"),
     "MultiEdit": ("multi_replace_file_content",),
     "Read": ("view_file", "read_file"),
+    "AskUserQuestion": ("ask_question",),
 }
 
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Antigravity hook bridge: translates Antigravity's hook JSON to/from loome's contract.
 
-Antigravity passes camelCase JSON on stdin (workspacePaths, cwd, toolCall.{name,args}),
-starts hook processes in the directory containing hooks.json rather than the session cwd,
-and expects event-specific JSON on stdout (injectSteps for SessionStart, decision/reason
+Antigravity passes camelCase JSON on stdin (workspacePaths, cwd, lastUserInput,
+transcriptPath, toolCall.{name,args}), starts hook processes in the directory
+containing hooks.json rather than the session cwd, and expects event-specific
+JSON on stdout (injectSteps for SessionStart/PreInvocation, decision/reason
 for PreToolUse, {} for PostToolUse, decision/reason for Stop).
 
 This bridge runs the underlying host-neutral loome hook in the session cwd and translates
@@ -24,11 +25,16 @@ import sys
 from pathlib import Path
 
 _NONZERO_EXIT_RE = re.compile(r"(?:^|\n)\s*(?:Command exited with code|Process exited with code|exit code[: ]+)\s*([1-9]\d*)", re.I)
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_TRANSCRIPT_TAIL_BYTES = 65_536
+_MAX_ASSISTANT_TAIL = 4000
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 _EVENT_NAMES = {
     "session_start": "SessionStart",
     "pre_tool_use": "PreToolUse",
     "post_tool_use": "PostToolUse",
+    "user_prompt_submit": "UserPromptSubmit",
     "stop": "Stop",
 }
 _FALLBACK = {
@@ -45,6 +51,19 @@ def _file_path(args: dict) -> str:
     return ""
 
 
+def _translate_ask_args(args: dict) -> dict:
+    norm = dict(args)
+    raw_q = norm.get("questions")
+    if isinstance(raw_q, str) and raw_q.strip().startswith("["):
+        try:
+            parsed = json.loads(raw_q)
+            if isinstance(parsed, list):
+                norm["questions"] = parsed
+        except ValueError:
+            pass
+    return norm
+
+
 def _translate_tool(name: str, args: dict) -> tuple[str, dict]:
     if name == "run_command":
         cmd = args.get("CommandLine")
@@ -57,7 +76,69 @@ def _translate_tool(name: str, args: dict) -> tuple[str, dict]:
         return "MultiEdit", {"file_path": _file_path(args)}
     if name in ("view_file", "read_file"):
         return "Read", {"file_path": _file_path(args)}
+    if name in ("ask_question", "AskUserQuestion"):
+        return "AskUserQuestion", _translate_ask_args(args)
     return name, dict(args)
+
+
+def _first_str(payload: dict, *keys: str) -> str:
+    for key in keys:
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return ""
+
+
+def _extract_prompt(payload: dict) -> str:
+    text = _first_str(payload, "lastUserInput", "prompt", "user_prompt", "userInput", "message")
+    if not text:
+        return ""
+    m = _USER_REQ_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    return text.strip()
+
+
+def _read_transcript_last_assistant(path_str: str) -> str:
+    """Read the last non-empty PLANNER_RESPONSE content from an Antigravity transcript JSONL."""
+    if not isinstance(path_str, str) or not path_str.strip():
+        return ""
+    path = Path(path_str.strip()).expanduser()
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ""
+        fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
+    except OSError:
+        return ""
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - _TRANSCRIPT_TAIL_BYTES)
+            fh.seek(start)
+            raw = fh.read()
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    last = ""
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("type") == "PLANNER_RESPONSE":
+            content = rec.get("content")
+            if isinstance(content, str) and content.strip():
+                last = content.strip()
+    if len(last) > _MAX_ASSISTANT_TAIL:
+        return last[-_MAX_ASSISTANT_TAIL:]
+    return last
 
 
 def _base_cwd(payload: dict) -> str:
@@ -107,7 +188,19 @@ def _translate_post_tool_response(payload: dict, tool_name: str, out: dict) -> N
             norm["is_error"] = norm["isError"]
         if "exitCode" in norm and "exit_code" not in norm:
             norm["exit_code"] = norm["exitCode"]
+        if tool_name == "AskUserQuestion":
+            if isinstance(norm.get("answers"), list):
+                mapped = {}
+                for item in norm["answers"]:
+                    if isinstance(item, dict) and item.get("question") and item.get("answer") is not None:
+                        mapped[str(item["question"])] = str(item["answer"])
+                if mapped:
+                    norm["answers"] = mapped
+            elif isinstance(norm.get("answer"), str) and norm["answer"].strip():
+                norm.setdefault("output", norm["answer"].strip())
         out["tool_response"] = norm
+    elif isinstance(resp, list):
+        out["tool_response"] = resp
     elif isinstance(resp, str) and resp:
         out["tool_response"] = resp
         if tool_name == "Bash" and _NONZERO_EXIT_RE.search(resp):
@@ -139,13 +232,64 @@ def to_loome_input(event: str, payload: dict) -> tuple[dict, str]:
     conv_id = payload.get("conversationId") or payload.get("sessionId") or payload.get("session_id")
     if isinstance(conv_id, str) and conv_id.strip():
         out["session_id"] = conv_id.strip()
-    if event in ("pre_tool_use", "post_tool_use"):
+    ts = _first_str(payload, "timestamp", "ts")
+    if ts:
+        out["timestamp"] = ts
+    turn_id = _first_str(payload, "turnId", "turn_id")
+    if turn_id:
+        out["turn_id"] = turn_id
+
+    if event == "user_prompt_submit":
+        inv = payload.get("invocationNum")
+        if inv is None:
+            inv = payload.get("invocation_num")
+        # PreInvocation fires before every model call in a turn; only forward the first
+        # invocation (or payloads without invocationNum) so user turns are not duplicated.
+        if not (isinstance(inv, int) and not isinstance(inv, bool) and inv > 1):
+            prompt = _extract_prompt(payload)
+            if prompt:
+                out["prompt"] = prompt
+        if "turn_id" not in out:
+            init_steps = payload.get("initialNumSteps")
+            if isinstance(init_steps, int) and not isinstance(init_steps, bool):
+                out["turn_id"] = f"steps-{init_steps}"
+    elif event == "stop":
+        assistant = _first_str(
+            payload, "lastAssistantMessage", "last_assistant_message",
+            "assistantMessage", "assistant_message", "response",
+        )
+        if not assistant:
+            tx = _first_str(payload, "transcriptPath", "transcript_path")
+            if tx:
+                assistant = _read_transcript_last_assistant(tx)
+        if assistant:
+            out["last_assistant_message"] = (
+                assistant[-_MAX_ASSISTANT_TAIL:] if len(assistant) > _MAX_ASSISTANT_TAIL else assistant
+            )
+        cont = payload.get("continuationActive")
+        if isinstance(cont, bool):
+            out["stop_hook_active"] = cont
+        elif isinstance(payload.get("stop_hook_active"), bool):
+            out["stop_hook_active"] = payload["stop_hook_active"]
+        if "turn_id" not in out:
+            exec_num = payload.get("executionNum")
+            if isinstance(exec_num, int) and not isinstance(exec_num, bool):
+                out["turn_id"] = f"exec-{exec_num}"
+    elif event in ("pre_tool_use", "post_tool_use"):
         call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         raw_name = call.get("name") if isinstance(call.get("name"), str) else ""
         raw_args = call.get("args") if isinstance(call.get("args"), dict) else {}
         tool_name, tool_input = _translate_tool(raw_name, raw_args)
         out["tool_name"] = tool_name
         out["tool_input"] = tool_input
+        if "turn_id" not in out:
+            call_id = call.get("id")
+            if isinstance(call_id, str) and call_id.strip():
+                out["turn_id"] = call_id.strip()
+            else:
+                step_idx = payload.get("stepIdx")
+                if isinstance(step_idx, int) and not isinstance(step_idx, bool):
+                    out["turn_id"] = f"step-{step_idx}"
         if event == "post_tool_use":
             _translate_post_tool_response(payload, tool_name, out)
     return out, cwd
@@ -203,6 +347,24 @@ def to_antigravity_output(event: str, returncode: int, stdout: str, stderr: str)
                 return {"decision": "allow", "reason": msg}
         return {"decision": "allow"}
 
+    if event == "user_prompt_submit":
+        if returncode == 2:
+            reason = stderr.strip() or stdout.strip() or "Blocked by loome hook."
+            return {
+                "injectSteps": [{"errorMessage": {"userMessage": reason}}],
+                "terminationBehavior": "terminate",
+            }
+        if returncode == 0 and data is not None:
+            text = ""
+            specific = data.get("hookSpecificOutput")
+            if isinstance(specific, dict) and isinstance(specific.get("additionalContext"), str):
+                text = specific["additionalContext"]
+            elif isinstance(data.get("systemMessage"), str):
+                text = data["systemMessage"]
+            if text:
+                return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+        return {}
+
     if event == "stop":
         if returncode == 2:
             reason = stderr.strip() or stdout.strip() or "Blocked by loome stop hook."
@@ -234,6 +396,9 @@ def main(argv: list[str] | None = None) -> int:
         payload = {}
 
     inner_payload, cwd = to_loome_input(event, payload)
+    if event == "user_prompt_submit" and not inner_payload.get("prompt"):
+        print(json.dumps({}))
+        return 0
     run_cwd = cwd if cwd and os.path.isdir(cwd) else None
     # Pass this install's root in LOOME_ROOT so repo-install inner commands do not
     # re-run `git rev-parse` inside a tool Cwd outside the install repo.

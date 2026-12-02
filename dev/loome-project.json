@@ -30,6 +30,7 @@
           {"from": "core/delivery-workflow/(delivery|config|data|gates|intake|leases)\\.py", "to": "dev/tests/test_ports.py"},
           {"from": "core/delivery-workflow/(delivery|intake|feedback|signals|pipeline|inputs|callbacks)\\.py", "to": "dev/tests/test_intake_callbacks_hitl.py"},
           {"from": "core/delivery-workflow/(inputs|callbacks)\\.py", "to": "dev/tests/test_bot_ports.py"},
+          {"from": "core/delivery-workflow/(delivery|config|data|gates|intake|leases)\\.py", "to": "dev/tests/test_observations.py"},
           {"from": "core/delivery-workflow/testing\\.py", "to": "dev/tests/test_testing.py"},
           {"from": "core/delivery-workflow/testing\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/delivery-workflow/testing\\.py", "to": "dev/tests/test_rollout_trigger.py"},
@@ -42,6 +43,9 @@
           {"from": "core/delivery-workflow/signals\\.py", "to": "dev/tests/test_signals_regression.py"},
           {"from": "core/delivery-workflow/signals\\.py", "to": "dev/tests/test_reconcile.py"},
           {"from": "core/delivery-workflow/signals\\.py", "to": "dev/tests/test_feedback_report.py"},
+          {"from": "core/delivery-workflow/signals\\.py", "to": "dev/tests/test_observations.py"},
+          {"from": "core/delivery-workflow/observations\\.py", "to": "dev/tests/test_observations.py"},
+          {"from": "core/delivery-workflow/observations\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/delivery-workflow/findings\\.py", "to": "dev/tests/test_structured_findings.py"},
           {"from": "core/delivery-workflow/findings\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/delivery-workflow/personal_main\\.py", "to": "dev/tests/test_personal_main.py"},
@@ -69,6 +73,7 @@
           {"from": "core/hooks/.*", "to": "dev/tests/test_doc_budget.py"},
           {"from": "core/hooks/.*", "to": "dev/tests/test_signals_regression.py"},
           {"from": "core/hooks/.*", "to": "dev/tests/test_antigravity_feedback.py"},
+          {"from": "core/hooks/.*", "to": "dev/tests/test_antigravity_capture.py"},
 
           {"from": "core/rules/.*", "to": "dev/tests/test_skills.py"},
           {"from": "core/rules/.*", "to": "dev/tests/test_always_on_rules.py"},
@@ -156,6 +161,7 @@
 
           {"from": "adapters/antigravity/.*", "to": "dev/tests/test_antigravity.py"},
           {"from": "adapters/antigravity/.*", "to": "dev/tests/test_antigravity_feedback.py"},
+          {"from": "adapters/antigravity/.*", "to": "dev/tests/test_antigravity_capture.py"},
           {"from": "adapters/antigravity/.*", "to": "dev/tests/test_permission_audit.py"},
           {"from": "adapters/codex/.*", "to": "dev/tests/test_codex.py"},
           {"from": "adapters/codex/.*", "to": "dev/tests/test_permission_audit.py"},
@@ -222,6 +228,7 @@
           {"from": "dev/tests/test_testing\\.py", "to": "dev/tests/test_antigravity_feedback.py"},
           {"from": "dev/tests/test_extensions\\.py", "to": "dev/tests/test_always_on_rules.py"},
           {"from": "dev/tests/test_antigravity\\.py", "to": "dev/tests/test_antigravity_feedback.py"},
+          {"from": "dev/tests/test_antigravity\\.py", "to": "dev/tests/test_antigravity_capture.py"},
           {"from": "dev/tests/test_permissions\\.py", "to": "dev/tests/test_project_rules.py"},
           {"from": "dev/tests/test_permissions\\.py", "to": "dev/tests/test_upgrade_init.py"},
           {"from": "dev/tests/test_environment_profiles\\.py", "to": "dev/tests/test_profiles.py"}

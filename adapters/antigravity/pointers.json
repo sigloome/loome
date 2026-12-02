@@ -9,11 +9,12 @@
       "file": {"user": ".gemini/config/hooks.json", "repo": ".agents/hooks.json"},
       "path": ["loome"],
       "ref": {"user": "$HOME/.loome", "repo": "$(git rev-parse --show-toplevel)/.loome"},
-      "skip_hooks": ["doc-size", "capture-ask", "capture-stop"],
+      "skip_hooks": ["doc-size"],
       "events": {
         "session_start": "SessionStart",
         "pre_tool_use": "PreToolUse",
         "post_tool_use": "PostToolUse",
+        "user_prompt_submit": "PreInvocation",
         "stop": "Stop"
       }
     },
