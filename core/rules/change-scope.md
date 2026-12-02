@@ -20,7 +20,7 @@ Short form: make only the changes the requirement needs and their direct knock-o
 3. **Defensive coding:** do not add error handling, fallbacks or validation for cases that cannot happen. Trust internal code and framework guarantees; validate only at system boundaries (user input, external interfaces). "Minimal" is about scope, not quality: validation, error handling and security checks that the requirement needs cannot be skipped.
 4. **Abstraction:** do not build helpers, utility classes or abstraction layers for one-off operations, and do not design for hypothetical future needs. Complexity is the minimum the current task needs; if it fits in the existing structure, do not create new files.
 5. **Surgical changes:** follow the style of the file you are in. Point out unrelated dead code or problems you see; do not delete them. Clean up only the imports, variables and functions your own change made unused.
-6. **Think first:** state the key assumptions before you start. When the requirement can be read several ways, list them instead of silently picking one; propose a simpler approach when there is one. When you must ask the user first is in `<loome>/core/rules/asking-the-user.md`.
+6. **Think first:** state the key assumptions before you start. When the requirement can be read several ways, list them instead of silently picking one; propose a simpler approach when there is one. Stating assumptions settled by recorded decisions or your recommendation is not a pause point — proceed straight to execution unless an unresolved hard HITL gate in `<loome>/core/rules/asking-the-user.md` holds.
 7. **Verifiable goals:** turn the task into checkable results, for example write a reproducing test before fixing. For multi-step tasks, state how each step is checked.
 8. **Third-party dependency source:** do not modify third-party dependency source on your own. That includes upstream CLI and SDK source, local build directories, `node_modules`, vendor directories, and patches and local forks maintained for upstream. When the requirement seems to need such a change, first explain the reason, the change, and an alternative that leaves upstream alone, and change it only after the user explicitly agrees.
 
@@ -36,7 +36,7 @@ For changes across files, modules or repos, list before implementing:
 - what you explicitly will not do;
 - key assumptions and open questions.
 
-Small single-file changes with a clear intent can skip this. Write the declaration in the plan, the requirement record or the MR description; reviews check the change against it. When the scope must grow during implementation, update the declaration first and say why; growth beyond the requirement itself is confirmed with the user first.
+Small single-file changes with a clear intent can skip this. Write the declaration in the plan, the requirement record or the MR description and continue implementing without waiting for approval (unless scope must grow beyond the authorized requirement or hits a hard HITL gate in `<loome>/core/rules/asking-the-user.md`); reviews check the change against it. When the scope must grow during implementation, update the declaration first and say why; growth beyond the requirement itself is confirmed with the user first.
 
 ## Out-of-scope findings
 

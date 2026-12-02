@@ -8,7 +8,7 @@ Default order: **view and pick the requirement → map the repositories involved
 
 | Stage | Actions and stage result |
 |---|---|
-| View and pick the requirement | On the project's task platform, confirm this requirement, the PRD scope and the acceptance conditions; before implementing, split or reuse the related tasks. If the requirement choice is unclear, confirm the scope first. |
+| View and pick the requirement | On the project's task platform, confirm this requirement, the PRD scope and the acceptance conditions; before implementing, split or reuse the related tasks. Confirm scope only when genuinely unclear or ambiguous; once authorized, proceed directly through repository mapping, readiness, worktrees, development, review and tests without pausing between stages to ask whether to continue (`<loome>/core/rules/asking-the-user.md`). |
 | Map the repositories | From the PRD, the project's repository registry and the source, list the relevant repositories, call relations and each one's tasks; maintain a single entry point in the requirement record. |
 | Verify repository configuration | Read the applicable `AGENTS.md`; re-check repository path, access rights, remote and baseline, existing changes, toolchain, dependencies and runtime configuration. Record readiness results and blockers; do not treat historical snapshots as current evidence. |
 | Create isolated worktrees | Every repository taking part in development works in its own worktree, with different requirements isolated from each other; repositories used only for reading need no worktree. Register path, branch and baseline. A large requirement may be split into an integration worktree plus several child worktrees developed in parallel; see [parallel development](parallel-development.md). |
