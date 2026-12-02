@@ -45,7 +45,21 @@ def consume(state_root: Path | str) -> int:
     except OSError:
         return 0
     for p in names:
-        if p.is_symlink() or not p.is_file():
+        if p.is_symlink():
+            try:
+                os.unlink(p)  # never follow it; just remove the link
+                n += 1
+            except OSError:
+                pass
+            continue
+        if p.is_dir():
+            try:
+                os.rmdir(p)  # an empty directory goes; a non-empty one is left and not counted
+                n += 1
+            except OSError:
+                pass
+            continue
+        if not p.is_file():
             continue
         aside = p.with_name(f".consumed-{p.name}")
         try:

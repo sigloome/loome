@@ -812,12 +812,105 @@ class SlotLimitTest(Base):
         self.assertTrue(row["pid"])
         self.assertTrue(row["start_args"]["dev_run"])
         req = quota_runs._start_request(row["start_args"], "p", None)
-        self.assertFalse(req.restricted)
+        self.assertTrue(req.restricted)
         self.assertTrue(req.sandbox)
-        self.assertIn("Bash", req.tools)
+        self.assertTrue(req.write_access)
+        self.assertEqual(tuple(req.tools or ()), ())  # the adapter names the tools, not the core
         chat = quota_runs._start_request({"cwd": "/x", "dev_run": False}, "p", None)
         self.assertTrue(chat.restricted)
         self.assertFalse(chat.sandbox)
+
+
+class AdoptionTest(Base):
+    """[AP-TICK.AC24-28] the tick claims a row and launches `run start|resume` with a nonce."""
+
+    def claimed(self, run_id="run-a", nonce="n1", session=None, **fields):
+        self.store().create_run(run_id, kind="background", status="running", task_type="implement",
+                                start_args={"autopilot": {"nonce": nonce}, "cwd": str(self.work),
+                                              "prompt_file": str(self.prompt), "task_type": "implement"}, **fields)
+        if session:
+            self.store().record_session(run_id, session_id=session)
+        return run_id
+
+    def test_ap_tick_ac24_start_run_adopts_a_claimed_row_once(self):
+        """[AP-TICK.AC24] a matching nonce adopts the row, records the launcher, runs it and ends it `ready`."""
+        rid = self.claimed()
+        out = self.start(run_id=rid, nonce="n1")
+        self.assertTrue(out["started"])
+        row = self.store().get_run(rid)
+        self.assertEqual(row["status"], "ready")
+        launcher = row["start_args"]["autopilot"]["launcher"]
+        self.assertEqual(launcher["pid"], os.getpid())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_ap_tick_ac24_wrong_nonce_or_second_launcher_never_runs_or_fails_the_row(self):
+        """[AP-TICK.AC24] a launcher without the row's nonce raises and leaves the row exactly as it was."""
+        rid = self.claimed()
+        with self.assertRaises(quota_runs.QuotaRunsError):
+            self.start(run_id=rid, nonce="other")
+        with self.assertRaises(quota_runs.QuotaRunsError):
+            self.start(run_id=rid, nonce=None)
+        self.assertEqual(self.store().get_run(rid)["status"], "running")
+        self.assertEqual(self.calls(), [])
+        # the pid slot is taken: a second launcher with the right nonce cannot adopt again
+        self.store().adopt(rid, "n1", pid=os.getpid())
+        with self.assertRaises(quota_runs.QuotaRunsError):
+            self.start(run_id=rid, nonce="n1")
+        self.assertEqual(self.store().get_run(rid)["status"], "running")
+        self.assertEqual(self.calls(), [])
+
+    def test_ap_tick_ac25_a_replaced_run_cannot_overwrite_the_newer_state(self):
+        """[AP-TICK.AC25] when the tick re-claimed the row (new nonce) mid-run, the old process's result is dropped."""
+        rid = self.claimed()
+        self.set_plan([{"sleep": 0.6, "out": {"text": "late"}}])
+        results = []
+        t = threading.Thread(target=lambda: results.append(self.start(run_id=rid, nonce="n1")))
+        t.start()
+        for _ in range(100):  # wait until the launcher adopted the row
+            if self.store().get_run(rid)["pid"] or self.store().get_run(rid)["start_args"]["autopilot"].get("launcher"):
+                break
+            time.sleep(0.02)
+        sa = self.store().get_run(rid)["start_args"]
+        sa["autopilot"]["nonce"] = "n2"
+        self.store().set_fields(rid, start_args=sa)
+        t.join()
+        self.assertEqual(self.store().get_run(rid)["status"], "running")  # the newer claim stands
+
+    def test_ap_tick_ac26_resume_run_adopts_and_resumes_the_session(self):
+        """[AP-TICK.AC26] resume_run needs the nonce; it continues the recorded session with the prompt."""
+        rid = self.claimed(session="sess-9", host="hosta", pool="pa", model="m-a")
+        pfile = self.tmp / "resume.md"
+        pfile.write_text("carry on")
+        with self.assertRaises(quota_runs.QuotaRunsError):
+            quota_runs.resume_run(self.state, self.cfg, rid, str(pfile), nonce="bad", root=self.adapters)
+        self.set_plan([{"out": {"text": "done", "session_id": "sess-9"}}])
+        out = quota_runs.resume_run(self.state, self.cfg, rid, str(pfile), nonce="n1", now=NOW,
+                                    rng=random.Random(1), root=self.adapters)
+        self.assertTrue(out["resumed"]["started"], out)
+        self.assertEqual(self.store().get_run(rid)["status"], "ready")
+        self.assertIn("carry on", json.dumps(self.calls()))
+
+    def test_ap_tick_ac27_cli_run_id_and_nonce_flow_through_delivery(self):
+        """[AP-TICK.AC27] `run start --run-id --nonce` and `run resume` parse and reject a bad claim with a usage error."""
+        env = {**os.environ, "LOOME_STATE_ROOT": str(self.state), "PYTHONDONTWRITEBYTECODE": "1"}
+        for argv in (["run", "start", "--run-id", "run-x", "--nonce", "z", "--task-type", "implement",
+                      "--cwd", str(self.work), "--prompt-file", str(self.prompt)],
+                     ["run", "resume", "--run-id", "run-x", "--nonce", "z", "--prompt-file", str(self.prompt)]):
+            proc = subprocess.run([sys.executable, "-B", str(DELIVERY), *argv], capture_output=True, text=True,
+                                  env=env, cwd=str(self.tmp))
+            body = json.loads(proc.stdout)
+            self.assertFalse(body["ok"], proc.stdout)
+            self.assertEqual(body["error"]["code"], "usage", proc.stdout)
+
+    def test_ap_tick_ac28_tick_and_resume_due_race_on_a_quota_row(self):
+        """[AP-TICK.AC28] a quota-waiting row is quota_runs' alone: the tick's own transitions skip it."""
+        rid = self.stop_for_quota(hours=1)["run"]["run_id"]
+        self.assertFalse(self.store().transition(rid, ["waiting"], "queued", wait_reason=None))
+        self.assertFalse(self.store().transition(rid, ["waiting"], "manual"))
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["wait_reason"]), ("waiting", "quota"))
+        out = self.resume(NOW + datetime.timedelta(hours=2))
+        self.assertIsNotNone(out["resumed"])
 
 
 if __name__ == "__main__":

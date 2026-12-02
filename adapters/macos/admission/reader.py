@@ -50,10 +50,10 @@ def parse_int(text: str) -> int | None:
         return None
 
 
-def parse_boot_time(text: str) -> str | None:
-    """Boot time (epoch seconds) from `sysctl -n kern.boottime` ("{ sec = 1764..., usec = ... } ...")."""
-    m = re.search(r"sec\s*=\s*(\d+)", text)
-    return m.group(1) if m else None
+def parse_boot_session(text: str) -> str | None:
+    """Boot identity from `sysctl -n kern.bootsessionuuid` (changes on every boot, never on a clock change)."""
+    value = text.strip()
+    return value or None
 
 
 def _run(*argv: str) -> str | None:
@@ -100,5 +100,5 @@ def read(state_root: str | Path | None = None) -> dict[str, Any]:
 
 
 def boot_time() -> str | None:
-    """Boot time as an opaque string, so core can tell that the machine rebooted (liveness)."""
-    return _sub(parse_boot_time, "sysctl", "-n", "kern.boottime")
+    """Boot identity (`kern.bootsessionuuid`) as an opaque string, so core can tell that the machine rebooted (liveness)."""
+    return _sub(parse_boot_session, "sysctl", "-n", "kern.bootsessionuuid")

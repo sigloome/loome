@@ -10,10 +10,17 @@ repositories or the process launcher comes in as a callable (wired in delivery.p
 table, slots, admission and HITL store are the shared core modules.
 
 Run statuses: queued, running, waiting, interrupted, ready, manual. Each tick-owned field of a
-row lives under `start_args["autopilot"]`: `crash_attempts` (crash resumes, separate from the
-quota attempts of `delivery.scheduling.auto_continue`), `resume` (a queued row that resumes
-a session), `item` (an intake item a queued row will start), `processed` (the status whose HITL
-items were already opened), `items` (their ids) and `answered` (answer items already consumed).
+row lives under `start_args["autopilot"]`: `nonce` (the launch the row was claimed for: only that
+launcher may adopt the row and write its end state), `launcher` (its process identity),
+`crash_attempts` (crash resumes, separate from the quota attempts of
+`delivery.scheduling.auto_continue`), `resume` (a queued row that resumes a session), `item` (an
+intake item a queued row will start), `base` (the commit the run branched from), `processed` (the
+status whose HITL items were already opened), `items` (their ids) and `answered` (answer items
+already consumed).
+
+Only background rows are the tick's. Bot-queued chat runs are left alone for now: starting or
+resuming one needs a later step that delivers the final reply (the run table keeps no result
+text yet), so the tick never starts them (known gap, design section 9).
 """
 
 from __future__ import annotations
@@ -23,8 +30,10 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 from xml.sax.saxutils import escape
@@ -36,16 +45,15 @@ if str(LOOME_ROOT) not in sys.path:
 
 from core.handoff import hitl  # noqa: E402
 from core.workflow import admission, autopilot_config, liveness, slots, wake  # noqa: E402
+from core.runner.registry import discover_runners  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 
 BIG = 100000
 STARTING_GRACE_S = 300          # a claimed background row may have no pid for this long
 HEARTBEAT_WARN_S = 3600         # a running row untouched for this long only warns
-GATE_DEADLINE_H = 24            # a GATE item applies its default "do not" after this
 OPEN_STATUSES = ("queued", "running", "waiting", "interrupted", "manual")
 RESUME_PREAMBLE = ("Your previous process stopped unexpectedly. Run `git status` to read the worktree "
                    "state, then continue from the step that failed.")
-CHAT_START_NOTICE = "Your request was waiting for machine capacity and has started now."
 NOTICE = "autopilot_notice"     # `origin.purpose` of items that are information, not a resume answer
 TRIGGER_ENV = "LOOME_AUTOPILOT_TRIGGER"
 
@@ -154,7 +162,9 @@ def _ap(sa: dict) -> dict:
 
 
 def _rows(store: RunStore, status: str) -> list[dict]:
-    return sorted(store.list_runs(status=status, limit=BIG), key=lambda r: (r.get("created_at") or "", r["run_id"]))
+    """The tick's rows with `status`: background rows only (chat rows belong to the bot)."""
+    rows = store.list_runs(status=status, kind="background", limit=BIG)
+    return sorted(rows, key=lambda r: (r.get("created_at") or "", r["run_id"]))
 
 
 def _slot_kind(row: dict) -> str:
@@ -198,60 +208,99 @@ class _Items:
         return self.open(
             hitl_type="acceptance_release", title=f"Branch ready for {ref}",
             body=(f"Run {row['run_id']} finished on branch {row.get('branch') or '-'} in "
-                  f"{row.get('worktree') or '-'}. Nothing was pushed, merged or deployed."),
+                  f"{row.get('worktree') or '-'}, with commits and nothing pushed, merged or deployed."),
             choices=["accept", "rework"], urgency="normal", origin=_item_origin(row["run_id"]), gate="H4")
 
-    def gate(self, row: dict, denials: list[dict]) -> dict:
-        lines = [f"- {d.get('tool', '?')} (class {d.get('_class')}, source {d.get('source', '?')})"
-                 + (f": {d['target']}" if d.get("target") else "") for d in denials]
+    def gate(self, row: dict, denials: list[dict], hard: bool) -> dict:
+        """One item per run: a hard gate (default "do not") when a denial is GATE or a leftover EQ,
+        else a non-blocking notice for denials nobody could classify. No deadline either way."""
+        lines = []
+        for d in denials:
+            parts = [f"{k.replace('_', ' ')} {d[k]}" for k in ("command_prefix", "path_class") if d.get(k)]
+            lines.append(f"- {d.get('tool', '?')} (class {d['_class']}, source {d.get('source', '?')})"
+                         + (f": {', '.join(parts)}" if parts else ""))
         ref = row.get("intake_ref") or row["run_id"]
-        deadline = _iso(self.now + dt.timedelta(hours=GATE_DEADLINE_H))
+        body = ("The host denied these requests and the run must not route around them:\n" if hard
+                else "The host denied these requests; none could be classified, so the owner is told:\n")
         return self.open(
-            hitl_type="permission_admin", title=f"Run {ref}: {len(denials)} request(s) need a decision",
-            body="The host denied these requests and the run must not route around them:\n" + "\n".join(lines),
-            choices=["do not"], recommended="do not", default="do not", deadline=deadline,
-            urgency="normal", origin=_item_origin(row["run_id"]), gate="GATE", hard_gate=True)
+            hitl_type="permission_admin", title=f"Run {ref}: {len(denials)} denied request(s)",
+            body=body + "\n".join(lines), choices=["do not"] if hard else ["noted"],
+            recommended="do not" if hard else "noted", default="do not" if hard else None,
+            urgency="normal", origin=_item_origin(row["run_id"]), gate="GATE", hard_gate=hard)
 
 
 def classify_denial(d: dict) -> str:
-    """EQ, SKIP or GATE from structural fields only (design section 6).
+    """EQ, SKIP, GATE or UNKNOWN from structural fields only (design section 6).
 
-    The runner adapter may name the class itself; a user "deny" is always GATE; anything else
-    is SKIP (impact goes into the final report). A request still denied after its equivalent
-    retries (EQ) is raised as a GATE item at the end, never skipped silently.
+    The runner adapter may name the class itself; a user "deny" is always GATE. Anything else is
+    UNKNOWN: it becomes one non-blocking notice per run, never a silent skip. A request still
+    denied after its equivalent retries (EQ) is raised as a GATE item at the end.
     """
     cls = d.get("class")
     if cls in ("EQ", "SKIP", "GATE"):
         return cls
-    return "GATE" if d.get("source") == "user" else "SKIP"
+    return "GATE" if d.get("source") == "user" else "UNKNOWN"
 
 
 # -- step helpers ---------------------------------------------------------------------------
+
+
+def _git(worktree: str | Path, *args: str, timeout: int = 20) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def _git_branch(worktree: str | None) -> str | None:
     """Current branch of a worktree, None when it cannot be read (detached HEAD included)."""
     if not worktree or not Path(worktree).is_dir():
         return None
-    try:
-        proc = subprocess.run(["git", "-C", worktree, "symbolic-ref", "--short", "-q", "HEAD"],
-                              capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    out = proc.stdout.strip()
-    return out if proc.returncode == 0 and out else None
+    proc = _git(worktree, "symbolic-ref", "--short", "-q", "HEAD", timeout=15)
+    out = proc.stdout.strip() if proc is not None else ""
+    return out if proc is not None and proc.returncode == 0 and out else None
+
+
+def _head_code(row: dict) -> str | None:
+    """None when the worktree's HEAD is on the row's branch; else why a resume is not safe."""
+    current = _git_branch(row.get("worktree"))
+    if current is None or not row.get("branch"):
+        return "head_unreadable"
+    return None if current == row["branch"] else "head_moved"
+
+
+def _branch_ready(row: dict, ap: dict) -> str | None:
+    """None when the branch has commits ahead of its base and nothing says it was pushed."""
+    wt, branch, base = row.get("worktree"), row.get("branch"), ap.get("base")
+    code = _head_code(row)
+    if code or not base:
+        return code or "head_unreadable"
+    ahead = _git(wt, "rev-list", "--count", f"{base}..HEAD")
+    if ahead is None or ahead.returncode != 0:
+        return "head_unreadable"
+    if int(ahead.stdout.strip() or 0) < 1:
+        return "no_commits"
+    up = _git(wt, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}")
+    remotes = _git(wt, "for-each-ref", "--format=%(refname)", "refs/remotes")
+    if up is None or remotes is None:
+        return "head_unreadable"
+    if up.returncode == 0 or remotes.stdout.strip():
+        return "branch_pushed"
+    return None
 
 
 def _prompt_file(sr: Path, name: str, text: str) -> str:
     return str(_write_private(ap_dir(sr) / "prompts" / f"{name}.md", text))
 
 
-def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict) -> None:
-    """interrupted -> manual with an H6 item; marks the row processed so j does not repeat it."""
+def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
+              from_status: str = "interrupted") -> None:
+    """-> manual with an H6 item; marks the row processed so `_finished` does not repeat it."""
     sa = _sa(row)
-    _ap(sa)["processed"] = "manual"
-    if store.transition(row["run_id"], ["interrupted"], "manual", error_code=code, error_detail=code,
-                        start_args=sa):
+    ap = _ap(sa)
+    ap["processed"] = "manual"
+    if store.transition(row["run_id"], [from_status], "manual", error_code=code, error_detail=code,
+                        wait_reason=None, resume_after=None, start_args=sa):
         item = items.h6(row, code)
         sa = _sa(store.get_run(row["run_id"]))
         _ap(sa)["items"] = [*_ap(sa).get("items", []), item["id"]]
@@ -259,18 +308,27 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict) -
         out["manual"].append({"run_id": row["run_id"], "code": code})
 
 
+def _alive(row: dict) -> bool:
+    """The agent process or the launcher is still the process recorded for the run."""
+    if row.get("pid") and liveness.same_process(row["pid"], row.get("pid_started_at")):
+        return True
+    launcher = (_sa(row).get("autopilot") or {}).get("launcher") or {}
+    return bool(launcher.get("pid")) and liveness.same_process(launcher["pid"], launcher.get("started_at"))
+
+
 def _check_liveness(store: RunStore, now: dt.datetime, reader: Any, out: dict) -> None:
+    """A running row is interrupted when no process of it lives. A changed boot identity only
+    names the reason: a live process (pid and start time still match) keeps the run."""
     boot = liveness.boot_time(reader)
     for row in _rows(store, "running"):
         reason = None
-        rb = row.get("boot_time")
-        if rb and boot and rb != boot:
-            reason = "boot_changed"
-        elif row.get("pid"):
-            if not liveness.same_process(row["pid"], row.get("pid_started_at")):
-                reason = "pid_gone"
-        elif row.get("kind") == "background" and (_age_s(row.get("updated_at"), now) or 0) > STARTING_GRACE_S:
-            reason = "no_process"
+        changed = bool(row.get("boot_time") and boot and row["boot_time"] != boot)
+        launcher = (_sa(row).get("autopilot") or {}).get("launcher")
+        if row.get("pid") or launcher:
+            if not _alive(row):
+                reason = "boot_changed" if changed else "pid_gone"
+        elif (_age_s(row.get("updated_at"), now) or 0) > STARTING_GRACE_S:
+            reason = "boot_changed" if changed else "no_process"
         if reason:
             if store.transition(row["run_id"], ["running"], "interrupted", error_code="interrupted",
                                 error_detail=reason):
@@ -288,6 +346,13 @@ def _apply_defaults(sr: Path, ctx: dict, now: dt.datetime, out: dict) -> None:
             out["warnings"].append(f"default for {item['id']} not applied: {type(exc).__name__}: {exc}")
 
 
+def _answer_prompt(a: dict) -> str:
+    text = (a.get("answer_text") or a.get("answer") or "").strip()
+    if (a.get("origin") or {}).get("mode") == "deferred_tool":  # the run needs the question it asked
+        return f"You asked: {a.get('title') or ''}\n{a.get('body') or ''}\nThe owner answered: {text}".strip()
+    return text
+
+
 def _answered_waits(sr: Path, store: RunStore, out: dict) -> None:
     """Answered human waits -> `queued` with the answer as the resume prompt (launched after admission)."""
     for row in _rows(store, "waiting"):
@@ -300,7 +365,6 @@ def _answered_waits(sr: Path, store: RunStore, out: dict) -> None:
                    if (a.get("origin") or {}).get("purpose") != NOTICE and a["id"] not in seen]
         if not answers:
             continue
-        text = "\n\n".join((a.get("answer_text") or a.get("answer") or "").strip() for a in answers)
         for a in answers:
             if (a.get("origin") or {}).get("mode") == "deferred_tool":
                 # Where a PreToolUse hook can read it. The runner has no deferred-hook support yet,
@@ -309,7 +373,9 @@ def _answered_waits(sr: Path, store: RunStore, out: dict) -> None:
                                json.dumps({"item": a["id"], "answer": a.get("answer"),
                                            "text": a.get("answer_text")}))
         ap["answered"] = [*seen, *(a["id"] for a in answers)]
-        ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-answer", text), "reason": "answer"}
+        ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-answer",
+                                                    "\n\n".join(_answer_prompt(a) for a in answers)),
+                        "reason": "answer"}
         ap.pop("processed", None)
         if store.transition(row["run_id"], ["waiting"], "queued", wait_reason=None, start_args=sa):
             for a in answers:
@@ -323,14 +389,9 @@ def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict)
         sa = _sa(row)
         ap = _ap(sa)
         n = int(ap.get("crash_attempts", 0))
-        if n >= cap:
-            _escalate(store, items, row, "resume_attempts", out)
-            continue
-        if _git_branch(row.get("worktree")) is None or row.get("branch") is None:
-            _escalate(store, items, row, "head_unreadable", out)
-            continue
-        if _git_branch(row.get("worktree")) != row["branch"]:
-            _escalate(store, items, row, "head_moved", out)
+        code = "resume_attempts" if n >= cap else _head_code(row)
+        if code:
+            _escalate(store, items, row, code, out)
             continue
         ap["crash_attempts"] = n + 1
         ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-resume{n + 1}", RESUME_PREAMBLE),
@@ -349,8 +410,9 @@ def default_launcher(sr: Path) -> Callable[[list[str], str], int]:
         logs = _private_dir(ap_dir(sr) / "logs")
         with open(logs / f"{name}.log", "ab") as log:
             proc = subprocess.Popen(
-                [sys.executable, str(HERE / "delivery.py"), *args], stdin=subprocess.DEVNULL, stdout=log,
-                stderr=log, start_new_session=True, env={**os.environ, "LOOME_STATE_ROOT": str(sr)})
+                [sys.executable, "-B", str(HERE / "delivery.py"), *args], stdin=subprocess.DEVNULL, stdout=log,
+                stderr=log, start_new_session=True,
+                env={**os.environ, "LOOME_STATE_ROOT": str(sr), "PYTHONDONTWRITEBYTECODE": "1"})
         return proc.pid
     return launch
 
@@ -359,65 +421,92 @@ def _slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-.") or "item"
 
 
-def _worktree_add(repo: Path, path: Path, branch: str) -> None:
-    base = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
-                          capture_output=True, text=True, timeout=15).stdout.strip() or "HEAD"
+def _clone_run_dir(repo: Path, path: Path, branch: str) -> str:
+    """A local clone in the run directory (the whole repository lives under the working directory,
+    so a sandboxed `git commit` works), on a new branch, without any remote. Returns the base commit."""
+    fetch = _git(repo, "fetch", "--quiet", timeout=90)  # best effort: a stale base is not an error
+    base = _git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    start = (base.stdout.strip().split("/", 1)[-1] if base is not None and base.returncode == 0 and base.stdout.strip()
+             else "")
     path.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", branch, str(path), base],
-                          capture_output=True, text=True, timeout=120)
-    if proc.returncode != 0:
-        raise AutopilotError("git worktree add failed", "invalid")
+    argv = ["git", "clone", "-q", "--local", *(["--branch", start] if start else []), str(repo), str(path)]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        proc = None
+    if proc is None or proc.returncode != 0:
+        if path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+        raise AutopilotError("git clone failed", "clone_failed")
+    del fetch
+    head = _git(path, "rev-parse", "HEAD")
+    made = _git(path, "checkout", "-q", "-b", branch)
+    _git(path, "remote", "remove", "origin")  # nothing in the run can push anywhere
+    if head is None or made is None or head.returncode != 0 or made.returncode != 0:
+        shutil.rmtree(path, ignore_errors=True)
+        raise AutopilotError("git checkout failed", "clone_failed")
+    return head.stdout.strip()
 
 
 class _Ctx:
     """Everything the launch phase shares."""
 
-    def __init__(self, sr, store, cfg, items, ctx, launcher, intake_start, resolve_repo, sched_cfg, now, out):
+    def __init__(self, sr, store, cfg, items, ctx, launcher, intake_start, resolve_repo, intake_ready,
+                 sched_cfg, now, out):
         self.sr, self.store, self.cfg, self.items, self.hitl_ctx = sr, store, cfg, items, ctx
         self.launcher, self.intake_start, self.resolve_repo = launcher, intake_start, resolve_repo
-        self.sched_cfg, self.now, self.out = sched_cfg, now, out
+        self.intake_ready, self.sched_cfg, self.now, self.out = intake_ready, sched_cfg, now, out
         self.reserved = {"background": 0, "chat": 0}
 
     def limit(self, kind: str) -> int:
-        return int((self.cfg.get("slots") or {}).get(kind, 1)) - self.reserved[kind]
+        default = autopilot_config.DEFAULTS["slots"].get(kind, 1)
+        return int((self.cfg.get("slots") or {}).get(kind, default)) - self.reserved[kind]
 
 
 def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
-    """Worktree and branch, `intake start` (the T2 exception), prompt file: raises on failure."""
-    item = _ap(sa)["item"]
+    """Re-check the item, clone and branch, `intake start` (the T2 exception), prompt file.
+
+    Raises AutopilotError before anything external stays behind (the caller deletes the row); the
+    clone is removed again when `intake start` fails.
+    """
+    ap = _ap(sa)
+    item = ap["item"]
+    if c.intake_ready is None or item["id"] not in {i["id"] for i in c.intake_ready()}:
+        raise AutopilotError("the item is no longer accepted, auto-start and ready", "item_not_ready")
     repo = c.resolve_repo(item["repos"][0]) if c.resolve_repo else None
     if repo is None:
         raise AutopilotError("repo not resolvable", "no_repo")
     key = _slug(str(item.get("alias") or item["id"]))
     branch = f"autopilot/{key}"
-    path = ap_dir(c.sr) / "worktrees" / f"{_slug(item['repos'][0])}-{key}"
-    try:
-        _worktree_add(repo, path, branch)
-    except AutopilotError:
-        branch = f"autopilot/{key}-{row['run_id'][-6:]}"
-        path = ap_dir(c.sr) / "worktrees" / f"{_slug(item['repos'][0])}-{key}-{row['run_id'][-6:]}"
-        _worktree_add(repo, path, branch)
-    c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
+    path = ap_dir(c.sr) / "worktrees" / f"{_slug(item['repos'][0])}-{key}-{row['run_id'][-6:]}"
+    ap["base"] = _clone_run_dir(repo, path, branch)
     if c.intake_start is None:
+        shutil.rmtree(path, ignore_errors=True)
         raise AutopilotError("no intake start hook", "intake_start_failed")
     _log(c.sr, "t2_exception", what="intake start", item=item["id"], run_id=row["run_id"],
          note="creates and pushes the shared iteration record")
+    try:
+        c.intake_start(item["id"], key)
+    except Exception as exc:
+        shutil.rmtree(path, ignore_errors=True)
+        raise AutopilotError(f"intake start failed: {type(exc).__name__}", "intake_start_failed") from exc
     c.out["t2_exceptions"].append({"what": "intake start", "item": item["id"]})
-    c.intake_start(item["id"], key)
+    c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
-    pfile = _prompt_file(c.sr, row["run_id"], BACKGROUND_PROMPT.format(
+    sa["cwd"] = str(path)
+    sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], BACKGROUND_PROMPT.format(
         ref=item.get("alias") or item["id"], kind=item.get("kind") or "work", title=item.get("title") or "",
         summary=summary))
-    sa.update(cwd=str(path), prompt_file=pfile, write_access=True)
+    sa["write_access"] = True
     if item.get("kind") in ((c.sched_cfg or {}).get("kind_task_type") or {}):
         sa["kind"] = item["kind"]
     else:
         sa.setdefault("task_type", "implement")
-    c.store.set_fields(row["run_id"], start_args=sa)
 
 
-def _start_args_for(row: dict, sa: dict) -> list[str]:
-    argv = ["run", "start", "--run-id", row["run_id"], "--cwd", sa["cwd"], "--prompt-file", sa["prompt_file"]]
+def _start_args_for(row: dict, sa: dict, nonce: str) -> list[str]:
+    argv = ["run", "start", "--run-id", row["run_id"], "--nonce", nonce, "--cwd", sa["cwd"],
+            "--prompt-file", sa["prompt_file"]]
     if sa.get("kind"):
         argv += ["--kind", sa["kind"]]
     else:
@@ -438,51 +527,55 @@ def _fail_row(c: _Ctx, row: dict, code: str) -> None:
     c.out["manual"].append({"run_id": row["run_id"], "code": code})
 
 
-def _launch_row(c: _Ctx, row: dict) -> bool:
-    """Claim a queued row under its slot kind and start or resume it detached. False: no slot."""
+def _launch_row(c: _Ctx, row: dict) -> str:
+    """Claim a queued row under its slot and start or resume it detached.
+
+    Returns "started", "no_slot" (the row stays queued) or "dropped" (a new item row that could not
+    be started: its row is deleted, nothing external is left behind) or "manual".
+    """
     sa = _sa(row)
     ap = _ap(sa)
     resume = ap.get("resume")
-    if not resume and not sa.get("cwd") and not ap.get("item"):
+    if resume:  # re-check before every resume: the worktree HEAD must still be on the branch
+        code = _head_code(row)
+        if code:
+            _escalate(c.store, c.items, row, code, c.out, from_status="queued")
+            return "manual"
+    elif not sa.get("cwd") and not ap.get("item"):
         _fail_row(c, row, "no_start_args")
-        return False
-    kind = _slot_kind(row)
-    if not slots.acquire(c.store, row["run_id"], kind, c.limit(kind), error_code=None, error_detail=None):
-        return False
+        return "manual"
+    nonce = uuid.uuid4().hex
+    ap["nonce"] = nonce
     ap.pop("resume", None)
     ap.pop("processed", None)
-    c.store.set_fields(row["run_id"], start_args=sa)
+    ap.pop("launcher", None)
+    kind = _slot_kind(row)
+    if not slots.acquire(c.store, row["run_id"], kind, c.limit(kind), start_args=sa, pid=None,
+                         pid_started_at=None, boot_time=None, error_code=None, error_detail=None):
+        return "no_slot"
     try:
         if resume:
-            pid = c.launcher(["run", "resume", "--run-id", row["run_id"], "--prompt-file", resume["prompt_file"]],
-                             row["run_id"])
+            c.launcher(["run", "resume", "--run-id", row["run_id"], "--nonce", nonce,
+                        "--prompt-file", resume["prompt_file"]], row["run_id"])
             c.out["started"].append({"run_id": row["run_id"], "mode": "resume", "reason": resume.get("reason")})
         else:
             if "item" in ap and not sa.get("cwd"):
                 _prepare_item_row(c, row, sa)
-            pid = c.launcher(_start_args_for(c.store.get_run(row["run_id"]), sa), row["run_id"])
-            c.out["started"].append({"run_id": row["run_id"], "mode": "start", "kind": row.get("kind")})
-            if row.get("kind") == "chat":
-                _chat_notice(c, row, sa)
+                c.store.set_fields(row["run_id"], start_args=sa)
+            c.launcher(_start_args_for(c.store.get_run(row["run_id"]), sa, nonce), row["run_id"])
+            c.out["started"].append({"run_id": row["run_id"], "mode": "start"})
     except AutopilotError as exc:
+        if "item" in ap and exc.code in ("item_not_ready", "no_repo", "clone_failed", "intake_start_failed"):
+            c.store.delete_run(row["run_id"], ("running",))
+            c.out["skipped"].append({"item": ap["item"]["id"], "reason": exc.code})
+            return "dropped"
         _fail_row(c, row, exc.code)
+        return "manual"
     except Exception as exc:  # noqa: BLE001 - never leave a claimed row `running` without a process
         _log(c.sr, "launch_failed", run_id=row["run_id"], error=f"{type(exc).__name__}: {exc}")
         _fail_row(c, row, "spawn_failed")
-    return True
-
-
-def _chat_notice(c: _Ctx, row: dict, sa: dict) -> None:
-    """Tell the chat thread the queued run has started, through the outlet contract (`reply`)."""
-    origin = sa.get("origin")
-    if not (isinstance(origin, dict) and origin.get("kind") == hitl.ORIGIN_CHAT):
-        return
-    try:
-        item = hitl.open_item(c.sr, hitl_type="clarification", title="Your request has started",
-                              body=CHAT_START_NOTICE, choices=["ok"], origin=origin, gate="chat_start", now=c.now)
-        hitl.answer(c.sr, item["id"], "ok", text=CHAT_START_NOTICE, by="autopilot:notice", **c.hitl_ctx)
-    except Exception as exc:  # noqa: BLE001 - the run is already started; the reply is best effort
-        c.out["warnings"].append(f"chat notice for {row['run_id']} failed: {type(exc).__name__}: {exc}")
+        return "manual"
+    return "started"
 
 
 def _quota_resume(c: _Ctx) -> None:
@@ -508,9 +601,11 @@ def _quota_resume(c: _Ctx) -> None:
             c.reserved["background"] += 1
 
 
-def _new_background(c: _Ctx, ready: Callable[[], list[dict]] | None) -> None:
+def _new_background(c: _Ctx) -> None:
+    ready = c.intake_ready
     if ready is None:
         return
+    tried: set[str] = set()
     while c.limit("background") - c.store.count("background") > 0:
         busy = {r.get("intake_ref") for s in OPEN_STATUSES for r in _rows(c.store, s)}
         picked = None
@@ -520,47 +615,64 @@ def _new_background(c: _Ctx, ready: Callable[[], list[dict]] | None) -> None:
             c.out["warnings"].append(f"intake not readable: {type(exc).__name__}: {exc}")
             return
         for item in candidates:
-            if item["id"] in busy:
+            if item["id"] in busy or item["id"] in tried:
                 continue
             repos = item.get("repos") or []
             if len(repos) != 1:
                 c.out["skipped"].append({"item": item["id"], "reason": "needs_exactly_one_repo"})
+                tried.add(item["id"])
                 continue
             if c.resolve_repo is None or c.resolve_repo(repos[0]) is None:
                 c.out["skipped"].append({"item": item["id"], "reason": "repo_not_resolvable"})
+                tried.add(item["id"])
                 continue
             picked = item
             break
         if picked is None:
             return
+        tried.add(picked["id"])
         run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
         c.store.create_run(run_id, kind="background", status="queued", intake_ref=picked["id"],
                            task_type="implement", start_args={"autopilot": {"item": {
                                k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos")}}})
-        if not _launch_row(c, c.store.get_run(run_id)):
+        result = _launch_row(c, c.store.get_run(run_id))
+        if result == "no_slot":  # nothing happened yet: the row is not worth keeping
+            c.store.delete_run(run_id)
             return
 
 
 def _finished(sr: Path, store: RunStore, items: _Items, out: dict) -> None:
-    """Rows that ended since the last tick: denials -> GATE items, ready -> H4, manual -> H6."""
+    """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
+    check), manual -> H6. Quota-waiting rows are `quota_runs`' and never touched here."""
     for status in ("ready", "manual", "waiting"):
         for row in _rows(store, status):
+            if status == "waiting" and row.get("wait_reason") == "quota":
+                continue
             sa = _sa(row)
             ap = _ap(sa)
             if ap.get("processed") == status:
                 continue
-            opened = []
+            opened: list[str] = []
             denials = [{**d, "_class": classify_denial(d)} for d in sa.get("denials") or [] if isinstance(d, dict)]
-            gated = [d for d in denials if d["_class"] in ("EQ", "GATE")]
-            if gated:
-                opened.append(items.gate(row, gated)["id"])
+            raised = [d for d in denials if d["_class"] != "SKIP"]
+            if raised:
+                hard = any(d["_class"] in ("EQ", "GATE") for d in raised)
+                opened.append(items.gate(row, raised, hard)["id"])
             out["denials"].extend({"run_id": row["run_id"], "tool": d.get("tool"), "class": d["_class"]}
                                   for d in denials)
-            if status == "ready" and row.get("kind") == "background":
-                opened.append(items.h4(row)["id"])
+            final = status
+            if status == "ready" and ap.get("item"):
+                code = _branch_ready(row, ap)
+                if code:
+                    final = "manual"
+                    store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code)
+                    out["manual"].append({"run_id": row["run_id"], "code": code})
+                    opened.append(items.h6(row, code)["id"])
+                else:
+                    opened.append(items.h4(row)["id"])
             elif status == "manual":
                 opened.append(items.h6(row, row.get("error_code") or "manual")["id"])
-            ap["processed"] = status
+            ap["processed"] = final
             ap["items"] = [*ap.get("items", []), *opened]
             store.set_fields(row["run_id"], start_args=sa)
 
@@ -589,29 +701,50 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
         os.close(fd)  # closing releases the flock
 
 
+def _phase(out: dict, sr: Path, name: str, fn: Callable[..., Any], *args: Any) -> Any:
+    """One tick phase: a failure is recorded and the tick goes on to the next phase."""
+    try:
+        return fn(*args)
+    except Exception as exc:  # noqa: BLE001
+        out["errors"].append({"phase": name, "error": f"{type(exc).__name__}: {exc}"})
+        _log(sr, "phase_failed", phase=name, error=f"{type(exc).__name__}: {exc}")
+        return None
+
+
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg) -> dict:
     out: dict[str, Any] = {
-        "busy": False, "at": _iso(now), "wake_consumed": wake.consume(sr), "enabled": False,
+        "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "manual": [], "requeued": [], "answered": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [],
-        "quota_resume": None, "admission": None, "warnings": []}
+        "quota_resume": None, "admission": None, "warnings": [], "errors": []}
+    # The job file's QueueDirectories and log paths need these to exist.
+    _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
+    out["wake_consumed"] = _phase(out, sr, "wake", wake.consume, sr) or 0
     try:
         cfg = autopilot_config.load(sr)
     except autopilot_config.AutopilotConfigError as exc:
         out["warnings"].append(str(exc))
         cfg = {**autopilot_config.DEFAULTS, "enabled": False}
     out["enabled"] = bool(cfg.get("enabled"))
+    store = items = None
     if out["enabled"]:
-        store = RunStore(default_db_path(sr))
-        items = _Items(sr, ctx, now)
-        _check_liveness(store, now, reader, out)
-    _apply_defaults(sr, ctx, now, out)
+        try:
+            store = RunStore(default_db_path(sr))
+            items = _Items(sr, ctx, now)
+        except Exception as exc:  # noqa: BLE001
+            out["errors"].append({"phase": "run_store", "error": f"{type(exc).__name__}: {exc}"})
+            out["enabled"] = False
     if out["enabled"]:
-        _answered_waits(sr, store, out)
-        _interrupted(sr, store, items, cfg, out)
-        decision = admission.check("background", state_root=sr, config=cfg, reader=reader, record=True, now=now)
-        out["admission"] = {"admit": decision.admit, "reasons": decision.reasons}
-        if decision.admit:
+        _phase(out, sr, "liveness", _check_liveness, store, now, reader, out)
+    _phase(out, sr, "defaults", _apply_defaults, sr, ctx, now, out)
+    if out["enabled"]:
+        _phase(out, sr, "answers", _answered_waits, sr, store, out)
+        _phase(out, sr, "interrupted", _interrupted, sr, store, items, cfg, out)
+        decision = _phase(out, sr, "admission", lambda: admission.check(
+            "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
+        if decision is not None:
+            out["admission"] = {"admit": decision.admit, "reasons": decision.reasons}
+        if decision is not None and decision.admit:
             if sched_cfg is None:
                 try:
                     import quota_runs
@@ -619,21 +752,20 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                 except Exception as exc:  # noqa: BLE001 - quota resumes are skipped, the rest goes on
                     out["warnings"].append(f"scheduling config unusable: {exc}")
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
-                     sched_cfg, now, out)
-            _quota_resume(c)
-            for row in _rows(store, "queued"):  # resumes and bot-queued chat runs first
-                _launch_row(c, row)
-            _new_background(c, intake_ready)
-        _finished(sr, store, items, out)
+                     intake_ready, sched_cfg, now, out)
+            _phase(out, sr, "quota_resume", _quota_resume, c)
+            _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
+            _phase(out, sr, "new_work", _new_background, c)
+        _phase(out, sr, "finished", _finished, sr, store, items, out)
         out["items_opened"] = items.opened
     try:
         out["flushed"] = hitl.flush(sr, **ctx)
     except Exception as exc:  # noqa: BLE001
         out["warnings"].append(f"hitl flush failed: {type(exc).__name__}: {exc}")
-    _write_private(last_tick_path(sr), json.dumps(
+    _phase(out, sr, "last_tick", lambda: _write_private(last_tick_path(sr), json.dumps(
         {"at": out["at"], "enabled": out["enabled"], "admission": out["admission"],
          "started": len(out["started"]), "interrupted": len(out["interrupted"]),
-         "warnings": out["warnings"]}))
+         "warnings": out["warnings"], "errors": out["errors"]})))
     return out
 
 
@@ -658,7 +790,9 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
     out = {
         "enabled": bool(cfg.get("enabled")),
         "admission": {"admit": decision.admit, "reasons": decision.reasons},
-        "slots": {k: {"used": used[k], "limit": int((cfg.get("slots") or {}).get(k, 0))} for k in used},
+        "slots": {k: {"used": used[k], "limit": int((cfg.get("slots") or {}).get(
+            k, autopilot_config.DEFAULTS["slots"].get(k, 1)))} for k in used},
+        "warnings": ["`models` is set but background runs do not apply it yet"] if cfg.get("models") else [],
         "runs": by_status,
         "hitl": {"open": len(open_items),
                  "first": [{"id": i["id"], "title": i["title"], "choices": i.get("choices") or []}
@@ -682,6 +816,7 @@ def render_status(s: dict) -> str:
     lines += [f"  {i['id']} {i['title']} [{' / '.join(i['choices'])}]" for i in s["hitl"]["first"]]
     lt = s["last_tick"]
     lines.append(f"last tick: {lt['at'] if lt else 'never'}")
+    lines += [f"warning: {w}" for w in s.get("warnings") or []]
     return "\n".join(lines)
 
 
@@ -713,7 +848,15 @@ def render_trigger(state_root: Path | str, *, workdir: Path | str | None = None,
         "STATE_ROOT": str(sr), "HOME": str(Path.home()), "USER": os.environ.get("USER") or Path.home().name,
         "LOG_DIR": str(ap_dir(sr) / "logs"), "WORKDIR": str(workdir or Path.home()),
     }
+    extra = {}
+    root = Path(adapters_root) if adapters_root else Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
+    try:  # the runner adapter names the absolute host binary the job's runs need
+        for runner in discover_runners(root).values():
+            extra.update(getattr(runner, "job_env", lambda: {})())
+    except Exception:  # noqa: BLE001 - no runner adapter: the job still prints
+        pass
+    values["EXTRA_ENV"] = "".join(f"\n    <key>{escape(k)}</key><string>{escape(v)}</string>" for k, v in sorted(extra.items()))
     text = trigger_template(adapters_root).read_text(encoding="utf-8")
     for key, value in values.items():
-        text = text.replace(f"@{key}@", escape(value))
+        text = text.replace(f"@{key}@", value if key == "EXTRA_ENV" else escape(value))
     return text

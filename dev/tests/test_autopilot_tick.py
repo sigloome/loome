@@ -25,6 +25,7 @@ sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
 sys.path.insert(0, str(REPO))
 
 import autopilot  # noqa: E402
+from dev.tests.test_delivery import DeliveryTestCase  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 from core.workflow import liveness, wake  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
@@ -119,6 +120,32 @@ class Base(unittest.TestCase):
         git("worktree", "add", "-q", "-b", branch, str(wt), cwd=repo)
         return wt
 
+    def item_row(self, run_id, status, commits=1, pushed=False, branch="autopilot/x", item="i1", **fields):
+        """A background item row with a real local clone on its branch, `commits` ahead of its base."""
+        repo = self.make_repo(name=f"src-{run_id}")
+        path = self.tmp / f"clone-{run_id}"
+        git("clone", "-q", "--local", str(repo), str(path))
+        git("checkout", "-q", "-b", branch, cwd=path)
+        base = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        if not pushed:
+            git("remote", "remove", "origin", cwd=path)
+        for n in range(commits):
+            (path / f"f{n}.txt").write_text("y")
+            git("add", ".", cwd=path)
+            git("commit", "-q", "-m", f"c{n}", cwd=path)
+        sa = fields.pop("start_args", {})
+        sa.setdefault("autopilot", {}).update(item={"id": item, "alias": "IN-1"}, base=base)
+        self.mk(run_id, status, intake_ref=item, worktree=str(path), branch=branch, start_args=sa, **fields)
+        return path
+
+    def waiting_row(self, run_id="r1", **fields):
+        repo = self.make_repo(name=f"w-{run_id}")
+        wt = self.make_worktree(repo, branch=f"autopilot/{run_id}")
+        self.mk(run_id, "waiting", wait_reason="human", session_id="s1", worktree=str(wt),
+                branch=f"autopilot/{run_id}", start_args={"cwd": str(wt), "prompt_file": "p"}, **fields)
+        return wt
+
     def mk(self, run_id, status, kind="background", **fields):
         self.store().create_run(run_id, kind=kind, status=status, **fields)
 
@@ -149,7 +176,7 @@ class LockAndWakeTests(Base):
             gate.wait(5)
             return 1
 
-        self.mk("q1", "queued", kind="chat", start_args={"cwd": str(self.tmp), "prompt_file": "p", "task_type": "t"})
+        self.mk("q1", "queued", start_args={"cwd": str(self.tmp), "prompt_file": "p", "task_type": "t"})
         t = threading.Thread(target=lambda: results.append(self.tick(launcher=slow)))
         t.start()
         self.assertTrue(inside.wait(5))
@@ -167,17 +194,60 @@ class LockAndWakeTests(Base):
         self.assertEqual(list(wake.wake_dir(self.sr).iterdir()), [])
 
 
+    def test_ap_tick_ac2_odd_wake_entries_never_loop(self):
+        """[AP-TICK.AC2] a symlink or an empty directory is removed; a non-empty directory is left and not counted."""
+        d = wake.wake_dir(self.sr)
+        d.mkdir(parents=True)
+        outside = self.tmp / "keep.txt"
+        outside.write_text("x")
+        (d / "link").symlink_to(outside)
+        (d / "empty").mkdir()
+        (d / "full").mkdir()
+        (d / "full" / "f").write_text("x")
+        self.tick()
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["full"])
+        self.assertTrue(outside.exists())
+
+
 class LivenessTests(Base):
-    def test_ap_tick_ac3_boot_change_marks_interrupted(self):
-        """[AP-TICK.AC3] a changed boot time interrupts running rows (and the resume is queued)."""
+    def test_ap_tick_ac3_boot_change_with_a_dead_pid_marks_interrupted(self):
+        """[AP-TICK.AC3] a changed boot identity plus a dead process names boot_changed (and the resume is queued)."""
         repo = self.make_repo()
         wt = self.make_worktree(repo)
-        self.mk("r1", "running", pid=os.getpid(), pid_started_at=liveness.process_started_at(os.getpid()),
+        p = subprocess.Popen(["true"])
+        p.wait()
+        self.mk("r1", "running", pid=p.pid, pid_started_at="Thu Jan  1 00:00:00 1970",
                 boot_time="boot-old", worktree=str(wt), branch="autopilot/x",
                 start_args={"cwd": str(wt), "prompt_file": "p"})
         out = self.tick()
         self.assertEqual(out["interrupted"], [{"run_id": "r1", "reason": "boot_changed"}])
         self.assertEqual(self.launched[0][0][:3], ["run", "resume", "--run-id"])
+
+    def test_ap_tick_ac3_boot_change_alone_keeps_a_live_process(self):
+        """[AP-TICK.AC3] a changed boot identity does not interrupt a run whose process still matches."""
+        self.mk("r1", "running", pid=os.getpid(), pid_started_at=liveness.process_started_at(os.getpid()),
+                boot_time="boot-old")
+        self.assertEqual(self.tick()["interrupted"], [])
+        self.assertEqual(self.row("r1")["status"], "running")
+
+    def test_ap_tick_ac3_live_launcher_keeps_a_pidless_run(self):
+        """[AP-TICK.AC3] a run whose agent pid is not recorded yet is alive while its launcher lives."""
+        me = {"pid": os.getpid(), "started_at": liveness.process_started_at(os.getpid())}
+        self.mk("r1", "running", start_args={"autopilot": {"nonce": "n", "launcher": me}})
+        with mock.patch.object(autopilot, "STARTING_GRACE_S", -1):  # past the grace window
+            self.assertEqual(self.tick()["interrupted"], [])
+            self.store().set_fields("r1", start_args={"autopilot": {"nonce": "n", "launcher": {"pid": 2 ** 22 - 3}}})
+            self.assertEqual(self.tick()["interrupted"][0]["reason"], "pid_gone")
+
+    @unittest.skipUnless(liveness.process_started_at(os.getpid()), "ps unavailable")
+    def test_ap_tick_ac3_liveness_ignores_the_caller_locale(self):
+        """[AP-TICK.AC3] the process start time is read with a fixed locale and zone."""
+        with mock.patch.dict(os.environ, {"LC_ALL": "de_DE.UTF-8", "LANG": "de_DE.UTF-8", "TZ": "Asia/Tokyo"}):
+            a = liveness.process_started_at(os.getpid())
+        with mock.patch.dict(os.environ, {"LC_ALL": "C", "TZ": "UTC"}):
+            b = liveness.process_started_at(os.getpid())
+        self.assertEqual(a, b)
+        self.assertTrue(liveness.same_process(os.getpid(), a))
 
     def test_ap_tick_ac4_dead_pid_marks_interrupted(self):
         """[AP-TICK.AC4] a pid that no longer exists interrupts the row."""
@@ -256,7 +326,7 @@ class ResumeTests(Base):
 
     def test_ap_tick_ac7_answered_human_wait_resumes_with_the_answer(self):
         """[AP-TICK.AC7] the answer text becomes the resume prompt; the item is consumed."""
-        self.mk("r1", "waiting", wait_reason="human", session_id="s1", start_args={"cwd": str(self.tmp), "prompt_file": "p"})
+        self.waiting_row()
         item = hitl.open_item(self.sr, hitl_type="clarification", title="which?", choices=["A", "B"],
                               origin={"kind": "run", "mode": "question", "run_id": "r1"})
         hitl.answer(self.sr, item["id"], "A", text="use A because it is smaller", by="owner")
@@ -272,7 +342,7 @@ class ResumeTests(Base):
 
     def test_ap_tick_ac7_deferred_tool_answer_is_written_for_the_hook(self):
         """[AP-TICK.AC7] a deferred tool call: the answer file is written, and the run is resumed as a plain question."""
-        self.mk("r1", "waiting", wait_reason="human", session_id="s1", start_args={"cwd": str(self.tmp), "prompt_file": "p"})
+        self.waiting_row()
         item = hitl.open_item(self.sr, hitl_type="permission_admin", title="run tests?", choices=["allow", "deny"],
                               origin={"kind": "run", "mode": "deferred_tool", "run_id": "r1"})
         hitl.answer(self.sr, item["id"], "allow", by="owner")
@@ -280,6 +350,22 @@ class ResumeTests(Base):
         data = json.loads((self.sr / "autopilot" / "answers" / "r1.json").read_text())
         self.assertEqual(data["answer"], "allow")
         self.assertEqual(self.launched[0][0][:2], ["run", "resume"])
+        prompt = Path(self.launched[0][0][self.launched[0][0].index("--prompt-file") + 1]).read_text()
+        self.assertIn("run tests?", prompt)  # the run is told the question it asked
+        self.assertIn("allow", prompt)
+
+    def test_ap_tick_ac7_head_is_rechecked_before_every_resume(self):
+        """[AP-TICK.AC6] a HEAD that moved after the row was queued stops the resume (no launch, manual)."""
+        wt = self.interrupted(attempts=0)
+        self.tick  # noqa: B018 - queued below, moved before the launch phase
+        self.store().transition("r1", ["interrupted"], "queued", start_args={
+            "cwd": str(wt), "prompt_file": "p",
+            "autopilot": {"resume": {"prompt_file": str(self.tmp / "p.md"), "reason": "answer"}}})
+        git("checkout", "-q", "-b", "elsewhere", cwd=wt)
+        out = self.tick()
+        self.assertEqual(self.launched, [])
+        self.assertEqual((self.row("r1")["status"], self.row("r1")["error_code"]), ("manual", "head_moved"))
+        self.assertEqual(out["manual"], [{"run_id": "r1", "code": "head_moved"}])
 
 
 class DefaultsTests(Base):
@@ -307,7 +393,7 @@ class DefaultsTests(Base):
     def test_ap_tick_ac14_disabled_applies_defaults_but_starts_nothing(self):
         """[AP-TICK.AC14] enabled=false: deadline defaults still apply, nothing starts or changes."""
         self.config(enabled=False)
-        self.mk("q1", "queued", kind="chat", start_args={"cwd": str(self.tmp), "prompt_file": "p", "task_type": "t"})
+        self.mk("q1", "queued", start_args={"cwd": str(self.tmp), "prompt_file": "p", "task_type": "t"})
         self.mk("r1", "running", pid=999999, boot_time="old")
         soft, hard = self.make_items()
         out = self.tick(intake_ready=lambda: [{"id": "i1", "repos": ["r"]}])
@@ -329,7 +415,7 @@ class StartTests(Base):
     def test_ap_tick_ac9_admission_pause_starts_nothing_and_status_shows_reasons(self):
         """[AP-TICK.AC9] a paused admission skips every start and resume; status names the reasons."""
         self.reader.pressure = "critical"
-        self.mk("q1", "queued", kind="chat", start_args={"cwd": str(self.tmp), "prompt_file": "p", "task_type": "t"})
+        self.mk("q1", "queued", start_args={"cwd": str(self.tmp), "prompt_file": "p", "task_type": "t"})
         self.mk("w1", "waiting", wait_reason="human", session_id="s")
         out = self.tick(intake_ready=lambda: self.items(), intake_start=self.start_hook,
                         resolve_repo=lambda n: self.make_repo())
@@ -375,53 +461,134 @@ class StartTests(Base):
         self.assertEqual(out["skipped"], [{"item": "i0", "reason": "needs_exactly_one_repo"}])
         self.assertEqual(self.started_items, [("i1", "IN-1")])
 
-    def test_ap_tick_ac11_queued_chat_runs_start_under_the_chat_slot(self):
-        """[AP-TICK.AC11] queued chat rows take chat slots (limit 2), not background ones."""
-        for k in range(3):
-            self.mk(f"c{k}", "queued", kind="chat",
-                    start_args={"cwd": str(self.tmp), "prompt_file": "p", "task_type": "chat"})
-        self.mk("bg", "running", pid=os.getpid(), pid_started_at=liveness.process_started_at(os.getpid()),
-                boot_time="boot-1")
-        self.tick()
-        starts = [a for a, _ in self.launched if a[:2] == ["run", "start"]]
-        self.assertEqual(len(starts), 2)
-        self.assertEqual(starts[0][starts[0].index("--task-type") + 1], "chat")
-        self.assertEqual(sorted(r["status"] for r in self.store().list_runs(kind="chat")),
-                         ["queued", "running", "running"])
+    def test_ap_tick_ac11_queued_chat_rows_are_left_alone(self):
+        """[AP-TICK.AC11] a chat row is the bot's: the tick never starts, resumes or reports it.
 
-    def test_ap_tick_ac11_chat_notice_goes_through_the_outlet_reply(self):
-        """[AP-TICK.AC11] a queued chat run's start is announced with the outlet contract's reply."""
-        root = self.tmp / "loome"
-        d = root / "adapters" / "stubchat" / "handoff"
-        d.mkdir(parents=True)
-        (d / "outlet.py").write_text(STUB_OUTLET)
-        (self.sr / "identities.json").write_text(json.dumps(
-            {"me": {"channels": {"stubadapter": {"actor_id": "owner-1"}}}}))
-        ctx = {"loome_root": root, "handoff_cfg": {"allowed_targets": {"users": ["owner-1"]}},
-               "delivery_cfg": {"roles": {"owner": "me"}, "hitl": {"default_adapter": "stubadapter"}}}
-        origin = {"kind": "chat_thread", "outlet": "stubchat", "thread": {"kind": "dm", "id": "owner-1"}}
-        self.mk("c1", "queued", kind="chat", start_args={"cwd": str(self.tmp), "prompt_file": "p",
-                                                         "task_type": "chat", "origin": origin})
-        self.tick(hitl_ctx=ctx)
-        sent = [json.loads(x)["text"] for x in (self.tmp / "stub.log").read_text().splitlines()]
-        self.assertEqual(sent, [autopilot.CHAT_START_NOTICE])
+        Known gap: a bot-queued chat run needs a later step that delivers its final reply.
+        """
+        self.mk("c1", "queued", kind="chat", start_args={"cwd": str(self.tmp), "prompt_file": "p", "task_type": "chat"})
+        self.mk("c2", "running", kind="chat", pid=999999, boot_time="old")
+        self.mk("c3", "ready", kind="chat", start_args={})
+        self.tick()
+        self.assertEqual(self.launched, [])
+        self.assertEqual([self.row(k)["status"] for k in ("c1", "c2", "c3")], ["queued", "running", "ready"])
+        self.assertEqual(hitl.list_items(self.sr), [])
+
+    def test_ap_tick_ac10_item_cloned_without_a_remote_on_its_own_branch(self):
+        """[AP-TICK.AC10] the run directory is a local clone on autopilot/<key> with no remote and a recorded base."""
+        repo = self.make_repo()
+        self.tick(intake_ready=lambda: self.items(1), intake_start=self.start_hook, resolve_repo=lambda n: repo)
+        row = self.store().list_runs(kind="background")[0]
+        wt = Path(row["worktree"])
+        remotes = subprocess.run(["git", "-C", str(wt), "remote"], capture_output=True, text=True).stdout
+        self.assertEqual(remotes.strip(), "")
+        head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(row["start_args"]["autopilot"]["base"], head)
+        self.assertEqual(autopilot._git_branch(str(wt)), "autopilot/IN-1")
+        nonce = row["start_args"]["autopilot"]["nonce"]
+        self.assertEqual(self.launched[0][0][self.launched[0][0].index("--nonce") + 1], nonce)
+        self.assertIsNone(row["pid"])
+
+    def test_ap_tick_ac10_item_no_longer_ready_is_dropped_without_a_trace(self):
+        """[AP-TICK.AC10] an item that is not eligible any more at launch: no row, no clone, no intake start."""
+        repo = self.make_repo()
+        calls = []
+
+        def ready():
+            calls.append(1)
+            return self.items(1) if len(calls) == 1 else []
+        out = self.tick(intake_ready=ready, intake_start=self.start_hook, resolve_repo=lambda n: repo)
+        self.assertEqual(self.started_items, [])
+        self.assertEqual(self.launched, [])
+        self.assertEqual(self.store().list_runs(kind="background"), [])
+        self.assertEqual(out["skipped"], [{"item": "i1", "reason": "item_not_ready"}])
+
+    def test_ap_tick_ac10_failed_intake_start_removes_the_clone_and_the_row(self):
+        """[AP-TICK.AC10] `intake start` failing leaves neither a clone nor a row behind."""
+        repo = self.make_repo()
+
+        def boom(item_id, key):
+            raise RuntimeError("down")
+        out = self.tick(intake_ready=lambda: self.items(1), intake_start=boom, resolve_repo=lambda n: repo)
+        self.assertEqual(out["skipped"], [{"item": "i1", "reason": "intake_start_failed"}])
+        self.assertEqual(self.store().list_runs(kind="background"), [])
+        wts = self.sr / "autopilot" / "worktrees"
+        self.assertEqual(list(wts.iterdir()) if wts.exists() else [], [])
+        self.assertEqual(self.launched, [])
+
+    def test_ap_tick_ac10_slow_launcher_racing_a_tick_is_not_started_twice(self):
+        """[AP-TICK.AC10] a claimed row whose launcher has not adopted it yet: later ticks leave it be, the
+        late adoption is the only one, and the row then counts as alive through its launcher."""
+        self.mk("q1", "queued", start_args={"cwd": str(self.tmp), "prompt_file": "p", "task_type": "t"})
+        self.tick()
+        row = self.row("q1")
+        nonce = row["start_args"]["autopilot"]["nonce"]
+        self.assertEqual((row["status"], row["pid"]), ("running", None))
+        self.assertEqual(len(self.launched), 1)
+        self.assertEqual(self.tick()["interrupted"], [])  # within the grace window
+        self.assertEqual(len(self.launched), 1)
+        me = {"pid": os.getpid(), "started_at": liveness.process_started_at(os.getpid())}
+        sa = row["start_args"]
+        sa["autopilot"]["launcher"] = me
+        self.assertTrue(self.store().adopt("q1", nonce, start_args=sa, pid=os.getpid()))  # the slow launcher arrives
+        self.assertFalse(self.store().adopt("q1", nonce, start_args=sa))  # nobody else can
+        with mock.patch.object(autopilot, "STARTING_GRACE_S", -1):
+            self.assertEqual(self.tick()["interrupted"], [])
+        self.assertEqual(len(self.launched), 1)
+
+    def test_ap_tick_ac10_stale_nonce_final_write_is_refused(self):
+        """[AP-TICK.AC10] after the tick re-claims a run, the replaced process cannot end the new execution."""
+        self.mk("q1", "queued", start_args={"cwd": str(self.tmp), "prompt_file": "p", "task_type": "t"})
+        self.tick()
+        old = self.row("q1")["start_args"]["autopilot"]["nonce"]
+        self.store().transition("q1", ["running"], "interrupted")
+        self.store().transition("q1", ["interrupted"], "queued")
+        self.tick()  # claims again with a new nonce
+        self.assertNotEqual(self.row("q1")["start_args"]["autopilot"]["nonce"], old)
+        self.assertFalse(self.store().transition("q1", ["running"], "ready", nonce=old))
+        self.assertEqual(self.row("q1")["status"], "running")
+
+    def test_ap_tick_ac10_launch_failure_goes_manual_not_running(self):
+        """[AP-TICK.AC10] a launcher that raises never leaves a claimed row running without a process."""
+        def broken(args, name):
+            raise OSError("no exec")
+        self.mk("q1", "queued", start_args={"cwd": str(self.tmp), "prompt_file": "p", "task_type": "t"})
+        out = self.tick(launcher=broken)
+        self.assertEqual((self.row("q1")["status"], self.row("q1")["error_code"]), ("manual", "spawn_failed"))
+        self.assertEqual(out["manual"], [{"run_id": "q1", "code": "spawn_failed"}])
 
 
 class FinishedTests(Base):
     def test_ap_tick_ac15_ready_row_opens_one_h4_item_across_ticks(self):
-        """[AP-TICK.AC15] a ready background row gets one acceptance item, however often the tick runs."""
-        self.mk("r1", "ready", intake_ref="i1", branch="autopilot/IN-1", worktree="/w", start_args={})
+        """[AP-TICK.AC15] a ready item row with commits and nothing pushed gets one acceptance item."""
+        self.item_row("r1", "ready")
         for _ in range(3):
             self.tick()
         items = self.open_items("H4")
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["hitl_type"], "acceptance_release")
         self.assertIsNone(items[0]["default"])  # keeps waiting at the deadline
+        self.assertEqual(self.row("r1")["status"], "ready")
         self.assertEqual(len(hitl.list_items(self.sr)), 1)
 
+    def test_ap_tick_ac15_branch_check_failures_go_manual_with_h6(self):
+        """[AP-TICK.AC15] no commits, a pushed branch or a moved HEAD never reach H4: manual and H6."""
+        self.item_row("nocommit", "ready", commits=0, branch="autopilot/a")
+        self.item_row("pushed", "ready", pushed=True, branch="autopilot/b")
+        moved = self.item_row("moved", "ready", branch="autopilot/c")
+        git("checkout", "-q", "-b", "elsewhere", cwd=moved)
+        self.tick()
+        codes = {k: self.row(k)["error_code"] for k in ("nocommit", "pushed", "moved")}
+        self.assertEqual(codes, {"nocommit": "no_commits", "pushed": "branch_pushed", "moved": "head_moved"})
+        self.assertEqual({self.row(k)["status"] for k in codes}, {"manual"})
+        self.assertEqual(self.open_items("H4"), [])
+        self.assertEqual(len(self.open_items("H6")), 3)
+
     def test_ap_tick_ac16_gate_denial_opens_a_hard_gate_item(self):
-        """[AP-TICK.AC16] a user-denied request: permission_admin, hard gate, default "do not"."""
-        denials = [{"tool": "Bash", "source": "user"}, {"tool": "Read", "source": "policy"}]
+        """[AP-TICK.AC16] a user-denied request: one hard-gate item, default "do not", no deadline."""
+        denials = [{"tool": "Bash", "source": "user", "command_prefix": "rm"},
+                   {"tool": "Read", "source": "policy", "path_class": "home"},
+                   {"tool": "Glob", "source": "policy", "class": "SKIP"}]
         self.mk("r1", "ready", intake_ref="i1", start_args={"denials": denials})
         out = self.tick()
         gate = self.open_items("GATE")
@@ -429,12 +596,36 @@ class FinishedTests(Base):
         item = gate[0]
         self.assertEqual((item["hitl_type"], item["hard_gate"], item["default"]),
                          ("permission_admin", True, "do not"))
+        self.assertIsNone(item.get("deadline"))
         self.assertIn("Bash", item["body"])
-        self.assertNotIn("Read", item["body"])  # a SKIP denial is not raised
-        self.assertEqual(sorted(d["class"] for d in out["denials"]), ["GATE", "SKIP"])
+        self.assertIn("command prefix rm", item["body"])
+        self.assertIn("Read", item["body"])  # unclassified denials are never silently skipped
+        self.assertNotIn("Glob", item["body"])  # only an explicit SKIP is not raised
+        self.assertEqual(sorted(d["class"] for d in out["denials"]), ["GATE", "SKIP", "UNKNOWN"])
         self.assertEqual(autopilot.classify_denial({"tool": "x", "class": "EQ"}), "EQ")
         self.tick()
         self.assertEqual(len(self.open_items("GATE")), 1)
+
+    def test_ap_tick_ac16_unclassified_denials_are_one_non_blocking_notice(self):
+        """[AP-TICK.AC16] only unknown denials: one notice per run, not a hard gate, nothing applied by default."""
+        denials = [{"tool": "Read", "source": "policy"}, {"tool": "Write", "source": "policy"}]
+        self.mk("r1", "ready", start_args={"denials": denials})
+        self.tick()
+        self.tick()
+        gate = self.open_items("GATE")
+        self.assertEqual(len(gate), 1)
+        self.assertFalse(gate[0].get("hard_gate"))
+        self.assertIsNone(gate[0]["default"])
+        self.assertIn("Read", gate[0]["body"])
+        self.assertIn("Write", gate[0]["body"])
+
+    def test_ap_tick_ac16_quota_waiting_rows_are_not_ours(self):
+        """[AP-TICK.AC16] a row waiting for quota is quota_runs' alone: no item, no start_args write."""
+        self.mk("w1", "waiting", wait_reason="quota", start_args={"denials": [{"tool": "Bash", "source": "user"}]})
+        before = self.row("w1")
+        self.tick()
+        self.assertEqual(self.open_items(), [])
+        self.assertEqual(self.row("w1")["start_args"], before["start_args"])
 
     def test_ap_tick_ac17_manual_row_gets_an_h6_item(self):
         """[AP-TICK.AC17] a row another path left manual is raised once as H6."""
@@ -470,7 +661,7 @@ class StatusTests(Base):
         self.assertEqual(st["slots"]["background"], {"used": 0, "limit": 1})
         self.assertEqual({k: len(v) for k, v in st["runs"].items()}, {"ready": 1, "waiting": 1})
         self.assertEqual(st["runs"]["ready"][0]["branch"], "b")
-        self.assertEqual(st["hitl"]["open"], 2)
+        self.assertEqual(st["hitl"]["open"], 1)
         which = [i for i in st["hitl"]["first"] if i["title"] == "which?"]
         self.assertEqual(which[0]["choices"], ["A", "B"])
         self.assertIsNotNone(st["last_tick"])
@@ -492,8 +683,10 @@ class StatusTests(Base):
         self.assertEqual(plist["StartInterval"], 300)
         self.assertTrue(plist["AbandonProcessGroup"])
         self.assertIn("ThrottleInterval", plist)
-        self.assertEqual(plist["ProgramArguments"][2:], ["autopilot", "tick"])
-        self.assertTrue(Path(plist["ProgramArguments"][1]).is_absolute())
+        self.assertEqual(plist["ProgramArguments"][1:2] + plist["ProgramArguments"][3:], ["-B", "autopilot", "tick"])
+        self.assertTrue(Path(plist["ProgramArguments"][2]).is_absolute())
+        self.assertEqual(plist["EnvironmentVariables"]["PYTHONDONTWRITEBYTECODE"], "1")
+        self.assertIn("create", text)  # the job notes that a first tick creates the directories
         self.assertEqual(plist["EnvironmentVariables"]["HOME"], str(self.home))
         self.assertIn("USER", plist["EnvironmentVariables"])
         self.assertEqual(list(self.home.rglob("*.plist")), [])
@@ -530,28 +723,79 @@ class StatusTests(Base):
         self.assertIsNotNone(data["last_tick"])
 
 
+class HooksTests(DeliveryTestCase):
+    """[AP-TICK.AC29] the closures `delivery.py` wires into the tick, on a real throwaway project."""
+
+    def hooks(self):
+        import types
+        import delivery
+        env = mock.patch.dict(os.environ, {**self.env, "LOOME_STATE_ROOT": str(self.tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        old = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, old)
+        return delivery.autopilot_hooks(types.SimpleNamespace(config=None, db=None))
+
+    def test_ap_tick_ac29_ready_start_and_resolve_repo_closures(self):
+        """[AP-TICK.AC29] only accepted auto-start items are ready; repos resolve to a sibling checkout; start works."""
+        ok = self.add("m5", "login broken", "chat", "--requester", "alice", "--kind", "bug", "--repo", "svc")
+        self.ok("intake", "repro", ok["alias"], "--evidence", "x", "--by", "agent")
+        self.add("m6", "not accepted yet", "chat", "--repo", "svc")
+        hooks = self.hooks()
+        ready = hooks["intake_ready"]()
+        self.assertEqual([(i["alias"], i["repos"], i["kind"]) for i in ready], [(ok["alias"], ["svc"], "bug")])
+        self.assertIsNone(hooks["resolve_repo"]("svc"))
+        sibling = self.repo.parent / "svc"
+        sibling.mkdir()
+        self.assertEqual(hooks["resolve_repo"]("svc"), sibling.resolve())
+        hooks["intake_start"](ready[0]["id"], "k1")
+        self.assertEqual(self.ok("intake", "show", ok["alias"])["status"], "linked")
+
+
 class RunnerPortTests(unittest.TestCase):
-    def test_ap_tick_ac19_background_dev_run_argv_is_unrestricted_in_the_sandbox(self):
-        """[AP-TICK.AC19] sandbox=True adds the sandbox setting; restricted=False drops --restricted."""
+    def runner(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location(
             "claude_runner_t", REPO / "adapters" / "claude-code" / "runner" / "claude_runner.py")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        return mod, mod.ClaudeRunner()
+
+    def test_ap_tick_ac19_background_dev_run_argv_is_restricted_and_sandboxed(self):
+        """[AP-TICK.AC19] --restricted stays; sandbox settings, adapter-chosen tools, scoped Edit/Write, no Bash rule."""
+        mod, runner = self.runner()
         from core.runner.port import RunnerRequest
-        runner = mod.ClaudeRunner()
-        dev = runner.build_argv(RunnerRequest(prompt="p", cwd=Path("/x"), restricted=False, sandbox=True,
-                                              tools=("Bash", "Edit", "Write"), allowed_tools=("Bash",)))
-        self.assertNotIn("--restricted", dev)
-        self.assertEqual(json.loads(dev[dev.index("--settings") + 1]), {"sandbox": {"enabled": True}})
-        self.assertEqual(dev[dev.index("--tools") + 1], "Bash,Edit,Write")
+        dev = runner.build_argv(RunnerRequest(prompt="p", cwd=Path("/x"), sandbox=True, write_access=True))
+        self.assertIn("--restricted", dev)
+        self.assertEqual(json.loads(dev[dev.index("--settings") + 1]), {"sandbox": {
+            "enabled": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": True}})
+        self.assertEqual(dev[dev.index("--tools") + 1], "Bash,Edit,Write,Read,Grep,Glob")
+        allowed = dev[dev.index("--allowedTools") + 1]
+        self.assertIn("Edit(//x/**)", allowed)
+        self.assertIn("Write(//x/**)", allowed)
+        self.assertNotIn("Bash", allowed)
         self.assertEqual(dev[dev.index("--permission-mode") + 1], "dontAsk")
         chat = runner.build_argv(RunnerRequest(prompt="p", cwd=Path("/x")))
         self.assertIn("--restricted", chat)
         self.assertNotIn("--settings", chat)
+
+    def test_ap_tick_ac19_denials_are_structural_only(self):
+        """[AP-TICK.AC19] a denial carries tool, source, command prefix and path class; never the command or path."""
+        mod, _ = self.runner()
         res = mod.parse_stream([json.dumps({"type": "result", "result": "ok", "session_id": "s",
-                                            "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "x"}}]})])
-        self.assertEqual(res.denials, ({"tool": "Bash", "source": "policy"},))
+                                            "permission_denials": [
+                                                {"tool_name": "Bash", "tool_input": {"command": "rm -rf secret"}},
+                                                {"tool_name": "Read", "tool_input": {"file_path": "/etc/passwd"}}]})])
+        self.assertEqual(res.denials, (
+            {"tool": "Bash", "source": "policy", "command_prefix": "rm"},
+            {"tool": "Read", "source": "policy", "path_class": "absolute"}))
+
+    def test_ap_tick_ac19_binary_is_absolute_from_the_adapter(self):
+        """[AP-TICK.AC19] the adapter names the absolute host binary the background job needs."""
+        mod, runner = self.runner()
+        with mock.patch.dict(os.environ, {"LOOME_CLAUDE_BIN": sys.executable}):
+            self.assertEqual(runner.job_env(), {"LOOME_CLAUDE_BIN": str(Path(sys.executable).resolve())})
 
 
 if __name__ == "__main__":

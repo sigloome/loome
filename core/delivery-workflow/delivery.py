@@ -461,8 +461,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out", help="write the agent's final text to this file (e.g. an off-host review)")
     s.add_argument("--dry-run", action="store_true", help="show the choice; start nothing, write nothing")
     s.add_argument("--run-id", help="adopt this running row (the autopilot tick claims it first)")
+    s.add_argument("--nonce", help="the launch nonce the tick stored on that row (required with --run-id)")
     s = rsub.add_parser("resume", help="resume a running row's session with a prompt (the autopilot tick claims it)")
     s.add_argument("--run-id", required=True)
+    s.add_argument("--nonce", required=True, help="the launch nonce the tick stored on that row")
     s.add_argument("--prompt-file", required=True, help="file holding the resume prompt")
     s = rsub.add_parser("resume-due", help="resume one due quota-waiting run in its pinned pool and session")
     s.add_argument("--dry-run", action="store_true", help="list what is due; resume nothing")
@@ -1704,23 +1706,27 @@ def run_hitl(a):
     }
 
 
-def run_autopilot(a):
-    """`autopilot tick|status|trigger`: the tick wires intake, repositories and the launcher in here."""
-    sr = cfg.state_root()
-    if sr is None:
-        raise autopilot_mod.AutopilotError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
-    warnings: list[str] = []
-    if a.apcmd == "status":
-        return autopilot_mod.status(sr), warnings
-    if a.apcmd == "trigger":
-        if not a.print_job:
-            raise autopilot_mod.AutopilotError("trigger only prints the job; pass --print", "usage")
+def _deadline(seconds: int, what: str):
+    """Wall-clock limit for a slow call (a sync that shells out to git): SIGALRM on the main thread."""
+    import contextlib
+    import signal
+
+    @contextlib.contextmanager
+    def guard():
+        def fire(_sig, _frm):
+            raise TimeoutError(f"{what} timed out after {seconds}s")
+        old = signal.signal(signal.SIGALRM, fire)
+        signal.alarm(seconds)
         try:
-            workdir = cfg.load(a.config).root
-        except cfg.ConfigError:
-            workdir = None
-        return {"job": autopilot_mod.render_trigger(sr, workdir=workdir),
-                "note": "printed only; install it yourself (launchctl bootstrap)"}, warnings
+            yield
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+    return guard()
+
+
+def autopilot_hooks(a) -> dict:
+    """The tick's intake and repository hooks, built from the global flags in `a`."""
     glob = [x for flag, v in (("--config", a.config), ("--db", a.db)) if v for x in (flag, v)]
     parts: dict = {}
 
@@ -1733,7 +1739,11 @@ def run_autopilot(a):
 
     def ready() -> list[dict]:
         p = project()
-        intake_sync.pull_if_stale(a.db)  # best effort, like `intake next`
+        try:
+            with _deadline(60, "intake sync"):
+                intake_sync.pull_if_stale(a.db)  # best effort, like `intake next`
+        except Exception:  # noqa: BLE001 - a stale local queue is still a queue
+            pass
         out = []
         for b in p["q"].list(None, None, ready=True, auto_start=True):
             item, _ = p["q"].load(b["id"])
@@ -1743,7 +1753,8 @@ def run_autopilot(a):
 
     def start(item_id: str, key: str):
         a2 = build_parser().parse_args([*glob, "intake", "start", item_id, "--by", "autopilot", "--key", key])
-        return run(a2)[0]
+        with _deadline(180, "intake start"):
+            return run(a2)[0]
 
     def resolve_repo(name: str):
         root = project()["conf"].root
@@ -1761,8 +1772,27 @@ def run_autopilot(a):
         sibling = root.parent / name
         return sibling.resolve() if sibling.is_dir() else None
 
-    out = autopilot_mod.tick(sr, hitl_ctx=_hitl_ctx(a), intake_ready=ready, intake_start=start,
-                             resolve_repo=resolve_repo)
+    return {"intake_ready": ready, "intake_start": start, "resolve_repo": resolve_repo}
+
+
+def run_autopilot(a):
+    """`autopilot tick|status|trigger`: the tick wires intake, repositories and the launcher in here."""
+    sr = cfg.state_root()
+    if sr is None:
+        raise autopilot_mod.AutopilotError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    warnings: list[str] = []
+    if a.apcmd == "status":
+        return autopilot_mod.status(sr), warnings
+    if a.apcmd == "trigger":
+        if not a.print_job:
+            raise autopilot_mod.AutopilotError("trigger only prints the job; pass --print", "usage")
+        try:
+            workdir = cfg.load(a.config).root
+        except cfg.ConfigError:
+            workdir = None
+        return {"job": autopilot_mod.render_trigger(sr, workdir=workdir),
+                "note": "printed only; install it yourself (launchctl bootstrap)"}, warnings
+    out = autopilot_mod.tick(sr, hitl_ctx=_hitl_ctx(a), **autopilot_hooks(a))
     return out, warnings
 
 

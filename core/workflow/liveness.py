@@ -1,4 +1,4 @@
-"""Process identity and boot time, for run liveness (standard library only).
+"""Process identity and boot identity, for run liveness (standard library only).
 
 A run is alive when its `pid` exists with the recorded start time and the boot time is
 unchanged (autopilot design, section 5). The boot time comes from the admission reader
@@ -32,7 +32,8 @@ def process_started_at(pid: int | None) -> str | None:
         return None
     try:
         proc = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))],
-                              capture_output=True, text=True, timeout=5)
+                              capture_output=True, text=True, timeout=5,
+                              env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"})  # same text in every locale
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     text = " ".join(proc.stdout.split())

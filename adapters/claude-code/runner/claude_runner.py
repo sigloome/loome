@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 from core.runner.port import RunnerRequest, RunnerResult
+
+
+# Tools of a sandboxed development run (the adapter maps the host-neutral `sandbox` + `write_access`).
+DEV_TOOLS = ("Bash", "Edit", "Write", "Read", "Grep", "Glob")
 
 
 class ClaudeRunner:
@@ -18,7 +24,7 @@ class ClaudeRunner:
     assigns_session_id = True  # `--session-id` lets the scheduler record the session before launch
 
     def build_argv(self, request: RunnerRequest, binary: Path | str | None = None) -> list[str]:
-        exe = str(binary) if binary is not None else "claude"
+        exe = str(binary) if binary is not None else self.binary()
         argv = [exe, "-p"]
         if request.restricted:
             argv.append("--restricted")
@@ -40,7 +46,7 @@ class ClaudeRunner:
             argv.append("--no-session-persistence")
         elif request.session_id:
             argv.extend(["--session-id", request.session_id])
-        argv.extend(["--tools", ",".join(request.tools)])
+        argv.extend(["--tools", ",".join(self._tools(request))])
         for plugin in request.plugin_dirs:
             argv.extend(["--plugin-dir", str(plugin)])
         if request.disable_slash_commands and not request.plugin_dirs and not request.slash_command:
@@ -51,16 +57,47 @@ class ClaudeRunner:
             argv.extend(["--mcp-config", json.dumps(request.mcp_config)])
         settings = dict(request.settings or {})
         if request.sandbox:
-            settings["sandbox"] = {**(settings.get("sandbox") or {}), "enabled": True}
+            # Sandboxed Bash is auto-allowed; a command that tries to leave the sandbox is not
+            # retried unsandboxed, so `dontAsk` denies it.
+            settings["sandbox"] = {**(settings.get("sandbox") or {}), "enabled": True,
+                                   "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": True}
         if settings:
             argv.extend(["--settings", json.dumps(settings)])
-        if request.allowed_tools:
-            argv.extend(["--allowedTools", ",".join(request.allowed_tools)])
+        allowed = self._allowed(request)
+        if allowed:
+            argv.extend(["--allowedTools", ",".join(allowed)])
         if request.system_prompt:
             argv.extend(["--append-system-prompt", request.system_prompt])
         prompt = f"{request.slash_command} {request.prompt}".strip() if request.slash_command else request.prompt
         argv.extend(["--", prompt])
         return argv
+
+    @staticmethod
+    def binary() -> str:
+        """Absolute path of the host binary: $LOOME_CLAUDE_BIN, else the one on PATH (launchd has a
+        minimal PATH, so an unattended job gets the path resolved when its job file was printed)."""
+        return os.environ.get("LOOME_CLAUDE_BIN") or shutil.which("claude") or "claude"
+
+    def job_env(self) -> dict[str, str]:
+        """Environment an unattended job needs to find this host (resolved at print time)."""
+        path = os.environ.get("LOOME_CLAUDE_BIN") or shutil.which("claude")
+        return {"LOOME_CLAUDE_BIN": str(Path(path).resolve())} if path else {}
+
+    @staticmethod
+    def _tools(request: RunnerRequest) -> tuple[str, ...]:
+        """A sandboxed run with write access gets the development tools unless it names its own."""
+        if request.sandbox and request.write_access and not request.tools:
+            return DEV_TOOLS
+        return request.tools
+
+    @staticmethod
+    def _allowed(request: RunnerRequest) -> tuple[str, ...]:
+        """File edits are allowed inside the working directory only; Bash is covered by the sandbox."""
+        allowed = tuple(request.allowed_tools)
+        if request.sandbox and request.write_access:
+            root = str(Path(request.cwd).resolve())
+            allowed += (f"Edit(/{root}/**)", f"Write(/{root}/**)")
+        return allowed
 
     def build_resume_argv(
         self, session_id: str, prompt: str, request: RunnerRequest, binary: Path | str | None = None
@@ -165,12 +202,22 @@ def rate_limit_info(event: dict) -> dict | None:
 
 
 def _denials(result_event: dict | None) -> tuple[dict, ...]:
-    """Structural view of `permission_denials` in the result event (tool name only, no input)."""
+    """Structural view of `permission_denials`: the tool, plus a command prefix (first word of a
+    shell command) or a path class (relative, home or absolute); never the command text or path."""
     raw = (result_event or {}).get("permission_denials")
     out = []
     for item in raw if isinstance(raw, list) else ():
-        if isinstance(item, dict) and isinstance(item.get("tool_name"), str):
-            out.append({"tool": item["tool_name"], "source": "policy"})
+        if not (isinstance(item, dict) and isinstance(item.get("tool_name"), str)):
+            continue
+        d: dict[str, Any] = {"tool": item["tool_name"], "source": "policy"}
+        tin = item.get("tool_input") if isinstance(item.get("tool_input"), dict) else {}
+        cmd = tin.get("command")
+        if isinstance(cmd, str) and cmd.split():
+            d["command_prefix"] = cmd.split()[0][:40]
+        path = tin.get("file_path") or tin.get("path")
+        if isinstance(path, str) and path:
+            d["path_class"] = "home" if path.startswith("~") else "absolute" if path.startswith("/") else "relative"
+        out.append(d)
     return tuple(out)
 
 

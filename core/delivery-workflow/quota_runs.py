@@ -30,10 +30,6 @@ from core.workflow.run_store import RunStore, default_db_path
 LOOME_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TIMEOUT = 3600
 WRITE_TASK_TYPES = frozenset({"implement", "chore"})  # task types whose runs may edit files
-# Background development runs need Bash, Edit and Write. `--restricted` removes Bash and blocks git
-# writes, so they run unrestricted inside the host sandbox instead (design section 9).
-DEV_TOOLS = ("Bash", "Edit", "Write", "Read", "Grep", "Glob")
-DEV_ALLOWED_TOOLS = ("Bash", "Edit", "Write")
 RESUME_PROMPT = ("You stopped because of a usage limit. Run `git status`, then continue "
                  "from the step where you stopped.")
 
@@ -91,6 +87,19 @@ def _identity() -> dict:
     """Process identity of the current process, recorded on a row so liveness can be checked."""
     return {"pid": os.getpid(), "pid_started_at": liveness.process_started_at(os.getpid()),
             "boot_time": liveness.boot_time()}
+
+
+def _with_launcher(args: dict, ident: dict) -> dict:
+    """`args` with the launcher's identity under `autopilot.launcher` (liveness: the run is alive
+    while the launcher or the agent process lives)."""
+    ap = dict(args.get("autopilot") or {})
+    ap["launcher"] = {"pid": ident["pid"], "started_at": ident["pid_started_at"]}
+    return {**args, "autopilot": ap}
+
+
+def _nonce_of(row: dict | None) -> str | None:
+    ap = ((row or {}).get("start_args") or {}).get("autopilot")
+    return ap.get("nonce") if isinstance(ap, dict) else None
 
 
 def _on_pid_for(store: RunStore, run_id: str):
@@ -294,13 +303,11 @@ def _jitter(cfg: dict, rng: random.Random) -> datetime.timedelta:
 
 
 def _start_request(args: dict, prompt: str, resume_id: str | None) -> RunnerRequest:
-    dev = bool(args.get("dev_run"))  # background development run: unrestricted tools, host sandbox
+    dev = bool(args.get("dev_run"))  # background development run: the host sandbox is its boundary
     return RunnerRequest(
         prompt=prompt, cwd=Path(args["cwd"]), model=args.get("model") or "",
-        tools=tuple(args.get("tools") or ()) or (DEV_TOOLS if dev else ()),
-        allowed_tools=DEV_ALLOWED_TOOLS if dev else (), restricted=not dev, sandbox=dev,
-        timeout=int(args.get("timeout") or DEFAULT_TIMEOUT),
-        write_access=args.get("write_access"),
+        tools=tuple(args.get("tools") or ()), sandbox=dev, timeout=int(args.get("timeout") or DEFAULT_TIMEOUT),
+        write_access=True if dev else args.get("write_access"),
         session_id=None if resume_id else args.get("session_id"), resume_session_id=resume_id)
 
 
@@ -337,50 +344,64 @@ def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
     return runner.parse_output(out, proc.returncode)
 
 
-def _manual(store: RunStore, run_id: str, code: str) -> dict:
+def _final(store: RunStore, run_id: str, nonce: str | None, status: str, **fields) -> bool:
+    """Write the end state of an execution. Only a `running` row whose launch nonce still matches
+    changes: a process the tick has since replaced (interrupted, resumed by a newer launch) must
+    not overwrite the newer state."""
+    return store.transition(run_id, ["running"], status, nonce=nonce, **fields)
+
+
+def _manual(store: RunStore, run_id: str, code: str, nonce: str | None = None) -> dict:
     """A person takes over (autopilot status `manual`); autopilot raises the HITL item (H6)."""
-    store.set_fields(run_id, status="manual", wait_reason=None, resume_after=None,
-                     error_code=code, error_detail=code)
+    row = store.get_run(run_id)
+    fields = dict(wait_reason=None, resume_after=None, error_code=code, error_detail=code)
+    if row is not None and row["status"] == "running":
+        _final(store, run_id, nonce, "manual", **fields)
+    elif row is not None:  # a waiting or queued row (attempt cap, start errors): not an execution
+        store.set_fields(run_id, status="manual", **fields)
     return _summary(store.get_run(run_id))
 
 
 def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
-                   snap: dict | None, now: datetime.datetime, rng: random.Random) -> dict:
+                   snap: dict | None, now: datetime.datetime, rng: random.Random,
+                   nonce: str | None = None) -> dict:
     """Write the outcome of one runner execution onto the row; returns the row summary.
 
     Statuses are the autopilot's (design section 3): a quota stop is `waiting` (reason `quota`),
     the attempt cap and runner failures are `manual`, a finished run is `ready`. `error_detail`
-    holds a structural code, never agent output.
+    holds a structural code, never agent output. The final write is guarded by the nonce the
+    launcher owns (captured at launch, never re-read), so a replaced process cannot overwrite.
     """
     if res.session_id or res.cost_usd is not None:
         store.record_session(run_id, session_id=res.session_id, cost_usd=res.cost_usd)
     row = store.get_run(run_id)
+    extra: dict = {}
     sa = dict(row.get("start_args") or {})
     denials = [dict(d) for d in getattr(res, "denials", ()) or ()]
     if denials or sa.get("denials"):
         sa["denials"] = denials  # structural; the autopilot maps them to HITL items (EQ/SKIP/GATE)
-        store.set_fields(run_id, start_args=sa)
+        extra["start_args"] = sa
     ac = cfg.get("auto_continue") or {}
+    clear = dict(wait_reason=None, resume_after=None)
     if res.status == "quota":
         base = (scheduling._parse(res.resume_after)
                 or _earliest_reset(snap, row.get("pool"), res.quota_window, now)
                 or now + datetime.timedelta(minutes=float(cfg.get("stale_after_min", 30))))
         after = iso(base + _jitter(cfg, rng))
         if not ac.get("enabled", True):
-            return _manual(store, run_id, "quota_auto_continue_off")
+            return _manual(store, run_id, "quota_auto_continue_off", nonce)
         if row["attempts"] >= int(ac.get("max_attempts", 3)):
-            return _manual(store, run_id, "quota_attempts")
-        store.set_fields(run_id, status="waiting", wait_reason="quota", resume_after=after,
-                         error_code="quota", error_detail=f"quota_{res.quota_window or 'unknown'}")
+            return _manual(store, run_id, "quota_attempts", nonce)
+        _final(store, run_id, nonce, "waiting", wait_reason="quota", resume_after=after,
+               error_code="quota", error_detail=f"quota_{res.quota_window or 'unknown'}", **extra)
     elif res.status == "waiting":
-        store.set_fields(run_id, status="waiting", wait_reason="human", resume_after=None,
-                         error_code="runner_waiting", error_detail="runner_waiting")
+        _final(store, run_id, nonce, "waiting", wait_reason="human", resume_after=None,
+               error_code="runner_waiting", error_detail="runner_waiting", **extra)
     elif res.status == "failed" or res.is_error:
-        store.set_fields(run_id, status="manual", wait_reason=None, resume_after=None,
-                         error_code="runner", error_detail=f"exit_{res.exit_code}")
+        _final(store, run_id, nonce, "manual", **clear, error_code="runner",
+               error_detail=f"exit_{res.exit_code}", **extra)
     else:
-        store.set_fields(run_id, status="ready", wait_reason=None, resume_after=None,
-                         error_code=None, error_detail=None)
+        _final(store, run_id, nonce, "ready", **clear, error_code=None, error_detail=None, **extra)
     return _summary(store.get_run(run_id))
 
 
@@ -401,7 +422,8 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
               impl_host: str | None = None, write_access: bool | None = None,
               dry_run: bool = False, timeout: int | None = None, tools: tuple[str, ...] = (),
               now: datetime.datetime | None = None, rng: random.Random | None = None,
-              root: Path | None = None, out: str | None = None, run_id: str | None = None) -> dict:
+              root: Path | None = None, out: str | None = None, run_id: str | None = None,
+              nonce: str | None = None) -> dict:
     """Pick a pool and run one task. An admission-free building block, called by the autopilot
     tick (which owns admission and the worktree HEAD check, and runs it detached) and by an
     off-host review (reviewing-changes RH-1), which passes `out` to read the agent's text back.
@@ -410,7 +432,8 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
     autopilot config) before it goes `running`. With no free slot the row stays `queued`
     (start arguments kept, so the tick starts it later) and nothing runs. With no eligible
     pool the row waits for the earliest reset (`waiting`, reason `quota`) and takes no slot.
-    `run_id` adopts a row the tick already claimed (status `running`, slot held).
+    `run_id` adopts a row the tick already claimed (status `running`, slot held); it must carry the
+    tick's launch `nonce`, and only one launcher can adopt it.
 
     `write_access` (default: true for the task types in WRITE_TASK_TYPES) tells the host whether
     the run may edit files; it does not depend on `tools`, which may be empty. A background
@@ -420,17 +443,18 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
         return _start_run(state_root, cfg, task_type=task_type, kind=kind, cwd=cwd, prompt_file=prompt_file,
                           intake=intake, pool=pool, impl_host=impl_host, write_access=write_access,
                           dry_run=dry_run, timeout=timeout, tools=tools, now=now, rng=rng, root=root,
-                          run_id=run_id, out=out)
+                          run_id=run_id, out=out, nonce=nonce)
     except QuotaRunsError as exc:
-        if run_id and not dry_run:  # an adopted row must never be left `running` without a process
-            RunStore(db_path(state_root)).transition(run_id, ["running", "queued"], "manual",
+        if run_id and nonce and not dry_run and not getattr(exc, "keep_row", False):  # an adopted row must never be left `running` without a process
+            # Guarded by the nonce: a launcher that lost the race must not fail the winner's row.
+            RunStore(db_path(state_root)).transition(run_id, ["running"], "manual", nonce=nonce,
                                                      error_code=f"start_{exc.code}",
                                                      error_detail=f"start_{exc.code}")
         raise
 
 
 def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file, intake, pool, impl_host,
-               write_access, dry_run, timeout, tools, now, rng, root, run_id, out) -> dict:
+               write_access, dry_run, timeout, tools, now, rng, root, run_id, out, nonce) -> dict:
     now, rng = _clock(now), rng or random.Random()
     tt = scheduling.task_type_for(kind, task_type, cfg)
     if not tt:
@@ -466,11 +490,12 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
     dev = True
     if adopt:
         row = store.get_run(run_id)
-        if row is None or row["status"] != "running":
-            raise _usage(f"--run-id {run_id} is not a running row (the tick claims it first)")
+        if row is None or row["status"] != "running" or not nonce or _nonce_of(row) != nonce:
+            raise _usage(f"--run-id {run_id} is not a row the tick claimed for this launch")
         prior, dev = dict(row.get("start_args") or {}), row["kind"] == "background"
     else:
         run_id = f"run-{now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        nonce = uuid.uuid4().hex  # this process owns the row's final writes
     write = tt in WRITE_TASK_TYPES if write_access is None else bool(write_access)
     args = {**prior, "cwd": str(work.resolve()), "prompt_file": str(pfile.resolve()), "task_type": tt,
             "pool": sel["pool"], "host": sel["host"], "model": model, "intake": intake,
@@ -487,14 +512,20 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
     if sel["pool"] is None:  # waits for the earliest reset; takes no slot
         after = _wait_without_pool(sel, cfg, now, rng)
         if adopt:
-            store.set_fields(run_id, status="waiting", wait_reason="quota", resume_after=after, **common)
+            _final(store, run_id, nonce, "waiting", wait_reason="quota", resume_after=after, **common)
         else:
             store.open_background(run_id, status="waiting", wait_reason="quota", resume_after=after,
                                   intake_ref=intake, **common)
         return {"started": False, **plan, "run": _summary(store.get_run(run_id))}
     ident = _identity()  # the launcher's identity until the agent pid is known
+    common["start_args"] = _with_launcher(common["start_args"], ident)
+    if not adopt:
+        common["start_args"]["autopilot"]["nonce"] = nonce
     if adopt:
-        store.set_fields(run_id, **common, **ident)
+        if not store.adopt(run_id, nonce, **common, **ident):
+            lost = _usage(f"--run-id {run_id} was already adopted or replaced")
+            lost.keep_row = True  # the row belongs to the launcher that won: do not fail it
+            raise lost
     else:
         store.open_background(run_id, status="queued", intake_ref=intake, **common)
         claimed = slots.claim(store, "background", slot_limit(state_root, "background"),
@@ -512,11 +543,12 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         _merge_result(state_root, sel["pool"], res, now)
         if out and res.status == "done":  # only a finished run's text; never into the run table
             Path(out).expanduser().write_text(res.text or "", encoding="utf-8")
-        result = {"started": True, **plan, "run": _record_result(store, run_id, res, cfg, snap, now, rng)}
+        result = {"started": True, **plan, "run": _record_result(store, run_id, res, cfg, snap, now, rng, nonce)}
     except ExecFailure as exc:
-        result = {"started": False, **plan, "error": exc.code, "run": _manual(store, run_id, exc.code)}
+        result = {"started": False, **plan, "error": exc.code, "run": _manual(store, run_id, exc.code, nonce)}
     except Exception:  # noqa: BLE001 - never leave a claimed row `running`
-        result = {"started": False, **plan, "error": "start_failed", "run": _manual(store, run_id, "start_failed")}
+        result = {"started": False, **plan, "error": "start_failed",
+                  "run": _manual(store, run_id, "start_failed", nonce)}
     wake.drop(state_root, run_id)
     return result
 
@@ -567,19 +599,24 @@ def resume_due(state_root: Path, cfg: dict, *, dry_run: bool = False,
             out["no_slot"] = store.get_run(row["run_id"])["status"] == "waiting"
             return out
     run_id = row["run_id"]
-    store.set_fields(run_id, **_identity())
+    ident = _identity()
+    nonce = uuid.uuid4().hex  # this process owns the row's final writes
+    sa = _with_launcher(dict(row.get("start_args") or {}), ident)
+    sa["autopilot"]["nonce"] = nonce
+    store.set_fields(run_id, start_args=sa, **ident)
+    row = store.get_run(run_id)
     try:
-        out["resumed"] = _resume_claimed(store, state_root, cfg, row, now, rng, root)
+        out["resumed"] = _resume_claimed(store, state_root, cfg, row, now, rng, root, nonce=nonce)
     except ExecFailure as exc:
-        out["resumed"] = {"started": False, "error": exc.code, "run": _manual(store, run_id, exc.code)}
+        out["resumed"] = {"started": False, "error": exc.code, "run": _manual(store, run_id, exc.code, nonce)}
     except Exception:  # noqa: BLE001 - never leave a claimed row `running`
         out["resumed"] = {"started": False, "error": "resume_failed",
-                          "run": _manual(store, run_id, "resume_failed")}
+                          "run": _manual(store, run_id, "resume_failed", nonce)}
     wake.drop(state_root, run_id)
     return out
 
 
-def resume_run(state_root: Path, cfg: dict, run_id: str, prompt_file: str, *,
+def resume_run(state_root: Path, cfg: dict, run_id: str, prompt_file: str, *, nonce: str | None = None,
                now: datetime.datetime | None = None, rng: random.Random | None = None,
                root: Path | None = None) -> dict:
     """Resume the session of a row the tick already claimed (`running`, slot held) with a prompt.
@@ -590,27 +627,31 @@ def resume_run(state_root: Path, cfg: dict, run_id: str, prompt_file: str, *,
     now, rng = _clock(now), rng or random.Random()
     store = RunStore(db_path(state_root))
     row = store.get_run(run_id)
-    if row is None or row["status"] != "running":
-        raise _usage(f"{run_id} is not a running row (the tick claims it first)")
+    if row is None or row["status"] != "running" or not nonce or _nonce_of(row) != nonce:
+        raise _usage(f"{run_id} is not a row the tick claimed for this launch")
+    ident = _identity()
+    if not store.adopt(run_id, nonce, start_args=_with_launcher(dict(row.get("start_args") or {}), ident), **ident):
+        raise _usage(f"{run_id} was already adopted or replaced")
+    row = store.get_run(run_id)
     pfile = Path(prompt_file).expanduser()
     if not pfile.is_file():
-        _manual(store, run_id, "resume_usage")
+        _manual(store, run_id, "resume_usage", nonce)
         raise _usage(f"--prompt-file not found: {pfile}")
-    store.set_fields(run_id, **_identity())
     try:
         out = {"resumed": _resume_claimed(store, state_root, cfg, row, now, rng, root,
-                                          prompt=pfile.read_text(encoding="utf-8"))}
+                                          prompt=pfile.read_text(encoding="utf-8"), nonce=nonce)}
     except ExecFailure as exc:
-        out = {"resumed": {"started": False, "error": exc.code, "run": _manual(store, run_id, exc.code)}}
+        out = {"resumed": {"started": False, "error": exc.code, "run": _manual(store, run_id, exc.code, nonce)}}
     except Exception:  # noqa: BLE001 - never leave a claimed row `running`
         out = {"resumed": {"started": False, "error": "resume_failed",
-                           "run": _manual(store, run_id, "resume_failed")}}
+                           "run": _manual(store, run_id, "resume_failed", nonce)}}
     wake.drop(state_root, run_id)
     return out
 
 
 def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now: datetime.datetime,
-                    rng: random.Random, root: Path | None, prompt: str | None = None) -> dict:
+                    rng: random.Random, root: Path | None, prompt: str | None = None,
+                    nonce: str | None = None) -> dict:
     run_id = row["run_id"]
     args = dict(row.get("start_args") or {})
     snap = ensure_snapshot(state_root, cfg, now, refresh=_balancing_on(cfg), root=root)
@@ -630,13 +671,13 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
         store.set_fields(run_id, pool=sel["pool"], host=host, model=pcfg.get("model") or None, start_args=args)
     runner = discover_runners(root or adapters_root()).get(host)
     if runner is None:
-        return {"started": False, "error": "no_runner", "run": _manual(store, run_id, "no_runner")}
+        return {"started": False, "error": "no_runner", "run": _manual(store, run_id, "no_runner", nonce)}
     args["model"] = row.get("model") or args.get("model") or ""
     session = None
     if started:  # the recorded session, else the id we pre-assigned at start
         session = row.get("session_id") or args.get("session_id")
         if not session:
-            return {"started": False, "error": "no_session", "run": _manual(store, run_id, "no_session")}
+            return {"started": False, "error": "no_session", "run": _manual(store, run_id, "no_session", nonce)}
         request = _start_request(args, prompt or RESUME_PROMPT, session)
     else:
         if _fresh_session(runner, args):
@@ -646,7 +687,7 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
     res = _execute(runner, request, _on_pid_for(store, run_id))
     _merge_result(state_root, row.get("pool") or args.get("pool"), res, now)
     return {"started": True, "resume_session_id": session,
-            "run": _record_result(store, run_id, res, cfg, snap, now, rng)}
+            "run": _record_result(store, run_id, res, cfg, snap, now, rng, nonce)}
 
 
 def list_runs(state_root: Path, status: str | None = None, limit: int = 50) -> dict:
@@ -684,9 +725,9 @@ def dispatch(a, state_root: Path | None) -> tuple[dict, list[str]]:
         return start_run(state_root, cfg, task_type=a.task_type, kind=a.kind, cwd=a.cwd,
                          prompt_file=a.prompt_file, intake=a.intake, pool=a.pool,
                          impl_host=a.impl_host, write_access=a.write, dry_run=a.dry_run,
-                         timeout=a.timeout, tools=tools, out=a.out, run_id=a.run_id), warnings
+                         timeout=a.timeout, tools=tools, out=a.out, run_id=a.run_id, nonce=a.nonce), warnings
     if a.rcmd == "resume":
-        return resume_run(state_root, cfg, a.run_id, a.prompt_file), warnings
+        return resume_run(state_root, cfg, a.run_id, a.prompt_file, nonce=a.nonce), warnings
     if a.rcmd == "resume-due":
         return resume_due(state_root, cfg, dry_run=a.dry_run), warnings
     return list_runs(state_root, a.status, a.limit), warnings

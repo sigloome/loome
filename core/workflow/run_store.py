@@ -74,6 +74,9 @@ MUTABLE_FIELDS = frozenset({
 })
 
 
+_NONCE_SQL = "json_extract(start_args, '$.autopilot.nonce')"
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     """Bring the database to SCHEMA_VERSION (v1 -> v2 rebuilds `runs`, keeping every row).
 
@@ -458,9 +461,13 @@ class RunStore:
         to_status: str,
         *,
         kind: str | None = None,
+        nonce: str | None = None,
         **fields: Any,
     ) -> bool:
         """Move a run to `to_status` if its status is in `from_statuses` (and its kind is `kind`).
+
+        `nonce` also requires the launch nonce in `start_args.autopilot.nonce` to match, so a
+        process that was superseded by a newer launch cannot write the row any more.
 
         One conditional UPDATE, so of several concurrent claimers exactly one gets True.
         Also bumps updated_at. When `waiting` is a source status, quota-waiting rows
@@ -478,11 +485,38 @@ class RunStore:
         if kind is not None:
             where += " AND kind = ?"
             params.append(kind)
+        if nonce is not None:
+            where += f" AND {_NONCE_SQL} = ?"
+            params.append(nonce)
         if "waiting" in from_statuses:
             where += " AND (wait_reason IS NULL OR wait_reason != 'quota')"
         with self._connect() as conn:
             cur = conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE {where}", params)
             return cur.rowcount > 0
+
+    def adopt(self, run_id: str, nonce: str, **fields: Any) -> bool:
+        """A launched process takes over a row the tick claimed: one conditional UPDATE, only
+        while the row is `running`, nobody adopted it yet (`pid IS NULL`) and the launch nonce
+        matches. Exactly one launcher can win."""
+        cols, vals = self._plain(fields, MUTABLE_FIELDS - {"status"})
+        sets = ", ".join(["updated_at = ?", *(f"{c} = ?" for c in cols)])
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE runs SET {sets} WHERE run_id = ? AND status = 'running' AND pid IS NULL "
+                f"AND {_NONCE_SQL} = ?", [_now(), *vals, run_id, nonce])
+            return cur.rowcount > 0
+
+    def delete_run(self, run_id: str, statuses: tuple[str, ...] = ("queued",)) -> bool:
+        """Remove a row that never did anything (default: only while `queued`)."""
+        marks = ", ".join("?" for _ in statuses)
+        with self._connect() as conn:
+            row = conn.execute(f"SELECT 1 FROM runs WHERE run_id = ? AND status IN ({marks})",
+                               [run_id, *statuses]).fetchone()
+            if row is None:
+                return False
+            conn.execute("DELETE FROM run_steps WHERE run_id = ?", (run_id,))
+            conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+            return True
 
     def count(self, kind: str, status: str = "running") -> int:
         with self._connect() as conn:

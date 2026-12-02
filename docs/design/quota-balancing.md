@@ -72,7 +72,7 @@ delivery.py quota status [--refresh]
 delivery.py quota pick --task-type T [--kind K] [--impl-host H]
 delivery.py run start --task-type T|--kind K --cwd DIR --prompt-file F [--intake REF] [--pool P] [--impl-host H] [--tools A,B] [--write|--no-write] [--timeout S] [--out FILE] [--dry-run]
 delivery.py run resume-due [--dry-run]
-delivery.py run resume --run-id ID --prompt-file F        (autopilot-claimed running row)
+delivery.py run resume --run-id ID --nonce N --prompt-file F  (autopilot-claimed running row)
 delivery.py run list [--status S]
 ```
 
@@ -83,7 +83,7 @@ delivery.py run list [--status S]
 - `--dry-run` selects and reports; it starts no agent and writes nothing.
 - Test seams: `LOOME_ADAPTERS_ROOT` redirects reader and runner discovery.
 
-`run start` creates its row `queued` and claims a background slot (`slots.claim`, limit from the autopilot config) before `running`; with no free slot it stays `queued` and reports `queue_reason: no_slot` (the tick starts it later), and the no-eligible-pool path stays `waiting`/`quota` without a slot. `resume-due` claims through the same slot check; with no slot the row stays `waiting` and `attempts` is unchanged (`no_slot` in the result). `run start --run-id` and `run resume` adopt a row the tick already claimed. `run start` and `run resume-due` are admission-free building blocks: they check neither memory or disk admission nor the worktree `HEAD`. Only the autopilot's `autopilot tick` (not built), which owns admission and the worktree-`HEAD` check, calls them: `run resume-due`, then `run start` for ready intake items, launching `run start` detached so the tick does not block. This design adds no tick of its own. The run table is `core/workflow/run_store.py` schema v2 (autopilot design, section 5; `channel`, `conversation_id` and `actor_id` are nullable, scheduled rows use channel `scheduler`).
+`run start` creates its row `queued` and claims a background slot (`slots.claim`, limit from the autopilot config) before `running`; with no free slot it stays `queued` and reports `queue_reason: no_slot` (the tick starts it later), and the no-eligible-pool path stays `waiting`/`quota` without a slot. `resume-due` claims through the same slot check; with no slot the row stays `waiting` and `attempts` is unchanged (`no_slot` in the result). `run start --run-id --nonce` and `run resume --nonce` adopt a row the tick already claimed: one conditional update (running, nonce matches, pid empty) lets exactly one launcher adopt it, and every final write of the run is guarded by the same nonce, so a replaced process cannot overwrite a newer state. `resume-due` and a plain `run start` generate their own nonce at claim. `run start` and `run resume-due` are admission-free building blocks: they check neither memory or disk admission nor the worktree `HEAD`. Only the autopilot's `autopilot tick` (not built), which owns admission and the worktree-`HEAD` check, calls them: `run resume-due`, then `run start` for ready intake items, launching `run start` detached so the tick does not block. This design adds no tick of its own. The run table is `core/workflow/run_store.py` schema v2 (autopilot design, section 5; `channel`, `conversation_id` and `actor_id` are nullable, scheduled rows use channel `scheduler`).
 
 ## 8. Contracts (S1)
 
