@@ -148,7 +148,7 @@ The loome and project-local copies are near-identical; they differ in output for
 
 **Delivery.** `routing.resolve_hitl_route` picks role and surface; blocking items go out at once, the rest when a run ends or the batch window (config) closes. No re-reminders. Outlets implement one interface (`send(item)`, answers come back as `hitl answer`); phase 1: local CLI, a chat card with one button per choice (decided), and an optional desktop notification. Content follows the bot's existing rules for normal messages.
 
-**Presence.** The harness does no presence or idle detection (decided). A `notify_policy` extension point (a command the user configures, given the item and returning `send`, `hold` or `drop`) lets a user plug in their own; the default is `send`. A held item is not re-sent by the harness (no re-reminders); a plugin that holds is responsible for any later send. A backup phone outlet is an optional plugin, off by default (§11).
+**Presence.** The harness does no presence or idle detection (decided). A `notify_policy` extension point (a command the user configures, given the item and returning `send`, `hold` or `drop`) lets a user plug in their own; the default is `send`. A held item is not re-sent by the harness (no re-reminders); a plugin that holds is responsible for any later send. There is no backup phone outlet (decided).
 
 **Progress view.** `autopilot status` is the one-screen view (admission and reasons, slots, runs by status with their open items), with `--json`; the bot answers `/status` from the same data.
 
@@ -190,11 +190,10 @@ Tests in `dev/tests/` with a fake `HOME`: admission with stubbed readings; liven
 
 ## 11. Open questions
 
-1. **Backup phone outlet.** Which plugin, if any (recommended: a content-less reminder through a self-hostable push service, off by default).
-2. **Background-run host mode.** Results of the `--bg` compatibility checks (§9); `-p` until they pass.
-3. **Batch window default** for non-blocking items.
-4. **After 2 EQ retries.** Treat the effect as SKIP (proposed) or GATE?
+1. **Background-run host mode.** Results of the `--bg` compatibility checks (§9); `-p` until they pass.
+2. **Batch window default** for non-blocking items.
+3. **After 2 EQ retries.** Treat the effect as SKIP (proposed) or GATE?
 
-Decided since the first draft: owner-only notices skip G3 ("2026-12-02 (owner-only notices skip the G3 confirmation)"); the reading of "可以跳过" ("2026-12-02 (denied permission requests: EQ / SKIP / GATE)").
+Decided since the first draft: no backup phone outlet; owner-only notices skip G3 ("2026-12-02 (owner-only notices skip the G3 confirmation)"); the reading of "可以跳过" ("2026-12-02 (denied permission requests: EQ / SKIP / GATE)").
 
 **Unverified** (host details in §9): headless exit code and events on a rate limit; reset time in transcripts; started runs outliving the launchd job; desktop notifications from launchd; `git commit` under `--restricted` in a linked worktree; the needs-input link.

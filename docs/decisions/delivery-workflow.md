@@ -32,11 +32,15 @@ Design: [docs/design/autopilot-and-hitl-loop.md](../design/autopilot-and-hitl-lo
 - **No re-reminders** for blocking items for now.
 - **Outlet content** follows the bot's existing rules for normal messages; no exception.
 - **Background runs appear in the host's background-agent list** (Claude Code: prefer `claude --bg` with `--resume` once checks confirm it works with `--permission-mode dontAsk`, `--settings` and `--session-id`; `-p` until then).
-- **A backup phone outlet** is an optional plugin, off by default; recommendation: a content-less reminder through a self-hostable push service; pending the owner's choice.
+- **No backup phone outlet.** Asked after a recommendation (a content-less reminder through a self-hostable push service, off by default), the owner declined it.
 
 ### 用户原话
 
 > harness 不要做这么细致的外部检测，当然可以开放接口，供其他用户需要时接入；改成卡片；去掉；先不做再提醒；先按照普通 bot 来；可以让它出现；直接做；有推荐吗
+
+On the backup phone outlet, after the recommendation:
+
+> 那还是不要了
 
 ## 2026-12-02 (owner-only notices skip the G3 confirmation)
 
