@@ -49,6 +49,9 @@ from core.runner.registry import discover_runners  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 
 BIG = 100000
+DEV_TIMEOUT = 3600              # seconds an item run may take; the same value on every resume
+KEEP_DAYS = 14                  # prompts and logs older than this are pruned
+MAX_PREPARE_FAILURES = 3        # consecutive clone or prepare failures before the owner is asked
 STARTING_GRACE_S = 300          # a claimed background row may have no pid for this long
 HEARTBEAT_WARN_S = 3600         # a running row untouched for this long only warns
 OPEN_STATUSES = ("queued", "running", "waiting", "interrupted", "manual")
@@ -64,8 +67,8 @@ Item: {ref} ({kind})
 Title: {title}
 {summary}
 Rules for this run:
-- Follow the development workflow (skill `development-workflow`): read the requirement, implement in
-  this worktree on the branch you are on, run the tests, and commit locally.
+- Steps: read the item and the code it touches; implement it in this directory, on the branch you are
+  on; run the repository's tests; commit locally.
 - Do not push, merge, deploy, or send anything outside this worktree. A request that needs one of
   those is a decision for the owner: stop and say so in your final report.
 - If a permission request is denied, do not look for another route to the same effect.
@@ -203,12 +206,12 @@ class _Items:
             choices=["keep waiting"], recommended="keep waiting", urgency="normal",
             origin=_item_origin(row["run_id"]), gate="H6")
 
-    def h4(self, row: dict) -> dict:
+    def h4(self, row: dict, repo: str, base: str) -> dict:
         ref = row.get("intake_ref") or row["run_id"]
         return self.open(
             hitl_type="acceptance_release", title=f"Branch ready for {ref}",
-            body=(f"Run {row['run_id']} finished on branch {row.get('branch') or '-'} in "
-                  f"{row.get('worktree') or '-'}, with commits and nothing pushed, merged or deployed."),
+            body=(f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, base {base}. "
+                  "It has commits and nothing was pushed, merged or deployed; the run directory was removed."),
             choices=["accept", "rework"], urgency="normal", origin=_item_origin(row["run_id"]), gate="H4")
 
     def gate(self, row: dict, denials: list[dict], hard: bool) -> dict:
@@ -421,31 +424,59 @@ def _slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-.") or "item"
 
 
+def _remote_base(repo: Path) -> str:
+    """The commit of the remote default branch after a fetch: origin/HEAD, else origin/main, else
+    origin/master. The local branches of the real repository are never the base."""
+    _git(repo, "fetch", "--quiet", "origin", timeout=120)  # best effort; a stale remote ref is still a ref
+    for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"):
+        proc = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    raise AutopilotError("the repository has no resolvable remote default branch", "no_remote_branch")
+
+
 def _clone_run_dir(repo: Path, path: Path, branch: str) -> str:
-    """A local clone in the run directory (the whole repository lives under the working directory,
-    so a sandboxed `git commit` works), on a new branch, without any remote. Returns the base commit."""
-    fetch = _git(repo, "fetch", "--quiet", timeout=90)  # best effort: a stale base is not an error
-    base = _git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
-    start = (base.stdout.strip().split("/", 1)[-1] if base is not None and base.returncode == 0 and base.stdout.strip()
-             else "")
+    """A local clone in the run directory on a new branch at the remote default commit, without any
+    remote (nothing can push) and without hardlinks to the real repository's objects. The whole
+    repository lies inside the sandboxed working directory, so `git commit` works. Returns the base."""
+    base = _remote_base(repo)
     path.parent.mkdir(parents=True, exist_ok=True)
-    argv = ["git", "clone", "-q", "--local", *(["--branch", start] if start else []), str(repo), str(path)]
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=300)
+        proc = subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", "--no-checkout", str(repo), str(path)],
+                              capture_output=True, text=True, timeout=600)
     except (OSError, subprocess.SubprocessError):
         proc = None
-    if proc is None or proc.returncode != 0:
-        if path.exists():
-            shutil.rmtree(path, ignore_errors=True)
-        raise AutopilotError("git clone failed", "clone_failed")
-    del fetch
-    head = _git(path, "rev-parse", "HEAD")
-    made = _git(path, "checkout", "-q", "-b", branch)
-    _git(path, "remote", "remove", "origin")  # nothing in the run can push anywhere
-    if head is None or made is None or head.returncode != 0 or made.returncode != 0:
+    made = _git(path, "checkout", "-q", "-b", branch, base, timeout=300) if proc is not None and proc.returncode == 0 else None
+    if made is None or made.returncode != 0:
         shutil.rmtree(path, ignore_errors=True)
-        raise AutopilotError("git checkout failed", "clone_failed")
-    return head.stdout.strip()
+        raise AutopilotError("git clone failed", "clone_failed")
+    _git(path, "remote", "remove", "origin")
+    return base
+
+
+def _inside(sr: Path, path: str | None) -> bool:
+    """Whether `path` is a run directory the tick made (the only kind it ever removes)."""
+    if not path:
+        return False
+    root = (ap_dir(sr) / "worktrees").resolve()
+    p = Path(path).resolve()
+    return p != root and root in p.parents
+
+
+def _bring_back(row: dict, ap: dict) -> str | None:
+    """Fetch the finished branch into the real repository as a local ref (no push). None on
+    success; else a code. An existing ref with other commits is never overwritten."""
+    repo, clone, branch = ap.get("repo"), row.get("worktree"), row.get("branch")
+    if not (repo and clone and branch):
+        return "head_unreadable"
+    head = _git(clone, "rev-parse", "HEAD")
+    have = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
+    if head is None or head.returncode != 0 or have is None:
+        return "fetch_back_failed"
+    if have.returncode == 0:
+        return None if have.stdout.strip() == head.stdout.strip() else "branch_exists"
+    got = _git(repo, "fetch", "--quiet", str(clone), f"{branch}:{branch}", timeout=300)
+    return None if got is not None and got.returncode == 0 else "fetch_back_failed"
 
 
 class _Ctx:
@@ -480,6 +511,7 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     branch = f"autopilot/{key}"
     path = ap_dir(c.sr) / "worktrees" / f"{_slug(item['repos'][0])}-{key}-{row['run_id'][-6:]}"
     ap["base"] = _clone_run_dir(repo, path, branch)
+    ap["repo"], ap["clone"] = str(repo), str(path)
     if c.intake_start is None:
         shutil.rmtree(path, ignore_errors=True)
         raise AutopilotError("no intake start hook", "intake_start_failed")
@@ -498,6 +530,8 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
         ref=item.get("alias") or item["id"], kind=item.get("kind") or "work", title=item.get("title") or "",
         summary=summary))
     sa["write_access"] = True
+    sa["dev_run"] = True  # every later start or resume builds the same sandboxed development request
+    sa.setdefault("timeout", DEV_TIMEOUT)
     if item.get("kind") in ((c.sched_cfg or {}).get("kind_task_type") or {}):
         sa["kind"] = item["kind"]
     else:
@@ -544,6 +578,8 @@ def _launch_row(c: _Ctx, row: dict) -> str:
     elif not sa.get("cwd") and not ap.get("item"):
         _fail_row(c, row, "no_start_args")
         return "manual"
+    if sa.get("write_access") and row.get("kind") == "background":
+        sa.setdefault("dev_run", True)  # a never-started resume must build the same sandboxed request
     nonce = uuid.uuid4().hex
     ap["nonce"] = nonce
     ap.pop("resume", None)
@@ -555,19 +591,25 @@ def _launch_row(c: _Ctx, row: dict) -> str:
         return "no_slot"
     try:
         if resume:
-            c.launcher(["run", "resume", "--run-id", row["run_id"], "--nonce", nonce,
-                        "--prompt-file", resume["prompt_file"]], row["run_id"])
+            pid = c.launcher(["run", "resume", "--run-id", row["run_id"], "--nonce", nonce,
+                              "--prompt-file", resume["prompt_file"]], row["run_id"])
+            _record_launcher(c, row["run_id"], nonce, pid)
             c.out["started"].append({"run_id": row["run_id"], "mode": "resume", "reason": resume.get("reason")})
         else:
             if "item" in ap and not sa.get("cwd"):
                 _prepare_item_row(c, row, sa)
                 c.store.set_fields(row["run_id"], start_args=sa)
-            c.launcher(_start_args_for(c.store.get_run(row["run_id"]), sa, nonce), row["run_id"])
+            pid = c.launcher(_start_args_for(c.store.get_run(row["run_id"]), sa, nonce), row["run_id"])
+            _record_launcher(c, row["run_id"], nonce, pid)
+            if "item" in ap:
+                _prepared_ok(c, ap)
             c.out["started"].append({"run_id": row["run_id"], "mode": "start"})
     except AutopilotError as exc:
-        if "item" in ap and exc.code in ("item_not_ready", "no_repo", "clone_failed", "intake_start_failed"):
+        if "item" in ap and exc.code in ("item_not_ready", "no_repo", "no_remote_branch", "clone_failed",
+                                         "intake_start_failed"):
             c.store.delete_run(row["run_id"], ("running",))
             c.out["skipped"].append({"item": ap["item"]["id"], "reason": exc.code})
+            _prepare_failed(c, row, ap["item"]["id"], exc.code)
             return "dropped"
         _fail_row(c, row, exc.code)
         return "manual"
@@ -576,6 +618,78 @@ def _launch_row(c: _Ctx, row: dict) -> str:
         _fail_row(c, row, "spawn_failed")
         return "manual"
     return "started"
+
+
+def _record_launcher(c: _Ctx, run_id: str, nonce: str, pid: Any) -> None:
+    """The launcher process the tick just started: its pid keeps a not-yet-adopted run alive."""
+    if isinstance(pid, int) and pid > 0:
+        c.store.merge_autopilot(run_id, nonce, launcher={"pid": pid, "started_at": liveness.process_started_at(pid)})
+
+
+# -- items that keep failing to prepare ---------------------------------------------------------
+
+
+def _failures_path(sr: Path) -> Path:
+    return ap_dir(sr) / "item-failures.json"
+
+
+def _load_failures(sr: Path) -> dict:
+    try:
+        data = json.loads(_failures_path(sr).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_failures(sr: Path, data: dict) -> None:
+    _write_private(_failures_path(sr), json.dumps(data))
+
+
+def _prepared_ok(c: _Ctx, ap: dict) -> None:
+    data = _load_failures(c.sr)
+    if data.pop(ap["item"]["id"], None) is not None:
+        _save_failures(c.sr, data)
+
+
+def _prepare_failed(c: _Ctx, row: dict, item_id: str, code: str) -> None:
+    """Count a clone or prepare failure; the third in a row asks the owner once and stops retrying
+    the item until that item is closed. A readiness or repository problem is not counted."""
+    if code in ("item_not_ready", "no_repo"):
+        return
+    data = _load_failures(c.sr)
+    rec = data.setdefault(item_id, {"count": 0})
+    rec["count"] += 1
+    rec["last"] = code
+    if rec["count"] >= MAX_PREPARE_FAILURES and not rec.get("hitl"):
+        item = c.items.open(
+            hitl_type="permission_admin", title=f"Item {item_id} cannot be prepared ({code})",
+            body=(f"Preparing a run directory for item {item_id} failed {rec['count']} times in a row "
+                  f"(last: {code}). The autopilot stops retrying it until this item is closed."),
+            choices=["keep waiting"], recommended="keep waiting", urgency="normal",
+            origin=_item_origin(row["run_id"]), gate="H6")
+        rec["hitl"] = item["id"]
+    _save_failures(c.sr, data)
+
+
+def _blocked_items(sr: Path) -> set[str]:
+    """Items the tick must not retry: their stop-item is still open. A closed one resets the count."""
+    data = _load_failures(sr)
+    blocked, changed = set(), False
+    for item_id, rec in list(data.items()):
+        if not rec.get("hitl"):
+            continue
+        try:
+            closed = hitl.get(sr, rec["hitl"])["status"] != "open"
+        except Exception:  # noqa: BLE001 - an unreadable item keeps the block
+            closed = False
+        if closed:
+            del data[item_id]
+            changed = True
+        else:
+            blocked.add(item_id)
+    if changed:
+        _save_failures(sr, data)
+    return blocked
 
 
 def _quota_resume(c: _Ctx) -> None:
@@ -605,7 +719,7 @@ def _new_background(c: _Ctx) -> None:
     ready = c.intake_ready
     if ready is None:
         return
-    tried: set[str] = set()
+    tried: set[str] = set(_blocked_items(c.sr))
     while c.limit("background") - c.store.count("background") > 0:
         busy = {r.get("intake_ref") for s in OPEN_STATUSES for r in _rows(c.store, s)}
         picked = None
@@ -662,19 +776,62 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict) -> None:
                                   for d in denials)
             final = status
             if status == "ready" and ap.get("item"):
-                code = _branch_ready(row, ap)
+                code = _branch_ready(row, ap) or _bring_back(row, ap)
                 if code:
                     final = "manual"
                     store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code)
                     out["manual"].append({"run_id": row["run_id"], "code": code})
                     opened.append(items.h6(row, code)["id"])
-                else:
-                    opened.append(items.h4(row)["id"])
+                else:  # the branch is a local ref in the real repository now; the clone is not needed
+                    opened.append(items.h4(row, ap["repo"], ap["base"])["id"])
+                    if _inside(sr, row.get("worktree")):
+                        shutil.rmtree(row["worktree"], ignore_errors=True)
+                        ap["cleaned"] = True
             elif status == "manual":
                 opened.append(items.h6(row, row.get("error_code") or "manual")["id"])
             ap["processed"] = final
             ap["items"] = [*ap.get("items", []), *opened]
             store.set_fields(row["run_id"], start_args=sa)
+
+
+def _cleanup(sr: Path, store: RunStore, out: dict) -> None:
+    """A manual item row keeps its clone until every item opened for it is closed; then it goes."""
+    for row in _rows(store, "manual"):
+        sa = _sa(row)
+        ap = _ap(sa)
+        ids = ap.get("items") or []
+        if ap.get("cleaned") or not ids or not _inside(sr, row.get("worktree")):
+            continue
+        try:
+            still_open = any(hitl.get(sr, i)["status"] == "open" for i in ids)
+        except Exception:  # noqa: BLE001 - an unreadable item keeps the clone
+            continue
+        if still_open:
+            continue
+        shutil.rmtree(row["worktree"], ignore_errors=True)
+        ap["cleaned"] = True
+        store.set_fields(row["run_id"], start_args=sa)
+        out["cleaned"].append(row["run_id"])
+
+
+def _prune(sr: Path, store: RunStore, now: dt.datetime) -> None:
+    """Remove prompt, answer and log files older than KEEP_DAYS, except prompts a live row needs."""
+    keep: set[str] = set()
+    for status in OPEN_STATUSES:
+        for row in _rows(store, status):
+            sa = _sa(row)
+            keep.update(str(x) for x in (sa.get("prompt_file"), (_ap(sa).get("resume") or {}).get("prompt_file")) if x)
+    cutoff = now.timestamp() - KEEP_DAYS * 86400
+    for sub in ("prompts", "answers", "logs"):
+        d = ap_dir(sr) / sub
+        if not d.is_dir() or d.is_symlink():
+            continue
+        for f in d.iterdir():
+            try:
+                if f.is_file() and not f.is_symlink() and f.stat().st_mtime < cutoff and str(f) not in keep:
+                    f.unlink()
+            except OSError:
+                continue
 
 
 # -- the tick ---------------------------------------------------------------------------------
@@ -714,7 +871,7 @@ def _phase(out: dict, sr: Path, name: str, fn: Callable[..., Any], *args: Any) -
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
-        "interrupted": [], "manual": [], "requeued": [], "answered": [], "defaults_applied": [],
+        "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [],
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
@@ -757,6 +914,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
             _phase(out, sr, "new_work", _new_background, c)
         _phase(out, sr, "finished", _finished, sr, store, items, out)
+        _phase(out, sr, "cleanup", _cleanup, sr, store, out)
+        _phase(out, sr, "prune", _prune, sr, store, now)
         out["items_opened"] = items.opened
     try:
         out["flushed"] = hitl.flush(sr, **ctx)

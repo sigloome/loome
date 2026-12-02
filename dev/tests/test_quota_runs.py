@@ -902,6 +902,22 @@ class AdoptionTest(Base):
             self.assertFalse(body["ok"], proc.stdout)
             self.assertEqual(body["error"]["code"], "usage", proc.stdout)
 
+    def test_ap_tick_ac34_superseded_process_cannot_write_pid_session_or_manual(self):
+        """[AP-TICK.AC34] pid, session and manual writes are guarded by the launch nonce and the row status."""
+        rid = self.claimed()
+        quota_runs._on_pid_for(self.store(), rid, "stale")(os.getpid())
+        self.store().record_session(rid, session_id="x", nonce="stale")
+        quota_runs._manual(self.store(), rid, "boom", "stale")
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["pid"], row["session_id"]), ("running", None, None))
+        quota_runs._on_pid_for(self.store(), rid, "n1")(os.getpid())
+        self.assertEqual(self.store().get_run(rid)["pid"], os.getpid())
+        # a non-running row is only moved from the status it was read in
+        self.store().create_run("w1", kind="background", status="waiting", wait_reason="quota")
+        self.store().transition("w1", ["waiting"], "waiting")  # no-op: quota rows are excluded
+        quota_runs._manual(self.store(), "w1", "quota_attempts")
+        self.assertEqual(self.store().get_run("w1")["status"], "manual")
+
     def test_ap_tick_ac28_tick_and_resume_due_race_on_a_quota_row(self):
         """[AP-TICK.AC28] a quota-waiting row is quota_runs' alone: the tick's own transitions skip it."""
         rid = self.stop_for_quota(hours=1)["run"]["run_id"]

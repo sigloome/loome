@@ -266,20 +266,23 @@ class RunStore:
         session_id: str | None = None,
         transcript_path: str | Path | None = None,
         cost_usd: float | None = None,
+        nonce: str | None = None,
     ) -> None:
+        """`nonce` limits the write to a `running` row still carrying that launch nonce."""
         now = _now()
         tpath = str(transcript_path) if transcript_path is not None else None
+        guard = f" AND status = 'running' AND {_NONCE_SQL} = ?" if nonce is not None else ""
         with self._connect() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE runs
                    SET session_id = COALESCE(?, session_id),
                        transcript_path = COALESCE(?, transcript_path),
                        cost_usd = COALESCE(?, cost_usd),
                        updated_at = ?
-                 WHERE run_id = ?
+                 WHERE run_id = ?{guard}
                 """,
-                (session_id, tpath, cost_usd, now, run_id),
+                (session_id, tpath, cost_usd, now, run_id, *([nonce] if nonce is not None else [])),
             )
 
     def update_metadata(
@@ -492,6 +495,43 @@ class RunStore:
             where += " AND (wait_reason IS NULL OR wait_reason != 'quota')"
         with self._connect() as conn:
             cur = conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE {where}", params)
+            return cur.rowcount > 0
+
+    def set_guarded(self, run_id: str, nonce: str | None, **fields: Any) -> bool:
+        """Write fields only while the row is `running` and still carries the launch `nonce`
+        (None: only while `running`), so a superseded process cannot touch a newer launch."""
+        cols, vals = self._plain(fields, MUTABLE_FIELDS - {"status"})
+        sets = ", ".join(["updated_at = ?", *(f"{c} = ?" for c in cols)])
+        where, params = "run_id = ? AND status = 'running'", [run_id]
+        if nonce is not None:
+            where += f" AND {_NONCE_SQL} = ?"
+            params.append(nonce)
+        with self._connect() as conn:
+            cur = conn.execute(f"UPDATE runs SET {sets} WHERE {where}", [_now(), *vals, *params])
+            return cur.rowcount > 0
+
+    def merge_autopilot(self, run_id: str, nonce: str, **kv: Any) -> bool:
+        """Set keys under `start_args.autopilot` without rewriting the rest of `start_args`, only
+        while the row is `running` with this launch nonce."""
+        expr = "COALESCE(start_args, '{}')"
+        params: list[Any] = []
+        for key, value in kv.items():
+            expr = f"json_set({expr}, '$.autopilot.{key}', json(?))"
+            params.append(json.dumps(value))
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE runs SET start_args = {expr}, updated_at = ? WHERE run_id = ? AND status = 'running' "
+                f"AND {_NONCE_SQL} = ?", [*params, _now(), run_id, nonce])
+            return cur.rowcount > 0
+
+    def mark_manual(self, run_id: str, from_status: str, **fields: Any) -> bool:
+        """`from_status` -> `manual` only while the row still has that status. Unlike `transition`
+        it also takes quota-waiting rows (the quota owner's attempt cap)."""
+        cols, vals = self._plain(fields, MUTABLE_FIELDS - {"status"})
+        sets = ", ".join(["status = 'manual'", "updated_at = ?", *(f"{c} = ?" for c in cols)])
+        with self._connect() as conn:
+            cur = conn.execute(f"UPDATE runs SET {sets} WHERE run_id = ? AND status = ?",
+                               [_now(), *vals, run_id, from_status])
             return cur.rowcount > 0
 
     def adopt(self, run_id: str, nonce: str, **fields: Any) -> bool:

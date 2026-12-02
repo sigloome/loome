@@ -102,11 +102,12 @@ def _nonce_of(row: dict | None) -> str | None:
     return ap.get("nonce") if isinstance(ap, dict) else None
 
 
-def _on_pid_for(store: RunStore, run_id: str):
-    """Callback for `_execute`: record the agent pid with its start time and the boot time."""
+def _on_pid_for(store: RunStore, run_id: str, nonce: str | None = None):
+    """Callback for `_execute`: record the agent pid with its start time and the boot time,
+    only while this launch still owns the row."""
     def on_pid(pid: int) -> None:
-        store.set_fields(run_id, pid=pid, pid_started_at=liveness.process_started_at(pid),
-                         boot_time=liveness.boot_time())
+        store.set_guarded(run_id, nonce, pid=pid, pid_started_at=liveness.process_started_at(pid),
+                          boot_time=liveness.boot_time())
     return on_pid
 
 
@@ -358,7 +359,7 @@ def _manual(store: RunStore, run_id: str, code: str, nonce: str | None = None) -
     if row is not None and row["status"] == "running":
         _final(store, run_id, nonce, "manual", **fields)
     elif row is not None:  # a waiting or queued row (attempt cap, start errors): not an execution
-        store.set_fields(run_id, status="manual", **fields)
+        store.mark_manual(run_id, row["status"], **fields)
     return _summary(store.get_run(run_id))
 
 
@@ -373,7 +374,7 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
     launcher owns (captured at launch, never re-read), so a replaced process cannot overwrite.
     """
     if res.session_id or res.cost_usd is not None:
-        store.record_session(run_id, session_id=res.session_id, cost_usd=res.cost_usd)
+        store.record_session(run_id, session_id=res.session_id, cost_usd=res.cost_usd, nonce=nonce)
     row = store.get_run(run_id)
     extra: dict = {}
     sa = dict(row.get("start_args") or {})
@@ -437,7 +438,8 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
 
     `write_access` (default: true for the task types in WRITE_TASK_TYPES) tells the host whether
     the run may edit files; it does not depend on `tools`, which may be empty. A background
-    run with write access is a development run: unrestricted tools inside the host sandbox.
+    run with write access is a development run: `--restricted` stays, and the host adapter adds
+    its sandbox and the tools the sandbox makes safe (the core names no tool).
     """
     try:
         return _start_run(state_root, cfg, task_type=task_type, kind=kind, cwd=cwd, prompt_file=prompt_file,
@@ -537,9 +539,9 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         Path(out).expanduser().unlink(missing_ok=True)
     try:
         if args["session_id"]:  # recorded before launch, so a crash can still resume it
-            store.record_session(run_id, session_id=args["session_id"])
+            store.record_session(run_id, session_id=args["session_id"], nonce=nonce)
         res = _execute(runner, _start_request(args, pfile.read_text(encoding="utf-8"), None),
-                       _on_pid_for(store, run_id))
+                       _on_pid_for(store, run_id, nonce))
         _merge_result(state_root, sel["pool"], res, now)
         if out and res.status == "done":  # only a finished run's text; never into the run table
             Path(out).expanduser().write_text(res.text or "", encoding="utf-8")
@@ -662,13 +664,14 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
         sel = scheduling.select_pool(row.get("task_type") or "", (snap or {}).get("buckets") or [], cfg,
                                      args.get("impl_host"), now)
         if sel["pool"] is None:
-            store.set_fields(run_id, status="waiting", wait_reason="quota", attempts=row["attempts"],
-                             resume_after=_wait_without_pool(sel, cfg, now, rng))
+            _final(store, run_id, nonce, "waiting", wait_reason="quota", attempts=row["attempts"],
+                   resume_after=_wait_without_pool(sel, cfg, now, rng))
             return {"started": False, "run": _summary(store.get_run(run_id))}
         pcfg = cfg["pools"][sel["pool"]]
         host = sel["host"]
         args.update(pool=sel["pool"], host=host, model=pcfg.get("model", ""))
-        store.set_fields(run_id, pool=sel["pool"], host=host, model=pcfg.get("model") or None, start_args=args)
+        store.set_guarded(run_id, nonce, pool=sel["pool"], host=host, model=pcfg.get("model") or None,
+                          start_args=args)
     runner = discover_runners(root or adapters_root()).get(host)
     if runner is None:
         return {"started": False, "error": "no_runner", "run": _manual(store, run_id, "no_runner", nonce)}
@@ -681,10 +684,10 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
         request = _start_request(args, prompt or RESUME_PROMPT, session)
     else:
         if _fresh_session(runner, args):
-            store.record_session(run_id, session_id=args["session_id"])
-        store.set_fields(run_id, start_args=args)
+            store.record_session(run_id, session_id=args["session_id"], nonce=nonce)
+        store.set_guarded(run_id, nonce, start_args=args)
         request = _start_request(args, prompt_text, None)
-    res = _execute(runner, request, _on_pid_for(store, run_id))
+    res = _execute(runner, request, _on_pid_for(store, run_id, nonce))
     _merge_result(state_root, row.get("pool") or args.get("pool"), res, now)
     return {"started": True, "resume_session_id": session,
             "run": _record_result(store, run_id, res, cfg, snap, now, rng, nonce)}

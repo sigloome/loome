@@ -66,6 +66,9 @@ class ClaudeRunner:
         allowed = self._allowed(request)
         if allowed:
             argv.extend(["--allowedTools", ",".join(allowed)])
+        denied = self._denied(request)
+        if denied:
+            argv.extend(["--disallowedTools", ",".join(denied)])
         if request.system_prompt:
             argv.extend(["--append-system-prompt", request.system_prompt])
         prompt = f"{request.slash_command} {request.prompt}".strip() if request.slash_command else request.prompt
@@ -98,6 +101,15 @@ class ClaudeRunner:
             root = str(Path(request.cwd).resolve())
             allowed += (f"Edit(/{root}/**)", f"Write(/{root}/**)")
         return allowed
+
+    @staticmethod
+    def _denied(request: RunnerRequest) -> tuple[str, ...]:
+        """The edit tools never touch the repository metadata of the working directory (hooks and
+        config there run outside the sandbox later); commits go through sandboxed Bash."""
+        if request.sandbox and request.write_access:
+            root = str(Path(request.cwd).resolve())
+            return (f"Edit(/{root}/.git/**)", f"Write(/{root}/.git/**)")
+        return ()
 
     def build_resume_argv(
         self, session_id: str, prompt: str, request: RunnerRequest, binary: Path | str | None = None

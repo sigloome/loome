@@ -92,7 +92,7 @@ class Base(unittest.TestCase):
 
     def launcher(self, args, name):
         self.launched.append((args, name))
-        return 4242
+        return os.getpid()
 
     def tick(self, **kw):
         kw.setdefault("reader", self.reader)
@@ -106,13 +106,18 @@ class Base(unittest.TestCase):
     def row(self, run_id):
         return self.store().get_run(run_id)
 
-    def make_repo(self, name="repo") -> Path:
+    def make_repo(self, name="repo", remote=True) -> Path:
         repo = self.tmp / name
         repo.mkdir()
         git("init", "-q", "-b", "main", cwd=repo)
         (repo / "a.txt").write_text("x")
         git("add", ".", cwd=repo)
         git("commit", "-q", "-m", "init", cwd=repo)
+        if remote:
+            origin = self.tmp / f"{name}-origin.git"
+            subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, capture_output=True)
+            git("remote", "add", "origin", str(origin), cwd=repo)
+            git("push", "-q", "-u", "origin", "main", cwd=repo)
         return repo
 
     def make_worktree(self, repo: Path, branch="autopilot/x") -> Path:
@@ -123,8 +128,9 @@ class Base(unittest.TestCase):
     def item_row(self, run_id, status, commits=1, pushed=False, branch="autopilot/x", item="i1", **fields):
         """A background item row with a real local clone on its branch, `commits` ahead of its base."""
         repo = self.make_repo(name=f"src-{run_id}")
-        path = self.tmp / f"clone-{run_id}"
-        git("clone", "-q", "--local", str(repo), str(path))
+        path = self.sr / "autopilot" / "worktrees" / f"clone-{run_id}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        git("clone", "-q", "--local", "--no-hardlinks", str(repo), str(path))
         git("checkout", "-q", "-b", branch, cwd=path)
         base = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True,
                               check=True).stdout.strip()
@@ -135,7 +141,7 @@ class Base(unittest.TestCase):
             git("add", ".", cwd=path)
             git("commit", "-q", "-m", f"c{n}", cwd=path)
         sa = fields.pop("start_args", {})
-        sa.setdefault("autopilot", {}).update(item={"id": item, "alias": "IN-1"}, base=base)
+        sa.setdefault("autopilot", {}).update(item={"id": item, "alias": "IN-1"}, base=base, repo=str(repo))
         self.mk(run_id, status, intake_ref=item, worktree=str(path), branch=branch, start_args=sa, **fields)
         return path
 
@@ -516,6 +522,62 @@ class StartTests(Base):
         self.assertEqual(list(wts.iterdir()) if wts.exists() else [], [])
         self.assertEqual(self.launched, [])
 
+    def test_ap_tick_ac30_clone_starts_at_the_remote_default_commit_not_local_main(self):
+        """[AP-TICK.AC30] an unpushed local commit is not in the run: base is the fetched remote default branch."""
+        repo = self.make_repo()
+        remote_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "origin/main"], capture_output=True,
+                                    text=True).stdout.strip()
+        (repo / "local.txt").write_text("unpushed")
+        git("add", ".", cwd=repo)
+        git("commit", "-q", "-m", "local only", cwd=repo)
+        self.tick(intake_ready=lambda: self.items(1), intake_start=self.start_hook, resolve_repo=lambda n: repo)
+        row = self.store().list_runs(kind="background")[0]
+        wt = Path(row["worktree"])
+        self.assertEqual(row["start_args"]["autopilot"]["base"], remote_sha)
+        self.assertFalse((wt / "local.txt").exists())
+        self.assertEqual(row["start_args"]["autopilot"]["repo"], str(repo))
+        objs = [p for p in (wt / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(objs and all(p.stat().st_nlink == 1 for p in objs))  # no hardlinks to the real repo
+
+    def test_ap_tick_ac30_repo_without_a_remote_branch_is_skipped_with_a_reason(self):
+        """[AP-TICK.AC30] no resolvable origin branch: the item is skipped, nothing is created."""
+        repo = self.make_repo(remote=False)
+        out = self.tick(intake_ready=lambda: self.items(1), intake_start=self.start_hook, resolve_repo=lambda n: repo)
+        self.assertEqual(out["skipped"], [{"item": "i1", "reason": "no_remote_branch"}])
+        self.assertEqual((self.store().list_runs(kind="background"), self.started_items, self.launched), ([], [], []))
+
+    def test_ap_tick_ac31_item_run_carries_the_sandboxed_dev_request_for_a_never_started_resume(self):
+        """[AP-TICK.AC31] the tick's start_args alone build a sandboxed write request, and the launcher pid is recorded."""
+        import quota_runs
+        repo = self.make_repo()
+        self.tick(intake_ready=lambda: self.items(1), intake_start=self.start_hook, resolve_repo=lambda n: repo)
+        row = self.store().list_runs(kind="background")[0]
+        sa = row["start_args"]
+        self.assertTrue(sa["dev_run"])
+        req = quota_runs._start_request(sa, "p", None)
+        self.assertTrue(req.sandbox and req.write_access and req.restricted)
+        self.assertEqual(req.cwd, Path(sa["cwd"]))
+        self.assertEqual(sa["autopilot"]["launcher"]["pid"], os.getpid())
+
+    def test_ap_tick_ac32_three_prepare_failures_ask_the_owner_once_and_stop_retrying(self):
+        """[AP-TICK.AC32] after 3 failures one item is opened; the item is not retried until it is closed."""
+        repo = self.make_repo()
+        calls = []
+
+        def boom(item_id, key):
+            calls.append(item_id)
+            raise RuntimeError("down")
+        kw = dict(intake_ready=lambda: self.items(1), intake_start=boom, resolve_repo=lambda n: repo)
+        for _ in range(5):
+            self.tick(**kw)
+        self.assertEqual(len(calls), 3)
+        items = self.open_items("H6")
+        self.assertEqual(len(items), 1)
+        self.assertIn("i1", items[0]["title"])
+        hitl.answer(self.sr, items[0]["id"], "keep waiting", by="owner")
+        self.tick(**kw)
+        self.assertEqual(len(calls), 4)
+
     def test_ap_tick_ac10_slow_launcher_racing_a_tick_is_not_started_twice(self):
         """[AP-TICK.AC10] a claimed row whose launcher has not adopted it yet: later ticks leave it be, the
         late adoption is the only one, and the row then counts as alive through its launcher."""
@@ -583,6 +645,63 @@ class FinishedTests(Base):
         self.assertEqual({self.row(k)["status"] for k in codes}, {"manual"})
         self.assertEqual(self.open_items("H4"), [])
         self.assertEqual(len(self.open_items("H6")), 3)
+
+    def test_ap_tick_ac33_ready_branch_comes_back_as_a_local_ref_and_the_clone_goes(self):
+        """[AP-TICK.AC33] the branch is fetched into the real repo (no push), the H4 body names it, the clone is removed."""
+        path = self.item_row("r1", "ready")
+        repo = Path(self.row("r1")["start_args"]["autopilot"]["repo"])
+        base = self.row("r1")["start_args"]["autopilot"]["base"]
+        head = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.tick()
+        self.tick()
+        got = subprocess.run(["git", "-C", str(repo), "rev-parse", "autopilot/x"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(got, head)
+        self.assertFalse(path.exists())
+        item = self.open_items("H4")[0]
+        self.assertIn(f"branch autopilot/x in {repo}, base {base}", item["body"])
+        remote = subprocess.run(["git", "-C", str(repo), "ls-remote", "origin"], capture_output=True, text=True).stdout
+        self.assertNotIn("autopilot/x", remote)  # a local ref only
+        self.assertEqual(len(self.open_items("H4")), 1)
+
+    def test_ap_tick_ac33_an_existing_ref_with_other_commits_is_never_overwritten(self):
+        """[AP-TICK.AC33] the ref exists with different commits: manual with an H6 item, the clone stays."""
+        path = self.item_row("r1", "ready")
+        repo = Path(self.row("r1")["start_args"]["autopilot"]["repo"])
+        git("branch", "autopilot/x", cwd=repo)  # at the base, not at the run's commits
+        self.tick()
+        self.assertEqual((self.row("r1")["status"], self.row("r1")["error_code"]), ("manual", "branch_exists"))
+        self.assertTrue(path.exists())
+        self.assertEqual(self.open_items("H4"), [])
+        self.assertEqual(len(self.open_items("H6")), 1)
+
+    def test_ap_tick_ac33_manual_clone_is_removed_once_its_items_are_closed(self):
+        """[AP-TICK.AC33] a manual item row keeps its clone while its H6 item is open, then the tick deletes it."""
+        path = self.item_row("r1", "ready", commits=0)
+        self.tick()
+        self.assertEqual(self.row("r1")["error_code"], "no_commits")
+        self.assertTrue(path.exists())
+        hitl.answer(self.sr, self.open_items("H6")[0]["id"], "keep waiting", by="owner")
+        out = self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(out["cleaned"], ["r1"])
+
+    def test_ap_tick_ac33_old_prompts_and_logs_are_pruned_but_live_prompts_stay(self):
+        """[AP-TICK.AC33] files older than 14 days go, unless a live row still needs the prompt."""
+        ap = self.sr / "autopilot"
+        for sub in ("prompts", "logs"):
+            (ap / sub).mkdir(parents=True, exist_ok=True)
+        old, live, fresh = ap / "prompts" / "old.md", ap / "prompts" / "live.md", ap / "logs" / "fresh.log"
+        for f in (old, live, fresh):
+            f.write_text("x")
+        long_ago = (dt.datetime.now().timestamp() - 15 * 86400)
+        os.utime(old, (long_ago, long_ago))
+        os.utime(live, (long_ago, long_ago))
+        (ap / "logs" / "old.log").write_text("x")
+        os.utime(ap / "logs" / "old.log", (long_ago, long_ago))
+        self.mk("r1", "waiting", wait_reason="human", start_args={"prompt_file": str(live)})
+        self.tick()
+        self.assertEqual((old.exists(), live.exists(), fresh.exists(), (ap / "logs" / "old.log").exists()),
+                         (False, True, True, False))
 
     def test_ap_tick_ac16_gate_denial_opens_a_hard_gate_item(self):
         """[AP-TICK.AC16] a user-denied request: one hard-gate item, default "do not", no deadline."""
@@ -776,9 +895,11 @@ class RunnerPortTests(unittest.TestCase):
         self.assertIn("Write(//x/**)", allowed)
         self.assertNotIn("Bash", allowed)
         self.assertEqual(dev[dev.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(dev[dev.index("--disallowedTools") + 1], "Edit(//x/.git/**),Write(//x/.git/**)")
         chat = runner.build_argv(RunnerRequest(prompt="p", cwd=Path("/x")))
         self.assertIn("--restricted", chat)
         self.assertNotIn("--settings", chat)
+        self.assertNotIn("--disallowedTools", chat)
 
     def test_ap_tick_ac19_denials_are_structural_only(self):
         """[AP-TICK.AC19] a denial carries tool, source, command prefix and path class; never the command or path."""
