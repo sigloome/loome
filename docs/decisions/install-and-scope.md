@@ -2,6 +2,16 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-02 (apply loome changes after merge without asking)
+
+Labels: type=process, scope=loome
+
+- **Reinstall after merge, no consent step.** When a loome change has landed on `main` (merged and pushed), the agent reinstalls the user install (`~/.loome`) from the main checkout with `install --user`, runs `doctor` and reports the result, without asking the user first. The user install is personal and local, and the next reinstall redoes it, so this is not a HITL gate. Worktrees and unmerged branches are never installed. Rule: `AGENTS.md`, "Apply after merge".
+
+### 用户原话
+
+> loome 做完后应该自动应用，不要再让我同意了
+
 ## 2026-11-30 (simpler init and optional repo discovery)
 
 Labels: type=product, scope=loome
