@@ -423,13 +423,15 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
                               resume_after=_wait_without_pool(sel, cfg, now, rng), **common)
         return {"started": False, **plan, "run": _summary(store.get_run(run_id))}
     store.open_background(run_id, status="running", **common)
+    if out:  # never let an old file pass for this run's output
+        Path(out).expanduser().unlink(missing_ok=True)
     try:
         if args["session_id"]:  # recorded before launch, so a crash can still resume it
             store.record_session(run_id, session_id=args["session_id"])
         res = _execute(runner, _start_request(args, pfile.read_text(encoding="utf-8"), None),
                        lambda pid: store.set_fields(run_id, pid=pid))
         _merge_result(state_root, sel["pool"], res, now)
-        if out:  # the agent's text goes to a file the caller names, never into the run table
+        if out and res.status == "done":  # only a finished run's text; never into the run table
             Path(out).expanduser().write_text(res.text or "", encoding="utf-8")
         return {"started": True, **plan, "run": _record_result(store, run_id, res, cfg, snap, now, rng)}
     except ExecFailure as exc:

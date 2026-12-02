@@ -323,6 +323,14 @@ class SnapshotRobustnessTest(Base):
         self.assertEqual(out_file.read_text(encoding="utf-8"), "finding: x")
         self.assertNotIn("finding: x", json.dumps(quota_runs.list_runs(self.state, None, 10)))
 
+    def test_out_file_absent_when_run_did_not_finish(self):
+        out_file = self.work / "review.out"
+        out_file.write_text("stale", encoding="utf-8")
+        self.set_plan([{"out": {"status": "quota", "session_id": "s-q", "text": "partial",
+                                "resume_after": iso(NOW + datetime.timedelta(hours=1)), "window": "5h"}}])
+        self.start(task_type="review", out=str(out_file))
+        self.assertFalse(out_file.exists())
+
 
 class RunRobustnessTest(Base):
     def test_start_exception_after_claim_leaves_manual_not_running(self):
