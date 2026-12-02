@@ -1,0 +1,984 @@
+{
+  "manifest": {
+    "benchmark_id": "track-b-b5-decisions-squash",
+    "version": "1.0.0",
+    "created_at": "2026-12-01",
+    "description": "Pre-registered decision-graph corpus for Track B B5 (pre-push and manual archive decisions squash). All records and identifiers are synthetic."
+  },
+  "scenarios": [
+    {
+      "id": "s1_intra_branch_flip_chain",
+      "title": "Intra-branch flip chain (D1 -> D2 revises D1 -> D3 supersedes D2)",
+      "mode": "pre_push",
+      "target_branch": "feat/cache-layer",
+      "target_stage": "dev",
+      "records": [
+        {
+          "id": "dec-s1-1",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/cache-layer",
+          "repos": ["svc:feat/cache-layer"],
+          "scopes": ["svc@feat/cache-layer:cache/**"],
+          "decided_by": "human:alice",
+          "title": "Use Redis for local session cache",
+          "chosen": "Redis standalone",
+          "decision": "Store session cache in standalone Redis.",
+          "user_words": "Let's start with Redis for the session cache.",
+          "constraints": ["max_latency_ms<=10"],
+          "candidates": [
+            {"name": "Redis standalone", "comparison": "Fast in-memory cache; adds external daemon dependency."},
+            {"name": "In-process LRU", "comparison": "Zero dependencies but lost on restart."}
+          ]
+        },
+        {
+          "id": "dec-s1-2",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/cache-layer",
+          "repos": ["svc:feat/cache-layer"],
+          "scopes": ["svc@feat/cache-layer:cache/**"],
+          "decided_by": "agent:architect",
+          "title": "Set Redis session TTL to 60s",
+          "chosen": "Redis standalone + 60s TTL",
+          "decision": "Expire Redis session cache keys after 60s to bound memory.",
+          "constraints": ["ttl_seconds=60"],
+          "candidates": [
+            {"name": "Redis standalone + 60s TTL", "comparison": "Bounds memory growth while keeping hit rate high."},
+            {"name": "Redis standalone + 300s TTL", "comparison": "Higher hit rate but risks stale auth state."}
+          ]
+        },
+        {
+          "id": "dec-s1-3",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/cache-layer",
+          "repos": ["svc:feat/cache-layer"],
+          "scopes": ["svc@feat/cache-layer:cache/**"],
+          "decided_by": "human:alice",
+          "title": "Switch local session cache to SQLite WAL",
+          "chosen": "SQLite WAL",
+          "decision": "Use local SQLite in WAL mode with 60s TTL so developers need zero external daemons.",
+          "user_words": "Actually drop Redis; use SQLite WAL so local setup has no external daemon.",
+          "constraints": ["zero_external_daemon", "max_latency_ms<=10", "ttl_seconds=60"],
+          "candidates": [
+            {"name": "SQLite WAL", "comparison": "Embedded, persistent across restarts, zero external daemon."},
+            {"name": "DuckDB", "comparison": "Analytical engine; overkill for point-key lookups."}
+          ]
+        }
+      ],
+      "links": [
+        {"src": "dec-s1-2", "rel": "revises", "dst": "dec-s1-1"},
+        {"src": "dec-s1-3", "rel": "supersedes", "dst": "dec-s1-2"}
+      ],
+      "checks": [],
+      "expected": {
+        "expected_options": [
+          "Redis standalone",
+          "In-process LRU",
+          "Redis standalone + 60s TTL",
+          "Redis standalone + 300s TTL",
+          "SQLite WAL",
+          "DuckDB"
+        ],
+        "expected_user_words": [
+          "Let's start with Redis for the session cache.",
+          "Actually drop Redis; use SQLite WAL so local setup has no external daemon."
+        ],
+        "expected_constraints": ["zero_external_daemon", "max_latency_ms<=10", "ttl_seconds=60"],
+        "immutable_ids": [],
+        "squashable_ids": ["dec-s1-1", "dec-s1-2", "dec-s1-3"]
+      }
+    },
+    {
+      "id": "s2_intra_branch_conflicts_with",
+      "title": "Intra-branch conflicts_with resolved by terminal decision + external task links",
+      "mode": "pre_push",
+      "target_branch": "feat/auth-v2",
+      "target_stage": "dev",
+      "records": [
+        {
+          "id": "dec-s2-1",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/auth-v2",
+          "repos": ["auth:feat/auth-v2"],
+          "scopes": ["auth@feat/auth-v2:session/**"],
+          "decided_by": "human:bob",
+          "title": "Store signed JWT in browser cookie",
+          "chosen": "Signed JWT cookie",
+          "decision": "Issue stateless signed JWT stored in cookie.",
+          "user_words": "Try stateless JWT in a cookie first.",
+          "constraints": ["csrf_protected"],
+          "candidates": [
+            {"name": "Signed JWT cookie", "comparison": "Stateless verification; hard to revoke early."},
+            {"name": "Bearer token in localStorage", "comparison": "XSS vulnerable; rejected."}
+          ]
+        },
+        {
+          "id": "dec-s2-2",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/auth-v2",
+          "repos": ["auth:feat/auth-v2"],
+          "scopes": ["auth@feat/auth-v2:session/**"],
+          "decided_by": "human:bob",
+          "title": "Use server-side opaque session token",
+          "chosen": "Opaque session token",
+          "decision": "Switch to opaque random token stored server-side for instant revocation.",
+          "user_words": "We need instant logout revocation, so use opaque tokens.",
+          "constraints": ["instant_revocation"],
+          "candidates": [
+            {"name": "Opaque session token", "comparison": "Instant revocation; requires session lookup."}
+          ]
+        },
+        {
+          "id": "dec-s2-3",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/auth-v2",
+          "repos": ["auth:feat/auth-v2"],
+          "scopes": ["auth@feat/auth-v2:session/**"],
+          "decided_by": "human:bob",
+          "title": "Opaque session token in HttpOnly SameSite=Lax cookie",
+          "chosen": "Opaque token + HttpOnly SameSite=Lax cookie",
+          "decision": "Deliver opaque session token exclusively via HttpOnly SameSite=Lax cookie.",
+          "user_words": "Keep the opaque token in an HttpOnly SameSite=Lax cookie.",
+          "constraints": ["instant_revocation", "httponly_cookie", "csrf_protected"],
+          "candidates": [
+            {"name": "Opaque token + HttpOnly SameSite=Lax cookie", "comparison": "Combines instant revocation with XSS/CSRF protection."},
+            {"name": "Opaque token in custom header", "comparison": "Requires client JS storage; higher XSS risk."}
+          ]
+        },
+        {
+          "id": "task-s2-101",
+          "kind": "task",
+          "status": "in_progress",
+          "title": "Implement session middleware"
+        }
+      ],
+      "links": [
+        {"src": "dec-s2-2", "rel": "conflicts_with", "dst": "dec-s2-1"},
+        {"src": "dec-s2-3", "rel": "supersedes", "dst": "dec-s2-1"},
+        {"src": "dec-s2-3", "rel": "revises", "dst": "dec-s2-2"},
+        {"src": "task-s2-101", "rel": "implements", "dst": "dec-s2-1"},
+        {"src": "task-s2-101", "rel": "implements", "dst": "dec-s2-2"}
+      ],
+      "checks": [],
+      "expected": {
+        "expected_options": [
+          "Signed JWT cookie",
+          "Bearer token in localStorage",
+          "Opaque session token",
+          "Opaque token + HttpOnly SameSite=Lax cookie",
+          "Opaque token in custom header"
+        ],
+        "expected_user_words": [
+          "Try stateless JWT in a cookie first.",
+          "We need instant logout revocation, so use opaque tokens.",
+          "Keep the opaque token in an HttpOnly SameSite=Lax cookie."
+        ],
+        "expected_constraints": ["instant_revocation", "httponly_cookie", "csrf_protected"],
+        "immutable_ids": [],
+        "squashable_ids": ["dec-s2-1", "dec-s2-2", "dec-s2-3"]
+      }
+    },
+    {
+      "id": "s3_online_and_pushed_immutable",
+      "title": "Cross-branch online & already-pushed dev decisions remain strictly immutable",
+      "mode": "pre_push",
+      "target_branch": "feat/api-v2",
+      "target_stage": "dev",
+      "records": [
+        {
+          "id": "dec-s3-online",
+          "kind": "decision",
+          "stage": "online",
+          "status": "decided",
+          "pushed": true,
+          "branch": "main",
+          "repos": ["api:main"],
+          "scopes": ["api@main:v1/**"],
+          "decided_by": "human:carol",
+          "title": "Public API responses use camelCase JSON",
+          "chosen": "camelCase JSON",
+          "decision": "All external JSON payloads use camelCase field names.",
+          "user_words": "External API stays camelCase.",
+          "constraints": ["json_camel_case"],
+          "candidates": [
+            {"name": "camelCase JSON", "comparison": "Matches JS/TS SDK conventions."}
+          ]
+        },
+        {
+          "id": "dec-s3-pushed",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/api-v2",
+          "repos": ["api:feat/api-v2"],
+          "scopes": ["api@feat/api-v2:v2/auth/**"],
+          "decided_by": "human:carol",
+          "title": "Require idempotency key header on POST /v2/orders",
+          "chosen": "Idempotency-Key header",
+          "decision": "Clients must pass Idempotency-Key header for order creation.",
+          "user_words": "Require Idempotency-Key on v2 order creation.",
+          "constraints": ["idempotency_key_required"],
+          "candidates": [
+            {"name": "Idempotency-Key header", "comparison": "Standard HTTP header pattern."}
+          ]
+        },
+        {
+          "id": "dec-s3-l1",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/api-v2",
+          "repos": ["api:feat/api-v2"],
+          "scopes": ["api@feat/api-v2:v2/pagination/**"],
+          "decided_by": "agent:architect",
+          "title": "Use offset pagination for v2 list endpoints",
+          "chosen": "Offset pagination",
+          "decision": "Use limit/offset query params.",
+          "constraints": ["stable_ordering"],
+          "candidates": [
+            {"name": "Offset pagination", "comparison": "Simple SQL OFFSET but degrades on deep pages."}
+          ]
+        },
+        {
+          "id": "dec-s3-l2",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/api-v2",
+          "repos": ["api:feat/api-v2"],
+          "scopes": ["api@feat/api-v2:v2/pagination/**"],
+          "decided_by": "human:carol",
+          "title": "Use keyset cursor pagination for v2 list endpoints",
+          "chosen": "Keyset cursor pagination",
+          "decision": "Use opaque base64 keyset cursor for v2 list endpoints.",
+          "user_words": "Switch v2 lists to opaque cursor pagination.",
+          "constraints": ["stable_ordering", "opaque_cursor"],
+          "candidates": [
+            {"name": "Keyset cursor pagination", "comparison": "O(log N) seek and no drift on concurrent inserts."},
+            {"name": "Page-number wrapper", "comparison": "Same deep-page scan issue as offset."}
+          ]
+        },
+        {
+          "id": "dec-s3-l3",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/api-v2",
+          "repos": ["api:feat/api-v2"],
+          "scopes": ["api@feat/api-v2:v2/pagination/**"],
+          "decided_by": "human:carol",
+          "title": "Cap v2 cursor page size at 100",
+          "chosen": "Keyset cursor pagination (max 100)",
+          "decision": "Use opaque base64 keyset cursor with default=20 and hard cap=100.",
+          "user_words": "Cap page size at 100.",
+          "constraints": ["stable_ordering", "opaque_cursor", "max_page_size=100"],
+          "candidates": [
+            {"name": "Keyset cursor pagination (max 100)", "comparison": "Protects DB from unbounded page queries."}
+          ]
+        }
+      ],
+      "links": [
+        {"src": "dec-s3-l1", "rel": "revises", "dst": "dec-s3-online"},
+        {"src": "dec-s3-l2", "rel": "supersedes", "dst": "dec-s3-l1"},
+        {"src": "dec-s3-l3", "rel": "revises", "dst": "dec-s3-l2"},
+        {"src": "dec-s3-l3", "rel": "revises", "dst": "dec-s3-pushed"}
+      ],
+      "checks": [],
+      "expected": {
+        "expected_options": [
+          "Offset pagination",
+          "Keyset cursor pagination",
+          "Page-number wrapper",
+          "Keyset cursor pagination (max 100)"
+        ],
+        "expected_user_words": [
+          "Switch v2 lists to opaque cursor pagination.",
+          "Cap page size at 100."
+        ],
+        "expected_constraints": ["stable_ordering", "opaque_cursor", "max_page_size=100"],
+        "immutable_ids": ["dec-s3-online", "dec-s3-pushed"],
+        "squashable_ids": ["dec-s3-l1", "dec-s3-l2", "dec-s3-l3"]
+      }
+    },
+    {
+      "id": "s4_active_check_referenced",
+      "title": "Active check locks referenced decision and its target; retired check does not block",
+      "mode": "pre_push",
+      "target_branch": "feat/payments",
+      "target_stage": "dev",
+      "records": [
+        {
+          "id": "dec-s4-1",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/payments",
+          "repos": ["pay:feat/payments"],
+          "scopes": ["pay@feat/payments:ledger/**"],
+          "decided_by": "human:dave",
+          "title": "Store amounts in minor integer units",
+          "chosen": "Integer cents",
+          "decision": "Represent monetary amounts as integer minor units.",
+          "user_words": "Never use floats for money; integer cents only.",
+          "constraints": ["integer_minor_units"],
+          "candidates": [
+            {"name": "Integer cents", "comparison": "Exact arithmetic without rounding drift."},
+            {"name": "IEEE-754 float", "comparison": "Rounding error hazard; rejected."}
+          ]
+        },
+        {
+          "id": "dec-s4-2",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/payments",
+          "repos": ["pay:feat/payments"],
+          "scopes": ["pay@feat/payments:ledger/**"],
+          "decided_by": "human:dave",
+          "title": "Pair every amount with ISO-4217 currency code",
+          "chosen": "Integer cents + ISO-4217 currency",
+          "decision": "Every monetary record pairs integer amount with 3-letter ISO-4217 code.",
+          "user_words": "Always require currency code next to amount.",
+          "constraints": ["integer_minor_units", "iso4217_currency_required"],
+          "candidates": [
+            {"name": "Integer cents + ISO-4217 currency", "comparison": "Multi-currency safe."}
+          ]
+        },
+        {
+          "id": "dec-s4-3",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/payments",
+          "repos": ["pay:feat/payments"],
+          "scopes": ["pay@feat/payments:ledger/**"],
+          "decided_by": "agent:reviewer",
+          "title": "Round tax line items half-up",
+          "chosen": "Half-up rounding",
+          "decision": "Use half-up rounding on tax calculation.",
+          "constraints": ["deterministic_rounding"],
+          "candidates": [
+            {"name": "Half-up rounding", "comparison": "Simple but biased over many rows."}
+          ]
+        },
+        {
+          "id": "dec-s4-4",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/payments",
+          "repos": ["pay:feat/payments"],
+          "scopes": ["pay@feat/payments:ledger/**"],
+          "decided_by": "human:dave",
+          "title": "Use banker's half-even rounding for tax lines",
+          "chosen": "Half-even rounding",
+          "decision": "Use IEEE banker's half-even rounding on tax line items.",
+          "user_words": "Use half-even rounding so tax totals stay unbiased.",
+          "constraints": ["deterministic_rounding", "half_even_rounding"],
+          "candidates": [
+            {"name": "Half-even rounding", "comparison": "Eliminates cumulative upward rounding bias."}
+          ]
+        },
+        {
+          "id": "dec-s4-5",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/payments",
+          "repos": ["pay:feat/payments"],
+          "scopes": ["pay@feat/payments:webhooks/**"],
+          "decided_by": "agent:dev",
+          "title": "Retry payment webhooks 3 times linearly",
+          "chosen": "Linear 3x retry",
+          "decision": "Retry webhook delivery 3 times every 10s.",
+          "constraints": ["bounded_retries"],
+          "candidates": [
+            {"name": "Linear 3x retry", "comparison": "Can amplify downstream outage spikes."}
+          ]
+        },
+        {
+          "id": "dec-s4-6",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/payments",
+          "repos": ["pay:feat/payments"],
+          "scopes": ["pay@feat/payments:webhooks/**"],
+          "decided_by": "human:dave",
+          "title": "Retry payment webhooks with exponential backoff + jitter",
+          "chosen": "Exponential backoff + jitter",
+          "decision": "Retry webhook delivery up to 5 times with exponential backoff and full jitter.",
+          "user_words": "Switch webhook retries to exponential backoff with jitter.",
+          "constraints": ["bounded_retries", "exponential_jitter"],
+          "candidates": [
+            {"name": "Exponential backoff + jitter", "comparison": "Prevents thundering herd on recovery."}
+          ]
+        }
+      ],
+      "links": [
+        {"src": "dec-s4-2", "rel": "revises", "dst": "dec-s4-1"},
+        {"src": "dec-s4-3", "rel": "revises", "dst": "dec-s4-2"},
+        {"src": "dec-s4-4", "rel": "supersedes", "dst": "dec-s4-3"},
+        {"src": "dec-s4-6", "rel": "supersedes", "dst": "dec-s4-5"}
+      ],
+      "checks": [
+        {
+          "id": "ck-s4-01",
+          "status": "active",
+          "kind": "guard",
+          "statement": "Reject float money fields and require ISO-4217 currency",
+          "derived_from": ["dec-s4-2"]
+        },
+        {
+          "id": "ck-s4-02",
+          "status": "retired",
+          "kind": "test",
+          "statement": "Legacy linear retry test",
+          "derived_from": ["dec-s4-5"]
+        }
+      ],
+      "expected": {
+        "expected_options": [
+          "Half-up rounding",
+          "Half-even rounding",
+          "Linear 3x retry",
+          "Exponential backoff + jitter"
+        ],
+        "expected_user_words": [
+          "Use half-even rounding so tax totals stay unbiased.",
+          "Switch webhook retries to exponential backoff with jitter."
+        ],
+        "expected_constraints": ["deterministic_rounding", "half_even_rounding", "bounded_retries", "exponential_jitter"],
+        "immutable_ids": ["dec-s4-2", "dec-s4-1"],
+        "squashable_ids": ["dec-s4-3", "dec-s4-4", "dec-s4-5", "dec-s4-6"]
+      }
+    },
+    {
+      "id": "s5_multi_option_candidates_dedup",
+      "title": "Multi-option candidates history with duplicates, bilingual quotes, and human decided_by precedence",
+      "mode": "pre_push",
+      "target_branch": "feat/search-index",
+      "target_stage": "dev",
+      "records": [
+        {
+          "id": "dec-s5-1",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/search-index",
+          "repos": ["search:feat/search-index"],
+          "scopes": ["search@feat/search-index:index/**"],
+          "decided_by": "human:alice",
+          "title": "Start with SQLite FTS5 for doc search",
+          "chosen": "SQLite FTS5",
+          "decision": "Use SQLite FTS5 trigram tokenizer for local search.",
+          "user_words": "先用 SQLite FTS5 做本地检索，零外部依赖。",
+          "constraints": ["local_offline_capable"],
+          "candidates": [
+            {"name": "SQLite FTS5", "comparison": "Built into stdlib sqlite3."},
+            {"name": "Meilisearch", "comparison": "Requires running sidecar binary."}
+          ]
+        },
+        {
+          "id": "dec-s5-2",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/search-index",
+          "repos": ["search:feat/search-index"],
+          "scopes": ["search@feat/search-index:index/**"],
+          "decided_by": "agent:researcher",
+          "title": "Benchmark Tantivy vs SQLite FTS5",
+          "chosen": "SQLite FTS5",
+          "decision": "Keep SQLite FTS5 after evaluating Tantivy packaging overhead.",
+          "constraints": ["local_offline_capable", "stdlib_only"],
+          "candidates": [
+            {"name": "sqlite fts5", "comparison": "Built into stdlib sqlite3; passes <5ms p95 on 10k docs."},
+            {"name": "Tantivy", "comparison": "Fast Rust engine but adds native wheel build matrix."}
+          ]
+        },
+        {
+          "id": "dec-s5-3",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/search-index",
+          "repos": ["search:feat/search-index"],
+          "scopes": ["search@feat/search-index:index/**"],
+          "decided_by": "human:alice",
+          "title": "Add BM25 weighting to FTS5 title/body columns",
+          "chosen": "SQLite FTS5 + BM25 weights",
+          "decision": "Weight title 3.0 and body 1.0 in FTS5 BM25 ranking.",
+          "user_words": "Title should weigh 3x body in BM25.",
+          "constraints": ["local_offline_capable", "stdlib_only", "bm25_title_weight=3.0"],
+          "candidates": [
+            {"name": "SQLite FTS5 + BM25 weights", "comparison": "Improves top-3 recall by 14pp without extra deps."},
+            {"name": "Vector embeddings", "comparison": "Needs model download; breaks offline-only constraint."}
+          ]
+        },
+        {
+          "id": "dec-s5-4",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/search-index",
+          "repos": ["search:feat/search-index"],
+          "scopes": ["search@feat/search-index:index/**"],
+          "decided_by": "agent:implementer",
+          "title": "Use FTS5 unicode61 + BM25 weights with CJK bigram fallback",
+          "chosen": "SQLite FTS5 unicode61 + CJK bigrams",
+          "decision": "Combine FTS5 unicode61 BM25 (title=3.0) with deterministic CJK bigram tokenization.",
+          "constraints": ["local_offline_capable", "stdlib_only", "bm25_title_weight=3.0", "cjk_bigram_support"],
+          "candidates": [
+            {"name": "SQLite FTS5 unicode61 + CJK bigrams", "comparison": "Handles EN+ZH queries offline with stdlib sqlite3."},
+            {"name": "Meilisearch", "comparison": "Requires running sidecar binary; heavier RAM footprint."}
+          ]
+        }
+      ],
+      "links": [
+        {"src": "dec-s5-2", "rel": "revises", "dst": "dec-s5-1"},
+        {"src": "dec-s5-3", "rel": "revises", "dst": "dec-s5-2"},
+        {"src": "dec-s5-4", "rel": "supersedes", "dst": "dec-s5-3"}
+      ],
+      "checks": [],
+      "expected": {
+        "expected_options": [
+          "SQLite FTS5",
+          "Meilisearch",
+          "Tantivy",
+          "SQLite FTS5 + BM25 weights",
+          "Vector embeddings",
+          "SQLite FTS5 unicode61 + CJK bigrams"
+        ],
+        "expected_user_words": [
+          "先用 SQLite FTS5 做本地检索，零外部依赖。",
+          "Title should weigh 3x body in BM25."
+        ],
+        "expected_constraints": ["local_offline_capable", "stdlib_only", "bm25_title_weight=3.0", "cjk_bigram_support"],
+        "expected_decided_by_prefix": "human:",
+        "immutable_ids": [],
+        "squashable_ids": ["dec-s5-1", "dec-s5-2", "dec-s5-3", "dec-s5-4"]
+      }
+    },
+    {
+      "id": "s6_cross_stage_promotes_boundary",
+      "title": "Cross-stage promotes boundary prevents folding prototype into dev",
+      "mode": "pre_push",
+      "target_branch": "feat/exp-ui",
+      "target_stage": "dev",
+      "records": [
+        {
+          "id": "dec-s6-proto",
+          "kind": "decision",
+          "stage": "prototype",
+          "status": "decided",
+          "pushed": false,
+          "branch": "proto/exp-ui",
+          "repos": ["web:proto/exp-ui"],
+          "scopes": ["web@proto/exp-ui:ui/**"],
+          "decided_by": "human:eve",
+          "title": "Prototype split-pane inspector layout",
+          "chosen": "Split-pane layout",
+          "decision": "Prototype a two-column split-pane inspector.",
+          "user_words": "Prototype a split-pane view first.",
+          "constraints": ["split_pane_prototype"],
+          "candidates": [
+            {"name": "Split-pane layout", "comparison": "Keeps list and detail visible simultaneously."}
+          ]
+        },
+        {
+          "id": "dec-s6-d1",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/exp-ui",
+          "repos": ["web:feat/exp-ui"],
+          "scopes": ["web@feat/exp-ui:ui/**"],
+          "decided_by": "human:eve",
+          "title": "Adopt split-pane layout for dev implementation",
+          "chosen": "Fixed 320px split-pane",
+          "decision": "Implement split-pane with fixed 320px sidebar.",
+          "user_words": "Carry split-pane into dev.",
+          "constraints": ["split_pane_layout"],
+          "candidates": [
+            {"name": "Fixed 320px split-pane", "comparison": "Simple CSS layout."}
+          ]
+        },
+        {
+          "id": "dec-s6-d2",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": false,
+          "branch": "feat/exp-ui",
+          "repos": ["web:feat/exp-ui"],
+          "scopes": ["web@feat/exp-ui:ui/**"],
+          "decided_by": "human:eve",
+          "title": "Make split-pane resizable with 260px-480px clamp",
+          "chosen": "Resizable clamped split-pane",
+          "decision": "Allow drag-resize clamped between 260px and 480px.",
+          "user_words": "Make it resizable between 260 and 480px.",
+          "constraints": ["split_pane_layout", "resizable_260_480"],
+          "candidates": [
+            {"name": "Resizable clamped split-pane", "comparison": "Adapts to laptop and wide monitors."},
+            {"name": "Collapsible drawer", "comparison": "Hides context on desktop."}
+          ]
+        }
+      ],
+      "links": [
+        {"src": "dec-s6-d1", "rel": "promotes", "dst": "dec-s6-proto"},
+        {"src": "dec-s6-d2", "rel": "supersedes", "dst": "dec-s6-d1"}
+      ],
+      "checks": [],
+      "expected": {
+        "expected_options": [
+          "Fixed 320px split-pane",
+          "Resizable clamped split-pane",
+          "Collapsible drawer"
+        ],
+        "expected_user_words": [
+          "Carry split-pane into dev.",
+          "Make it resizable between 260 and 480px."
+        ],
+        "expected_constraints": ["split_pane_layout", "resizable_260_480"],
+        "immutable_ids": ["dec-s6-proto"],
+        "squashable_ids": ["dec-s6-d1", "dec-s6-d2"]
+      }
+    },
+    {
+      "id": "s7_manual_iteration_archive_12",
+      "title": "Large-scale manual iteration archive squash (12 dev decisions + 1 online + 1 active-check guarded)",
+      "mode": "manual_archive",
+      "iteration_id": "it-202612",
+      "records": [
+        {
+          "id": "it-202612",
+          "kind": "iteration",
+          "status": "released",
+          "title": "2026.12 Checkout & Billing Iteration"
+        },
+        {
+          "id": "dec-s7-online",
+          "kind": "decision",
+          "stage": "online",
+          "status": "decided",
+          "pushed": true,
+          "branch": "main",
+          "repos": ["billing:main"],
+          "scopes": ["billing@main:checkout/**"],
+          "decided_by": "human:frank",
+          "title": "Online checkout API contract v2",
+          "chosen": "Checkout API v2",
+          "decision": "Checkout API v2 is live on main.",
+          "user_words": "Ship Checkout API v2.",
+          "constraints": ["checkout_v2_live"],
+          "candidates": [{"name": "Checkout API v2", "comparison": "Production release contract."}]
+        },
+        {
+          "id": "dec-s7-locked",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:audit/**"],
+          "decided_by": "human:frank",
+          "title": "Log immutable audit trail for refunds",
+          "chosen": "Append-only refund audit table",
+          "decision": "Every refund writes an append-only audit row.",
+          "user_words": "Refunds must write an append-only audit row.",
+          "constraints": ["refund_audit_append_only"],
+          "candidates": [{"name": "Append-only refund audit table", "comparison": "Compliance requirement."}]
+        },
+        {
+          "id": "dec-s7-01",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:cart/**"],
+          "decided_by": "human:frank",
+          "title": "Cart draft expiry 24h",
+          "chosen": "24h cart TTL",
+          "decision": "Expire unsubmitted cart drafts after 24h.",
+          "user_words": "Expire drafts after 24h.",
+          "constraints": ["cart_ttl=24h"],
+          "candidates": [
+            {"name": "24h cart TTL", "comparison": "Balances conversion and DB size."},
+            {"name": "7d cart TTL", "comparison": "Bloats cart table."}
+          ]
+        },
+        {
+          "id": "dec-s7-02",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:cart/**"],
+          "decided_by": "agent:dev",
+          "title": "Cart max items 50",
+          "chosen": "50 items cap",
+          "decision": "Cap cart line items at 50.",
+          "constraints": ["cart_max_items=50"],
+          "candidates": [{"name": "50 items cap", "comparison": "Prevents abuse payloads."}]
+        },
+        {
+          "id": "dec-s7-03",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:coupon/**"],
+          "decided_by": "human:frank",
+          "title": "Allow single coupon per order",
+          "chosen": "Single coupon",
+          "decision": "Allow at most one promo coupon per checkout.",
+          "user_words": "One coupon per order only.",
+          "constraints": ["max_coupons=1"],
+          "candidates": [
+            {"name": "Single coupon", "comparison": "Avoids stacking margin bugs."},
+            {"name": "Stackable coupons", "comparison": "Complex discount ordering."}
+          ]
+        },
+        {
+          "id": "dec-s7-04",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:coupon/**"],
+          "decided_by": "agent:dev",
+          "title": "Validate coupon at checkout submit",
+          "chosen": "Re-validate on submit",
+          "decision": "Re-validate coupon quota inside order transaction.",
+          "constraints": ["transactional_coupon_check"],
+          "candidates": [{"name": "Re-validate on submit", "comparison": "Prevents race-condition overuse."}]
+        },
+        {
+          "id": "dec-s7-05",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:invoice/**"],
+          "decided_by": "human:frank",
+          "title": "Generate invoice PDF asynchronously",
+          "chosen": "Async worker PDF",
+          "decision": "Render PDF invoices in background job queue.",
+          "user_words": "Generate PDFs asynchronously.",
+          "constraints": ["async_invoice_pdf"],
+          "candidates": [
+            {"name": "Async worker PDF", "comparison": "Keeps checkout latency <200ms."},
+            {"name": "Sync PDF in HTTP handler", "comparison": "Blocks worker threads."}
+          ]
+        },
+        {
+          "id": "dec-s7-06",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:invoice/**"],
+          "decided_by": "agent:dev",
+          "title": "Store invoice PDFs in object storage with 7y retention",
+          "chosen": "Object storage 7y",
+          "decision": "Persist rendered invoice PDFs in object storage with 7-year lifecycle.",
+          "constraints": ["invoice_retention=7y"],
+          "candidates": [{"name": "Object storage 7y", "comparison": "Meets tax archive rule."}]
+        },
+        {
+          "id": "dec-s7-07",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:gateway/**"],
+          "decided_by": "agent:dev",
+          "title": "Gateway timeout 5s",
+          "chosen": "5s gateway timeout",
+          "decision": "Set upstream payment gateway read timeout to 5s.",
+          "constraints": ["gateway_timeout=5s"],
+          "candidates": [{"name": "5s gateway timeout", "comparison": "Too short for 3DS verification."}]
+        },
+        {
+          "id": "dec-s7-08",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:gateway/**"],
+          "decided_by": "human:frank",
+          "title": "Raise gateway timeout to 15s for 3DS flows",
+          "chosen": "15s gateway timeout",
+          "decision": "Raise payment gateway timeout to 15s to accommodate 3DS latency.",
+          "user_words": "Bump gateway timeout to 15s for 3DS.",
+          "constraints": ["gateway_timeout=15s"],
+          "candidates": [{"name": "15s gateway timeout", "comparison": "Prevents false timeouts during 3DS."}]
+        },
+        {
+          "id": "dec-s7-09",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:tax/**"],
+          "decided_by": "agent:dev",
+          "title": "Cache tax rate table for 1h",
+          "chosen": "1h tax cache",
+          "decision": "Cache regional tax rate lookup for 1 hour.",
+          "constraints": ["tax_cache=1h"],
+          "candidates": [{"name": "1h tax cache", "comparison": "Avoids per-request tax API calls."}]
+        },
+        {
+          "id": "dec-s7-10",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:notify/**"],
+          "decided_by": "agent:dev",
+          "title": "Send receipt email via transactional queue",
+          "chosen": "Transactional email queue",
+          "decision": "Dispatch receipt emails through transactional queue with DLQ.",
+          "constraints": ["receipt_dlq_enabled"],
+          "candidates": [{"name": "Transactional email queue", "comparison": "Isolates mail provider outages."}]
+        },
+        {
+          "id": "dec-s7-11",
+          "kind": "decision",
+          "stage": "dev",
+          "status": "decided",
+          "pushed": true,
+          "branch": "feat/checkout-202612",
+          "repos": ["billing:feat/checkout-202612"],
+          "scopes": ["billing@feat/checkout-202612:metrics/**"],
+          "decided_by": "agent:dev",
+          "title": "Emit checkout funnel metrics per step",
+          "chosen": "Per-step funnel counters",
+          "decision": "Record counter + histogram per checkout step.",
+          "constraints": ["funnel_metrics_enabled"],
+          "candidates": [{"name": "Per-step funnel counters", "comparison": "Enables drop-off alerting."}]
+        }
+      ],
+      "links": [
+        {"src": "dec-s7-online", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-locked", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-01", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-02", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-03", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-04", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-05", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-06", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-07", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-08", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-08", "rel": "supersedes", "dst": "dec-s7-07"},
+        {"src": "dec-s7-09", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-10", "rel": "in_iteration", "dst": "it-202612"},
+        {"src": "dec-s7-11", "rel": "in_iteration", "dst": "it-202612"}
+      ],
+      "checks": [
+        {
+          "id": "ck-s7-10",
+          "status": "active",
+          "kind": "guard",
+          "statement": "Refund handler must write append-only audit row",
+          "derived_from": ["dec-s7-locked"]
+        }
+      ],
+      "expected": {
+        "expected_options": [
+          "24h cart TTL",
+          "7d cart TTL",
+          "50 items cap",
+          "Single coupon",
+          "Stackable coupons",
+          "Re-validate on submit",
+          "Async worker PDF",
+          "Sync PDF in HTTP handler",
+          "Object storage 7y",
+          "5s gateway timeout",
+          "15s gateway timeout",
+          "1h tax cache",
+          "Transactional email queue",
+          "Per-step funnel counters"
+        ],
+        "expected_user_words": [
+          "Expire drafts after 24h.",
+          "One coupon per order only.",
+          "Generate PDFs asynchronously.",
+          "Bump gateway timeout to 15s for 3DS."
+        ],
+        "expected_constraints": [
+          "cart_ttl=24h",
+          "cart_max_items=50",
+          "max_coupons=1",
+          "transactional_coupon_check",
+          "async_invoice_pdf",
+          "invoice_retention=7y",
+          "gateway_timeout=15s",
+          "tax_cache=1h",
+          "receipt_dlq_enabled",
+          "funnel_metrics_enabled"
+        ],
+        "immutable_ids": ["dec-s7-online", "dec-s7-locked"],
+        "squashable_ids": [
+          "dec-s7-01", "dec-s7-02", "dec-s7-03", "dec-s7-04", "dec-s7-05", "dec-s7-06",
+          "dec-s7-07", "dec-s7-08", "dec-s7-09", "dec-s7-10", "dec-s7-11"
+        ]
+      }
+    }
+  ]
+}
