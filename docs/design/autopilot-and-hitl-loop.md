@@ -18,6 +18,7 @@ Four components (§4): admission, run table, tick, HITL items. No daemon, no tok
 
 | # | Conflict | Resolution |
 | --- | --- | --- |
+| C0 | "2026-12-02 (harness core is a skeleton; capabilities are plugins …)" and review dimension HA: core holds only extension points, contracts and the store; capabilities enter through existing extension points; shared code does not branch on host, channel or outlet names; the bot runs on loome's pipeline. | §4.1 splits each piece into skeleton (core) and capability (an adapter, selected by config, loaded by path like `core/handoff`'s sender). No new registration mechanism. The bot only calls loome's admission and `hitl` (§8). |
 | C1 | principles.md ("a rejected permission prompt is not a request to stop") and "2026-12-01 (default-continue autonomy …)" (HITL-6) would let a run route around a denied push or send. | **Revised** (decided, EQ / SKIP / GATE, §6): the rule holds for EQ and SKIP only; GATE stops that branch with no route-around, attended or not. Phase 1 edits principles.md and `core/rules/asking-the-user.md`. |
 | C2 | Handoff G3 requires `--confirm` for every external send. | Owner-only notices skip G3 (decided 2026-12-02); G1, G2 and G4 still apply. |
 | C3 | Routing has quiet hours and a cooldown. | Quiet hours are not used (decided); non-blocking items use a queue flushed together (decided), not a time window. |
@@ -71,10 +72,24 @@ Run status (one column, §5): `queued` → `running` → `waiting` (human or quo
 
 | Component | Responsibility | Extends |
 | --- | --- | --- |
-| Admission | may a new run start now (§6) | `leases.py` locking |
+| Admission | may a new run start now (§6) | `core/workflow/` slot counter |
 | Run table | one row per run, chat and background, in one DB | `core/workflow/run_store.py` |
 | Tick | claim and start ready items; detect interrupted runs; resume due runs; apply deadline defaults | `intake next`, the runner port |
 | HITL items | store items; list "waiting on me"; dispatch answers by id | `core/handoff/routing.py`, outlet senders |
+
+### 4.1 Skeleton and capabilities
+
+| Piece | Skeleton in core (contract, store) | Capability (where it plugs in) |
+| --- | --- | --- |
+| Admission | `core/workflow/admission.py`: `check(kind) -> admit \| pause + reasons` over a reader contract `read() -> {disk_free, compressed, swap_used, pressure}`, thresholds from config | signal reader per platform, `adapters/<platform>/admission/reader.py` |
+| Run table | `core/workflow/run_store.py` (migration, §5) | — |
+| Runner | `core/runner/port.py` additions (§9) | `adapters/<host>/runner/` (existing) |
+| HITL items | `core/handoff/`: item store, `hitl answer` dispatch by origin kind, outlet contract `send(item)` and `reply(origin, text)`, the `notify_policy` command hook | outlets: `adapters/<channel>/handoff/` (existing sender path), named in `autopilot.json` `outlets` |
+| Slots | `core/workflow/slots.py`: an `flock` counter (admission and the bot depend on it, so not in `delivery-workflow`) | — |
+| Trigger | the wake directory and `autopilot tick` | the printed job file, `adapters/<platform>/trigger/` |
+| Tick and CLI | — | `core/delivery-workflow/` (`autopilot.py`, `hitl` commands in `delivery.py`), like intake: a capability that still lives in core and moves with it |
+
+Shared code names no host, channel, outlet or platform; it loads adapters by path, as `core/handoff/drafts.py` already loads `adapters/<adapter>/handoff/sender.py`. Phase 1 has one reader and one runner variant, so there is no config key for them: core uses the single installed adapter that provides the port (`adapters/*/admission/`; the runner adapter with the phase-1 port additions), with an environment override (`LOOME_ADMISSION_READER`, `LOOME_AUTOPILOT_RUNNER`), as `core/store/loome_data.py` picks its store adapter. Outlets can be several, so they stay a list. The new port directories `admission/` and `trigger/` are added to `adapters/README.md` in phase 1.
 
 Phase-1 CLI: `delivery.py autopilot tick`, `delivery.py autopilot status` (admission state and reasons, slots, runs by status), `delivery.py hitl list`, `delivery.py hitl answer <id> <choice> [--text …]`.
 
@@ -88,7 +103,7 @@ Phase-1 CLI: `delivery.py autopilot tick`, `delivery.py autopilot status` (admis
 
 **DB.** Bot chat runs and background runs share `<state-root>/workflow/runs.db`, so slot counts and status are not split. Migration v1 → v2 (`PRAGMA user_version`): rebuild `runs` with `channel`, `conversation_id`, `actor_id` nullable; add `kind` (`chat`, `background`), `intake_ref`, `worktree`, `branch`, `pid`, `pid_started_at`, `boot_time`, `wait_reason`, `resume_after`, `attempts`, `start_args`. Reuse `status` for the run status of §3.
 
-**Start.** Fix the session id before launch, so a run that dies at once can be resumed; record the row, then start the host process in its own session (Python `start_new_session=True`, i.e. `os.setsid`; macOS has no `setsid` command).
+**Start.** Fix the session id before launch, so a run that dies at once can be resumed; record the row, then start the host process in its own process session (§9).
 
 **Liveness.** A run is alive when its `pid` (the host agent process) exists with the recorded `pid_started_at`, and `boot_time` is unchanged. A changed boot time marks all `running` rows `interrupted`. Nothing else takes over a run: an expired heartbeat only warns, since sleep stops renewals.
 
@@ -155,13 +170,15 @@ The loome and project-local copies are near-identical; they differ in output for
 **Answering.** Every outlet calls `hitl answer`, which closes the item and dispatches by origin:
 - **Deferred tool call:** the run stopped on a deferred permission (one tool call per turn); resume, and the run's hook returns allow or deny (with any edited input) for that call.
 - **Plain question:** resume the session with the answer as the prompt.
-- **Chat thread:** the reply goes through the bot's existing send queue (§9), it skips G3 only when the thread's only recipient is the owner; a reply into another person's or a group's thread still needs G3 (§11).
+- **Chat thread:** the reply goes through the outlet contract's `reply(origin, text)`, implemented by the channel's outlet adapter (§9); core never calls a bot's send path directly. It skips G3 only when the thread's only recipient is the owner; a reply into another person's or a group's thread still needs G3.
 
 At the deadline the tick applies `default`; hard-gate items default to "do not".
 
-**Bot.** Each message is a chat run in the shared DB, not an intake item. The bot router asks admission before starting; on pause it queues the run and the tick starts it later; the bot process has exited by then, so the reply goes through the send queue. Interrupted chat runs resume from the failed step.
+**Bot.** Each message is a chat run in the shared DB, not an intake item. The bot router asks admission before starting; on pause it queues the run and the tick starts it later; the bot process has exited by then, so the reply goes through the outlet's `reply`. Interrupted chat runs resume from the failed step. What the bot gains: an admission call before each run (`core/workflow/admission.py`, `slots.py`); writing paused runs as `queued` rows in the shared run store; a `/status` command that prints `autopilot status`; and, in its channel adapter, the card action handler that calls `hitl answer`. Nothing is added to its own copy of the pipeline beyond these calls. Moving the bot onto loome's pipeline is separate work (IN-92b5574a); because admission and the run store already live in `core/workflow/`, that move turns these calls into pipeline stages without changing them.
 
-## 9. Host and outlet notes
+## 9. Host, outlet and platform notes
+
+Adapter-specific details; core sections do not depend on them.
 
 | Host | Phase 1 | Notes |
 | --- | --- | --- |
@@ -172,17 +189,17 @@ At the deadline the tick applies `default`; hard-gate items default to "do not".
 
 Runner port, phase 1: `build_resume_argv(session_id, prompt, request)`; `RunnerResult.status` (`done`, `waiting`, `quota`, `failed`), `denials`, `resume_after`. Phase 2: `probe(session_id)`, `quota()`.
 
-Outlets, phase 1: local (`hitl list`, `hitl answer`); DingTalk interactive card to the owner through the bot's Stream connection, with a new card action whose button click (owner only) calls `hitl answer`, then updates the card; desktop notification, optional.
+Outlets, phase 1: local (`hitl list`, `hitl answer`, core); `adapters/dingtalk/handoff/`: interactive card to the owner through the bot's Stream connection, with a new card action whose button click (owner only) calls `hitl answer`, then updates the card; desktop notification, optional, in the platform adapter.
 
-macOS reading: `vm_stat` page size from its header (16384 on Apple silicon); `kern.memorystatus_vm_pressure_level` values 1 normal, 2 warning, 4 critical; `vm.swapusage`; `statvfs`.
+macOS (`adapters/macos/`: `admission/reader.py`, `trigger/` plist template, optional `notify/`). Runs are started with Python `start_new_session=True` (`os.setsid`; macOS has no `setsid` command). Reading: `vm_stat` page size from its header (16384 on Apple silicon); `kern.memorystatus_vm_pressure_level` values 1 normal, 2 warning, 4 critical; `vm.swapusage`; `statvfs`.
 
 launchd job (printed): `QueueDirectories` on the wake dir; `StartInterval` 300 (fires missed during sleep or while running are dropped, so coverage is at most the interval); `ThrottleInterval`; `AbandonProcessGroup` true so started runs outlive the tick (to be tested); absolute host binary path and explicit `USER`/`HOME`.
 
 ## 10. Tests and rollout
 
-Tests in `dev/tests/` with a fake `HOME`: admission with stubbed readings; liveness (pid reuse, boot change); resume caps and `manual`; quota wait; two concurrent ticks claim a run once; run_store v1 DB migrates to v2 with rows kept; `hitl answer` for deferred tool, plain question and chat thread; card click by a non-owner is refused; `notify_policy` hold/drop; deadline defaults (hard gate → "do not"); tier mapping of plan actions; lease busy exit code 3, `lease migrate`, slot tool on loome; `autopilot status` writes nothing.
+Tests in `dev/tests/` with a fake `HOME`: admission with stubbed readings; liveness (pid reuse, boot change); resume caps and `manual`; quota wait; two concurrent ticks claim a run once; run_store v1 DB migrates to v2 with rows kept; `hitl answer` for deferred tool, plain question and chat thread; card click by a non-owner is refused; `notify_policy` hold/drop; core loads the configured reader, runner and outlet by path with stub adapters (no host or channel names in core); deadline defaults (hard gate → "do not"); tier mapping of plan actions; lease busy exit code 3, `lease migrate`, slot tool on loome; `autopilot status` writes nothing.
 
-**Phase 1:** run_store migration; admission and slots; tick (claim, start, interrupted detection, crash/quota/answer resume, deadline defaults); 1 background slot for T0/T1 items; HITL JSONL with `hitl list|answer`; outlets (local, chat card with buttons, optional desktop notice) and `notify_policy`; `autopilot status [--json]` and bot `/status`; bot router admission; lease merge; principles.md wording and `asking-the-user.md` (HITL-6 narrowed, HITL-7 added).
+**Phase 1** (placement per §4.1; core gains only contracts and stores, capabilities go to adapters): run_store migration; admission contract and the macOS reader; slots; tick (claim, start, interrupted detection, crash/quota/answer resume, deadline defaults); 1 background slot for T0/T1 items; HITL JSONL with `hitl list|answer`; outlets (local, chat card with buttons, optional desktop notice) and `notify_policy`; `autopilot status [--json]` and bot `/status`; bot router admission; lease merge; principles.md wording and `asking-the-user.md` (HITL-6 narrowed, HITL-7 added).
 
 **Phase 2+:** HITL-8; `probe`/`quota`; pre-run plan check (shadow first); Codex and Antigravity runners; more slots; side-effect receipts for T2+ via handoff G4.
 
@@ -191,6 +208,8 @@ Tests in `dev/tests/` with a fake `HOME`: admission with stubbed readings; liven
 ## 11. Open questions
 
 1. **Background-run host mode.** Results of the `--bg` compatibility checks (§9); `-p` until they pass.
+2. **A platform adapter.** §4.1 puts the macOS reader, job template and desktop notice in a new `adapters/macos/`, the first adapter for an OS rather than a host or tool. It uses the existing `adapters/` point, but it is a new kind of adapter. Alternatives: (b) the host adapter (`adapters/claude-code/`), which ties machine signals to one host; (c) follow the precedent of `core/delivery-workflow/testing.py`, which prints a launchd plan from core. (c) is thinner today but puts platform names in core, which HA-2 forbids for new code, and it would still need a place for the readers. Recommended: (a) `adapters/macos/`.
+3. **Tick placement.** The tick and `hitl` commands go into `core/delivery-workflow/`, a capability the skeleton decision plans to move out of core. The tick references only `core/workflow/` contracts (admission, slots, run store) and the runner and outlet ports, so it can move out with `delivery-workflow` unchanged. Recommended: put them there now rather than wait for the plugin contract.
 
 Decided since the first draft: no backup phone outlet; a queue for non-blocking items and the handling of failed EQ retries ("2026-12-02 (after failed EQ retries, and a queue for non-blocking HITL items)"); owner-only notices skip G3 ("2026-12-02 (owner-only notices skip the G3 confirmation)"); the reading of "可以跳过" ("2026-12-02 (denied permission requests: EQ / SKIP / GATE)").
 
