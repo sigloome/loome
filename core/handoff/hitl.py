@@ -180,7 +180,10 @@ def load_config(state_root: Path | None) -> dict[str, Any]:
         return {}
     if importlib.util.find_spec("core.workflow.autopilot_config") is not None:
         from core.workflow import autopilot_config  # type: ignore[attr-defined]
-        data = autopilot_config.load(state_root)
+        try:
+            data = autopilot_config.load(state_root)
+        except ValueError as exc:
+            raise HitlError(str(exc), "invalid") from exc
         if not isinstance(data, dict):
             raise HitlError("invalid autopilot config: not an object", "invalid")
         return data

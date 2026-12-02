@@ -102,6 +102,17 @@ def migrate(conn: sqlite3.Connection) -> None:
         raise
 
 
+def default_db_path(state_root: Path | str) -> Path:
+    """Shared run database: <state-root>/workflow/runs.db."""
+    return Path(state_root) / "workflow" / "runs.db"
+
+
+# Columns create_run may set at insert time (status and kind are explicit arguments).
+CREATE_FIELDS = (MUTABLE_FIELDS - {"status"}) | {
+    "channel", "conversation_id", "actor_id", "mode", "intake_ref",
+}
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -318,12 +329,20 @@ class RunStore:
             data["steps"] = [dict(s) for s in steps]
             return data
 
-    def list_runs(self, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    def list_runs(
+        self, status: str | None = None, limit: int = 50, *, kind: str | None = None
+    ) -> list[dict[str, Any]]:
         query = "SELECT * FROM runs"
         params: list[Any] = []
+        where: list[str] = []
         if status is not None:
-            query += " WHERE status = ?"
+            where.append("status = ?")
             params.append(status)
+        if kind is not None:
+            where.append("kind = ?")
+            params.append(kind)
+        if where:
+            query += " WHERE " + " AND ".join(where)
         query += " ORDER BY updated_at DESC LIMIT ?"
         params.append(limit)
         with self._connect() as conn:
@@ -406,3 +425,59 @@ class RunStore:
                 (_now(), run_id),
             )
             return cur.rowcount == 1
+
+    # -- thin helpers for the autopilot tick and slots ----------------------------------
+
+    @staticmethod
+    def _plain(fields: dict[str, Any], allowed: Any) -> tuple[list[str], list[Any]]:
+        unknown = set(fields) - set(allowed)
+        if unknown:
+            raise ValueError(f"cannot set run fields: {sorted(unknown)}")
+        values = [json.dumps(v) if k == "start_args" and v is not None and not isinstance(v, str) else v
+                  for k, v in fields.items()]
+        return list(fields), values
+
+    def create_run(self, run_id: str, *, kind: str, status: str = "queued", **fields: Any) -> None:
+        """Insert a run row (default status `queued`); raises if run_id exists."""
+        cols, vals = self._plain(fields, CREATE_FIELDS)
+        now = _now()
+        names = ["run_id", "kind", "status", "created_at", "updated_at", *cols]
+        marks = ", ".join("?" for _ in names)
+        with self._connect() as conn:
+            conn.execute(
+                f"INSERT INTO runs ({', '.join(names)}) VALUES ({marks})",
+                [run_id, kind, status, now, now, *vals],
+            )
+
+    def transition(
+        self,
+        run_id: str,
+        from_statuses: list[str] | tuple[str, ...] | str,
+        to_status: str,
+        **fields: Any,
+    ) -> bool:
+        """Move a run to `to_status` if its status is in `from_statuses`.
+
+        One conditional UPDATE, so of several concurrent claimers exactly one gets True.
+        Also bumps updated_at. Not for quota-waiting rows (see claim_resume).
+        """
+        if isinstance(from_statuses, str):
+            from_statuses = [from_statuses]
+        if not from_statuses:
+            return False
+        cols, vals = self._plain(fields, MUTABLE_FIELDS - {"status"})
+        sets = ["status = ?", "updated_at = ?", *(f"{c} = ?" for c in cols)]
+        marks = ", ".join("?" for _ in from_statuses)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE runs SET {', '.join(sets)} WHERE run_id = ? AND status IN ({marks})",
+                [to_status, _now(), *vals, run_id, *from_statuses],
+            )
+            return cur.rowcount > 0
+
+    def count(self, kind: str, status: str = "running") -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM runs WHERE kind = ? AND status = ?", (kind, status)
+            ).fetchone()
+        return int(row[0])

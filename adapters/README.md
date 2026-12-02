@@ -10,6 +10,11 @@ Rules:
 
 - When a package needs host-specific rendering or health-check logic, point to a Python module inside the package (standard library only) with `module` at the top level of `pointers.json`.
 
+Port directories used by autopilot (one adapter per platform provides each; core loads the file by path, as `core/handoff/drafts.py` loads `handoff/sender.py`):
+- `admission/reader.py`: `read()` returns machine readings (disk, compressed memory, RAM, swap, pressure) for `core/workflow/admission.py`. Core uses the single installed reader; `LOOME_ADMISSION_READER` overrides.
+- `trigger/`: platform job template (printed, never installed by loome) that runs `autopilot tick` when the wake directory fills.
+- `notify/`: optional desktop notification outlet.
+
 Existing adapters:
 - `claude-code/`: puts skill symlinks in `.claude/skills/`; merges managed entries (doctor allow rule, hooks) into `.claude/settings.json`. The `transcripts/` port finds and counts session transcripts for `core/bench/`. The `runner/` port builds `claude -p` commands and parses `stream-json` output for `core/runner/`.
 - `codex/`: writes hooks into `hooks.json` and trust records into the user's config.toml, MCP servers into tables in `config.toml`, and the doctor allow rule as `rules/loome.rules`; skills go through `.agents/skills`. See [codex/README.md](codex/README.md). The `transcripts/` port finds and counts rollouts for `core/bench/`. The `runner/` port builds `codex exec` commands and parses JSONL output for `core/runner/`.
@@ -21,4 +26,5 @@ Existing adapters:
 - `tapd/`: requirements provider, intake channel (`source` `tapd`) and timesheet notes for the delivery workflow. See [tapd/README.md](tapd/README.md).
 - `dingtalk/`: chat intake channel, document sync for the delivery workflow, and `channel/` outbound pipeline (humanizer + sanitize) for `core/channel/`. See [dingtalk/README.md](dingtalk/README.md).
 - `test-runners/`: recipes for `delivery.tests` in project config (naming tests after items, selection commands, count patterns) for common runners; config only, no code. See [test-runners/README.md](test-runners/README.md).
+- `macos/`: platform adapter for autopilot. The `admission/` port reads disk, memory and swap state for `core/workflow/admission.py`; `notify/` and `trigger/` (desktop notice, launchd job template) arrive in phase 1. See [macos/README.md](macos/README.md).
 - An adapter that adds an intake source declares it in `<tool>/intake/channel.json` (`{"source": "<name>"}`); `core/delivery-workflow/delivery.py` reads these.

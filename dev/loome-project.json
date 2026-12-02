@@ -109,6 +109,8 @@
 
           {"from": "core/bench/.*", "to": "dev/tests/test_bench.py"},
           {"from": "core/(channel|connectors|runner|workflow|handoff)/.*", "to": "dev/tests/test_bot_ports.py"},
+          {"from": "core/workflow/.*", "to": "dev/tests/test_autopilot_foundation.py"},
+          {"from": "adapters/macos/.*", "to": "dev/tests/test_autopilot_foundation.py"},
           {"from": "core/handoff/.*", "to": "dev/tests/test_intake_callbacks_hitl.py"},
           {"from": "core/handoff/.*", "to": "dev/tests/test_hitl_items.py"},
           {"from": "adapters/macos/notify/.*", "to": "dev/tests/test_hitl_items.py"},

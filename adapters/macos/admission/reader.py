@@ -1,0 +1,91 @@
+"""macOS admission reader: system readings for core/workflow/admission.py.
+
+Standard library only. Each sub-read that fails yields None for its key, never an
+exception, so the core decides (a missing signal simply does not fire).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+_UNITS = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+_PRESSURE_LEVELS = {1: "normal", 2: "warning", 4: "critical"}
+
+
+def parse_vm_stat_compressed(text: str) -> int | None:
+    """Bytes held by the compressor, from `vm_stat` output (page size is in the header)."""
+    size = re.search(r"page size of (\d+) bytes", text)
+    pages = re.search(r"Pages occupied by compressor:\s+(\d+)", text)
+    if not size or not pages:
+        return None
+    return int(pages.group(1)) * int(size.group(1))
+
+
+def parse_swap_used(text: str) -> int | None:
+    """Bytes in use, from `sysctl -n vm.swapusage` ("... used = 1024.50M ...")."""
+    m = re.search(r"used\s*=\s*([\d.]+)\s*([KMGT])", text)
+    if not m:
+        return None
+    return int(float(m.group(1)) * _UNITS[m.group(2)])
+
+
+def parse_pressure(text: str) -> str | None:
+    """Level name from `kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical)."""
+    try:
+        return _PRESSURE_LEVELS.get(int(text.strip()))
+    except ValueError:
+        return None
+
+
+def parse_int(text: str) -> int | None:
+    try:
+        return int(text.strip())
+    except ValueError:
+        return None
+
+
+def _run(*argv: str) -> str | None:
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _sub(parser, *argv: str) -> Any:
+    out = _run(*argv)
+    if out is None:
+        return None
+    try:
+        return parser(out)
+    except Exception:
+        return None
+
+
+def _disk(path: Path) -> tuple[int | None, int | None]:
+    # Walk up to an existing directory: the volume is the same as the state root's.
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        st = os.statvfs(probe)
+    except OSError:
+        return None, None
+    return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+
+
+def read(state_root: str | Path | None = None) -> dict[str, Any]:
+    root = Path(state_root) if state_root else Path(os.environ.get("LOOME_STATE_ROOT") or Path.home())
+    free, total = _disk(root)
+    return {
+        "disk_free": free,
+        "disk_total": total,
+        "compressed": _sub(parse_vm_stat_compressed, "vm_stat"),
+        "ram": _sub(parse_int, "sysctl", "-n", "hw.memsize"),
+        "swap_used": _sub(parse_swap_used, "sysctl", "-n", "vm.swapusage"),
+        "pressure": _sub(parse_pressure, "sysctl", "-n", "kern.memorystatus_vm_pressure_level"),
+    }
