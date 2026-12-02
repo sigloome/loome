@@ -11,7 +11,7 @@ Design: [docs/design/quota-balancing.md](../design/quota-balancing.md). Intake I
 - **Two independent capabilities.** (1) Auto-continue: a run stopped by quota exhaustion resumes at the reset with the same session, host, model, account and config. (2) Task-level scheduling: a quota pool is chosen only when a task starts, never mid-task.
 - **Windows.** The weekly window is primary; the 5-hour window is a hard cap, and 5-hour blocks are handled by auto-continue.
 - **Host by task type.** Hosts are matched by task type first, structurally (explicit `--task-type`, or mapped from the intake `kind` or workflow stage); no keyword classification. Resume keeps host, model, account and config so prompt caches hit; a task never switches host mid-task.
-- **Cross-host review** is a configurable capability.
+- **Cross-host review** is a configurable capability. Like balancing, it is off by default (`cross_host_review: false`), so a new user's reviews stay on their primary subscription; the reviewing-changes skill picks the reviewer host with `quota pick` (RH-1).
 - **Balancing unit** is a quota pool. Antigravity counts only its first-party (Gemini) group, read with `agy usage --json`.
 - **Reserve.** The primary-entry subscription (Claude) keeps a reserve, default 5% of the weekly window.
 - **Personal configuration.** The config is strongly personal: `delivery.scheduling` in `user/environments/<env>.json`, merged loome default < person < environment profile.

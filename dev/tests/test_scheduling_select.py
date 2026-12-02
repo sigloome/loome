@@ -80,7 +80,7 @@ class ConfigTest(Base):
             "research": ["agy-gemini", "codex", "claude"], "chore": ["codex", "agy-gemini"]})
         self.assertEqual(cfg["pools"]["claude"], {"host": "claude-code", "primary": True, "reserve_weekly": 0.05})
         self.assertEqual(cfg["pools"]["agy-gemini"], {"host": "antigravity", "group": "Gemini Models"})
-        self.assertTrue(cfg["cross_host_review"])
+        self.assertFalse(cfg["cross_host_review"])
         text = scheduling.DEFAULT_PATH.read_text(encoding="utf-8").lower()
         for word in ("claude", "codex", "antigravity", "gemini", "agy"):
             self.assertNotIn(word, text)
@@ -185,13 +185,19 @@ class SelectTest(Base):
         self.assertEqual(r["pool"], "codex")
         self.assertIn("5h", r["rejected"][0]["reason"])
 
+    def test_cross_host_review_off_by_default(self):
+        # [IN-3fbe9580] new users: no cross-host routing unless they opt in
+        r = self.select("review", [], impl_host="codex")
+        self.assertEqual(r["rejected"], [])
+
     def test_cross_host_review(self):
+        self.write_env({"cross_host_review": True})
         r = self.select("review", [], impl_host="codex")
         self.assertEqual(r["pool"], "agy-gemini")
         self.assertIn("codex", r["rejected"][0]["reason"])
 
     def test_cross_host_fallback_when_only_impl_host(self):
-        self.write_env({"task_types": {"review": ["codex"]}})
+        self.write_env({"task_types": {"review": ["codex"]}, "cross_host_review": True})
         r = self.select("review", [], impl_host="codex")
         self.assertEqual(r["pool"], "codex")
         self.assertIn("fell back", r["reason"])

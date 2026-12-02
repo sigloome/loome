@@ -24,7 +24,7 @@ Merged loome default < person (`user/environments/<env>.json`) < environment pro
  "task_types": {"implement": ["claude", "codex"], "review": ["codex", "agy-gemini", "claude"],
                 "research": ["agy-gemini", "codex", "claude"], "chore": ["codex", "agy-gemini"]},
  "kind_task_type": {"bug": "implement", "feature": "implement", "improvement": "implement", "chore": "chore"},
- "cross_host_review": true,
+ "cross_host_review": false,
  "auto_continue": {"enabled": true, "jitter_min": [1, 5], "max_attempts": 3},
  "stale_after_min": 30}
 ```
@@ -37,7 +37,7 @@ Input: task type, optional implementer host (for review), current buckets.
 
 With `balancing.enabled` false, steps 2-5 are skipped: `select_pool`, `quota pick` and `run start` return the pool marked `primary: true` among the candidates (else the first candidate), reason `balancing disabled`; cross-host review (step 1) still applies. Pools at a hard cap are listed under `capped` but not switched away from; a quota stop is handled by auto-continue as usual. `quota status` is unaffected. The rest of this section describes the enabled selector.
 
-1. Candidates = `task_types[type]`. With `cross_host_review` and a review task, drop the implementer's host unless it is the only candidate left.
+1. Candidates = `task_types[type]`. With `cross_host_review` (off by default, like balancing, so a new user's reviews stay on their primary subscription) and a review task, drop the implementer's host unless it is the only candidate left.
 2. Normalise buckets: a bucket whose `reset_at` is at or before now counts as remaining 1.0 (refreshed; a fresh window, so its time to reset is a full week).
 3. Drop a pool whose 5-hour bucket is exhausted (remaining 0) or whose weekly remaining is at or below its `reserve_weekly` (default 0 for non-primary pools). These hard caps apply whenever the reset is in the future, however old the reading.
 4. Score = weekly pace surplus = `(remaining_fraction − reserve_weekly) − time_to_reset / 7d`. The pace score is neutral (0) only when the bucket is missing or its reset is unknown; a stale reading with a future reset still scores, since remaining only falls until the reset (an upper bound).

@@ -162,7 +162,7 @@ def validate_config(cfg: dict) -> list[str]:
             errors.append(f"balancing: unknown key {k!r}")
         if not isinstance(bal.get("enabled", False), bool):
             errors.append("balancing.enabled must be true or false")
-    if not isinstance(cfg.get("cross_host_review", True), bool):
+    if not isinstance(cfg.get("cross_host_review", False), bool):
         errors.append("cross_host_review must be true or false")
     ac = cfg.get("auto_continue", {})
     if not isinstance(ac, dict):
@@ -319,7 +319,7 @@ def select_pool(task_type: str, buckets, cfg: dict, impl_host: str | None = None
         return {"pool": None, "host": None, "reason": f"no pools configured for task type {task_type!r}",
                 "rejected": [], "scores": {}, "earliest_reset": None}
     notes: list[str] = []
-    if task_type == "review" and cfg.get("cross_host_review", True) and impl_host:
+    if task_type == "review" and cfg.get("cross_host_review", False) and impl_host:
         kept = [p for p in candidates if pools[p].get("host") != impl_host]
         if kept:
             rejected += [{"pool": p, "reason": f"cross-host review: same host as implementer ({impl_host})"}
