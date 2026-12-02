@@ -2,6 +2,34 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-02 (harness core is a skeleton; capabilities are plugins; the bot is loome plus bot plugins)
+
+Labels: type=technical, scope=loome
+
+Raised as workspace intake IN-92b5574a. The direction research is in the workspace at `project/research/harness-plugin-framework/`.
+
+- **Core defines only the skeleton; capabilities become plugins or similar structures as far as possible, and are as flexible and configurable as possible.** 〔Agent's reading: core keeps the pipeline stages, the extension points and their contracts, plugin loading and the record store; host adapters, tool adapters, hooks, delivery-workflow features and bot features are candidates to move out. The plugin contract (manifest format, how extension points are declared) is not decided and is settled in a later decision.〕
+- **The bot harness is loome plus bot-related plugins, not a separate structure.** 〔Agent's reading: the bot runs on loome's request pipeline in `core/workflow/`, with the DingTalk channel, the Claude CLI runner, the modes and the bot's side capabilities as plugins or plugin configuration, and keeps no second pipeline of its own.〕
+- **The current blockers are agreed:** (1) the bot re-implements loome's request pipeline in `bot_handoff.py`; (2) `delivery-workflow` sits in `core/` although it is a capability, and hooks such as commit-gate depend on it directly; (3) the skill table in `core/router.md` is maintained by hand, so it should be generated from plugin declarations; (4) the bot only runs Claude CLI and only connects to DingTalk, leaving loome's `core/runner` and `core/channel` ports unused; (5) Claude Code plugins cannot add to `CLAUDE.md` and monitors do not start under `-p`, so host plugin formats are generated output, not where a capability is defined.
+- **This is a standard for loome development and review** (the process side of this decision). It is in [AGENTS.md](../../AGENTS.md) ("Core skeleton and plugins") and in the review dimension [harness-architecture.md](../../core/skills/reviewing-changes/references/dimensions/harness-architecture.md) (HA). 〔Agent's reading: like "2026-12-01 (harness forbids enumerating natural-language copy)", it binds new and changed code. Existing hard-wired code, capabilities that still live in `core/` and the existing hand-maintained `router.md` table are not migrated inside unrelated changes, but a change adds no new hard-wiring to the pipeline code; the migration is its own work. Until the plugin contract is decided, changes use the existing extension points (`adapters/`, `pointers.json`, `user/extensions.json`, `core/environments/`) rather than inventing a new registration mechanism. When a capability has several variants (modes, hosts, channels, runners), shared pipeline code does not branch on their names; the difference lives in the variant's plugin, adapter or existing config. A single variant needs no new configuration (change-scope rule).〕
+
+### 用户原话
+
+The original request (intake IN-92b5574a):
+
+> 将 harness 框架化，core 只规定骨架，能力尽量变成 plugin 等结构，且尽量灵活可配置
+> 先调研一下有哪些方向
+
+Replying to the finding that the bot harness hard-imports everything in `bot_handoff.py` and re-implements loome's `core/workflow` pipeline:
+
+> 我希望 bot harness 是 loome 加上一些 bot 相关的 plugin，而不是两个独立的结构
+
+Replying to the five blockers listed above:
+
+> I agree with you
+>
+> and we should input it as a standard of loome development and review spec
+
 ## 2026-12-01 (built-in scheduled full-suite test trigger)
 
 Labels: type=product, scope=loome
