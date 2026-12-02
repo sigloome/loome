@@ -10,7 +10,7 @@ Read this before starting a task in an environment that uses loome. It holds the
 
 ## Always-on rules
 
-- **Principles.** Do the work; stop only at hard HITL gates. A rejected permission prompt means: find an approval-free route and continue.
+- **Principles.** Do the work; stop only at hard HITL gates. A rejected permission prompt means: find an approval-free route and continue, unless the effect is gated (shared, outbound, irreversible, credentials, or the user denied it): then never route around it (`HITL-7`).
 - **When to ask** ([rules/asking-the-user.md](rules/asking-the-user.md)):
   - **Hard HITL gates (stop & ask with a recommendation):** user asked to pause (other sessions/events don't count); unauthorized irreversible/external actions (deleting persistent data, external sends/publishes, deploys, shared-branch pushes, shared config/public interface changes); unresolved product/architecture/framework decisions or ambiguity; conflicts with recorded decisions or user's words; risky DB ops (writes/migrations/deletes, especially prod); credential/security/quota/platform-safety gates.
   - **Default-continue (never pause to ask):** finish the full authorized chain (approved phases, reversible local edits/tests/reviews/verification, implied cleanup, and `delivery.py personal-main sync` to `<prefix>/<user>/master`) without stopping mid-chain for "shall I continue?" or optional next-step menus. On a partial HITL block, keep doing independent ready work.

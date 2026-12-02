@@ -39,7 +39,7 @@ class AutonomyRulesTests(unittest.TestCase):
     def test_asking_rule_defines_hitl_rubric_structure(self):
         text = ASKING_RULE.read_text(encoding="utf-8")
         self.assertIn(RUBRIC_HEADER, text)
-        for cid in ("HITL-1", "HITL-2", "HITL-3", "HITL-4", "HITL-5", "HITL-6"):
+        for cid in ("HITL-1", "HITL-2", "HITL-3", "HITL-4", "HITL-5", "HITL-6", "HITL-7"):
             self.assertRegex(text, rf"(?m)^\|\s*`?{cid}`?\s*\|")
         self.assertIn("delivery.py personal-main sync", text)
         for tool in HOST_TOOL_NAMES:
