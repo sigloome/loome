@@ -2,6 +2,42 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-02 (denied permission requests: EQ / SKIP / GATE)
+
+Labels: type=process, scope=loome
+
+Design: [docs/design/autopilot-and-hitl-loop.md](../design/autopilot-and-hitl-loop.md) §6.
+
+- **Three classes**, judged by structural fields (tool, command prefix, path class, network host, denial source), never by copy:
+  - **EQ**: the effect is T0–T1 and inside what the run may do; only the spelling was denied → retry with an equivalent approval-free spelling, at most 2 retries per effect.
+  - **SKIP**: T0–T1 but not required, or no equivalent spelling → skip it and state the impact in the final report.
+  - **GATE**: above the run's ceiling (T2 and up), or credentials, permission changes, network outside the allowlist, OS grants; a user's "deny" is always GATE → no retry and never the same effect on the same target through any other tool, command, script or session. Unattended: write a HITL item, default "do not". Attended: ask in chat.
+- **Rules.** HITL-6 is narrowed to EQ and SKIP; a new HITL-7 covers GATE. Both apply to attended sessions too.
+- **Phase 2:** HITL-8, the runner remembers denied effects and a hook blocks repeats.
+
+Resolves the reading of "可以跳过" left open in "2026-12-02 (autopilot scheduler and HITL loop: phase-1 boundaries)". Revises [principles.md](../principles.md) "a rejected permission prompt is not a request to stop" and "2026-12-01 (default-continue autonomy: stop only at hard HITL gates)": it holds for EQ and SKIP only, in attended and unattended sessions.
+
+### 用户原话
+
+> 按推荐定
+
+## 2026-12-02 (HITL outlets and progress view: phase-1 boundaries)
+
+Labels: type=product, scope=loome
+
+Design: [docs/design/autopilot-and-hitl-loop.md](../design/autopilot-and-hitl-loop.md) §8–§9.
+
+- **No presence or idle detection in the harness.** Only an extension point a user can plug in; no idle threshold.
+- **Chat outlet uses interactive cards with answer buttons**, in phase 1.
+- **No re-reminders** for blocking items for now.
+- **Outlet content** follows the bot's existing rules for normal messages; no exception.
+- **Background runs appear in the host's background-agent list** (Claude Code: prefer `claude --bg` with `--resume` once checks confirm it works with `--permission-mode dontAsk`, `--settings` and `--session-id`; `-p` until then).
+- **A backup phone outlet** is an optional plugin, off by default; recommendation: a content-less reminder through a self-hostable push service; pending the owner's choice.
+
+### 用户原话
+
+> harness 不要做这么细致的外部检测，当然可以开放接口，供其他用户需要时接入；改成卡片；去掉；先不做再提醒；先按照普通 bot 来；可以让它出现；直接做；有推荐吗
+
 ## 2026-12-02 (owner-only notices skip the G3 confirmation)
 
 Labels: type=product, scope=loome
@@ -36,7 +72,7 @@ Design: [docs/design/autopilot-and-hitl-loop.md](../design/autopilot-and-hitl-lo
 
 Revises:
 - "2026-12-01 (intake callbacks, HITL routing, and tiered input manageability)" D-Q5: quiet hours are not used for now.
-- [principles.md](../principles.md) ("a rejected permission prompt is not a request to stop") and "2026-12-01 (default-continue autonomy: stop only at hard HITL gates)": for unattended runs only, a host permission request we do not need is denied, that branch stops, an item is written, and no other route is tried. This reading of "可以跳过" is pending the owner's confirmation.
+- [principles.md](../principles.md) ("a rejected permission prompt is not a request to stop") and "2026-12-01 (default-continue autonomy: stop only at hard HITL gates)": superseded by "2026-12-02 (denied permission requests: EQ / SKIP / GATE)", which settles the reading of "可以跳过" and applies to attended and unattended sessions alike.
 - The bot's earlier practice of not resuming interrupted runs: narrowed to "resume, continue from the failed step".
 
 ### 用户原话

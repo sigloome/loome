@@ -18,7 +18,7 @@ Four components (§4): admission, run table, tick, HITL items. No daemon, no tok
 
 | # | Conflict | Resolution |
 | --- | --- | --- |
-| C1 | principles.md ("a rejected permission prompt is not a request to stop") and "2026-12-01 (default-continue autonomy …)" (HITL-6) would let an unattended run route around a denied push or send. | **Revised for unattended runs only:** a host permission request we do not need is denied, that branch stops, an item is written, no route-around. Phase 1 edits principles.md and `core/rules/asking-the-user.md`. Interpretation of the owner's "可以跳过" pending owner confirmation (§11). |
+| C1 | principles.md ("a rejected permission prompt is not a request to stop") and "2026-12-01 (default-continue autonomy …)" (HITL-6) would let a run route around a denied push or send. | **Revised** (decided, EQ / SKIP / GATE, §6): the rule holds for EQ and SKIP only; GATE stops that branch with no route-around, attended or not. Phase 1 edits principles.md and `core/rules/asking-the-user.md`. |
 | C2 | Handoff G3 requires `--confirm` for every external send. | Owner-only notices skip G3 (decided 2026-12-02); G1, G2 and G4 still apply. |
 | C3 | Routing has quiet hours and a cooldown. | Quiet hours are not used (decided); cooldown stays as the batching window. |
 | C4 | The bot starts one headless run per message with no global cap. | Bot chat runs pass the same admission and slot count (§8). |
@@ -111,7 +111,17 @@ The disk signal goes beyond the owner's words ("memory pressure"); it is added b
 
 **Slots** are counters under an `flock` (check, then take), never the lease waiting queue; a slot is released when its run leaves `running`. Defaults: background 1, chat 2.
 
-**Gates** (decided): (a) host permission requests: unattended runs deny what is not allowed; a denial of something we do not need stops that branch and writes an item (C1); (b) harness gates (H1–H6 and the hard gates): each has `gates.<name>.auto_pass`, allowed only up to the ceiling.
+**Gates** (decided): (a) host permission requests, handled by class below; (b) harness gates (H1–H6 and the hard gates): each has `gates.<name>.auto_pass`, allowed only up to the ceiling.
+
+**Denied host requests** (decided; attended and unattended). Class is judged from structural fields: tool, command prefix, path class, network host, denial source.
+
+| Class | Condition | Action | Tiers |
+| --- | --- | --- | --- |
+| EQ | effect allowed for the run; only the spelling was denied | retry with an equivalent approval-free spelling, at most 2 times per effect (what follows is open, §11) | T0–T1 |
+| SKIP | not required, or no equivalent spelling | skip; state the impact in the final report | T0–T1 |
+| GATE | above the ceiling; credentials, permission changes, unlisted network, OS grants; any user "deny" | no retry, never the same effect on the same target by another route; unattended: H3 item, default "do not"; attended: ask once with a recommendation | T2+ or the listed kinds |
+
+Rules: HITL-6 narrowed to EQ and SKIP; HITL-7 added for GATE (phase 1). HITL-8, the runner remembering denied effects and blocking repeats with a hook, is phase 2.
 
 **Tiers.** T0 read-only; T1 reversible local (worktree edits, builds, tests, local commits, `trash` after a verified copy); T2 reversible shared (namespaced branch push, draft MR); T3 outbound send; T4 irreversible data; T5 production or shared environments; T6 credentials; T7 money. Default ceiling T1. Explicit T2 exceptions allowed unattended and logged on their own line: `personal-main sync`; `intake start` (creates and pushes the shared iteration record). Tier judging (strictest wins, no keyword lists): item fields → a pre-run plan of structured actions mapped deterministically (above-ceiling actions become one H2 item) → the run-time permission profile → a post-run diff check. The sandbox is the primary boundary; allowlists cover only non-sandboxed tools; route-around tools are denied.
 
@@ -136,7 +146,11 @@ The loome and project-local copies are near-identical; they differ in output for
 
 **Chosen: private machine-local JSONL** — thinnest, matches one loome per machine, and HITL items are working state, not shared project records. An answer that decides something is recorded as a `decision` in the store. Items are `open` or `closed` (with a reason); fields: `id`, `hitl_type`, `title`, `body` (G1-redacted), `choices`, `recommended`, `default`, `deadline`, `urgency`, `origin`, `gate`.
 
-**Delivery.** `routing.resolve_hitl_route` picks role and surface; blocking items go out at once, the rest are batched when a run ends or the cooldown closes.
+**Delivery.** `routing.resolve_hitl_route` picks role and surface; blocking items go out at once, the rest when a run ends or the batch window (config) closes. No re-reminders. Outlets implement one interface (`send(item)`, answers come back as `hitl answer`); phase 1: local CLI, a chat card with one button per choice (decided), and an optional desktop notification. Content follows the bot's existing rules for normal messages.
+
+**Presence.** The harness does no presence or idle detection (decided). A `notify_policy` extension point (a command the user configures, given the item and returning `send`, `hold` or `drop`) lets a user plug in their own; the default is `send`. A held item is not re-sent by the harness (no re-reminders); a plugin that holds is responsible for any later send. A backup phone outlet is an optional plugin, off by default (§11).
+
+**Progress view.** `autopilot status` is the one-screen view (admission and reasons, slots, runs by status with their open items), with `--json`; the bot answers `/status` from the same data.
 
 **Answering.** Every outlet calls `hitl answer`, which closes the item and dispatches by origin:
 - **Deferred tool call:** the run stopped on a deferred permission (one tool call per turn); resume, and the run's hook returns allow or deny (with any edited input) for that call.
@@ -151,14 +165,14 @@ At the deadline the tick applies `default`; hard-gate items default to "do not".
 
 | Host | Phase 1 | Notes |
 | --- | --- | --- |
-| Claude Code CLI | scheduled | `claude -p --session-id`, `--resume`; the runner already passes `--restricted` and `--permission-mode dontAsk` (which overrides a user default of bypass); `--restricted` must be tested with `git commit` in a linked worktree; `permission_denials` in stream-json; PreToolUse `defer`; `StopFailure` has a rate-limit matcher; reset time location in transcripts unverified |
+| Claude Code CLI | scheduled | prefer `claude --bg` so runs show in `claude agents` and a person can `claude attach` (an attached run becomes `manual`); unverified with `--permission-mode dontAsk`, `--settings`, `--session-id` and `--resume`; fallback `claude -p --session-id`, `--resume`; the runner already passes `--restricted` and `--permission-mode dontAsk` (which overrides a user default of bypass); `--restricted` must be tested with `git commit` in a linked worktree; `permission_denials` in stream-json; PreToolUse `defer`; `StopFailure` has a rate-limit matcher; reset time location in transcripts unverified |
 | Codex CLI | not scheduled | no fixed session id, no `defer`, no needs-input hook; `rate_limits.resets_at` in rollouts |
 | Antigravity CLI | not scheduled | few hooks; headless resume unverified |
 | Desktop apps | hand-off only | not scriptable; items carry `claude --desktop --resume <id>`; the `claude://code/needs-input` link is unverified |
 
 Runner port, phase 1: `build_resume_argv(session_id, prompt, request)`; `RunnerResult.status` (`done`, `waiting`, `quota`, `failed`), `denials`, `resume_after`. Phase 2: `probe(session_id)`, `quota()`.
 
-Outlets, phase 1: local (`hitl list`), DingTalk direct message to the owner through the adapter sender and the bot's send queue, desktop notification.
+Outlets, phase 1: local (`hitl list`, `hitl answer`); DingTalk interactive card to the owner through the bot's Stream connection, with a new card action whose button click (owner only) calls `hitl answer`, then updates the card; desktop notification, optional.
 
 macOS reading: `vm_stat` page size from its header (16384 on Apple silicon); `kern.memorystatus_vm_pressure_level` values 1 normal, 2 warning, 4 critical; `vm.swapusage`; `statvfs`.
 
@@ -166,17 +180,21 @@ launchd job (printed): `QueueDirectories` on the wake dir; `StartInterval` 300 (
 
 ## 10. Tests and rollout
 
-Tests in `dev/tests/` with a fake `HOME`: admission with stubbed readings; liveness (pid reuse, boot change); resume caps and `manual`; quota wait; two concurrent ticks claim a run once; run_store v1 DB migrates to v2 with rows kept; `hitl answer` for deferred tool, plain question and chat thread; deadline defaults (hard gate → "do not"); tier mapping of plan actions; lease busy exit code 3, `lease migrate`, slot tool on loome; `autopilot status` writes nothing.
+Tests in `dev/tests/` with a fake `HOME`: admission with stubbed readings; liveness (pid reuse, boot change); resume caps and `manual`; quota wait; two concurrent ticks claim a run once; run_store v1 DB migrates to v2 with rows kept; `hitl answer` for deferred tool, plain question and chat thread; card click by a non-owner is refused; `notify_policy` hold/drop; deadline defaults (hard gate → "do not"); tier mapping of plan actions; lease busy exit code 3, `lease migrate`, slot tool on loome; `autopilot status` writes nothing.
 
-**Phase 1:** run_store migration; admission and slots; tick (claim, start, interrupted detection, crash/quota/answer resume, deadline defaults); 1 background slot for T0/T1 items; HITL JSONL with `hitl list|answer`; three outlets; bot router admission; lease merge; principles.md and asking-the-user.md edits (C1).
+**Phase 1:** run_store migration; admission and slots; tick (claim, start, interrupted detection, crash/quota/answer resume, deadline defaults); 1 background slot for T0/T1 items; HITL JSONL with `hitl list|answer`; outlets (local, chat card with buttons, optional desktop notice) and `notify_policy`; `autopilot status [--json]` and bot `/status`; bot router admission; lease merge; principles.md wording and `asking-the-user.md` (HITL-6 narrowed, HITL-7 added).
 
-**Phase 2+:** `probe`/`quota`; pre-run plan check (shadow first); Codex and Antigravity runners; more slots; side-effect receipts for T2+ via handoff G4.
+**Phase 2+:** HITL-8; `probe`/`quota`; pre-run plan check (shadow first); Codex and Antigravity runners; more slots; side-effect receipts for T2+ via handoff G4.
 
 **Not doing:** killing or stopping processes under pressure (would revise the 2026-12-02 decision); token budgets; time-of-day rules.
 
 ## 11. Open questions
 
-1. **"可以跳过".** Read as "deny, stop that branch, write an item, no route-around" for host permission requests we do not need. Needs the owner's confirmation before the principles.md edit.
-2. **Owner notices and G3.** Decided: owner-only notices skip G3; G1, G2 and G4 still apply (decisions.md, "2026-12-02 (owner-only notices skip the G3 confirmation)").
+1. **Backup phone outlet.** Which plugin, if any (recommended: a content-less reminder through a self-hostable push service, off by default).
+2. **Background-run host mode.** Results of the `--bg` compatibility checks (§9); `-p` until they pass.
+3. **Batch window default** for non-blocking items.
+4. **After 2 EQ retries.** Treat the effect as SKIP (proposed) or GATE?
+
+Decided since the first draft: owner-only notices skip G3 ("2026-12-02 (owner-only notices skip the G3 confirmation)"); the reading of "可以跳过" ("2026-12-02 (denied permission requests: EQ / SKIP / GATE)").
 
 **Unverified** (host details in §9): headless exit code and events on a rate limit; reset time in transcripts; started runs outliving the launchd job; desktop notifications from launchd; `git commit` under `--restricted` in a linked worktree; the needs-input link.
