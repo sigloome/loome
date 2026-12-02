@@ -2,6 +2,16 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-02 (owner-only notices skip the G3 confirmation)
+
+Labels: type=product, scope=loome
+
+Revises "2026-12-01 (intake callbacks, HITL routing, and tiered input manageability)" (D-Q4) and [sedimentation-and-handoff-layer.md](../design/sedimentation-and-handoff-layer.md) §6.3 G3 ("never auto-sent") for one case: a notice whose only recipient is the owner (HITL reminders, digests about the owner's own items) is sent without the per-message `--confirm` and SHA-256 lock. G1 redaction, G2 allowlist and G4 idempotency still apply. Anything sent to another person or a group still needs G3.
+
+### 用户原话
+
+> 自己的话就不用确认了
+
 ## 2026-12-02 (autopilot scheduler and HITL loop: phase-1 boundaries)
 
 Labels: type=technical, scope=loome

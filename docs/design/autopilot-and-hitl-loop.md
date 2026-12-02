@@ -19,7 +19,7 @@ Four components (§4): admission, run table, tick, HITL items. No daemon, no tok
 | # | Conflict | Resolution |
 | --- | --- | --- |
 | C1 | principles.md ("a rejected permission prompt is not a request to stop") and "2026-12-01 (default-continue autonomy …)" (HITL-6) would let an unattended run route around a denied push or send. | **Revised for unattended runs only:** a host permission request we do not need is denied, that branch stops, an item is written, no route-around. Phase 1 edits principles.md and `core/rules/asking-the-user.md`. Interpretation of the owner's "可以跳过" pending owner confirmation (§11). |
-| C2 | Handoff G3 requires `--confirm` for every external send. | Owner-only notices go through a G3 class decided in §11; G1 and G2 still apply. |
+| C2 | Handoff G3 requires `--confirm` for every external send. | Owner-only notices skip G3 (decided 2026-12-02); G1, G2 and G4 still apply. |
 | C3 | Routing has quiet hours and a cooldown. | Quiet hours are not used (decided); cooldown stays as the batching window. |
 | C4 | The bot starts one headless run per message with no global cap. | Bot chat runs pass the same admission and slot count (§8). |
 | C5 | Two lease implementations in different directories. | Merge into loome (§7). |
@@ -141,7 +141,7 @@ The loome and project-local copies are near-identical; they differ in output for
 **Answering.** Every outlet calls `hitl answer`, which closes the item and dispatches by origin:
 - **Deferred tool call:** the run stopped on a deferred permission (one tool call per turn); resume, and the run's hook returns allow or deny (with any edited input) for that call.
 - **Plain question:** resume the session with the answer as the prompt.
-- **Chat thread:** the reply goes through the bot's existing send queue (§9), as an owner-notice G3 class (§11).
+- **Chat thread:** the reply goes through the bot's existing send queue (§9), it skips G3 only when the thread's only recipient is the owner; a reply into another person's or a group's thread still needs G3 (§11).
 
 At the deadline the tick applies `default`; hard-gate items default to "do not".
 
@@ -177,6 +177,6 @@ Tests in `dev/tests/` with a fake `HOME`: admission with stubbed readings; liven
 ## 11. Open questions
 
 1. **"可以跳过".** Read as "deny, stop that branch, write an item, no route-around" for host permission requests we do not need. Needs the owner's confirmation before the principles.md edit.
-2. **Owner notices and G3.** Exempt owner-only notices about the owner's own items from G3, keeping G1 and G2? Recommended: yes.
+2. **Owner notices and G3.** Decided: owner-only notices skip G3; G1, G2 and G4 still apply (decisions.md, "2026-12-02 (owner-only notices skip the G3 confirmation)").
 
 **Unverified** (host details in §9): headless exit code and events on a rate limit; reset time in transcripts; started runs outliving the launchd job; desktop notifications from launchd; `git commit` under `--restricted` in a linked worktree; the needs-input link.

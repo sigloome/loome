@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-12-02 [product|loome] [owner-only notices skip the G3 confirmation](decisions/delivery-workflow.md#2026-12-02-owner-only-notices-skip-the-g3-confirmation)
 - 2026-12-02 [technical|loome] [autopilot scheduler and HITL loop: phase-1 boundaries](decisions/delivery-workflow.md#2026-12-02-autopilot-scheduler-and-hitl-loop-phase-1-boundaries)
 - 2026-12-02 [technical|loome] [harness core is a skeleton; capabilities are plugins; the bot is loome plus bot plugins](decisions/principles-and-process.md#2026-12-02-harness-core-is-a-skeleton-capabilities-are-plugins-the-bot-is-loome-plus-bot-plugins)
 - 2026-12-02 [product|loome] [host-specific parallelism adaptation across Claude Code, Codex and Antigravity, with L1–L3 verification](decisions/rules-skills-and-hooks.md#2026-12-02-host-specific-parallelism-adaptation-across-claude-code-codex-and-antigravity-with-l1l3-verification)
