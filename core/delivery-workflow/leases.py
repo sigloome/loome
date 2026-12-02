@@ -3,7 +3,7 @@
 Ported from a project's own lease tool, with its file format unchanged, so a project
 that still runs its own copy can share the lease directory during migration
 (docs/ports.md). Commands: `delivery.py lease acquire|renew|release|release-all|
-preempt|check|status`.
+preempt|check|status|migrate`.
 
 Files in the lease dir: <resource>.json (current lease), <resource>.queue.jsonl
 (waiters), history.jsonl (one line per acquire/release/renew/takeover/preempt).
@@ -20,6 +20,9 @@ grace plus PREEMPT_REQUEST_EXTRA_MIN (10) minutes.
 An expired lease is free for whoever is at the head of the queue, its former
 holder included. Mutual exclusion uses fcntl.flock on <dir>/.lock, which the
 kernel releases when a process dies.
+`migrate --from <dir> [--confirmed-by-user]` copies live leases and queue entries from an old
+store once (existing entries here win; refuses while an old lease is held unless confirmed).
+Exit codes (via delivery.py): 0 ok, 3 busy/denied (held, queued, not permitted), 2 usage, 1 other.
 `check <resource> [--holder H]` fails with "busy" when a live lease is held by someone
 other than H (used before (re)starting a singleton service).
 Time can be overridden with env LEASE_NOW (ISO 8601) for tests.
@@ -320,6 +323,48 @@ def cmd_held(s, a):
                **({"holder": other["holder"], "task": other.get("task", "")} if other else {}))
 
 
+def cmd_migrate(s, a):
+    """Copy live leases and queue entries from an old store directory (`--from`) once.
+
+    Entries already in this store win; expired leases and queue entries are skipped; re-running
+    adds nothing. Refuses (busy, exit 3) while any old lease is live unless confirmed.
+    """
+    src_dir = Path(a.from_dir).expanduser()
+    if not src_dir.is_dir():
+        raise invalid(f"no such lease directory: {src_dir}")
+    if src_dir.resolve() == s.dir.resolve():
+        raise invalid("--from is this store's own directory")
+    old, t = Store(src_dir), now()
+    live = [r for r in old.resources() if (ls := old.lease(r)) and not is_expired(ls, t)]
+    if live and not a.confirmed_by_user:
+        raise busy("old store still holds live leases; stop their holders or pass --confirmed-by-user",
+                   held=[{"resource": r, "holder": old.lease(r)["holder"]} for r in live])
+    copied, skipped = {"leases": [], "queue": []}, []
+    for r in old.resources():
+        lease = old.lease(r)
+        if lease and is_expired(lease, t):
+            skipped.append({"resource": r, "kind": "lease", "reason": "expired"})
+        elif lease and s.lease(r):
+            skipped.append({"resource": r, "kind": "lease", "reason": "exists"})
+        elif lease:
+            s.save_lease(r, lease)
+            s.history("migrate", r, holder=lease["holder"], source=str(src_dir))
+            copied["leases"].append({"resource": r, "holder": lease["holder"]})
+        mine = s.queue(r, t)
+        have = {e["holder"] for e in mine}
+        new = []
+        for e in old.queue(r, t):
+            if e["holder"] in have:
+                skipped.append({"resource": r, "kind": "queue", "holder": e["holder"], "reason": "exists"})
+            else:
+                new.append(e)
+                copied["queue"].append({"resource": r, "holder": e["holder"]})
+        if new:
+            s.save_queue(r, ordered(mine + new, t))
+            s.history("migrate_queue", r, holders=[e["holder"] for e in new], source=str(src_dir))
+    return {"action": "migrate", "from": str(src_dir), "to": str(s.dir), "copied": copied, "skipped": skipped}
+
+
 def cmd_status(s, a):
     t = now()
     out = []
@@ -335,7 +380,7 @@ def cmd_status(s, a):
 
 COMMANDS = {"acquire": cmd_acquire, "renew": cmd_renew, "release": cmd_release,
             "release-all": cmd_release_all, "preempt": cmd_preempt, "check": cmd_check,
-            "held": cmd_held, "status": cmd_status}
+            "held": cmd_held, "status": cmd_status, "migrate": cmd_migrate}
 # Commands that only read: they create no lease directory, and with none there is nothing held.
 READ_ONLY = {"check", "held", "status"}
 

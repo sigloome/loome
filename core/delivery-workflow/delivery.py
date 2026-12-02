@@ -386,6 +386,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--confirmed-by-user", action="store_true")
     lease_cmd("check", "fail with busy when someone else holds a live lease", holder=False).add_argument(
         "--holder", default="")
+    s = lease_cmd("migrate", "copy live leases and queue entries once from an old lease directory",
+                  resource=False, holder=False)
+    s.add_argument("--from", dest="from_dir", required=True, help="the old store directory")
+    s.add_argument("--confirmed-by-user", action="store_true",
+                   help="proceed although the old store still holds live leases")
     s = lsub.add_parser("status", help="leases and queues")
     s.add_argument("resource", nargs="?")
     s.add_argument("--lease-dir", help=lease_dir_help)
@@ -1411,7 +1416,10 @@ def main(argv=None) -> int:
     except (testing.TestsError, checks_mod.ChecksError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
-    except (ports.PortsError, leases.LeaseError, handoff_drafts.HandoffError) as exc:
+    except leases.LeaseError as exc:
+        emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
+        return {"usage": EXIT_USAGE, "busy": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
+    except (ports.PortsError, handoff_drafts.HandoffError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,

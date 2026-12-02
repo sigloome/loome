@@ -63,11 +63,12 @@ python3 -B <loome>/core/delivery-workflow/delivery.py lease acquire <resource> -
 python3 -B <loome>/core/delivery-workflow/delivery.py lease renew|release|check|status <resource> --holder <session>
 python3 -B <loome>/core/delivery-workflow/delivery.py lease release-all --holder <session>
 python3 -B <loome>/core/delivery-workflow/delivery.py lease preempt <resource> --holder <session> --task <task> --confirmed-by-user
+python3 -B <loome>/core/delivery-workflow/delivery.py lease migrate --from <old lease dir> [--confirmed-by-user]
 ```
 
 A lease is advisory: it is how sessions agree who may change a shared resource, such as stopping or restarting a singleton dev server, a run slot, a shared test device or a test environment. Waiters queue in order (re-queued holders first, then `urgent` before `normal`, then first come) and must retry `acquire` at least every 30 minutes or drop out; an expired lease goes to the head of the queue. Renewing past `--max-hold` is refused while others wait. Preempting needs `urgent`, the user's confirmation, a holder past its first 10 minutes and a grace period. A person holding a resource by hand is recorded as `--holder user`.
 
-The lease directory is `--lease-dir`, then `$LEASE_DIR`, then `<state-root>/runtime/leases`. `--holder` defaults to `$LEASE_HOLDER` for `ports`. Every command prints the usual envelope; `busy` (exit 1) means held, queued or not permitted.
+The lease directory is `--lease-dir`, then `$LEASE_DIR`, then `<state-root>/runtime/leases`. `--holder` defaults to `$LEASE_HOLDER` for `ports`. Every command prints the usual envelope; `busy` (exit 3, like other conflicts) means held, queued or not permitted; bad usage exits 2 and other errors 1. A caller that guards a resource tests for exit 3.
 
 ## Checks
 
@@ -83,5 +84,5 @@ The lease directory is `--lease-dir`, then `$LEASE_DIR`, then `<state-root>/runt
 A project that already runs its own tools (run slots that start a set of services with ports `base + slot × stride + offset`, a lease tool, a commit guard) moves in steps; nothing has to switch at once:
 
 1. Declare the project's dev servers in `delivery.ports`, the fixed ports as singletons. Slot ports may be declared too (one service per slot holding that slot's ports), so no other service takes them.
-2. Leases: `delivery.py lease` keeps the same file format (`<resource>.json`, `<resource>.queue.jsonl`, `history.jsonl`). Point both tools at one directory (`LEASE_DIR`) while the project's own copy is still in use, and replace its calls with `delivery.py lease` as they are next touched; then retire the copy.
+2. Leases: `delivery.py lease` keeps the same file format (`<resource>.json`, `<resource>.queue.jsonl`, `history.jsonl`). Point both tools at one directory (`LEASE_DIR`) while the project's own copy is still in use, and replace its calls with `delivery.py lease` as they are next touched; then retire the copy. `lease migrate --from <old dir>` copies the old store's live leases and queue entries into loome's store once (entries already there win, expired ones are skipped, re-running adds nothing); it refuses with exit 3 while an old lease is still held unless `--confirmed-by-user`. Old copies exited 2 for busy; callers must switch to 3.
 3. The slot runner (starting and stopping a whole slot under a process supervisor) and the commit guard stay project tools; they are not part of this.

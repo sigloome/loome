@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -219,19 +220,82 @@ class LeaseTests(PortsCase):
         stored = json.loads((self.tmp / "leases" / "slot-1.json").read_text())
         self.assertEqual(set(stored), {"resource", "holder", "task", "priority", "reason", "acquired_at",
                                        "renewed_at", "ttl_min", "max_hold_min", "restore"})
-        busy = self.data("lease", "acquire", "slot-1", "--holder", "s2", "--task", "t2", expect=1)
+        busy = self.data("lease", "acquire", "slot-1", "--holder", "s2", "--task", "t2", expect=3)
         self.assertEqual((busy["code"], busy["queue_position"]), ("busy", 1))
-        self.assertEqual(self.data("lease", "check", "slot-1", "--holder", "s2", expect=1)["holder"], "s1")
+        self.assertEqual(self.data("lease", "check", "slot-1", "--holder", "s2", expect=3)["holder"], "s1")
         self.data("lease", "check", "slot-1", "--holder", "s1")
         status = self.data("lease", "status", "slot-1")["resources"][0]
         self.assertEqual([e["holder"] for e in status["queue"]], ["s2"])
-        self.assertEqual(self.data("lease", "release", "slot-1", "--holder", "s2", expect=1)["code"], "busy")
+        self.assertEqual(self.data("lease", "release", "slot-1", "--holder", "s2", expect=3)["code"], "busy")
         self.data("lease", "release", "slot-1", "--holder", "s1")
         self.assertEqual(self.data("lease", "acquire", "slot-1", "--holder", "s2", "--task", "t2")["action"],
                          "acquire")
         self.assertEqual(self.data("lease", "check", "Bad Name", expect=1)["code"], "invalid")
         released = self.data("lease", "release-all", "--holder", "s2")
         self.assertEqual([r["resource"] for r in released["released"]], ["slot-1"])
+
+    def test_busy_exits_3_and_usage_errors_2_LM1_AC1(self):
+        """[LM1.AC1] held, queued and not-permitted leases exit 3; bad input 1; missing directory 2."""
+        self.declare({})
+        self.data("lease", "acquire", "r", "--holder", "a", "--task", "t")
+        for args in (("acquire", "r", "--holder", "b", "--task", "t"), ("check", "r", "--holder", "b"),
+                     ("renew", "r", "--holder", "b"), ("preempt", "r", "--holder", "b", "--task", "t")):
+            self.assertEqual(self.data("lease", *args, expect=3)["code"], "busy", args)
+        self.assertEqual(self.data("lease", "check", "r", expect=3)["code"], "busy")
+        self.data("lease", "check", "r", "--holder", "a")  # free for the holder: 0
+        self.assertEqual(self.data("lease", "renew", "none", "--holder", "a", expect=1)["code"], "invalid")
+
+    def _store(self, name):
+        d = self.tmp / name
+        d.mkdir(exist_ok=True)
+        return d
+
+    def _put(self, d, r, holder, minutes_left=30, queue=()):
+        now = datetime.now().astimezone()
+        if holder:
+            (d / f"{r}.json").write_text(json.dumps({
+                "resource": r, "holder": holder, "task": "t", "priority": "normal", "reason": "",
+                "acquired_at": now.isoformat(timespec="seconds"),
+                "renewed_at": (now + timedelta(minutes=minutes_left - 30)).isoformat(timespec="seconds"),
+                "ttl_min": 30, "max_hold_min": 60, "restore": ""}))
+        if queue:
+            (d / f"{r}.queue.jsonl").write_text("".join(json.dumps({
+                "holder": h, "task": "t", "priority": "normal", "reason": "",
+                "queued_at": now.isoformat(timespec="seconds"),
+                "seen_at": now.isoformat(timespec="seconds")}) + "\n" for h in queue))
+
+    def test_migrate_copies_live_entries_once_LM1_AC2(self):
+        """[LM1.AC2] copies live leases and queue entries, skips expired, existing win, idempotent."""
+        self.declare({})
+        old, new = self._store("old"), self._store("leases")
+        self._put(old, "slot-0", "user", queue=("w1",))
+        self._put(old, "slot-1", "ghost", minutes_left=-120)  # expired
+        self._put(old, "slot-2", "mine")
+        self._put(new, "slot-2", "other")  # exists in the new store: the new one wins
+        args = ("lease", "migrate", "--from", str(old), "--confirmed-by-user")
+        out = self.data(*args)
+        self.assertEqual([x["resource"] for x in out["copied"]["leases"]], ["slot-0"])
+        self.assertEqual(out["copied"]["queue"], [{"resource": "slot-0", "holder": "w1"}])
+        self.assertEqual({(x["resource"], x["reason"]) for x in out["skipped"]},
+                         {("slot-1", "expired"), ("slot-2", "exists")})
+        self.assertEqual(json.loads((new / "slot-0.json").read_text())["holder"], "user")
+        self.assertEqual(json.loads((new / "slot-2.json").read_text())["holder"], "other")
+        self.assertFalse((new / "slot-1.json").exists())
+        again = self.data(*args)
+        self.assertEqual(again["copied"], {"leases": [], "queue": []})
+        self.assertEqual(len((new / "slot-0.queue.jsonl").read_text().splitlines()), 1)
+
+    def test_migrate_refuses_while_held_without_confirmation_LM1_AC3(self):
+        """[LM1.AC3] a live old lease blocks migration with exit 3 and copies nothing."""
+        self.declare({})
+        old = self._store("old")
+        self._put(old, "slot-0", "user")
+        err = self.data("lease", "migrate", "--from", str(old), expect=3)
+        self.assertEqual((err["code"], err["held"][0]["holder"]), ("busy", "user"))
+        self.assertFalse((self.tmp / "leases" / "slot-0.json").exists())
+        self._put(self._store("old2"), "slot-9", None, queue=("w",))  # no live lease: no confirmation needed
+        self.assertEqual(self.data("lease", "migrate", "--from", str(self.tmp / "old2"))["copied"]["queue"][0]["holder"], "w")
+        self.assertEqual(self.data("lease", "migrate", "--from", str(self.tmp / "nope"), expect=1)["code"], "invalid")
 
     def test_lease_dir_comes_from_the_flag_or_the_environment(self):
         self.declare({})
