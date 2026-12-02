@@ -22,12 +22,12 @@ handoff drafts for loome.
 - `hitl.py`: HITL items for the autopilot loop (design: `docs/design/autopilot-and-hitl-loop.md` section 8).
   - **Store**: `<state-root>/hitl/items.jsonl` (private, append-only events folded into items;
     `open_item`, `get`, `list_items`, `close_item`, `answers_for_run`, `mark_consumed`, `due_defaults`).
-  - **Outlets**: modules declaring `OUTLET = "<name>"` in `adapters/*/handoff/outlet.py` or
-    `adapters/*/notify/outlet.py`, loaded by path and named in `<state-root>/config/autopilot.json`
-    `outlets` (default `["local"]`). Contract: `send(item, config) -> receipt`, optional
-    `reply(origin, text, config)` and `target(item, config)` (checked against the G2 allowlist).
-    G1 and G2 always apply, G4 keeps one receipt per (item, outlet), and G3 is skipped only when the
-    owner alone receives the notice.
+  - **Outlets**: the name in `<state-root>/config/autopilot.json` `outlets` (default `["local"]`) is the
+    adapter directory; core loads `adapters/<name>/handoff/outlet.py`, else `adapters/<name>/notify/outlet.py`,
+    by path. Contract: `send(item, ctx) -> receipt`, `target(item, ctx)` (required, fail closed; G2 checks it)
+    and, for chat replies, `reply(origin, text, ctx)` with `reply_target(origin, ctx)`.
+    G1 and G2 always apply, G4 keeps one receipt per (item, outlet) and per (item, "reply"), and G3 is
+    skipped only when the declared target is the owner alone (owner device, or a DM to the routing owner).
   - **Delivery**: `notify` runs `notify_policy` (a configured argv command: item JSON on stdin,
     `send|hold|drop` on stdout; absent or failing means `send`), sends blocking items at once and
     queues normal ones for `flush`. Held and dropped items are never re-sent.

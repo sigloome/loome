@@ -8,17 +8,21 @@ Storage (`<state-root>/hitl/`, dir 0700, files 0600, symlinks refused):
   `{"ev", "id", "at", "set": {...}}`; the fold applies the `set` dicts in order.
 - `.lock`: serializes appends; `.send.lock` serializes outlet sends (flush/notify).
 
-Outlets are modules loaded by path (no registry, no names in core):
-- `adapters/*/handoff/outlet.py` or `adapters/*/notify/outlet.py` declaring `OUTLET = "<name>"`;
-- `send(item, config) -> receipt dict` and optionally `reply(origin, text, config) -> dict`;
-- optionally `target(item, config) -> {"adapter", "target_kind", "target"} | None`, which
-  core checks against the handoff G2 allowlist before sending.
+Outlets are modules loaded by path (no registry, no names in core). The configured
+outlet name is the adapter directory: `<name>` loads `adapters/<name>/handoff/outlet.py`,
+else `adapters/<name>/notify/outlet.py`. Contract (every hook receives only the item
+fields an outlet needs and a small context `{"owner_dm": {...} | None}`):
+- `send(item, ctx) -> receipt dict`;
+- `target(item, ctx) -> {"adapter", "target_kind", "target"}` (required, fail closed), or
+  `{"owner_device": True}` for a notice that only ever reaches the owner's own machine;
+- optional `reply(origin, text, ctx)` with `reply_target(origin, ctx)` (same shape, required for reply).
 `local` is built in: it only marks an item as visible in `hitl list`.
 
 Handoff invariants on every outlet send: G1 (redaction, plus a scan before send),
-G2 (allowlist for declared targets), G3 (skipped only when the owner is the sole
-recipient; otherwise `confirmed=True` is required), G4 (one receipt per
-(item id, outlet), never re-sent).
+G2 (allowlist check of the declared target), G3 (skipped only when the declared target
+is the owner alone: the owner's device, or a direct message to the routing owner DM;
+otherwise `confirmed=True` is required), G4 (one receipt per (item id, outlet) and per
+(item id, "reply"), never re-sent).
 
 Tool-agnostic; Python standard library only.
 """
@@ -63,7 +67,6 @@ POLICY_TIMEOUT = 30
 MAX_BODY = 4000
 _ID_RE = re.compile(r"^H-[A-Za-z0-9]{4,32}$")
 _OUTLET_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-_OUTLET_DECL_RE = re.compile(r"^OUTLET\s*=\s*[\"']([a-z][a-z0-9_-]{0,31})[\"']\s*$", re.M)
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -158,26 +161,29 @@ def redact(text: Any, limit: int = MAX_BODY) -> str:
 def _local_autopilot_config(state_root: Path) -> dict[str, Any]:
     # TODO(merge): drop this shim once core/workflow/autopilot_config.load is the only reader.
     path = Path(state_root) / "config" / "autopilot.json"
-    try:
-        if path.is_symlink() or not path.is_file():
-            return {}
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    if path.is_symlink():
+        raise HitlError(f"{path}: refusing to read symlink", "security")
+    if not path.is_file():
         return {}
-    return data if isinstance(data, dict) else {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise HitlError(f"invalid autopilot config {path}: {exc}", "invalid") from exc
+    if not isinstance(data, dict):
+        raise HitlError(f"invalid autopilot config {path}: not a JSON object", "invalid")
+    return data
 
 
 def load_config(state_root: Path | None) -> dict[str, Any]:
     """`<state-root>/config/autopilot.json`; empty when absent or unreadable."""
     if state_root is None:
         return {}
-    try:
-        if importlib.util.find_spec("core.workflow.autopilot_config") is not None:
-            from core.workflow import autopilot_config  # type: ignore[attr-defined]
-            data = autopilot_config.load(state_root)
-            return data if isinstance(data, dict) else {}
-    except Exception:  # noqa: BLE001 - fall back to the local reader
-        pass
+    if importlib.util.find_spec("core.workflow.autopilot_config") is not None:
+        from core.workflow import autopilot_config  # type: ignore[attr-defined]
+        data = autopilot_config.load(state_root)
+        if not isinstance(data, dict):
+            raise HitlError("invalid autopilot config: not an object", "invalid")
+        return data
     return _local_autopilot_config(Path(state_root))
 
 
@@ -331,17 +337,17 @@ def _update(state_root: Path, item_id: str, changes: dict[str, Any], now: dt.dat
         return {**item, **changes, "updated_at": ts}
 
 
-def close_item(
+def _close(
     state_root: Path,
     item_id: str,
     *,
     reason: str,
-    answer: str | None = None,
-    answer_text: str | None = None,
-    by: str | None = None,
+    answer: str | None,
+    answer_text: str | None,
+    by: str | None,
     now: dt.datetime | None = None,
-) -> dict[str, Any]:
-    """Close an open item. Re-closing with the same answer returns it unchanged; otherwise an error."""
+) -> tuple[dict[str, Any], bool]:
+    """Close under the store lock; the flag says whether this call did the closing."""
     item_id = _validate_id(item_id)
     if not isinstance(reason, str) or not reason.strip():
         raise HitlError("close needs a reason", "usage")
@@ -351,7 +357,7 @@ def close_item(
             raise HitlError(f"HITL item {item_id!r} not found", "not_found")
         if item.get("status") == "closed":
             if answer is not None and item.get("answer") == answer and item.get("answer_text") == answer_text:
-                return item
+                return item, False
             raise HitlError(
                 f"HITL item {item_id} is already closed ({item.get('close_reason')})"
                 + (f" with answer {item.get('answer')!r}" if item.get("answer") is not None else ""),
@@ -367,7 +373,21 @@ def close_item(
         }
         ts = _now_iso(now)
         _append_event(state_root, {"ev": "close", "id": item_id, "at": ts, "set": changes})
-        return {**item, **changes, "updated_at": ts}
+        return {**item, **changes, "updated_at": ts}, True
+
+
+def close_item(
+    state_root: Path,
+    item_id: str,
+    *,
+    reason: str,
+    answer: str | None = None,
+    answer_text: str | None = None,
+    by: str | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Close an open item. Re-closing with the same answer returns it unchanged; otherwise an error."""
+    return _close(state_root, item_id, reason=reason, answer=answer, answer_text=answer_text, by=by, now=now)[0]
 
 
 def answers_for_run(state_root: Path, run_id: str) -> list[dict[str, Any]]:
@@ -386,19 +406,24 @@ def mark_consumed(state_root: Path, item_id: str) -> dict[str, Any]:
     return _update(state_root, item["id"], {"consumed": True})
 
 
-def due_defaults(state_root: Path, now: dt.datetime | None = None) -> list[dict[str, Any]]:
-    """Open items past their deadline that have a default; each copy carries `apply` (the value).
+# Types whose deadline never applies a default: triage (H1) stays as it is and acceptance
+# or release (H4, H5) keeps waiting.
+WAIT_TYPES = frozenset({"triage_decision", "acceptance_release"})
 
-    A hard gate always applies "do not"; other items apply `default`, else `recommended`.
-    Items without any value to apply stay open.
+
+def due_defaults(state_root: Path, now: dt.datetime | None = None) -> list[dict[str, Any]]:
+    """Open items past their deadline with a value to apply; each copy carries `apply`.
+
+    Only an explicit `default` is ever applied (never `recommended`); a hard gate applies
+    "do not". Triage and acceptance/release items, and items without a default, stay open.
     """
     cur = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     out = []
     for item in list_items(state_root, status="open"):
         due = _parse_iso(item.get("deadline"))
-        if due is None or due > cur:
+        if due is None or due > cur or item.get("hitl_type") in WAIT_TYPES:
             continue
-        value = DO_NOT if item.get("hard_gate") else (item.get("default") or item.get("recommended"))
+        value = DO_NOT if item.get("hard_gate") else item.get("default")
         if value is None:
             continue
         out.append({**item, "apply": value})
@@ -407,24 +432,16 @@ def due_defaults(state_root: Path, now: dt.datetime | None = None) -> list[dict[
 
 # -- outlets -----------------------------------------------------------------
 
+ITEM_FIELDS = ("id", "hitl_type", "title", "body", "choices", "recommended", "deadline", "urgency")
+
+
 def load_outlet(loome_root: Path, name: str):
-    """Load the module declaring `OUTLET = "<name>"` under adapters/*/{handoff,notify}/outlet.py."""
+    """Load `adapters/<name>/handoff/outlet.py`, else `adapters/<name>/notify/outlet.py`, by path."""
     if not _OUTLET_NAME_RE.fullmatch(name or ""):
         raise HitlError(f"invalid outlet name {name!r}", "usage")
-    adapters = Path(loome_root) / "adapters"
-    candidates: list[Path] = []
-    if adapters.is_dir() and not adapters.is_symlink():
-        for pkg in sorted(adapters.iterdir()):
-            for port in ("handoff", "notify"):
-                candidates.append(pkg / port / "outlet.py")
-    for path in candidates:
+    for port in ("handoff", "notify"):
+        path = Path(loome_root) / "adapters" / name / port / "outlet.py"
         if path.is_symlink() or not path.is_file():
-            continue
-        try:
-            declared = _OUTLET_DECL_RE.search(path.read_text(encoding="utf-8"))
-        except OSError:
-            continue
-        if not declared or declared.group(1) != name:
             continue
         spec = importlib.util.spec_from_file_location(f"loome_hitl_outlet_{name}", path)
         if spec is None or spec.loader is None:
@@ -434,7 +451,7 @@ def load_outlet(loome_root: Path, name: str):
         if not callable(getattr(mod, "send", None)):
             raise HitlError(f"outlet {name!r} at {path} does not expose callable `send`", "adapter_invalid")
         return mod
-    raise HitlError(f"no outlet adapter declares OUTLET = {name!r}", "adapter_missing")
+    raise HitlError(f"no outlet adapter for {name!r} (adapters/{name}/handoff|notify/outlet.py)", "adapter_missing")
 
 
 def _route_for(delivery_cfg: dict[str, Any] | None, state_root: Path, item: dict[str, Any]) -> dict[str, Any] | None:
@@ -446,51 +463,73 @@ def _route_for(delivery_cfg: dict[str, Any] | None, state_root: Path, item: dict
         return None
 
 
-def _owner_only(item: dict[str, Any], route: dict[str, Any] | None) -> bool:
-    """True when the owner alone receives this item (G3 is then skipped, decided 2026-12-02)."""
-    if route is not None:
-        return route.get("target_role") == "owner"
-    return routing_mod.DEFAULT_ROUTES.get(item["hitl_type"], {}).get("role") == "owner"
+def _owner_dm(delivery_cfg: dict[str, Any] | None, state_root: Path) -> dict[str, str] | None:
+    """The routing owner's direct-message address `{"adapter", "target"}`, if identities define one."""
+    cfg = delivery_cfg if isinstance(delivery_cfg, dict) else {}
+    roles = cfg.get("roles") if isinstance(cfg.get("roles"), dict) else {}
+    hcfg = cfg.get("hitl") if isinstance(cfg.get("hitl"), dict) else {}
+    ids = routing_mod.load_identities(state_root)
+    owner = routing_mod.canonical_user(roles.get("owner"), ids)
+    default_adapter = hcfg.get("default_adapter") if isinstance(hcfg.get("default_adapter"), str) else None
+    actor = routing_mod.resolve_channel_actor(owner, default_adapter, ids)
+    target = actor and (actor.get("actor_id") or actor.get("conversation_id"))
+    return {"adapter": actor["adapter"], "target": str(target)} if target else None
 
 
-def _context(state_root: Path, item: dict[str, Any], ac: dict[str, Any], handoff_cfg: dict[str, Any] | None,
+def _context(state_root: Path, item: dict[str, Any], handoff_cfg: dict[str, Any] | None,
              delivery_cfg: dict[str, Any] | None) -> dict[str, Any]:
     route = _route_for(delivery_cfg, state_root, item)
+    zone = (route or {}).get("trust_zone") or routing_mod.DEFAULT_ROUTES.get(item["hitl_type"], {}).get("trust_zone")
     return {
-        "state_root": str(state_root),
-        "autopilot": ac,
         "handoff": handoff_cfg if isinstance(handoff_cfg, dict) else {},
-        "route": route,
-        "owner_only": _owner_only(item, route),
+        "trust_zone": zone if zone in routing_mod.TRUST_ZONES else "internal_im",
+        "owner_dm": _owner_dm(delivery_cfg, state_root),
     }
 
 
-def _scan_item(item: dict[str, Any], handoff_cfg: dict[str, Any] | None) -> dict[str, Any]:
-    text = "\n".join([item.get("title") or "", item.get("body") or "", *item.get("choices", [])])
-    return drafts_mod.scan_trust_zone(text, "internal_im", handoff_cfg=handoff_cfg)
+def _outlet_ctx(ctx: dict[str, Any]) -> dict[str, Any]:
+    return {"owner_dm": ctx["owner_dm"]}
 
 
-def _send_one(item: dict[str, Any], name: str, mod: Any, ctx: dict[str, Any], confirmed: bool) -> dict[str, Any]:
-    """Apply G1-G3 and call one outlet; returns a receipt (`ok` false on refusal or failure)."""
-    g1 = _scan_item(item, ctx["handoff"])
-    if not g1["clean"]:
-        return {"ok": False, "outlet": name, "error": "G1 trust-zone violation: " + ", ".join(g1["findings"])}
-    target_fn = getattr(mod, "target", None)
-    if callable(target_fn):
-        tgt = target_fn(item, ctx)
-        if isinstance(tgt, dict):
-            g2 = drafts_mod.check_allowlist(
-                str(tgt.get("adapter") or ""), str(tgt.get("target_kind") or ""), str(tgt.get("target") or ""),
-                handoff_cfg=ctx["handoff"], channel_origin=(item.get("origin") or {}).get("channel_origin"),
-            )
-            if not g2["allowed"]:
-                return {"ok": False, "outlet": name, "error": f"G2 target not allowed: {g2['reason']}"}
-    if not ctx["owner_only"] and not confirmed:
-        return {"ok": False, "outlet": name, "error": "G3 confirmation required: recipient is not the owner alone"}
+def _check_target(tgt: Any, ctx: dict[str, Any], channel_origin: Any) -> tuple[bool, str | None]:
+    """G2 for a declared target; returns `(owner_only, error)`. A missing target fails closed."""
+    if not isinstance(tgt, dict):
+        return False, "outlet declares no target (fail closed)"
+    if tgt.get("owner_device") is True:
+        return True, None  # the owner's own machine: no external recipient to allowlist
+    adapter, kind, target = (str(tgt.get(k) or "") for k in ("adapter", "target_kind", "target"))
+    g2 = drafts_mod.check_allowlist(adapter, kind, target, handoff_cfg=ctx["handoff"],
+                                    channel_origin=channel_origin if isinstance(channel_origin, dict) else None)
+    if not g2["allowed"]:
+        return False, f"G2 target not allowed: {g2['reason']}"
+    dm = ctx["owner_dm"]
+    return bool(kind == "dm" and dm and dm["adapter"] == adapter and dm["target"] == target), None
+
+
+def _scan_text(text: str, ctx: dict[str, Any]) -> list[str]:
+    return drafts_mod.scan_trust_zone(text, ctx["trust_zone"], handoff_cfg=ctx["handoff"])["findings"]
+
+
+def _send_one(item: dict[str, Any], name: str, ctx: dict[str, Any], loome_root: Path, confirmed: bool) -> dict[str, Any]:
+    """Load one outlet and apply G1-G3 and the send; returns a receipt (`ok` false on any failure)."""
+    def fail(msg: str) -> dict[str, Any]:
+        return {"ok": False, "outlet": name, "error": msg}
     try:
-        receipt = mod.send(item, ctx)
-    except Exception as exc:  # noqa: BLE001 - an outlet failure never aborts the loop
-        return {"ok": False, "outlet": name, "error": f"send failed: {exc}"}
+        mod = load_outlet(loome_root, name)
+        view = {k: item.get(k) for k in ITEM_FIELDS}
+        findings = _scan_text("\n".join([view["title"] or "", view["body"] or "", *view["choices"]]), ctx)
+        if findings:
+            return fail("G1 trust-zone violation: " + ", ".join(findings))
+        target_fn = getattr(mod, "target", None)
+        tgt = target_fn(view, _outlet_ctx(ctx)) if callable(target_fn) else None
+        owner_only, err = _check_target(tgt, ctx, (item.get("origin") or {}).get("channel_origin"))
+        if err:
+            return fail(err)
+        if not owner_only and not confirmed:
+            return fail("G3 confirmation required: recipient is not the owner alone")
+        receipt = mod.send(view, _outlet_ctx(ctx))
+    except Exception as exc:  # noqa: BLE001 - one outlet's failure never aborts the others
+        return fail(f"{type(exc).__name__}: {exc}")
     receipt = dict(receipt) if isinstance(receipt, dict) else {"ok": bool(receipt)}
     receipt.setdefault("ok", True)
     receipt["outlet"] = name
@@ -500,9 +539,11 @@ def _send_one(item: dict[str, Any], name: str, mod: Any, ctx: dict[str, Any], co
 
 def _deliver(state_root: Path, item_id: str, loome_root: Path, ac: dict[str, Any], handoff_cfg, delivery_cfg,
              confirmed: bool) -> dict[str, Any]:
-    """Send one item to every configured outlet that has no receipt yet (G4); update the item."""
-    item = get(state_root, item_id)
-    ctx = _context(state_root, item, ac, handoff_cfg, delivery_cfg)
+    """Send one item to every configured outlet without a receipt yet (G4). Caller holds the send lock."""
+    item = get(state_root, item_id)  # re-read under the lock: another process may have sent already
+    if item.get("status") != "open":
+        return item
+    ctx = _context(state_root, item, handoff_cfg, delivery_cfg)
     sent = dict(item.get("sent") or {})
     errors: dict[str, str] = {}
     for name in configured_outlets(ac):
@@ -511,12 +552,7 @@ def _deliver(state_root: Path, item_id: str, loome_root: Path, ac: dict[str, Any
         if name == LOCAL_OUTLET:
             sent[name] = {"ok": True, "outlet": name, "visible": True, "sent_at": _now_iso()}
             continue
-        try:
-            mod = load_outlet(loome_root, name)
-        except HitlError as exc:
-            errors[name] = str(exc)
-            continue
-        receipt = _send_one(item, name, mod, ctx, confirmed)
+        receipt = _send_one(item, name, ctx, loome_root, confirmed)
         if receipt.get("ok"):
             sent[name] = receipt
         else:
@@ -570,7 +606,8 @@ def notify(
     if policy in ("hold", "drop"):
         return {"id": cur["id"], "action": policy, "warnings": warnings}
     if cur.get("urgency") == "blocking":
-        done = _deliver(state_root, cur["id"], root, ac, handoff_cfg, delivery_cfg, confirmed)
+        with _lock(state_root, SEND_LOCK_FILE):
+            done = _deliver(state_root, cur["id"], root, ac, handoff_cfg, delivery_cfg, confirmed)
         return {"id": done["id"], "action": "sent", "sent": sorted(done["sent"]),
                 "errors": done["send_errors"], "queued": done["queued"], "warnings": warnings}
     if not cur.get("queued") and not cur.get("sent"):
@@ -596,7 +633,7 @@ def flush(
     results = []
     with _lock(state_root, SEND_LOCK_FILE):
         for item in queued:
-            fresh = get(state_root, item["id"])  # re-read under the send lock (another flush may have run)
+            fresh = get(state_root, item["id"])
             if fresh.get("status") != "open" or not fresh.get("queued"):
                 continue
             done = _deliver(state_root, fresh["id"], root, ac, handoff_cfg, delivery_cfg, confirmed)
@@ -640,6 +677,45 @@ def _touch_wake(state_root: Path, item_id: str) -> Path:
     return path
 
 
+def _reply(state_root: Path, item_id: str, loome_root: Path, handoff_cfg, delivery_cfg, reply_text: str,
+           confirmed: bool) -> dict[str, Any]:
+    """Send the thread reply once (G4 key `(item id, "reply")`); retries only after a recorded failure."""
+    with _lock(state_root, SEND_LOCK_FILE):
+        item = get(state_root, item_id)
+        prior = item.get("reply")
+        if isinstance(prior, dict) and prior.get("ok"):
+            return prior
+        origin = item.get("origin") or {}
+        ctx = _context(state_root, item, handoff_cfg, delivery_cfg)
+        dispatch: dict[str, Any] = {"kind": ORIGIN_CHAT, "outlet": origin["outlet"]}
+        try:
+            mod = load_outlet(loome_root, origin["outlet"])
+            reply_fn = getattr(mod, "reply", None)
+            target_fn = getattr(mod, "reply_target", None)
+            if not callable(reply_fn):
+                raise HitlError(f"outlet {origin['outlet']!r} does not support reply", "adapter_invalid")
+            owner_only, err = _check_target(
+                target_fn(origin, _outlet_ctx(ctx)) if callable(target_fn) else None,
+                ctx, origin.get("channel_origin") or origin.get("thread"),
+            )
+            findings = _scan_text(reply_text, ctx)
+            if err:
+                dispatch.update(ok=False, error=err)
+            elif findings:
+                dispatch.update(ok=False, error="G1 trust-zone violation: " + ", ".join(findings))
+            elif not owner_only and not confirmed:
+                dispatch.update(ok=False, error=f"G3 confirmation required: the thread is not the owner alone; "
+                                                f"reply text: {reply_text!r}")
+            else:
+                receipt = reply_fn(origin, reply_text, _outlet_ctx(ctx))
+                dispatch.update(receipt if isinstance(receipt, dict) else {"ok": bool(receipt)})
+                dispatch.setdefault("ok", True)
+        except Exception as exc:  # noqa: BLE001 - the answer is recorded; report the reply failure
+            dispatch.update(ok=False, error=f"{type(exc).__name__}: {exc}")
+        _update(state_root, item_id, {"reply": dispatch})
+        return dispatch
+
+
 def answer(
     state_root: Path,
     item_id: str,
@@ -652,10 +728,12 @@ def answer(
     delivery_cfg: dict[str, Any] | None = None,
     confirmed: bool = False,
 ) -> dict[str, Any]:
-    """Validate and record an answer, then dispatch it by `origin.kind`.
+    """Validate and record an answer, then dispatch it by `origin.kind` (once).
 
     `run`: drop a wake file for the tick (which resumes the session); nothing resumes here.
-    `chat_thread`: the origin outlet's `reply`; G3 is skipped only when `origin.owner_only` is true.
+    `chat_thread`: the origin outlet's `reply`, under G1, G2 and G3 on the outlet's declared
+    reply target (G3 is skipped only for a direct message to the owner). A reply that was
+    refused or failed is retried by an identical re-answer, e.g. with `confirmed=True`.
     """
     item = get(state_root, item_id)
     if not isinstance(by, str) or not by.strip():
@@ -663,42 +741,30 @@ def answer(
     if not isinstance(choice, str) or not choice.strip():
         raise HitlError("answer needs a choice or free text", "usage")
     choice = choice.strip()
-    if item.get("status") == "closed":
-        # Idempotent re-answer returns the item unchanged; a different answer is an error.
-        closed = close_item(state_root, item["id"], reason="answered", answer=choice, answer_text=text, by=by)
-        return {"item": closed, "dispatch": {"kind": "none", "note": "already answered"}}
-    allowed = list(item.get("choices") or [])
-    if allowed:
-        extra = {item.get("default")} - {None}
-        if item.get("hard_gate"):
-            extra.add(DO_NOT)
-        if choice not in allowed and choice not in extra:
-            raise HitlError(f"{choice!r} is not one of the choices: {', '.join(allowed)}", "usage")
-    origin = item.get("origin") or {}
-    kind = _check_origin(origin)  # before closing, so an unsupported item stays open
-    closed = close_item(state_root, item["id"], reason="answered", answer=choice, answer_text=text, by=by.strip())
+    if item.get("status") == "open":
+        allowed = list(item.get("choices") or [])
+        if allowed:
+            extra = {item.get("default")} - {None}
+            if item.get("hard_gate"):
+                extra.add(DO_NOT)
+            if choice not in allowed and choice not in extra:
+                raise HitlError(f"{choice!r} is not one of the choices: {', '.join(allowed)}", "usage")
+        _check_origin(item.get("origin") or {})  # before closing, so an unsupported item stays open
+    closed, did_close = _close(state_root, item["id"], reason="answered", answer=choice, answer_text=text,
+                               by=by.strip())
+    origin = closed.get("origin") or {}
+    kind = origin.get("kind")
     if kind == ORIGIN_RUN:
+        if not did_close:
+            return {"item": closed, "dispatch": {"kind": "none", "note": "already answered"}}
         path = _touch_wake(state_root, closed["id"])
         return {"item": closed, "dispatch": {"kind": ORIGIN_RUN, "mode": origin["mode"], "wake": str(path)}}
-    # chat_thread
-    reply_text = redact(text if text else choice)
-    owner_only = origin.get("owner_only") is True
-    dispatch: dict[str, Any] = {"kind": ORIGIN_CHAT, "outlet": origin["outlet"]}
-    if not owner_only and not confirmed:
-        dispatch.update(ok=False, error="G3 confirmation required: the thread is not the owner alone")
-    else:
-        root = Path(loome_root) if loome_root else LOOME_ROOT
-        ac = load_config(state_root)
-        try:
-            mod = load_outlet(root, origin["outlet"])
-            reply_fn = getattr(mod, "reply", None)
-            if not callable(reply_fn):
-                raise HitlError(f"outlet {origin['outlet']!r} does not support reply", "adapter_invalid")
-            ctx = _context(state_root, closed, ac, handoff_cfg, delivery_cfg)
-            receipt = reply_fn(origin, reply_text, ctx)
-            dispatch.update(receipt if isinstance(receipt, dict) else {"ok": bool(receipt)})
-            dispatch.setdefault("ok", True)
-        except Exception as exc:  # noqa: BLE001 - the answer is recorded; report the reply failure
-            dispatch.update(ok=False, error=str(exc))
-    closed = _update(state_root, closed["id"], {"reply": dispatch})
-    return {"item": closed, "dispatch": dispatch}
+    if kind != ORIGIN_CHAT:
+        return {"item": closed, "dispatch": {"kind": "none", "note": "already answered"}}
+    prior = closed.get("reply")
+    if not did_close and isinstance(prior, dict) and prior.get("ok"):
+        return {"item": closed, "dispatch": prior}
+    root = Path(loome_root) if loome_root else LOOME_ROOT
+    dispatch = _reply(state_root, closed["id"], root, handoff_cfg, delivery_cfg, redact(text if text else choice),
+                      confirmed)
+    return {"item": get(state_root, closed["id"]), "dispatch": dispatch}

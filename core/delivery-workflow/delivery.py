@@ -312,7 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--priority", choices=intake.PRIORITIES)
     s.add_argument("--interactive", action="store_true", help="whether an interactive session is active")
 
-    s = hitlsub.add_parser("list", help="open HITL items; sends the queued ones first")
+    s = hitlsub.add_parser("list", help="send queued HITL items to the configured outlets, then list the open ones")
     s.add_argument("--all", action="store_true", help="include closed items")
     s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
     s = hitlsub.add_parser("show", help="show one HITL item")

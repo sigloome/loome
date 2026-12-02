@@ -1,4 +1,4 @@
-"""DingTalk HITL outlet for `core/handoff/hitl.py`.
+"""DingTalk HITL outlet for `core/handoff/hitl.py` (configured as `dingtalk` in `outlets`).
 
 `send(item, config)` delivers a HITL item to the owner; `reply(origin, text, config)` posts a
 normal message into a chat thread. Both go through the existing handoff sender
@@ -29,7 +29,7 @@ if str(LOOME_ROOT) not in sys.path:
 
 from adapters.dingtalk.handoff import sender  # noqa: E402
 
-OUTLET = "dingtalk"
+ADAPTER = "dingtalk"
 _ID_RE = re.compile(r"^H-[A-Za-z0-9]{4,32}$")
 _NESTED_KEYS = ("value", "actionValue", "params", "cardPrivateData", "callbackData")
 
@@ -105,42 +105,33 @@ def parse_card_action(payload: Any) -> tuple[str, str]:
     return hitl_id, choice.strip()
 
 
-def _owner_id(config: dict[str, Any]) -> str | None:
-    ac = config.get("autopilot") if isinstance(config.get("autopilot"), dict) else {}
-    oc = ac.get("outlet_config") if isinstance(ac.get("outlet_config"), dict) else {}
-    mine = oc.get(OUTLET) if isinstance(oc.get(OUTLET), dict) else {}
-    if isinstance(mine.get("owner"), str) and mine["owner"].strip():
-        return mine["owner"].strip()
-    route = config.get("route") if isinstance(config.get("route"), dict) else {}
-    addr = route.get("target_address") if isinstance(route.get("target_address"), dict) else {}
-    if addr.get("kind") == "dm" and addr.get("adapter") == OUTLET and addr.get("target"):
-        return str(addr["target"])
+def _owner_id(ctx: dict[str, Any]) -> str | None:
+    """The routing owner's DM address on this adapter (from the context core passes)."""
+    dm = ctx.get("owner_dm") if isinstance(ctx, dict) else None
+    if isinstance(dm, dict) and dm.get("adapter") == ADAPTER and dm.get("target"):
+        return str(dm["target"])
     return None
 
 
-def target(item: dict[str, Any], config: dict[str, Any]) -> dict[str, str] | None:
+def target(item: dict[str, Any], ctx: dict[str, Any]) -> dict[str, str] | None:
     """The owner DM this outlet sends to; core checks it against the G2 allowlist."""
-    owner = _owner_id(config)
-    return {"adapter": OUTLET, "target_kind": "dm", "target": owner} if owner else None
+    owner = _owner_id(ctx)
+    return {"adapter": ADAPTER, "target_kind": "dm", "target": owner} if owner else None
 
 
-def send(item: dict[str, Any], config: dict[str, Any], *, run_cmd: Callable[..., Any] | None = None) -> dict[str, Any]:
+def send(item: dict[str, Any], ctx: dict[str, Any], *, run_cmd: Callable[..., Any] | None = None) -> dict[str, Any]:
     """Send the item to the owner; returns a receipt and never raises."""
-    owner = _owner_id(config)
+    owner = _owner_id(ctx)
     if not owner:
-        return {"ok": False, "outlet": OUTLET, "error": "no owner DM target configured"}
+        return {"ok": False, "error": "no owner DM address for this adapter"}
     draft = {"target_kind": "dm", "target": owner, "body": render_text(item)}
     try:
         res = sender.send(draft, **({"run_cmd": run_cmd} if run_cmd else {}))
     except Exception as exc:  # noqa: BLE001 - failures are receipts, not crashes
-        return {"ok": False, "outlet": OUTLET, "error": str(exc)}
-    return {
-        "ok": True,
-        "outlet": OUTLET,
-        "external_ref": res.get("external_ref"),
-        "delivered_as": "text",
-        "card": build_card(item),
-    }
+        return {"ok": False, "error": str(exc)}
+    # TODO: once a card send path exists, a "degraded" receipt must not count as delivered
+    # for G4, so the item is re-sent as a card; until then the text message is final.
+    return {"ok": True, "degraded": "text", "external_ref": res.get("external_ref")}
 
 
 def _thread_target(origin: dict[str, Any]) -> tuple[str, str] | None:
@@ -156,15 +147,21 @@ def _thread_target(origin: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def reply(origin: dict[str, Any], text: str, config: dict[str, Any] | None = None, *,
+def reply_target(origin: dict[str, Any], ctx: dict[str, Any] | None = None) -> dict[str, str] | None:
+    """The thread a reply goes to, for core's G2 and owner-only decision."""
+    dest = _thread_target(origin)
+    return {"adapter": ADAPTER, "target_kind": dest[0], "target": dest[1]} if dest else None
+
+
+def reply(origin: dict[str, Any], text: str, ctx: dict[str, Any] | None = None, *,
           run_cmd: Callable[..., Any] | None = None) -> dict[str, Any]:
     """Post a normal message to the originating thread (through the handoff sender)."""
     dest = _thread_target(origin)
     if dest is None:
-        return {"ok": False, "outlet": OUTLET, "error": "origin has no usable thread target"}
+        return {"ok": False, "error": "origin has no usable thread target"}
     draft = {"target_kind": dest[0], "target": dest[1], "body": text}
     try:
         res = sender.send(draft, **({"run_cmd": run_cmd} if run_cmd else {}))
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "outlet": OUTLET, "error": str(exc)}
-    return {"ok": True, "outlet": OUTLET, "external_ref": res.get("external_ref")}
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "external_ref": res.get("external_ref")}

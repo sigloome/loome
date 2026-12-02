@@ -39,23 +39,34 @@ from core.handoff import hitl  # noqa: E402
 
 STUB_OUTLET = '''
 import json, os
-OUTLET = "{name}"
+NAME = "{name}"
 def _log(kind, payload):
     with open(os.environ["STUB_LOG"], "a") as fh:
-        fh.write(json.dumps({{"kind": kind, "outlet": OUTLET, **payload}}) + "\\n")
-def send(item, config):
-    _log("send", {{"id": item["id"], "owner_only": config["owner_only"]}})
+        fh.write(json.dumps({{"kind": kind, "outlet": NAME, **payload}}) + "\\n")
+def send(item, ctx):
+    _log("send", {{"id": item["id"], "fields": sorted(item), "ctx": sorted(ctx)}})
     return {{"ok": True, "external_ref": "ref-" + item["id"]}}
-def reply(origin, text, config):
+def reply(origin, text, ctx):
     _log("reply", {{"text": text, "thread": origin.get("thread")}})
     return {{"ok": True}}
 {extra}
 '''
 
-TARGET_EXTRA = '''
-def target(item, config):
+# Default declared targets: the owner DM for sends, the origin's thread for replies.
+TARGETS = '''
+def target(item, ctx):
     return {"adapter": "stubadapter", "target_kind": "dm", "target": "owner-1"}
+def reply_target(origin, ctx):
+    t = origin["thread"]
+    return {"adapter": "stubadapter", "target_kind": t["kind"], "target": t["id"]}
 '''
+GROUP_TARGET = '''
+def target(item, ctx):
+    return {"adapter": "stubadapter", "target_kind": "group", "target": "g1"}
+'''
+ALLOW = {"allowed_targets": {"users": ["owner-1"], "groups": ["g1"]}}
+DELIVERY_CFG = {"roles": {"owner": "me"}, "hitl": {"default_adapter": "stubadapter"}}
+IDENTITIES = {"me": {"channels": {"stubadapter": {"actor_id": "owner-1"}}}}
 
 
 def _load(rel: str, name: str):
@@ -79,10 +90,11 @@ class Base(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"HOME": str(self.home), "STUB_LOG": str(self.log)})
         env.start()
         self.addCleanup(env.stop)
+        (self.sr / "identities.json").write_text(json.dumps(IDENTITIES), encoding="utf-8")
         self.add_outlet("stubchat")
 
-    def add_outlet(self, name: str, port: str = "handoff", extra: str = "", pkg: str | None = None):
-        d = self.root / "adapters" / (pkg or f"stub-{name}") / port
+    def add_outlet(self, name: str, port: str = "handoff", extra: str = TARGETS):
+        d = self.root / "adapters" / name / port
         d.mkdir(parents=True, exist_ok=True)
         (d / "outlet.py").write_text(STUB_OUTLET.format(name=name, extra=extra), encoding="utf-8")
 
@@ -104,8 +116,8 @@ class Base(unittest.TestCase):
         fields.update(kw)
         return hitl.open_item(self.sr, **fields)
 
-    def ctx(self):
-        return {"loome_root": self.root}
+    def ctx(self, **over):
+        return {"loome_root": self.root, "handoff_cfg": ALLOW, "delivery_cfg": DELIVERY_CFG, **over}
 
 
 class StoreTests(Base):
@@ -198,24 +210,62 @@ class AnswerTests(Base):
         self.assertIn("unsupported origin kind", str(cm.exception))
         self.assertEqual(hitl.get(self.sr, it["id"])["status"], "open")
 
-    def test_chat_thread_owner_only_skips_g3(self):  # [HITL1.AC4]
-        origin = {"kind": "chat_thread", "outlet": "stubchat", "thread": {"id": "t1"}, "owner_only": True}
+    def test_chat_thread_owner_dm_skips_g3(self):  # [HITL1.AC4]
+        origin = {"kind": "chat_thread", "outlet": "stubchat", "thread": {"kind": "dm", "id": "owner-1"}}
         it = self.item(origin=origin)
         out = hitl.answer(self.sr, it["id"], "yes", by="me", **self.ctx())
         self.assertTrue(out["dispatch"]["ok"])
         self.assertEqual([c["text"] for c in self.calls("reply")], ["yes"])
 
-    def test_chat_thread_group_needs_g3(self):  # [HITL1.AC4]
-        origin = {"kind": "chat_thread", "outlet": "stubchat", "thread": {"id": "g1"}, "owner_only": False}
+    def test_group_thread_needs_g3_and_origin_flag_is_ignored(self):  # [HITL1.AC4]
+        origin = {"kind": "chat_thread", "outlet": "stubchat", "thread": {"kind": "group", "id": "g1"},
+                  "owner_only": True}  # a claim in the origin is never trusted
         it = self.item(origin=origin)
         out = hitl.answer(self.sr, it["id"], "yes", by="me", **self.ctx())
         self.assertFalse(out["dispatch"]["ok"])
         self.assertIn("G3", out["dispatch"]["error"])
+        self.assertIn("'yes'", out["dispatch"]["error"])  # the refusal echoes the redacted reply text
         self.assertEqual(self.calls("reply"), [])
-        it2 = self.item(origin=origin)
-        out2 = hitl.answer(self.sr, it2["id"], "yes", text="with --text", by="me", confirmed=True, **self.ctx())
-        self.assertTrue(out2["dispatch"]["ok"])
-        self.assertEqual([c["text"] for c in self.calls("reply")], ["with --text"])
+
+    def test_refused_reply_retries_on_the_same_item(self):  # [HITL1.AC4]
+        origin = {"kind": "chat_thread", "outlet": "stubchat", "thread": {"kind": "group", "id": "g1"}}
+        it = self.item(origin=origin)
+        first = hitl.answer(self.sr, it["id"], "yes", text="note", by="me", **self.ctx())
+        self.assertFalse(first["dispatch"]["ok"])
+        self.assertEqual(self.calls("reply"), [])
+        again = hitl.answer(self.sr, it["id"], "yes", text="note", by="me", confirmed=True, **self.ctx())
+        self.assertTrue(again["dispatch"]["ok"])
+        self.assertEqual([c["text"] for c in self.calls("reply")], ["note"])
+        self.assertTrue(hitl.get(self.sr, it["id"])["reply"]["ok"])
+        hitl.answer(self.sr, it["id"], "yes", text="note", by="me", confirmed=True, **self.ctx())
+        self.assertEqual(len(self.calls("reply")), 1)  # G4: never replied twice
+        with self.assertRaises(hitl.HitlError):
+            hitl.answer(self.sr, it["id"], "no", by="me", confirmed=True, **self.ctx())
+
+    def test_reply_g2_and_fail_closed(self):  # [HITL1.AC4]
+        group = {"kind": "chat_thread", "outlet": "stubchat", "thread": {"kind": "group", "id": "g9"}}
+        out = hitl.answer(self.sr, self.item(origin=group)["id"], "yes", by="me", confirmed=True, **self.ctx())
+        self.assertIn("G2", out["dispatch"]["error"])
+        self.add_outlet("stubbare", extra="")  # no reply_target
+        bare = {"kind": "chat_thread", "outlet": "stubbare", "thread": {"kind": "dm", "id": "owner-1"}}
+        out = hitl.answer(self.sr, self.item(origin=bare)["id"], "yes", by="me", confirmed=True, **self.ctx())
+        self.assertFalse(out["dispatch"]["ok"])
+        self.assertEqual(self.calls("reply"), [])
+
+    def test_concurrent_answers_dispatch_once(self):  # [HITL1.AC4]
+        import threading
+        results = []
+        run_origin = {"kind": "run", "mode": "question", "run_id": "rc"}
+        chat = {"kind": "chat_thread", "outlet": "stubchat", "thread": {"kind": "dm", "id": "owner-1"}}
+        for origin in (chat, run_origin):
+            it = self.item(origin=origin)
+            threads = [threading.Thread(target=lambda: results.append(
+                hitl.answer(self.sr, it["id"], "yes", by="me", **self.ctx()))) for _ in range(6)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+        self.assertEqual(len(self.calls("reply")), 1)
+        kinds = [r["dispatch"]["kind"] for r in results[6:]]
+        self.assertEqual(kinds.count("run"), 1)
 
 
 class NotifyTests(Base):
@@ -283,28 +333,72 @@ class NotifyTests(Base):
         hitl.notify(self.sr, it, **self.ctx())
         self.assertEqual(len(self.calls("send")), 1)
 
-    def test_g3_for_non_owner_recipient(self):  # [HITL1.AC7]
-        self.config(outlets=["stubchat"])
-        it = self.item(hitl_type="clarification")  # routed to the reporter, not the owner alone
+    def test_g3_decided_by_declared_target(self):  # [HITL1.AC7]
+        self.add_outlet("stubgroup", extra=GROUP_TARGET)
+        self.config(outlets=["stubgroup"])
+        it = self.item(hitl_type="clarification")
         res = hitl.notify(self.sr, it, **self.ctx())
-        self.assertIn("G3", res["errors"]["stubchat"])
+        self.assertIn("G3", res["errors"]["stubgroup"])
         self.assertEqual(self.calls("send"), [])
         res = hitl.notify(self.sr, it, confirmed=True, **self.ctx())
         self.assertEqual(res["errors"], {})
         self.assertEqual(len(self.calls("send")), 1)
-        self.assertFalse(self.calls("send")[0]["owner_only"])
+        # owner-only follows the real target, not the routing role: a clarification item sent
+        # to the owner DM needs no confirmation
+        self.config(outlets=["stubchat"])
+        res = hitl.notify(self.sr, self.item(hitl_type="clarification"), **self.ctx())
+        self.assertEqual(res["errors"], {})
 
     def test_g2_allowlist_fail_closed(self):  # [HITL1.AC7]
-        self.add_outlet("stubtarget", extra=TARGET_EXTRA)
-        self.config(outlets=["stubtarget"])
+        self.config(outlets=["stubchat"])
         it = self.item()
-        res = hitl.notify(self.sr, it, **self.ctx())
-        self.assertIn("G2", res["errors"]["stubtarget"])
+        res = hitl.notify(self.sr, it, **self.ctx(handoff_cfg={}))
+        self.assertIn("G2", res["errors"]["stubchat"])
         self.assertEqual(self.calls("send"), [])
-        allow = {"allowed_targets": {"users": ["owner-1"]}}
-        res = hitl.notify(self.sr, it, handoff_cfg=allow, **self.ctx())
+        res = hitl.notify(self.sr, it, **self.ctx())
         self.assertEqual(res["errors"], {})
         self.assertEqual(len(self.calls("send")), 1)
+
+    def test_outlet_without_target_is_refused(self):  # [HITL1.AC7]
+        self.add_outlet("stubbare", extra="")
+        self.config(outlets=["stubbare"])
+        res = hitl.notify(self.sr, self.item(), confirmed=True, **self.ctx())
+        self.assertIn("target", res["errors"]["stubbare"])
+        self.assertEqual(self.calls("send"), [])
+
+    def test_outlets_see_only_needed_fields(self):  # [HITL1.AC7]
+        self.config(outlets=["stubchat"])
+        hitl.notify(self.sr, self.item(origin={"kind": "run", "mode": "question", "run_id": "r"}), **self.ctx())
+        row = self.calls("send")[0]
+        self.assertNotIn("origin", row["fields"])
+        self.assertNotIn("sent", row["fields"])
+        self.assertEqual(row["ctx"], ["owner_dm"])
+
+    def test_one_broken_outlet_does_not_stop_the_others(self):  # [HITL1.AC7]
+        self.add_outlet("stubboom", extra=TARGETS + "\ndef send(item, ctx):\n    raise RuntimeError('boom')\n")
+        broken = self.root / "adapters" / "stubsyntax" / "handoff"
+        broken.mkdir(parents=True)
+        (broken / "outlet.py").write_text("def (:\n", encoding="utf-8")
+        self.config(outlets=["stubboom", "stubsyntax", "stubchat"])
+        res = hitl.notify(self.sr, self.item(), **self.ctx())
+        self.assertEqual(sorted(res["errors"]), ["stubboom", "stubsyntax"])
+        self.assertEqual(res["sent"], ["stubchat"])
+        self.assertTrue(res["queued"])
+
+    def test_concurrent_blocking_sends_once(self):  # [HITL1.AC7]
+        import threading
+        self.config(outlets=["stubchat"])
+        it = self.item()
+        ts = [threading.Thread(target=lambda: hitl.notify(self.sr, it["id"], **self.ctx())) for _ in range(6)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(len(self.calls("send")), 1)
+
+    def test_invalid_config_raises(self):  # [HITL1.AC6]
+        (self.sr / "config").mkdir()
+        (self.sr / "config" / "autopilot.json").write_text("{not json", encoding="utf-8")
+        with self.assertRaises(hitl.HitlError):
+            hitl.notify(self.sr, self.item(), **self.ctx())
 
     def test_failed_outlet_stays_queued_and_retries(self):  # [HITL1.AC7]
         self.config(outlets=["stubmissing"])
@@ -318,34 +412,43 @@ class DefaultsTests(Base):
     def test_due_defaults(self):  # [HITL1.AC8]
         past = "2026-01-01T00:00:00Z"
         now = dt.datetime(2026, 6, 1, tzinfo=dt.timezone.utc)
-        rec = self.item(deadline=past, recommended="yes", urgency="normal")
-        dflt = self.item(deadline=past, default="no")
+        dflt = self.item(deadline=past, default="no", recommended="yes", urgency="normal")
         hard = self.item(deadline=past, default="yes", hard_gate=True, gate="push")
-        none = self.item(deadline=past, recommended=None)
+        rec_only = self.item(deadline=past, recommended="yes")
         future = self.item(deadline="2027-01-01T00:00:00Z", default="no")
         nodl = self.item(default="no")
         got = {i["id"]: i["apply"] for i in hitl.due_defaults(self.sr, now)}
-        self.assertEqual(got, {rec["id"]: "yes", dflt["id"]: "no", hard["id"]: "do not"})
-        for skipped in (none, future, nodl):
+        self.assertEqual(got, {dflt["id"]: "no", hard["id"]: "do not"})  # never the recommendation
+        for skipped in (rec_only, future, nodl):
             self.assertNotIn(skipped["id"], got)
         # the tick applies the value through answer; a hard gate's "do not" is accepted
         out = hitl.answer(self.sr, hard["id"], got[hard["id"]], by="deadline", **self.ctx())
         self.assertEqual(out["item"]["answer"], "do not")
         self.assertNotIn(hard["id"], [i["id"] for i in hitl.due_defaults(self.sr, now)])
 
+    def test_triage_and_acceptance_keep_waiting(self):  # [HITL1.AC8]
+        past = "2026-01-01T00:00:00Z"
+        now = dt.datetime(2026, 6, 1, tzinfo=dt.timezone.utc)
+        self.item(hitl_type="triage_decision", deadline=past, default="yes")
+        self.item(hitl_type="acceptance_release", deadline=past, default="yes", recommended="yes")
+        self.item(hitl_type="acceptance_release", deadline=past, hard_gate=True)
+        self.assertEqual(hitl.due_defaults(self.sr, now), [])
+
 
 class OutletLoadingTests(Base):
-    def test_loaded_by_declared_name_from_both_ports(self):  # [HITL1.AC9]
-        self.add_outlet("other-one", port="notify", pkg="somepkg")
-        self.assertEqual(hitl.load_outlet(self.root, "stubchat").OUTLET, "stubchat")
-        self.assertEqual(hitl.load_outlet(self.root, "other-one").OUTLET, "other-one")
+    def test_loaded_by_adapter_dir_from_both_ports(self):  # [HITL1.AC9]
+        self.add_outlet("otherone", port="notify")
+        self.assertTrue(hasattr(hitl.load_outlet(self.root, "stubchat"), "send"))
+        self.assertEqual(hitl.load_outlet(self.root, "otherone").NAME, "otherone")
         with self.assertRaises(hitl.HitlError) as cm:
             hitl.load_outlet(self.root, "nope")
         self.assertEqual(cm.exception.code, "adapter_missing")
+        with self.assertRaises(hitl.HitlError):
+            hitl.load_outlet(self.root, "../etc")
 
-    def test_real_adapters_declare_their_names(self):  # [HITL1.AC9]
-        self.assertEqual(hitl.load_outlet(REPO, "dingtalk").OUTLET, "dingtalk")
-        self.assertEqual(hitl.load_outlet(REPO, "macos-notify").OUTLET, "macos-notify")
+    def test_real_adapters_load_by_dir_name(self):  # [HITL1.AC9]
+        self.assertTrue(callable(hitl.load_outlet(REPO, "dingtalk").parse_card_action))
+        self.assertTrue(callable(hitl.load_outlet(REPO, "macos").send))
 
     def test_core_names_no_outlet_or_channel(self):  # [HITL1.AC9]
         text = (REPO / "core" / "handoff" / "hitl.py").read_text(encoding="utf-8").lower()
@@ -387,25 +490,29 @@ class DingTalkOutletTests(Base):
 
     def test_send_and_reply_go_through_sender(self):  # [HITL1.AC10]
         it = self.item(title="Push branch?")
-        cfg = {"autopilot": {"outlet_config": {"dingtalk": {"owner": "staff-1"}}}, "handoff": {}}
-        self.assertEqual(self.mod.target(it, cfg)["target"], "staff-1")
-        rec = self.mod.send(it, cfg, run_cmd=self.run_cmd)
-        self.assertTrue(rec["ok"])
-        self.assertEqual(rec["external_ref"], "m1")
+        ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}}
+        self.assertEqual(self.mod.target(it, ctx), {"adapter": "dingtalk", "target_kind": "dm", "target": "staff-1"})
+        rec = self.mod.send(it, ctx, run_cmd=self.run_cmd)
+        self.assertEqual((rec["ok"], rec["degraded"], rec["external_ref"]), (True, "text", "m1"))
+        self.assertNotIn("card", rec)
         self.assertIn("--to=staff-1", self.cmds[0])
         self.assertTrue(any("Push branch?" in part for part in self.cmds[0]))
-        self.assertFalse(self.mod.send(it, {}, run_cmd=self.run_cmd)["ok"])  # no owner: receipt, no raise
+        self.assertFalse(self.mod.send(it, {"owner_dm": None}, run_cmd=self.run_cmd)["ok"])  # no raise
+        self.assertIsNone(self.mod.target(it, {"owner_dm": {"adapter": "other", "target": "x"}}))
         origin = {"kind": "chat_thread", "outlet": "dingtalk", "thread": {"target_kind": "group", "target": "cid9"}}
-        self.assertTrue(self.mod.reply(origin, "done", {}, run_cmd=self.run_cmd)["ok"])
+        self.assertEqual(self.mod.reply_target(origin, ctx),
+                         {"adapter": "dingtalk", "target_kind": "group", "target": "cid9"})
+        self.assertTrue(self.mod.reply(origin, "done", ctx, run_cmd=self.run_cmd)["ok"])
         self.assertIn("--group=cid9", self.cmds[-1])
-        self.assertFalse(self.mod.reply({}, "done", {}, run_cmd=self.run_cmd)["ok"])
+        self.assertFalse(self.mod.reply({}, "done", ctx, run_cmd=self.run_cmd)["ok"])
+        self.assertIsNone(self.mod.reply_target({}, ctx))
 
     def test_send_failure_is_a_receipt(self):  # [HITL1.AC10]
         def boom(cmd, **_kw):
             return SimpleNamespace(returncode=1, stdout="", stderr="denied")
 
-        cfg = {"autopilot": {"outlet_config": {"dingtalk": {"owner": "staff-1"}}}}
-        rec = self.mod.send(self.item(), cfg, run_cmd=boom)
+        ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}}
+        rec = self.mod.send(self.item(), ctx, run_cmd=boom)
         self.assertFalse(rec["ok"])
         self.assertIn("denied", rec["error"])
 
@@ -429,6 +536,16 @@ class MacOutletTests(Base):
         self.assertIn(f"hitl answer {it['id']}", script)
         self.assertNotIn("\n", script)
 
+    def test_target_is_the_owner_device(self):  # [HITL1.AC11]
+        self.assertEqual(self.mod.target(self.item(), {}), {"owner_device": True})
+        # through core: no G2 allowlist and no G3 for an owner-device notice
+        self.config(outlets=["macos"])
+        fake = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch("subprocess.run", return_value=fake) as run:
+            res = hitl.notify(self.sr, self.item(hitl_type="clarification"), loome_root=REPO, handoff_cfg={})
+        self.assertEqual(res["errors"], {})
+        self.assertEqual(run.call_args.args[0][:2], ["osascript", "-e"])
+
     def test_failure_never_raises(self):  # [HITL1.AC11]
         it = self.item()
         with mock.patch.object(self.mod.subprocess, "run", side_effect=FileNotFoundError("osascript")):
@@ -445,6 +562,7 @@ class CliTests(Base):
         env = {**os.environ, "LOOME_STATE_ROOT": str(self.sr), "HOME": str(self.home)}
         proc = subprocess.run([sys.executable, "-B", str(DELIVERY), *args], capture_output=True, text=True,
                               env=env, cwd=str(self.tmp))
+        self.assertTrue(proc.stdout, proc.stderr[-1500:])
         return proc.returncode, json.loads(proc.stdout)
 
     def test_list_without_file_then_answer_flow(self):  # [HITL1.AC12]

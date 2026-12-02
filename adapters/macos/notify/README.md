@@ -1,7 +1,7 @@
 # macos notify (`adapters/macos/notify/`)
 
-Optional desktop-notification outlet for `core/handoff/hitl.py` (`OUTLET = "macos-notify"`).
-Name it in `<state-root>/config/autopilot.json` `outlets` to enable it; core loads it by path.
+Optional desktop-notification outlet for `core/handoff/hitl.py` .
+Name `macos` in `<state-root>/config/autopilot.json` `outlets` to enable it; core loads `adapters/macos/notify/outlet.py` by path. `target` declares an owner-device notice, so G3 does not apply.
 
 `send(item, config)` runs `osascript -e 'display notification …'` with the item title and a
 `hitl answer <id>` hint. Quotes and backslashes are escaped and control characters flattened.

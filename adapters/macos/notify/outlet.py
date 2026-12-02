@@ -1,4 +1,4 @@
-"""macOS desktop-notification HITL outlet (optional; only used when named in `outlets`).
+"""macOS desktop-notification HITL outlet (configured as `macos` in `outlets`; optional).
 
 `send(item, config)` shows a notification with the item title and a `hitl answer <id>` hint
 through `osascript`. Failures come back as a receipt with `ok: false`; nothing raises.
@@ -11,7 +11,6 @@ from __future__ import annotations
 import subprocess
 from typing import Any
 
-OUTLET = "macos-notify"
 TIMEOUT = 15
 MAX_LEN = 200
 
@@ -29,13 +28,18 @@ def build_script(item: dict[str, Any]) -> str:
     return f"display notification {quote(hint)} with title {quote(item.get('title'))}"
 
 
+def target(item: dict[str, Any], ctx: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A notice that only reaches the owner's own machine (core: owner alone, no allowlist)."""
+    return {"owner_device": True}
+
+
 def send(item: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
     script = build_script(item)
     try:
         proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=TIMEOUT)
     except Exception as exc:  # noqa: BLE001 - never raise from an outlet
-        return {"ok": False, "outlet": OUTLET, "error": str(exc)}
+        return {"ok": False, "error": str(exc)}
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"exit status {proc.returncode}").strip()
-        return {"ok": False, "outlet": OUTLET, "error": detail}
-    return {"ok": True, "outlet": OUTLET}
+        return {"ok": False, "error": detail}
+    return {"ok": True}

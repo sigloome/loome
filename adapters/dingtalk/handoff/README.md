@@ -10,12 +10,12 @@ and G3 (`--confirm` + exact `payload_sha256`).
 
 ## HITL outlet (`outlet.py`)
 
-`outlet.py` (`OUTLET = "dingtalk"`) is the chat outlet for `core/handoff/hitl.py`,
+`outlet.py` (configured as `dingtalk` in `outlets`) is the chat outlet for `core/handoff/hitl.py`,
 named in `autopilot.json` `outlets`. `send` builds an interactive card for the owner
 (`build_card`: one button per choice, callback value `{"hitl_id", "choice"}`, the
 recommended choice marked) and `reply` posts a normal message into a chat thread; both
-reuse `sender.send`. The owner DM comes from `outlet_config.dingtalk.owner` in
-`autopilot.json` or the HITL route. `parse_card_action(payload)` returns
+reuse `sender.send`. The owner DM is the routing owner's address (`ctx["owner_dm"]`); `target` and
+`reply_target` declare the recipient so core applies G2 and decides G3. `parse_card_action(payload)` returns
 `(hitl_id, choice)` for the bot's card handler, which must check the clicker is the owner
 before calling `hitl answer`. Gap: the existing send path is text only, so the card is
-delivered as its text rendering (the receipt says `delivered_as`).
+delivered as its text rendering (the receipt says `degraded: text`).
