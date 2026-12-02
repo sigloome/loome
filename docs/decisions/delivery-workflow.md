@@ -6,11 +6,12 @@ Part of the [decision record](../decisions.md), which states how decisions are r
 
 Labels: type=product, scope=loome
 
-From `IN-a3bdcc86` (derived from `IN-9f005066`); project record D-6f4453a4. Builds on "2026-12-01 (intake callbacks, HITL routing, and tiered input manageability)" (`triage_decision` route, handoff G1–G4).
+From `IN-a3bdcc86` (derived from `IN-9f005066`); project records D-6f4453a4 and D-c8462f57. Builds on "2026-12-02 (autopilot scheduler and HITL loop: phase-1 boundaries)" and the HITL item store in [autopilot-and-hitl.md](autopilot-and-hitl.md).
 
 - **When:** processed items waiting for a decision are pushed to the owner on a schedule; default 09:30 and 13:30, configurable. Nothing is sent when nothing waits for a decision.
-- **Who:** only the owner, through the `triage_decision` route (private message first, local queue as fallback).
-- **Replies:** configurable; phase 1 supports both: continuing the batch in an agent session, and replying in the chat channel, where the bot recognises the owner's reply to the batch and applies the decisions as the owner.
+- **Through main's HITL loop, not a second mechanism:** each item waiting for a decision is one `triage_decision` HITL item (choices = decisions, recommended = the processor's suggestion) in the HITL store, sent through the configured outlets; a changed suggestion supersedes its HITL item. Answers — a card button, a chat reply the bot recognises, or a session — all go through `hitl answer`, which dispatches a new generic `record` origin back to the intake item (`prep-apply`).
+- **Every push shows the whole list:** each scheduled push also sends one overview of all items still waiting for a decision, whether or not they were shown before. This is the intake exception to "no re-reminders" in the HITL loop decisions.
+- **Replies:** configurable; phase 1 supports both a session and the chat channel.
 
 ### 用户原话
 
@@ -19,6 +20,12 @@ From `IN-a3bdcc86` (derived from `IN-9f005066`); project record D-6f4453a4. Buil
 > 9:30和 13:30,这个要可配置
 
 > 可配置，先两个都有
+
+Asked whether to align the push with main's HITL queue (outlet cards, `hitl answer`) or keep a separate push:
+> 对齐到 main 的 HITL 队列 (Recommended)
+
+Asked whether unanswered items should be reminded again ("no re-reminders" in the HITL decisions vs a 3-day re-push):
+> 每次都提示总的 intake，不区分是否提示过
 
 ## 2026-12-02 (intake processor: digest and preprocess owner-related intake before triage)
 

@@ -1,8 +1,9 @@
-"""Intake processor, second wave: `--view decide`, `--due-push`, `intake push`, `intake prep-apply`.
+"""Intake processor, second wave: `--view decide`, `intake push` (HITL items), `hitl answer` on intake items,
+`intake prep-apply`.
 
 The CLI is driven through subprocess in a fake HOME with a temporary repo, data store and state
-root. Sending is tested in-process with `delivery.intake_push` and a fake sender, so nothing real
-is ever sent.
+root; the HITL `local` outlet is the default. Delivery through a real outlet is tested in-process
+with a stub outlet adapter under a temporary loome root, so nothing real is ever sent.
 """
 
 from __future__ import annotations
@@ -30,15 +31,30 @@ import config as cfg_mod  # noqa: E402
 import data as data_mod  # noqa: E402
 import delivery as delivery_mod  # noqa: E402
 import intake as intake_mod  # noqa: E402
-from core.handoff import drafts as handoff_drafts  # noqa: E402
+from core.handoff import hitl  # noqa: E402
 
 RULES = {"schema_version": 1, "owner": "alice", "default_priority": "P2", "rules": []}
-T0 = dt.datetime(2026, 12, 7, 9, 30, tzinfo=dt.timezone.utc)  # a Monday
+T0 = dt.datetime(2026, 12, 7, 9, 30, tzinfo=dt.timezone.utc)
+
+STUB_OUTLET = '''
+import json, os
+def _log(kind, payload):
+    with open(os.environ["STUB_LOG"], "a") as fh:
+        fh.write(json.dumps({"kind": kind, **payload}) + "\\n")
+def send(item, ctx):
+    _log("send", {"id": item["id"], "title": item["title"], "body": item["body"], "choices": item["choices"]})
+    return {"ok": True}
+def target(item, ctx):
+    return {"adapter": "im", "target_kind": "dm", "target": "u-alice"}
+'''
 
 
 def write_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+SUGGEST = {"decision": "accept", "priority": "P2", "reason": "small and clear"}
 
 
 class PushBase(unittest.TestCase):
@@ -52,28 +68,27 @@ class PushBase(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("LOOME_", "GIT_"))
                     and k not in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")}
+        self.log = self.tmp / "stub.log"
         self.env.update(HOME=str(self.home), GIT_CONFIG_NOSYSTEM="1", LOOME_DATA_DB=str(self.tmp / "data.db"),
-                        LOOME_DATA_CLI=DATA_CLI, LOOME_STATE_ROOT=str(self.state), LOOME_INTAKE_SYNC="0")
+                        LOOME_DATA_CLI=DATA_CLI, LOOME_STATE_ROOT=str(self.state), LOOME_INTAKE_SYNC="0",
+                        STUB_LOG=str(self.log))
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=self.repo, env=self.env, check=True)
         write_json(self.repo / "project" / "delivery" / "intake-rules.json", RULES)
         self.config_path = self.repo / ".loome" / "config" / "project.json"
-        self.identities()
+        write_json(self.state / "identities.json",
+                   {"alice": {"display_name": "Alice", "channels": {"im": {"actor_id": "u-alice"}}}})
         self.configure()
 
-    def identities(self, with_channel=True):
-        channels = {"im": {"actor_id": "u-alice", "conversation_id": "dm-alice"}} if with_channel else {}
-        write_json(self.state / "identities.json", {"alice": {"display_name": "Alice", "channels": channels}})
-
-    def configure(self, processor=None, hitl=None, allowed_users=("u-alice",)):
+    def configure(self, processor=None):
         delivery = {
             "project": "demo",
             "entrypoints": {"requirements": {"skill": "requirements-management", "provider": "local"},
                             "development": {"skill": "development-workflow", "method": "plain"}},
             "roles": {"owner": "alice"},
-            "hitl": {"default_adapter": "im", **(hitl or {})},
-            "handoff": {"allowed_targets": {"adapters": ["im"], "users": list(allowed_users)}},
+            "hitl": {"default_adapter": "im"},
+            "handoff": {"allowed_targets": {"adapters": ["im"], "users": ["u-alice"]}},
         }
         if processor is not None:
             delivery["intake_processor"] = processor
@@ -117,10 +132,27 @@ class PushBase(unittest.TestCase):
         self.record(item["alias"], digest, **kw)
         return item
 
-    def decide_rows(self, *extra):
-        return self.ok("intake", "list", "--view", "decide", *extra)
+    def decide_rows(self):
+        return self.ok("intake", "list", "--view", "decide")
 
-    # -- in-process helpers (a fake sender, an injected clock)
+    def push(self, *extra):
+        return self.ok("intake", "push", "--by", "agent:intake-processor", *extra)
+
+    def hitl_open(self):
+        return [hitl.get(self.state, i["id"]) for i in hitl.list_items(self.state, status="open")]
+
+    def hitl_all(self):
+        return hitl.list_items(self.state, status=None)
+
+    # -- in-process helpers (a stub outlet, an injected clock)
+    def stub_root(self):
+        root = self.tmp / "loome"
+        d = root / "adapters" / "stubchat" / "handoff"
+        d.mkdir(parents=True)
+        (d / "outlet.py").write_text(STUB_OUTLET, encoding="utf-8")
+        write_json(self.state / "config" / "autopilot.json", {"outlets": ["stubchat"]})
+        return root
+
     def inproc(self):
         patcher = mock.patch.dict(os.environ, self.env, clear=False)
         patcher.start()
@@ -129,15 +161,10 @@ class PushBase(unittest.TestCase):
         rules = intake_mod.load_rules(conf.rules_path)
         return conf, intake_mod.Intake(data_mod.Data(None), conf.project, rules)
 
-    def push(self, q, conf, sender=None, now_dt=T0, dry_run=False, limit=4):
-        args = SimpleNamespace(by="agent:intake-processor", dry_run=dry_run, limit=limit)
-        return delivery_mod.intake_push(conf, q, self.state, args, sender=sender, now_dt=now_dt)
-
-    def pushed_of(self, ref):
-        return (self.ok("intake", "show", ref).get("prep") or {}).get("pushed")
-
-
-SUGGEST = {"decision": "accept", "priority": "P2", "reason": "small and clear"}
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(x) for x in self.log.read_text().splitlines() if x]
 
 
 class DecideViewTests(PushBase):
@@ -160,15 +187,12 @@ class DecideViewTests(PushBase):
         self.assertEqual(sorted(r["title"] for r in rows), ["fresh item"])
         row = rows[0]
         self.assertEqual(row["prep"], {"summary": "a short summary", "digest": SUGGEST, "pushed": None})
-        self.assertEqual(row["prep_state"], "fresh")
-        self.assertEqual(fresh["alias"], row["alias"])
-        self.assertEqual(self.ok("intake", "list", "--view", "decide", "--due-push")[0]["alias"], fresh["alias"])
+        self.assertEqual((row["prep_state"], row["alias"]), ("fresh", fresh["alias"]))
         # ... until its content changes and it is processed again.
         self.ok("intake", "edit", needs["alias"], "--note", "the answer came", "--by", "alice")
         self.assertEqual(sorted(r["title"] for r in self.decide_rows()), ["fresh item"])
         self.record(needs["alias"], SUGGEST)
         self.assertEqual(sorted(r["title"] for r in self.decide_rows()), ["fresh item", "needs info item"])
-        self.assertEqual(sorted(r["title"] for r in self.decide_rows("--due-push")), ["fresh item", "needs info item"])
 
     def test_view_without_digest_and_without_owner(self):
         self.processed("d1", "no digest")
@@ -179,211 +203,258 @@ class DecideViewTests(PushBase):
         self.assertEqual((rc, env["data"]), (0, []))
         self.assertTrue(any("owner" in w for w in env["warnings"]), env)
 
-    def test_due_push_needs_the_decide_view_and_valid_config(self):
-        self.fails("intake", "list", "--due-push", code=2, error="usage")
-        self.configure(processor={"push": {"times": ["9:30"]}})
-        self.fails("intake", "list", "--view", "decide", "--due-push", code=2, error="usage")
-        self.decide_rows()  # without --due-push the config is not read
-
-
-class DuePushTests(PushBase):
-    def test_due_push_rules_with_injected_clock(self):
-        conf, q = self.inproc()
-        a = self.processed("p1", "first", SUGGEST)
-        b = self.processed("p2", "second", SUGGEST)
-        due = lambda when: sorted(r["title"] for r in q.list(  # noqa: E731
-            None, None, view="decide", due_push=True, push_cfg=intake_mod.processor_config(None)["push"],
-            now_dt=when))
-        self.assertEqual(due(T0), ["first", "second"])
-        q.mark_pushed([a["id"]], by="t", channel="im", now_dt=T0)
-        self.assertEqual(due(T0 + dt.timedelta(days=2)), ["second"])
-        self.assertEqual(due(T0 + dt.timedelta(days=3)), ["second"])  # exactly renotify_days: not yet
-        self.assertEqual(due(T0 + dt.timedelta(days=3, seconds=1)), ["first", "second"])
-        # The pushed row shows when, and a changed basis or suggestion makes it due again.
-        rows = q.list(None, None, view="decide")
-        self.assertEqual({r["title"]: r["prep"]["pushed"] for r in rows},
-                         {"first": {"at": "2026-12-07T09:30:00Z", "status": "sent", "current": True},
-                          "second": None})
-
-        def tweak(key, value):
-            def fn(item):
-                item["prep"]["pushed"][key] = value
-                return {}
-            q.mutate(a["id"], fn)
-        tweak("basis", "other")
-        self.assertEqual(due(T0), ["first", "second"])
-        tweak("basis", q.load(a["id"])[0]["prep"]["basis"])
-        self.assertEqual(due(T0), ["second"])
-        tweak("suggestion", {"decision": "decline", "priority": None})
-        self.assertEqual(due(T0), ["first", "second"])
-        self.assertIsNotNone(b)
+    def test_pushed_row_is_current_only_while_its_hitl_item_is_open_with_the_same_basis(self):
+        item = self.processed("c1", "pushed", SUGGEST)
+        out = self.push()
+        pushed = self.decide_rows()[0]["prep"]["pushed"]
+        self.assertEqual(set(pushed), {"at", "hitl_id", "current"})
+        self.assertEqual((pushed["hitl_id"], pushed["current"]), (out["opened"][0], True))
+        hitl.close_item(self.state, pushed["hitl_id"], reason="dropped", by="me")
+        self.assertEqual(self.decide_rows()[0]["prep"]["pushed"]["current"], False)
+        # Processing again replaces the prep, so there is no push on record until the next one.
+        self.ok("intake", "edit", item["alias"], "--note", "new facts", "--by", "alice")
+        self.record(item["alias"], SUGGEST)
+        self.assertIsNone(self.decide_rows()[0]["prep"]["pushed"])
 
     def test_config_defaults_and_validation(self):
         cfg = intake_mod.processor_config(None)
-        self.assertEqual(cfg["push"], {"times": ["09:30", "13:30"], "weekdays_only": True, "renotify_days": 3,
-                                       "auto_send_to_owner": False})
-        self.assertEqual(list(cfg), ["push"])
-        merged = intake_mod.processor_config({"push": {"renotify_days": 1}})
-        self.assertEqual((merged["push"]["renotify_days"], merged["push"]["times"][0]), (1, "09:30"))
+        self.assertEqual(cfg, {"push": {"times": ["09:30", "13:30"], "weekdays_only": True}})
+        merged = intake_mod.processor_config({"push": {"weekdays_only": False}})
+        self.assertEqual((merged["push"]["weekdays_only"], merged["push"]["times"][0]), (False, "09:30"))
         for bad in ("x", {"other": 1}, {"push": []}, {"push": {"times": []}}, {"push": {"times": ["25:00"]}},
-                    {"push": {"weekdays_only": "yes"}}, {"push": {"auto_send_to_owner": 1}},
-                    {"push": {"renotify_days": -1}}, {"push": {"renotify_days": True}},
-                    {"push": {"unknown": 1}}, {"reply_channels": ["session"]}):
+                    {"push": {"weekdays_only": "yes"}}, {"push": {"renotify_days": 3}},
+                    {"push": {"auto_send_to_owner": True}}, {"reply_channels": ["session"]}):
             with self.assertRaises(intake_mod.IntakeError, msg=bad) as ctx:
                 intake_mod.processor_config(bad)
             self.assertEqual(ctx.exception.code, "usage")
 
 
 class PushTests(PushBase):
-    def test_dry_run_builds_a_structural_message_and_writes_nothing(self):
-        for i in range(3):
-            self.processed(f"m{i}", f"title {i}", {**SUGGEST, "reason": f"reason {i}"},
-                           summary="SECRET-REQUESTER-WORDS")
-        out = self.ok("intake", "push", "--by", "agent:intake-processor", "--dry-run", "--limit", "2")
-        self.assertTrue(out["dry_run"])
-        self.assertEqual((out["pushed"], len(out["items"]), out["remaining"], out["plan"]), (0, 2, 1, "draft"))
-        lines = out["message"].split("\n")
-        self.assertEqual(lines[0], "intake 待决定 2 条（回复'按建议'或逐条回复编号+决定）")
-        self.assertRegex(lines[1], r"^IN-\S+ title 0 — 建议 接受 P2：reason 0$")
-        self.assertEqual(lines[-1], "另有 1 条待决定")
-        for word in ("SECRET-REQUESTER-WORDS", "alice", "short summary"):
-            self.assertNotIn(word, out["message"])
-        self.assertEqual(out["route"]["primary_surface"], "owner_dm")
-        self.assertFalse((self.state / "handoff").exists())
-        self.assertTrue(all(r["prep"]["pushed"] is None for r in self.decide_rows()))
-
-    def test_nothing_due_pushes_nothing(self):
-        self.add("n1", "not processed")
-        out = self.ok("intake", "push", "--by", "agent:intake-processor")
-        self.assertEqual((out["pushed"], out["items"], out["draft_id"], out["sent"]), (0, [], None, False))
-        self.assertFalse((self.state / "handoff").exists())
-
-    def test_without_auto_send_the_draft_stays_pending_and_items_are_not_due_again(self):
-        item = self.processed("a1", "wait for me", SUGGEST)
-        out = self.ok("intake", "push", "--by", "agent:intake-processor")
-        self.assertEqual((out["pushed"], out["sent"], out["reason"]), (1, False, "pending_owner_confirmation"))
-        drafts = self.ok("handoff", "list", "--status", "pending")
-        self.assertEqual([d["id"] for d in drafts], [out["draft_id"]])
-        self.assertEqual((drafts[0]["adapter"], drafts[0]["target_kind"], drafts[0]["target"], drafts[0]["hitl_type"]),
-                         ("im", "dm", "u-alice", "triage_decision"))
-        pushed = self.pushed_of(item["alias"])
-        self.assertEqual((pushed["status"], pushed["draft_id"], pushed["channel"]), ("pending", out["draft_id"], "im"))
-        self.assertEqual(self.decide_rows()[0]["prep"]["pushed"]["current"], False)
-        again = self.ok("intake", "push", "--by", "agent:intake-processor")
-        self.assertEqual((again["pushed"], again["reason"], again["draft_id"]), (0, "nothing_due", None))
-        self.assertEqual(len(self.ok("handoff", "list", "--status", "pending")), 1)
-        self.assertEqual(self.decide_rows("--due-push"), [])
-
-    def test_pending_pushes_settle_when_the_draft_is_sent_or_rejected(self):
-        conf, q = self.inproc()
-        sent_item = self.processed("g1", "to be sent", SUGGEST)
-        out = self.push(q, conf)
-        self.assertEqual((out["pushed"], out["reason"]), (1, "pending_owner_confirmation"))
-        # The owner sends the draft elsewhere (any path that ends in the draft being sent).
-        draft = handoff_drafts.get_draft(self.state, out["draft_id"])
-        handoff_drafts.send_draft(self.state, draft["id"], confirm=True, sha256=draft["payload_sha256"],
-                                  sender=lambda d, dry_run=False: {"ok": True}, handoff_cfg=conf.delivery["handoff"])
-        later = T0 + dt.timedelta(minutes=5)
-        self.assertEqual(self.push(q, conf, now_dt=later)["reconciled"], 1)
-        pushed = self.pushed_of(sent_item["alias"])
-        self.assertEqual(pushed["status"], "sent")
-        self.assertTrue(self.decide_rows()[0]["prep"]["pushed"]["current"])
-        # A rejected draft makes its items due again.
-        rejected_item = self.processed("g2", "to be rejected", SUGGEST)
-        out = self.push(q, conf, now_dt=later)
-        handoff_drafts.reject_draft(self.state, out["draft_id"], reason="not now")
-        res = self.push(q, conf, now_dt=later, dry_run=True)
-        self.assertEqual(res["reason"], "nothing_due")  # a dry run settles nothing, so the item still waits
-        res = self.push(q, conf, now_dt=later)
-        self.assertEqual(res["reconciled"], 1)
-        self.assertIsNone(self.pushed_of(rejected_item["alias"]))
-        self.assertEqual([r["alias"] for r in self.decide_rows("--due-push")], [rejected_item["alias"]])
-
-    def test_an_already_delivered_draft_marks_the_items_sent(self):
-        self.configure(processor={"push": {"auto_send_to_owner": True}})
-        conf, q = self.inproc()
-        item = self.processed("ad1", "delivered before", SUGGEST)
-        first = self.push(q, conf, sender=lambda d, dry_run=False: {"ok": True})
-        self.assertTrue(first["sent"])
-        # Simulate a lost write after the send: the item is due again with the same content.
-        def clear(cur):
-            del cur["prep"]["pushed"]
-            return {}
-        q.mutate(item["id"], clear)
-        out = self.push(q, conf, sender=lambda d, dry_run=False: self.fail("already delivered"))
-        self.assertEqual((out["reason"], out["pushed"], out["sent"]), ("already_sent", 1, False))
-        self.assertEqual(self.pushed_of(item["alias"])["status"], "sent")
-
-    def test_auto_send_needs_the_route_owner_to_be_the_rules_owner(self):
-        self.configure(processor={"push": {"auto_send_to_owner": True}})
-        write_json(self.repo / "project" / "delivery" / "intake-rules.json", {**RULES, "owner": "bob"})
-        conf, q = self.inproc()
-        item = self.processed("om1", "other owner", SUGGEST, "--requester", "bob")
-        out = self.push(q, conf, sender=lambda d, dry_run=False: self.fail("must not send"))
-        self.assertEqual((out["sent"], out["reason"], out["plan"]), (False, "owner_mismatch", "draft"))
-        self.assertEqual(self.pushed_of(item["alias"])["status"], "pending")
-
-    def test_auto_send_to_owner_sends_with_the_drafts_sha_and_records_pushed(self):
-        self.configure(processor={"push": {"auto_send_to_owner": True}})
-        conf, q = self.inproc()
-        items = [self.processed(f"s{i}", f"send {i}", SUGGEST) for i in range(2)]
-        calls = []
-
-        def sender(draft, dry_run=False):
-            calls.append((draft["target"], draft["body"], dry_run))
-            return {"ok": True, "external_ref": "ext-1"}
-
-        out = self.push(q, conf, sender=sender)
-        self.assertEqual((out["sent"], out["pushed"], out["plan"]), (True, 2, "send"))
-        self.assertEqual(calls, [("u-alice", out["message"], False)])
-        pushed = self.pushed_of(items[0]["alias"])
-        self.assertEqual((pushed["at"], pushed["channel"], pushed["draft_id"]),
-                         ("2026-12-07T09:30:00Z", "im", out["draft_id"]))
-        self.assertEqual(pushed["basis"], q.load(items[0]["id"])[0]["prep"]["basis"])
-        history = q.load(items[0]["id"])[0]["history"]
+    def test_open_keep_and_supersede(self):
+        a = self.processed("o1", "first item", SUGGEST, summary="why it matters")
+        b = self.processed("o2", "second item", {"decision": "defer", "priority": None, "reason": "later"})
+        first = self.push()
+        self.assertEqual((first["pending"], first["pushed"], len(first["opened"]), first["kept"], first["superseded"]),
+                         (2, 2, 2, [], []))
+        self.assertIsNotNone(first["overview"])
+        open_items = self.hitl_open()
+        self.assertEqual(len(open_items), 2)  # the overview is closed again
+        by_ref = {h["origin"]["ref"]: h for h in open_items}
+        ha = by_ref[a["id"]]
+        self.assertEqual((ha["hitl_type"], ha["choices"], ha["recommended"]),
+                         ("triage_decision", ["accept", "decline", "defer", "needs_info"], "accept"))
+        self.assertEqual(ha["origin"], {"kind": "record", "record_kind": "intake", "ref": a["id"],
+                                        "basis": self.ok("intake", "show", a["alias"])["prep"]["basis"]})
+        self.assertRegex(ha["title"], r"^IN-\S+ first item$")
+        for text in ("建议 接受 P2", "理由：small and clear", "摘要：why it matters"):
+            self.assertIn(text, ha["body"])
+        self.assertEqual(by_ref[b["id"]]["recommended"], "defer")
+        overview = hitl.get(self.state, first["overview"])
+        self.assertEqual((overview["status"], overview["close_reason"], overview["choices"]), ("closed", "notice", []))
+        self.assertEqual(overview["title"], "待决定 intake：2 条")
+        # Both pending items are in the overview, and each carries the push record.
+        self.assertEqual(len(overview["body"].split("\n")), 2)
+        self.assertRegex(overview["body"], r"IN-\S+ first item — 建议 接受 P2")
+        pushed = {r["title"]: r["prep"]["pushed"] for r in self.decide_rows()}
+        self.assertEqual(pushed["first item"]["hitl_id"], ha["id"])
+        self.assertTrue(all(p["current"] for p in pushed.values()))
+        history = self.ok("intake", "show", a["alias"])["history"]
         self.assertEqual(history[-1]["event"], "prep_pushed")
-        self.assertEqual(handoff_drafts.get_draft(self.state, out["draft_id"])["status"], "sent")
-        # Nothing is due afterwards, so a second run sends nothing.
-        self.assertEqual(self.push(q, conf, sender=sender)["pushed"], 0)
-        self.assertEqual(len(calls), 1)
+        # The same basis keeps its HITL item; the overview still lists everything.
+        second = self.push()
+        self.assertEqual((second["opened"], sorted(second["kept"]), second["superseded"]),
+                         ([], sorted(h["id"] for h in open_items), []))
+        self.assertNotEqual(second["overview"], first["overview"])
+        again = hitl.get(self.state, second["overview"])
+        self.assertEqual(again["body"], overview["body"])
+        self.assertEqual(len(self.hitl_open()), 2)
+        # New facts and a new prep: the old item is superseded and a new one opened.
+        self.ok("intake", "edit", a["alias"], "--note", "the facts changed", "--by", "alice")
+        self.record(a["alias"], {**SUGGEST, "priority": "P1"})
+        third = self.push()
+        self.assertEqual((len(third["opened"]), third["superseded"], len(third["kept"])), (1, [ha["id"]], 1))
+        old = hitl.get(self.state, ha["id"])
+        self.assertEqual((old["status"], old["close_reason"]), ("closed", "superseded"))
+        self.assertEqual(len(self.hitl_open()), 2)
 
-    def test_a_refused_send_records_nothing(self):
-        self.configure(processor={"push": {"auto_send_to_owner": True}}, allowed_users=("someone-else",))
+    def test_duplicate_is_offered_only_with_a_kept_item(self):
+        keep = self.add("k0", "kept")
+        item = self.processed("k1", "dup", {"decision": "duplicate", "reason": "same", "duplicate_of": keep["alias"]})
+        self.push()
+        choices = {h["origin"]["ref"]: h["choices"] for h in self.hitl_open()}
+        self.assertEqual(choices[item["id"]], ["accept", "decline", "defer", "duplicate", "needs_info"])
+
+    def test_an_unchanged_push_records_nothing_new_and_overviews_are_closed(self):
+        item = self.processed("u1", "steady", SUGGEST)
+        stale_overview = hitl.open_item(self.state, hitl_type="triage_decision", title="old overview", body="x",
+                                        origin={"kind": "notice", "record_kind": "intake"})
+        first = self.push()
+        self.assertEqual(first["pushed"], 1)
+        second = self.push()
+        self.assertEqual((second["pushed"], len(second["kept"])), (0, 1))
+        events = [e for e in self.ok("intake", "show", item["alias"])["history"] if e.get("event") == "prep_pushed"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(hitl.get(self.state, stale_overview["id"])["status"], "closed")
+        overviews = [h for h in self.hitl_all() if (h.get("origin") or {}).get("kind") == "notice"]
+        self.assertEqual(len(overviews), 3)
+        self.assertTrue(all(h["status"] == "closed" and h["origin"]["record_kind"] == "intake" for h in overviews))
+
+    def test_dry_run_writes_nothing(self):
+        a = self.processed("r1", "kept later", SUGGEST)
+        self.processed("r2", "plain", SUGGEST)
+        self.push()
+        self.ok("intake", "edit", a["alias"], "--note", "new facts", "--by", "alice")
+        self.record(a["alias"], SUGGEST)
+        self.processed("r3", "brand new", SUGGEST)
+        before = (self.state / "hitl" / "items.jsonl").read_text()
+        out = self.push("--dry-run")
+        self.assertEqual({i["title"]: i["action"] for i in out["items"]},
+                         {"kept later": "supersede", "plain": "keep", "brand new": "open"})
+        self.assertEqual((out["pending"], out["opened"], out["overview"], out["flushed"], out["dry_run"]),
+                         (3, [], None, [], True))
+        self.assertEqual((self.state / "hitl" / "items.jsonl").read_text(), before)
+
+    def test_nothing_pending_does_nothing(self):
+        self.add("n1", "not processed")
+        out = self.push()
+        self.assertEqual((out["pushed"], out["pending"], out["reason"], out["overview"], out["flushed"]),
+                         (0, 0, "nothing_due", None, []))
+        self.assertFalse((self.state / "hitl").exists())
+
+    def test_items_no_longer_pending_are_closed(self):
+        item = self.processed("z1", "decided elsewhere", SUGGEST)
+        self.push()
+        self.ok("intake", "decide", item["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        out = self.push()
+        self.assertEqual((out["pending"], out["reason"], len(out["closed"])), (0, "nothing_due", 1))
+        self.assertEqual(self.hitl_open(), [])
+
+    def test_everything_goes_out_in_one_flush_through_the_configured_outlet(self):
+        root = self.stub_root()
         conf, q = self.inproc()
-        item = self.processed("r1", "blocked", SUGGEST)
-        calls = []
-        out = self.push(q, conf, sender=lambda d, dry_run=False: calls.append(d) or {"ok": True})
-        self.assertEqual((out["sent"], out["pushed"], out["reason"]), (False, 0, "send_refused:target_not_allowed"))
-        self.assertEqual(calls, [])
-        self.assertIsNone(self.pushed_of(item["alias"]))
+        a = self.processed("s1", "send one", SUGGEST, summary="reach me at bob@example.com")
+        self.processed("s2", "send two", SUGGEST)
+        args = SimpleNamespace(by="agent:intake-processor", dry_run=False)
+        out = delivery_mod.intake_push(conf, q, self.state, args, now_dt=T0, loome_root=root)
+        sent = {c["title"]: c for c in self.calls() if c["kind"] == "send"}
+        self.assertEqual(len(sent), 3)  # two items and the overview, together
+        self.assertEqual(sorted(f["id"] for f in out["flushed"]), sorted(c["id"] for c in sent.values()))
+        self.assertIn("待决定 intake：2 条", sent)
+        self.assertNotIn("bob@example.com", sent[next(t for t in sent if "send one" in t)]["body"])
+        self.assertIn("<email>", sent[next(t for t in sent if "send one" in t)]["body"])
+        # A second run re-sends only the overview: each item goes once per outlet (G4).
+        delivery_mod.intake_push(conf, q, self.state, args, now_dt=T0, loome_root=root)
+        titles = [c["title"] for c in self.calls() if c["kind"] == "send"]
+        self.assertEqual(titles.count("待决定 intake：2 条"), 2)
+        self.assertEqual(len(titles), 4)
+        self.assertIsNotNone(a)
 
-    def test_local_queue_fallback_records_pushed_without_a_draft(self):
-        self.identities(with_channel=False)
-        item = self.processed("q1", "queue me", SUGGEST)
-        out = self.ok("intake", "push", "--by", "agent:intake-processor")
-        self.assertEqual((out["pushed"], out["sent"], out["reason"], out["draft_id"]), (1, False, "local_queue", None))
-        pushed = self.pushed_of(item["alias"])
-        self.assertEqual((pushed["channel"], pushed["draft_id"], pushed["status"]), ("local_queue", None, "local_queue"))
-        row = self.decide_rows()[0]
-        self.assertEqual(row["prep"]["pushed"]["status"], "local_queue")
-        self.assertTrue(row["prep"]["pushed"]["current"])
-        self.assertFalse((self.state / "handoff").exists())
-
-    def test_quiet_hours_defer_without_drafting_or_recording(self):
-        self.configure(processor={"push": {"auto_send_to_owner": True}},
-                       hitl={"quiet_hours": {"start": "21:00", "end": "09:00", "tz_offset_minutes": 0}})
-        conf, q = self.inproc()
-        item = self.processed("w1", "late", SUGGEST)
-        night = dt.datetime(2026, 12, 7, 22, 0, tzinfo=dt.timezone.utc)
-        out = self.push(q, conf, sender=lambda d, dry_run=False: self.fail("must not send"), now_dt=night)
-        self.assertEqual((out["pushed"], out["sent"], out["draft_id"], out["reason"]), (0, False, None, "quiet_hours"))
-        self.assertIsNone(self.pushed_of(item["alias"]))
-
-    def test_bad_limit_and_bad_config_are_usage_errors(self):
+    def test_bad_config_is_a_usage_error(self):
         self.processed("b1", "item", SUGGEST)
-        self.fails("intake", "push", "--by", "x", "--limit", "0", code=2, error="usage")
-        self.configure(processor={"push": {"renotify_days": "3"}})
+        self.configure(processor={"push": {"auto_send_to_owner": True}})
         self.fails("intake", "push", "--by", "x", "--dry-run", code=2, error="usage")
+
+
+class HitlAnswerTests(PushBase):
+    def pushed_hitl(self, item):
+        self.push()
+        return next(h for h in self.hitl_open() if h["origin"]["ref"] == item["id"])
+
+    def answer(self, h, choice, *extra):
+        return self.ok("hitl", "answer", h["id"], choice, "--by", "alice", *extra)
+
+    def test_accept_uses_the_digest_priority_and_closes_the_hitl_item(self):
+        item = self.processed("a1", "accept me", SUGGEST)
+        h = self.pushed_hitl(item)
+        out = self.answer(h, "accept")
+        self.assertEqual((out["item"]["status"], out["item"]["answer"]), ("closed", "accept"))
+        self.assertEqual(out["dispatch"]["kind"], "record")
+        self.assertEqual((out["intake"]["status"], out["intake"]["applied"]), ("accepted", ["decision accept P2"]))
+        shown = self.ok("intake", "show", item["alias"])
+        self.assertEqual((shown["status"], shown["priority"]), ("accepted", "P2"))
+        self.assertEqual(self.decide_rows(), [])
+        # The same answer again applies nothing twice.
+        again = self.answer(h, "accept")
+        self.assertIsNone(again["intake"])
+
+    def test_priority_override_decline_reason_and_text_fallback(self):
+        item = self.processed("a2", "override", SUGGEST)
+        out = self.answer(self.pushed_hitl(item), "accept", "--priority", "P0")
+        self.assertEqual(out["intake"]["applied"], ["decision accept P0"])
+        other = self.processed("a3", "decline me", SUGGEST)
+        out = self.answer(self.pushed_hitl(other), "decline", "--reason", "not now")
+        self.assertEqual(out["intake"]["status"], "declined")
+        self.assertEqual(self.ok("intake", "show", other["alias"])["history"][-2]["reason"], "not now")
+        third = self.processed("a4", "by text", SUGGEST)
+        out = self.answer(self.pushed_hitl(third), "defer", "--text", "after the release")
+        self.assertEqual(out["intake"]["status"], "deferred")
+        self.assertEqual(self.ok("intake", "show", third["alias"])["history"][-2]["reason"], "after the release")
+
+    def test_the_suggestion_reason_goes_only_with_the_suggested_decision(self):
+        item = self.processed("a5", "no reason for a decline", SUGGEST)
+        h = self.pushed_hitl(item)
+        err = self.fails("hitl", "answer", h["id"], "decline", "--by", "alice", code=2, error="usage")
+        self.assertIn("reason", err["message"])
+        self.assertEqual(hitl.get(self.state, h["id"])["status"], "open")
+
+    def test_a_changed_prep_is_stale_and_the_hitl_item_stays_open(self):
+        item = self.processed("t1", "will change", SUGGEST)
+        h = self.pushed_hitl(item)
+        self.ok("intake", "edit", item["alias"], "--note", "new facts", "--by", "alice")
+        self.record(item["alias"], {**SUGGEST, "priority": "P3"})  # processed again: a new basis
+        err = self.fails("hitl", "answer", h["id"], "accept", "--by", "alice", code=3, error="stale")
+        self.assertEqual(err["prep_state"], "changed")
+        self.assertEqual(hitl.get(self.state, h["id"])["status"], "open")
+        self.assertEqual(self.ok("intake", "show", item["alias"])["status"], "new")
+
+    def test_a_failed_validation_leaves_the_hitl_item_open(self):
+        item = self.processed("f1", "no priority", {"decision": "accept", "priority": None, "reason": "r"})
+        h = self.pushed_hitl(item)
+        self.fails("hitl", "answer", h["id"], "accept", "--by", "alice", code=2, error="usage")
+        self.assertEqual(hitl.get(self.state, h["id"])["status"], "open")
+        self.assertEqual(self.ok("intake", "show", item["alias"])["status"], "new")
+        out = self.answer(h, "accept", "--priority", "P2")  # the owner supplies it and it goes through
+        self.assertEqual(out["intake"]["status"], "accepted")
+        bug = self.processed("f2", "a bug", SUGGEST, "--kind", "bug", ptype="bug")
+        hb = self.pushed_hitl(bug)
+        self.fails("hitl", "answer", hb["id"], "accept", "--by", "alice", code=1, error="gate")
+        self.assertEqual(hitl.get(self.state, hb["id"])["status"], "open")
+
+    def test_the_decision_fires_the_same_callbacks_as_prep_apply(self):
+        item = self.processed("c1", "with a callback", SUGGEST)
+        self.ok("intake", "callback-add", item["alias"], "--by", "alice",
+                "--callback", json.dumps({"kind": "unblock", "on": "intake.accepted"}))
+        out = self.answer(self.pushed_hitl(item), "accept")
+        self.assertEqual([c["event"] for c in out["intake"]["callbacks"]], ["intake.accepted"])
+
+    def test_the_effective_priority_and_reason_are_recorded_with_the_answer(self):
+        item = self.processed("m1", "recorded", SUGGEST)
+        h = self.pushed_hitl(item)
+        out = self.answer(h, "accept", "--priority", "P0")
+        self.assertEqual(out["dispatch"]["meta"], {"priority": "P0", "reason": SUGGEST["reason"]})
+        self.assertEqual(hitl.get(self.state, h["id"])["answer_meta"], out["dispatch"]["meta"])
+        self.answer(h, "accept", "--priority", "P0")  # the same again is fine
+        err = self.fails("hitl", "answer", h["id"], "accept", "--by", "alice", "--priority", "P1",
+                         code=2, error="usage")
+        self.assertIn("already answered", err["message"])
+
+    def test_a_re_answer_applies_a_decision_lost_after_the_item_was_closed(self):
+        item = self.processed("r1", "crash window", SUGGEST)
+        h = self.pushed_hitl(item)
+        # The item was closed (with the recorded effective values) but the decision never landed.
+        hitl.answer(self.state, h["id"], "accept", by="alice", meta={"priority": "P0", "reason": "r"})
+        self.assertEqual(self.ok("intake", "show", item["alias"])["status"], "new")
+        out = self.answer(h, "accept")
+        self.assertEqual(out["intake"]["applied"], ["decision accept P0"])
+        self.assertEqual(self.ok("intake", "show", item["alias"])["priority"], "P0")
+        self.assertIsNone(self.answer(h, "accept")["intake"])  # now it is applied: nothing twice
+
+    def test_non_intake_answers_are_unchanged(self):
+        it = hitl.open_item(self.state, hitl_type="permission_admin", title="Allow?", choices=["yes", "no"],
+                            origin={"kind": "run", "mode": "question", "run_id": "r1"})
+        out = self.ok("hitl", "answer", it["id"], "yes", "--by", "alice")
+        self.assertEqual((out["item"]["status"], out["dispatch"]["kind"]), ("closed", "run"))
+        self.assertNotIn("intake", out)
 
 
 class PrepApplyTests(PushBase):
@@ -476,6 +547,17 @@ class PrepApplyTests(PushBase):
         self.assertEqual((after["status"], after.get("kind"), after["history"], after.get("relates")),
                          (before["status"], before.get("kind"), before["history"], before.get("relates")))
 
+    def test_dry_run_returns_the_plan_and_writes_nothing(self):
+        other = self.add("dr0", "other")
+        item = self.processed("dr1", "plan only", {**SUGGEST, "relates": [other["alias"]]})
+        conf, q = self.inproc()
+        before = self.ok("intake", "show", item["alias"])
+        plan = q.prep_apply(SimpleNamespace(id=item["id"], by="alice", decision=None, priority=None, reason=None,
+                                            dry_run=True))
+        self.assertEqual((plan["dry_run"], plan["applied"]), (True, [f"link relates {other['alias']}",
+                                                                      "decision accept P2"]))
+        self.assertEqual(self.ok("intake", "show", item["alias"])["history"], before["history"])
+
     def test_nothing_is_written_when_any_check_fails(self):
         other = self.add("v0", "other")
         gone = self.add("v1", "kept but closed")
@@ -498,29 +580,6 @@ class PrepApplyTests(PushBase):
                    code=1, error="state")
         self.assertIsNone(self.ok("intake", "show", item["alias"]).get("relates"))
 
-    def test_require_pushed_refuses_unless_the_push_is_current(self):
-        item = self.processed("rp1", "needs a push", SUGGEST)
-        err = self.fails("intake", "prep-apply", item["alias"], "--by", "alice", "--require-pushed", code=3,
-                         error="stale")
-        self.assertEqual(err["prep_state"], "unpushed")
-        conf, q = self.inproc()
-        q.mark_pushed([item["id"]], by="t", channel="im", draft_id="d1", status="pending")
-        self.fails("intake", "prep-apply", item["alias"], "--by", "alice", "--require-pushed", code=3, error="stale")
-        def settle(cur):
-            cur["prep"]["pushed"]["status"] = "sent"
-            return {}
-        q.mutate(item["id"], settle)
-        out = self.ok("intake", "prep-apply", item["alias"], "--by", "alice", "--require-pushed")
-        self.assertEqual(out["status"], "accepted")
-        # A changed suggestion since the push is not current either.
-        other = self.processed("rp2", "changed since", SUGGEST)
-        q.mark_pushed([other["id"]], by="t", channel="im", status="sent")
-        def change(cur):
-            cur["prep"]["digest"]["priority"] = "P0"
-            return {}
-        q.mutate(other["id"], change)
-        self.fails("intake", "prep-apply", other["alias"], "--by", "alice", "--require-pushed", code=3, error="stale")
-
     def test_stale_or_missing_prep_is_refused_as_a_conflict(self):
         item = self.processed("t1", "will change", SUGGEST)
         self.ok("intake", "edit", item["alias"], "--note", "new facts", "--by", "alice")
@@ -539,6 +598,13 @@ class PrepApplyTests(PushBase):
         self.assertEqual((out["status"], out["applied"]),
                          ("accepted", [f"link relates {other['alias']}", "decision skipped: already accepted"]))
         self.assertEqual(self.ok("intake", "show", item["alias"])["priority"], "P1")
+
+    def inproc(self):
+        patcher = mock.patch.dict(os.environ, self.env, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        conf = cfg_mod.load(str(self.config_path))
+        return conf, intake_mod.Intake(data_mod.Data(None), conf.project, intake_mod.load_rules(conf.rules_path))
 
 
 if __name__ == "__main__":

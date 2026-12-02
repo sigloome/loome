@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import hashlib
 import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
@@ -113,8 +113,6 @@ def build_parser() -> argparse.ArgumentParser:
                    help="curated view: triage, ready, waiting, snoozed, telemetry, archived, prep "
                         "(owner-related items whose prep is missing or stale), decide "
                         "(owner-related new or needs_info items whose prep is fresh)")
-    s.add_argument("--due-push", action="store_true",
-                   help="with --view decide: only items that still need a push to the owner")
     s.add_argument("--source", action="append", help="only items from this source (repeatable)")
     s.add_argument("--assignee", action="append", help="only items assigned to this username (repeatable)")
     s.add_argument("--repo", action="append", help="only items touching this repo (repeatable)")
@@ -226,10 +224,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--data", required=True, help="prep JSON: @<file>, or - for stdin")
     s.add_argument("--by", required=True, help="who or what produced it")
 
-    s = _intake_sub("push", help="send the owner the items waiting for a decision (triage_decision route)")
+    s = _intake_sub("push", help="put every item waiting for a decision to the owner as a HITL item, with one overview")
     s.add_argument("--by", required=True, help="who or what runs the push")
-    s.add_argument("--dry-run", action="store_true", help="show the message, route and items; write and send nothing")
-    s.add_argument("--limit", type=int, default=intake.PUSH_LIMIT, help="items in one message (the rest are counted)")
+    s.add_argument("--dry-run", action="store_true", help="show what would be opened, kept or superseded; write nothing")
 
     s = _intake_sub("prep-apply", help="carry out an item's prep suggestion, with optional overrides")
     s.add_argument("id")
@@ -237,8 +234,6 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--decision", choices=list(intake.DECISIONS), help="overrides the suggested decision")
     s.add_argument("--priority", choices=intake.PRIORITIES, help="overrides the suggested priority")
     s.add_argument("--reason", help="overrides the suggested reason")
-    s.add_argument("--require-pushed", action="store_true",
-                   help="refuse (stale) unless the owner was told about this prep and suggestion")
 
     _intake_sub("apply-rules", help="re-run rules over items still in new")
 
@@ -347,6 +342,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("item_id")
     s.add_argument("choice", help="one of the item's choices, or free text when it has none")
     s.add_argument("--text", help="extra text delivered with the answer")
+    s.add_argument("--priority", choices=intake.PRIORITIES, help="intake item: the priority of an accept")
+    s.add_argument("--reason", help="intake item: the reason (default: --text, else the suggestion's)")
+    s.add_argument("--rules", help="intake item: rules file (default: config paths.intake_rules)")
     s.add_argument("--by", required=True, help="who answers")
     s.add_argument("--confirm", action="store_true", help="G3 confirmation for a reply into a non-owner thread")
 
@@ -855,127 +853,173 @@ def test_command(conf, db, a):
     return out
 
 
-def reconcile_pushed(q, sr) -> int:
-    """Settle items whose earlier push was only a pending draft: sent since, or rejected or gone."""
+def open_intake_hitl(sr) -> dict[str, str]:
+    """Id -> origin basis of the open HITL items about an intake item (for `current` in the decide view)."""
     if sr is None:
-        return 0
-    drafts: dict[str, dict | None] = {}
-    settled = 0
-    for ref, draft_id in q.pending_pushed():
-        if draft_id not in drafts:
-            try:
-                drafts[draft_id] = handoff_drafts.get_draft(sr, draft_id)
-            except handoff_drafts.HandoffError:
-                drafts[draft_id] = None
-        draft = drafts[draft_id]
-        if draft is not None and draft.get("status") == "sent":
-            q.settle_pushed(ref, status="sent", at=draft.get("sent_at"))
-        elif draft is None or draft.get("status") == "rejected":
-            q.settle_pushed(ref, status=None)
-        else:
-            continue
-        settled += 1
-    return settled
+        return {}
+    try:
+        items = hitl_items.list_items(sr, status="open")
+    except hitl_items.HitlError:
+        return {}
+    return {h["id"]: (h.get("origin") or {}).get("basis") for h in items
+            if (h.get("origin") or {}).get("kind") == "record"
+            and (h.get("origin") or {}).get("record_kind") == "intake"}
 
 
-def intake_push(conf, q, sr, a, *, sender=None, now_dt=None, loome_root=None) -> dict:
-    """Tell the owner which processed items wait for a decision (`intake push`).
+def hitl_answer_intake(a, conf, db, sr, ctx) -> dict:
+    """`hitl answer` on an intake item: validate the application, close the HITL item, then apply it."""
+    item = hitl_items.get(sr, a.item_id)
+    origin = item.get("origin") or {}
+    if a.choice not in intake.DECISIONS:
+        raise intake.IntakeError(f"{a.choice!r} is not a decision; expected: {', '.join(intake.DECISIONS)}", "usage")
+    rules_path = Path(a.rules) if getattr(a, "rules", None) else conf.rules_path
+    rules = intake.load_rules(rules_path) if rules_path else None
+    q = intake.Intake(db, conf.project, rules)
+    was_open = item.get("status") == "open"
+    apply_args = SimpleNamespace(id=origin["ref"], by=a.by, decision=a.choice, priority=a.priority,
+                                 reason=a.reason or a.text, expect_basis=origin.get("basis"), dry_run=True)
+    if was_open:
+        # Refuses (nothing closed, nothing written) when the answer cannot be applied; the effective
+        # priority and reason are recorded with the answer so a retry applies exactly the same thing.
+        eff = q.prep_apply(apply_args)["effective"]
+        meta = {"priority": eff["priority"], "reason": eff["reason"]}
+    else:
+        meta = item.get("answer_meta")
+        if meta is not None and ((a.priority and a.priority != meta.get("priority"))
+                                 or (a.reason and a.reason != meta.get("reason"))):
+            raise intake.IntakeError(
+                f"{a.item_id} was already answered with a different priority or reason "
+                f"(priority {meta.get('priority')!r}, reason {meta.get('reason')!r})", "usage")
+    answered = hitl_items.answer(sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm,
+                                 meta=meta, **ctx)
+    if not was_open:
+        # An identical re-answer applies the recorded answer only when the intake item still waits for
+        # it (this closes the crash window between closing the HITL item and applying the decision).
+        cur, _ = q.load(origin["ref"])
+        if not (intake.prep_state(cur) == "fresh" and cur["prep"].get("basis") == origin.get("basis")
+                and not intake.decided_after_prep(cur)):
+            return {**answered, "intake": None, "warnings": []}
+    if meta is not None:
+        apply_args.priority, apply_args.reason = meta.get("priority"), meta.get("reason")
+    apply_args.dry_run = False
+    applied = q.prep_apply(apply_args)
+    warnings = []
+    try:
+        emit_intake_callbacks(conf, db, sr, q, applied)
+    except Exception as exc:  # noqa: BLE001 - a callback problem never undoes the decision
+        warnings.append(f"callbacks not emitted: {exc}")
+    try:
+        warnings.extend(intake_sync.after_write(a.db))
+    except Exception:  # noqa: BLE001 - a sync problem never undoes the decision
+        pass
+    return {**answered, "intake": applied, "warnings": warnings}
 
-    Takes the `--view decide --due-push` items, builds a structural message and sends it along the
-    `triage_decision` route through a handoff draft. A draft is sent at once only when
-    `push.auto_send_to_owner` is set and the route's only recipient is the owner (the standing
-    authorisation); otherwise it stays pending. `prep.pushed` records every outcome that reached the
-    owner or a draft (status sent, local_queue or pending); a pending push is settled on the next
-    run (`reconcile_pushed`) and its items are not due while the draft waits. `sender` and
-    `now_dt` are injectable for tests.
+
+def emit_intake_callbacks(conf, db, sr, q, res: dict) -> None:
+    """Fire the `intake.<status>` callback after a prep-apply that took a decision (adds `res["callbacks"]`)."""
+    if sr is None or not any(s.startswith("decision ") for s in res["applied"]):
+        return
+    ev_name = f"intake.{res['status']}"
+    if ev_name in callbacks_mod.EVENTS:
+        item, _ = q.load(res["id"])
+        cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, intake_item=item)
+        if cb_res.get("fired"):
+            res["callbacks"] = cb_res["fired"]
+
+
+def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
+    """Put every item waiting for the owner's decision into the HITL queue (`intake push`).
+
+    Each pending item (`--view decide`) has exactly one open HITL item (origin record/intake with the
+    prep basis): kept when the basis is unchanged, otherwise the old one is closed (superseded) and a
+    new one opened. Every run also opens one overview item that lists all pending items, flushes the
+    queue so everything goes out together, and closes the overview. Outlets, G1 to G4 and the owner
+    route are the HITL loop's (core/handoff/hitl.py); `now_dt` is injectable for tests.
     """
-    cfg = intake.processor_config(conf.delivery.get("intake_processor"))
-    if a.limit < 1:
-        raise intake.IntakeError("--limit must be at least 1", "usage")
+    intake.processor_config(conf.delivery.get("intake_processor"))  # a bad config is a usage error
     now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
-    out = {"pushed": 0, "items": [], "remaining": 0, "dry_run": bool(a.dry_run), "sent": False,
-           "draft_id": None, "reason": None}
-    if not a.dry_run:
-        out["reconciled"] = reconcile_pushed(q, sr)
-    due = q.list(None, None, view="decide", due_push=True, push_cfg=cfg["push"], now_dt=now_dt)
-    if not due:
+    out = {"pending": 0, "pushed": 0, "opened": [], "kept": [], "superseded": [], "closed": [], "overview": None,
+           "flushed": [], "dry_run": bool(a.dry_run), "reason": None}
+    rows = q.list(None, None, view="decide")
+    out["pending"] = len(rows)
+    if sr is None:
+        if rows:
+            raise hitl_items.HitlError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
         out["reason"] = "nothing_due"
         return out
-    shown = due[:a.limit]
-    out["remaining"] = len(due) - len(shown)
-    out["message"] = intake.push_message(shown, out["remaining"])
-    out["items"] = [{**{k: row[k] for k in ("id", "alias", "number", "full_number") if k in row},
-                     "title": row.get("title"), **row["prep"]["digest"]} for row in shown]
-    route = handoff_routing.resolve_hitl_route(conf.delivery, "triage_decision", state_root=sr, now_dt=now_dt)
-    out["route"] = route
-    addr = route.get("target_address") or {}
-    surface = route["primary_surface"]
-    if route["delivery_mode"] != "ready":
-        plan, out["reason"] = "deferred", route.get("deferred_reason") or route["delivery_mode"]
-    elif surface == "local_queue":
-        plan = "queue"
-    elif addr.get("kind") in ("dm", "group") and addr.get("adapter"):
-        plan = "chat"
-    else:
-        plan, out["reason"] = "unsupported", f"unsupported_surface:{surface}"
-    owner_dm = (plan == "chat" and addr.get("kind") == "dm" and route.get("target_role") == "owner"
-                and len(route.get("recipients") or []) == 1)
-    # The standing authorisation covers only the owner's own message: the route's owner must be the
-    # rules owner, and the route must not demand a confirmation.
-    identities = handoff_routing.load_identities(sr)
-    roles = conf.delivery.get("roles") if isinstance(conf.delivery.get("roles"), dict) else {}
-    route_owner = handoff_routing.canonical_user(roles.get("owner"), identities)
-    rules_owner = handoff_routing.canonical_user((q.rules or {}).get("owner"), identities)
-    owner_matches = bool(route_owner) and route_owner == rules_owner
-    auto_send = (cfg["push"]["auto_send_to_owner"] and owner_dm and owner_matches
-                 and not route.get("requires_confirm"))
-    out["plan"] = ("send" if auto_send else "draft") if plan == "chat" else plan
-    if a.dry_run or plan in ("deferred", "unsupported"):
+    delivery = conf.delivery
+    handoff_cfg = delivery.get("handoff") if isinstance(delivery.get("handoff"), dict) else {}
+    ctx = {"loome_root": loome_root or LOOME_ROOT, "handoff_cfg": handoff_cfg, "delivery_cfg": delivery}
+    open_by_ref: dict[str, list[dict]] = {}
+    for h in hitl_items.list_items(sr, status="open"):
+        origin = h.get("origin") or {}
+        if origin.get("kind") == "record" and origin.get("record_kind") == "intake":
+            open_by_ref.setdefault(origin.get("ref"), []).append(h)
+    # An open HITL item whose intake item is no longer pending (decided or reopened elsewhere) is closed.
+    if not a.dry_run:  # an overview left open by an interrupted run is closed first
+        for h in hitl_items.list_items(sr, status="open"):
+            origin = h.get("origin") or {}
+            if origin.get("kind") == "notice" and origin.get("record_kind") == "intake":
+                hitl_items.close_item(sr, h["id"], reason="notice", by=a.by)
+    pending_ids = {r["id"] for r in rows}
+    gone = [h for ref, hs in open_by_ref.items() if ref not in pending_ids for h in hs]
+    for h in gone:
+        if not a.dry_run:
+            hitl_items.close_item(sr, h["id"], reason="resolved", by=a.by)
+        out["closed"].append(h["id"])
+    if not rows:
+        out["reason"] = "nothing_due"
         return out
-    ids = [row["id"] for row in shown]
-    if plan == "queue":
-        out["pushed"] = len(q.mark_pushed(ids, by=a.by, channel="local_queue", now_dt=now_dt,
-                                          status="local_queue"))
-        out["reason"] = "local_queue"
+    plan = []
+    for row in rows:
+        item, _ = q.load(row["id"])
+        basis = item["prep"]["basis"]
+        existing = open_by_ref.get(row["id"], [])
+        keep = next((h for h in existing if (h.get("origin") or {}).get("basis") == basis), None)
+        plan.append((row, item, basis, keep, [h for h in existing if h is not keep]))
+    out["items"] = [{**{k: r[k] for k in ("id", "alias", "number", "full_number") if k in r},
+                     "title": r.get("title"), **r["prep"]["digest"],
+                     "action": "keep" if keep else ("supersede" if old else "open")}
+                    for r, _i, _b, keep, old in plan]
+    out["message"] = intake.overview_body(rows)
+    if a.dry_run:
         return out
-    if sr is None:
-        raise handoff_drafts.HandoffError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
-    handoff_cfg = conf.delivery.get("handoff") if isinstance(conf.delivery.get("handoff"), dict) else {}
-    basis = sorted((i, q.load(i)[0]["prep"]["basis"], r["prep"]["digest"]["decision"], r["prep"]["digest"]["priority"])
-                   for i, r in zip(ids, shown))
-    key = "intake-push:" + hashlib.sha256(
-        json.dumps([now_dt.date().isoformat(), basis], ensure_ascii=False).encode()).hexdigest()[:24]
-    draft = handoff_drafts.create_draft(
-        sr, adapter=addr["adapter"], target_kind=addr["kind"], target=str(addr["target"]), body=out["message"],
-        title="intake decisions", trust_zone=route["trust_zone"], hitl_type="triage_decision",
-        idempotency_key=key, handoff_cfg=handoff_cfg, by=a.by, now_dt=now_dt)
-    if "id" not in draft:
-        out["reason"] = draft.get("status") or "not_drafted"
-        if draft.get("status") == "already_sent":
-            receipt_draft = (draft.get("receipt") or {}).get("draft_id")
-            out["draft_id"] = receipt_draft
-            out["pushed"] = len(q.mark_pushed(ids, by=a.by, channel=addr["adapter"], draft_id=receipt_draft,
-                                              now_dt=now_dt))
-        return out
-    out["draft_id"] = draft["id"]
-    out["draft_checks"] = {"g1_clean": draft["g1_scan"]["clean"], "g2_allowed": draft["g2_allowlist"]["allowed"]}
-    if not auto_send:
-        if cfg["push"]["auto_send_to_owner"] and owner_dm and not owner_matches:
-            out["reason"] = "owner_mismatch"
+    for row, item, basis, keep, old in plan:
+        for h in old:
+            hitl_items.close_item(sr, h["id"], reason="superseded", by=a.by)
+            out["superseded"].append(h["id"])
+        if keep:
+            hid = keep["id"]
+            out["kept"].append(hid)
         else:
-            out["reason"] = "pending_owner_confirmation"
-        out["pushed"] = len(q.mark_pushed(ids, by=a.by, channel=addr["adapter"], draft_id=draft["id"],
-                                          now_dt=now_dt, status="pending"))
-        return out
+            digest = item["prep"].get("digest") or {}
+            choices = [c for c in intake.DECISIONS
+                       if c != "duplicate" or digest.get("duplicate_of") or digest.get("attach_to")]
+            fields = intake.hitl_item_fields(row, item["prep"].get("summary"))
+            created = hitl_items.open_item(
+                sr, hitl_type="triage_decision", choices=choices,
+                recommended=digest.get("decision") if digest.get("decision") in choices else None,
+                origin={"kind": "record", "record_kind": "intake", "ref": row["id"], "basis": basis},
+                now=now_dt, **fields)
+            hitl_items.notify(sr, created, **ctx)
+            hid = created["id"]
+            out["opened"].append(hid)
+        last = item["prep"].get("pushed") or {}
+        if last.get("hitl_id") == hid and last.get("basis") == basis:
+            continue  # already recorded: no history or sync churn on every run
+        if q.mark_pushed(row["id"], by=a.by, hitl_id=hid, now_dt=now_dt):
+            out["pushed"] += 1
+    # One overview of everything pending, whether or not it was pushed before; it goes out in the
+    # same flush as the new items and is closed at once (a notice, nothing to answer).
+    overview = hitl_items.open_item(
+        sr, hitl_type="triage_decision", title=intake.overview_title(len(rows)), body=out["message"],
+        origin={"kind": "notice", "record_kind": "intake"}, now=now_dt)
+    out["overview"] = overview["id"]
     try:
-        handoff_drafts.send_draft(
-            sr, draft["id"], confirm=True, sha256=draft["payload_sha256"], sender=sender,
-            loome_root=loome_root or LOOME_ROOT, handoff_cfg=handoff_cfg, by=a.by, now_dt=now_dt)
-    except handoff_drafts.HandoffError as exc:
-        out["reason"] = f"send_refused:{exc.code}"
-        return out
-    out["sent"] = True
-    out["pushed"] = len(q.mark_pushed(ids, by=a.by, channel=addr["adapter"], draft_id=draft["id"], now_dt=now_dt))
+        hitl_items.notify(sr, overview, **ctx)
+        out["flushed"] = hitl_items.flush(sr, **ctx)
+    finally:
+        hitl_items.close_item(sr, overview["id"], reason="notice", by=a.by)
     return out
 
 
@@ -1437,11 +1481,10 @@ def run(a):
         if do_sync:
             _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
             warnings.extend(sync_warn)
-        push_cfg = (intake.processor_config(conf.delivery.get("intake_processor"))["push"]
-                    if a.due_push else None)
         out = q.list(
             a.status, a.assignee, ready=a.ready, auto_start=a.auto_start, repos=a.repo,
-            bucket=a.bucket, view=a.view, sources_filter=a.source, due_push=a.due_push, push_cfg=push_cfg,
+            bucket=a.bucket, view=a.view, sources_filter=a.source,
+            open_hitl=open_intake_hitl(sr) if a.view == "decide" else None,
         )
         warnings.extend(q.notes)
         warnings.extend(intake_sync.conflict_warnings(db))
@@ -1539,6 +1582,7 @@ def run(a):
         if do_sync and not a.dry_run:
             _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
             warnings.extend(sync_warn)
+        intake.processor_config(conf.delivery.get("intake_processor"))
         res = intake_push(conf, q, sr, a)
         warnings.extend(q.notes)
         if do_sync and res.get("pushed"):
@@ -1546,13 +1590,7 @@ def run(a):
         return res, warnings
     if a.icmd == "prep-apply":
         res = q.prep_apply(a)
-        if sr is not None and any(s.startswith("decision ") for s in res["applied"]):
-            ev_name = f"intake.{res['status']}"
-            if ev_name in callbacks_mod.EVENTS:
-                item, _ = q.load(res["id"])
-                cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, intake_item=item)
-                if cb_res.get("fired"):
-                    res["callbacks"] = cb_res["fired"]
+        emit_intake_callbacks(conf, db, sr, q, res)
         if do_sync:
             warnings.extend(intake_sync.after_write(a.db))
         return res, warnings
@@ -1623,6 +1661,9 @@ def run_hitl(a):
     if a.hitlcmd == "show":
         return hitl_items.get(sr, a.item_id)
     if a.hitlcmd == "answer":
+        origin = hitl_items.get(sr, a.item_id).get("origin") or {}
+        if origin.get("kind") == "record" and origin.get("record_kind") == "intake":
+            return hitl_answer_intake(a, cfg.load(a.config), data_mod.Data(a.db), sr, ctx)
         return hitl_items.answer(
             sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, **ctx)
     flushed = hitl_items.flush(sr, **ctx)

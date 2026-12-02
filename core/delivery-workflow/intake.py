@@ -65,10 +65,8 @@ DIGEST_KEYS = ("group", "duplicate_of", "attach_to", "relates", "derived_from", 
                "kind", "priority", "decision", "reason")
 DIGEST_REF_LISTS = ("relates", "derived_from", "depends_on")
 # `delivery.intake_processor` (docs/intake.md, "Processing"): defaults when absent.
-PUSH_DEFAULTS = {"times": ["09:30", "13:30"], "weekdays_only": True, "renotify_days": 3,
-                 "auto_send_to_owner": False}
+PUSH_DEFAULTS = {"times": ["09:30", "13:30"], "weekdays_only": True}
 PREP_PATH_PREFIX = "research/intake/"
-PUSH_LIMIT = 4
 # Fixed labels for the decision enum in the owner message (structural, not free-text copy).
 PUSH_DECISION_LABELS = {"accept": "接受", "defer": "推迟", "decline": "拒绝", "duplicate": "重复",
                         "needs_info": "待补充"}
@@ -335,12 +333,8 @@ def processor_config(raw) -> dict:
         raise IntakeError("delivery.intake_processor.push.times must be a non-empty list of HH:MM strings",
                           "usage")
     push["times"] = list(push["times"])
-    for key in ("weekdays_only", "auto_send_to_owner"):
-        if not isinstance(push[key], bool):
-            raise IntakeError(f"delivery.intake_processor.push.{key} must be true or false", "usage")
-    days = push["renotify_days"]
-    if isinstance(days, bool) or not isinstance(days, int) or days < 0:
-        raise IntakeError("delivery.intake_processor.push.renotify_days must be a non-negative integer", "usage")
+    if not isinstance(push["weekdays_only"], bool):
+        raise IntakeError("delivery.intake_processor.push.weekdays_only must be true or false", "usage")
     return {"push": push}
 
 
@@ -366,67 +360,35 @@ def decided_after_prep(item: dict) -> bool:
     return last_state > last_prep >= 0
 
 
-def _suggestion_changed(item: dict, pushed: dict) -> bool:
-    previous = pushed.get("suggestion")
-    if not isinstance(previous, dict):
-        return False
-    now_s = prep_suggestion(item)
-    return (previous.get("decision"), previous.get("priority")) != (now_s["decision"], now_s["priority"])
+def _one_line(text) -> str:
+    return " ".join(str(text or "").split())
 
 
-def pushed_status(pushed: dict) -> str:
-    """pending (draft not sent yet), sent or local_queue; a record without a status counts as sent."""
-    return pushed.get("status") or "sent"
+def _suggestion_text(sug: dict) -> str:
+    if not sug.get("decision"):
+        return "无建议"
+    return f"建议 {PUSH_DECISION_LABELS[sug['decision']]}" + (f" {sug['priority']}" if sug.get("priority") else "")
 
 
-def pushed_current(item: dict) -> bool:
-    """The owner has been told about exactly this prep and suggestion (sent or queued locally)."""
-    prep = item.get("prep") or {}
-    pushed = prep.get("pushed")
-    return (isinstance(pushed, dict) and pushed_status(pushed) in ("sent", "local_queue")
-            and pushed.get("basis") == prep.get("basis") and not _suggestion_changed(item, pushed))
+def overview_title(count: int) -> str:
+    return f"待决定 intake：{count} 条"
 
 
-def push_due(item: dict, push_cfg: dict, now_dt: dt.datetime) -> bool:
-    """Whether an item with a fresh prep still needs a push: never pushed, changed since, or unanswered too long.
-
-    An item in a draft that is still pending is not due again.
-    """
-    prep = item.get("prep") or {}
-    pushed = prep.get("pushed")
-    if not isinstance(pushed, dict):
-        return True
-    if pushed_status(pushed) == "pending":
-        return False
-    if pushed.get("basis") != prep.get("basis") or _suggestion_changed(item, pushed):
-        return True
-    at = _parse_iso_dt(pushed.get("at"))
-    if at is None:
-        return True
-    return now_dt - at > dt.timedelta(days=push_cfg["renotify_days"])
+def overview_body(rows: list[dict]) -> str:
+    """One line per pending item (number or alias, title, suggestion), built from structural fields only."""
+    return "\n".join(f"{label(r)} {_one_line(r.get('title'))} — {_suggestion_text(r['prep']['digest'])}"
+                     for r in rows)
 
 
-def push_message(rows: list[dict], remaining: int) -> str:
-    """The owner message, built only from structural fields: number, title, suggestion and its reason."""
-    def one_line(text) -> str:
-        return " ".join(str(text or "").split())
-
-    lines = [f"intake 待决定 {len(rows)} 条（回复'按建议'或逐条回复编号+决定）"]
-    for row in rows:
-        sug = row["prep"]["digest"]
-        head = f"{label(row)} {one_line(row.get('title'))}"
-        if sug.get("decision"):
-            head += f" — 建议 {PUSH_DECISION_LABELS[sug['decision']]}"
-            if sug.get("priority"):
-                head += f" {sug['priority']}"
-        else:
-            head += " — 无建议"
-        if sug.get("reason"):
-            head += f"：{one_line(sug['reason'])}"
-        lines.append(head)
-    if remaining > 0:
-        lines.append(f"另有 {remaining} 条待决定")
-    return "\n".join(lines)
+def hitl_item_fields(row: dict, summary: str | None) -> dict:
+    """Title, body, choices and recommended choice of the HITL item for one pending decide row."""
+    sug = row["prep"]["digest"]
+    lines = [_suggestion_text(sug)]
+    if sug.get("reason"):
+        lines.append(f"理由：{_one_line(sug['reason'])}")
+    if summary:
+        lines.append(f"摘要：{_one_line(summary)}")
+    return {"title": f"{label(row)} {_one_line(row.get('title'))}", "body": "\n".join(lines)}
 
 
 def brief(item: dict) -> dict:
@@ -914,15 +876,10 @@ class Intake:
     def list(self, statuses, assignees, ready: bool = False, auto_start: bool = False,
              repos: list[str] | None = None, *, bucket: str | None = None,
              view: str | None = None, sources_filter: list[str] | None = None,
-             due_push: bool = False, push_cfg: dict | None = None,
-             now_dt: dt.datetime | None = None) -> list[dict]:
+             open_hitl: dict[str, str] | None = None) -> list[dict]:
+        """`open_hitl` maps the id of each open HITL item about an intake item to its origin basis."""
         if view is not None and view not in VIEWS:
             raise IntakeError(f"unknown view {view!r}; expected: {', '.join(VIEWS)}", "usage")
-        if due_push and view != "decide":
-            raise IntakeError("--due-push only goes with --view decide", "usage")
-        if due_push:
-            push_cfg = push_cfg or processor_config(None)["push"]
-            now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
         if bucket is not None and bucket not in (*BUCKETS, "all"):
             raise IntakeError(f"unknown bucket {bucket!r}; expected: {', '.join(BUCKETS)}, all", "usage")
 
@@ -1005,8 +962,6 @@ class Intake:
             elif view == "decide":
                 if not owner_related(item, owner) or prep_state(item) != "fresh" or decided_after_prep(item):
                     continue
-                if due_push and not push_due(item, push_cfg, now_dt):
-                    continue
             elif view == "snoozed":
                 is_snoozed = (
                     (item["status"] == "deferred" and not is_overdue)
@@ -1023,8 +978,9 @@ class Intake:
             elif view == "decide":
                 pushed = item["prep"].get("pushed")
                 row["prep"] = {"summary": item["prep"].get("summary"), "digest": prep_suggestion(item),
-                               "pushed": ({"at": pushed.get("at"), "status": pushed_status(pushed),
-                                           "current": pushed_current(item)}
+                               "pushed": ({"at": pushed.get("at"), "hitl_id": pushed.get("hitl_id"),
+                                           "current": bool((open_hitl or {}).get(pushed.get("hitl_id"))
+                                                           == item["prep"].get("basis"))}
                                           if isinstance(pushed, dict) else None)}
             out.append(row)
         return out
@@ -1571,58 +1527,21 @@ class Intake:
 
         return self.mutate(a.id, fn)
 
-    def mark_pushed(self, ids: list[str], *, by: str, channel: str, draft_id: str | None = None,
-                    now_dt: dt.datetime | None = None, status: str = "sent") -> list[str]:
-        """Record `prep.pushed` on items whose prep is still fresh; returns the ids marked.
-
-        `status` is `sent`, `local_queue`, or `pending` (a draft waits for the owner to send it).
-        """
+    def mark_pushed(self, ref: str, *, by: str, hitl_id: str, now_dt: dt.datetime | None = None) -> bool:
+        """Record `prep.pushed` = {at, hitl_id, basis} when the prep is still fresh; False when it is not."""
         ts = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
         ts = ts.isoformat(timespec="seconds").replace("+00:00", "Z")
-        marked = []
 
         def fn(item):
             if prep_state(item) != "fresh":
                 return {"_unchanged": True, "marked": False}
             prep = item["prep"]
-            prep["pushed"] = {"at": ts, "basis": prep["basis"], "channel": channel, "draft_id": draft_id,
-                              "status": status,
-                              "suggestion": {k: v for k, v in prep_suggestion(item).items() if k != "reason"}}
-            item["history"].append({"at": ts, "by": by, "event": "prep_pushed", "channel": channel,
-                                    "draft_id": draft_id, "status": status})
+            prep["pushed"] = {"at": ts, "hitl_id": hitl_id, "basis": prep["basis"]}
+            item["history"].append({"at": ts, "by": by, "event": "prep_pushed", "hitl_id": hitl_id})
             return {"marked": True}
 
-        for ref in ids:
-            res = self.mutate(ref, fn)
-            if res and res.get("marked"):
-                marked.append(ref)
-        return marked
-
-    def pending_pushed(self) -> list[tuple[str, str]]:
-        """(item id, draft id) of items whose push is a draft that was not sent when it was recorded."""
-        out = []
-        for item in self.all():
-            pushed = (item.get("prep") or {}).get("pushed")
-            if isinstance(pushed, dict) and pushed.get("status") == "pending" and pushed.get("draft_id"):
-                out.append((item["_id"], pushed["draft_id"]))
-        return out
-
-    def settle_pushed(self, ref: str, *, status: str | None, at: str | None = None, by: str = "agent") -> None:
-        """A pending push was sent (`status` sent, with the send time) or dropped (`status` None: due again)."""
-        def fn(item):
-            pushed = (item.get("prep") or {}).get("pushed")
-            if not isinstance(pushed, dict) or pushed.get("status") != "pending":
-                return {"_unchanged": True}
-            if status is None:
-                del item["prep"]["pushed"]
-            else:
-                pushed["status"] = status
-                if at:
-                    pushed["at"] = at
-            item["history"].append({"at": now(), "by": by, "event": "prep_push_settled",
-                                    "status": status or "dropped"})
-            return {}
-        self.mutate(ref, fn)
+        res = self.mutate(ref, fn)
+        return bool(res and res.get("marked"))
 
     def prep_apply(self, a) -> dict:
         """Carry out the stored suggestion (and the owner's overrides) with the existing commands.
@@ -1639,13 +1558,13 @@ class Intake:
         if state != "fresh":
             raise IntakeError(f"{label(ident(item))} has a {state} prep; process the item again before applying it",
                               "stale", {"prep_state": state})
-        if getattr(a, "require_pushed", False) and not pushed_current(item):
-            raise IntakeError(f"{label(ident(item))} has no current push (the owner was not told about this "
-                              "prep and suggestion yet)", "stale", {"prep_state": "unpushed"})
+        expect = getattr(a, "expect_basis", None)
+        if expect is not None and item["prep"].get("basis") != expect:
+            raise IntakeError(f"{label(ident(item))} was processed again since it was put to the owner; "
+                              "the answer no longer matches its prep", "stale", {"prep_state": "changed"})
         digest = item["prep"].get("digest") or {}
         explicit = getattr(a, "decision", None)
         priority = getattr(a, "priority", None)
-        reason = getattr(a, "reason", None) or digest.get("reason")
         applied: list[str] = []
         skipped = None
 
@@ -1653,6 +1572,10 @@ class Intake:
         target = digest.get("attach_to") or digest.get("duplicate_of")
         if not explicit and target:
             decision = "duplicate"
+        # The suggestion's reason belongs to the suggested decision only.
+        reason = getattr(a, "reason", None) or (
+            digest.get("reason") if decision == digest.get("decision") or (decision == "duplicate" and target)
+            else None)
         if item["status"] == "accepted" and not explicit:
             decision = None
             skipped = "decision skipped: already accepted"
@@ -1703,6 +1626,19 @@ class Intake:
                                   "invalid")
         if kind_change and item["status"] not in EDITABLE:
             raise IntakeError(f"{label(ident(item))} is {item['status']}; its kind cannot be corrected", "state")
+
+        if getattr(a, "dry_run", False):
+            plan = [f"link {rel} {ref}" for rel, ref in links]
+            if decision is not None:
+                if decision == "duplicate" and digest.get("attach_to") and item.get("ref"):
+                    plan.append(f"attach-report {digest['attach_to']}")
+                plan.append(f"decision {decision}" + (f" {priority}" if priority else ""))
+            if kind_change:
+                plan.append(f"kind {kind}")
+            if skipped:
+                plan.append(skipped)
+            return {**ident(item), "status": item["status"], "applied": plan, "dry_run": True,
+                    "effective": {"decision": decision, "priority": priority, "reason": reason}}
 
         # Apply: links, report, decision, and the kind correction last.
         for rel, ref in links:

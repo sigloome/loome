@@ -346,6 +346,7 @@ def _close(
     answer_text: str | None,
     by: str | None,
     now: dt.datetime | None = None,
+    answer_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Close under the store lock; the flag says whether this call did the closing."""
     item_id = _validate_id(item_id)
@@ -356,7 +357,8 @@ def _close(
         if item is None:
             raise HitlError(f"HITL item {item_id!r} not found", "not_found")
         if item.get("status") == "closed":
-            if answer is not None and item.get("answer") == answer and item.get("answer_text") == answer_text:
+            if (answer is not None and item.get("answer") == answer and item.get("answer_text") == answer_text
+                    and (answer_meta is None or item.get("answer_meta") == answer_meta)):
                 return item, False
             raise HitlError(
                 f"HITL item {item_id} is already closed ({item.get('close_reason')})"
@@ -371,6 +373,8 @@ def _close(
             "answered_by": by,
             "queued": False,
         }
+        if answer_meta is not None:
+            changes["answer_meta"] = dict(answer_meta)
         ts = _now_iso(now)
         _append_event(state_root, {"ev": "close", "id": item_id, "at": ts, "set": changes})
         return {**item, **changes, "updated_at": ts}, True
@@ -657,6 +661,9 @@ def flush(
 
 ORIGIN_RUN = "run"
 ORIGIN_CHAT = "chat_thread"
+# A record owned by another CLI (for example an intake item): answering only closes the item
+# and hands the answer back; the owning CLI applies it.
+ORIGIN_RECORD = "record"
 RUN_MODES = ("deferred_tool", "question")
 
 
@@ -668,6 +675,10 @@ def _check_origin(origin: dict[str, Any]) -> str:
     elif kind == ORIGIN_CHAT:
         if not isinstance(origin.get("outlet"), str):
             raise HitlError("chat_thread origin needs an outlet name", "invalid")
+    elif kind == ORIGIN_RECORD:
+        if not (isinstance(origin.get("record_kind"), str) and origin["record_kind"].strip()
+                and isinstance(origin.get("ref"), str) and origin["ref"].strip()):
+            raise HitlError("record origin needs record_kind and ref", "invalid")
     else:
         raise HitlError(f"unsupported origin kind {kind!r}", "unsupported")
     return kind
@@ -738,10 +749,15 @@ def answer(
     handoff_cfg: dict[str, Any] | None = None,
     delivery_cfg: dict[str, Any] | None = None,
     confirmed: bool = False,
+    meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate and record an answer, then dispatch it by `origin.kind` (once).
 
+    `meta` is optional structured data stored with the answer (`answer_meta`) and returned in a
+    `record` dispatch; an identical re-answer may repeat it or omit it, but not change it.
+
     `run`: drop a wake file for the tick (which resumes the session); nothing resumes here.
+    `record`: only closes and returns the dispatch for the record's owning CLI to apply.
     `chat_thread`: the origin outlet's `reply`, under G1, G2 and G3 on the outlet's declared
     reply target (G3 is skipped only for a direct message to the owner). A reply that was
     refused or failed is retried by an identical re-answer, e.g. with `confirmed=True`.
@@ -762,7 +778,7 @@ def answer(
                 raise HitlError(f"{choice!r} is not one of the choices: {', '.join(allowed)}", "usage")
         _check_origin(item.get("origin") or {})  # before closing, so an unsupported item stays open
     closed, did_close = _close(state_root, item["id"], reason="answered", answer=choice, answer_text=text,
-                               by=by.strip())
+                               by=by.strip(), answer_meta=meta)
     origin = closed.get("origin") or {}
     kind = origin.get("kind")
     if kind == ORIGIN_RUN:
@@ -770,6 +786,11 @@ def answer(
         # between closing the item and dropping the wake file.
         path = _touch_wake(state_root, closed["id"])
         return {"item": closed, "dispatch": {"kind": ORIGIN_RUN, "mode": origin["mode"], "wake": str(path)}}
+    if kind == ORIGIN_RECORD:
+        return {"item": closed, "dispatch": {
+            "kind": ORIGIN_RECORD, "record_kind": origin["record_kind"], "ref": origin["ref"],
+            "basis": origin.get("basis"), "answer": closed.get("answer"), "text": closed.get("answer_text"),
+            "meta": closed.get("answer_meta")}}
     if kind != ORIGIN_CHAT:
         return {"item": closed, "dispatch": {"kind": "none", "note": "already answered"}}
     prior = closed.get("reply")

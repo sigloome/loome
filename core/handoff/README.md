@@ -33,7 +33,9 @@ handoff drafts for loome.
     queues normal ones for `flush`. Held and dropped items are never re-sent.
   - **Answers**: `answer` closes the item and dispatches by `origin.kind`: `run` drops a wake file in
     `<state-root>/autopilot/wake/` (the tick resumes the run from `answers_for_run`); `chat_thread`
-    calls the origin outlet's `reply`.
+    calls the origin outlet's `reply`; `record` (origin `{"kind":"record","record_kind","ref","basis"}`)
+    only closes the item and returns `dispatch` `{kind, record_kind, ref, basis, answer, text, meta}`
+    for the record's owning CLI to apply (`answer` takes optional `meta`, stored as `answer_meta`).
   - CLI: `delivery.py hitl list [--all]`, `hitl show <id>`, `hitl answer <id> <choice> [--text ..] --by <who>`.
 
 ## Boundary

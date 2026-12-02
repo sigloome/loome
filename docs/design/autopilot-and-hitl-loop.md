@@ -170,6 +170,7 @@ The loome and project-local copies are near-identical; they differ in output for
 **Answering.** Every outlet calls `hitl answer`, which closes the item and dispatches by origin:
 - **Deferred tool call:** the run stopped on a deferred permission (one tool call per turn); resume, and the run's hook returns allow or deny (with any edited input) for that call.
 - **Plain question:** resume the session with the answer as the prompt.
+- **Record:** the item is about a record owned by another CLI (origin `record` with `record_kind`, `ref` and an optional `basis`). Core only closes the item and returns the answer (with optional `meta`) as `dispatch`; the owning CLI validates before closing and applies it afterwards, and an identical re-answer applies it again if the record still waits.
 - **Chat thread:** the reply goes through the outlet contract's `reply(origin, text)`, implemented by the channel's outlet adapter (§9); core never calls a bot's send path directly. It skips G3 only when the thread's only recipient is the owner; a reply into another person's or a group's thread still needs G3.
 
 At the deadline the tick applies `default`; hard-gate items default to "do not".
