@@ -489,7 +489,7 @@ class TestAC5CallbacksAndLoops(DeliveryWorktreeTestBase):
         db = data_mod.Data(str(self.db_path))
         dec = db.add("decision", {
             "title": "Use local date for study stats", "status": "decided", "stage": "dev", "type": "technical",
-            "question": "tz?", "decision": "local", "decided_by": "alice", "user_words": "ok",
+            "question": "tz?", "decision": "local", "decided_by": "human:alice", "user_words": "ok",
         })["record"]
         db.link(dec["id"], "applies_to", it_id)
 
