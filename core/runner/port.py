@@ -26,6 +26,8 @@ class RunnerRequest:
     restricted: bool = True
     persist_session: bool = True
     session_id: str | None = None
+    resume_session_id: str | None = None  # resume this session instead of starting one
+    write_access: bool | None = None  # may the run edit files; None = infer from `tools`
     slash_command: str | None = None
     disable_slash_commands: bool = False
     timeout: int = 480
@@ -44,6 +46,12 @@ class RunnerResult:
     usage: dict[str, Any] = field(default_factory=dict)
     tool_calls: tuple[str, ...] = ()
     error_message: str = ""
+    status: str = "done"  # done | failed | quota | waiting
+    resume_after: str | None = None  # ISO-8601 UTC; when a quota or wait stop clears
+    quota_window: str | None = None  # 5h | weekly
+    # Quota windows the host reported during the run, e.g. {"window": "5h", "remaining_fraction": 0.88,
+    # "reset_at": ISO, "status": "allowed"}; empty when the host reports none.
+    quota_windows: tuple[dict[str, Any], ...] = ()
 
 
 class HeadlessRunner(Protocol):
@@ -54,3 +62,11 @@ class HeadlessRunner(Protocol):
     def build_argv(self, request: RunnerRequest, binary: Path | str | None = None) -> list[str]: ...
 
     def parse_output(self, stdout: str, exit_code: int = 0) -> RunnerResult: ...
+
+
+class ResumableRunner(HeadlessRunner, Protocol):
+    """Optional explicit resume form; `build_argv` already honours `resume_session_id`."""
+
+    def build_resume_argv(
+        self, session_id: str, prompt: str, request: RunnerRequest, binary: Path | str | None = None
+    ) -> list[str]: ...

@@ -34,6 +34,8 @@ The Codex docs address `developers.openai.com/codex/*` now redirects with a 308 
 | allow rules and sandbox | `permissions.allow/ask/deny`, `Bash(command:*)` is equivalent to `Bash(command *)`; `sandbox.enabled` (verified: permissions and sandboxing pages) | `sandbox_mode`, `approval_policy`; Starlark `rules/*.rules` with `prefix_rule(pattern=…, decision=…)` (verified: learn.chatgpt.com/docs/agent-configuration/rules; tested: `codex execpolicy check`) | The doctor allow is written as `rules/loome.rules` |
 | plugins | A plugin carries skills, subagents, hooks, MCP, LSP, etc.; marketplace `.claude-plugin/marketplace.json`; `enabledPlugins` (verified: code.claude.com/docs/en/plugins/overview) | `.codex-plugin/plugin.json` carries skills, hooks, MCP, apps; marketplace `.agents/plugins/marketplace.json`; installed into `~/.codex/plugins/cache/`; `[plugins."name@marketplace"] enabled` (verified: developers.openai.com/plugins/build/plugins) | No plugin distribution this time |
 | settings file | JSON | TOML (config) + JSON (hooks) + Starlark (rules) | Each uses its own format |
+| session resume (headless) | `claude -p --resume <id>` | `codex exec [flags] resume <id> -- <prompt>`; `-C`, `-m`, `--sandbox`, `--add-dir` go before `resume` (verified: `codex exec resume --help`, codex-cli 0.173.0) | Runner `build_argv` honours `resume_session_id` |
+| quota data | Stream `rate_limit_event`, transcript `resetsAt` | `token_count` events in `$CODEX_HOME/sessions/**/rollout-*.jsonl` carry `rate_limits.primary/secondary` with `used_percent`, `window_minutes`, `resets_at` (tested: real local rollout, read-only) | Reader `adapters/codex/quota`; app-server `account/rateLimits/read` not used yet |
 
 ## Same capability on both sides, aligned
 

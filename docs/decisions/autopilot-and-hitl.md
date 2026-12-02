@@ -2,6 +2,31 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first. Split out of [delivery-workflow.md](delivery-workflow.md) when that file reached the doc budget.
 
+## 2026-12-02 (multi-subscription quota balancing across Claude Code, Codex and Antigravity)
+
+Labels: type=technical, scope=loome, repos=none
+
+Design: [docs/design/quota-balancing.md](../design/quota-balancing.md). Intake IN-3fbe9580, decision D-d0a11ac8. Extends the autopilot phase-1 design ("2026-12-02 (autopilot scheduler and HITL loop: phase-1 boundaries)"): `quota()` is pulled forward from phase 2 into this round, and Codex and Antigravity (`agy`) are scheduled now instead of later.
+
+- **Two independent capabilities.** (1) Auto-continue: a run stopped by quota exhaustion resumes at the reset with the same session, host, model, account and config. (2) Task-level scheduling: a quota pool is chosen only when a task starts, never mid-task.
+- **Windows.** The weekly window is primary; the 5-hour window is a hard cap, and 5-hour blocks are handled by auto-continue.
+- **Host by task type.** Hosts are matched by task type first, structurally (explicit `--task-type`, or mapped from the intake `kind` or workflow stage); no keyword classification. Resume keeps host, model, account and config so prompt caches hit; a task never switches host mid-task.
+- **Cross-host review** is a configurable capability.
+- **Balancing unit** is a quota pool. Antigravity counts only its first-party (Gemini) group, read with `agy usage --json`.
+- **Reserve.** The primary-entry subscription (Claude) keeps a reserve, default 5% of the weekly window.
+- **Personal configuration.** The config is strongly personal: `delivery.scheduling` in `user/environments/<env>.json`, merged loome default < person < environment profile.
+- **Scope of this round.** All capabilities for all three hosts ship this round, split into subtasks S1–S6.
+- **Agent-chosen technical defaults (the user may change them).** Claude quota is read through a tiny CLI probe (`claude -p`, Haiku, reading the `rate_limit_event` windows), updated for free from the run events of every Claude run, with the transcript scan as fallback; the OAuth usage endpoint is opt-in only, through a user-configured command, and loome never reads the Keychain. Balancing is off by default (`balancing.enabled: false`; see the user decision below): without it a task goes to the primary pool; auto-continue is unaffected. Ranking metric: weekly pace surplus = (remaining_fraction − reserve) − (time_to_reset / 7 days). A missing reading gets a neutral pace score; a stale one (older than `stale_after_min`, default 30) still scores while its reset is in the future, since remaining only falls until then. A hard cap (5-hour window exhausted, weekly remaining at or below the reserve) still applies while its reset is in the future; a window whose reset has passed counts as refreshed. The reserve applies to the weekly window only.
+
+### 用户原话
+
+D-664d4a43 (2026-12-02, Claude quota via CLI and balancing off by default; revises D-d0a11ac8):
+> can you get it from cli?
+> and by default the load balance ability is off for new users
+
+D-d0a11ac8:
+> 以周为主，但是如果被 5 小时卡住的话，需要有自动继续的能力（自动继续和调度的能力可能要拆分成两个能力）；先以任务维度，注意 resume 等要用同样的配置，以提高 cache 命中率；可以做成一个可配置的能力；本次都要覆盖，但是可以拆分子任务；agy 只统计一方模型的额度；我一般都用 claude 作为主入口，所以对应的 subscription 需要留一点额度备用，默认 5%；另外这些配置是个人强相关的，所以要支持灵活配置
+
 ## 2026-12-02 (autopilot code placement under the core-skeleton standard)
 
 Labels: type=technical, scope=loome

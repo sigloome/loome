@@ -39,6 +39,7 @@ import personal_main  # noqa: E402
 import pipeline as pipeline_mod  # noqa: E402
 import ports  # noqa: E402
 import pure  # noqa: E402
+import quota_runs  # noqa: E402
 import signals as signals_mod  # noqa: E402
 import testing  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
@@ -407,6 +408,37 @@ def build_parser() -> argparse.ArgumentParser:
     s = lsub.add_parser("status", help="leases and queues")
     s.add_argument("resource", nargs="?")
     s.add_argument("--lease-dir", help=lease_dir_help)
+
+    qp = sub.add_parser("quota", help="subscription quota snapshot and pool selection (docs/design/quota-balancing.md)")
+    qsub = qp.add_subparsers(dest="qcmd", required=True)
+    qsub.add_parser("refresh", help="read every quota reader and write the snapshot")
+    s = qsub.add_parser("status", help="per-pool buckets, reserve, pace surplus and stale flag; writes nothing")
+    s.add_argument("--refresh", action="store_true", help="refresh the snapshot first")
+    s = qsub.add_parser("pick", help="which pool a task would start on; writes nothing")
+    s.add_argument("--task-type", help="task type (see delivery.scheduling.task_types)")
+    s.add_argument("--kind", help="intake kind, mapped by kind_task_type")
+    s.add_argument("--impl-host", help="host of the implementer, for cross-host review")
+
+    rp = sub.add_parser("run", help="scheduled runs on a quota pool, with auto-continue")
+    rsub = rp.add_subparsers(dest="rcmd", required=True)
+    s = rsub.add_parser("start", help="pick a pool, start a headless run, record it; a quota stop becomes waiting")
+    s.add_argument("--task-type", help="task type (see delivery.scheduling.task_types)")
+    s.add_argument("--kind", help="intake kind, mapped by kind_task_type")
+    s.add_argument("--cwd", required=True, help="working directory (the run's worktree)")
+    s.add_argument("--prompt-file", required=True, help="file holding the prompt")
+    s.add_argument("--intake", help="intake reference the run belongs to")
+    s.add_argument("--pool", help="use this pool instead of selecting one")
+    s.add_argument("--impl-host", help="host of the implementer, for cross-host review")
+    s.add_argument("--tools", default="", help="comma-separated tools for the run")
+    s.add_argument("--write", action=argparse.BooleanOptionalAction, default=None,
+                   help="may the run edit files (default: yes for implement and chore, else no)")
+    s.add_argument("--timeout", type=int, help="seconds before the run is killed (default 3600)")
+    s.add_argument("--dry-run", action="store_true", help="show the choice; start nothing, write nothing")
+    s = rsub.add_parser("resume-due", help="resume one due quota-waiting run in its pinned pool and session")
+    s.add_argument("--dry-run", action="store_true", help="list what is due; resume nothing")
+    s = rsub.add_parser("list", help="list runs")
+    s.add_argument("--status", help="only runs in this status")
+    s.add_argument("--limit", type=int, default=50)
 
     tp = sub.add_parser("test", help="a work item's tests: select, run, record, status (docs/tests.md)")
     tsub = tp.add_subparsers(dest="tcmd", required=True)
@@ -821,6 +853,8 @@ def run(a):
             prefix=a.prefix, user=a.user, branches=a.branch,
             dry_run=a.dry_run, no_fetch=a.no_fetch, no_push=a.no_push, archive=a.archive,
         )
+    if a.cmd in ("quota", "run"):
+        return quota_runs.dispatch(a, cfg.state_root())
     if a.cmd == "lease":
         return leases.run(lease_dir(a), a.lcmd, a), warnings
     if a.cmd == "hitl" and a.hitlcmd in ("list", "show", "answer"):
@@ -1468,7 +1502,7 @@ def main(argv=None) -> int:
     except leases.LeaseError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return {"usage": EXIT_USAGE, "busy": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
-    except (ports.PortsError, handoff_drafts.HandoffError) as exc:
+    except (ports.PortsError, handoff_drafts.HandoffError, quota_runs.QuotaRunsError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         if exc.code in ("lease_held", "lease_needed"):
             return EXIT_CONFLICT

@@ -1,0 +1,14 @@
+{
+  "balancing": {"enabled": false},
+  "pools": {},
+  "task_types": {},
+  "kind_task_type": {
+    "bug": "implement",
+    "feature": "implement",
+    "improvement": "implement",
+    "chore": "chore"
+  },
+  "cross_host_review": true,
+  "auto_continue": {"enabled": true, "jitter_min": [1, 5], "max_attempts": 3},
+  "stale_after_min": 30
+}

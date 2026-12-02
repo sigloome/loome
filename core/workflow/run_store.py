@@ -11,12 +11,15 @@ from pathlib import Path
 from typing import Any
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS runs (
+SCHEMA_VERSION = 2
+
+# v2 (autopilot design, section 5): chat columns nullable for scheduled runs; kind, intake
+# link, worktree, process identity, wait and resume fields, plus host, pool and task type.
+RUNS_COLUMNS = """
     run_id TEXT PRIMARY KEY,
-    channel TEXT NOT NULL,
-    conversation_id TEXT NOT NULL,
-    actor_id TEXT NOT NULL,
+    channel TEXT,
+    conversation_id TEXT,
+    actor_id TEXT,
     mode TEXT,
     projects_json TEXT NOT NULL DEFAULT '[]',
     model TEXT,
@@ -29,8 +32,25 @@ CREATE TABLE IF NOT EXISTS runs (
     error_code TEXT,
     error_detail TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
+    updated_at TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'chat',
+    intake_ref TEXT,
+    worktree TEXT,
+    branch TEXT,
+    pid INTEGER,
+    pid_started_at TEXT,
+    boot_time TEXT,
+    wait_reason TEXT,
+    resume_after TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    start_args TEXT,
+    host TEXT,
+    pool TEXT,
+    task_type TEXT
+"""
+
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS runs ({RUNS_COLUMNS});
 
 CREATE TABLE IF NOT EXISTS run_steps (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,9 +66,57 @@ CREATE INDEX IF NOT EXISTS idx_run_steps_run_id ON run_steps(run_id);
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, updated_at);
 """
 
+# Columns a scheduler may change through `set_fields`.
+MUTABLE_FIELDS = frozenset({
+    "status", "wait_reason", "resume_after", "attempts", "start_args", "worktree", "branch", "pid",
+    "pid_started_at", "boot_time", "host", "pool", "task_type", "model", "session_id",
+    "error_code", "error_detail", "retryable", "cost_usd", "current_step",
+})
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Bring the database to SCHEMA_VERSION (v1 -> v2 rebuilds `runs`, keeping every row).
+
+    Runs in one immediate transaction, so concurrent openers serialize and the second one
+    finds the version already current (idempotent). Foreign keys stay off during the rebuild.
+    """
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < SCHEMA_VERSION:
+            old = [r[1] for r in conn.execute("PRAGMA table_info(runs)")]
+            if old:
+                conn.execute(f"CREATE TABLE runs_v2 ({RUNS_COLUMNS})")
+                keep = ", ".join(c for c in old if c != "kind")
+                conn.execute(f"INSERT INTO runs_v2 ({keep}) SELECT {keep} FROM runs")
+                conn.execute("DROP TABLE runs")
+                conn.execute("ALTER TABLE runs_v2 RENAME TO runs")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        for statement in SCHEMA.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _decode(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    data["projects"] = json.loads(data.pop("projects_json") or "[]")
+    data["retryable"] = bool(data["retryable"])
+    raw = data.get("start_args")
+    if isinstance(raw, str):
+        try:
+            data["start_args"] = json.loads(raw)
+        except ValueError:
+            data["start_args"] = None
+    return data
 
 
 class RunStore:
@@ -57,14 +125,24 @@ class RunStore:
     Lives in the active install's state root (machine-local, 0600).
     """
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, read_only: bool = False) -> None:
+        """`read_only` opens an existing database without creating, migrating or chmod-ing it
+        (and without creating WAL side files), for report commands that must write nothing."""
         self.db_path = Path(db_path)
+        self.read_only = read_only
         if self.db_path.is_symlink():
             raise ValueError(f"run store path must not be a symlink: {self.db_path}")
+        if read_only:
+            if not self.db_path.is_file():
+                raise FileNotFoundError(str(self.db_path))
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
+        conn = sqlite3.connect(str(self.db_path), timeout=15, isolation_level=None)
+        try:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA)
+            migrate(conn)
+        finally:
+            conn.close()
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
@@ -72,7 +150,13 @@ class RunStore:
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(str(self.db_path), timeout=15)
+        if self.read_only:
+            # With no WAL file there is no writer to miss; `immutable` then creates nothing.
+            wal = self.db_path.with_name(self.db_path.name + "-wal")
+            mode = "mode=ro" if wal.exists() else "immutable=1"
+            conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?{mode}", uri=True, timeout=15)
+        else:
+            conn = sqlite3.connect(str(self.db_path), timeout=15)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
@@ -230,9 +314,7 @@ class RunStore:
                 "SELECT step, status, detail, started_at, finished_at FROM run_steps WHERE run_id = ? ORDER BY id",
                 (run_id,),
             ).fetchall()
-            data = dict(row)
-            data["projects"] = json.loads(data.pop("projects_json") or "[]")
-            data["retryable"] = bool(data["retryable"])
+            data = _decode(row)
             data["steps"] = [dict(s) for s in steps]
             return data
 
@@ -246,13 +328,7 @@ class RunStore:
         params.append(limit)
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
-        out = []
-        for row in rows:
-            data = dict(row)
-            data["projects"] = json.loads(data.pop("projects_json") or "[]")
-            data["retryable"] = bool(data["retryable"])
-            out.append(data)
-        return out
+        return [_decode(row) for row in rows]
 
     def retryable_runs(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -260,10 +336,73 @@ class RunStore:
                 "SELECT * FROM runs WHERE status = 'failed' AND retryable = 1 ORDER BY updated_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        out = []
-        for row in rows:
-            data = dict(row)
-            data["projects"] = json.loads(data.pop("projects_json") or "[]")
-            data["retryable"] = True
-            out.append(data)
-        return out
+        return [_decode(row) for row in rows]
+
+    # -- scheduled (background) runs: quota waits and auto-continue ---------------------
+
+    def open_background(
+        self,
+        run_id: str,
+        task_type: str,
+        status: str = "running",
+        host: str | None = None,
+        pool: str | None = None,
+        model: str | None = None,
+        intake_ref: str | None = None,
+        worktree: str | None = None,
+        start_args: dict[str, Any] | None = None,
+        wait_reason: str | None = None,
+        resume_after: str | None = None,
+    ) -> None:
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO runs (run_id, channel, mode, model, status, current_step, created_at,
+                                  updated_at, kind, intake_ref, worktree, wait_reason, resume_after,
+                                  start_args, host, pool, task_type)
+                VALUES (?, 'scheduler', 'background', ?, ?, 'start', ?, ?, 'background', ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, model, status, now, now, intake_ref, worktree, wait_reason, resume_after,
+                 json.dumps(start_args) if start_args is not None else None, host, pool, task_type),
+            )
+
+    def set_fields(self, run_id: str, **fields: Any) -> None:
+        unknown = set(fields) - MUTABLE_FIELDS
+        if unknown:
+            raise ValueError(f"cannot set run fields: {sorted(unknown)}")
+        if isinstance(fields.get("start_args"), dict):
+            fields["start_args"] = json.dumps(fields["start_args"])
+        if not fields:
+            return
+        assignments = ", ".join(f"{k} = ?" for k in fields)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE runs SET {assignments}, updated_at = ? WHERE run_id = ?",
+                (*fields.values(), _now(), run_id),
+            )
+
+    def waiting_quota_runs(self) -> list[dict[str, Any]]:
+        """Background runs waiting for a quota reset, earliest `resume_after` first."""
+        with self._connect() as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM runs WHERE kind = 'background' AND status = 'waiting' "
+                    "AND wait_reason = 'quota' ORDER BY resume_after, created_at"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                if self.read_only:  # an unmigrated v1 database has no background runs
+                    return []
+                raise
+        return [_decode(row) for row in rows]
+
+    def claim_resume(self, run_id: str) -> bool:
+        """Conditionally take a quota-waiting run: `waiting` -> `running`, attempts + 1."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE runs SET status = 'running', wait_reason = NULL, resume_after = NULL, "
+                "attempts = attempts + 1, updated_at = ? "
+                "WHERE run_id = ? AND status = 'waiting' AND wait_reason = 'quota'",
+                (_now(), run_id),
+            )
+            return cur.rowcount == 1
