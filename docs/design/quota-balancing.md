@@ -70,7 +70,7 @@ Run statuses are the autopilot's (autopilot design sections 3 and 5): `running`,
 delivery.py quota refresh
 delivery.py quota status [--refresh]
 delivery.py quota pick --task-type T [--kind K] [--impl-host H]
-delivery.py run start --task-type T|--kind K --cwd DIR --prompt-file F [--intake REF] [--pool P] [--impl-host H] [--tools A,B] [--write|--no-write] [--timeout S] [--dry-run]
+delivery.py run start --task-type T|--kind K --cwd DIR --prompt-file F [--intake REF] [--pool P] [--impl-host H] [--tools A,B] [--write|--no-write] [--timeout S] [--out FILE] [--dry-run]
 delivery.py run resume-due [--dry-run]
 delivery.py run list [--status S]
 ```

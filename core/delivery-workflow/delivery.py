@@ -456,6 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--write", action=argparse.BooleanOptionalAction, default=None,
                    help="may the run edit files (default: yes for implement and chore, else no)")
     s.add_argument("--timeout", type=int, help="seconds before the run is killed (default 3600)")
+    s.add_argument("--out", help="write the agent's final text to this file (e.g. an off-host review)")
     s.add_argument("--dry-run", action="store_true", help="show the choice; start nothing, write nothing")
     s = rsub.add_parser("resume-due", help="resume one due quota-waiting run in its pinned pool and session")
     s.add_argument("--dry-run", action="store_true", help="list what is due; resume nothing")

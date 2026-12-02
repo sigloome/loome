@@ -315,6 +315,15 @@ class SnapshotRobustnessTest(Base):
         self.assertEqual(len(res["due"]), 1)
 
 
+    def test_out_file_gets_agent_text_and_run_table_does_not(self):
+        # [IN-3fbe9580] off-host review (RH-1) reads the reviewer's text back from --out
+        self.set_plan([{"out": {"status": "done", "session_id": "s-out", "text": "finding: x"}}])
+        out_file = self.work / "review.out"
+        self.start(task_type="review", out=str(out_file))
+        self.assertEqual(out_file.read_text(encoding="utf-8"), "finding: x")
+        self.assertNotIn("finding: x", json.dumps(quota_runs.list_runs(self.state, None, 10)))
+
+
 class RunRobustnessTest(Base):
     def test_start_exception_after_claim_leaves_manual_not_running(self):
         with mock.patch.object(quota_runs, "_execute", side_effect=RuntimeError("SECRET detail")):

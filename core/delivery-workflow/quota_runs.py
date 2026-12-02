@@ -366,9 +366,10 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
               impl_host: str | None = None, write_access: bool | None = None,
               dry_run: bool = False, timeout: int | None = None, tools: tuple[str, ...] = (),
               now: datetime.datetime | None = None, rng: random.Random | None = None,
-              root: Path | None = None) -> dict:
-    """Pick a pool and run one task. An admission-free building block: only the autopilot tick
-    (which owns admission and the worktree HEAD check) calls it, detached so it does not block.
+              root: Path | None = None, out: str | None = None) -> dict:
+    """Pick a pool and run one task. An admission-free building block, called by the autopilot
+    tick (which owns admission and the worktree HEAD check, and runs it detached) and by an
+    off-host review (reviewing-changes RH-1), which passes `out` to read the agent's text back.
 
     `write_access` (default: true for the task types in WRITE_TASK_TYPES) tells the host whether
     the run may edit files; it does not depend on `tools`, which may be empty.
@@ -428,6 +429,8 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
         res = _execute(runner, _start_request(args, pfile.read_text(encoding="utf-8"), None),
                        lambda pid: store.set_fields(run_id, pid=pid))
         _merge_result(state_root, sel["pool"], res, now)
+        if out:  # the agent's text goes to a file the caller names, never into the run table
+            Path(out).expanduser().write_text(res.text or "", encoding="utf-8")
         return {"started": True, **plan, "run": _record_result(store, run_id, res, cfg, snap, now, rng)}
     except ExecFailure as exc:
         code = exc.code
@@ -563,7 +566,7 @@ def dispatch(a, state_root: Path | None) -> tuple[dict, list[str]]:
         return start_run(state_root, cfg, task_type=a.task_type, kind=a.kind, cwd=a.cwd,
                          prompt_file=a.prompt_file, intake=a.intake, pool=a.pool,
                          impl_host=a.impl_host, write_access=a.write, dry_run=a.dry_run,
-                         timeout=a.timeout, tools=tools), warnings
+                         timeout=a.timeout, tools=tools, out=a.out), warnings
     if a.rcmd == "resume-due":
         return resume_due(state_root, cfg, dry_run=a.dry_run), warnings
     return list_runs(state_root, a.status, a.limit), warnings
