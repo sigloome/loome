@@ -19,8 +19,25 @@ handoff drafts for loome.
     before any external send; rejected drafts enter a 30-day suppression window.
   - **G4**: Idempotent send receipt (`sent.jsonl`) that prevents duplicate
     delivery and produces `reporter_notified` gate evidence.
+- `hitl.py`: HITL items for the autopilot loop (design: `docs/design/autopilot-and-hitl-loop.md` section 8).
+  - **Store**: `<state-root>/hitl/items.jsonl` (private, append-only events folded into items;
+    `open_item`, `get`, `list_items`, `close_item`, `answers_for_run`, `mark_consumed`, `due_defaults`).
+  - **Outlets**: modules declaring `OUTLET = "<name>"` in `adapters/*/handoff/outlet.py` or
+    `adapters/*/notify/outlet.py`, loaded by path and named in `<state-root>/config/autopilot.json`
+    `outlets` (default `["local"]`). Contract: `send(item, config) -> receipt`, optional
+    `reply(origin, text, config)` and `target(item, config)` (checked against the G2 allowlist).
+    G1 and G2 always apply, G4 keeps one receipt per (item, outlet), and G3 is skipped only when the
+    owner alone receives the notice.
+  - **Delivery**: `notify` runs `notify_policy` (a configured argv command: item JSON on stdin,
+    `send|hold|drop` on stdout; absent or failing means `send`), sends blocking items at once and
+    queues normal ones for `flush`. Held and dropped items are never re-sent.
+  - **Answers**: `answer` closes the item and dispatches by `origin.kind`: `run` drops a wake file in
+    `<state-root>/autopilot/wake/` (the tick resumes the run from `answers_for_run`); `chat_thread`
+    calls the origin outlet's `reply`.
+  - CLI: `delivery.py hitl list [--all]`, `hitl show <id>`, `hitl answer <id> <choice> [--text ..] --by <who>`.
 
 ## Boundary
 
 `core/handoff/` names no specific messaging tool, git host, or work tracker.
-External delivery is delegated dynamically to `adapters/<adapter>/handoff/sender.py`.
+External delivery is delegated dynamically to `adapters/<adapter>/handoff/sender.py`
+(drafts) and to outlet modules (HITL items).

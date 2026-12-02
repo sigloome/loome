@@ -42,6 +42,7 @@ import pure  # noqa: E402
 import signals as signals_mod  # noqa: E402
 import testing  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
+from core.handoff import hitl as hitl_items  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
 from model import PROMOTED_INTAKE_STATES, lead  # noqa: E402
 
@@ -310,6 +311,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--repo")
     s.add_argument("--priority", choices=intake.PRIORITIES)
     s.add_argument("--interactive", action="store_true", help="whether an interactive session is active")
+
+    s = hitlsub.add_parser("list", help="open HITL items; sends the queued ones first")
+    s.add_argument("--all", action="store_true", help="include closed items")
+    s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
+    s = hitlsub.add_parser("show", help="show one HITL item")
+    s.add_argument("item_id")
+    s = hitlsub.add_parser("answer", help="answer a HITL item by id; dispatches to its origin")
+    s.add_argument("item_id")
+    s.add_argument("choice", help="one of the item's choices, or free text when it has none")
+    s.add_argument("--text", help="extra text delivered with the answer")
+    s.add_argument("--by", required=True, help="who answers")
+    s.add_argument("--confirm", action="store_true", help="G3 confirmation for a reply into a non-owner thread")
 
     cbp = sub.add_parser("callbacks", help="declarative callback outbox and manual emission")
     cbsub = cbp.add_subparsers(dest="cbcmd", required=True)
@@ -810,6 +823,8 @@ def run(a):
         )
     if a.cmd == "lease":
         return leases.run(lease_dir(a), a.lcmd, a), warnings
+    if a.cmd == "hitl" and a.hitlcmd in ("list", "show", "answer"):
+        return run_hitl(a), warnings
     if a.cmd == "observe":
         sr = cfg.state_root()
         if sr is None:
@@ -1375,6 +1390,40 @@ def ports_command(conf, a):
         os.execvpe(out["command"][0], out["command"], {**os.environ, **out["env"]})
     except OSError as exc:
         raise ports.PortsError(f"cannot start {out['command'][0]}: {exc}", "exec") from exc
+
+
+def _origin_summary(origin: dict) -> dict:
+    keys = ("kind", "mode", "run_id", "outlet", "owner_only")
+    return {k: origin[k] for k in keys if k in origin}
+
+
+def run_hitl(a):
+    """`hitl list|show|answer`: the private HITL item store (core/handoff/hitl.py)."""
+    sr = cfg.state_root()
+    if sr is None:
+        raise hitl_items.HitlError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    try:  # routing and the G2 allowlist read project config; the commands still work without it
+        delivery = cfg.load(a.config).delivery
+    except cfg.ConfigError:
+        delivery = {}
+    handoff_cfg = delivery.get("handoff") if isinstance(delivery.get("handoff"), dict) else {}
+    ctx = {"loome_root": LOOME_ROOT, "handoff_cfg": handoff_cfg, "delivery_cfg": delivery}
+    if a.hitlcmd == "show":
+        return hitl_items.get(sr, a.item_id)
+    if a.hitlcmd == "answer":
+        return hitl_items.answer(
+            sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, **ctx)
+    flushed = hitl_items.flush(sr, **ctx)
+    items = hitl_items.list_items(sr, status=None if a.all else "open")
+    return {
+        "flushed": flushed,
+        "items": [
+            {"id": i["id"], "status": i["status"], "hitl_type": i["hitl_type"], "title": i["title"],
+             "choices": i["choices"], "recommended": i["recommended"], "deadline": i["deadline"],
+             "urgency": i["urgency"], "origin": _origin_summary(i.get("origin") or {})}
+            for i in items
+        ],
+    }
 
 
 def passthrough(args) -> int:

@@ -1,0 +1,170 @@
+"""DingTalk HITL outlet for `core/handoff/hitl.py`.
+
+`send(item, config)` delivers a HITL item to the owner; `reply(origin, text, config)` posts a
+normal message into a chat thread. Both go through the existing handoff sender
+(`sender.send`, which sanitizes and shells out to `dws`), so HTTP and redaction are not
+re-implemented here.
+
+Gap: the existing outbound path (`dws +dm`, `chat message send-by-bot`) carries text only.
+`build_card` produces the interactive-card payload (one button per choice, callback value
+`{"hitl_id", "choice"}`, recommended choice marked) as a pure function, but until a card
+send path exists the delivered message is the text rendering of that card (`delivered_as`
+in the receipt says which).
+
+Python standard library only.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+HERE = Path(__file__).resolve().parent
+LOOME_ROOT = HERE.parents[2]
+if str(LOOME_ROOT) not in sys.path:
+    sys.path.insert(0, str(LOOME_ROOT))
+
+from adapters.dingtalk.handoff import sender  # noqa: E402
+
+OUTLET = "dingtalk"
+_ID_RE = re.compile(r"^H-[A-Za-z0-9]{4,32}$")
+_NESTED_KEYS = ("value", "actionValue", "params", "cardPrivateData", "callbackData")
+
+
+def build_card(item: dict[str, Any]) -> dict[str, Any]:
+    """Interactive card for an item: title, body and one button per choice (pure)."""
+    recommended = item.get("recommended")
+    buttons = [
+        {
+            "text": f"{c} (recommended)" if c == recommended else c,
+            "value": {"hitl_id": item["id"], "choice": c},
+            "recommended": c == recommended,
+        }
+        for c in (item.get("choices") or [])
+    ]
+    return {
+        "title": item.get("title") or "",
+        "body": item.get("body") or "",
+        "buttons": buttons,
+        "free_text": not buttons,
+        "deadline": item.get("deadline"),
+    }
+
+
+def render_text(item: dict[str, Any]) -> str:
+    """Text rendering of the card, for transports that cannot show buttons."""
+    card = build_card(item)
+    lines = [card["title"]]
+    if card["body"]:
+        lines.append(card["body"])
+    if card["deadline"]:
+        lines.append(f"deadline: {card['deadline']}")
+    for n, btn in enumerate(card["buttons"], 1):
+        lines.append(f"{n}. {btn['text']}")
+    if card["buttons"]:
+        lines.append(f"answer: hitl answer {item['id']} <choice> --by <you>")
+    else:
+        lines.append(f"answer: hitl answer {item['id']} <text> --by <you>")
+    return "\n".join(lines)
+
+
+def parse_card_action(payload: Any) -> tuple[str, str]:
+    """`(hitl_id, choice)` from a card button callback; raises ValueError when malformed.
+
+    The caller (the bot's card handler) must check that the clicker is the owner.
+    """
+    if isinstance(payload, (str, bytes)):
+        try:
+            payload = json.loads(payload)
+        except ValueError as exc:
+            raise ValueError(f"card action is not JSON: {exc}") from exc
+    for _ in range(3):
+        if not isinstance(payload, dict):
+            break
+        if "hitl_id" in payload:
+            break
+        inner = next((payload[k] for k in _NESTED_KEYS if k in payload), None)
+        if isinstance(inner, str):
+            try:
+                inner = json.loads(inner)
+            except ValueError:
+                inner = None
+        if inner is None:
+            break
+        payload = inner
+    if not isinstance(payload, dict):
+        raise ValueError("card action has no HITL payload")
+    hitl_id, choice = payload.get("hitl_id"), payload.get("choice")
+    if not isinstance(hitl_id, str) or not _ID_RE.fullmatch(hitl_id):
+        raise ValueError(f"card action has an invalid hitl_id: {hitl_id!r}")
+    if not isinstance(choice, str) or not choice.strip():
+        raise ValueError("card action has no choice")
+    return hitl_id, choice.strip()
+
+
+def _owner_id(config: dict[str, Any]) -> str | None:
+    ac = config.get("autopilot") if isinstance(config.get("autopilot"), dict) else {}
+    oc = ac.get("outlet_config") if isinstance(ac.get("outlet_config"), dict) else {}
+    mine = oc.get(OUTLET) if isinstance(oc.get(OUTLET), dict) else {}
+    if isinstance(mine.get("owner"), str) and mine["owner"].strip():
+        return mine["owner"].strip()
+    route = config.get("route") if isinstance(config.get("route"), dict) else {}
+    addr = route.get("target_address") if isinstance(route.get("target_address"), dict) else {}
+    if addr.get("kind") == "dm" and addr.get("adapter") == OUTLET and addr.get("target"):
+        return str(addr["target"])
+    return None
+
+
+def target(item: dict[str, Any], config: dict[str, Any]) -> dict[str, str] | None:
+    """The owner DM this outlet sends to; core checks it against the G2 allowlist."""
+    owner = _owner_id(config)
+    return {"adapter": OUTLET, "target_kind": "dm", "target": owner} if owner else None
+
+
+def send(item: dict[str, Any], config: dict[str, Any], *, run_cmd: Callable[..., Any] | None = None) -> dict[str, Any]:
+    """Send the item to the owner; returns a receipt and never raises."""
+    owner = _owner_id(config)
+    if not owner:
+        return {"ok": False, "outlet": OUTLET, "error": "no owner DM target configured"}
+    draft = {"target_kind": "dm", "target": owner, "body": render_text(item)}
+    try:
+        res = sender.send(draft, **({"run_cmd": run_cmd} if run_cmd else {}))
+    except Exception as exc:  # noqa: BLE001 - failures are receipts, not crashes
+        return {"ok": False, "outlet": OUTLET, "error": str(exc)}
+    return {
+        "ok": True,
+        "outlet": OUTLET,
+        "external_ref": res.get("external_ref"),
+        "delivered_as": "text",
+        "card": build_card(item),
+    }
+
+
+def _thread_target(origin: dict[str, Any]) -> tuple[str, str] | None:
+    thread = origin.get("thread") if isinstance(origin.get("thread"), dict) else origin
+    kind, tgt = thread.get("target_kind"), thread.get("target")
+    if kind in ("group", "dm") and tgt:
+        return kind, str(tgt)
+    conv = thread.get("conversation_type")
+    if conv == "group" and thread.get("conversation_id"):
+        return "group", str(thread["conversation_id"])
+    if conv == "direct" and (thread.get("actor_id") or thread.get("conversation_id")):
+        return "dm", str(thread.get("actor_id") or thread["conversation_id"])
+    return None
+
+
+def reply(origin: dict[str, Any], text: str, config: dict[str, Any] | None = None, *,
+          run_cmd: Callable[..., Any] | None = None) -> dict[str, Any]:
+    """Post a normal message to the originating thread (through the handoff sender)."""
+    dest = _thread_target(origin)
+    if dest is None:
+        return {"ok": False, "outlet": OUTLET, "error": "origin has no usable thread target"}
+    draft = {"target_kind": dest[0], "target": dest[1], "body": text}
+    try:
+        res = sender.send(draft, **({"run_cmd": run_cmd} if run_cmd else {}))
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "outlet": OUTLET, "error": str(exc)}
+    return {"ok": True, "outlet": OUTLET, "external_ref": res.get("external_ref")}
