@@ -185,10 +185,36 @@ def parallelism(cwd: str | None) -> tuple[str, str]:
     return PARALLELISM_DEFAULT, "default"
 
 
-def parallelism_text(cwd: str | None) -> str:
+_HOST_RE = re.compile(r"^[a-z0-9-]+$")
+
+
+def host_parallelism_hint(value: str, host: str | None, core: Path = CORE) -> str | None:
+    """One-line host-specific parallelism guidance from adapters/<host>/parallelism.json, if present."""
+    if not host or not _HOST_RE.match(host):
+        return None
+    path = core.parent / "adapters" / host / "parallelism.json"
+    try:
+        if any(p.is_symlink() for p in (core.parent / "adapters", path.parent, path)) or not path.is_file():
+            return None
+        with path.open("rb") as fh:
+            raw = fh.read(CONFIG_LIMIT + 1)
+        if len(raw) > CONFIG_LIMIT:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    hint = data.get(value) if isinstance(data, dict) else None
+    return hint.strip() if isinstance(hint, str) and hint.strip() else None
+
+
+def parallelism_text(cwd: str | None, host: str | None = None, core: Path = CORE) -> str:
     value, source = parallelism(cwd)
     where = "loome's default" if source == "default" else source
-    return f"Parallelism setting: `{value}` (from {where}).\n"
+    out = f"Parallelism setting: `{value}` (from {where}).\n"
+    hint = host_parallelism_hint(value, host, core)
+    if hint:
+        out += f"Host parallelism: {hint}\n"
+    return out
 
 
 def project_rules(cwd: str | None) -> str | None:
@@ -475,7 +501,17 @@ def combined(rules: str | None, project: str | None, personal: str | None,
     return text or None
 
 
-def main() -> int:
+def _parse_host_arg(argv: list[str]) -> str | None:
+    for i, arg in enumerate(argv):
+        if arg == "--host" and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith("--host="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
     try:
         payload = json.loads(sys.stdin.read() or "{}")
     except ValueError:
@@ -485,9 +521,12 @@ def main() -> int:
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     if repo_install_elsewhere(cwd):
         return 0
+    host = (_parse_host_arg(args)
+            or os.environ.get("LOOME_HOST")
+            or (payload.get("host") if isinstance(payload.get("host"), str) else None))
     rules = rules_text()
     if rules:
-        rules = f"{rules}\n{parallelism_text(cwd)}"
+        rules = f"{rules}\n{parallelism_text(cwd, host=host)}"
     fb_text, commit_ps4 = feedback_notice(cwd)
     notices = "".join(n for n in (pending_decision_notice(), fb_text) if n) or None
     text = combined(rules, project_rules(cwd), personal_rules(cwd),

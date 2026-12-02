@@ -4,7 +4,7 @@
       "kind": "hook",
       "id": "session-rules",
       "event": "session_start",
-      "command": "f=\"{loome}/core/hooks/session_rules.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\""
+      "command": "f=\"{loome}/core/hooks/session_rules.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" --host {host}"
     },
     {
       "kind": "hook",

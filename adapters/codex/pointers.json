@@ -36,6 +36,12 @@
       "scopes": ["user"]
     },
     {
+      "kind": "parallelism-host",
+      "file": ".codex/config.toml",
+      "dir_env": {"CODEX_HOME": ".codex"},
+      "scopes": ["user"]
+    },
+    {
       "kind": "permissions-host",
       "file": ".codex/rules/loome.rules",
       "dir_env": {"CODEX_HOME": ".codex"}

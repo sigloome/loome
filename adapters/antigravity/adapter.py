@@ -69,7 +69,7 @@ def render_hook(hook: dict, event: str, ctx: dict) -> dict:
     ref = ctx["ref"]
     # hook_bridge.py exports LOOME_ROOT from its own resolved path so repo-install
     # inner commands do not re-evaluate `git rev-parse` inside a tool Cwd outside the repo.
-    inner = hook["command"].replace("{loome}", "$LOOME_ROOT")
+    inner = hook["command"].replace("{loome}", "$LOOME_ROOT").replace("{host}", ctx.get("host_name", "antigravity"))
     bridge = f"{ref}/adapters/antigravity/hook_bridge.py"
     fallback = _FALLBACK_OUTPUT.get(event, "{}")
     command = (f'f="{bridge}"; [ -f "$f" ] || {{ printf \'{fallback}\\n\'; exit 0; }}; '

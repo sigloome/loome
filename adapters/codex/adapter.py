@@ -355,6 +355,32 @@ def render_posture(posture: dict, env: str, ctx: dict) -> dict:
     return out
 
 
+# --- parallelism (parallelism-host) -----------------------------------------------
+# Verified on codex-cli 0.163.0 (`codex debug prompt-input` + `codex features list`):
+# `agents.max_concurrent_threads_per_session` caps spawned child threads (excluding
+# root); `off` sets 1 so single-subagent delegation still works without fan-out.
+
+
+def render_parallelism(level: str, ctx: dict) -> list:
+    """(path, value) pairs for $CODEX_HOME/config.toml."""
+    if level == "max":
+        return [
+            (["features", "multi_agent"], True),
+            (["agents", "max_concurrent_threads_per_session"], 6),
+            (["agents", "max_depth"], 1),
+        ]
+    if level == "conservative":
+        return [
+            (["features", "multi_agent"], True),
+            (["agents", "max_concurrent_threads_per_session"], 2),
+            (["agents", "max_depth"], 1),
+        ]
+    return [
+        (["agents", "max_concurrent_threads_per_session"], 1),
+        (["agents", "max_depth"], 1),
+    ]
+
+
 # --- restore: project trust (machine layer) ------------------------------------
 
 
@@ -563,6 +589,9 @@ def migrate_read_user(ctx: dict) -> dict:
                                  "layer": "machine", "why": "no loome form; stays on this machine"})
         for key in sorted(set(data) - {"mcp_servers", "approval_policy", "sandbox_mode",
                                        "sandbox_workspace_write"}):
+            if isinstance(data[key], dict) and data[key] and all(
+                    loome_wrote([key, k], v) for k, v in data[key].items()):
+                continue
             out["notes"].append({"source": src, "item": key, "layer": "machine",
                                  "why": "model, trust and other host settings stay on this machine"})
     out["rules"] = _read_rules(home / "rules", label, "user")

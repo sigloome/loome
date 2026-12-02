@@ -72,7 +72,7 @@ class RegistrationTests(LoomeTestCase):
             "PermissionRequest", "PostToolUse", "PostToolUseFailure",
             "PreToolUse", "SessionStart", "Stop", "UserPromptSubmit",
         ])
-        rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f"'
+        rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f" --host claude-code'
         # No matcher: Claude runs it for every source, including "compact".
         self.assertEqual(claude["SessionStart"], [{"hooks": [{"type": "command", "command": rules_cmd}]}])
         self.assertEqual([e["matcher"] for e in claude["PreToolUse"]],
@@ -97,7 +97,8 @@ class RegistrationTests(LoomeTestCase):
         ])
         self.assertEqual(self.commands(codex["PreToolUse"]),
                          [self.commands(claude["PreToolUse"])[0], self.commands(claude["PreToolUse"])[2]])
-        self.assertEqual(self.commands(codex["SessionStart"]), [rules_cmd])
+        codex_rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f" --host codex'
+        self.assertEqual(self.commands(codex["SessionStart"]), [codex_rules_cmd])
         self.assertEqual(self.commands(codex["UserPromptSubmit"]), self.commands(claude["UserPromptSubmit"]))
         self.assertEqual(self.commands(codex["Stop"]), self.commands(claude["Stop"]))
         self.assertIn('signal_hook.py', self.commands(codex["PostToolUse"])[0])

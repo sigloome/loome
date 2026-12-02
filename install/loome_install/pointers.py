@@ -54,6 +54,13 @@ Some declarations expand into those records instead of naming one directly:
                   (posture-values.json next to the ledger), or the lines of
                   a managed-file whose name holds `{env}` (one file per
                   environment, any of which is found by its header)
+  parallelism-host
+                  where a host keeps its concurrency and multi-agent settings
+                  (user scope); the adapter's render_parallelism(level, ctx)
+                  turns the install's `parallelism` (`max`, `conservative`,
+                  `off`; default `max`) into json-members or toml-keys,
+                  recognised by the install's record of the values it wrote
+                  (parallelism-values.json next to the ledger)
 
 Install removes the pointers it finds that are no longer desired and writes
 the missing ones; uninstall removes every pointer it finds.
@@ -309,6 +316,31 @@ def _frontmatter_kind(path: Path) -> str | None:
     return None
 
 
+def _frontmatter_parallelism(path: Path) -> set[str] | None:
+    """metadata.loome-parallelism in a SKILL.md frontmatter (comma-separated tiers), or None."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        m = re.match(r"\s+loome-parallelism:\s*(.*?)\s*$", line)
+        if m:
+            raw = m.group(1).strip("'\"[] ")
+            levels = {part.strip().strip("'\"") for part in raw.split(",") if part.strip()}
+            bad = sorted(levels - set(PARALLELISM_LEVELS))
+            if bad:
+                raise LoomeError(f"{path}: unknown loome-parallelism value(s) {', '.join(bad)}")
+            return levels or None
+    return None
+
+
+def _skill_adapter_host(skill: str) -> str | None:
+    """Adapter host name for a skill living under adapters/<host>/..., else None."""
+    parts = skill.split("/")
+    return parts[1] if len(parts) > 2 and parts[0] == "adapters" else None
+
+
 def _expand_value(value, scope: Scope):
     if isinstance(value, str):
         return value.replace("{loome}", scope.ref).replace("{loome_root}", str(scope.root))
@@ -421,6 +453,15 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
                         and current == json.dumps(rec["value"]):
                     continue  # the user's own identical setting: already in effect, stays theirs
                 out.append(rec)
+        elif kind == "parallelism-host":
+            owned = _owned(scope, PARALLELISM_RECORD)
+            for rec in parallelism_records(tree, spec, scope):
+                current = (_json_value if rec["kind"] == "json-member" else _toml_value)(
+                    scope, rec["file"], rec["path"])
+                if current is not None and _rule_id(rec) not in owned \
+                        and current == json.dumps(rec["value"]):
+                    continue  # the user's own identical setting: already in effect, stays theirs
+                out.append(rec)
         elif kind == "hook-trust":
             pass  # needs the hook records; computed below
         elif kind == "uses-format":
@@ -435,7 +476,18 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
         elif kind == "skill-links":
             base = host_file(spec, scope, spec["dir"]).rstrip("/")
             served = spec_hosts(spec, specs)
+            level = parallelism_level(scope)
             for skill in skills:
+                owner_host = _skill_adapter_host(skill)
+                if owner_host is not None and served != {owner_host}:
+                    continue
+                skill_md = tree / skill / "SKILL.md"
+                if not skill_md.is_file():
+                    skill_md = scope.root / skill / "SKILL.md"
+                if skill_md.is_file():
+                    allowed_tiers = _frontmatter_parallelism(skill_md)
+                    if allowed_tiers is not None and level not in allowed_tiers:
+                        continue
                 hosts = limits.get(Path(skill).name)
                 if hosts is not None and not served & set(hosts):
                     continue
@@ -479,7 +531,8 @@ def _hook_records(tree: Path, host: dict, hooks: list[dict], scope: Scope) -> li
     skip = set(host.get("skip_hooks") or ())
     mod = load_module(tree, host)
     render = getattr(mod, "render_hook", None)
-    ctx = adapter_context(scope, host) if render is not None else None
+    host_name = Path(host["declared_by"]).name
+    ctx = dict(adapter_context(scope, host), host_name=host_name) if render is not None else None
     for hook in hooks:
         event = host["events"].get(hook["event"])
         if not event or hook.get("id") in skip:
@@ -487,7 +540,8 @@ def _hook_records(tree: Path, host: dict, hooks: list[dict], scope: Scope) -> li
         if render is not None:
             value = render(hook, event, ctx)
         else:
-            handler = {"type": "command", "command": hook["command"].replace("{loome}", ref)}
+            cmd = hook["command"].replace("{loome}", ref).replace("{host}", host_name)
+            handler = {"type": "command", "command": cmd}
             if "timeout" in hook:
                 handler["timeout"] = hook["timeout"]
             value = {"matcher": hook["matcher"]} if hook.get("matcher") else {}
@@ -751,6 +805,59 @@ def host_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
 
 PERMISSION_RECORD = "permission-rules.json"  # in the install root, next to the ledger
 POSTURE_RECORD = "posture-values.json"  # the posture values this install wrote, same place
+PARALLELISM_RECORD = "parallelism-values.json"  # host parallelism settings this install wrote
+PARALLELISM_LEVELS = ("max", "conservative", "off")
+PARALLELISM_DEFAULT = "max"
+
+
+def parallelism_level(scope: Scope) -> str:
+    """The install's `parallelism` setting (`max`, `conservative`, `off`; default `max`)."""
+    path = scope.root / CONFIG_FILE
+    if path.is_symlink():
+        raise LoomeError(f"{path}: is a symlink; refusing to read parallelism")
+    if not path.is_file():
+        return PARALLELISM_DEFAULT
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:
+        raise LoomeError(f"cannot read {path}: {exc}") from exc
+    if not isinstance(cfg, dict) or cfg.get("parallelism") is None:
+        return PARALLELISM_DEFAULT
+    value = cfg["parallelism"]
+    if value not in PARALLELISM_LEVELS:
+        raise LoomeError(f"{path}: parallelism must be one of {', '.join(PARALLELISM_LEVELS)}")
+    return value
+
+
+def parallelism_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
+    """Host settings the adapter renders from the install's `parallelism` setting."""
+    if scope.kind != "user":
+        return []
+    level = parallelism_level(scope)
+    mod = load_module(tree, spec)
+    if mod is None or not hasattr(mod, "render_parallelism"):
+        raise LoomeError(f"{spec['declared_by']}: parallelism-host needs a module with render_parallelism()")
+    rendered = mod.render_parallelism(level, adapter_context(scope, spec))
+    file = host_file(spec, scope)
+    kind = "json-member" if file.endswith(".json") else "toml-key"
+    return [{"kind": kind, "file": file, "path": list(path), "value": value,
+             "owned": True, "record": PARALLELISM_RECORD} for path, value in rendered]
+
+
+def _parallelism_found(spec: dict, scope: Scope) -> list[dict]:
+    """loome's parallelism settings on disk: recorded values that still match disk."""
+    file = host_file(spec, scope)
+    kind = "json-member" if file.endswith(".json") else "toml-key"
+    reader = _json_value if kind == "json-member" else _toml_value
+    out = []
+    for raw in sorted(_owned(scope, PARALLELISM_RECORD)):
+        f, path, value = json.loads(raw)
+        if f != file:
+            continue
+        if reader(scope, f, path) == json.dumps(value):
+            out.append({"kind": kind, "file": f, "path": path, "value": value,
+                        "owned": True, "record": PARALLELISM_RECORD})
+    return out
 
 
 def posture_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
@@ -1025,6 +1132,9 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
         elif s.get("kind") == "posture-host" and scope.kind == "user":
             for rec in _posture_found(s, scope):
                 add(rec)
+        elif s.get("kind") == "parallelism-host" and scope.kind == "user":
+            for rec in _parallelism_found(s, scope):
+                add(rec)
         elif s.get("kind") == "hook-host":
             # Hook entries are recognised by command path, under every mapped event.
             for event in s["events"].values():
@@ -1260,8 +1370,9 @@ def blocker(scope: Scope, rec: dict, freed: set) -> str | None:
                 return f"{rec['file']}: {'.'.join(rec['path'][:depth + 1])} is not a table"
         here = node.get(rec["path"][-1]) if isinstance(node, dict) else None
         if here is not None and ("toml-key", rec["file"], tuple(rec["path"])) not in freed:
+            where = "your loome config" if rec.get("record") == PARALLELISM_RECORD else "your env repo's posture"
             return (f"{rec['file']}: {'.'.join(rec['path'])} is already set to {json.dumps(here)} "
-                    "(not loome's; remove it or put it in your env repo's posture)")
+                    f"(not loome's; remove it or put it in {where})")
         return None
     if kind == "managed-file":
         path = host / rec["file"]
@@ -1330,13 +1441,13 @@ def apply(scope: Scope, rec: dict) -> None:
         mode = _mode(file) or (0o600 if scope.kind == "user" else None)
         write_atomic(file, dump_json(data), mode=mode)
         if rec.get("owned"):
-            _set_owned(scope, rec, True, POSTURE_RECORD)
+            _set_owned(scope, rec, True, rec.get("record", POSTURE_RECORD))
     elif kind == "toml-key":
         file = host / rec["file"]
         write_atomic(file, toml_set_key(_read_text(file), rec["path"], rec["value"]).encode("utf-8"),
                      mode=_mode(file) or 0o600)
         if rec.get("owned"):
-            _set_owned(scope, rec, True, POSTURE_RECORD)
+            _set_owned(scope, rec, True, rec.get("record", POSTURE_RECORD))
     elif kind == "managed-file":
         write_atomic(host / rec["file"], rec["content"].encode("utf-8"))
     elif kind == "agents-md":
@@ -1407,7 +1518,7 @@ def remove(scope: Scope, rec: dict) -> None:
                 file.unlink()
                 rmdir_empty(file.parent, host)
         if rec.get("owned"):
-            _set_owned(scope, rec, False, POSTURE_RECORD)
+            _set_owned(scope, rec, False, rec.get("record", POSTURE_RECORD))
     elif kind == "toml-key":
         file = host / rec["file"]
         if file.is_file():
@@ -1418,7 +1529,7 @@ def remove(scope: Scope, rec: dict) -> None:
                 file.unlink()
                 rmdir_empty(file.parent, host)
         if rec.get("owned"):
-            _set_owned(scope, rec, False, POSTURE_RECORD)
+            _set_owned(scope, rec, False, rec.get("record", POSTURE_RECORD))
     elif kind == "managed-file":
         file = host / rec["file"]
         if file.is_file():

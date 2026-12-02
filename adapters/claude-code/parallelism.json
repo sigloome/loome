@@ -1,0 +1,5 @@
+{
+  "max": "Use parallel Agent calls (isolation:\"worktree\" for writers), /batch for uniform bulk edits, and skill claude-agent-teams for 3+ tracks.",
+  "conservative": "Parallel Agent calls only for large independent slices; do not use Agent Teams or /batch.",
+  "off": "Run sequentially (no background agents or parallel fan-out; single foreground Agent allowed)."
+}

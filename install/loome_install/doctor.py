@@ -93,10 +93,10 @@ def diagnose(scope: Scope, trusted_root: Path | None = None) -> tuple[list[str],
             continue
         rel = path.relative_to(root).as_posix()
         # secrets.env is the machine layer's default secret store (secrets.py), kept on uninstall.
-        # permission-rules.json and posture-values.json record loome's own host permission
-        # rules and posture values (pointers.py).
+        # permission-rules.json, posture-values.json and parallelism-values.json record loome's
+        # own host permission rules, posture values and parallelism values (pointers.py).
         if path.is_dir() or rel in (LEDGER_NAME, "secrets.env", "permission-rules.json",
-                                    "posture-values.json") \
+                                    "posture-values.json", "parallelism-values.json") \
                 or is_excluded(Path(rel)):
             continue
         if rel not in led["files"]:

@@ -541,11 +541,12 @@ def collect_user(source: Path) -> list[dict]:
     """Every adapter's migrate_read_user(ctx) result, in adapter order."""
     scope = user_scope()
     ctx = pointers.adapter_context(scope)
-    # Posture values loome itself wrote into host files (from an environment, possibly in a
-    # lossy host form) are not the user's own settings: adapters skip them.
+    # Posture and parallelism values loome itself wrote into host files are not the
+    # user's own settings: adapters skip them.
     ctx["loome_values"] = {
         json.dumps([str((scope.host / f).resolve()), list(path)]): value
-        for f, path, value in (json.loads(r) for r in pointers._owned(scope, pointers.POSTURE_RECORD))}
+        for rec_name in (pointers.POSTURE_RECORD, pointers.PARALLELISM_RECORD)
+        for f, path, value in (json.loads(r) for r in pointers._owned(scope, rec_name))}
     loome_rules: dict[str, set[str]] = {}
     for f, _path, value in (json.loads(r) for r in pointers._owned(scope)):
         if isinstance(value, str):

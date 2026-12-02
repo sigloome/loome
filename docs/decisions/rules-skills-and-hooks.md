@@ -2,6 +2,45 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-02 (host-specific parallelism adaptation across Claude Code, Codex and Antigravity, with L1–L3 verification)
+
+Labels: type=product, scope=loome
+
+The user asked to adapt loome's `parallelism` tiers (`max`, `conservative`, `off`) to each supported host's native configuration and orchestration capabilities, starting with loome's three existing hosts (Claude Code, Codex, Antigravity), enabling heavy orchestration (`agy` swarm, Claude Code Agent Teams) together with `max` by default, moving `agy-auto-swarm` from `loome-env` into loome's Antigravity adapter, and verifying every tier with L1/L2 automated tests plus a low-token L3 live-model verification harness.
+
+- **Three-host scope:** Claude Code, Codex, and Antigravity. `core/` remains strictly host-neutral; host-specific config rendering, skills, and one-line session guidance live only inside `adapters/<host>/`.
+- **Hard host config via `parallelism-host` (user scope, tracked in `parallelism-values.json`):**
+  - **Claude Code (`~/.claude/settings.json`):** `max` sets `env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "1"` and `teammateMode = "auto"`; `conservative` clears loome-owned parallelism keys; `off` sets `env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1"` (blocks background concurrency while still permitting a single foreground `Agent` call).
+  - **Codex (`$CODEX_HOME/config.toml`):** `max` sets `features.multi_agent = true`, `agents.max_concurrent_threads_per_session = 6`, `agents.max_depth = 1`; `conservative` sets `features.multi_agent = true`, `agents.max_concurrent_threads_per_session = 2`, `agents.max_depth = 1`; `off` sets `agents.max_concurrent_threads_per_session = 1`, `agents.max_depth = 1`. Verified against `codex-cli 0.163.0` (`codex debug prompt-input`).
+  - **Antigravity:** no settings file key for parallelism/swarm (App `config.json` is Language Server-owned; CLI `settings.json` has no parallelism knob); enforced via skill gating and `SessionStart` guidance.
+- **Host-scoped adapter skills & tier gating (`pointers.py` `skill-links`):**
+  - Skills under `adapters/<host>/skills/` link only to their owning host (preferring that host's dedicated `skill-links` directory so Antigravity-only skills do not leak into Codex via `.agents/skills`).
+  - Skills may declare `metadata.loome-parallelism` (e.g. `max`) so `install`/`doctor`/`uninstall` link them only when the install's `parallelism` matches.
+  - `agy-auto-swarm` moves from `loome-env` into `adapters/antigravity/skills/agy-auto-swarm/` (`loome-parallelism: max`); `adapters/claude-code/skills/claude-agent-teams/` (`loome-parallelism: max`) provides the matching rubric for Claude Code Agent Teams.
+- **Host-specific `SessionStart` guidance within budget:** `core/hooks/pointers.json` passes `--host {host}` to `session_rules.py` (`_hook_records` expands `{host}` from the host adapter name); `session_rules.py` reads `<install>/adapters/<host>/parallelism.json` for the effective tier (respecting user > project > default precedence) and appends one compact `Host parallelism: ...` line while keeping `SessionStart` + project `rules.md` within both `CLAUDE_CAP` (10,000 chars) and `CODEX_TOKEN_CAP` (2,500 tokens).
+- **Three-layer verification:**
+  - **L1 (`dev/tests/test_parallelism.py`, in `dev/check.sh`):** 3 hosts × 3 tiers matrix for rendering, idempotency, tier-switch cleanup, `doctor` drift, `uninstall`, conflict protection, skill host isolation + tier gating, and `SessionStart` budget/output.
+  - **L2 (`dev/tests/test_parallelism.py`, in `dev/check.sh`, skips only if binary absent):** validates rendered configs and hooks against real local `codex`, `claude`, and `agy` binaries in isolated fake `HOME`/`CODEX_HOME`.
+  - **L3 (`dev/bench/parallelism/verify_parallelism.py`, manual/opt-in, low-token):** runs minimal-token live model probes (`--model haiku` / lightweight Flash, tiny synthetic 3-file read-only fixture, strict turn/token caps) on Claude Code and Antigravity across tiers to verify actual parallel vs sequential tool behavior (Codex has no model quota on this machine).
+
+### 用户原话
+
+> loome 的 parallelism 我想加上各个 agent 的适配，比如 agy 的 swarm。先调研一下其他 agent 都有啥类似的配置或者内置能力吗
+
+On scope ("先只适配 loome 现有的三个宿主（Claude Code / Codex / Antigravity）") and enabling heavy orchestration (`agy swarm`, `Claude Code Agent Teams`) under `max`:
+
+> 这 3 个
+> 默认一起开
+
+On testing:
+
+> 并且需要用测试用例验证各个档位的能力是否匹配预期
+
+On the proposed 3-host × 3-tier mapping, migrating `agy-auto-swarm` from `loome-env` into loome, and L1/L2 + low-token L3 verification:
+
+> 是
+> l3，但是需要尽量少消耗 token
+
 ## 2026-12-01 (parallel browser verification and reviews, plus opt-in host auto-swarm)
 
 Labels: type=process, scope=loome

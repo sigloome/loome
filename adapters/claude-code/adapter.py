@@ -169,6 +169,26 @@ def render_posture(posture: dict, env: str, ctx: dict) -> list:
     return out
 
 
+# --- parallelism (parallelism-host) -----------------------------------------------
+# Maps loome's `parallelism` (`max`, `conservative`, `off`) to Claude Code user
+# settings: `max` enables Agent Teams (`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`
+# and `teammateMode: "auto"`); `conservative` leaves defaults; `off` sets
+# `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (disables background fan-out while
+# still permitting a single foreground Agent call).
+
+
+def render_parallelism(level: str, ctx: dict) -> list:
+    """(path, value) pairs for ~/.claude/settings.json."""
+    if level == "max":
+        return [
+            (["env", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"], "1"),
+            (["teammateMode"], "auto"),
+        ]
+    if level == "off":
+        return [(["env", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")]
+    return []
+
+
 def rule_key(rule) -> str:
     """One key for the spellings of the same rule: `Bash(x *)`, `Bash(x:*)` and `Bash(x*)` are
     one prefix rule, so loome never adds its own spelling next to the user's."""
@@ -538,6 +558,11 @@ def migrate_read_user(ctx: dict) -> dict:
                 out["host"].setdefault("hooks", []).append(
                     {"event": event, "group": _home_values(group, True)})
         for key in sorted(set(data) - {"permissions", "sandbox", "hooks", "$schema"}):
+            if loome_wrote([key], data[key]):
+                continue
+            if isinstance(data[key], dict) and data[key] and all(
+                    loome_wrote([key, k], v) for k, v in data[key].items()):
+                continue
             if key == "skipDangerousModePermissionPrompt":
                 out["notes"].append({"source": rel, "item": key, "layer": "machine",
                                      "why": "the host's own acknowledgement of its bypass warning; "

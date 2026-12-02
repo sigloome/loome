@@ -46,8 +46,14 @@ class SkillTests(unittest.TestCase):
     def test_router_lists_every_skill(self):
         router = (REPO / "core/router.md").read_text(encoding="utf-8")
         for skill in skills():
+            rel = skill.relative_to(REPO).parts
             with self.subTest(skill=skill.name):
-                self.assertIn(f"| `{skill.name}` |", router)
+                if rel[0] == "adapters" and len(rel) > 2:
+                    adapter_readme = (REPO / "adapters" / rel[1] / "README.md").read_text(encoding="utf-8")
+                    self.assertIn(f"`{skill.name}`", adapter_readme)
+                    self.assertNotIn(f"| `{skill.name}` |", router)
+                else:
+                    self.assertIn(f"| `{skill.name}` |", router)
 
     def test_skill_links_stay_inside_the_skill(self):
         # Hosts load skills through symlinks, so links that climb out of the

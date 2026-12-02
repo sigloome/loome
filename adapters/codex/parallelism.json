@@ -1,0 +1,5 @@
+{
+  "max": "Proactively fan out independent subtasks via parallel spawn_agent (up to 6 threads) or spawn_agents_on_csv; use git worktrees for writers.",
+  "conservative": "Use parallel spawn_agent (up to 2 threads) only for large independent subtasks.",
+  "off": "Run sequentially (at most 1 subagent thread at a time; no parallel fan-out)."
+}

@@ -368,8 +368,9 @@ class InitTests(InitTestCase):
         self.assertIn("CONFLICT", p.stdout)
         self.assertIn("mcpServers.my_srv already exists", p.stdout)
         self.assertIn("hint: migrate user captured these connectors", p.stdout)
-        self.assertIn("~/.claude.json", p.stdout)
-        self.assertNotIn("config.toml", p.stdout)
+        hint = p.stdout.split("hint: migrate user captured these connectors", 1)[1]
+        self.assertIn("~/.claude.json", hint)
+        self.assertNotIn("config.toml", hint)
         self.assertIn("rerun init with --skip-conflicts", p.stdout)
         self.assertIn(str(env_conn), p.stdout)
         # Removing the migrated entry from ~/.claude.json lets rerun init succeed.
@@ -815,12 +816,14 @@ class InitSkipConflictsTests(InitTestCase):
         return self.init("--person", str(self.env_repo), *extra)
 
     def test_init_without_the_flag_is_blocked_and_names_it(self):
-        before = self.cfg.read_bytes()
         p = self.user_init()
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("[mcp_servers.mine] already exists", p.stdout)
         self.assertIn("rerun init with --skip-conflicts", p.stdout)
-        self.assertEqual(self.cfg.read_bytes(), before)
+        # User's own server stays untouched and restore wrote no MCP server after blocking.
+        text = self.cfg.read_text()
+        self.assertIn(MINE_TABLE, text)
+        self.assertNotIn("secret-exec", text)
 
     def test_init_skip_conflicts_leaves_the_users_table_and_doctor_warns(self):
         p = self.user_init("--skip-conflicts")

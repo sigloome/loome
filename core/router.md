@@ -49,11 +49,11 @@ Read this before starting a task in an environment that uses loome. It holds the
 | Polishing Chinese prose or bot outbound replies to remove boilerplate and repetition (manual-only: `/humanizer-zh`) | `humanizer-zh` |
 | Designing, implementing, updating or reviewing a CLI that agents will invoke (plain commands, output flags, stable exit codes) | `writing-agent-clis` |
 
-Each skill's own description is the trigger; this table is the overview. Skills of other kinds (project, user, external) are listed by their own installers, not here.
+Each skill's own description is the trigger; this table is the overview. Host-only skills under `adapters/<host>/skills/` are documented in their adapter's `README.md` and surfaced per host; skills of other kinds (project, user, external) are listed by their own installers, not here.
 
 ## Adding or changing a skill
 
 - Skills are directories with a `SKILL.md` whose frontmatter `name` equals the directory name; names are unique across all kinds.
-- loome's own skills live in `core/skills/` (host-neutral), `practices/` (source-tagged third-party practices) or `adapters/<host>/skills/` (one host only), tagged `metadata.loome-kind: loome`. `loome install` links each one into every host's skill directory; there is no separate linking step.
-- When you add a loome skill, add it to the table above (a test checks this).
+- loome's own skills live in `core/skills/` (host-neutral), `practices/` (source-tagged third-party practices) or `adapters/<host>/skills/` (linked into that host's dedicated skill directory only), tagged `metadata.loome-kind: loome`. A skill may also declare `metadata.loome-parallelism` (e.g. `max`) to link only under matching `parallelism` tiers. `loome install` manages all links; there is no separate linking step.
+- When you add a shared loome skill (`core/`, `profiles/`, `practices/`), add it to the table above (a test checks this); host-only skills under `adapters/<host>/skills/` are documented in `adapters/<host>/README.md` instead so `core/router.md` stays host-neutral.
 - Before writing a skill's scripts, read [rules/artifact-placement.md](rules/artifact-placement.md).

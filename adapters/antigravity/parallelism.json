@@ -1,0 +1,5 @@
+{
+  "max": "Fan out via parallel invoke_subagent (Workspace share/branch for writers), run_workflow parallel(), and skill agy-auto-swarm for 3+ tracks.",
+  "conservative": "Parallel invoke_subagent only for large independent slices; do not start swarm.",
+  "off": "Run strictly sequentially; do not start swarm or run_workflow parallel()."
+}

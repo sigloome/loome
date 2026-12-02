@@ -86,9 +86,13 @@ class CodexPointerTests(CodexTestCase):
                       rules)
         # Codex reads ~/.agents/skills, which the shared format already links.
         self.assertTrue((self.home / ".agents/skills/loome-doctor/SKILL.md").is_file())
-        # Nothing declared: no hooks file, no config.toml.
+        # No hooks declared -> no hooks file; config.toml carries default max parallelism only.
         self.assertFalse((self.codex_home / "hooks.json").exists())
-        self.assertFalse((self.codex_home / "config.toml").exists())
+        cfg = self.config_toml()
+        self.assertEqual(cfg, {
+            "features": {"multi_agent": True},
+            "agents": {"max_concurrent_threads_per_session": 6, "max_depth": 1},
+        })
         self.ok(self.doctor())
 
     def test_codex_home_relocates_codex_pointers(self):
@@ -364,9 +368,11 @@ class McpTests(CodexTestCase):
         self.ok(self.loome("install", env=env))
         text = (self.codex_home / "config.toml").read_text()
         self.assertNotIn(SECRET, text)
-        self.assertTrue(text.startswith(self.USER_CONFIG.rstrip()))
+        self.assertIn("# my own server", text)
+        self.assertIn('[mcp_servers.mine]\ncommand = "mine"', text)
         self.assertIn("😀", text)  # raw UTF-8, not a surrogate escape
         cfg = tomllib.loads(text)
+        self.assertEqual(cfg["model"], "gpt")
         gl = cfg["mcp_servers"]["gitlab"]
         self.assertEqual(gl["command"], "python3")
         self.assertEqual(gl["args"], [
@@ -448,6 +454,7 @@ class McpTests(CodexTestCase):
 
     def test_literal_secrets_are_refused(self):
         self.ok(self.install_user())
+        before = (self.codex_home / "config.toml").read_bytes()
         cases = [
             {"x": {"command": "x", "env": {"API_TOKEN": {"value": "abc123"}}}},
             {"x": {"url": "https://h/mcp", "headers": {"X-Api-Key": {"value": "abc123"}}}},
@@ -461,7 +468,8 @@ class McpTests(CodexTestCase):
             r = self.install_user()
             self.assertEqual(r.returncode, 2, (servers, r.stdout, r.stderr))
             self.assertNotIn("abc123", r.stderr)
-        self.assertFalse((self.codex_home / "config.toml").exists())
+        self.assertEqual((self.codex_home / "config.toml").read_bytes(), before)
+        self.assertNotIn("mcp_servers", self.config_toml())
 
     def test_credentials_in_url_are_refused(self):
         self.ok(self.install_user())
@@ -483,7 +491,7 @@ class McpTests(CodexTestCase):
         self.codex_home.mkdir()
         cfg = self.codex_home / "config.toml"
         cfg.write_text("model = \n")
-        r = self.install_with_servers()
+        r = self.install_user()
         self.assertEqual(r.returncode, 1)
         self.assertEqual(cfg.read_text(), "model = \n")
 
@@ -493,11 +501,12 @@ class McpTests(CodexTestCase):
         for text in ('mcp_servers = "x"\n', '[[mcp_servers]]\nname = "a"\n'):
             cfg.write_text(text)
             self.ok(self.install_user())
+            before = cfg.read_text()
             self.write_mcp(self.root, {"foo": {"command": "foo"}})
             r = self.install_user("--skip-conflicts")
             self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
             self.assertIn("mcp_servers is not a table", r.stdout)
-            self.assertEqual(cfg.read_text(), text)
+            self.assertEqual(cfg.read_text(), before)
             (self.root / "config/connectors.json").unlink()
 
     def test_user_keys_in_loome_table_block_instead_of_being_dropped(self):
