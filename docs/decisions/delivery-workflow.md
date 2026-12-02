@@ -2,6 +2,21 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-02 (after failed EQ retries, and a queue for non-blocking HITL items)
+
+Labels: type=process, scope=loome
+
+Extends "2026-12-02 (denied permission requests: EQ / SKIP / GATE)" and "2026-12-02 (HITL outlets and progress view: phase-1 boundaries)".
+
+- **After 2 failed EQ retries:** if the step blocks the work that follows, treat it as GATE at once; otherwise skip it for now and report it as GATE at the end (a HITL item). Never a silent SKIP: a step only reaches this point because it was needed.
+- **Non-blocking HITL items** go into a queue and are handled and sent together; there is no fixed batch-window default.
+
+### 用户原话
+
+> 如果这个是阻塞型的步骤，则当 gate，否则先跳过，最后当 gate 通知。我理解这一定是必须的步骤才会有变更 gate 的可能，那么则不能静默 skip
+
+> 可以先实现一个队列，然后一同处理
+
 ## 2026-12-02 (denied permission requests: EQ / SKIP / GATE)
 
 Labels: type=process, scope=loome

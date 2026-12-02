@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-12-02 [process|loome] [after failed EQ retries, and a queue for non-blocking HITL items](decisions/delivery-workflow.md#2026-12-02-after-failed-eq-retries-and-a-queue-for-non-blocking-hitl-items)
 - 2026-12-02 [process|loome] [denied permission requests: EQ / SKIP / GATE](decisions/delivery-workflow.md#2026-12-02-denied-permission-requests-eq--skip--gate)
 - 2026-12-02 [product|loome] [HITL outlets and progress view: phase-1 boundaries](decisions/delivery-workflow.md#2026-12-02-hitl-outlets-and-progress-view-phase-1-boundaries)
 - 2026-12-02 [product|loome] [owner-only notices skip the G3 confirmation](decisions/delivery-workflow.md#2026-12-02-owner-only-notices-skip-the-g3-confirmation)

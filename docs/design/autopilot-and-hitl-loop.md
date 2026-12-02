@@ -20,7 +20,7 @@ Four components (§4): admission, run table, tick, HITL items. No daemon, no tok
 | --- | --- | --- |
 | C1 | principles.md ("a rejected permission prompt is not a request to stop") and "2026-12-01 (default-continue autonomy …)" (HITL-6) would let a run route around a denied push or send. | **Revised** (decided, EQ / SKIP / GATE, §6): the rule holds for EQ and SKIP only; GATE stops that branch with no route-around, attended or not. Phase 1 edits principles.md and `core/rules/asking-the-user.md`. |
 | C2 | Handoff G3 requires `--confirm` for every external send. | Owner-only notices skip G3 (decided 2026-12-02); G1, G2 and G4 still apply. |
-| C3 | Routing has quiet hours and a cooldown. | Quiet hours are not used (decided); cooldown stays as the batching window. |
+| C3 | Routing has quiet hours and a cooldown. | Quiet hours are not used (decided); non-blocking items use a queue flushed together (decided), not a time window. |
 | C4 | The bot starts one headless run per message with no global cap. | Bot chat runs pass the same admission and slot count (§8). |
 | C5 | Two lease implementations in different directories. | Merge into loome (§7). |
 | C6 | `run_store.py` lacks worktree, process identity and waiting fields; its `channel`, `conversation_id`, `actor_id` are NOT NULL; it has no migration. | Versioned migration (§5). |
@@ -41,7 +41,7 @@ flowchart TB
     READY -. person accepts .-> DONE[Merge / release]
   end
   subgraph HL[HITL loop]
-    ASK[(HITL item<br/>id, deadline, default, origin)] --> OUT[Outlets<br/>blocking now, others batched]
+    ASK[(HITL item<br/>id, deadline, default, origin)] --> OUT[Outlets<br/>blocking now, others queued]
     OUT --> ANS[hitl answer id]
   end
   CHAT[Chat message] --> CR[Chat run] -- real work --> IN
@@ -117,7 +117,7 @@ The disk signal goes beyond the owner's words ("memory pressure"); it is added b
 
 | Class | Condition | Action | Tiers |
 | --- | --- | --- | --- |
-| EQ | effect allowed for the run; only the spelling was denied | retry with an equivalent approval-free spelling, at most 2 times per effect (what follows is open, §11) | T0–T1 |
+| EQ | effect allowed for the run; only the spelling was denied | retry with an equivalent approval-free spelling, at most 2 times per effect; if still denied: GATE now when the step blocks what follows, else skip and raise a GATE item at the end (never a silent SKIP) | T0–T1 |
 | SKIP | not required, or no equivalent spelling | skip; state the impact in the final report | T0–T1 |
 | GATE | above the ceiling; credentials, permission changes, unlisted network, OS grants; any user "deny" | no retry, never the same effect on the same target by another route; unattended: H3 item, default "do not"; attended: ask once with a recommendation | T2+ or the listed kinds |
 
@@ -146,7 +146,7 @@ The loome and project-local copies are near-identical; they differ in output for
 
 **Chosen: private machine-local JSONL** — thinnest, matches one loome per machine, and HITL items are working state, not shared project records. An answer that decides something is recorded as a `decision` in the store. Items are `open` or `closed` (with a reason); fields: `id`, `hitl_type`, `title`, `body` (G1-redacted), `choices`, `recommended`, `default`, `deadline`, `urgency`, `origin`, `gate`.
 
-**Delivery.** `routing.resolve_hitl_route` picks role and surface; blocking items go out at once, the rest when a run ends or the batch window (config) closes. No re-reminders. Outlets implement one interface (`send(item)`, answers come back as `hitl answer`); phase 1: local CLI, a chat card with one button per choice (decided), and an optional desktop notification. Content follows the bot's existing rules for normal messages.
+**Delivery.** `routing.resolve_hitl_route` picks role and surface; blocking items go out at once; non-blocking items wait in a queue and are sent together when the queue is flushed (at the end of a run or on `hitl list`); no fixed batch window. No re-reminders. Outlets implement one interface (`send(item)`, answers come back as `hitl answer`); phase 1: local CLI, a chat card with one button per choice (decided), and an optional desktop notification. Content follows the bot's existing rules for normal messages.
 
 **Presence.** The harness does no presence or idle detection (decided). A `notify_policy` extension point (a command the user configures, given the item and returning `send`, `hold` or `drop`) lets a user plug in their own; the default is `send`. A held item is not re-sent by the harness (no re-reminders); a plugin that holds is responsible for any later send. There is no backup phone outlet (decided).
 
@@ -191,9 +191,7 @@ Tests in `dev/tests/` with a fake `HOME`: admission with stubbed readings; liven
 ## 11. Open questions
 
 1. **Background-run host mode.** Results of the `--bg` compatibility checks (§9); `-p` until they pass.
-2. **Batch window default** for non-blocking items.
-3. **After 2 EQ retries.** Treat the effect as SKIP (proposed) or GATE?
 
-Decided since the first draft: no backup phone outlet; owner-only notices skip G3 ("2026-12-02 (owner-only notices skip the G3 confirmation)"); the reading of "可以跳过" ("2026-12-02 (denied permission requests: EQ / SKIP / GATE)").
+Decided since the first draft: no backup phone outlet; a queue for non-blocking items and the handling of failed EQ retries ("2026-12-02 (after failed EQ retries, and a queue for non-blocking HITL items)"); owner-only notices skip G3 ("2026-12-02 (owner-only notices skip the G3 confirmation)"); the reading of "可以跳过" ("2026-12-02 (denied permission requests: EQ / SKIP / GATE)").
 
 **Unverified** (host details in §9): headless exit code and events on a rate limit; reset time in transcripts; started runs outliving the launchd job; desktop notifications from launchd; `git commit` under `--restricted` in a linked worktree; the needs-input link.
