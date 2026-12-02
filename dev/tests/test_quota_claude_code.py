@@ -135,7 +135,7 @@ class ReaderTest(unittest.TestCase):
                     mtime=1_000_000)
         self._write("new.jsonl",
                     self._rec("2026-12-02T00:00:00Z", "five_hour", status="allowed_warning", utilization=0.25),
-                    self._rec("2026-12-02T01:00:00Z", "seven_day", utilization=80),
+                    self._rec("2026-12-02T01:00:00Z", "seven_day", utilization=0.8),
                     mtime=2_000_000)
         buckets = {b.window: b for b in quota_mod.ClaudeQuotaReader(probe=False).read(self.env)}
         self.assertAlmostEqual(buckets["5h"].remaining_fraction, 0.75)
@@ -254,6 +254,38 @@ class ProbeTest(unittest.TestCase):
         got = {b.window: b for b in self.read(env)}
         self.assertEqual({b.source for b in got.values()}, {"claude-usage-cmd"})
         self.assertFalse(self.args_log.exists())
+
+
+class ReviewFollowUpTest(ProbeTest):
+    UNIFIED = {"five_hour": {"utilization": 0.1, "resetsAt": FUTURE, "status": "allowed"},
+               "seven_day_opus": {"utilization": 0.9, "resetsAt": FUTURE + 5, "status": "allowed"},
+               "seven_day": {"utilization": 0.2, "resetsAt": FUTURE + 86400, "status": "allowed"}}
+
+    def test_exact_seven_day_key_beats_model_specific_whatever_the_order(self):
+        for order in (list(self.UNIFIED), list(reversed(self.UNIFIED))):
+            info = {"unifiedWindows": {k: self.UNIFIED[k] for k in order}}
+            by = {w["window"]: w for w in claude_runner.windows_from_info(info)}
+            self.assertAlmostEqual(by["weekly"]["remaining_fraction"], 0.8)
+        only = {"unifiedWindows": {"seven_day_opus": self.UNIFIED["seven_day_opus"]}}
+        self.assertEqual(claude_runner.windows_from_info(only)[0]["window"], "weekly")
+
+    def test_utilization_above_one_is_clamped_not_read_as_percent(self):
+        info = {"unifiedWindows": {"five_hour": {"utilization": 80, "resetsAt": FUTURE}}}
+        self.assertEqual(claude_runner.windows_from_info(info)[0]["remaining_fraction"], 0.0)
+        self.assertEqual(quota_mod._utilization_fraction(80), 1.0)
+        self.assertEqual(quota_mod._utilization_fraction(-1), 0.0)
+
+    def test_probe_isolates_hooks_and_settings_sources(self):
+        self.read(self.fake(STREAM_OK))
+        argv = json.loads(self.args_log.read_text())["argv"]
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1]), {"disableAllHooks": True})
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
+
+    def test_probe_falls_back_to_top_level_rate_limit_type(self):
+        event = json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "resetsAt": FUTURE, "rateLimitType": "five_hour"}})
+        got = self.read(self.fake(event))
+        self.assertEqual([(b.window, b.remaining_fraction, b.source) for b in got], [("5h", 0.0, "claude-probe")])
 
 
 class RunnerWindowsTest(unittest.TestCase):

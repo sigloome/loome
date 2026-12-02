@@ -79,36 +79,44 @@ def window_for(rate_limit_type: Any) -> str | None:
         return None
     if rate_limit_type in _WINDOWS:
         return _WINDOWS[rate_limit_type]
-    if rate_limit_type.startswith("seven_day"):
+    if rate_limit_type == "seven_day" or rate_limit_type.startswith("seven_day_"):
         return "weekly"
     return None
+
+
+def _is_exact_key(key: Any) -> bool:
+    return key in ("five_hour", "seven_day")
 
 
 def windows_from_info(info: dict) -> list[dict]:
     """Quota windows in `rate_limit_info.unifiedWindows` (`five_hour` -> 5h, `seven_day` -> weekly).
 
-    `utilization` is a 0-1 fraction (a value above 1 is read as a percentage); remaining = 1 -
-    utilization, and a `rejected` window has remaining 0. A window with neither is skipped.
+    `utilization` is a 0-1 fraction (clamped to [0, 1]); remaining = 1 - utilization, and a
+    `rejected` window has remaining 0. A window with neither is skipped. The exact `five_hour` /
+    `seven_day` key wins; model-specific `seven_day_*` keys count only when it is missing.
     """
     unified = info.get("unifiedWindows")
     out: list[dict] = []
     if not isinstance(unified, dict):
         return out
+    exact = {k for k in unified if _is_exact_key(k) and isinstance(unified[k], dict)}
     for key, item in unified.items():
+        if not _is_exact_key(key) and window_for(key) in {window_for(k) for k in exact}:
+            continue
         window = window_for(key)
         if window is None or not isinstance(item, dict):
             continue
         util = item.get("utilization")
         status = item.get("status") if isinstance(item.get("status"), str) else None
         if isinstance(util, (int, float)) and not isinstance(util, bool):
-            used = float(util) / 100.0 if util > 1 else float(util)
-            remaining = max(0.0, min(1.0, 1.0 - used))
+            remaining = 1.0 - max(0.0, min(1.0, float(util)))
         elif status == "rejected":
             remaining = 0.0
         else:
             continue
         out.append({"window": window, "remaining_fraction": remaining,
-                    "reset_at": to_iso_utc(item.get("resetsAt", item.get("resets_at"))), "status": status})
+                    "reset_at": to_iso_utc(item.get("resetsAt", item.get("resets_at"))), "status": status,
+                    "key": key})
     return out
 
 

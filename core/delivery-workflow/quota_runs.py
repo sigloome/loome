@@ -159,8 +159,10 @@ def merge_run_windows(state_root: Path, pool: str | None, windows, now: datetime
     """Merge quota windows a run reported into the stored snapshot's buckets for `pool`.
 
     Atomic under the scheduling lock; replaces the pool's buckets of the same windows and clears
-    its reader error. `refreshed_at` is unchanged (other pools were not re-read). No snapshot, no
-    pool or no windows: nothing is written. Returns whether the snapshot changed.
+    its reader error. `refreshed_at` is unchanged (other pools were not re-read). `now` is the
+    merge-time clock (the `read_at` stamp); a bucket is never replaced by one with an older
+    `read_at`. The exact `five_hour` / `seven_day` window wins over a model-specific one. No
+    snapshot, no pool or no windows: nothing is written. Returns whether the snapshot changed.
     """
     if not pool or not windows or load_snapshot(state_root) is None:
         return False
@@ -170,9 +172,19 @@ def merge_run_windows(state_root: Path, pool: str | None, windows, now: datetime
         snap = load_snapshot(state_root)
         if snap is None:
             return False
-        fresh = {w["window"]: {"pool": pool, "window": w["window"],
-                               "remaining_fraction": w["remaining_fraction"], "reset_at": w.get("reset_at"),
-                               "source": "run-event", "read_at": stamp} for w in windows}
+        fresh: dict[str, dict] = {}
+        for w in windows:
+            key = w.get("key")
+            if w["window"] in fresh and key is not None and key not in ("five_hour", "seven_day"):
+                continue  # a model-specific key never overrides the exact one
+            fresh[w["window"]] = {"pool": pool, "window": w["window"],
+                                  "remaining_fraction": w["remaining_fraction"], "reset_at": w.get("reset_at"),
+                                  "source": "run-event", "read_at": stamp}
+        for b in snap.get("buckets") or []:
+            if b.get("pool") == pool and b.get("window") in fresh and str(b.get("read_at") or "") > stamp:
+                del fresh[b["window"]]  # the stored reading is newer than this one
+        if not fresh:
+            return False
         kept = [b for b in snap.get("buckets") or []
                 if not (b.get("pool") == pool and b.get("window") in fresh)]
         snap["buckets"] = kept + list(fresh.values())
@@ -184,8 +196,9 @@ def merge_run_windows(state_root: Path, pool: str | None, windows, now: datetime
 
 
 def _merge_result(state_root: Path, pool: str | None, res: RunnerResult, now: datetime.datetime) -> None:
+    """Merge a run's windows, stamped with the clock at merge time (`now` is the run's start)."""
     try:
-        merge_run_windows(state_root, pool, getattr(res, "quota_windows", ()), now)
+        merge_run_windows(state_root, pool, getattr(res, "quota_windows", ()), utcnow())
     except Exception:  # noqa: BLE001 - a snapshot problem must never fail the run
         pass
 
@@ -241,6 +254,11 @@ def _earliest_reset(snap: dict | None, pool: str | None, window: str | None,
         if r is not None and r > now:
             resets.append((b.get("window") != window, r))
     return min(resets)[1] if resets else None
+
+
+def _balancing_on(cfg: dict) -> bool:
+    """Without balancing the snapshot is never refreshed by a run; it only feeds the reset fallback."""
+    return bool((cfg.get("balancing") or {}).get("enabled", False))
 
 
 def _jitter(cfg: dict, rng: random.Random) -> datetime.timedelta:
@@ -313,7 +331,9 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
                 or _earliest_reset(snap, row.get("pool"), res.quota_window, now)
                 or now + datetime.timedelta(minutes=float(cfg.get("stale_after_min", 30))))
         after = iso(base + _jitter(cfg, rng))
-        if ac.get("enabled", True) and row["attempts"] >= int(ac.get("max_attempts", 3)):
+        if not ac.get("enabled", True):
+            return _manual(store, run_id, "quota_auto_continue_off")
+        if row["attempts"] >= int(ac.get("max_attempts", 3)):
             return _manual(store, run_id, "quota_attempts")
         store.set_fields(run_id, status="waiting", wait_reason="quota", resume_after=after,
                          error_code="quota", error_detail=f"quota_{res.quota_window or 'unknown'}")
@@ -368,7 +388,7 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
     pools = cfg.get("pools") or {}
     if pool and (pool not in pools or not pools[pool].get("enabled", True)):
         raise _usage(f"unknown or disabled pool {pool!r}")
-    snap = ensure_snapshot(state_root, cfg, now, refresh=not dry_run, root=root)
+    snap = ensure_snapshot(state_root, cfg, now, refresh=not dry_run and _balancing_on(cfg), root=root)
     if pool:
         sel = {"pool": pool, "host": pools[pool].get("host"), "reason": "--pool override", "rejected": []}
     else:
@@ -472,7 +492,7 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
                     rng: random.Random, root: Path | None) -> dict:
     run_id = row["run_id"]
     args = dict(row.get("start_args") or {})
-    snap = ensure_snapshot(state_root, cfg, now, root=root)
+    snap = ensure_snapshot(state_root, cfg, now, refresh=_balancing_on(cfg), root=root)
     prompt_text = Path(args["prompt_file"]).read_text(encoding="utf-8") if args.get("prompt_file") else ""
     host = row.get("host")
     started = host is not None

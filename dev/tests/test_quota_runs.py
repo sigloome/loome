@@ -429,6 +429,57 @@ class RunWindowsMergeTest(Base):
         self.assertEqual(quota_runs.load_snapshot(self.state), before)
 
 
+class MergeStampTest(Base):
+    def merge(self, at, frac, **kw):
+        w = [{"window": "5h", "remaining_fraction": frac, "reset_at": iso(NOW + datetime.timedelta(hours=2)), **kw}]
+        return quota_runs.merge_run_windows(self.state, "pa", w, at)
+
+    def bucket(self):
+        snap = quota_runs.load_snapshot(self.state)
+        return [b for b in snap["buckets"] if b["pool"] == "pa" and b["window"] == "5h"]
+
+    def test_older_read_at_never_overwrites_a_newer_bucket(self):
+        quota_runs.refresh_quota(self.state, self.cfg, root=self.adapters, now=NOW)
+        self.merge(NOW + datetime.timedelta(minutes=10), 0.3)
+        self.merge(NOW + datetime.timedelta(minutes=5), 0.9)
+        self.assertEqual([(b["remaining_fraction"], b["read_at"]) for b in self.bucket()],
+                         [(0.3, iso(NOW + datetime.timedelta(minutes=10)))])
+
+    def test_exact_key_beats_model_specific_key_in_a_merge(self):
+        quota_runs.refresh_quota(self.state, self.cfg, root=self.adapters, now=NOW)
+        w = [{"window": "weekly", "remaining_fraction": 0.8, "reset_at": None, "key": "seven_day"},
+             {"window": "weekly", "remaining_fraction": 0.1, "reset_at": None, "key": "seven_day_opus"}]
+        quota_runs.merge_run_windows(self.state, "pa", w, NOW)
+        got = [b for b in quota_runs.load_snapshot(self.state)["buckets"]
+               if b["pool"] == "pa" and b["window"] == "weekly"]
+        self.assertEqual([b["remaining_fraction"] for b in got], [0.8])
+
+    def test_run_merge_is_stamped_with_the_clock_at_merge_time(self):
+        quota_runs.refresh_quota(self.state, self.cfg, root=self.adapters, now=NOW)
+        late = NOW + datetime.timedelta(hours=1)
+        windows = [{"window": "5h", "remaining_fraction": 0.4, "reset_at": None, "status": "allowed"}]
+        self.set_plan([{"out": {"status": "done", "session_id": "s", "text": "ok", "windows": windows}}])
+        with mock.patch.object(quota_runs, "utcnow", return_value=late):
+            self.start(pool="pa")
+        self.assertEqual(self.bucket()[0]["read_at"], iso(late))
+
+
+class BalancingOffSnapshotTest(Base):
+    def test_start_and_resume_do_not_refresh_when_balancing_is_off(self):
+        self.cfg["balancing"] = {"enabled": False}
+        with mock.patch.object(quota_runs, "refresh_quota") as refresh:
+            self.stop_for_quota()
+            self.set_plan([{"out": {"status": "done", "session_id": "sess-1", "text": "ok"}}])
+            self.resume(NOW + datetime.timedelta(hours=3))
+        refresh.assert_not_called()
+        self.assertFalse(quota_runs.snapshot_path(self.state).exists())
+
+    def test_balancing_on_still_refreshes(self):
+        self.cfg["balancing"] = {"enabled": True}
+        self.start(dry_run=False)
+        self.assertTrue(quota_runs.snapshot_path(self.state).exists())
+
+
 class BalancingDisabledRunTest(Base):
     def test_disabled_balancing_starts_on_the_primary_pool_whatever_the_scores(self):
         self.cfg["balancing"] = {"enabled": False}
@@ -517,6 +568,14 @@ class RunTest(Base):
         self.assertEqual(out["escalated"], [rid])
         self.assertEqual(self.store().get_run(rid)["status"], "manual")
         self.assertEqual(len(self.calls()), 1)
+
+    def test_quota_stop_with_auto_continue_off_goes_manual_not_orphan_waiting(self):
+        self.cfg["auto_continue"]["enabled"] = False
+        out = self.stop_for_quota()
+        row = self.store().get_run(out["run"]["run_id"])
+        self.assertEqual((row["status"], row["wait_reason"], row["resume_after"]), ("manual", None, None))
+        self.assertEqual((row["error_code"], row["error_detail"]),
+                         ("quota_auto_continue_off", "quota_auto_continue_off"))
 
     def test_auto_continue_disabled_resumes_nothing(self):
         self.stop_for_quota(hours=1)

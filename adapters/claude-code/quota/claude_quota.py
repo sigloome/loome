@@ -47,7 +47,7 @@ def _tail_lines(path: str) -> list[str]:
 def _utilization_fraction(value) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) / 100.0 if value > 1 else float(value)
+    return max(0.0, min(1.0, float(value)))  # a 0-1 fraction; only the usage command is percent
 
 
 class ClaudeQuotaReader:
@@ -107,6 +107,7 @@ class ClaudeQuotaReader:
         binary = (env.get("LOOME_CLAUDE_BIN") or "").strip() or "claude"
         argv = [binary, "-p", "--model", model, "--output-format", "stream-json", "--verbose",
                 "--no-session-persistence", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                "--settings", '{"disableAllHooks": true}', "--setting-sources", "",
                 "--tools", "", "--", PROBE_PROMPT]
         with tempfile.TemporaryDirectory(prefix="loome-claude-probe-") as cwd:
             try:
@@ -123,7 +124,7 @@ class ClaudeQuotaReader:
             except ValueError:
                 continue
             info = _runner.rate_limit_info(event) if isinstance(event, dict) else None
-            found = _runner.windows_from_info(info) if info else []
+            found = (_runner.windows_from_info(info) or self._top_level_window(info)) if info else []
             if found:
                 windows = found
         if not windows:
@@ -131,6 +132,16 @@ class ClaudeQuotaReader:
         read_at = _now()
         return {w["window"]: QuotaBucket(pool, w["window"], w["remaining_fraction"], w["reset_at"],
                                          "claude-probe", read_at) for w in windows}
+
+    @staticmethod
+    def _top_level_window(info: dict) -> list[dict]:
+        """Fallback when `unifiedWindows` is absent: the event's own `rateLimitType` / `resetsAt`."""
+        window = _runner.window_for(info.get("rateLimitType"))
+        bucket = ClaudeQuotaReader._bucket_from_info(info, window, "", "", "") if window else None
+        if bucket is None:
+            return []
+        return [{"window": window, "remaining_fraction": bucket.remaining_fraction,
+                 "reset_at": bucket.reset_at, "status": info.get("status")}]
 
     def _from_transcripts(self, env: Mapping[str, str], pool: str) -> dict[str, QuotaBucket]:
         home = env.get("HOME") or os.environ.get("HOME") or ""
