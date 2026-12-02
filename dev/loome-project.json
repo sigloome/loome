@@ -19,6 +19,7 @@
           {"from": "core/store/.*", "to": "dev/tests/test_machine_data.py"},
           {"from": "core/store/.*", "to": "dev/tests/test_sync.py"},
           {"from": "core/store/.*", "to": "dev/tests/test_importer_scopes.py"},
+          {"from": "core/store/.*", "to": "dev/tests/test_decision_governance.py"},
 
           {"from": "core/delivery-workflow/(delivery|config|data|gates|intake|leases)\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/delivery-workflow/(delivery|config|data|gates|intake|leases)\\.py", "to": "dev/tests/test_testing.py"},
@@ -59,12 +60,16 @@
           {"from": "core/delivery-workflow/(pure|daily_allocation|git_snapshot|spec_checks|sync_intent|work_summary)\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/delivery-workflow/decision_check\\.py", "to": "dev/tests/test_merge_check.py"},
           {"from": "core/delivery-workflow/decision_check\\.py", "to": "dev/tests/test_delivery.py"},
+          {"from": "core/delivery-workflow/decision_check\\.py", "to": "dev/tests/test_decision_governance.py"},
+          {"from": "core/delivery-workflow/decision_promote\\.py", "to": "dev/tests/test_decision_governance.py"},
+          {"from": "core/delivery-workflow/decision_promote\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/delivery-workflow/(README\\.md|docs/.*)", "to": "dev/tests/test_skills.py"},
           {"from": "core/delivery-workflow/(README\\.md|docs/.*)", "to": "dev/tests/test_merge_check.py"},
 
           {"from": "core/decisions/.*", "to": "dev/tests/test_decisions_capture.py"},
           {"from": "core/decisions/.*", "to": "dev/tests/test_hooks.py"},
           {"from": "core/decisions/.*", "to": "dev/tests/test_data_store.py"},
+          {"from": "core/decisions/.*", "to": "dev/tests/test_decision_governance.py"},
 
           {"from": "core/hooks/.*", "to": "dev/tests/test_hooks.py"},
           {"from": "core/hooks/.*", "to": "dev/tests/test_always_on_rules.py"},

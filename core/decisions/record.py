@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -84,6 +86,156 @@ def _open_store(db_path: Path):
     return mod.open_store(db_path)
 
 
+def _sanitize_actor_slug(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw.strip()).strip(".-_")
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = re.sub(r"^[^A-Za-z0-9]+", "", cleaned)
+    return cleaned[:64]
+
+
+def _git_config_value(key: str, cwd: Path | None = None) -> str:
+    cmd = ["git"]
+    if cwd is not None:
+        cmd += ["-C", str(cwd)]
+    cmd += ["config", "--get", key]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    except OSError:
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def default_human_decided_by(cwd: Path | None = None) -> str:
+    """Resolve a structured `human:<slug>` actor from git identity or environment."""
+    email = _git_config_value("user.email", cwd=cwd)
+    if email and "@" in email:
+        slug = _sanitize_actor_slug(email.split("@", 1)[0])
+        if slug:
+            return f"human:{slug}"
+    name = _git_config_value("user.name", cwd=cwd)
+    if name:
+        slug = _sanitize_actor_slug(name)
+        if slug:
+            return f"human:{slug}"
+    env_user = os.environ.get("USER") or os.environ.get("USERNAME") or ""
+    if env_user:
+        slug = _sanitize_actor_slug(env_user)
+        if slug:
+            return f"human:{slug}"
+    return "human:user"
+
+
+def normalize_decided_by(decided_by: str | None, *, cwd: Path | None = None) -> str:
+    """Normalize and validate `decided_by` into `human:<slug>`, `agent:<role>`, or `legacy:unattributed`."""
+    if decided_by is None:
+        return default_human_decided_by(cwd=cwd)
+    if not isinstance(decided_by, str):
+        raise RecordError(f"decided_by must be a string, got {type(decided_by).__name__}")
+    raw = decided_by.strip()
+    # Treat empty or the legacy CLI default ("user") as "resolve current human slug".
+    if raw in ("", "user"):
+        return default_human_decided_by(cwd=cwd)
+    try:
+        return store_model.validate_decided_by(raw)
+    except store_model.ModelError as exc:
+        raise RecordError(str(exc), exc.code) from exc
+
+
+def audit_decided_by(db, *, project: str | None = None) -> dict:
+    """Inspect decision records in an open store and report missing or invalid `decided_by`."""
+    checked = 0
+    decided_checked = 0
+    attributed = 0
+    missing: list[dict] = []
+    invalid: list[dict] = []
+    for rec in db.records("decision"):
+        data = store_ops.head_data(db, rec)
+        if project and project != data.get("project") and project not in data.get("projects", []):
+            continue
+        checked += 1
+        status = data.get("status")
+        actor = data.get("decided_by")
+        if actor is not None and not store_model.is_valid_decided_by(actor):
+            invalid.append({
+                "id": rec["id"],
+                "alias": rec["alias"],
+                "title": data.get("title"),
+                "status": status,
+                "decided_by": actor,
+            })
+            if status == "decided":
+                decided_checked += 1
+            continue
+        if status == "decided":
+            decided_checked += 1
+            if actor:
+                attributed += 1
+            else:
+                missing.append({
+                    "id": rec["id"],
+                    "alias": rec["alias"],
+                    "title": data.get("title"),
+                    "status": status,
+                })
+    return {
+        "project": project,
+        "checked": checked,
+        "decided_checked": decided_checked,
+        "attributed": attributed,
+        "missing": missing,
+        "invalid": invalid,
+        "clean": not missing and not invalid,
+    }
+
+
+def backfill_decided_by(
+    db_path: Path,
+    *,
+    project: str | None = None,
+    dry_run: bool = True,
+) -> dict:
+    """Non-destructively backfill `decided` decisions lacking `decided_by` to `legacy:unattributed`.
+
+    Supports both SQLite `.db` stores and `.loome.jsonl` exports. Defaults to `dry_run=True`.
+    """
+    import loome_data  # noqa: PLC0415
+
+    path = Path(db_path).expanduser().resolve()
+    if not path.is_file():
+        raise RecordError(f"store file not found: {path}", "not_found")
+
+    adapter = loome_data.load_adapter()
+    is_export = not adapter.is_store_file(path)
+    db = (loome_data.load_export(adapter, path) if is_export
+          else adapter.open_store(path, readonly=dry_run))
+    try:
+        with db.tx(dry_run=dry_run):
+            audit = audit_decided_by(db, project=project)
+            updated_ids: list[str] = []
+            skipped_conflicts: list[str] = []
+            for item in audit["missing"]:
+                ident = item["id"]
+                if db.conflicts(ident):
+                    skipped_conflicts.append(ident)
+                    continue
+                if not dry_run:
+                    store_ops.update(db, ident, {"decided_by": store_model.LEGACY_UNATTRIBUTED}, None)
+                updated_ids.append(ident)
+        if is_export and not dry_run and updated_ids:
+            loome_data.write_export(db, path)
+        return {
+            **audit,
+            "dry_run": dry_run,
+            "updated": len(updated_ids),
+            "updated_ids": updated_ids,
+            "skipped_conflicts": skipped_conflicts,
+            "backfill_value": store_model.LEGACY_UNATTRIBUTED,
+        }
+    finally:
+        if hasattr(db, "close"):
+            db.close()
+
+
 def record_to_store(
     state_root: Path,
     db_path: Path,
@@ -97,7 +249,7 @@ def record_to_store(
     recommendation: str | None = None,
     project: str | None = None,
     repos: list[str] | None = None,
-    decided_by: str = "user",
+    decided_by: str | None = None,
     links: list[tuple[str, str]] | None = None,
     dry_run: bool = False,
 ) -> dict:
@@ -108,6 +260,7 @@ def record_to_store(
         raise RecordError(f"scope must be one of {', '.join(DECISION_SCOPES)}")
     if not title or not title.strip():
         raise RecordError("title must be non-empty")
+    actor = normalize_decided_by(decided_by)
     entries = lookup_ledger_entries(state_root, ledger_ids)
     quote = verbatim_from_entries(entries)
     source = _source_from_entries(entries)
@@ -119,7 +272,7 @@ def record_to_store(
         "type": decision_type,
         "scope": decision_scope,
         "decision": decision.strip(),
-        "decided_by": decided_by,
+        "decided_by": actor,
         "decided_at": decided_at,
         "user_words": quote,
         "source": source,
@@ -133,6 +286,11 @@ def record_to_store(
     if repos:
         data["repos"] = list(dict.fromkeys(repos))
 
+    try:
+        data = store_model.validate("decision", data, require_decided_by=True)
+    except store_model.ModelError as exc:
+        raise RecordError(str(exc), exc.code) from exc
+
     # Deterministic idempotency key so re-running the same confirmed item does not duplicate.
     op_seed = json.dumps({"ledger_ids": ledger_ids, "title": data["title"], "scope": decision_scope},
                          ensure_ascii=False, sort_keys=True)
@@ -143,11 +301,15 @@ def record_to_store(
 
     db = _open_store(db_path)
     created_links = []
-    with db.tx():
-        res = store_ops.add(db, "decision", data, op_id=op_id)
-        rec = res["record"]
-        for rel, dst in links or []:
-            created_links.append(store_ops.link(db, rec["id"], rel, dst))
+    try:
+        with db.tx():
+            res = store_ops.add(db, "decision", data, op_id=op_id)
+            rec = res["record"]
+            for rel, dst in links or []:
+                created_links.append(store_ops.link(db, rec["id"], rel, dst))
+    finally:
+        if hasattr(db, "close"):
+            db.close()
     ref = rec.get("number") or rec["alias"]
     ledger_mod.mark_reviewed(state_root, ledger_ids, recorded_ref=ref)
     if not res.get("replayed"):
