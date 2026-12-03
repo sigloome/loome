@@ -893,7 +893,7 @@ class Intake:
     def list(self, statuses, assignees, ready: bool = False, auto_start: bool = False,
              repos: list[str] | None = None, *, bucket: str | None = None,
              view: str | None = None, sources_filter: list[str] | None = None,
-             open_hitl: dict[str, str] | None = None) -> list[dict]:
+             open_hitl: dict[str, tuple] | None = None) -> list[dict]:
         """`open_hitl` maps the id of each open HITL item about an intake item to its origin basis."""
         if view is not None and view not in VIEWS:
             raise IntakeError(f"unknown view {view!r}; expected: {', '.join(VIEWS)}", "usage")
@@ -1588,7 +1588,9 @@ class Intake:
             raise IntakeError(f"{label(ident(item))} has a {state} prep; process the item again before applying it",
                               "stale", {"prep_state": state})
         expect = getattr(a, "expect_basis", None)
-        if expect is not None and item["prep"].get("basis") != expect:
+        expect_hash = getattr(a, "expect_prep_hash", None)
+        if ((expect is not None and item["prep"].get("basis") != expect)
+                or (expect_hash is not None and prep_hash(item["prep"]) != expect_hash)):
             raise IntakeError(f"{label(ident(item))} was processed again since it was put to the owner; "
                               "the answer no longer matches its prep", "stale", {"prep_state": "changed"})
         digest = item["prep"].get("digest") or {}

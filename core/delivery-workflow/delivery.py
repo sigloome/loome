@@ -889,7 +889,7 @@ def test_command(conf, db, a):
     return out
 
 
-def open_intake_hitl(sr) -> dict[str, str]:
+def open_intake_hitl(sr) -> dict[str, tuple]:
     """Id -> (origin basis, prep_hash) of the open HITL items about an intake item (`current` in the decide view)."""
     if sr is None:
         return {}
@@ -913,7 +913,8 @@ def hitl_answer_intake(a, conf, db, sr, ctx) -> dict:
     q = intake.Intake(db, conf.project, rules)
     was_open = item.get("status") == "open"
     apply_args = SimpleNamespace(id=origin["ref"], by=a.by, decision=a.choice, priority=a.priority,
-                                 reason=a.reason or a.text, expect_basis=origin.get("basis"), dry_run=True)
+                                 reason=a.reason or a.text, expect_basis=origin.get("basis"),
+                                 expect_prep_hash=origin.get("prep_hash"), dry_run=True)
     if was_open:
         # Refuses (nothing closed, nothing written) when the answer cannot be applied; the effective
         # priority and reason are recorded with the answer so a retry applies exactly the same thing.
@@ -933,6 +934,7 @@ def hitl_answer_intake(a, conf, db, sr, ctx) -> dict:
         # it (this closes the crash window between closing the HITL item and applying the decision).
         cur, _ = q.load(origin["ref"])
         if not (intake.prep_state(cur) == "fresh" and cur["prep"].get("basis") == origin.get("basis")
+                and (origin.get("prep_hash") is None or intake.prep_hash(cur["prep"]) == origin["prep_hash"])
                 and not intake.decided_after_prep(cur)):
             return {**answered, "intake": None, "warnings": []}
     if meta is not None:

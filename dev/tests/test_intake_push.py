@@ -302,6 +302,16 @@ class PushTests(PushBase):
         third = self.push()
         self.assertNotIn("待你回答", hitl.get(self.state, third["opened"][0])["body"])
 
+    def test_an_answer_to_an_older_prep_is_stale_until_pushed_again(self):
+        item = self.processed("q4", "re-recorded", SUGGEST, questions=["First?"])
+        hid = self.push()["opened"][0]
+        self.record(item["alias"], SUGGEST, questions=["Second?"])  # same basis, new prep content
+        self.fails("hitl", "answer", hid, "accept", "--by", "me", code=3, error="stale")
+        self.assertEqual(hitl.get(self.state, hid)["status"], "open")
+        new = self.push()["opened"][0]
+        self.assertEqual(self.ok("hitl", "answer", new, "accept", "--by", "me", "--text", "yes")["intake"]["status"],
+                         "accepted")
+
     def test_questions_are_validated(self):
         item = self.add("q3", "bad questions")
         for bad in ("one", [""], [1], ["q"] * 6, ["x" * 201]):
