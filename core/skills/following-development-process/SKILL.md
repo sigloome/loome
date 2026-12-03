@@ -29,9 +29,19 @@ Release branches, environments and task platform details live in `paths.release_
 
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
-| `DP-1` | Every defect discovered during manual or browser inspection is turned into an automated regression test case (reproducing the defect and passing with the fix) before closing the task or submitting for merge | Defect found in manual or browser inspection | Must-fix |
+| `DP-1` | Every defect discovered during manual or browser inspection is turned into an automated regression test case (reproducing the defect and passing with the fix) before closing the task or submitting for merge | Defect found in manual or browser inspection (user-reported defects: `FB-1`) | Must-fix |
 | `DP-2` | User-requested task scope is never silently narrowed out of conservatism: the agent executes the full requested scope, or asks the user to clarify/confirm before reducing scope | Every requirement, task or fix | Must-fix |
 | `DP-3` | Once a requirement or task is authorized, the agent advances automatically across local stages (mapping, worktree, implementation, tests, review, verified-branch integration and cleanup) without pausing between stages to ask "shall I continue?" or offering optional next-step menus; it stops only at hard HITL gates (`<loome>/core/rules/asking-the-user.md`, including post-test human confirmation before business `main` or production) | Every authorized multi-stage requirement or task | Must-fix |
+
+## Feedback becomes a test first
+
+Applies to user feedback in any project, in chat, from the bot or in reviews. Red/green mechanics are `TD-4`/`TD-5` in `<loome>/core/delivery-workflow/docs/test-rubric.md`; formal bug items follow `bug-workflow.md` instead.
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| `FB-1` | Feedback that reports a defect or expected behaviour a test can assert gets a reproducing test, in the repo's own test framework, written and run red before any code change; after the fix it runs green and stays as a regression test | Feedback reporting a defect or expected behaviour | Must-fix |
+| `FB-2` | The test names its source (the bug alias, else the gist of the user's words) and is registered with `delivery.py checks add --kind test --title … --statement … --derived-from <source> --impl <test file::name> --oracle-evidence <red run TR-… or output>`; `--derived-from` takes a bug, decision or AC record (not a private intake or note), so when the feedback has none, record the user's words as a decision first (`user_words`), and the statement quotes them | An `FB-1` test exists | Must-fix |
+| `FB-3` | Feedback no test can assert (visual judgement, external system) is said so explicitly, and a `--kind rubric` check or a manual check step is recorded instead; never skipped silently | Feedback `FB-1` cannot cover | Must-fix |
 
 ## Conventions
 

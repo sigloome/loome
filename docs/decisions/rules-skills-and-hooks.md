@@ -2,6 +2,21 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-03 (user feedback becomes a test first)
+
+Labels: type=process, scope=loome, repos=none
+
+- When the user's feedback reports a defect or states expected behaviour that a test can assert, the agent writes a reproducing test in the repo's own framework and runs it red before changing code; after the fix it runs green and stays as a regression test (`FB-1`).
+- The test names its source (bug alias, else the gist of the user's words) and is registered with `checks add --kind test`, with the user's words as source and the red run as oracle evidence, so the feedback chain tracks it (`FB-2`). `checks add` has no free-text source flag: `--derived-from` takes a bug, decision or AC record, so feedback without one is first recorded as a decision with `user_words`.
+- Feedback that cannot be tested automatically (visual judgement, external system) is said so, and a rubric check or manual check step is recorded instead, never skipped silently (`FB-3`).
+- Applies to feedback in any project, in chat, from the bot, or in reviews. Rubric rows live in `core/skills/following-development-process/SKILL.md`; the always-on rule in `core/router.md` points to them; `change-scope.md` item 7 and `DP-1` point to it. Red/green mechanics stay in `TD-4`/`TD-5`. 〔Agent's reading: the "user's words as source" is carried by a decision record, because no CLI change was approved.〕
+
+### 用户原话
+
+> 另外，有些反馈需要用测试用例验证，应该在反馈的时候直接加上保证修的逻辑符合预期
+>
+> Yes, as drafted
+
 ## 2026-12-02 (host-specific parallelism adaptation across Claude Code, Codex and Antigravity, with L1–L3 verification)
 
 Labels: type=product, scope=loome

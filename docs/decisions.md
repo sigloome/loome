@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-12-03 [process|loome] [user feedback becomes a test first](decisions/rules-skills-and-hooks.md#2026-12-03-user-feedback-becomes-a-test-first)
 - 2026-12-02 [product|loome] [intake processor: periodic HITL push to the owner](decisions/intake.md#2026-12-02-intake-processor-periodic-hitl-push-to-the-owner)
 - 2026-12-02 [technical|loome] [intake processor: digest and preprocess owner-related intake before triage](decisions/intake.md#2026-12-02-intake-processor-digest-and-preprocess-owner-related-intake-before-triage)
 - 2026-12-02 [process|loome] [apply loome changes after merge without asking](decisions/install-and-scope.md#2026-12-02-apply-loome-changes-after-merge-without-asking)
