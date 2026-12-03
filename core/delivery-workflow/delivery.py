@@ -1075,7 +1075,10 @@ def feedback_open_notice(conf, sr, title, body, *, source="digest", now_dt=None,
     action = hitl_items.notify(sr, notice, **ctx).get("action")
     flushed = hitl_items.flush(sr, only=retry | {notice["id"]}, **ctx)
     cur = hitl_items.get(sr, notice["id"])
-    delivered = bool(cur.get("sent")) or action == "drop"  # `drop` is the owner's own policy: nothing to retry
+    # The built-in local receipt is always written; it only counts when it is the only outlet configured.
+    outlets = hitl_items.configured_outlets(hitl_items.load_config(sr))
+    took = set(cur.get("sent") or {}) - ({hitl_items.LOCAL_OUTLET} if len(outlets) > 1 else set())
+    delivered = bool(took) or action == "drop"  # `drop` is the owner's own policy: nothing to retry
     if delivered:
         hitl_items.close_item(sr, notice["id"], reason="notice", by="feedback")
     return {"notice": notice["id"], "delivered": delivered, "held": action == "hold",

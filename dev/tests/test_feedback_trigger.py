@@ -236,6 +236,21 @@ class DeliveryTests(FeedbackBase):
         self.assertEqual(len(_open(self)), 0)  # the failed one was superseded, the new one closed
         self.assertEqual(self.saved_keys(), ["derive_checks_from_findings:abcd1234"])
 
+    def test_local_receipt_does_not_count_when_another_outlet_failed(self):
+        write_json(self.state_root / "config" / "autopilot.json", {"outlets": ["local", "stubchat"]})
+        self.fail_flag.write_text("x")
+        first = self.notify_new()
+        self.assertEqual((first["delivered"], first["notified"]), (False, 0))
+        self.assertIsNone(self.saved_keys())
+        self.fail_flag.unlink()
+        again = self.notify_new()
+        self.assertEqual((again["delivered"], again["notified"]), (True, 1))
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_local_only_outlet_counts_as_delivered(self):
+        write_json(self.state_root / "config" / "autopilot.json", {"outlets": ["local"]})
+        self.assertTrue(self.notify_new()["delivered"])
+
     def test_digest_that_failed_is_retried_by_the_next_notice(self):
         body = "digest body"
         conf = cfg_mod.load(str(self.config_path))
