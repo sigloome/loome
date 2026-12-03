@@ -32,6 +32,10 @@ The project review guide is regenerated weekly under [references/review-guide.md
 | RS-3 | When `review_selection` uses `provider: "external"`, the external tool's output is read rather than re-running selection (PS-5) | R | Must-fix |
 | RS-4 | When `review_selection != off`, `delivery.py checks record --from <findings.jsonl>` (plus `--check <ref> --outcome passed --proof <evidence> --repo <repo>` for selected agent-verified checks with zero findings, never for `verify: manual` ones, and `--evidence <gate-evidence.json>` when applicable) ran after confirmation/re-check so check `hit`/`acted`/`ignored` counts and gate-evidence results are updated | R | Must-fix |
 
+## Decision review before committing
+
+Before every commit of code, review the diff against each relevant in-force decision separately and list one verdict per decision (rubric DR-1 to DR-4 in [references/review-process.md](references/review-process.md)); a broken decision is must-fix, and only the user changes a decision.
+
 ## Reviewer host
 
 | ID | Check: passes when | When | Level |

@@ -56,6 +56,15 @@ By default, review only **what the current branch adds relative to the target br
 | RS-3 | When `review_selection` has `provider: "external"`, the external output is read/imported via `delivery.py checks record --from <jsonl>` without re-running loome selection (PS-5) | R | Must-fix |
 | RS-4 | After confirmation and re-check (when `review_selection != off`), `delivery.py checks record --from <findings.jsonl>` (plus `--check <ref> --outcome passed --proof <evidence> --repo <repo>` for selected agent-verified checks with zero findings, never for `verify: manual` ones, and `--evidence <gate-evidence.json>` when applicable) updated behavioral counts (`hit`/`acted`/`ignored`) and recorded verdicts for selected checks | R | Must-fix |
 
+### Decision-by-decision review before committing (DR-1 .. DR-4)
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| DR-1 | Before the commit, the in-force decisions relevant to the change were collected: `delivery.py decisions <iteration> --path <repo>:<path>` for each changed file, plus the scoped decisions of `delivery.py checks select` when `review_selection != off`; superseded, rejected and proposed ones are excluded | Before committing code | Must-fix |
+| DR-2 | The review output has one line per collected decision, by `full_number`, `number` or alias, with a verdict: obeyed, broken (with `file:line`), or not applicable (with a reason); no decision is covered only by a group verdict | Before committing code | Must-fix |
+| DR-3 | No decision is broken: each broken one is fixed in the diff, or the user has first changed or superseded the decision and the record is updated; the agent never waives a decision itself | Before committing code | Must-fix |
+| DR-4 | Two collected decisions that contradict each other are reported to the user as pending verification, not resolved by the agent | Before committing code | Must-fix |
+
 ### Pass conditions
 
 - Every enabled review document has a clause-by-clause conclusion from an independent review Agent, and candidate issues have been verified one by one.
