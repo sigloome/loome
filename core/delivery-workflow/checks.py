@@ -241,6 +241,17 @@ def _effective_mode(pipe_status: dict, alias: str) -> tuple[str, bool, bool]:
     return eff, on_probation, enforced
 
 
+def _manual_ok(entry: dict) -> bool:
+    """MC-6 exemption: `no_check_reason`, `manual` with a stated reason, or an agent-verified item with evidence."""
+    if entry.get("no_check_reason"):
+        return True
+    m = entry.get("manual")
+    reason = entry.get("manual_reason") or (m if isinstance(m, str) else "")
+    if m and isinstance(reason, str) and reason.strip():
+        return True
+    return bool(entry.get("verify") == "agent" and entry.get("evidence"))
+
+
 def _short(rec: dict) -> dict:
     d = rec.get("data") or {}
     out = {
@@ -255,7 +266,9 @@ def _short(rec: dict) -> dict:
         "derived_from": d.get("derived_from", []),
         "scopes": d.get("scopes", []),
     }
-    for k in ("verify", "manual_reason", "when", "impl", "oracle_evidence", "counts", "needs_person_approval",
+    if d.get("kind") == "rubric":
+        out["verify"] = d.get("verify") or "agent"  # checks made before the field default to agent
+    for k in ("manual_reason", "when", "impl", "oracle_evidence", "counts", "needs_person_approval",
               "person_approval_reasons", "approved_by", "retired_reason", "suspect_reasons"):
         if d.get(k) not in (None, [], ""):
             out[k] = d[k]
@@ -931,6 +944,10 @@ def select(
             "created_at": _record_created_at(rec),
             "no_check_reason": rec["data"].get("no_check_reason"),
             "manual": bool(rec["data"].get("manual")),
+            "manual_reason": rec["data"].get("manual_reason") or (
+                rec["data"]["manual"] if isinstance(rec["data"].get("manual"), str) else None),
+            "verify": rec["data"].get("verify"),
+            "evidence": rec["data"].get("evidence"),
             "reasons": reasons,
         }
         for rec, reasons in sorted(decisions_found.values(), key=lambda x: x[0]["alias"])
@@ -1002,6 +1019,8 @@ def record(
     reason: str | None = None,
     by: str | None = None,
     evidence_path: str | None = None,
+    approval_words: str | None = None,
+    proof: list[str] | None = None,
 ) -> dict:
     """Record check results and update behavioral counts (§4.3).
 
@@ -1076,11 +1095,16 @@ def record(
         rec = db.get(check_ref)
         if rec["kind"] != "check":
             raise ChecksError(f"{check_ref} is a {rec['kind']}, not a check", "usage")
-        if (outcome == "passed" and rec["data"].get("verify") == "manual"
-                and not _is_person_verdict({"by": by})):
+        vmode = rec["data"].get("verify")
+        proofs = [x.strip() for x in (proof or []) if x and x.strip()]
+        if outcome == "passed" and vmode == "manual" and not (approval_words and approval_words.strip()):
             raise ChecksError(
-                f"{check_ref} is a manual check: a passing verdict needs --by <person> "
-                "(not agent:<id>)", "usage")
+                f"{check_ref} is a manual check: a passing verdict needs --approval-words "
+                "(the person's own words)", "usage")
+        if outcome == "passed" and vmode == "agent" and not proofs:
+            raise ChecksError(
+                f"{check_ref} is verified by an agent: a passing verdict needs at least one --proof "
+                "(screenshot or log path, TR-… alias, or URL)", "usage")
         tr_rec = None
         if testrun:
             tr_rec = db.get(testrun)
@@ -1105,7 +1129,15 @@ def record(
             counts["last_hit"] = ts
         # Passing checks are not hits (§4.3): only last_selected is updated.
 
-        new_rec = db.update(rec["id"], {"counts": counts}, expect_rev=rec["rev"])["record"]
+        upd: dict = {"counts": counts}
+        if outcome == "passed" and vmode == "manual":
+            # Verify reads this stored verdict, never caller-supplied results.
+            upd["manual_verdict"] = {
+                "outcome": "passed", "approval_words": approval_words.strip(), "at": ts,
+                **({"by": by} if by else {}), **({"commit": commit} if commit else {}),
+                **({"proof": proofs} if proofs else {}),
+            }
+        new_rec = db.update(rec["id"], upd, expect_rev=rec["rev"])["record"]
         if tr_rec is not None:
             db.link(tr_rec["id"], "verifies", rec["id"])
         updated_checks.append({"alias": new_rec["alias"], "outcome": outcome, "counts": counts})
@@ -1120,6 +1152,8 @@ def record(
             entry["reason"] = reason
         if by:
             entry["by"] = by
+        if proofs:
+            entry["proof"] = proofs
         recorded_results[new_rec["alias"]] = entry
 
     if evidence_path:
@@ -1307,12 +1341,6 @@ def _finding_dedup_key(f: dict) -> tuple:
         f.get("waived_by") or "",
         f.get("reason") or "",
     )
-
-
-def _is_person_verdict(res: dict | None) -> bool:
-    """A manual check needs a verdict recorded by a person: `by` is set and is not `agent:<id>`."""
-    by = ((res or {}).get("by") or "").strip()
-    return bool(by) and not by.lower().startswith("agent:")
 
 
 def _res_matches_head(res: dict | None, head_sha: str | None) -> bool:
@@ -1513,15 +1541,20 @@ def verify(
                 "blocking": (not ok) and eff_mc_mode == "enforce",
             }
         elif ck_kind == "rubric":
+            mv = ck_rec["data"].get("manual_verdict")
             if ck_rec["data"].get("verify") == "manual":
-                # Manual: only a person's recorded passing verdict counts (not findings, not agent:).
+                # Manual: only the stored verdict with the person's approval words counts; caller-supplied
+                # results and findings do not (a decided waiver still does).
                 has_verdict = (
-                    bool(res_fresh and res and res.get("outcome") == "passed" and _is_person_verdict(res))
+                    bool(isinstance(mv, dict) and mv.get("outcome") == "passed"
+                         and (mv.get("approval_words") or "").strip() and _res_matches_head(mv, head_sha))
                     or waived_ok
                 )
             else:
+                needs_proof = ck_rec["data"].get("verify") == "agent"  # unset = pre-field check, exempt
                 has_verdict = (
-                    bool(res_fresh and res and res.get("outcome") == "passed")
+                    bool(res_fresh and res and res.get("outcome") == "passed"
+                         and (not needs_proof or res.get("proof")))
                     or waived_ok
                     or (bool(ck_findings) and not open_mf)
                 )
@@ -1533,7 +1566,7 @@ def verify(
                     "message": (
                         f"rubric check {alias} verdict is for an older commit, not HEAD"
                         if stale else (
-                            f"manual check {alias} has no person verdict (record --by <person>, not agent:)"
+                            f"manual check {alias} has no stored person verdict (record with --approval-words)"
                             if ck_rec["data"].get("verify") == "manual"
                             else f"rubric check {alias} has no independent review verdict")
                     ),
@@ -1617,7 +1650,7 @@ def verify(
         for dec in sel["decisions"]:
             if not _after_since(dec.get("created_at"), ck_since):
                 continue
-            if dec.get("no_check_reason") or dec.get("manual"):
+            if _manual_ok(dec):
                 continue
             dec_tokens = {dec["id"].upper(), dec["alias"].upper()}
             for leg in dec.get("legacy") or []:
@@ -1628,7 +1661,7 @@ def verify(
                 violations.append({
                     "rule": "MC-6",
                     "source": dec["alias"],
-                    "message": f"decision {dec['alias']} in diff scope has no active check or manual reason",
+                    "message": f"decision {dec['alias']} in diff scope has no active check, stated manual reason or agent evidence",
                 })
 
         # Check acceptance criteria of explicit --item AND any open scoped items matching the diff.
@@ -1645,7 +1678,7 @@ def verify(
             for idx, entry in enumerate(acceptance, 1):
                 if isinstance(entry, dict):
                     cid = str(entry.get("id") or f"AC{idx}").upper()
-                    if entry.get("no_check_reason") or entry.get("manual"):
+                    if _manual_ok(entry):
                         continue
                 elif isinstance(entry, str):
                     cid = f"AC{idx}"
@@ -1659,7 +1692,7 @@ def verify(
                     violations.append({
                         "rule": "MC-6",
                         "source": f"{irec['alias']}.{cid}",
-                        "message": f"acceptance criterion {irec['alias']}.{cid} has no active check or manual reason",
+                        "message": f"acceptance criterion {irec['alias']}.{cid} has no active check, stated manual reason or agent evidence",
                     })
 
     would_block = bool(violations)

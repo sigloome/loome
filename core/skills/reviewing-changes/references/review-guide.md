@@ -2,6 +2,8 @@
 
 A scheduled run (weekly to start; the host schedule is set up outside loome) regenerates the project's concise review guide, which reviews read through `paths.review_guide` (default `.loome/config/review-guide.md`).
 
+Thresholds below (3 occurrences, 60 lines) are tunable defaults; a project may change them in its guide header.
+
 Inputs: active `rubric` checks (`delivery.py checks select`/`q --kind check`), recent review findings (`*findings.jsonl`), recurring feedback groups (`feedback reconcile`), and the project rules (`paths.project_rules`).
 
 | ID | Check: passes when | When | Level |

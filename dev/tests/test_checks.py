@@ -289,7 +289,8 @@ class CountsAndVerifyTests(ChecksTestCase):
         self.ccli("transition", ck["alias"], "--status", "active", "--approved-by", "rev-1")
 
         # Passing record bumps last_selected ONLY (never hit).
-        self.ccli("record", "--check", ck["alias"], "--outcome", "passed", "--by", "rev-1")
+        self.ccli("record", "--check", ck["alias"], "--outcome", "passed", "--by", "rev-1",
+                  "--proof", "TR-green1")
         counts = self.data_cli("get", ck["id"])["data"]["counts"]
         self.assertEqual((counts["hit"], counts["acted"], counts["ignored"]), (0, 0, 0))
         self.assertTrue(counts["last_selected"])
@@ -313,15 +314,26 @@ class CountsAndVerifyTests(ChecksTestCase):
         counts = self.data_cli("get", ck["id"])["data"]["counts"]
         self.assertEqual((counts["hit"], counts["acted"], counts["ignored"]), (3, 1, 1))
 
-    def test_manual_rubric_check_needs_reason_and_person_verdict(self):
+    def _manual_setup(self):
         self.write("src/ui.py", "x = 1\n")
         self.commit("initial")
         self.git("branch", "base")
         dec = self.add_decision("Device look", scopes=["app:src/ui.py"], created_at="2026-12-01T00:00:00Z")
         common = ("--kind", "rubric", "--statement", "passes when it looks right",
                   "--derived-from", dec["alias"], "--oracle-evidence", "ex")
-        # manual needs a reason; the flags are for rubric checks only.
+        return dec, common
+
+    def _activate(self, *cks):
+        for c in cks:
+            self.ccli("transition", c["alias"], "--status", "active", "--approved-by", "rev-1")
+
+    def test_manual_rubric_check_needs_reason_and_person_verdict(self):
+        dec, common = self._manual_setup()
         self.fails("checks", "add", *common, "--title", "No reason", "--verify", "manual", code=2, error="usage")
+        self.fails("checks", "add", *common, "--title", "Blank", "--verify", "manual",
+                   "--manual-reason", "   ", code=2, error="usage")
+        self.fails("checks", "add", *common, "--title", "Orphan reason",
+                   "--manual-reason", "because", code=2, error="usage")
         self.fails("checks", "add", "--kind", "guard", "--title", "Bad", "--statement", "passes when x",
                    "--derived-from", dec["alias"], "--verify", "agent", code=2, error="usage")
         dflt = self.ccli("add", *common, "--title", "Default verify")
@@ -329,32 +341,81 @@ class CountsAndVerifyTests(ChecksTestCase):
         ck = self.ccli("add", *common, "--title", "Owner's phone", "--verify", "manual",
                        "--manual-reason", "needs the owner's physical device")
         self.assertEqual((ck["verify"], ck["manual_reason"]), ("manual", "needs the owner's physical device"))
-        for c in (dflt, ck):
-            self.ccli("transition", c["alias"], "--status", "active", "--approved-by", "rev-1")
+        self._activate(dflt, ck)
         self.write("src/ui.py", "x = 2\n")
         self.commit("change ui")
         sel = self.ccli("select", "--repo", "app", "--diff", "base")
         self.assertEqual({c["alias"]: c["verify"] for c in sel["checks"]},
                          {dflt["alias"]: "agent", ck["alias"]: "manual"})
         self.set_pipeline({"preset": "full@1"})
-        # An agent verdict is enough for the agent check, never for the manual one.
-        self.fails("checks", "record", "--check", ck["alias"], "--outcome", "passed",
-                   "--by", "agent:reviewer-1", code=2, error="usage")
-        self.fails("checks", "record", "--check", ck["alias"], "--outcome", "passed", code=2, error="usage")
-        self.ccli("record", "--check", dflt["alias"], "--outcome", "passed", "--by", "agent:reviewer-1")
-        results = {dflt["alias"]: {"outcome": "passed", "by": "agent:reviewer-1"},
-                   ck["alias"]: {"outcome": "passed", "by": "agent:reviewer-1"}}
+        # Passing verdicts: manual needs the person's words; agent needs proof.
+        self.fails("checks", "record", "--check", ck["alias"], "--outcome", "passed", "--by", "owner",
+                   code=2, error="usage")
+        self.fails("checks", "record", "--check", dflt["alias"], "--outcome", "passed", "--by", "agent:r1",
+                   code=2, error="usage")
+        self.ccli("record", "--check", dflt["alias"], "--outcome", "passed", "--by", "agent:r1",
+                  "--proof", "shots/home.png")
+        # Caller-supplied results can never pass a manual check, whatever `by` says.
+        results = {dflt["alias"]: {"outcome": "passed", "by": "agent:r1", "proof": ["shots/home.png"]},
+                   ck["alias"]: {"outcome": "passed", "by": "owner", "approval_words": "ok"}}
         err = self.fails("checks", "verify", "--repo", "app", "--diff", "base",
                          "--results", json.dumps(results), code=1, error="merge_check")
         bad = [v for v in err["result"]["violations"] if v["rule"] == "MC-1"]
         self.assertEqual([v["check"] for v in bad], [ck["alias"]])
-        self.assertIn("person verdict", bad[0]["message"])
-        results[ck["alias"]]["by"] = "owner"
-        self.ccli("record", "--check", ck["alias"], "--outcome", "passed", "--by", "owner")
+        self.assertIn("stored person verdict", bad[0]["message"])
+        # Findings alone do not pass a manual check either.
+        ff = self.tmp / "m.findings.jsonl"
+        ff.write_text(json.dumps({"id": ck["alias"], "location": "src/ui.py:1", "level": "suggestion",
+                                  "fixed_here": True, "reusable": False}) + "\n", encoding="utf-8")
+        err = self.fails("checks", "verify", "--repo", "app", "--diff", "base", "--results", json.dumps(results),
+                         "--findings", str(ff), code=1, error="merge_check")
+        self.assertEqual([v["check"] for v in err["result"]["violations"] if v["rule"] == "MC-1"], [ck["alias"]])
+        # The stored verdict with approval words passes it.
+        self.ccli("record", "--check", ck["alias"], "--outcome", "passed", "--by", "owner",
+                  "--approval-words", "looks right on my phone")
         err = self.fails("checks", "verify", "--repo", "app", "--diff", "base",
                          "--results", json.dumps(results), code=1, error="merge_check")
         self.assertEqual([v["rule"] for v in err["result"]["violations"]], ["MC-3"])  # unmapped path only
         self.assertEqual(err["result"]["results"][ck["alias"]]["status"], "passed")
+
+    def test_manual_waived_by_decided_decision_and_old_check_defaults(self):
+        dec, common = self._manual_setup()
+        ck = self.ccli("add", *common, "--title", "Owner's phone", "--verify", "manual",
+                       "--manual-reason", "needs the owner's physical device")
+        self._activate(ck)
+        # A check made before the `verify` field: no key stored, reported as agent, no proof demanded.
+        old = self.data_cli("add", "check", "--data", json.dumps({
+            "title": "Legacy rubric", "kind": "rubric", "statement": "passes when ok", "status": "active",
+            "derived_from": [dec["alias"]], "scopes": ["app:src/ui.py"], "project": "demo",
+            "oracle_evidence": "ex", "counts": {"hit": 0, "acted": 0, "ignored": 0}}))["record"]
+        self.write("src/ui.py", "x = 2\n")
+        self.commit("change ui")
+        sel = self.ccli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual({c["alias"]: c["verify"] for c in sel["checks"]}[old["alias"]], "agent")
+        self.set_pipeline({"preset": "full@1"})
+        waiver = self.add_decision("Waive phone check once")
+        results = {ck["alias"]: {"outcome": "waived", "waived_by": waiver["alias"], "reason": "no device this week"},
+                   old["alias"]: {"outcome": "passed", "by": "rev-1"}}
+        err = self.fails("checks", "verify", "--repo", "app", "--diff", "base",
+                         "--results", json.dumps(results), code=1, error="merge_check")
+        self.assertEqual([v["rule"] for v in err["result"]["violations"]], ["MC-3"])
+
+    def test_mc6_manual_needs_reason_and_agent_needs_evidence(self):
+        self.write("src/ui.py", "x = 1\n")
+        self.commit("initial")
+        self.git("branch", "base")
+        self.set_pipeline({"preset": "full@1"})
+        d_bare = self.add_decision("Bare manual", scopes=["app:src/ui.py"], created_at="2026-12-02T00:00:00Z")
+        self.data_cli("update", d_bare["id"], "--data", json.dumps({"manual": True}))
+        self.write("src/ui.py", "x = 2\n")
+        self.commit("change ui")
+        err = self.fails("checks", "verify", "--repo", "app", "--diff", "base", code=1, error="merge_check")
+        self.assertTrue(any(v["rule"] == "MC-6" and v["source"] == d_bare["alias"]
+                            for v in err["result"]["violations"]))
+        self.data_cli("update", d_bare["id"], "--data", json.dumps({"manual_reason": "needs owner's device"}))
+        err = self.fails("checks", "verify", "--repo", "app", "--diff", "base", code=1, error="merge_check")
+        self.assertFalse(any(v["rule"] == "MC-6" and v["source"] == d_bare["alias"]
+                             for v in err["result"]["violations"]))
 
     def test_verify_mc1_to_mc6_modes_q2_probation_waiver_and_since(self):
         # Set up git repo with base commit and feature branch change.
@@ -420,7 +481,7 @@ class CountsAndVerifyTests(ChecksTestCase):
 
         # Record rubric pass + run testrun at HEAD -> now verify passes!
         self.ccli("record", "--check", ck_rubric["alias"], "--outcome", "passed",
-                  "--by", "rev-1", "--evidence", str(ev_file))
+                  "--by", "rev-1", "--proof", "shot.png", "--evidence", str(ev_file))
         self.tcli("run", "--repo", "app", "--item", ck_test["alias"])
         v_pass = self.ccli("verify", "--repo", "app", "--diff", "base", "--evidence", str(ev_file))
         self.assertEqual(v_pass["verdict"], "pass")
@@ -488,7 +549,8 @@ class CountsAndVerifyTests(ChecksTestCase):
             created_at="2026-12-01T00:00:00Z",
             acceptance=[
                 {"id": "AC1", "text": "login succeeds for valid password"},
-                {"id": "AC2", "text": "manual UI check", "manual": True},
+                {"id": "AC2", "text": "manual UI check", "manual": True,
+                 "manual_reason": "needs the owner's device"},
             ],
         )
         ck = self.ccli(

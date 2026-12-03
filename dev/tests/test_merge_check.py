@@ -166,7 +166,7 @@ class MergeCheckTests(TestsTestCase):
         ev_file = self.repo / "local" / "requirements" / "IT-1" / "gate-evidence.json"
         write_json(ev_file, {"requirement_id": "IT-1", "branches": ["feat/unverified"], "evidence": {}})
         self.ok("checks", "record", "--check", ck_rubric["alias"], "--outcome", "passed",
-                "--by", "rev-1", "--evidence", str(ev_file))
+                "--by", "rev-1", "--proof", "shot.png", "--evidence", str(ev_file))
         self.env["LOOME_STATE_ROOT"] = str(self.repo / "local")
         proc_ok = subprocess.run(
             ["git", "push", "origin", "feat/unverified:main"],

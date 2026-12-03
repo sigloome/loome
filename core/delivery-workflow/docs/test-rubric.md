@@ -23,7 +23,7 @@ When: P plan, D development, R review, M before merge into a main branch, V rele
 
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
-| TD-1 | Every acceptance criterion has at least one test naming `<alias>.AC<n>`, or the plain alias when there is one criterion. A criterion that can't be automated is verified by an agent (browser, device or screenshot run, evidence kept) and marked `manual` in the coverage table only when an agent cannot, with the reason and who verifies it. | P, R | Must-fix |
+| TD-1 | Every acceptance criterion has at least one test naming `<alias>.AC<n>`, or the plain alias when there is one criterion. A criterion that can't be automated is marked `agent` in the coverage table (an agent ran the browser, device or screenshot check, with the evidence and where it is verified), or `manual` only when an agent cannot, with the reason and who verifies it. MC-6 exempts `manual` only with a stated reason. | P, R | Must-fix |
 | TD-2 | The tests live in the repo's own framework, layout and style, and carry the item's alias in their name, tag or marker, so `test select --item` finds them. | D, R | Must-fix |
 | TD-3 | Each test asserts the behaviour its criterion states: it would fail if that behaviour broke. A bug's red run, or a stated check of the assertion, shows it. | R | Must-fix |
 | TD-4 | Bug: the reproduction test names the bug's alias, and a recorded red run (`--expect fail`) failed on the test's assertion before the fix, not on an error, an import or the environment. | D, R | Must-fix |

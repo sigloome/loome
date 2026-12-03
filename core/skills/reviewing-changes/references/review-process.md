@@ -54,7 +54,7 @@ By default, review only **what the current branch adds relative to the target br
 | RS-1 | When `review_selection` is `off`, no selection or recording runs and nothing about derived checks appears in review output (PS-1) | R | Must-fix |
 | RS-2 | When `review_selection != off` and `provider != external`, `delivery.py checks select --repo <repo> --diff <base>` ran and its selected active checks and scoped decisions are included in the context pack | R | Must-fix |
 | RS-3 | When `review_selection` has `provider: "external"`, the external output is read/imported via `delivery.py checks record --from <jsonl>` without re-running loome selection (PS-5) | R | Must-fix |
-| RS-4 | After confirmation and re-check (when `review_selection != off`), `delivery.py checks record --from <findings.jsonl>` (plus `--check <ref> --outcome passed` for selected checks with zero findings, and `--evidence <gate-evidence.json>` when applicable) updated behavioral counts (`hit`/`acted`/`ignored`) and recorded verdicts for selected checks | R | Must-fix |
+| RS-4 | After confirmation and re-check (when `review_selection != off`), `delivery.py checks record --from <findings.jsonl>` (plus `--check <ref> --outcome passed --proof <evidence>` for selected agent-verified checks with zero findings, never for `verify: manual` ones, and `--evidence <gate-evidence.json>` when applicable) updated behavioral counts (`hit`/`acted`/`ignored`) and recorded verdicts for selected checks | R | Must-fix |
 
 ### Pass conditions
 

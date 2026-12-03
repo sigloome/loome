@@ -649,6 +649,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reason", help="reason for waiver or non-action")
     s.add_argument("--by", help="reviewer or actor recording the result")
     s.add_argument("--evidence", help="gate-evidence.json to record results into")
+    s.add_argument("--proof", action="append",
+                   help="evidence for a passing verdict: screenshot/log path, TR-… alias or URL (repeatable; "
+                        "required when the check is verified by an agent)")
+    s.add_argument("--approval-words", dest="approval_words",
+                   help="the person's own words approving a manual check (required for its passing verdict)")
 
     s = csub.add_parser("verify", help="verify selected checks before merge (MC-1..MC-6)")
     s.add_argument("--repo", help="logical repo name (required with --diff)")
@@ -1318,6 +1323,7 @@ def run(a):
                 testrun=a.testrun, commit=a.commit,
                 waived_by=a.waived_by, reason=a.reason, by=a.by,
                 evidence_path=a.evidence,
+                approval_words=a.approval_words, proof=a.proof,
             ), warnings
         root = checkout(a) if (a.diff or a.head_ref) else (Path(a.root).expanduser() if a.root else None)
         parsed_results = checks_mod._parse_json_or_text(a.results) if a.results else None
