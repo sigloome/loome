@@ -17,10 +17,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
@@ -1658,6 +1660,100 @@ def _resolve_draft_path(state_root: Path, draft_path: str | None, entry: dict) -
     return dpath
 
 
+GUI_URL_MAX = 7000
+
+
+def _cli_unusable_reason(cli: str, host: str) -> str:
+    """Return "missing_cli" or "not_authenticated" when the tracker CLI cannot file the issue, else ""."""
+    if shutil.which(cli) is None:
+        return "missing_cli"
+    try:
+        proc = subprocess.run([cli, "auth", "status", "--hostname", host], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return "not_authenticated"
+    return "" if proc.returncode == 0 else "not_authenticated"
+
+
+def _dest_slug(dest: dict) -> str:
+    """Repo path on the host (the destination `repo` carries a host prefix for non-default hosts)."""
+    repo = str(dest.get("repo") or "")
+    host = str(dest.get("host") or "")
+    return repo[len(host) + 1:] if host and repo.startswith(host + "/") else repo
+
+
+def _gui_handoff(fp: str, dest: dict, title: str, dpath: Path, body_sha: str,
+                 existing_issue_url: str | None, reason: str, body: str) -> dict:
+    """Describe how to file the draft in the browser; nothing is recorded as sent until `feedback record`."""
+    out = {"fingerprint": fp, "action": "gui", "reason": reason, "title": title, "body_path": str(dpath),
+           "draft_sha256": body_sha, "destination": dest}
+    if existing_issue_url:
+        out["comment_on_url"] = existing_issue_url
+        return out
+    base = f"https://{dest['host']}/{_dest_slug(dest)}"
+    if dest.get("provider") == "gitlab":
+        base += "/-/issues/new"
+        full = f"{base}?issue[title]={quote(title, safe='')}&issue[description]={quote(body, safe='')}"
+        title_only = f"{base}?issue[title]={quote(title, safe='')}"
+    else:
+        base += "/issues/new"
+        full = f"{base}?title={quote(title, safe='')}&body={quote(body, safe='')}"
+        title_only = f"{base}?title={quote(title, safe='')}"
+    out["body_too_long"] = len(full) > GUI_URL_MAX
+    out["new_issue_url"] = title_only if out["body_too_long"] else full
+    return out
+
+
+def _record_sent(sr: Path, fp: str, entry: dict, issue_url: str, returned_url: str,
+                 existing_issue_url: str | None, dpath: Path, body_sha: str) -> str:
+    """Record a filed draft (CLI send or GUI) in reports.json and on the group; returns the sent timestamp."""
+    sent_at = signals_mod.iso_now()
+    with signals_mod._feedback_lock(sr):
+        cur_idx = _load_reports_index(sr)
+        rec = dict(cur_idx.get(fp) or entry)
+        rec["fingerprint"] = fp
+        if issue_url:
+            rec["issue_url"] = issue_url
+        rec["last_sent_at"] = sent_at
+        rec["last_sent_sha256"] = body_sha
+        shas_list = list(rec.get("sent_shas") or [])
+        if body_sha not in shas_list:
+            shas_list.append(body_sha)
+        rec["sent_shas"] = shas_list
+        if rec.get("group_count_at_draft"):
+            rec["last_sent_count"] = int(rec["group_count_at_draft"])
+        if rec.get("group_last_seen_at_draft"):
+            rec["last_sent_last_seen"] = str(rec["group_last_seen_at_draft"])
+        if existing_issue_url:
+            comments = list(rec.get("comments") or [])
+            comments.append({"at": sent_at, "url": returned_url, "draft_path": str(dpath), "sha256": body_sha})
+            rec["comments"] = comments
+        cur_idx[fp] = rec
+        _save_reports_index_locked(sr, cur_idx)
+
+        # Also record `issue_url` directly on the group in groups.json when present.
+        gp = signals_mod.groups_path(sr)
+        if issue_url and not gp.is_symlink() and gp.is_file():
+            try:
+                gdoc = json.loads(gp.read_text(encoding="utf-8"))
+                if isinstance(gdoc, dict) and isinstance(gdoc.get("groups"), list):
+                    changed = False
+                    for g in gdoc["groups"]:
+                        if isinstance(g, dict) and g.get("fingerprint") == fp:
+                            g["issue_url"] = issue_url
+                            changed = True
+                    for g in gdoc.get("crossing") or []:
+                        if isinstance(g, dict) and g.get("fingerprint") == fp:
+                            g["issue_url"] = issue_url
+                    if changed:
+                        signals_mod._write_atomic(
+                            gp, json.dumps(gdoc, indent=2, ensure_ascii=False) + "\n", mode=0o600
+                        )
+            except (OSError, ValueError):
+                pass
+    return sent_at
+
+
 def send_issue(
     conf,
     state_root: Path,
@@ -1776,6 +1872,11 @@ def send_issue(
             "command": cmd,
         }
 
+    # No usable CLI token: hand over to the GUI (the browser, where the person is signed in) instead of failing.
+    gui_reason = _cli_unusable_reason(cmd[0], str(dest.get("host") or ""))
+    if gui_reason:
+        return _gui_handoff(fp, dest, title, dpath, body_sha, existing_issue_url, gui_reason, body)
+
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
     except FileNotFoundError as exc:
@@ -1789,51 +1890,7 @@ def send_issue(
 
     returned_url = _extract_tracker_url(proc.stdout, proc.stderr, host=str(dest.get("host") or "")) or (existing_issue_url or "")
     issue_url = existing_issue_url or returned_url
-    sent_at = signals_mod.iso_now()
-
-    with signals_mod._feedback_lock(sr):
-        cur_idx = _load_reports_index(sr)
-        rec = dict(cur_idx.get(fp) or entry)
-        rec["fingerprint"] = fp
-        if issue_url:
-            rec["issue_url"] = issue_url
-        rec["last_sent_at"] = sent_at
-        rec["last_sent_sha256"] = body_sha
-        shas_list = list(rec.get("sent_shas") or [])
-        if body_sha not in shas_list:
-            shas_list.append(body_sha)
-        rec["sent_shas"] = shas_list
-        if rec.get("group_count_at_draft"):
-            rec["last_sent_count"] = int(rec["group_count_at_draft"])
-        if rec.get("group_last_seen_at_draft"):
-            rec["last_sent_last_seen"] = str(rec["group_last_seen_at_draft"])
-        if existing_issue_url:
-            comments = list(rec.get("comments") or [])
-            comments.append({"at": sent_at, "url": returned_url, "draft_path": str(dpath), "sha256": body_sha})
-            rec["comments"] = comments
-        cur_idx[fp] = rec
-        _save_reports_index_locked(sr, cur_idx)
-
-        # Also record `issue_url` directly on the group in groups.json when present.
-        gp = signals_mod.groups_path(sr)
-        if issue_url and not gp.is_symlink() and gp.is_file():
-            try:
-                gdoc = json.loads(gp.read_text(encoding="utf-8"))
-                if isinstance(gdoc, dict) and isinstance(gdoc.get("groups"), list):
-                    changed = False
-                    for g in gdoc["groups"]:
-                        if isinstance(g, dict) and g.get("fingerprint") == fp:
-                            g["issue_url"] = issue_url
-                            changed = True
-                    for g in gdoc.get("crossing") or []:
-                        if isinstance(g, dict) and g.get("fingerprint") == fp:
-                            g["issue_url"] = issue_url
-                    if changed:
-                        signals_mod._write_atomic(
-                            gp, json.dumps(gdoc, indent=2, ensure_ascii=False) + "\n", mode=0o600
-                        )
-            except (OSError, ValueError):
-                pass
+    sent_at = _record_sent(sr, fp, entry, issue_url, returned_url, existing_issue_url, dpath, body_sha)
 
     return {
         "fingerprint": fp,
@@ -1844,4 +1901,61 @@ def send_issue(
         "draft_path": str(dpath),
         "draft_sha256": body_sha,
         "sent_at": sent_at,
+    }
+
+
+def record_gui(
+    conf,
+    state_root: Path,
+    raw_fp: str,
+    *,
+    confirm: bool = False,
+    issue_url: str | None = None,
+    comment_url: str | None = None,
+    user_root: Path | None = None,
+    loome_root: Path = LOOME_ROOT,
+) -> dict:
+    """Record a draft the person filed in the browser (after `send` returned action gui), as a CLI send would."""
+    sr = Path(state_root)
+    fp = _clean_fp(raw_fp)
+    if not confirm:
+        raise FeedbackError("recording a sent report requires --confirm after the draft was filed", "confirmation_required")
+    if bool(issue_url) == bool(comment_url):
+        raise FeedbackError("pass exactly one of --issue-url or --comment-url", "usage")
+    url = str(issue_url or comment_url).strip()
+    entry = _load_reports_index(sr).get(fp)
+    if not isinstance(entry, dict):
+        raise FeedbackError(f"no draft recorded for {fp!r}; run `feedback draft {fp}` first", "not_found")
+    dpath = _resolve_draft_path(sr, None, entry)
+    body = dpath.read_text(encoding="utf-8")
+    body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    if body_sha in set(entry.get("sent_shas") or []) | {entry.get("last_sent_sha256")}:
+        raise FeedbackError(f"draft {dpath} (sha256 {body_sha[:12]}) was already recorded as sent", "state")
+    dest = resolve_destination(conf, extension=entry.get("extension"), user_root=user_root, loome_root=loome_root)
+    if dest.get("provider") not in ("github", "gitlab") or not dest.get("repo"):
+        raise FeedbackError("no github/gitlab destination to match the URL against", "state")
+    parts = urlsplit(url)
+    slug = _dest_slug(dest)
+    ok = (parts.scheme in ("http", "https") and (parts.hostname or "").lower() == dest["host"]
+          and re.match(rf"^/{re.escape(slug)}/(?:-/)?issues/\d+/?$", parts.path))
+    if not ok:
+        raise FeedbackError(f"{url!r} is not an issue of {dest['host']}/{slug}", "invalid")
+    existing = str(entry.get("issue_url") or "").strip() or None
+    if comment_url and not existing:
+        raise FeedbackError("--comment-url needs an issue already recorded for this fingerprint", "state")
+    if issue_url and existing:
+        raise FeedbackError("an issue is already recorded for this fingerprint; use --comment-url", "state")
+    clean = f"{parts.scheme}://{parts.netloc}{parts.path}"
+    recorded_issue = existing or clean
+    sent_at = _record_sent(sr, fp, entry, recorded_issue, url if existing else clean, existing, dpath, body_sha)
+    return {
+        "fingerprint": fp,
+        "action": "comment" if existing else "create",
+        "issue_url": recorded_issue,
+        "comment_url": url if existing else None,
+        "destination": dest,
+        "draft_path": str(dpath),
+        "draft_sha256": body_sha,
+        "sent_at": sent_at,
+        "via": "gui",
     }

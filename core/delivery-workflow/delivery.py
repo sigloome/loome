@@ -692,6 +692,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--draft", help="explicit draft Markdown path inside <state-root>/feedback/drafts/")
     s.add_argument("--draft-sha256", help="SHA-256 of an edited draft confirmed by the person")
     s.add_argument("--dry-run", action="store_true", help="show tracker command without executing it")
+    s = fsub.add_parser("record", help="record a draft filed in the browser after `feedback send` returned action gui")
+    s.add_argument("fingerprint", help="signal group fingerprint (bare or fp:<fingerprint>)")
+    s.add_argument("--confirm", action="store_true", help="required: the draft was filed as confirmed")
+    s.add_argument("--issue-url", help="URL of the issue the person filed")
+    s.add_argument("--comment-url", help="URL of the comment the person posted on the recorded issue")
 
     pm_epilog = "Exit codes: 0 ok, 1 error/state, 2 usage, 3 merge conflict."
     pmp = sub.add_parser(
@@ -1380,6 +1385,11 @@ def run(a):
             return feedback_mod.draft_issue(
                 conf, sr, a.fingerprint,
                 title=a.title, extension=a.extension, extra_fields=extra,
+            ), warnings
+        if a.fcmd == "record":
+            return feedback_mod.record_gui(
+                conf, sr, a.fingerprint,
+                confirm=a.confirm, issue_url=a.issue_url, comment_url=a.comment_url,
             ), warnings
         return feedback_mod.send_issue(
             conf, sr, a.fingerprint,

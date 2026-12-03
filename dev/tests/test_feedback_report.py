@@ -10,6 +10,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_testing import TestsTestCase, write_json  # noqa: E402
@@ -35,7 +36,9 @@ class FeedbackReportTests(TestsTestCase):
         script = self.fake_bin / name
         script.write_text(
             f"#!{sys.executable}\n"
-            "import json, sys\n"
+            "import json, os, sys\n"
+            "if sys.argv[1:2] == ['auth']:\n"
+            f"    sys.exit(1 if os.path.exists({str(self.fake_bin / (name + '.noauth'))!r}) else 0)\n"
             f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
             "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             f"if {stderr_out!r}:\n"
@@ -243,6 +246,96 @@ class FeedbackReportTests(TestsTestCase):
         self.fails("feedback", "send", fp2, "--confirm", code=1, error="state")
         rec = self.ok("feedback", "reconcile")
         self.assertEqual(rec["report_candidates"], [])
+
+    def test_send_without_usable_cli_hands_over_to_gui_and_record_files_it(self):
+        self.set_pipeline({
+            "preset": "standard@1",
+            "stages": {"report": {"mode": "suggest", "destination": "github:org/loome"}},
+        })
+        fp = self._seed_group("permission", "loome hook prompt on delivery.py")
+        draft = self.ok("feedback", "draft", fp)
+        body = Path(draft["draft_path"]).read_text(encoding="utf-8")
+
+        # (a) CLI missing: no error, GitHub prefilled URL, nothing recorded as sent.
+        self.env["PATH"] = f"{self.fake_bin}:/usr/bin:/bin"
+        gui = self.ok("feedback", "send", fp, "--confirm")
+        self.assertEqual(gui["action"], "gui")
+        self.assertEqual(gui["reason"], "missing_cli")
+        self.assertEqual(gui["body_path"], draft["draft_path"])
+        self.assertEqual(gui["fingerprint"], fp)
+        self.assertTrue(gui["new_issue_url"].startswith("https://github.com/org/loome/issues/new?title="))
+        self.assertFalse(gui["body_too_long"])
+        q = parse_qs(urlsplit(gui["new_issue_url"]).query)
+        self.assertEqual(q["title"], [gui["title"]])
+        self.assertEqual(q["body"], [body])
+        self.assertNotIn("last_sent_at", json.loads((self.state_root / "feedback" / "reports.json").read_text())[fp])
+
+        # (b) CLI present but not authenticated.
+        gh_log = self.tmp / "gh.log"
+        self._install_mock_cli("gh", gh_log, "https://github.com/org/loome/issues/42")
+        (self.fake_bin / "gh.noauth").write_text("", encoding="utf-8")
+        self.env["PATH"] = f"{self.fake_bin}:/usr/bin:/bin"
+        gui = self.ok("feedback", "send", fp, "--confirm")
+        self.assertEqual((gui["action"], gui["reason"]), ("gui", "not_authenticated"))
+        self.assertFalse(gh_log.exists())
+
+        # record: a URL of another repo or host is refused, even with --confirm.
+        self.fails("feedback", "record", fp, "--issue-url", "https://github.com/other/repo/issues/1", code=1, error="confirmation_required")
+        self.fails("feedback", "record", fp, "--confirm", "--issue-url", "https://github.com/other/repo/issues/1", code=1, error="invalid")
+        self.fails("feedback", "record", fp, "--confirm", "--issue-url", "https://evil.example.com/org/loome/issues/1", code=1, error="invalid")
+        # (c) matching URL records what a CLI send records.
+        rec = self.ok("feedback", "record", fp, "--confirm", "--issue-url", "https://github.com/org/loome/issues/9")
+        self.assertEqual(rec["issue_url"], "https://github.com/org/loome/issues/9")
+        entry = json.loads((self.state_root / "feedback" / "reports.json").read_text())[fp]
+        body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        self.assertEqual(entry["issue_url"], "https://github.com/org/loome/issues/9")
+        self.assertEqual(entry["last_sent_sha256"], body_sha)
+        self.assertEqual(entry["sent_shas"], [body_sha])
+        self.assertEqual(entry["last_sent_count"], entry["group_count_at_draft"])
+        self.assertEqual(entry["last_sent_last_seen"], entry["group_last_seen_at_draft"])
+        self.assertIn("last_sent_at", entry)
+        self.fails("feedback", "record", fp, "--confirm", "--issue-url", "https://github.com/org/loome/issues/9", code=1, error="state")
+
+        # Recurrence: the comment draft hands over the existing issue URL for the agent to paste into.
+        self.ok("feedback", "draft", fp)
+        gui = self.ok("feedback", "send", fp, "--confirm")
+        self.assertEqual(gui["action"], "gui")
+        self.assertEqual(gui["comment_on_url"], "https://github.com/org/loome/issues/9")
+        self.assertNotIn("new_issue_url", gui)
+        rec = self.ok("feedback", "record", fp, "--confirm", "--comment-url", "https://github.com/org/loome/issues/9#issuecomment-5")
+        self.assertEqual(rec["action"], "comment")
+        entry = json.loads((self.state_root / "feedback" / "reports.json").read_text())[fp]
+        self.assertEqual(len(entry["comments"]), 1)
+
+    def test_gui_handoff_gitlab_url_and_long_body(self):
+        write_json(self.home / ".loome" / "user" / "extensions.json", {
+            "extensions": {"my-ext": {"source": {"git": "https://gitlab.example.com/group/my-ext.git"}}}
+        })
+        self.set_pipeline({"preset": "standard@1"})
+        fp = self._seed_group("tool_error", "my-ext skill failed", repo="my-ext")
+        draft = self.ok("feedback", "draft", fp, "--extension", "my-ext")
+        self.env["PATH"] = f"{self.fake_bin}:/usr/bin:/bin"
+        gui = self.ok("feedback", "send", fp, "--confirm")
+        self.assertEqual(gui["action"], "gui")
+        self.assertTrue(gui["new_issue_url"].startswith("https://gitlab.example.com/group/my-ext/-/issues/new?"))
+        q = parse_qs(urlsplit(gui["new_issue_url"]).query)
+        self.assertEqual(q["issue[title]"], [gui["title"]])
+        self.assertEqual(q["issue[description]"], [Path(draft["draft_path"]).read_text(encoding="utf-8")])
+
+        # A body that makes the URL too long is left out; only the title is prefilled.
+        dpath = Path(draft["draft_path"])
+        long_md = dpath.read_text(encoding="utf-8") + ("filler line of text\n" * 600)
+        dpath.write_text(long_md, encoding="utf-8")
+        sha = hashlib.sha256(long_md.encode("utf-8")).hexdigest()
+        gui = self.ok("feedback", "send", fp, "--confirm", "--draft-sha256", sha)
+        self.assertTrue(gui["body_too_long"])
+        self.assertLess(len(gui["new_issue_url"]), 1000)
+        self.assertNotIn("description", gui["new_issue_url"])
+
+        # GitLab record: matching project passes.
+        self.fails("feedback", "record", fp, "--confirm", "--issue-url", "https://gitlab.example.com/group/other/-/issues/3", code=1, error="invalid")
+        rec = self.ok("feedback", "record", fp, "--confirm", "--issue-url", "https://gitlab.example.com/group/my-ext/-/issues/3")
+        self.assertEqual(rec["issue_url"], "https://gitlab.example.com/group/my-ext/-/issues/3")
 
 
 if __name__ == "__main__":
