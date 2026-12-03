@@ -575,6 +575,27 @@ class DingTalkOutletTests(Base):
         self.assertFalse(rec["ok"])
         self.assertIn("denied", rec["error"])
 
+    def test_dws_is_found_outside_path(self):
+        from adapters.dingtalk.handoff import sender
+        with tempfile.TemporaryDirectory() as home:
+            bin_dir = Path(home) / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            dws = bin_dir / "dws"
+            dws.write_text("#!/bin/sh\n")
+            with mock.patch.object(sender.shutil, "which", return_value=None), \
+                    mock.patch.object(sender.Path, "home", return_value=Path(home)):
+                self.assertEqual(sender.resolve_dws(), "dws")  # not executable: the bare name
+                dws.chmod(0o755)
+                self.assertEqual(sender.resolve_dws(), str(dws))
+            with mock.patch.object(sender.shutil, "which", return_value="/opt/bin/dws"):
+                self.assertEqual(sender.resolve_dws(), "/opt/bin/dws")
+            env = {k: v for k, v in os.environ.items() if k != "DWS_BIN"}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(sender, "resolve_dws", return_value="/x/dws"):
+                ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}}
+                self.mod.send(self.item(), ctx, run_cmd=self.run_cmd)
+                self.assertEqual(self.cmds[-1][0], "/x/dws")
+
 
 class MacOutletTests(Base):
     def setUp(self):

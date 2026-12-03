@@ -58,7 +58,10 @@ PREP_STATES = ("new", "needs_info", "accepted")
 PREP_TYPES = ("bug", "feature", "digest_only")
 PREP_CONFIDENCE = ("high", "medium", "low")
 PREP_SUMMARY_MAX = 300
-PREP_KEYS = ("type", "summary", "confidence", "path", "commits", "digest")
+# Open questions for the owner: shown in the HITL item and answered with `hitl answer --text`.
+PREP_QUESTIONS_MAX = 5
+PREP_QUESTION_CHARS = 200
+PREP_KEYS = ("type", "summary", "confidence", "path", "commits", "digest", "questions")
 # Set by the CLI; values in the input are ignored.
 PREP_SERVER_KEYS = ("at", "by", "host", "basis")
 DIGEST_KEYS = ("group", "duplicate_of", "attach_to", "relates", "derived_from", "depends_on",
@@ -380,14 +383,28 @@ def overview_body(rows: list[dict]) -> str:
                      for r in rows)
 
 
-def hitl_item_fields(row: dict, summary: str | None) -> dict:
-    """Title, body, choices and recommended choice of the HITL item for one pending decide row."""
+def prep_hash(prep: dict) -> str:
+    """Short hash of the processor's own content (PREP_KEYS), so a changed result is pushed again."""
+    body = json.dumps({k: prep.get(k) for k in PREP_KEYS}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+
+def prep_push_key(prep: dict) -> tuple:
+    """What a pushed HITL item must match to be current: the item content (basis) and the prep content."""
+    return (prep.get("basis"), prep_hash(prep))
+
+
+def hitl_item_fields(row: dict, summary: str | None, questions: list | None = None) -> dict:
+    """Title and body of the HITL item for one pending decide row (with the prep's open questions)."""
     sug = row["prep"]["digest"]
     lines = [_suggestion_text(sug)]
     if sug.get("reason"):
         lines.append(f"理由：{_one_line(sug['reason'])}")
     if summary:
         lines.append(f"摘要：{_one_line(summary)}")
+    if questions:
+        lines.append("待你回答：")
+        lines.extend(f"{i}. {_one_line(q)}" for i, q in enumerate(questions, 1))
     return {"title": f"{label(row)} {_one_line(row.get('title'))}", "body": "\n".join(lines)}
 
 
@@ -978,9 +995,10 @@ class Intake:
             elif view == "decide":
                 pushed = item["prep"].get("pushed")
                 row["prep"] = {"summary": item["prep"].get("summary"), "digest": prep_suggestion(item),
+                               "questions": item["prep"].get("questions") or [],
                                "pushed": ({"at": pushed.get("at"), "hitl_id": pushed.get("hitl_id"),
                                            "current": bool((open_hitl or {}).get(pushed.get("hitl_id"))
-                                                           == item["prep"].get("basis"))}
+                                                           == prep_push_key(item["prep"]))}
                                           if isinstance(pushed, dict) else None)}
             out.append(row)
         return out
@@ -1463,6 +1481,17 @@ class Intake:
         if commits is not None and not (isinstance(commits, dict) and all(
                 isinstance(k, str) and isinstance(v, str) for k, v in commits.items())):
             raise IntakeError("prep commits must be an object of repo -> commit string", "usage")
+        questions = data.get("questions")
+        if questions is not None:
+            if not (isinstance(questions, list) and all(isinstance(x, str) and x.strip() for x in questions)):
+                raise IntakeError("prep questions must be a list of non-empty strings", "usage")
+            if len(questions) > PREP_QUESTIONS_MAX:
+                raise IntakeError(f"prep has {len(questions)} questions; the limit is {PREP_QUESTIONS_MAX}", "usage")
+            long_q = [i + 1 for i, x in enumerate(questions) if len(x) > PREP_QUESTION_CHARS]
+            if long_q:
+                raise IntakeError(f"prep question(s) {long_q} exceed {PREP_QUESTION_CHARS} characters", "usage")
+            if not questions:
+                data.pop("questions")
         digest = data.get("digest")
         if digest is not None:
             if not isinstance(digest, dict):

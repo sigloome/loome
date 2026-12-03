@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import time
 import sys
@@ -148,6 +149,19 @@ def build_command(
     raise HandoffError(f"unsupported DingTalk target_kind {target_kind!r}", "usage")
 
 
+def resolve_dws(name: str = "dws") -> str:
+    """`dws` on PATH, else the installer's default `~/.local/bin/dws`.
+
+    Scheduled and launchd runs often have a minimal PATH without `~/.local/bin`; when neither is
+    found the bare name is returned so the error still names it.
+    """
+    found = shutil.which(name)
+    if found:
+        return found
+    fallback = Path.home() / ".local" / "bin" / name
+    return str(fallback) if os.access(fallback, os.X_OK) else name
+
+
 def send(
     draft: dict[str, Any],
     *,
@@ -170,7 +184,7 @@ def send(
     content = prepared.text
     redacted_kinds = list(prepared.redacted_kinds)
 
-    bin_name = dws_bin or os.environ.get("DWS_BIN") or "dws"
+    bin_name = dws_bin or os.environ.get("DWS_BIN") or resolve_dws()
     eff_mode = send_mode or os.environ.get("DWS_SEND_MODE") or "cli"
     eff_robot = robot_code or os.environ.get("DWS_ROBOT_CODE") or None
     cmd = build_command(

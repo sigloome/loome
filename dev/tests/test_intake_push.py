@@ -122,9 +122,12 @@ class PushBase(unittest.TestCase):
         return self.ok("intake", "add", "--source", source, "--ref", ref, "--title", title,
                        "--requester", "alice", *extra)
 
-    def record(self, ref, digest=None, summary="a short summary", ptype="feature"):
+    def record(self, ref, digest=None, summary="a short summary", ptype="feature", questions=None):
         path = self.tmp / "prep.json"
-        write_json(path, {"type": ptype, "summary": summary, "digest": digest})
+        prep = {"type": ptype, "summary": summary, "digest": digest}
+        if questions is not None:
+            prep["questions"] = questions
+        write_json(path, prep)
         return self.ok("intake", "prep-record", ref, "--data", f"@{path}", "--by", "agent:processor")
 
     def processed(self, ref, title, digest=None, *extra, **kw):
@@ -186,7 +189,7 @@ class DecideViewTests(PushBase):
         # The needs_info item was decided after its prep, so it is not offered again ...
         self.assertEqual(sorted(r["title"] for r in rows), ["fresh item"])
         row = rows[0]
-        self.assertEqual(row["prep"], {"summary": "a short summary", "digest": SUGGEST, "pushed": None})
+        self.assertEqual(row["prep"], {"summary": "a short summary", "digest": SUGGEST, "questions": [], "pushed": None})
         self.assertEqual((row["prep_state"], row["alias"]), ("fresh", fresh["alias"]))
         # ... until its content changes and it is processed again.
         self.ok("intake", "edit", needs["alias"], "--note", "the answer came", "--by", "alice")
@@ -243,8 +246,9 @@ class PushTests(PushBase):
         ha = by_ref[a["id"]]
         self.assertEqual((ha["hitl_type"], ha["choices"], ha["recommended"]),
                          ("triage_decision", ["accept", "decline", "defer", "needs_info"], "accept"))
+        prep_a = self.ok("intake", "show", a["alias"])["prep"]
         self.assertEqual(ha["origin"], {"kind": "record", "record_kind": "intake", "ref": a["id"],
-                                        "basis": self.ok("intake", "show", a["alias"])["prep"]["basis"]})
+                                        "basis": prep_a["basis"], "prep_hash": intake_mod.prep_hash(prep_a)})
         self.assertRegex(ha["title"], r"^IN-\S+ first item$")
         for text in ("建议 接受 P2", "理由：small and clear", "摘要：why it matters"):
             self.assertIn(text, ha["body"])
@@ -276,6 +280,37 @@ class PushTests(PushBase):
         old = hitl.get(self.state, ha["id"])
         self.assertEqual((old["status"], old["close_reason"]), ("closed", "superseded"))
         self.assertEqual(len(self.hitl_open()), 2)
+
+    def test_questions_are_shown_in_the_hitl_item_and_a_new_prep_is_pushed_again(self):
+        item = self.processed("q1", "with questions", SUGGEST, questions=["Who reviews it?", "Inside or outside?"])
+        first = self.push()
+        h = hitl.get(self.state, first["opened"][0])
+        self.assertIn("待你回答：\n1. Who reviews it?\n2. Inside or outside?", h["body"])
+        self.assertEqual(self.decide_rows()[0]["prep"]["questions"], ["Who reviews it?", "Inside or outside?"])
+        # Same item content, re-recorded prep (new questions): the HITL item is replaced, not kept.
+        self.record(item["alias"], SUGGEST, questions=["Only this one?"])
+        self.assertFalse(self.decide_rows()[0]["prep"].get("pushed"))
+        second = self.push()
+        self.assertEqual((len(second["opened"]), second["superseded"], second["kept"]), (1, [h["id"]], []))
+        self.assertIn("1. Only this one?", hitl.get(self.state, second["opened"][0])["body"])
+        self.assertTrue(self.decide_rows()[0]["prep"]["pushed"]["current"])
+        # The same content recorded again keeps the HITL item.
+        self.record(item["alias"], SUGGEST, questions=["Only this one?"])
+        self.assertEqual(self.push()["kept"], second["opened"])
+        # Without questions the body has no question block.
+        self.processed("q2", "no questions", SUGGEST)
+        third = self.push()
+        self.assertNotIn("待你回答", hitl.get(self.state, third["opened"][0])["body"])
+
+    def test_questions_are_validated(self):
+        item = self.add("q3", "bad questions")
+        for bad in ("one", [""], [1], ["q"] * 6, ["x" * 201]):
+            path = self.tmp / "bad.json"
+            write_json(path, {"type": "feature", "summary": "s", "questions": bad})
+            rc, env = self.run_cli("intake", "prep-record", item["alias"], "--data", f"@{path}", "--by", "agent:p")
+            self.assertEqual((rc, env["ok"], env["error"]["code"]), (2, False, "usage"), bad)
+        self.record(item["alias"], SUGGEST, questions=[])
+        self.assertNotIn("questions", self.ok("intake", "show", item["alias"])["prep"])
 
     def test_duplicate_is_offered_only_with_a_kept_item(self):
         keep = self.add("k0", "kept")

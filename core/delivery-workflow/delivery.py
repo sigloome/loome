@@ -890,14 +890,14 @@ def test_command(conf, db, a):
 
 
 def open_intake_hitl(sr) -> dict[str, str]:
-    """Id -> origin basis of the open HITL items about an intake item (for `current` in the decide view)."""
+    """Id -> (origin basis, prep_hash) of the open HITL items about an intake item (`current` in the decide view)."""
     if sr is None:
         return {}
     try:
         items = hitl_items.list_items(sr, status="open")
     except hitl_items.HitlError:
         return {}
-    return {h["id"]: (h.get("origin") or {}).get("basis") for h in items
+    return {h["id"]: ((h.get("origin") or {}).get("basis"), (h.get("origin") or {}).get("prep_hash")) for h in items
             if (h.get("origin") or {}).get("kind") == "record"
             and (h.get("origin") or {}).get("record_kind") == "intake"}
 
@@ -1011,7 +1011,9 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
         item, _ = q.load(row["id"])
         basis = item["prep"]["basis"]
         existing = open_by_ref.get(row["id"], [])
-        keep = next((h for h in existing if (h.get("origin") or {}).get("basis") == basis), None)
+        key = intake.prep_push_key(item["prep"])
+        keep = next((h for h in existing
+                     if ((h.get("origin") or {}).get("basis"), (h.get("origin") or {}).get("prep_hash")) == key), None)
         plan.append((row, item, basis, keep, [h for h in existing if h is not keep]))
     out["items"] = [{**{k: r[k] for k in ("id", "alias", "number", "full_number") if k in r},
                      "title": r.get("title"), **r["prep"]["digest"],
@@ -1031,11 +1033,12 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
             digest = item["prep"].get("digest") or {}
             choices = [c for c in intake.DECISIONS
                        if c != "duplicate" or digest.get("duplicate_of") or digest.get("attach_to")]
-            fields = intake.hitl_item_fields(row, item["prep"].get("summary"))
+            fields = intake.hitl_item_fields(row, item["prep"].get("summary"), item["prep"].get("questions"))
             created = hitl_items.open_item(
                 sr, hitl_type="triage_decision", choices=choices,
                 recommended=digest.get("decision") if digest.get("decision") in choices else None,
-                origin={"kind": "record", "record_kind": "intake", "ref": row["id"], "basis": basis},
+                origin={"kind": "record", "record_kind": "intake", "ref": row["id"], "basis": basis,
+                        "prep_hash": intake.prep_hash(item["prep"])},
                 now=now_dt, **fields)
             hitl_items.notify(sr, created, **ctx)
             hid = created["id"]
