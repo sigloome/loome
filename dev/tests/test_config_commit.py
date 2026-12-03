@@ -114,16 +114,22 @@ class ConfigCommitTest(unittest.TestCase):
         self.assertEqual((self.a / "app.txt").read_text(), "app 2\n")
         self.assertEqual(git(self.a, "status", "--porcelain"), "")
 
-    def test_push_rejection_retries(self):
+    def test_lost_race_is_retried_but_denial_is_not(self):
         hook = self.bare / "hooks" / "pre-receive"
         counter = self.tmp / "count"
+        # The first push reports a lost race (the hook's words reach git's stderr as "remote:").
         hook.write_text(f'#!/bin/sh\nif [ ! -f "{counter}" ]; then touch "{counter}"; '
-                        'echo "busy" >&2; exit 1; fi\n')
+                        'echo "failed to update ref: the branch moved" >&2; exit 1; fi\nexit 0\n')
         hook.chmod(0o755)
         (self.a / CFG).write_text('{"v": 2}\n')
         res = self.cc(self.a, "-m", "cfg", CFG)
         self.assertTrue(res["data"]["pushed"])
         self.assertEqual(res["data"]["tries"], 2)
+        hook.write_text('#!/bin/sh\necho "denied" >&2\nexit 1\n')
+        (self.a / CFG).write_text('{"v": 3}\n')
+        res = self.cc(self.a, "-m", "cfg", CFG, expect=1)
+        self.assertEqual(res["data"]["tries"], 1)
+        self.assertIn("next", res["data"])
 
     def test_conflicting_remote_change_exits_3(self):
         (self.b / CFG).write_text('{"v": "theirs"}\n')
@@ -220,6 +226,122 @@ class ConfigCommitTest(unittest.TestCase):
         self.assertEqual(res["data"]["remote"], "upstream")
         self.assertEqual(self.remote_file(CFG), '{"v": 2}')
         self.assertEqual(git(other, "show", f"main:{CFG}"), '{"v": 1}')
+
+    def advance_remote(self, path, text):
+        git(self.b, "pull", "-q")
+        p = self.b / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        git(self.b, "add", "-A")
+        git(self.b, "commit", "-q", "-m", "remote edit")
+        git(self.b, "push", "-q", "origin", "main")
+
+    def test_f1_dirty_non_ascii_and_spaced_paths_block_fast_forward(self):
+        for name in ("文档/说明.md", "my doc.md"):
+            self.advance_remote(name, "v1\n")
+        git(self.a, "pull", "-q")
+        for name in ("文档/说明.md", "my doc.md"):
+            self.advance_remote(name, "v2\n")
+            (self.a / name).write_text("uncommitted\n")
+        (self.a / CFG).write_text('{"v": 2}\n')
+        res = self.cc(self.a, "-m", "cfg", CFG)
+        self.assertTrue(res["data"]["pushed"])
+        self.assertIn("not updated", res["data"]["local_branch"])
+        for name in ("文档/说明.md", "my doc.md"):
+            self.assertEqual((self.a / name).read_text(), "uncommitted\n")
+
+    def test_f2_untracked_file_at_incoming_path_is_kept(self):
+        self.advance_remote("incoming.txt", "remote\n")
+        (self.a / "incoming.txt").write_text("my untracked\n")
+        (self.a / CFG).write_text('{"v": 2}\n')
+        res = self.cc(self.a, "-m", "cfg", CFG)
+        self.assertIn("not updated", res["data"]["local_branch"])
+        self.assertEqual((self.a / "incoming.txt").read_text(), "my untracked\n")
+
+    def test_f3_no_merge_base_with_differing_remote_blob_conflicts(self):
+        git(self.a, "checkout", "-q", "--orphan", "solo")
+        git(self.a, "rm", "-rq", "--cached", ".")
+        (self.a / GUIDE).write_text("ours\n")
+        git(self.a, "add", GUIDE)
+        git(self.a, "commit", "-q", "-m", "solo")
+        self.cc(self.a, "--branch", "main", "-m", "g", GUIDE, expect=3)
+        self.assertEqual(self.remote_file(GUIDE), "guide 1")
+
+    def test_f4_only_config_and_not_ignored(self):
+        local = self.a / ".loome/local"
+        local.mkdir(parents=True)
+        (local / "tok").write_text("secret\n")
+        p = subprocess.run(["python3", str(LOOME), "config", "commit", "--repo", str(self.a),
+                            "-m", "x", ".loome/local/tok"], capture_output=True, text=True,
+                           env=self.env, stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 2)
+        (self.a / ".gitignore").write_text(".loome/config/private.json\n")
+        (self.a / ".loome/config/private.json").write_text("{}\n")
+        p = subprocess.run(["python3", str(LOOME), "config", "commit", "--repo", str(self.a),
+                            "-m", "x", ".loome/config/private.json"], capture_output=True,
+                           text=True, env=self.env, stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("ignored", p.stderr)
+
+    def test_f5_failure_after_push_still_reports_pushed(self):
+        import io
+        import sys
+        sys.path.insert(0, str(REPO / "install"))
+        from loome_install import config_commit  # noqa: PLC0415
+
+        def boom(*a, **k):
+            raise RuntimeError("disk full")
+        orig = config_commit._remember
+        config_commit._remember = boom
+        self.addCleanup(setattr, config_commit, "_remember", orig)
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", old) if old else None)
+        (self.a / CFG).write_text('{"v": 2}\n')
+        buf = io.StringIO()
+        code = config_commit.run(self.a, [CFG], "cfg", None, False, buf)
+        res = json.loads(buf.getvalue())
+        self.assertEqual(code, 0)
+        self.assertTrue(res["data"]["pushed"])
+        self.assertTrue(any("disk full" in n for n in res["data"]["notes"]))
+        self.assertEqual(self.remote_file(CFG), '{"v": 2}')
+
+    def test_f6_case_only_mismatch_with_target_is_refused(self):
+        self.advance_remote(".loome/config/sub/x.json", "{}\n")
+        git(self.a, "pull", "-q")
+        (self.a / ".loome/config/Sub").mkdir(exist_ok=True)
+        (self.a / ".loome/config/Sub/x.json").write_text('{"a": 1}\n')
+        p = subprocess.run(["python3", str(LOOME), "config", "commit", "--repo", str(self.a),
+                            "-m", "x", ".loome/config/Sub/x.json"], capture_output=True,
+                           text=True, env=self.env, stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("case", p.stderr)
+
+    def test_f8_dry_run_writes_nothing(self):
+        (self.a / CFG).write_text('{"v": 2}\n')
+        refs = git(self.a, "for-each-ref")
+        objs = git(self.a, "count-objects", "-v")
+        res = self.cc(self.a, "--dry-run", "-m", "cfg", CFG)
+        self.assertTrue(res["data"]["dry_run"])
+        self.assertTrue(res["data"]["would_commit"])
+        self.assertEqual(git(self.a, "for-each-ref"), refs)
+        self.assertEqual(git(self.a, "count-objects", "-v"), objs)
+        self.assertEqual(self.remote_file(CFG), '{"v": 1}')
+
+    def test_f8_conflict_names_the_next_command(self):
+        self.advance_remote(CFG, '{"v": "theirs"}\n')
+        (self.a / CFG).write_text('{"v": "ours"}\n')
+        res = self.cc(self.a, "-m", "cfg", CFG, expect=3)
+        self.assertIn("config commit", res["data"]["next"])
+
+    def test_f10_f11_caller_git_env_and_missing_identity(self):
+        git(self.a, "config", "--unset", "user.name")
+        (self.a / CFG).write_text('{"v": 2}\n')
+        self.env["GIT_DIR"] = str(self.bare)
+        self.env["GIT_INDEX_FILE"] = str(self.tmp / "stray-index")
+        res = self.cc(self.a, "-m", "cfg", CFG)
+        self.assertTrue(res["data"]["pushed"])
+        self.assertEqual(self.remote_file(CFG), '{"v": 2}')
 
     def test_explicit_branch(self):
         git(self.a, "push", "-q", "origin", "main:release")

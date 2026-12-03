@@ -404,13 +404,15 @@ def main(argv: list[str] | None = None) -> int:
     _merge_args(p)
     p = sub.add_parser("config", help="commit changed shared config files (under .loome/ of a project "
                                       "repo) onto its target branch without a checkout: rebase and push; "
-                                      "exit 0 done or unchanged, 1 push failed, 2 invalid, 3 conflict")
+                                      "exit 0 done or unchanged, 1 push failed, 2 invalid, 3 conflict (needs the user)")
     p.add_argument("action", choices=("commit",))
     p.add_argument("paths", nargs="+", metavar="PATH", help="files under .loome/ of the repo")
     p.add_argument("--repo", type=Path, required=True, help="the project repo")
     p.add_argument("--message", "-m", required=True, help="commit message")
     p.add_argument("--branch", help="target branch (default: the remote's default branch)")
     p.add_argument("--no-push", action="store_true", help="build the commit, push nothing")
+    p.add_argument("--dry-run", action="store_true",
+                   help="say what would be committed or what conflicts; write and fetch nothing")
     p = sub.add_parser("secret", help="set a secret's value without showing it, or check which "
                                       "secrets the connectors need are there (names only)")
     p.add_argument("action", choices=("set", "check"))
@@ -500,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
             return migrate.run(SOURCE_ROOT, src, dst, args.dry_run, args.json, out, _merge(args, out))
         if args.command == "config":
             return config_commit.run(args.repo, args.paths, args.message, args.branch,
-                                     args.no_push, out)
+                                     args.no_push, out, dry_run=args.dry_run)
         if args.command == "stub-mcp":
             return stub_mcp.serve(args.name, args.fixture, args.log)
         if args.command == "secret":
