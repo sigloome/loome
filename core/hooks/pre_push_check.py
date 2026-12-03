@@ -62,28 +62,24 @@ def resolve_project_and_repo(target: Path, install_root: Path = INSTALL_ROOT) ->
         cand = Path(env_cfg).expanduser()
         if not cand.is_symlink() and cand.is_file():
             cfg = cand.resolve()
-            proj_root = cfg.parents[2] if len(cfg.parents) >= 3 and cfg.parent.name == "config" else cfg.parent
+            in_repo = len(cfg.parents) >= 3 and cfg.parent.name == "config" and cfg.parents[1].name == ".loome"
+            proj_root = cfg.parents[2] if in_repo else repo_root
 
     if cfg is None:
-        for cand_root in dict.fromkeys((repo_root, primary_root)):
-            cand = cand_root / ".loome" / "config" / "project.json"
-            if not cand.is_symlink() and cand.is_file():
-                proj_root, cfg = cand_root, cand
-                break
-
-    if cfg is None:
+        # One resolver (loome_install.projectcfg): the central place, else the legacy
+        # .loome/config/ of the checkout, or of the project a business repo is mapped to.
         inst_dir = str(install_root / "install")
         sys.path.insert(0, inst_dir)
         try:
-            from loome_install import repos  # noqa: PLC0415
+            from loome_install import projectcfg  # noqa: PLC0415
             for cand_root in dict.fromkeys((repo_root, primary_root)):
-                mapped = repos.project_for(install_root, cand_root)
-                if mapped is not None:
-                    cand = mapped / ".loome" / "config" / "project.json"
+                found = projectcfg.project_config(cand_root, install_root)
+                if found is not None:
+                    cand = found.config_dir / "project.json"
                     if not cand.is_symlink() and cand.is_file():
-                        proj_root, cfg = mapped, cand
+                        proj_root, cfg = found.project_root, cand
                         break
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - an older install without the resolver: no fallback
             pass
         finally:
             if sys.path and sys.path[0] == inst_dir:

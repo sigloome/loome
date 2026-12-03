@@ -401,6 +401,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--central-from", type=Path, metavar="PROJECT_REPO",
                    help="make a worktree of PROJECT_REPO's remote default branch (under the user "
                         "state) the central place for records, record it, then sync")
+    p.add_argument("--move-config", action="store_true",
+                   help="move the project's .loome/config/ to .loome/projects/<slug>/config/ in the "
+                        "central worktree and commit it (then sync pushes it)")
     p.add_argument("--settle-branch", action="store_true",
                    help="merge this checkout's record files into the store and the central branch, "
                         "then restore them from it (no commit); --repo names the checkout")
@@ -418,7 +421,8 @@ def main(argv: list[str] | None = None) -> int:
                                       "repo) onto its target branch without a checkout: rebase and push; "
                                       "exit 0 done or unchanged, 1 push failed, 2 invalid, 3 conflict (needs the user)")
     p.add_argument("action", choices=("commit",))
-    p.add_argument("paths", nargs="+", metavar="PATH", help="files under .loome/config/ of the repo")
+    p.add_argument("paths", nargs="+", metavar="PATH", help="files under .loome/config/ of the repo "
+                   "(committed to .loome/projects/<slug>/config/ when the project's config is central)")
     p.add_argument("--repo", type=Path, required=True, help="the project repo")
     p.add_argument("--message", "-m", required=True, help="commit message")
     p.add_argument("--branch", help="target branch (default: the remote's default branch)")
@@ -486,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
             if project is None:
                 try:
                     here = repo_root(Path.cwd())
-                    project = here if (here / ".loome" / "config").is_dir() else None
+                    project = here if repos.has_config(here, root) else None
                 except LoomeError:
                     project = None
             return repos.sync(root, project, args.remove, out)
@@ -533,6 +537,10 @@ def main(argv: list[str] | None = None) -> int:
                 raise LoomeError("--debounce must be a finite non-negative number")
             if args.central_from is not None:
                 sync.setup_central(user_scope(), args.central_from, out)
+            if args.move_config:
+                if args.hook or args.records_only:
+                    raise LoomeError("--move-config cannot be combined with --hook or --records-only")
+                sync.move_config(user_scope(), out)
             if args.settle_branch:
                 if args.hook or args.records_only:
                     raise LoomeError("--settle-branch cannot be combined with --hook or --records-only")

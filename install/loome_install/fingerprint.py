@@ -23,7 +23,7 @@ import json
 import os
 from pathlib import Path
 
-from . import doctor, ledger, permissions, pointers, restore, retention
+from . import doctor, ledger, permissions, pointers, projectcfg, restore, retention
 from .common import (
     CONFIG_NAME,
     LEDGER_NAME,
@@ -123,9 +123,11 @@ def collect(clones: list[Path]) -> dict:
         root = repo_root(clone)
         cpairs = _placeholders(user, root)
         head = git(root, "rev-parse", "HEAD", check=False)
+        cfg = projectcfg.project_config(root, user.root, mapped=False)
         entry = {"path": str(root),
                  "head": head.stdout.strip() if head.returncode == 0 else None,
-                 "project_config_sha256": _tree_digest(root / LOOME_DIRNAME / CONFIG_NAME),
+                 "project_config_sha256": _tree_digest(
+                     cfg.config_dir if cfg else root / LOOME_DIRNAME / CONFIG_NAME),
                  "retention": retention.project_modes(root, override)}
         records = pointers.connector_records(Scope("repo", root, user.root), [user.root])
         # The project's permission rules restore rendered into clone-local files.

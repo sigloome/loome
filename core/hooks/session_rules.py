@@ -12,7 +12,8 @@ Inside a repo that has its own repo-level install, a user install's hook
 prints nothing: the repo install's hook injects that install's rules, so the
 session gets one copy and one <loome>.
 
-The project's own rules (`.loome/config/rules.md` at the root of cwd's repo,
+The project's own rules (`rules.md` in the project config: `.loome/projects/<slug>/config/` of
+the central place, else `.loome/config/` at the root of cwd's repo,
 written by `loome migrate config` from the project's AGENTS.md or by hand)
 follow as "Project rules". The user's own rule extensions (in the user
 install's person layer, minus those the project at cwd denies) follow as
@@ -129,25 +130,40 @@ def _toplevel(cwd: str | None) -> Path | None:
     return Path(proc.stdout.strip()) if proc.returncode == 0 and proc.stdout.strip() else None
 
 
-def project_root(cwd: str | None) -> tuple[Path | None, Path | None]:
-    """(project root, business repo): cwd's repo when it has its own `.loome/config/`; else the
-    project whose registry lists cwd's repo, from the map `loome repos sync` writes in this
-    install (`local/repos.json`), with cwd's repo as the business repo. Never raises."""
+def _project(cwd: str | None) -> tuple[Path | None, Path | None, Path | None]:
+    """(project root, business repo, config dir) for cwd's repo, from the one resolver
+    (loome_install.projectcfg: the central place, else the repo's own `.loome/config/`, else the
+    project whose registry lists the repo, from `local/repos.json`). Never raises."""
     top = _toplevel(cwd)
     if top is None:
-        return None, None
-    if (top / ".loome" / "config").is_dir():
-        return top, None
+        return None, None, None
     install = CORE.parent
     try:
         sys.path.insert(0, str(install / "install"))
-        from loome_install import repos  # noqa: PLC0415
-        mapped = repos.project_for(install, top)
+        from loome_install import projectcfg  # noqa: PLC0415
+        found = projectcfg.project_config(top, install)
     except Exception:  # noqa: BLE001 - a broken map must not block sessions
-        mapped = None
+        found = None
+        if (top / ".loome" / "config").is_dir():
+            return top, None, top / ".loome" / "config"
     finally:
         sys.path.pop(0)
-    return (mapped, top) if mapped else (top, None)
+    if found is None:
+        return top, None, None
+    return found.project_root, (top if found.project_root != top else None), found.config_dir
+
+
+def project_root(cwd: str | None) -> tuple[Path | None, Path | None]:
+    """(project root, business repo): cwd's repo when it has its own project config; else the
+    project whose registry lists cwd's repo, with cwd's repo as the business repo. The project root
+    is always a checkout, never the central worktree. Never raises."""
+    top, member, _cfg = _project(cwd)
+    return top, member
+
+
+def project_config_dir(cwd: str | None) -> Path | None:
+    """The directory holding cwd's project config files (rules.md, project.json, ...), if any."""
+    return _project(cwd)[2]
 
 
 PARALLELISM = ("max", "conservative", "off")
@@ -162,15 +178,14 @@ def parallelism(cwd: str | None) -> tuple[str, str]:
     A value outside PARALLELISM, a symlink or an oversized/invalid file is skipped,
     so a bad config never blocks a session.
     """
-    top, _ = project_root(cwd)
-    places = [Path(os.path.expanduser("~"))]
-    if top is not None:
-        places.append(top)
-    for base in places:
-        path = base / CONFIG
+    cfg_dir = project_config_dir(cwd)
+    places = [Path(os.path.expanduser("~")) / CONFIG]
+    if cfg_dir is not None:
+        places.append(cfg_dir / CONFIG.name)
+    for path in places:
         try:
             # A committed symlink could point at secrets or at an endless file.
-            if any(p.is_symlink() for p in (base / ".loome", path.parent, path)) or not path.is_file():
+            if any(p.is_symlink() for p in (path.parent.parent, path.parent, path)) or not path.is_file():
                 continue
             with path.open("rb") as fh:
                 raw = fh.read(CONFIG_LIMIT + 1)
@@ -220,13 +235,13 @@ def parallelism_text(cwd: str | None, host: str | None = None, core: Path = CORE
 def project_rules(cwd: str | None) -> str | None:
     """The project's own rules file at the root of cwd's repo, if it has one; for a business
     repo the project's registry lists, that project's rules file."""
-    top, member = project_root(cwd)
+    top, member, cfg_dir = _project(cwd)
     if top is None:
         return None
-    path = top / PROJECT_RULES
+    path = (cfg_dir or top / PROJECT_RULES.parent) / PROJECT_RULES.name
     try:
         # A committed symlink could point at secrets or at an endless file.
-        if any(p.is_symlink() for p in (top / ".loome", path.parent, path)) or not path.is_file():
+        if any(p.is_symlink() for p in (path.parent.parent, path.parent, path)) or not path.is_file():
             return None
         with path.open("rb") as fh:
             raw = fh.read(PROJECT_LIMIT * 4 + 1)
@@ -247,8 +262,8 @@ def project_rules(cwd: str | None) -> str | None:
 
 
 def project_pointer(cwd: str | None) -> str:
-    top, member = project_root(cwd)
-    path = (top or Path(".")) / PROJECT_RULES
+    top, member, cfg_dir = _project(cwd)
+    path = (cfg_dir or (top or Path(".")) / PROJECT_RULES.parent) / PROJECT_RULES.name
     where = "this repo has its own conventions" if member is None else \
         f"this repo belongs to the project {short(top or Path('.'))}, whose conventions are"
     return (f"Project rules: {where} in {short(path)} (too long to include here). Read that "
@@ -378,12 +393,12 @@ def feedback_notice(cwd: str | None, core: Path = CORE) -> tuple[str | None, obj
             if isinstance(env_doc, dict) and env_doc.get("env") in ("bot", "cloud"):
                 return None, None
 
-        top, _ = project_root(cwd)
+        top, _, cfg_dir = _project(cwd)
         proj_pipe = None
         proj_key = str(top.resolve()) if top is not None else "default"
         if top is not None:
-            proj_cfg = top / ".loome" / "config" / "project.json"
-            if (not any(p.is_symlink() for p in (top / ".loome", proj_cfg.parent, proj_cfg))
+            proj_cfg = (cfg_dir or top / ".loome" / "config") / "project.json"
+            if (not any(p.is_symlink() for p in (proj_cfg.parent.parent, proj_cfg.parent, proj_cfg))
                     and proj_cfg.is_file()):
                 raw = json.loads(proj_cfg.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):

@@ -137,8 +137,9 @@ def environment_policy(scope: Scope) -> dict:
     return policy
 
 
-def config_policy(scope: Scope) -> dict:
-    path = scope.root / CONFIG_NAME / POLICY_FILE
+def config_policy(scope: Scope, config_dir: Path | None = None) -> dict:
+    """The project layer's permissions.json; `config_dir` is where projectcfg found the config."""
+    path = (config_dir or scope.root / CONFIG_NAME) / POLICY_FILE
     return _load(path, f"{CONFIG_NAME}/{POLICY_FILE}") if path.is_file() else empty()
 
 

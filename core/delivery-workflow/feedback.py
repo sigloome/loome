@@ -1375,6 +1375,7 @@ def collect_skill_fields(
     loome_root: Path = LOOME_ROOT,
     user_root: Path | None = None,
     project_root: Path | None = None,
+    config_dir: Path | None = None,
 ) -> list[dict]:
     """Discover feedback fields declared across installed loome, user, external, and project skills."""
     uroot = user_root if user_root is not None else (Path.home() / ".loome")
@@ -1385,7 +1386,10 @@ def collect_skill_fields(
     ]
     if project_root is not None:
         proot = Path(project_root)
-        search_dirs.append((proot / ".loome" / "config" / "skills", proot))
+        if config_dir is not None and proot not in config_dir.parents:  # central place
+            search_dirs.append((config_dir / "skills", config_dir.parent))
+        else:
+            search_dirs.append((proot / ".loome" / "config" / "skills", proot))
         search_dirs.append((proot / ".agents" / "skills", proot))
     found: list[dict] = []
     seen_names: set[str] = set()
@@ -1514,6 +1518,7 @@ def draft_issue(
     declared = collect_skill_fields(
         loome_root=loome_root, user_root=user_root,
         project_root=getattr(conf, "root", None),
+        config_dir=Path(conf.path).parent if getattr(conf, "path", None) else None,
     )
     auto_defaults = {
         "project": str(getattr(conf, "project", None) or ""),

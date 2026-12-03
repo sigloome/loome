@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -215,6 +216,24 @@ def _mapped_business_repos(install_root: Path | None) -> set[Path]:
     return out
 
 
+def _central_config(top: Path, install_root: Path | None) -> bool:
+    """The repo's project config sits in the central place (loome_install.projectcfg)."""
+    inst = Path(__file__).resolve().parents[2] / "install"
+    try:
+        sys.path.insert(0, str(inst))
+        from loome_install import projectcfg  # noqa: PLC0415
+        for root in (install_root, Path(os.path.expanduser("~")) / ".loome"):
+            if root is not None and getattr(projectcfg.project_config(top, root, mapped=False),
+                                            "central", False):
+                return True
+    except Exception:  # noqa: BLE001 - never block capture
+        pass
+    finally:
+        if sys.path and sys.path[0] == str(inst):
+            sys.path.pop(0)
+    return False
+
+
 def classify_repo(cwd: str | None, install_root: Path | None = None) -> tuple[str | None, str]:
     """Return (repo_name, repo_kind) where repo_kind is loome|project|business|other."""
     top = _git_root_fast(cwd)
@@ -222,7 +241,7 @@ def classify_repo(cwd: str | None, install_root: Path | None = None) -> tuple[st
         return None, "other"
     if (top / "install" / "loome.py").is_file() and (top / "core" / "router.md").is_file():
         return top.name, "loome"
-    if (top / ".loome" / "config").is_dir():
+    if (top / ".loome" / "config").is_dir() or _central_config(top, install_root):
         return top.name, "project"
     if top in _mapped_business_repos(install_root):
         return top.name, "business"

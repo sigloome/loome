@@ -86,6 +86,15 @@ def _mapped_project_dir(repo_top: Path, install_root: Path, user_root: Path) -> 
 
 def _project_pipeline(cwd: str, install_root: Path, user_root: Path) -> dict:
     p = Path(cwd).resolve() if cwd else Path.cwd().resolve()
+    try:  # the one resolver: the central place, the checkout's own config, or the mapped project's
+        from loome_install import projectcfg  # noqa: PLC0415
+        found = projectcfg.project_config(p, install_root)
+    except Exception:  # noqa: BLE001 - no resolver: the walk below
+        found = None
+    if found is not None:
+        data = _load_json(found.config_dir / "project.json")
+        pipe = (data.get("delivery") or {}).get("pipeline") if isinstance(data.get("delivery"), dict) else None
+        return pipe if isinstance(pipe, dict) else {}
     git_top: Path | None = None
     for base in (p, *p.parents):
         loome_dir = base / ".loome"

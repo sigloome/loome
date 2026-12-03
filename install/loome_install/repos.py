@@ -22,6 +22,8 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from . import projectcfg
+
 GENERATED = "loome repos sync"
 MAP_REL = Path("local") / "repos.json"
 REGISTRY = "project/repositories.md"
@@ -47,10 +49,18 @@ def is_repo_root(path: Path) -> bool:
     return path.is_dir() and _toplevel(path) == path.resolve()
 
 
+def has_config(project: Path, install_root: Path | None = None) -> bool:
+    """A project repo: a committed `.loome/config/`, or a config in its central place."""
+    return projectcfg.has_config(project, install_root)
+
+
 def registry_path(project: Path) -> Path:
+    """The repository registry; `paths.repositories` resolves against the project root."""
     rel = REGISTRY
+    found = projectcfg.project_config(project)
+    cfg_dir = found.config_dir if found else project / CONFIG_DIR
     try:
-        cfg = json.loads((project / CONFIG_DIR / "project.json").read_text(encoding="utf-8"))
+        cfg = json.loads((cfg_dir / "project.json").read_text(encoding="utf-8"))
         rel = ((cfg.get("paths") or {}).get("repositories")) or REGISTRY
     except (OSError, ValueError, AttributeError):
         pass
@@ -183,7 +193,7 @@ def discover(folders: list[Path], project: Path, exclude: set[Path] | None = Non
             res = cand.resolve()
             if res in skip or res in seen or proj in res.parents or not is_repo_root(res):
                 continue
-            if is_loome_checkout(res) or (res / CONFIG_DIR).is_dir():
+            if is_loome_checkout(res) or has_config(res):
                 continue
             seen.add(res)
             rel = os.path.relpath(str(res), str(proj)).replace(os.sep, "/")
@@ -262,16 +272,7 @@ def load(install_root: Path) -> dict:
 
 def project_for(install_root: Path, repo_root: Path) -> Path | None:
     """The project whose registry lists repo_root, when repo_root has no project config of its own."""
-    try:
-        if (repo_root / CONFIG_DIR).is_dir():
-            return None
-        want = str(repo_root.resolve())
-        for project, members in sorted(load(install_root).items()):
-            if want in members and (Path(project) / CONFIG_DIR).is_dir():
-                return Path(project)
-    except OSError:
-        return None
-    return None
+    return projectcfg.mapped_project(repo_root, install_root)
 
 
 def wanted(project: Path) -> tuple[list[str], list[str]]:
@@ -299,8 +300,8 @@ def sync(install_root: Path, project: Path | None, remove: bool, out) -> int:
     current = load(install_root)
     if project is not None:
         top = _toplevel(project)
-        if top is None or not (top / CONFIG_DIR).is_dir():
-            print(f"loome repos: {project} is not a project repo (no .loome/config/ at its root)", file=out)
+        if top is None or not has_config(top, install_root):
+            print(f"loome repos: {project} is not a project repo (no .loome/config/ at its root and none in its central place)", file=out)
             return 2
         targets = [top]
     else:
@@ -312,7 +313,7 @@ def sync(install_root: Path, project: Path | None, remove: bool, out) -> int:
         if remove:
             print(f"removed {key}", file=out)
             continue
-        if not (proj / CONFIG_DIR).is_dir():
+        if not has_config(proj, install_root):
             print(f"dropped {key}: no longer a project repo", file=out)
             continue
         present, missing = wanted(proj)
@@ -322,7 +323,7 @@ def sync(install_root: Path, project: Path | None, remove: bool, out) -> int:
             if r in taken:
                 print(f"CONFLICT {r}: already belongs to {taken[r]}; left there", file=out)
                 status = 1
-            elif (Path(r) / CONFIG_DIR).is_dir():
+            elif has_config(Path(r), install_root):
                 print(f"NOTE    {r}: has its own .loome/config/; its own rules apply", file=out)
             else:
                 mine.append(r)
@@ -346,12 +347,12 @@ def problems(install_root: Path) -> list[str]:
     for project, members in sorted(mapped.items()):
         p = Path(project)
         others = {r for q, rs in mapped.items() if q != project for r in rs}
-        if not (p / CONFIG_DIR).is_dir():
+        if not has_config(p, install_root):
             out.append(f"repos map: project {project} is gone or has no .loome/config/ "
                        "(run: loome repos sync)")
             continue
         present, _missing = wanted(p)
-        want = {r for r in present if not (Path(r) / CONFIG_DIR).is_dir() and r not in others}
+        want = {r for r in present if not has_config(Path(r), install_root) and r not in others}
         for r in sorted(want - set(members)):
             out.append(f"repos map: {r} is registered in {project} but not mapped; sessions "
                        f"there miss the project rules (run: loome repos sync --project {project})")

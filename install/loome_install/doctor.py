@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from . import ledger as ledger_mod
-from . import extensions, installer, mcp_config, pointers, repos, secrets
+from . import extensions, installer, mcp_config, pointers, projectcfg, repos, secrets
 from .common import (
     CONFIG_NAME,
     INSTALLED_GROUPS,
@@ -178,6 +178,7 @@ def diagnose(scope: Scope, trusted_root: Path | None = None) -> tuple[list[str],
         warnings.extend(sync.drift(root, scope))
         warnings.extend(sync.hook_problems(scope))
         warnings.extend(sync.legacy_records(scope))
+        warnings.extend(sync.legacy_config(scope, extensions.git_toplevel(Path.cwd())))
     problems.extend(machine_data_shared(scope))
     warnings.extend(machine_only_data(scope))
     warnings.extend(old_lease_warnings(scope))
@@ -289,8 +290,8 @@ def needed_secret_names(scope: Scope) -> list[str]:
         clones = []
     for clone in clones:
         root = Path(clone)
-        cfg = repos.project_for(scope.root, root) or root
-        files.append(cfg / ".loome" / CONFIG_NAME / "connectors.json")
+        found = projectcfg.project_config(root, scope.root)
+        files.append((found.config_dir if found else root / ".loome" / CONFIG_NAME) / "connectors.json")
     names = set()
     for f in files:
         try:
@@ -346,26 +347,24 @@ def _project_configs(scope: Scope) -> list[Path]:
     """Candidate project.json files relevant to this scope (deduplicated)."""
     import json  # noqa: PLC0415
     rel = Path(".loome") / CONFIG_NAME / "project.json"
+
+    def of(path: Path) -> Path:
+        found = projectcfg.project_config(path, scope.root)
+        return (found.config_dir / "project.json") if found else path / rel
+
     candidates: list[Path] = []
     if scope.kind == "repo":
         candidates.append(scope.host / rel)
     else:
         top = extensions.git_toplevel(Path.cwd())
         if top is not None:
-            p = top / rel
-            if not p.is_file():
-                mapped = repos.project_for(scope.root, top)
-                if mapped is not None:
-                    p = mapped / rel
-            candidates.append(p)
+            candidates.append(of(top))
         try:
             clones = json.loads((scope.root / LOCAL_NAME / "restored-clones.json").read_text(encoding="utf-8"))["clones"]
         except (OSError, ValueError, KeyError, TypeError):
             clones = []
         for clone in clones:
-            root = Path(clone)
-            proj = repos.project_for(scope.root, root) or root
-            candidates.append(proj / rel)
+            candidates.append(of(Path(clone)))
     seen: set[Path] = set()
     out: list[Path] = []
     for path in candidates:

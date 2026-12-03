@@ -7,7 +7,8 @@ moved here from the dev/research/config_layers prototype for `loome restore`.
   loome.py retention check --repo <clone>     list what would leak into a commit
   loome.py retention-clean [path]             the git clean filter (stdin -> stdout)
 
-The project's modes come from `retention` in its committed .loome/config/loome.json.
+The project's modes come from `retention` in its loome.json (projectcfg: the central place, else
+the committed .loome/config/).
 Standard library only. Every pointer this writes is clone-local, except `ignore` lines in
 .gitignore, which are written only in repos that have a committed .loome/config/.
 """
@@ -20,6 +21,7 @@ import shlex
 import subprocess
 from pathlib import Path
 
+from . import projectcfg
 from .common import SAFE_GIT_CONFIG, LoomeError
 
 MODES = ("commit", "strip", "ignore")
@@ -61,8 +63,10 @@ def safe_git(repo: Path, *args: str, check: bool = True) -> str:
 
 
 def controlled(repo: Path) -> bool:
-    """A repo counts as controlled only when it has a committed .loome/config/."""
-    return bool(safe_git(repo, "ls-files", ".loome/config", check=False).strip())
+    """A repo counts as controlled only when it has a committed .loome/config/ or its project's
+    config sits in the central place."""
+    return (bool(safe_git(repo, "ls-files", ".loome/config", check=False).strip())
+            or getattr(projectcfg.project_config(repo, mapped=False), "central", False))
 
 
 def inject_block(text: str, body: str) -> str:
@@ -720,7 +724,8 @@ def filter_command(root: Path) -> str:
 
 def project_modes(repo: Path, override: dict | None = None) -> dict:
     """Final modes for a clone: its committed config's `retention`, then lower-only overrides."""
-    cfg = repo / ".loome" / "config" / "loome.json"
+    found = projectcfg.project_config(repo, mapped=False)
+    cfg = (found.config_dir if found else repo / ".loome" / "config") / "loome.json"
     project = {}
     if cfg.is_file():
         try:

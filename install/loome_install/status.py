@@ -16,7 +16,7 @@ import shlex
 from collections import Counter
 from pathlib import Path
 
-from . import extensions, ledger
+from . import extensions, ledger, projectcfg
 from .common import (
     CONFIG_NAME,
     LOCAL_NAME,
@@ -104,9 +104,12 @@ def _repo_lines(root: Path, scope: Scope, clones: list[str], retention: list[str
     if scope.kind == "user":
         lines.append(f"  restored: {'yes' if str(root) in clones else 'no'}")
     try:
-        config = root / LOOME_DIRNAME / CONFIG_NAME
+        found = projectcfg.project_config(root, scope.root if scope.kind == "user" else None, mapped=False)
+        config = found.config_dir if found else root / LOOME_DIRNAME / CONFIG_NAME
         names = sorted(p.name for p in config.iterdir()) if config.is_dir() else []
-        lines.append(f"  project config ({LOOME_DIRNAME}/{CONFIG_NAME}/): " + (", ".join(names) or "none"))
+        where = f"{config.relative_to(found.config_dir.parents[3])}/ in the central place" if found and found.central \
+            else f"{LOOME_DIRNAME}/{CONFIG_NAME}/"
+        lines.append(f"  project config ({where}): " + (", ".join(names) or "none"))
         # config and rev-parse do not read the index, so they run nothing the repo configures.
         hooks_path = git(root, "config", "--get", "core.hooksPath", check=False).stdout.strip()
         found = git(root, "rev-parse", "--git-path", "hooks", check=False).stdout.strip()

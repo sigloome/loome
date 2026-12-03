@@ -45,13 +45,14 @@ def state_root() -> Path | None:
     return root
 
 
-def mapped_project(top: Path) -> Path | None:
-    """The project whose registry lists this repo (`loome repos sync`'s map in this install)."""
+def project_config(top: Path):
+    """The project config of this checkout (loome_install.projectcfg): the central place, else the
+    repo's own `.loome/config/`, else the project whose registry lists the repo. None without one."""
     sys.path.insert(0, str(LOOME_ROOT / "install"))
     try:
-        from loome_install import repos  # noqa: E402
-        return repos.project_for(LOOME_ROOT, top)
-    except Exception:  # noqa: BLE001 - no map, or an older install: no fallback
+        from loome_install import projectcfg  # noqa: E402
+        return projectcfg.project_config(top, LOOME_ROOT)
+    except Exception:  # noqa: BLE001 - no resolver (an older install): the legacy lookup below
         return None
     finally:
         sys.path.pop(0)
@@ -104,16 +105,18 @@ def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
     value = explicit or os.environ.get("LOOME_PROJECT_CONFIG")
     base_cwd = cwd or Path.cwd()
     top = git_toplevel(base_cwd)
+    root: Path | None = None
     if value:
         path = Path(value).expanduser().resolve()
         if not path.is_file():
             raise ConfigError(f"project config not found: {path}")
     else:
-        path = (top / CONFIG_REL) if top else None
-        if top is not None and (path is None or not path.is_file()):
-            mapped = mapped_project(top)  # a business repo the project's registry lists
-            if mapped is not None:
-                path = mapped / CONFIG_REL
+        path = None
+        found = project_config(top) if top else None
+        if found is not None:
+            path, root = found.config_dir / "project.json", found.project_root
+        elif top is not None:
+            path = top / CONFIG_REL
         if path is None or not path.is_file():
             return Config(None, {}, top or base_cwd)
     try:
@@ -125,6 +128,9 @@ def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
     for key in ("delivery", "paths"):
         if key in data and not isinstance(data[key], dict):
             raise ConfigError(f"{path}: `{key}` must be an object")
-    # A config at <repo>/.loome/config/project.json resolves against <repo>.
-    in_repo = path.parent.name == "config" and path.parent.parent.name == ".loome"
-    return Config(path, data, path.parents[2] if in_repo else (top or path.parent))
+    # A config at <repo>/.loome/config/project.json resolves against <repo>; one from the central
+    # place against the checkout (project_root), never the central worktree.
+    if root is None:
+        in_repo = path.parent.name == "config" and path.parent.parent.name == ".loome"
+        root = path.parents[2] if in_repo else (top or path.parent)
+    return Config(path, data, root)

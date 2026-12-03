@@ -13,7 +13,8 @@ Config (doc-budget.conf): one rule per line, first matching rule wins; '#' start
   <mode> <max_lines> <max_chars> <max_bytes> <pattern>
   mode: block | warn | skip; limits: 0 means unlimited, chars are UTF-8 characters;
   pattern: shell case pattern on the repo-relative path ('*' also matches '/').
-Without --config the budget is <repo>/.loome/config/doc-budget.conf; without one, nothing
+Without --config the budget is doc-budget.conf in the project config (the central place's
+.loome/projects/<slug>/config/, else <repo>/.loome/config/); without one, nothing
 is checked. A relative --config resolves against
 the repository root.
 
@@ -103,7 +104,19 @@ def find_config(root: Path, given: str | None) -> Path | None:
         return path if path.is_absolute() else root / path
     # Only the repository's own budget: budgets are per project, and a repo without one
     # (e.g. a repository the user does not control) is not checked.
-    candidate = root / ".loome/config" / CONFIG_NAME
+    install = Path(__file__).resolve().parents[2]
+    config_dir = root / ".loome/config"
+    try:
+        sys.path.insert(0, str(install / "install"))
+        from loome_install import projectcfg  # noqa: PLC0415
+        found = projectcfg.project_config(root, install, mapped=False)
+        if found is not None:
+            config_dir = found.config_dir
+    except Exception:  # noqa: BLE001 - no resolver (an older install): the repo's own config
+        pass
+    finally:
+        sys.path.pop(0)
+    candidate = config_dir / CONFIG_NAME
     return candidate if candidate.is_file() else None
 
 

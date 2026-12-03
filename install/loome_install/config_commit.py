@@ -2,6 +2,9 @@
 
     loome.py config commit --repo PROJECT --message MSG PATH... [--branch B] [--no-push] [--dry-run]
 
+When the project's config lives in the central place (`.loome/projects/<slug>/config/` on the
+default branch), a given `.loome/config/X` path is committed there instead (see projectcfg).
+
 Agents and scheduled jobs change a project's shared config (`.loome/config/...`) in a clone that
 may sit on a feature branch with unrelated edits. This builds a commit straight from
 `<remote>/<target>` with only the named files replaced (git plumbing and a temporary index), so
@@ -36,7 +39,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import sync
+from . import projectcfg, sync
 from .common import LoomeError, repo_root, user_scope
 
 TRIES = 3
@@ -65,35 +68,83 @@ def _git(repo: Path, *args: str, env: dict | None = None, check: bool = True):
     return proc
 
 
-def _rel_paths(root: Path, paths: list[str]) -> list[str]:
-    """Repo-relative POSIX paths of regular, unignored, non-LFS files under <root>/.loome/config/."""
+def _central_config(root: Path):
+    """The project's config in the central place (a projectcfg.ProjectConfig), when it has one."""
+    found = projectcfg.project_config(root, user_scope().root, mapped=False)
+    return found if found is not None and found.central else None
+
+
+def _legacy_inner(root: Path, p: Path) -> Path | None:
+    try:
+        return p.relative_to(root / CONFIG_DIR[0] / CONFIG_DIR[1])
+    except ValueError:
+        return None
+
+
+def _rel_paths(root: Path, paths: list[str], central=None):
+    """(target paths, sources, legacy): repo-relative POSIX paths of regular, unignored, non-LFS files
+    under <root>/.loome/config/.
+
+    With the project's config in the central place (`central`, a ProjectConfig) a path given as
+    `.loome/config/X`, as the file in the central worktree, or as the repo-relative
+    `.loome/projects/<slug>/config/X` is committed to `.loome/projects/<slug>/config/X`. `sources`
+    maps each target path to the file whose content is committed (the checkout's `.loome/config/X`
+    when it exists, else the central worktree's) and `legacy` to its former `.loome/config/X` path;
+    both are empty without a central place."""
     out: list[str] = []
+    sources: dict[str, Path] = {}
+    legacy: dict[str, str] = {}
     for raw in paths:
         p = Path(raw)
-        p = p if p.is_absolute() else root / p
-        try:
-            rel = Path(os.path.normpath(p)).relative_to(root)
-        except ValueError:
-            raise LoomeError(f"{raw}: outside the repo") from None
-        if rel.parts[:2] != CONFIG_DIR or len(rel.parts) < 3:
-            raise LoomeError(f"{raw}: only files under .loome/config/ can be committed this way")
-        cur = root
-        for part in rel.parts:
+        p = Path(os.path.normpath(p if p.is_absolute() else root / p))
+        if central is None:
+            try:
+                rel = p.relative_to(root)
+            except ValueError:
+                raise LoomeError(f"{raw}: outside the repo") from None
+            if rel.parts[:2] != CONFIG_DIR or len(rel.parts) < 3:
+                raise LoomeError(f"{raw}: only files under .loome/config/ can be committed this way")
+            base, walk, check = root, rel, rel.as_posix()
+        else:
+            cdir = central.config_dir
+            crel = Path(".loome") / "projects" / central.slug / "config"
+            inner = None
+            for prefix in (cdir, root / crel):
+                try:
+                    inner = p.relative_to(prefix)
+                    src = cdir / inner
+                    break
+                except ValueError:
+                    continue
+            if inner is None:
+                inner = _legacy_inner(root, p)
+                if inner is None:
+                    raise LoomeError(f"{raw}: only files under .loome/config/ can be committed this way")
+                src = p if p.exists() else cdir / inner
+            if not inner.parts:
+                raise LoomeError(f"{raw}: not a file")
+            rel = crel / inner
+            sources[rel.as_posix()] = src
+            legacy[rel.as_posix()] = (Path(CONFIG_DIR[0]) / CONFIG_DIR[1] / inner).as_posix()
+            base = cdir.parents[3] if cdir in src.parents else root
+            walk = src.relative_to(base)
+            check = walk.as_posix()
+        cur = base
+        for part in walk.parts:
             cur = cur / part
             if cur.is_symlink():
-                raise LoomeError(f"{raw}: {cur.relative_to(root)} is a symlink")
+                raise LoomeError(f"{raw}: {cur.relative_to(base)} is a symlink")
         if not cur.is_file():
             raise LoomeError(f"{raw}: not a file")
-        rp = rel.as_posix()
-        if _git(root, "check-ignore", "-q", "--", rp, check=False).returncode == 0:
+        if _git(base, "check-ignore", "-q", "--", check, check=False).returncode == 0:
             raise LoomeError(f"{raw}: git-ignored; ignored files never go to the remote")
-        if "lfs" in _git(root, "check-attr", "filter", "--", rp, check=False).stdout:
+        if "lfs" in _git(base, "check-attr", "filter", "--", check, check=False).stdout:
             raise LoomeError(f"{raw}: tracked by Git LFS, which this command does not handle")
-        if rp not in out:
-            out.append(rp)
+        if rel.as_posix() not in out:
+            out.append(rel.as_posix())
     if not out:
         raise LoomeError("config commit needs at least one path")
-    return out
+    return out, sources, legacy
 
 
 def _case_clash(root: Path, tip: str, rel: str) -> None:
@@ -236,7 +287,7 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
     for var in STRIP_ENV:  # the caller's git environment must not redirect any of our git calls
         os.environ.pop(var, None)
     root = repo_root(repo)
-    rels = _rel_paths(root, paths)
+    rels, sources, legacy = _rel_paths(root, paths, _central_config(root))
     push = not no_push and sync.settings(user_scope().root)["push"]
     data: dict = {"repo": str(root), "paths": rels, "target": None, "commit": None,
                   "pushed": False, "tries": 0, "local_branch": ""}
@@ -256,7 +307,7 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
         return code
 
     try:
-        return _run(root, rels, message, branch, push, dry_run, data, notes, emit)
+        return _run(root, rels, message, branch, push, dry_run, data, notes, emit, sources, legacy)
     except InvalidInput:
         raise
     except (LoomeError, OSError) as exc:  # runtime trouble (remote, git, disk): not bad input
@@ -273,12 +324,13 @@ def _mode(root: Path, tip: str, rel: str) -> str:
     return "100644"
 
 
-def _run(root, rels, message, branch, push, dry_run, data, notes, emit) -> int:
+def _run(root, rels, message, branch, push, dry_run, data, notes, emit, sources=None, legacy=None) -> int:
+    sources, legacy = sources or {}, legacy or {}
     blobs: dict[str, str] = {}
     for rel in rels:
         write = [] if dry_run else ["-w"]
         blobs[rel] = _git(root, "hash-object", *write, "--path", rel,
-                          str(root / rel)).stdout.strip()
+                          str(sources.get(rel, root / rel))).stdout.strip()
     # Worktrees of one clone share refs/loome, so the record is kept per worktree.
     gitdir = _git(root, "rev-parse", "--absolute-git-dir").stdout.strip()
     wt = hashlib.sha1(gitdir.encode()).hexdigest()[:12]
@@ -322,6 +374,8 @@ def _run(root, rels, message, branch, push, dry_run, data, notes, emit) -> int:
                     same[rel] = (blob, _mode(root, tip, rel))
                     continue
                 started = _blob(root, base_rev, rel) if base_rev else None
+                if started is None and base_rev and rel in legacy:
+                    started = _blob(root, base_rev, legacy[rel])  # a branch from before the move
                 if blob == started:
                     continue  # we did not change it; the target's newer version stays
                 if theirs != started and not (last and theirs == _blob(root, last, rel)):

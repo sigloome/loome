@@ -22,13 +22,29 @@ class ConnectorProxySpec:
 def load_project_connectors(project_root: Path) -> dict[str, dict[str, Any]]:
     """Load neutral server declarations from `<project>/.loome/config/connectors.json`."""
     root = Path(project_root).resolve()
-    path = root / ".loome" / "config" / "connectors.json"
+    config_dir = root / ".loome" / "config"
+    central = False
+    try:  # the one resolver (loome_install.projectcfg): the central place, else the checkout's own
+        import sys  # noqa: PLC0415
+        inst = str(Path(__file__).resolve().parents[2] / "install")
+        sys.path.insert(0, inst)
+        try:
+            from loome_install import projectcfg  # noqa: PLC0415
+            found = projectcfg.project_config(root, mapped=False)
+        finally:
+            sys.path.remove(inst)
+        if found is not None:
+            config_dir, central = found.config_dir, found.central
+    except Exception:  # noqa: BLE001 - no resolver: the legacy path
+        pass
+    path = config_dir / "connectors.json"
     if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
         return {}
-    try:
-        path.resolve().relative_to(root)
-    except ValueError:
-        return {}
+    if not central:
+        try:
+            path.resolve().relative_to(root)
+        except ValueError:
+            return {}
     data = json.loads(path.read_text(encoding="utf-8"))
     servers = data.get("servers") if isinstance(data, dict) else None
     return dict(servers) if isinstance(servers, dict) else {}

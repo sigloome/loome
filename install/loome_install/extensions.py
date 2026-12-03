@@ -194,7 +194,9 @@ def project_deny(repo: Path | None) -> list[str]:
     """The project's user_extensions.deny (names or kind:<kind>)."""
     if repo is None:
         return []
-    path = repo / ".loome" / "config" / "loome.json"
+    from . import projectcfg  # noqa: PLC0415
+    found = projectcfg.project_config(repo, mapped=False)
+    path = (found.config_dir if found else repo / ".loome" / "config") / "loome.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):

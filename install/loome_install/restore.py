@@ -48,7 +48,7 @@ import json
 import shutil
 from pathlib import Path
 
-from . import (extensions, installer, mcp_config, permissions, pointers, posture, repos, retention,
+from . import (extensions, installer, mcp_config, permissions, pointers, posture, projectcfg, retention,
                secrets, sync)
 from .common import (
     CONFIG_FILE,
@@ -568,12 +568,16 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
                              "committed; --stub-connectors cannot replace them")
         # A business repo with no project config of its own takes the project whose registry
         # lists it (`loome repos sync`'s map): its connectors and permission rules.
-        cfg_root = repos.project_for(user.root, root) or root
-        project = mcp_config.load_file(cfg_root / LOOME_DIRNAME / CONFIG_NAME / "connectors.json",
-                                       f"{cfg_root.name}/.loome/config/connectors.json")
+        found = projectcfg.project_config(root, user.root)
+        cfg_root = found.project_root if found else root
+        cfg_dir = found.config_dir if found else root / LOOME_DIRNAME / CONFIG_NAME
+        where = (f".loome/projects/{found.slug}/config" if found and found.central
+                 else ".loome/config")
+        project = mcp_config.load_file(cfg_dir / "connectors.json",
+                                       f"{cfg_root.name}/{where}/connectors.json")
         retention.project_modes(root, override)  # validates the project's and overriding layers' settings
         # The project's permission rules (validated now, rendered clone-locally below).
-        policy = permissions.config_policy(Scope("repo", cfg_root, cfg_root / LOOME_DIRNAME))
+        policy = permissions.config_policy(Scope("repo", cfg_root, cfg_root / LOOME_DIRNAME), cfg_dir)
         targets.append((root, has_install, project, policy, cfg_root != root))
     if stubs is not None and person_servers is None:
         person_servers = {}  # the stubs are rendered at user level

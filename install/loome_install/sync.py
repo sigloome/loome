@@ -58,7 +58,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
-from . import extensions, migrate, retention
+from . import extensions, migrate, projectcfg, retention
 from .common import CONFIG_NAME, LEDGER_NAME, LOCAL_NAME, LOOME_DIRNAME, USER_NAME, LoomeError, Scope, \
     dump_json, resolve_state_root, sha256_file, write_atomic
 
@@ -177,8 +177,10 @@ def git(repo: Path, *args: str, own: bool = False,
 def project_slug(repo: Path) -> str:
     """The project's records slug: delivery.project of its project.json, else the name of its
     main clone (the default init imports with; a linked worktree has its own directory name)."""
+    found = projectcfg.project_config(repo, mapped=False)
     try:
-        data = json.loads((repo / LOOME_DIRNAME / CONFIG_NAME / "project.json").read_text(encoding="utf-8"))
+        data = json.loads(((found.config_dir if found else repo / LOOME_DIRNAME / CONFIG_NAME)
+                           / "project.json").read_text(encoding="utf-8"))
         slug = (data.get("delivery") or {}).get("project")
     except (OSError, ValueError, AttributeError):
         slug = None
@@ -194,7 +196,8 @@ def _record_count(text: str | None) -> int:
 
 
 def is_project_repo(repo: Path) -> bool:
-    """A config repo of the project kind: a committed .loome/config/, no repo install of its own."""
+    """A config repo of the project kind: a committed .loome/config/ (or its config in the central
+    place), no repo install of its own."""
     return ((repo / ".git").exists() and not (repo / LOOME_DIRNAME / LEDGER_NAME).is_file()
             and retention.controlled(repo))
 
@@ -282,11 +285,14 @@ def check_central(user: Scope, central: Path, extra=()) -> Path:
     return central
 
 
-def record_central(user: Scope, central: Path) -> None:
-    """Record `central_dir` in the environment record (what restore --central does)."""
+def record_central(user: Scope, central: Path, slug: str | None = None) -> None:
+    """Record `central_dir` (and the project's `central_slug`, when known) in the environment record
+    (what restore --central does)."""
     path = user.root / LOCAL_NAME / extensions.ENVIRONMENT_FILE
     data = extensions.environment(user.root)
     data["central_dir"] = str(central)
+    if slug:
+        data["central_slug"] = slug
     write_atomic(path, dump_json(data))
 
 
@@ -347,7 +353,7 @@ def setup_central(user: Scope, repo: Path, out) -> Path:
         print(f"central worktree {dest}: branch {branch} tracking {remote}", file=out)
     for note in install_hooks(repo):
         print(f"NOTE    {note}", file=out)
-    record_central(user, dest)
+    record_central(user, dest, slug)
     return dest
 
 
@@ -1064,6 +1070,22 @@ def legacy_records(user: Scope) -> list[str]:
             for repo in project_repos(user) if (repo / PROJECT_RECORDS).is_file()]
 
 
+def legacy_config(user: Scope, extra: Path | None = None) -> list[str]:
+    """doctor: a checkout that still carries `.loome/config/` while the project's config is in the
+    central place; the central one is read and the copy is stale."""
+    out = []
+    for repo in [*project_repos(user), *([extra] if extra else [])]:
+        found = projectcfg.project_config(repo, user.root, mapped=False)
+        if found and found.central and (repo / LOOME_DIRNAME / CONFIG_NAME).is_dir() \
+                and repo.resolve() != found.config_dir.parents[3].resolve():
+            msg = (f"{repo}/.loome/config/ is a stale copy: the project's config is read from "
+                   f"{found.config_dir} (central); delete it with git, and change shared config only "
+                   "with `loome config commit`")
+            if msg not in out:
+                out.append(msg)
+    return out
+
+
 def _common_dir(repo: Path) -> Path | None:
     p = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     return Path(p.stdout.strip()).resolve() if p.returncode == 0 and p.stdout.strip() else None
@@ -1072,6 +1094,27 @@ def _common_dir(repo: Path) -> Path | None:
 def _record_paths(paths) -> list[str]:
     """Record files only (not other future per-project files under .loome/projects/)."""
     return sorted(p for p in paths if p == PROJECT_RECORDS or _is_central_records(p))
+
+
+def _config_guard(user: Scope, repo: Path, central: Path) -> list[str] | None:
+    """A commit that adds or changes `.loome/config/**` in a checkout of a project whose config lives
+    in the central place: the central config is the only current one, so the copy is refused.
+    Deleting the legacy copy is fine."""
+    place = projectcfg.central_place(user.root)
+    if place is None or place[0].resolve() != central.resolve():
+        return None
+    changed = git(repo, "diff", "--cached", "--name-only", "--diff-filter=ACMRT", "--", ".loome/config",
+                  own=True).stdout.splitlines()
+    if not changed:
+        return None
+    rel = f"{CENTRAL_DIRNAME}/{place[1]}/config"
+    lines = [f"loome: commit refused. This project's config lives in the central place ({central}, "
+             f"{rel}/), so a change to .loome/config/ here would never be read:"]
+    lines += [f"  {p}" for p in changed]
+    lines += ["Unstage it (git restore --staged -- .loome/config) and change the shared config with",
+              f"  python3 ~/.loome/install/loome.py config commit {' '.join(shlex.quote(p) for p in changed)}",
+              "which commits it straight to the central default branch."]
+    return lines
 
 
 def branch_guard(user: Scope, repo: Path) -> tuple[list[str] | None, str | None]:
@@ -1085,6 +1128,9 @@ def branch_guard(user: Scope, repo: Path) -> tuple[list[str] | None, str | None]
     common = _common_dir(central)
     if common is None or common != _common_dir(repo):
         return None, None
+    cfg_refusal = _config_guard(user, repo, central)
+    if cfg_refusal:
+        return cfg_refusal, None
     staged = _record_paths(git(repo, "diff", "--cached", "--name-only", own=True).stdout.splitlines())
     if not staged:
         return None, None
@@ -1131,6 +1177,45 @@ def branch_guard(user: Scope, repo: Path) -> tuple[list[str] | None, str | None]
                      f"(absent on {up}; delete the file too)")
     lines.append("  3. commit again")
     return lines, None
+
+
+def move_config(user: Scope, out) -> bool:
+    """`--move-config`: in the central worktree, move `.loome/config` to `.loome/projects/<slug>/config`
+    with git and commit it; the normal sync pushes it. Idempotent. Returns whether it committed."""
+    central = central_repo(user)
+    if central is None:
+        raise LoomeError("--move-config: no central repo is set (see `sync --central-from`)")
+    slug = extensions.environment(user.root).get("central_slug") or project_slug(central)
+    if not _safe_slug(slug):
+        raise LoomeError(f"--move-config: project slug {slug!r} is not a usable directory name")
+    dest = f"{CENTRAL_DIRNAME}/{slug}/config"
+    if (central / dest).is_dir():
+        print(f"central config {central / dest}: already there", file=out)
+        if (central / LOOME_DIRNAME / CONFIG_NAME).is_dir():
+            print(f"NOTE    {central}/.loome/config/ is still there too; the central config wins "
+                  "(remove the old copy with git)", file=out)
+        record_central(user, central, slug)
+        return False
+    if not (central / LOOME_DIRNAME / CONFIG_NAME).is_dir():
+        raise LoomeError(f"--move-config: {central} has no .loome/config/ to move")
+    if _busy(central):
+        raise LoomeError(f"--move-config: a rebase or merge is in progress in {central}")
+    up = upstream(central)
+    if up:
+        git(central, "fetch", "-q", up.split("/", 1)[0])
+        if git(central, "merge", "--ff-only", "-q", up).returncode != 0:
+            raise LoomeError(f"--move-config: {central} cannot fast-forward to {up}; sync first")
+    (central / dest).parent.mkdir(parents=True, exist_ok=True)
+    m = git(central, "mv", f"{LOOME_DIRNAME}/{CONFIG_NAME}", dest)
+    if m.returncode != 0:
+        raise LoomeError(f"--move-config: git mv failed: {m.stderr.strip()[-300:]}")
+    c = git(central, "commit", "-q", "-m", f"chore(loome): project config moved to {dest} (central)",
+            "--only", "--", f"{LOOME_DIRNAME}/{CONFIG_NAME}", dest)
+    if c.returncode != 0:
+        raise LoomeError(f"--move-config: commit failed: {c.stderr.strip()[-300:]}")
+    record_central(user, central, slug)
+    print(f"central config: .loome/config -> {dest} committed in {central}; sync pushes it", file=out)
+    return True
 
 
 def settle_branch(source: Path, user: Scope, repo: Path | None, no_push: bool, merge, out) -> int:
