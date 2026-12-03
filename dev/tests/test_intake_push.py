@@ -312,6 +312,22 @@ class PushTests(PushBase):
         self.assertEqual(self.ok("hitl", "answer", new, "accept", "--by", "me", "--text", "yes")["intake"]["status"],
                          "accepted")
 
+    def test_items_and_overview_carry_quick_replies(self):
+        a = self.processed("r1", "suggested", SUGGEST, questions=["Who reviews it?"])
+        self.processed("r2", "no suggestion", {"reason": "needs a call"})
+        out = self.push()
+        by_ref = {h["origin"]["ref"]: h for h in self.hitl_open()}
+        ha = by_ref[a["id"]]
+        ref = self.ok("intake", "show", a["alias"])
+        name = ref.get("number") or ref["alias"]
+        labels = [q["label"] for q in ha["quick_replies"]]
+        self.assertEqual(labels, ["接受 P2（建议）", "拒绝", "推迟", "待补充", "💬 展开说说"])
+        self.assertEqual(ha["quick_replies"][0]["text"], f"{name} 接受")
+        self.assertEqual(ha["quick_replies"][-1]["text"], f"{name} 展开说说")
+        self.assertIn(f"回答问题：直接回复「{name} 1. …」", ha["body"])
+        overview = hitl.get(self.state, out["overview"])
+        self.assertEqual(overview["quick_replies"], [{"label": "✅ 全部按建议（1 条）", "text": f"全部按建议：{name}"}])
+
     def test_questions_are_validated(self):
         item = self.add("q3", "bad questions")
         for bad in ("one", [""], [1], ["q"] * 6, ["x" * 201]):

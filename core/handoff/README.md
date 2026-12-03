@@ -27,6 +27,8 @@ handoff drafts for loome.
     by path. Contract: `send(item, ctx) -> receipt`, `target(item, ctx)` (required, fail closed; G2 checks it)
     and, for chat replies, `reply(origin, text, ctx)` with `reply_target(origin, ctx)`. `ctx` holds `owner_dm`
     and `settings`, the outlet's own entry of `autopilot.json` `outlet_settings` (keyed by outlet name).
+    An item may carry `quick_replies` (`[{"label", "text"}]`, at most 12): a chat outlet may offer each as a
+    one-tap reply that sends `text` to the chat as the owner; other outlets ignore them.
     G1 and G2 always apply, G4 keeps one receipt per (item, outlet) and per (item, "reply"), and G3 is
     skipped only when the declared target is the owner alone (owner device, or a DM to the routing owner).
   - **Delivery**: `notify` runs `notify_policy` (a configured argv command: item JSON on stdin,

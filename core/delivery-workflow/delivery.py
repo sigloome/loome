@@ -1040,7 +1040,8 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
             digest = item["prep"].get("digest") or {}
             choices = [c for c in intake.DECISIONS
                        if c != "duplicate" or digest.get("duplicate_of") or digest.get("attach_to")]
-            fields = intake.hitl_item_fields(row, item["prep"].get("summary"), item["prep"].get("questions"))
+            fields = intake.hitl_item_fields(row, item["prep"].get("summary"), item["prep"].get("questions"),
+                                             choices)
             created = hitl_items.open_item(
                 sr, hitl_type="triage_decision", choices=choices,
                 recommended=digest.get("decision") if digest.get("decision") in choices else None,
@@ -1059,7 +1060,8 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
     # same flush as the new items and is closed at once (a notice, nothing to answer).
     overview = hitl_items.open_item(
         sr, hitl_type="triage_decision", title=intake.overview_title(len(rows)), body=out["message"],
-        origin={"kind": "notice", "record_kind": "intake"}, now=now_dt)
+        quick_replies=intake.overview_quick_replies(rows), origin={"kind": "notice", "record_kind": "intake"},
+        now=now_dt)
     out["overview"] = overview["id"]
     try:
         hitl_items.notify(sr, overview, **ctx)

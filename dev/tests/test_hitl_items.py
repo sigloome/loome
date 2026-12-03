@@ -165,6 +165,19 @@ class StoreTests(Base):
             self.item(urgency="soon")
 
 
+class QuickReplyStoreTests(Base):
+    def test_quick_replies_are_stored_and_validated(self):
+        it = self.item(quick_replies=[{"label": "Yes", "text": "H yes"}, {"label": "Ask", "text": "tell me more"}])
+        self.assertEqual(hitl.get(self.sr, it["id"])["quick_replies"],
+                         [{"label": "Yes", "text": "H yes"}, {"label": "Ask", "text": "tell me more"}])
+        self.assertEqual(self.item()["quick_replies"], [])
+        for bad in ("x", [{"label": "a"}], [{"label": "", "text": "t"}], [{"label": "a", "text": 1}],
+                    [{"label": "a", "text": "t"}] * 13, [{"label": "a" * 41, "text": "t"}],
+                    [{"label": "a", "text": "t" * 501}]):
+            with self.assertRaises(hitl.HitlError, msg=bad):
+                self.item(quick_replies=bad)
+
+
 class AnswerTests(Base):
     def test_reanswer_idempotent_and_conflict(self):  # [HITL1.AC2]
         it = self.item()
@@ -591,6 +604,21 @@ class DingTalkOutletTests(Base):
         for code in (None, ""):
             with self.assertRaises(sender.HandoffError):
                 sender.build_command({"target_kind": "dm", "target": "u1"}, "x", send_mode="bot", robot_code=code)
+
+    def test_quick_replies_become_tap_to_send_links(self):
+        it = self.item(title="IN-1 Ship it?", body="line one",
+                       quick_replies=[{"label": "接受 P2（建议）", "text": "IN-1 接受"},
+                                      {"label": "💬 展开说说", "text": "IN-1 展开说说"}])
+        text = self.mod.render_text(it)
+        self.assertIn("[接受 P2（建议）](dtmd://dingtalkclient/sendMessage?content=IN-1%20%E6%8E%A5%E5%8F%97)", text)
+        self.assertIn("(dtmd://dingtalkclient/sendMessage?content=IN-1%20%E5%B1%95%E5%BC%80%E8%AF%B4%E8%AF%B4)", text)
+        self.assertNotIn("hitl answer", text)  # no CLI hint when the reply is one tap away
+        self.assertTrue(text.startswith("**IN-1 Ship it?**"))
+        ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}, "settings": {"robot_code": "R"}}
+        self.assertTrue(self.mod.send(it, ctx, run_cmd=self.run_cmd)["ok"])
+        self.assertTrue(any("dtmd://dingtalkclient/sendMessage" in part for part in self.cmds[-1]))
+        plain = self.mod.render_text(self.item())  # items without quick replies keep the text form
+        self.assertIn("hitl answer", plain)
 
     def test_a_bot_send_reported_as_failed_is_not_delivered(self):
         def failed(cmd, **_kw):

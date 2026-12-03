@@ -73,6 +73,9 @@ PREP_PATH_PREFIX = "research/intake/"
 # Fixed labels for the decision enum in the owner message (structural, not free-text copy).
 PUSH_DECISION_LABELS = {"accept": "接受", "defer": "推迟", "decline": "拒绝", "duplicate": "重复",
                         "needs_info": "待补充"}
+# Fixed labels of the quick replies in the owner message (structural, not parsed back by code).
+FOLLOW_UP_LABEL = "展开说说"
+ALL_SUGGESTED_LABEL = "全部按建议"
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -394,8 +397,12 @@ def prep_push_key(prep: dict) -> tuple:
     return (prep.get("basis"), prep_hash(prep))
 
 
-def hitl_item_fields(row: dict, summary: str | None, questions: list | None = None) -> dict:
-    """Title and body of the HITL item for one pending decide row (with the prep's open questions)."""
+def hitl_item_fields(row: dict, summary: str | None, questions: list | None = None,
+                     choices: list | None = None) -> dict:
+    """Title, body and quick replies of the HITL item for one pending decide row.
+
+    The body carries the prep's open questions; each quick reply sends "<number or alias> <label>"
+    (a decision, or a request for more detail) to the owner's chat with the bot."""
     sug = row["prep"]["digest"]
     lines = [_suggestion_text(sug)]
     if sug.get("reason"):
@@ -405,7 +412,24 @@ def hitl_item_fields(row: dict, summary: str | None, questions: list | None = No
     if questions:
         lines.append("待你回答：")
         lines.extend(f"{i}. {_one_line(q)}" for i, q in enumerate(questions, 1))
-    return {"title": f"{label(row)} {_one_line(row.get('title'))}", "body": "\n".join(lines)}
+        lines.append(f"回答问题：直接回复「{label(row)} 1. …」")
+    quick = []
+    for choice in choices or []:
+        text = PUSH_DECISION_LABELS.get(choice, choice)
+        shown = text
+        if choice == sug.get("decision"):
+            shown = f"{text} {sug['priority']}（建议）" if sug.get("priority") else f"{text}（建议）"
+        quick.append({"label": shown, "text": f"{label(row)} {text}"})
+    quick.append({"label": f"💬 {FOLLOW_UP_LABEL}", "text": f"{label(row)} {FOLLOW_UP_LABEL}"})
+    return {"title": f"{label(row)} {_one_line(row.get('title'))}", "body": "\n".join(lines), "quick_replies": quick}
+
+
+def overview_quick_replies(rows: list[dict]) -> list[dict]:
+    """One quick reply that accepts every suggestion in the overview (items with a suggested decision)."""
+    refs = [label(r) for r in rows if (r["prep"].get("digest") or {}).get("decision")]
+    if not refs:
+        return []
+    return [{"label": f"✅ {ALL_SUGGESTED_LABEL}（{len(refs)} 条）", "text": f"{ALL_SUGGESTED_LABEL}：{'、'.join(refs)}"}]
 
 
 def brief(item: dict) -> dict:

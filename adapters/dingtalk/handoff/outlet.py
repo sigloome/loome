@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
@@ -55,8 +56,31 @@ def build_card(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# A DingTalk Markdown link that, when tapped, sends its text from the reader to the chat (here: the bot).
+SEND_LINK = "dtmd://dingtalkclient/sendMessage?content="
+
+
+def _md_label(text: str) -> str:
+    return re.sub(r"([\[\]()])", r"\\\1", " ".join(text.split()))
+
+
 def render_text(item: dict[str, Any]) -> str:
-    """Text rendering of the card, for transports that cannot show buttons."""
+    """Text rendering of the card, for transports that cannot show buttons.
+
+    With `quick_replies` the item is rendered for the bot's Markdown: a bold title and one
+    tap-to-send link per quick reply, so the owner answers the bot with one tap.
+    """
+    quick = item.get("quick_replies") or []
+    if quick:
+        lines = [f"**{_md_label(item.get('title') or '')}**"]
+        if item.get("body"):
+            lines.append(item["body"])
+        if item.get("deadline"):
+            lines.append(f"deadline: {item['deadline']}")
+        lines.append("—")
+        lines.append("  ".join(f"[{_md_label(q['label'])}]({SEND_LINK}{urllib.parse.quote(q['text'], safe='')})"
+                               for q in quick))
+        return "\n".join(lines)
     card = build_card(item)
     lines = [card["title"]]
     if card["body"]:

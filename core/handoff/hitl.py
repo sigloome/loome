@@ -65,6 +65,10 @@ LOCAL_OUTLET = "local"
 DO_NOT = "do not"  # default answer of a hard gate at its deadline
 POLICY_TIMEOUT = 30
 MAX_BODY = 4000
+# Optional quick replies: text an outlet may offer as a one-tap reply (`label` shown, `text` sent).
+QUICK_REPLIES_MAX = 12
+QUICK_LABEL_MAX = 40
+QUICK_TEXT_MAX = 500
 _ID_RE = re.compile(r"^H-[A-Za-z0-9]{4,32}$")
 _OUTLET_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -248,6 +252,25 @@ def _str_list(value: Any, name: str) -> list[str]:
     return [v.strip() for v in value]
 
 
+def _quick_replies(value: Any) -> list[dict[str, str]]:
+    """Validate `[{"label", "text"}]` (an outlet shows `label` and sends `text` back as the owner's reply)."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > QUICK_REPLIES_MAX:
+        raise HitlError(f"quick_replies must be a list of at most {QUICK_REPLIES_MAX} entries", "usage")
+    out = []
+    for entry in value:
+        if not (isinstance(entry, dict) and set(entry) == {"label", "text"}
+                and all(isinstance(entry[k], str) and entry[k].strip() for k in ("label", "text"))):
+            raise HitlError("each quick reply must be {\"label\": <text>, \"text\": <text>}", "usage")
+        if len(entry["label"]) > QUICK_LABEL_MAX or len(entry["text"]) > QUICK_TEXT_MAX:
+            raise HitlError(f"quick reply label is at most {QUICK_LABEL_MAX} and text at most {QUICK_TEXT_MAX} "
+                            "characters", "usage")
+        out.append({"label": redact(entry["label"].strip(), QUICK_LABEL_MAX),
+                    "text": redact(entry["text"].strip(), QUICK_TEXT_MAX)})
+    return out
+
+
 def open_item(
     state_root: Path,
     *,
@@ -262,9 +285,10 @@ def open_item(
     origin: dict[str, Any] | None = None,
     gate: str | None = None,
     hard_gate: bool = False,
+    quick_replies: list[dict[str, str]] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Record a new open HITL item; `title`, `body` and `choices` are G1-redacted."""
+    """Record a new open HITL item; `title`, `body`, `choices` and `quick_replies` are G1-redacted."""
     if hitl_type not in routing_mod.HITL_TYPES:
         raise HitlError(f"unknown hitl_type {hitl_type!r}; expected: {', '.join(routing_mod.HITL_TYPES)}", "usage")
     if not isinstance(title, str) or not title.strip():
@@ -275,6 +299,7 @@ def open_item(
     for name, val in (("recommended", recommended), ("default", default)):
         if val is not None and opts and val not in opts:
             raise HitlError(f"{name} {val!r} is not one of the choices", "usage")
+    quick = _quick_replies(quick_replies)
     if deadline is not None and _parse_iso(deadline) is None:
         raise HitlError(f"deadline is not a valid ISO timestamp: {deadline!r}", "usage")
     if origin is not None and not isinstance(origin, dict):
@@ -291,6 +316,7 @@ def open_item(
             "title": redact(title.strip(), 300),
             "body": redact(body),
             "choices": opts,
+            "quick_replies": quick,
             "recommended": recommended,
             "default": default,
             "deadline": deadline,
@@ -441,7 +467,7 @@ def due_defaults(state_root: Path, now: dt.datetime | None = None) -> list[dict[
 
 # -- outlets -----------------------------------------------------------------
 
-ITEM_FIELDS = ("id", "hitl_type", "title", "body", "choices", "recommended", "deadline", "urgency")
+ITEM_FIELDS = ("id", "hitl_type", "title", "body", "choices", "recommended", "deadline", "urgency", "quick_replies")
 
 
 def load_outlet(loome_root: Path, name: str):

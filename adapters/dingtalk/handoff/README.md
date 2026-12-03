@@ -20,7 +20,9 @@ and without one nothing is sent (there is no fallback to the owner's own account
 `reply_target` declare the recipient so core applies G2 and decides G3. `parse_card_action(payload)` returns
 `(hitl_id, choice)` for the bot's card handler, which must check the clicker is the owner
 before calling `hitl answer`. Gap: the existing send path is text only, so the card is
-delivered as its text rendering (the receipt says `degraded: text`).
+delivered as its text rendering (the receipt says `degraded: text`). An item with `quick_replies` is rendered as
+Markdown with one `dtmd://dingtalkclient/sendMessage?content=<text>` link per quick reply: tapping it sends the
+text from the owner to the bot, which answers it like a typed reply.
 
 G2 is fail-closed: the owner DM (and any thread a reply goes to) must be listed in
 `delivery.handoff.allowed_targets`, otherwise DingTalk sends and replies are refused.
