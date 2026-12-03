@@ -895,6 +895,135 @@ class CentralRepoTests(SyncTestCase):
         self.assertIn("a symlink or outside the repo; not read or written", p.stdout)
         self.assertEqual(list(outside.iterdir()), [])
 
+    def store(self, *args, db=None, env=None):
+        env = env or self.env
+        script = Path(env["HOME"]) / ".loome/core/store/loome_data.py"
+        db_args = ["--db", str(db)] if db else []
+        return json.loads(sh(self.tmp, sys.executable, "-B", str(script), *db_args, *args, env=env).stdout)
+
+    def record_id(self, slug: str) -> str:
+        return self.store("q", "--project", slug)["data"][0]["id"]
+
+    def test_a_diverged_pull_with_a_non_ascii_slug_settles_through_the_merge_driver(self):
+        self.with_central()
+        slug = "示例商城"
+        self.add("decision", "base", "--project", slug)
+        self.ok(self.loome("sync"))
+        rel = CENTRAL_RECORDS.format(slug)
+        self.assertIn(rel, self.g(self.central, "-c", "core.quotePath=false", "ls-files", "--", "projects")
+                      .stdout.split())
+        other = self.make_central(self.tmp / "central-2")
+        rid = self.record_id(slug)
+        db = self.tmp / "b.db"
+        self.store("init", db=db)
+        self.store("merge", str(other / rel), db=db)
+        self.store("update", rid, "--title", "B edit", db=db)
+        self.store("export", "--project", slug, "--stable", "--out", str(other / rel), db=db)
+        self.g(other, "commit", "-qam", "B edit")
+        self.g(other, "push", "-q")
+        self.store("update", rid, "--title", "A edit")
+        self.ok(self.loome("sync", "--no-push"))  # A commits its side, diverged from the remote
+        remote_before = self.g(self.central_remote, "rev-parse", "main").stdout
+        res = self.loome("sync", env=dict(self.env, GIT_EDITOR="false"))
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)  # both sides changed: NEEDS YOU
+        self.assertIn("loome data conflicts", res.stdout)
+        self.assertFalse(sync._busy(self.central))  # the rebase was settled, not left or aborted
+        self.assertEqual(self.g(self.central_remote, "rev-parse", "main").stdout, remote_before)
+        self.assertEqual(len(self.store("conflicts")["data"]), 1)
+        self.store("resolve", rid, "--take", "theirs")
+        self.ok(self.loome("sync"))
+        self.assertNotEqual(self.g(self.central_remote, "rev-parse", "main").stdout, remote_before)
+
+    def test_a_central_file_is_never_emptied(self):
+        self.with_central()
+        wrong = self.central / CENTRAL_RECORDS.format("wrong")
+        self.export_to(self.tmp / "w.db", wrong, "team-x", "filed under the wrong slug")
+        before = wrong.read_text()
+        p = self.loome("sync", "--no-push")
+        self.assertIn("the store has none of wrong's records", p.stdout)
+        self.assertEqual(wrong.read_text(), before)
+
+    def test_unsafe_and_case_clashing_slugs_are_reported_not_written(self):
+        self.with_central()
+        self.add("decision", "dot", "--project", ".hidden")
+        self.add("decision", "upper", "--project", "Team")
+        self.add("decision", "lower", "--project", "team")
+        self.add("decision", "fine", "--project", "fine-one")
+        p = self.ok(self.loome("sync", "--no-push"))
+        self.assertIn("not a usable directory name", p.stdout)
+        self.assertIn("differ only in case", p.stdout)
+        names = sorted(d.name for d in (self.central / "projects").iterdir())
+        self.assertNotIn(".hidden", names)
+        self.assertFalse({"Team", "team"} & set(names))
+        self.assertIn("fine-one", names)
+
+    def test_records_only_pull_only_merges_the_central_repo_without_writing(self):
+        self.with_central()
+        other = self.make_central(self.tmp / "central-2")
+        self.export_to(self.tmp / "o.db", other / CENTRAL_RECORDS.format("team-x"), "team-x", "remote only")
+        self.g(other, "add", "-A")
+        self.g(other, "commit", "-qm", "remote")
+        self.g(other, "push", "-q")
+        head = self.g(self.central, "rev-parse", "HEAD").stdout
+        self.ok(self.loome("sync", "--records-only", "--pull-only"))
+        titles = {r["title"] for r in self.store("q", "--project", "team-x", "--brief")["data"]}
+        self.assertIn("remote only", titles)
+        self.assertNotEqual(self.g(self.central, "rev-parse", "HEAD").stdout, head)  # pulled
+        self.assertEqual(self.g(self.central, "rev-list", "--count", "@{u}..HEAD").stdout.strip(), "0")
+        self.assertEqual(self.g(self.central, "status", "--porcelain").stdout, "")
+
+    def test_a_failing_env_pass_does_not_stop_or_clear_the_central_pass(self):
+        self.with_central()
+        self.add("decision", "central survives", "--project", "team-x")
+        git_dir = Path(self.g(self.env_repo, "rev-parse", "--path-format=absolute", "--git-dir").stdout.strip())
+        (git_dir / "MERGE_HEAD").write_text(self.g(self.env_repo, "rev-parse", "HEAD").stdout)
+        p = self.loome("sync", "--records-only", "--no-push")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("rebase or merge in progress", p.stdout)
+        self.assertIn("central survives", (self.central / CENTRAL_RECORDS.format("team-x")).read_text())
+        state = next((self.home / ".loome/local").rglob("records-sync-state.json"))
+        self.assertIn("rebase or merge in progress", json.loads(state.read_text())["last_error"])
+
+    def test_the_bot_leaves_the_central_repo_alone(self):
+        self.with_central()
+        self.add("decision", "owner only", "--project", "team-x")
+        env_file = self.home / ".loome/local/environment.json"
+        data = json.loads(env_file.read_text())
+        data["env"] = "bot"
+        env_file.write_text(json.dumps(data))
+        self.loome("sync", "--records-only", "--no-push")
+        self.loome("sync", "--no-push")
+        self.assertFalse((self.central / CENTRAL_RECORDS.format("team-x")).exists())
+        self.assertNotIn("central", self.loome("doctor", "--user").stdout)
+
+    def test_central_may_not_overlap_the_env_repo_a_clone_or_a_project(self):
+        self.with_central()
+        for bad in (self.env_repo, self.target, self.target / "sub", self.code):
+            (bad / "x").mkdir(exist_ok=True) if bad != self.code and bad.is_dir() else None
+            for args in (("restore", "--env", "local"), ("init", "--to", str(self.target), "--yes")):
+                p = self.loome(*args, "--central", str(bad))
+                self.assertEqual(p.returncode, 2, (bad, args, p.stdout + p.stderr))
+        self.assertEqual(json.loads((self.home / ".loome/local/environment.json").read_text())["central_dir"],
+                         str(self.central.resolve()))
+
+    def test_a_failing_project_listing_is_surfaced(self):
+        self.with_central()
+        old_env = dict(__import__("os").environ)
+        __import__("os").environ.update(self.env)
+        user = common.user_scope()
+        orig = sync._store
+        sync._store = lambda u, *a, **k: (1, {"ok": False, "error": {"message": "boom"}}) if a[:1] == ("projects",) \
+            else orig(u, *a, **k)
+        try:
+            self.add("decision", "x", "--project", "team-x")
+            slugs, errors = sync.central_slugs(user, self.central)
+            self.assertTrue(any("cannot list the store's projects (boom)" in e for e in errors), errors)
+            self.assertTrue(any("cannot list the store's projects" in m for m in sync.unsynced(user)))
+        finally:
+            sync._store = orig
+            __import__("os").environ.clear()
+            __import__("os").environ.update(old_env)
+
 
 if __name__ == "__main__":
     unittest.main()

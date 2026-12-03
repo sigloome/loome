@@ -159,8 +159,9 @@ def _clean_env() -> dict:
 def git(repo: Path, *args: str, own: bool = False,
         extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     env = {**(os.environ if own else _clean_env()), ACTIVE: "1", **(extra_env or {})}
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env,
-                          stdin=subprocess.DEVNULL)
+    # quotePath off: a non-ASCII path (a project slug) must come back as itself, not octal-quoted.
+    return subprocess.run(["git", "-C", str(repo), "-c", "core.quotePath=false", *args],
+                          capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
 
 
 def project_slug(repo: Path) -> str:
@@ -213,12 +214,13 @@ def central_rel(slug: str) -> str:
 
 def _is_central_records(rel: str) -> bool:
     parts = rel.split("/")
-    return len(parts) == 3 and parts[0] == "projects" and bool(parts[1]) and parts[2] == CENTRAL_RECORDS_NAME
+    return (len(parts) == 3 and parts[0] == "projects" and _safe_slug(parts[1])
+            and parts[2] == CENTRAL_RECORDS_NAME)
 
 
-def _is_records_file(rel: str) -> bool:
-    """A records file a records-only sync owns: the user part or a central project part."""
-    return rel == USER_RECORDS or _is_central_records(rel)
+def _is_records_file(rel: str, central: bool = False) -> bool:
+    """A records file a records-only sync owns: the user part, or in the central repo a project part."""
+    return rel == USER_RECORDS or (central and _is_central_records(rel))
 
 
 def _safe_slug(slug: str) -> bool:
@@ -235,6 +237,30 @@ def central_files(repo: Path) -> list[str]:
         found |= {f"projects/{d.name}/{CENTRAL_RECORDS_NAME}" for d in base.iterdir()
                   if d.is_dir() and not d.is_symlink() and (d / CENTRAL_RECORDS_NAME).is_file()}
     return sorted(found)
+
+
+def check_central(user: Scope, central: Path, extra=()) -> Path:
+    """`--central` must be a directory of its own: not the env repo, a restored clone, a project
+    repo (a committed `.loome/config/`) or `extra`, and not inside or around any of them."""
+    central = central.expanduser().resolve()
+    if not central.is_dir():
+        raise LoomeError(f"--central {central}: not a directory")
+    if (central / LOOME_DIRNAME / CONFIG_NAME).is_dir():
+        raise LoomeError(f"--central {central}: has a committed .loome/config/, so it is a project repo; "
+                         "the central repo is a separate checkout")
+    try:
+        clones = json.loads((user.local / "restored-clones.json").read_text(encoding="utf-8"))["clones"]
+    except (OSError, ValueError, KeyError, TypeError):
+        clones = []
+    others = [extensions.environment(user.root).get("person_dir"), *clones, *extra]
+    for other in others:
+        if not other:
+            continue
+        o = Path(other).expanduser().resolve()
+        if o == central or o in central.parents or central in o.parents:
+            raise LoomeError(f"--central {central} equals or overlaps {o} (the env repo, a restored clone "
+                             "or the project repo); the central repo is a separate checkout")
+    return central
 
 
 def upstream(repo: Path) -> str | None:
@@ -324,15 +350,28 @@ def central_slugs(user: Scope, central: Path) -> tuple[list[str], list[str]]:
     """(slugs to sync, errors): every slug the store's project part names, and every
     projects/<slug>/ of the central repo that already holds a records file."""
     slugs: set[str] = set()
+    errors: list[str] = []
     if store_exists(user):
         code, res = _store(user, "projects")
-        if code == 0 and isinstance(res.get("data"), list):
+        if code == 0 and res.get("ok") and isinstance(res.get("data"), list):
             slugs |= {s for s in res["data"] if isinstance(s, str)}
+        else:
+            errors.append(f"{central}: cannot list the store's projects "
+                          f"({(res.get('error') or {}).get('message') or f'exit {code}'}); "
+                          "only the slugs already in the central repo are synced")
     for rel in central_files(central):
         slugs.add(rel.split("/")[1])
-    errors = [f"{central}: project slug {s!r} is not a usable directory name; its records are not "
-              "synced there" for s in sorted(slugs) if not _safe_slug(s)]
-    return sorted(s for s in slugs if _safe_slug(s)), errors
+    errors += [f"{central}: project slug {s!r} is not a usable directory name; its records are not "
+               "synced there" for s in sorted(slugs) if not _safe_slug(s)]
+    safe = sorted(s for s in slugs if _safe_slug(s))
+    # Slugs that differ only in case would share one file on a case-insensitive filesystem.
+    groups: dict[str, list[str]] = {}
+    for s in safe:
+        groups.setdefault(s.casefold(), []).append(s)
+    clash = {s for g in groups.values() if len(g) > 1 for s in g}
+    errors += [f"{central}: project slugs {', '.join(map(repr, g))} differ only in case; none of them is "
+               "exported (rename one project)" for g in groups.values() if len(g) > 1]
+    return [s for s in safe if s not in clash], errors
 
 
 def _central_core(user: Scope, central: Path, export: bool = True) -> tuple[bool, list[str], list[str]]:
@@ -340,13 +379,21 @@ def _central_core(user: Scope, central: Path, export: bool = True) -> tuple[bool
     records file into the store, then (export=True) write the slug's part back."""
     slugs, errors = central_slugs(user, central)
     changed, notes = False, []
+    # Every file is merged before any slug is exported: a record naming several projects must
+    # reach each export complete.
+    merge_failed = False
     for slug in slugs:
-        rel = central_rel(slug)
-        ch, n, e = _records_core(user, central, "project", slug=slug, export=export, rel=rel,
-                                 pattern=CENTRAL_PATTERN)
-        changed |= ch
+        _ch, n, e = _records_core(user, central, "project", slug=slug, export=False,
+                                  rel=central_rel(slug), pattern=CENTRAL_PATTERN)
         notes += [f"{slug}: {x}" for x in n]
         errors += e
+        merge_failed |= bool(e)
+    if export and not merge_failed:
+        for slug in slugs:
+            ch, _n, e = _records_core(user, central, "project", slug=slug, export=True,
+                                      rel=central_rel(slug), pattern=CENTRAL_PATTERN)
+            changed |= ch
+            errors += e
     return changed, notes, errors
 
 
@@ -460,14 +507,16 @@ def unsynced(user: Scope) -> list[str]:
     central = central_repo(user)
     # (repo, part, records file, project slug); with a central repo the project repos hold none.
     targets = [(r, "user", USER_RECORDS, None) for r in [env_repo(user)] if r and env_name != "bot"]
-    if central is not None:
-        targets += [(central, "project", central_rel(s), s) for s in central_slugs(user, central)[0]]
-    else:
+    slug_errors: list[str] = []
+    if central is not None and env_name != "bot":
+        slugs, slug_errors = central_slugs(user, central)
+        targets += [(central, "project", central_rel(s), s) for s in slugs]
+    elif central is None:
         targets += [(r, "project", PROJECT_RECORDS, None) for r in project_repos(user)]
-    if not targets:
+    if not targets and not slug_errors:
         return []
     has_store = store_exists(user)
-    out = []
+    out = list(slug_errors)
     for repo, part, rel, slug in targets:
         path = repo / rel
         have = path.read_text(encoding="utf-8", errors="replace") if (
@@ -664,7 +713,8 @@ def _dirty_tracked(repo: Path) -> set[str]:
     return {line.strip() for line in unstaged + staged if line.strip()}
 
 
-def pull(repo: Path, *, records_only: bool = False, pull_only: bool = False) -> str | None:
+def pull(repo: Path, *, records_only: bool = False, pull_only: bool = False,
+         central: bool = False) -> str | None:
     """Rebase onto the upstream when there is one; None when fine, else why not."""
     # Check _busy before upstream(): a real rebase detaches HEAD so @{u} is empty.
     if _busy(repo):
@@ -678,7 +728,7 @@ def pull(repo: Path, *, records_only: bool = False, pull_only: bool = False) -> 
             return "has uncommitted changes; not pulled"
         # In push-capable records-only mode, commit a dirty records file first; in pull-only mode
         # never create a commit and treat all dirty tracked files as protected WIP.
-        own = sorted(p for p in dirty if _is_records_file(p))
+        own = sorted(p for p in dirty if _is_records_file(p, central))
         if not pull_only and own:
             _ok, err = commit(repo, own, "loome sync: records")
             if err:
@@ -714,7 +764,7 @@ def pull(repo: Path, *, records_only: bool = False, pull_only: bool = False) -> 
             unmerged = [line.strip() for line in
                         git(repo, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
                         if line.strip()]
-            if not unmerged or not all(rel == PROJECT_RECORDS or _is_records_file(rel) for rel in unmerged):
+            if not unmerged or not all(rel == PROJECT_RECORDS or _is_records_file(rel, central) for rel in unmerged):
                 git(repo, "rebase", "--abort")  # not a records-only merge-driver stop
                 break
             if not all(_records_export_ok(repo / rel) for rel in unmerged):
@@ -737,7 +787,7 @@ def pull(repo: Path, *, records_only: bool = False, pull_only: bool = False) -> 
     return None
 
 
-def push(repo: Path, *, records_only: bool = False) -> tuple[bool, str]:
+def push(repo: Path, *, records_only: bool = False, central: bool = False) -> tuple[bool, str]:
     """Push the branch to the upstream the user set (never forced, never another remote or
     branch: push.default and pushRemote do not apply). (pushed, note)."""
     up, ref = upstream(repo), _upstream_ref(repo)
@@ -749,9 +799,11 @@ def push(repo: Path, *, records_only: bool = False) -> tuple[bool, str]:
     remote, merge = ref
     p = git(repo, "push", "-q", remote, f"HEAD:{merge}")
     if p.returncode != 0:
-        why = pull(repo, records_only=True) if records_only else pull(repo)
+        kw = {"central": True} if central else {}
+        why = pull(repo, records_only=True, **kw) if records_only else pull(repo, **kw)
         if why is None and any(_conflict_count(repo / rel)
-                               for rel in (USER_RECORDS, PROJECT_RECORDS, *central_files(repo))):
+                               for rel in (USER_RECORDS, PROJECT_RECORDS,
+                                           *(central_files(repo) if central else ()))):
             return False, f"push to {up} paused: remote record conflict(s) pulled"
         if why is None:
             p = git(repo, "push", "-q", remote, f"HEAD:{merge}")
@@ -858,7 +910,7 @@ def hook_problems(user: Scope) -> list[str]:
         return []
     out = []
     recorded = extensions.environment(user.root).get("central_dir")
-    if recorded and central_repo(user) is None:
+    if recorded and central_repo(user) is None and extensions.environment(user.root).get("env") != "bot":
         out.append(f"the central repo {recorded} is recorded but is not a git checkout; sync skips it "
                    "(check it out there again, or restore with --central <checkout>)")
     for repo in project_repos(user):
@@ -884,7 +936,8 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
     """
     cfg = settings(user.root)
     person = env_repo(user)
-    central = central_repo(user)
+    # A bot run points at the owner's checkout: it leaves the central repo alone, like the user part.
+    central = None if extensions.environment(user.root).get("env") == "bot" else central_repo(user)
     notes: list[str] = []
     problems: list[str] = []
     needs: list[str] = []
@@ -917,7 +970,13 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
         res["exit_code"] = EXIT_PROBLEM if problems else (EXIT_NEEDS_USER if needs else EXIT_OK)
         return res
 
-    def one(repo: Path, label: str, pattern: str, core, files, conflicts) -> None:
+    def ok_state(**fields) -> None:
+        """Record a success in the sync state, unless an earlier repo's pass of this run failed:
+        its last_error and times must stand."""
+        if not problems:
+            write_records_sync_state(user, last_error=None, **fields)
+
+    def one(repo: Path, label: str, pattern: str, core, files, conflicts, kw=None) -> None:
         """One repo's records-only pass: pull, merge and export, commit, push. `core(export)` is
         the repo's merge-and-export, `files()` the records files it commits."""
         has_up = bool(upstream(repo))
@@ -935,7 +994,7 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
 
         pulled_ok = False
         if do_pull and has_up:
-            why = pull(repo, records_only=True, pull_only=pull_only)
+            why = pull(repo, records_only=True, pull_only=pull_only, **(kw or {}))
             if why:
                 problems.append(f"{repo}: {why}")
                 write_records_sync_state(user, last_error=why)
@@ -962,7 +1021,7 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
 
         if pulled_ok:
             res["pulled"] = True
-            write_records_sync_state(user, last_pull_at=time.time(), last_error=None)
+            ok_state(last_pull_at=time.time())
 
         n_conflicts = conflicts()
         if pull_only and store_exists(user):
@@ -990,7 +1049,7 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
                 say(f"{repo}: not pushed (resolve record conflicts first)")
             else:
                 head_before_push = git(repo, "rev-parse", "HEAD").stdout.strip()
-                done, note = push(repo, records_only=True)
+                done, note = push(repo, records_only=True, **(kw or {}))
                 say(f"{'pushed ' if done else ''}{repo}: {note}")
                 if done:
                     res["pushed"] = True
@@ -1003,14 +1062,14 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
                             write_records_sync_state(user, last_error="; ".join(extra_errors))
                             return
                     now_ts = time.time()
-                    write_records_sync_state(user, last_pull_at=now_ts, last_push_at=now_ts, last_error=None)
+                    ok_state(last_pull_at=now_ts, last_push_at=now_ts)
                 elif note.startswith("push to "):
                     if conflicts():
                         res["race_conflict"] = True
                         _ch, c_notes, c_errors = core(True)
                         notes.extend(c_notes)
                         problems.extend(c_errors)
-                        res["conflicts"] = conflicts()
+                        res["conflicts"] += conflicts()
                         _ok, c_err = commit(repo, files(), "loome sync: records")
                         if c_err:
                             problems.append(f"{repo}: commit failed: {c_err}")
@@ -1021,7 +1080,7 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
                         write_records_sync_state(user, last_error=note)
                 elif note.startswith("in step with"):
                     now_ts = time.time()
-                    write_records_sync_state(user, last_pull_at=now_ts, last_push_at=now_ts, last_error=None)
+                    ok_state(last_pull_at=now_ts, last_push_at=now_ts)
 
     with sync_lock(user):
         if out is not None:
@@ -1034,7 +1093,8 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
         if central is not None:
             one(central, CENTRAL_PATTERN, CENTRAL_PATTERN,
                 lambda export: _central_core(user, central, export=export),
-                lambda: central_files(central), lambda: _central_conflicts(central))
+                lambda: central_files(central), lambda: _central_conflicts(central),
+                kw={"central": True})
 
     return finish()
 
@@ -1106,6 +1166,9 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
     env_name = env.get("env")
     person = env_repo(user)
     central = central_repo(user)
+    # A bot run leaves the central repo alone (like the user part), but project repos still hold no
+    # records of their own once one is set.
+    central_sync = None if env_name == "bot" else central
     if repo is not None:
         repo = repo.resolve()
         if not is_project_repo(repo):
@@ -1134,13 +1197,13 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
           + (f", hook {hook}" if hook else "") + ("" if pushing else ", no push"), file=out)
     # Records with a user part go to the env repo, except in a bot run (the owner's repo).
     person_records = person is not None and env_name != "bot"
-    synced = ([person] if person_records else []) + ([central] if central is not None else [])
+    synced = ([person] if person_records else []) + ([central_sync] if central_sync is not None else [])
 
     # 1. pull
     pulled_failed: set[Path] = set()
     if pulling:
         for r in synced + ([] if hook else projects):
-            why = pull(r, records_only=True) if r == central else pull(r)
+            why = pull(r, records_only=True, central=True) if r == central_sync else pull(r)
             if why:
                 say(f"PROBLEM {r}: {why}")
                 problems.append(f"{r}: {why}")
@@ -1155,7 +1218,7 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
             blocked.add(r)
             if hook == "pre-commit":
                 msg = (f"merge or rebase in progress; {PROJECT_RECORDS} goes into the next commit"
-                       if r not in (person, central) else "has a rebase or merge in progress; skipped")
+                       if r not in (person, central_sync) else "has a rebase or merge in progress; skipped")
                 say(f"NOTE    {r}: {msg}")
             else:
                 say(f"PROBLEM {r}: has a rebase or merge in progress; skipped")
@@ -1177,9 +1240,10 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
         say(f"NOTE    {person} has changes not yet applied on this machine ({shown}); "
             f"run `{restore_command(user, person)}`")
 
-    # 3. records (the pre-push hook pushes what the commits hold; it writes no new export)
+    # 3. records (the pre-push hook exports the env repo's user part and the central repo's parts
+    # before pushing them; the project repos' own parts are written by the other runs)
     targets = ([(person, "user")] if person_records else []) + \
-        ([(central, "central")] if central is not None else []) + \
+        ([(central_sync, "central")] if central_sync is not None else []) + \
         ([] if hook == "pre-push" else [(p, "project") for p in projects])
     # A legacy project file is merged first, so the central export below carries it.
     for r in ([] if hook == "pre-push" else legacy):
@@ -1217,12 +1281,12 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
             problems.append(f"{person}: commit failed: {err}")
         elif ok:
             say(f"committed in {person}")
-    if central is not None and central not in blocked:
-        ok, err = commit(central, central_files(central), "loome sync: records")
+    if central_sync is not None and central_sync not in blocked:
+        ok, err = commit(central_sync, central_files(central_sync), "loome sync: records")
         if err:
-            problems.append(f"{central}: commit failed: {err}")
+            problems.append(f"{central_sync}: commit failed: {err}")
         elif ok:
-            say(f"committed {CENTRAL_PATTERN} in {central}")
+            say(f"committed {CENTRAL_PATTERN} in {central_sync}")
     for p in projects:
         if p in blocked:
             continue
@@ -1254,13 +1318,13 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
             if r in conflicted_repos:
                 say(f"{r}: not pushed (resolve record conflicts first)")
                 continue
-            done, note = push(r)
+            done, note = push(r, central=True) if r == central_sync else push(r)
             say(f"{'pushed ' if done else ''}{r}: {note}")
             if done and r == person:
                 now_ts = time.time()
                 write_records_sync_state(user, last_pull_at=now_ts, last_push_at=now_ts, last_error=None)
             if not done and note.startswith("push to "):
-                is_central = r == central
+                is_central = r == central_sync
                 part = "user" if r == person else "project"
                 rel = USER_RECORDS if part == "user" else PROJECT_RECORDS
                 if (_central_conflicts(r) if is_central else _conflict_count(r / rel)):

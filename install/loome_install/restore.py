@@ -531,9 +531,7 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         elif landed.resolve() in person.parents:
             raise LoomeError(f"--person {person} is inside {landed}, which restore replaces")
     if central is not None:
-        central = central.expanduser().resolve()
-        if not central.is_dir():
-            raise LoomeError(f"--central {central}: not a directory")
+        central = sync.check_central(user, central, [p for p in [person, *clones] if p is not None])
     layer = person if person is not None else (landed if landed.is_dir() else None)
     if layer is not None:
         # The checks install would make on the landed skills, made before anything is copied.

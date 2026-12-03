@@ -1042,16 +1042,14 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
                                        None if person is None else str(person), clone, recorded0, out,
                                        ask_user=ask_repos, ask_person=(env_name == "local"))
     person_url = None
-    if central is not None:
-        central = Path(central).expanduser().resolve()
-        if not central.is_dir():
-            raise LoomeError(f"--central {central}: not a directory")
     if person is not None and is_url(person):
         person_url, person = person, url_dir(person)
     person = Path(person) if person is not None else None
     if not (source / "core" / "environments" / f"{env_name}.json").is_file():
         raise LoomeError(f"--env {env_name}: unknown environment")
     target, src, person = validate(target, src, clone, person)
+    if central is not None:
+        central = sync_mod.check_central(user_scope(), Path(central), [p for p in (target, person) if p])
 
     if reconcile_trigger is not None and reconcile_trigger not in RECONCILE_TRIGGERS:
         raise LoomeError(f"--reconcile-trigger {reconcile_trigger!r}: must be one of "
