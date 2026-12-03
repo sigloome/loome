@@ -124,7 +124,8 @@ class InitTests(InitTestCase):
         cfg = json.loads((self.target / ".loome/config/project.json").read_text())
         self.assertEqual(cfg["delivery"]["project"], "team-x")
         self.assertEqual(cfg["delivery"]["policies"], {"worktree": "same-requirement-id"})
-        self.assertEqual(cfg["paths"], {"intake_rules": "project/delivery/intake-rules.json",
+        self.assertEqual(cfg["paths"], {"project_rules": ".loome/config/rules.md",
+                                        "intake_rules": "project/delivery/intake-rules.json",
                                         "requirements_provider_rules": "project/delivery/tapd.md",
                                         "repositories": "project/repositories.md"})
         self.assertEqual(sh(self.target, "git", "status", "--porcelain", env=self.env).stdout, "")

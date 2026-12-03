@@ -42,7 +42,7 @@ flowchart TD
 
 | Point | What runs | Who checks | Phase it belongs to ([stages.md](stages.md)) |
 | --- | --- | --- | --- |
-| Plan | each acceptance criterion gets a planned test ID in the coverage table; criteria that can't be automated are marked `manual` with how they will be verified | the agent; the plan confirmation | `planned` |
+| Plan | each acceptance criterion gets a planned test ID in the coverage table; criteria that can't be automated are checked by an agent (browser, device, screenshot; evidence recorded), and marked `manual` only when an agent cannot, with the reason and how they will be verified | the agent; the plan confirmation | `planned` |
 | Development | the item's tests (`--item`), and the bug's red run first | the agent, every change | `implementing` |
 | Before commit and review | the change's tests (`--diff <base>`) | the agent; the reviewer checks the runs | `verified` |
 | Before merge into a main branch | the full suite when the repo's policy says so | the agent; the merge report names the run | `mr_ready` → `merged` |

@@ -6,7 +6,7 @@ Implements `docs/design/automatic-feedback-chain.md` §8. The merge check runs l
 
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
-| MC-1 | Every `active` check selected for the diff whose effective mode is `enforce` has a passing result in this change: `guard` passed at HEAD; `rubric` has an independent review verdict at HEAD; `test` passes at HEAD and (under `merge_check: enforce` only) has a passing clean `testrun` record at HEAD (red-then-green for a bug) | M | Must-fix |
+| MC-1 | Every `active` check selected for the diff whose effective mode is `enforce` has a passing result in this change: `guard` passed at HEAD; `rubric` has an independent review verdict at HEAD (a `verify: manual` rubric needs a person's verdict, `by` not `agent:…`); `test` passes at HEAD and (under `merge_check: enforce` only) has a passing clean `testrun` record at HEAD (red-then-green for a bug) | M | Must-fix |
 | MC-2 | No `must-fix` finding from an enforced check is open, unless a `decided` decision recorded for this change waives it with a non-empty reason | M | Must-fix |
 | MC-3 | `unmapped` changed source paths are listed and handled per SEL-7 | M | Must-fix |
 | MC-4 | `suspect` checks and checks on probation (per-check mode lowered below `checks` stage) are listed and never block | M | Must-fix |

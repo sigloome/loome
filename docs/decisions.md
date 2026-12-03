@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-12-03 [process|loome] [project review rules default, agent-first verification, weekly review guide](decisions/rules-skills-and-hooks.md#2026-12-03-project-review-rules-default-agent-first-verification-weekly-review-guide)
 - 2026-12-03 [process|loome] [user feedback becomes a test first](decisions/rules-skills-and-hooks.md#2026-12-03-user-feedback-becomes-a-test-first)
 - 2026-12-03 [product|loome] [feedback signals and implementation follow the configured agents](decisions/feedback-chain.md#2026-12-03-feedback-signals-and-implementation-follow-the-configured-agents)
 - 2026-12-03 [product|loome] [feedback reconcile also runs after a task finishes, and notifies the owner](decisions/feedback-chain.md#2026-12-03-feedback-reconcile-also-runs-after-a-task-finishes-and-notifies-the-owner)

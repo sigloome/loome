@@ -313,6 +313,49 @@ class CountsAndVerifyTests(ChecksTestCase):
         counts = self.data_cli("get", ck["id"])["data"]["counts"]
         self.assertEqual((counts["hit"], counts["acted"], counts["ignored"]), (3, 1, 1))
 
+    def test_manual_rubric_check_needs_reason_and_person_verdict(self):
+        self.write("src/ui.py", "x = 1\n")
+        self.commit("initial")
+        self.git("branch", "base")
+        dec = self.add_decision("Device look", scopes=["app:src/ui.py"], created_at="2026-12-01T00:00:00Z")
+        common = ("--kind", "rubric", "--statement", "passes when it looks right",
+                  "--derived-from", dec["alias"], "--oracle-evidence", "ex")
+        # manual needs a reason; the flags are for rubric checks only.
+        self.fails("checks", "add", *common, "--title", "No reason", "--verify", "manual", code=2, error="usage")
+        self.fails("checks", "add", "--kind", "guard", "--title", "Bad", "--statement", "passes when x",
+                   "--derived-from", dec["alias"], "--verify", "agent", code=2, error="usage")
+        dflt = self.ccli("add", *common, "--title", "Default verify")
+        self.assertEqual(dflt["verify"], "agent")
+        ck = self.ccli("add", *common, "--title", "Owner's phone", "--verify", "manual",
+                       "--manual-reason", "needs the owner's physical device")
+        self.assertEqual((ck["verify"], ck["manual_reason"]), ("manual", "needs the owner's physical device"))
+        for c in (dflt, ck):
+            self.ccli("transition", c["alias"], "--status", "active", "--approved-by", "rev-1")
+        self.write("src/ui.py", "x = 2\n")
+        self.commit("change ui")
+        sel = self.ccli("select", "--repo", "app", "--diff", "base")
+        self.assertEqual({c["alias"]: c["verify"] for c in sel["checks"]},
+                         {dflt["alias"]: "agent", ck["alias"]: "manual"})
+        self.set_pipeline({"preset": "full@1"})
+        # An agent verdict is enough for the agent check, never for the manual one.
+        self.fails("checks", "record", "--check", ck["alias"], "--outcome", "passed",
+                   "--by", "agent:reviewer-1", code=2, error="usage")
+        self.fails("checks", "record", "--check", ck["alias"], "--outcome", "passed", code=2, error="usage")
+        self.ccli("record", "--check", dflt["alias"], "--outcome", "passed", "--by", "agent:reviewer-1")
+        results = {dflt["alias"]: {"outcome": "passed", "by": "agent:reviewer-1"},
+                   ck["alias"]: {"outcome": "passed", "by": "agent:reviewer-1"}}
+        err = self.fails("checks", "verify", "--repo", "app", "--diff", "base",
+                         "--results", json.dumps(results), code=1, error="merge_check")
+        bad = [v for v in err["result"]["violations"] if v["rule"] == "MC-1"]
+        self.assertEqual([v["check"] for v in bad], [ck["alias"]])
+        self.assertIn("person verdict", bad[0]["message"])
+        results[ck["alias"]]["by"] = "owner"
+        self.ccli("record", "--check", ck["alias"], "--outcome", "passed", "--by", "owner")
+        err = self.fails("checks", "verify", "--repo", "app", "--diff", "base",
+                         "--results", json.dumps(results), code=1, error="merge_check")
+        self.assertEqual([v["rule"] for v in err["result"]["violations"]], ["MC-3"])  # unmapped path only
+        self.assertEqual(err["result"]["results"][ck["alias"]]["status"], "passed")
+
     def test_verify_mc1_to_mc6_modes_q2_probation_waiver_and_since(self):
         # Set up git repo with base commit and feature branch change.
         self.write("src/pay.py", "def pay(): return 1\n")

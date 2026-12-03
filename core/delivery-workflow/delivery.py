@@ -609,6 +609,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--impl", help="where the check lives (string, JSON, or @file)")
     s.add_argument("--oracle-evidence", dest="oracle_evidence",
                    help="red run TR-…, killed mutant, or guard examples (string, JSON, or @file)")
+    s.add_argument("--verify", choices=checks_mod.VERIFY_MODES,
+                   help="rubric checks: agent (default; an independent agent verifies and records evidence) "
+                        "or manual (a person's verdict; needs --manual-reason)")
+    s.add_argument("--manual-reason", dest="manual_reason",
+                   help="with --verify manual: why an agent cannot verify it")
     s.add_argument("--guard-target", choices=(*checks_mod.SENSITIVE_GUARD_TARGETS, "lint", "other"),
                    help="for guards: target area (permissions, hooks, always-on-rules, lint, other)")
 
@@ -1287,6 +1292,7 @@ def run(a):
                 impl=checks_mod._parse_json_or_text(a.impl),
                 oracle_evidence=checks_mod._parse_json_or_text(a.oracle_evidence),
                 guard_target=a.guard_target,
+                verify=a.verify, manual_reason=a.manual_reason,
             ), warnings
         if a.ccmd == "transition":
             return checks_mod.transition(

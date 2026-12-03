@@ -20,6 +20,7 @@ import testing
 
 KINDS = ("test", "guard", "rubric")
 LEVELS = ("must-fix", "suggestion")
+VERIFY_MODES = ("agent", "manual")  # rubric checks: who verifies (agent by default)
 WHEN_CODES = ("P", "D", "R", "M", "V", "C", "S")
 STATUSES = ("draft", "active", "suspect", "retired")
 ALLOWED_TRANSITIONS = {
@@ -254,7 +255,7 @@ def _short(rec: dict) -> dict:
         "derived_from": d.get("derived_from", []),
         "scopes": d.get("scopes", []),
     }
-    for k in ("when", "impl", "oracle_evidence", "counts", "needs_person_approval",
+    for k in ("verify", "manual_reason", "when", "impl", "oracle_evidence", "counts", "needs_person_approval",
               "person_approval_reasons", "approved_by", "retired_reason", "suspect_reasons"):
         if d.get(k) not in (None, [], ""):
             out[k] = d[k]
@@ -357,6 +358,8 @@ def add(
     oracle_evidence=None,
     guard_target: str | None = None,
     project: str | None = None,
+    verify: str | None = None,
+    manual_reason: str | None = None,
 ) -> dict:
     """Create a `draft` check record, capture upstream `source_rev`/`source_links`, and link `derived_from`."""
     if kind not in KINDS:
@@ -369,6 +372,14 @@ def add(
         raise ChecksError("statement must be non-empty", "usage")
     if not derived_from:
         raise ChecksError("derived_from needs at least one upstream reference", "usage")
+    if verify is not None and verify not in VERIFY_MODES:
+        raise ChecksError(f"verify must be one of {', '.join(VERIFY_MODES)}", "usage")
+    if (verify or manual_reason) and kind != "rubric":
+        raise ChecksError("--verify and --manual-reason apply to rubric checks only", "usage")
+    if verify == "manual" and not (manual_reason and manual_reason.strip()):
+        raise ChecksError("--verify manual needs --manual-reason: why an agent cannot verify it", "usage")
+    if manual_reason and verify != "manual":
+        raise ChecksError("--manual-reason applies only with --verify manual", "usage")
     if guard_target and guard_target not in (*SENSITIVE_GUARD_TARGETS, "lint", "other"):
         raise ChecksError(f"unknown guard_target {guard_target!r}", "usage")
 
@@ -466,6 +477,10 @@ def add(
         data["oracle_evidence"] = oracle_evidence
     if guard_target:
         data["guard_target"] = guard_target
+    if kind == "rubric":
+        data["verify"] = verify or "agent"
+        if verify == "manual":
+            data["manual_reason"] = manual_reason.strip()
 
     rec = db.add("check", data)["record"]
     for u in upstream_recs:
@@ -1061,6 +1076,11 @@ def record(
         rec = db.get(check_ref)
         if rec["kind"] != "check":
             raise ChecksError(f"{check_ref} is a {rec['kind']}, not a check", "usage")
+        if (outcome == "passed" and rec["data"].get("verify") == "manual"
+                and not _is_person_verdict({"by": by})):
+            raise ChecksError(
+                f"{check_ref} is a manual check: a passing verdict needs --by <person> "
+                "(not agent:<id>)", "usage")
         tr_rec = None
         if testrun:
             tr_rec = db.get(testrun)
@@ -1289,6 +1309,12 @@ def _finding_dedup_key(f: dict) -> tuple:
     )
 
 
+def _is_person_verdict(res: dict | None) -> bool:
+    """A manual check needs a verdict recorded by a person: `by` is set and is not `agent:<id>`."""
+    by = ((res or {}).get("by") or "").strip()
+    return bool(by) and not by.lower().startswith("agent:")
+
+
 def _res_matches_head(res: dict | None, head_sha: str | None) -> bool:
     """True when `res` has no commit or its commit matches `head_sha`."""
     if not isinstance(res, dict):
@@ -1487,11 +1513,18 @@ def verify(
                 "blocking": (not ok) and eff_mc_mode == "enforce",
             }
         elif ck_kind == "rubric":
-            has_verdict = (
-                bool(res_fresh and res and res.get("outcome") == "passed")
-                or waived_ok
-                or (bool(ck_findings) and not open_mf)
-            )
+            if ck_rec["data"].get("verify") == "manual":
+                # Manual: only a person's recorded passing verdict counts (not findings, not agent:).
+                has_verdict = (
+                    bool(res_fresh and res and res.get("outcome") == "passed" and _is_person_verdict(res))
+                    or waived_ok
+                )
+            else:
+                has_verdict = (
+                    bool(res_fresh and res and res.get("outcome") == "passed")
+                    or waived_ok
+                    or (bool(ck_findings) and not open_mf)
+                )
             if not has_verdict:
                 stale = bool(res and not res_fresh)
                 violations.append({
@@ -1499,7 +1532,10 @@ def verify(
                     "check": alias,
                     "message": (
                         f"rubric check {alias} verdict is for an older commit, not HEAD"
-                        if stale else f"rubric check {alias} has no independent review verdict"
+                        if stale else (
+                            f"manual check {alias} has no person verdict (record --by <person>, not agent:)"
+                            if ck_rec["data"].get("verify") == "manual"
+                            else f"rubric check {alias} has no independent review verdict")
                     ),
                 })
             passed = has_verdict and not open_mf
