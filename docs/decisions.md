@@ -9,6 +9,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 ## Index
 
 - 2026-12-03 [process|loome] [user feedback becomes a test first](decisions/rules-skills-and-hooks.md#2026-12-03-user-feedback-becomes-a-test-first)
+- 2026-12-03 [product|loome] [feedback signals and implementation follow the configured agents](decisions/feedback-chain.md#2026-12-03-feedback-signals-and-implementation-follow-the-configured-agents)
 - 2026-12-03 [product|loome] [feedback reconcile also runs after a task finishes, and notifies the owner](decisions/feedback-chain.md#2026-12-03-feedback-reconcile-also-runs-after-a-task-finishes-and-notifies-the-owner)
 - 2026-12-02 [product|loome] [intake processor: periodic HITL push to the owner](decisions/intake.md#2026-12-02-intake-processor-periodic-hitl-push-to-the-owner)
 - 2026-12-02 [technical|loome] [intake processor: digest and preprocess owner-related intake before triage](decisions/intake.md#2026-12-02-intake-processor-digest-and-preprocess-owner-related-intake-before-triage)

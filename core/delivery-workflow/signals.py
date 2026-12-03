@@ -663,11 +663,13 @@ def sessions_consent_allowed(install_root: Path | None = None,
 
 
 def collect_transcript_events(loome_root: Path | None = None, env: dict | None = None, *,
-                              since_days: int = 14, user_root: Path | None = None) -> list[dict]:
+                              since_days: int = 14, user_root: Path | None = None,
+                              hosts: list[str] | None = None) -> list[dict]:
     """Discover host adapters' transcript readers and collect normalized signal events.
 
     Enforces PV-1 (sessions: true consent) and PV-6 (refuses bot/cloud environments).
     Core names no host tool: discovers adapters/*/transcripts/transcripts.py dynamically.
+    `hosts` (adapter names) limits discovery; None reads every adapter.
     """
     root = loome_root or LOOME_ROOT
     env_map = env if env is not None else os.environ
@@ -684,6 +686,8 @@ def collect_transcript_events(loome_root: Path | None = None, env: dict | None =
     collected: list[dict] = []
     for mod_path in sorted(adapters_dir.glob("*/transcripts/transcripts.py")):
         host_name = mod_path.parents[1].name
+        if hosts is not None and host_name not in hosts:
+            continue
         spec = importlib.util.spec_from_file_location(f"loome_tx_{host_name.replace('-', '_')}", mod_path)
         if spec is None or spec.loader is None:
             continue

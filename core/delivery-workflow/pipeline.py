@@ -65,7 +65,7 @@ DEFAULT_HYGIENE = {"stale_telemetry_days": 30, "stale_work_days": 60, "needs_inf
 DEFAULT_TRIGGER = {"min_interval_minutes": 30}
 DEFAULT_DESTINATION = "origin"
 
-PROJECT_KEYS = {"preset", "stages", "checks", "thresholds", "thresholds_by_kind", "hygiene", "trigger", "person_approval"}
+PROJECT_KEYS = {"preset", "stages", "checks", "thresholds", "thresholds_by_kind", "hygiene", "trigger", "signals", "person_approval"}
 SIGNAL_KINDS = (
     "tool_error", "permission", "nudge", "correction", "bot_failure",
     "test_failure", "flake", "review_finding", "decision_conflict",
@@ -488,6 +488,23 @@ def resolve(
                         trigger[k] = v
                         trigger_sources[k] = "project"
 
+    # Which hosts' session transcripts feed the signals stage (default: follow the scheduling pools).
+    signals_hosts: list[str] | None = None
+    proj_signals = proj.get("signals")
+    if proj_signals is not None:
+        if not isinstance(proj_signals, dict):
+            errors.append("delivery.pipeline.signals must be an object")
+        else:
+            extra = sorted(set(proj_signals) - {"hosts"})
+            if extra:
+                errors.append(f"delivery.pipeline.signals: unknown key(s) {', '.join(extra)}")
+            hv = proj_signals.get("hosts")
+            if hv is not None:
+                if isinstance(hv, list) and all(isinstance(h, str) and h for h in hv):
+                    signals_hosts = list(hv)
+                else:
+                    errors.append("delivery.pipeline.signals.hosts must be a list of host names")
+
     # person_approval (§4.3, Q3).
     person_approval = bool(preset_data.get("person_approval", True))
     pa_source = f"preset:{preset_id}" if "person_approval" in preset_data else "default"
@@ -568,11 +585,25 @@ def resolve(
             "source": sessions_src,
             "effective": sessions_effective,
         },
+        "signals_hosts": {"value": signals_hosts, "source": "project" if signals_hosts is not None else "default"},
         "env": env_name,
         "summary": f"pipeline ({preset_id}): " + ", ".join(summary_parts),
         "errors": errors,
         "warnings": warnings,
     }
+
+
+def effective_signal_hosts(user_root: Path | None = None) -> dict:
+    """Hosts of the enabled scheduling pools (the configured agents); `effective` None = no pools, all adapters."""
+    import scheduling  # lazy: only status needs the pool config
+
+    pools = scheduling.load_config(user_root=user_root).get("pools")
+    if not isinstance(pools, dict) or not pools:
+        return {"effective": None, "source": "all adapters (no pools configured)"}
+    hosts = sorted({p["host"] for p in pools.values()
+                    if isinstance(p, dict) and p.get("enabled", True) is True
+                    and isinstance(p.get("host"), str) and p["host"]})
+    return {"effective": hosts, "source": "enabled scheduling pools"}
 
 
 def status(conf, user_root: Path | None = None, presets_dir: Path | None = None) -> dict:
@@ -582,6 +613,11 @@ def status(conf, user_root: Path | None = None, presets_dir: Path | None = None)
     res = resolve(proj_pipe, person_pipe, env_name=env_name, presets_dir=presets_dir)
     if load_errors:
         res["errors"] = load_errors + res["errors"]
+    sh = res["signals_hosts"]
+    if sh["value"] is None:
+        sh.update(effective_signal_hosts(user_root))
+    else:
+        sh["effective"] = list(sh["value"])
     res["config"] = str(conf.path) if conf.path else None
     res["person_config"] = person_src
     return res

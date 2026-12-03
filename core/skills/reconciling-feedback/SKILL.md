@@ -11,6 +11,8 @@ Runs the agent half of the automatic feedback chain on top of the deterministic 
 
 `<loome>` is the install in use (`.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`). Run each CLI call as one plain command: `python3 -B <loome>/core/delivery-workflow/delivery.py …`.
 
+Session signals come from the hosts of the enabled scheduling pools (`pipeline status` shows `signals_hosts`; override `delivery.pipeline.signals.hosts`). For a one-off backfill after setup or adding an agent, run `feedback reconcile --since-days N`.
+
 ## Silence and stage discipline (PS-1 .. PS-5)
 
 - **PS-1 (Must-fix):** Any stage in `off` appears nowhere in your output — no "you could enable…", no question, no data written.
@@ -32,7 +34,8 @@ Runs the agent half of the automatic feedback chain on top of the deterministic 
    - `review_unverified_merges`: report merged iterations missing a passing `checks verify` verdict and follow up on their telemetry intake item.
    - `add_decision_scopes`: propose `<repo>:<glob>` scopes for in-force decisions that lack them.
    - `draft_harness_issues`: run `delivery.py feedback draft <fp>` (passing `--extension <name>` for user extension issues and `--field KEY=VALUE` for any skill-declared context fields) to write a redacted Markdown draft (never raw transcript text), show the exact draft to the person and ask; only after their explicit yes run `delivery.py feedback send <fp> --confirm`.
-4. End with one grouped report containing only decisions, approvals, and drafts to confirm, each with a recommendation.
+4. You are the coordinator. Implementation derived from feedback (reproducing tests for FB-1, test checks from findings) is dispatched, not written in this host: `delivery.py run start --task-type <implement type from scheduling task_types> --cwd <worktree> --prompt-file <file>` (the pool is chosen by quota across the enabled agents); its independent review is a second `run start` with `--impl-host <implementer host>`.
+5. End with one grouped report containing only decisions, approvals, and drafts to confirm, each with a recommendation.
 
 ## Rubrics
 
@@ -57,6 +60,7 @@ Runs the agent half of the automatic feedback chain on top of the deterministic 
 | RC-3 | Each `suspect` check was re-confirmed, rewritten as a new check, or retired with a reason | C | Suggestion |
 | RC-4 | The report to the person contains only decisions and drafts to confirm, grouped, each with a recommendation; nothing about stages that are off | C | Must-fix |
 | RC-5 | Nothing was sent outside and no config was changed without the person's confirmation in this run | C | Must-fix |
+| RC-6 | Implementation derived from feedback ran through `run start` with the implement task type, and its review ran on a different host (`--impl-host`), not only in the host running this skill | C, when a check or test is written | Suggestion |
 
 ### RN — notifying the owner
 

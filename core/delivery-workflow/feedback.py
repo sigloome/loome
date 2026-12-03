@@ -520,6 +520,7 @@ def reconcile(
     env: dict | None = None,
     retention_days: int = signals_mod.RETENTION_DAYS,
     now_dt: dt.datetime | None = None,
+    since_days: int | None = None,
 ) -> dict:
     """Run the deterministic half of feedback reconciliation and persist last-reconcile.json."""
     if isinstance(retention_days, bool) or not isinstance(retention_days, int) or retention_days <= 0:
@@ -542,8 +543,9 @@ def reconcile(
                 new_events.extend(signals_mod.collect_transcript_events(
                     loome_root=loome_root or LOOME_ROOT,
                     env=env,
-                    since_days=pipe["thresholds"]["window_days"],
+                    since_days=since_days or pipe["thresholds"]["window_days"],
                     user_root=user_root,
+                    hosts=pipe["signals_hosts"]["effective"],
                 ))
             # Shared sources follow the project's signals mode.
             new_events.extend(_collect_testrun_events(db))

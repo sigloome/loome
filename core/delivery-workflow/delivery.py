@@ -660,6 +660,8 @@ def build_parser() -> argparse.ArgumentParser:
     fsub = fp.add_subparsers(dest="fcmd", required=True)
     s = fsub.add_parser("reconcile", help="collect signals, group, update telemetry intake, sync checks, list next_actions")
     s.add_argument("--retention-days", type=int, default=signals_mod.RETENTION_DAYS)
+    s.add_argument("--since-days", type=int,
+                   help="one-off backfill: read session transcripts this many days back (default: window_days)")
     s.add_argument("--notify", action="store_true",
                    help="after reconciling, tell the owner (one HITL notice) about actionable items not notified before")
     s = fsub.add_parser("notify", help="open one owner notice with a given body (a digest) through the HITL outlets")
@@ -1333,7 +1335,8 @@ def run(a):
         if sr is None:
             raise feedback_mod.FeedbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
         if a.fcmd == "reconcile":
-            out = feedback_mod.reconcile(conf, db, sr, retention_days=a.retention_days)
+            out = feedback_mod.reconcile(conf, db, sr, retention_days=a.retention_days,
+                                         since_days=a.since_days)
             warnings.extend(out.pop("warnings", []) or [])
             if a.notify:
                 out["notify"] = feedback_notify_new(conf, sr, out, warnings=warnings)

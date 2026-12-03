@@ -2,6 +2,21 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first. Split out of [delivery-workflow.md](delivery-workflow.md) on 2026-12-03 to keep both files within their size budget.
 
+## 2026-12-03 (feedback signals and implementation follow the configured agents)
+
+Labels: type=product, scope=loome
+
+Extends "2026-12-03 (feedback reconcile also runs after a task finishes, and notifies the owner)".
+
+- **Signals:** session transcripts are read only from the hosts of the enabled scheduling pools (the user's configured agents, for example Claude and Antigravity), so a newly configured agent joins the feedback chain with no extra step; override with `delivery.pipeline.signals.hosts`. With no pools configured, every discovered adapter is read. `pipeline status` shows the effective hosts.
+- **Backfill:** `feedback reconcile --since-days N` scans further back once (default stays `window_days`); grouping thresholds are unchanged.
+- **Execution:** implementation derived from feedback is dispatched through `run start` (pool chosen by quota across the enabled agents) and its review runs on a different host; `reconciling-feedback` stays the coordinator and nothing leaves without confirmation.
+
+### 用户原话
+
+> 完成后安装应用，然后把最近几周的会话都扫描一下，然后按照约定好的方案执行
+> 注意：要包括配置的所有的 agents，具体来说我这边要涉及 claude 和 agy，这个也应该自动写进流程并且和多 agents 的配置联动
+
 ## 2026-12-03 (feedback reconcile also runs after a task finishes, and notifies the owner)
 
 Labels: type=product, scope=loome
