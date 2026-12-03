@@ -101,7 +101,7 @@ def landed_changes(user: Scope, person: Path) -> list[str]:
     return sorted(r for r in now if now[r] != before.get(r))
 
 
-def _record(user: Scope, env: str, prof: dict, person: Path | None) -> None:
+def _record(user: Scope, env: str, prof: dict, person: Path | None, central: Path | None = None) -> None:
     local = user.root / LOCAL_NAME
     local.mkdir(parents=True, exist_ok=True)
     landed = user.root / USER_NAME
@@ -138,6 +138,8 @@ def _record(user: Scope, env: str, prof: dict, person: Path | None) -> None:
         owner.unlink()
     if person is not None or prev.get("person_dir"):
         data["person_dir"] = str(person) if person is not None else prev["person_dir"]
+    if central is not None or prev.get("central_dir"):
+        data["central_dir"] = str(central) if central is not None else prev["central_dir"]
     (local / extensions.ENVIRONMENT_FILE).write_bytes(dump_json(data))
 
 
@@ -516,7 +518,7 @@ def _user_connectors(user: Scope) -> tuple[Path, dict | None]:
 
 
 def run(source: Path, env: str, person: Path | None, clones: list[Path],
-        stubs: Path | None, out, skip_conflicts: bool = False) -> int:
+        stubs: Path | None, out, skip_conflicts: bool = False, central: Path | None = None) -> int:
     user = user_scope()
     landed = user.root / USER_NAME
 
@@ -528,6 +530,10 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
             person = None  # already in place
         elif landed.resolve() in person.parents:
             raise LoomeError(f"--person {person} is inside {landed}, which restore replaces")
+    if central is not None:
+        central = central.expanduser().resolve()
+        if not central.is_dir():
+            raise LoomeError(f"--central {central}: not a directory")
     layer = person if person is not None else (landed if landed.is_dir() else None)
     if layer is not None:
         # The checks install would make on the landed skills, made before anything is copied.
@@ -594,7 +600,9 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         print(f"person layer: {person} -> {landed}", file=out)
     elif layer is None:
         print("person layer: none", file=out)
-    _record(user, env, prof, person)
+    _record(user, env, prof, person, central)
+    if central is not None:
+        print(f"central repo: {central}", file=out)
 
     # 3. User level.
     rendered = {}

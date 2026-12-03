@@ -724,5 +724,177 @@ class OtherEnvironmentTests(SyncTestCase):
                 self.ok(self.loome("doctor", "--user", env=env))
 
 
+CENTRAL_RECORDS = "projects/{}/records.loome.jsonl"
+
+
+class CentralRepoTests(SyncTestCase):
+    """One central repo holds each project's shared records (projects/<slug>/records.loome.jsonl);
+    project repos no longer carry them."""
+
+    def setUp(self):
+        super().setUp()
+        self.central_remote = self.bare("central.git")
+        self.central = self.code / "loome-central"
+
+    def make_central(self, path: Path | None = None, env=None) -> Path:
+        path = path or self.central
+        self.g(path.parent, "clone", "-q", str(self.central_remote), str(path), env=env)
+        return path
+
+    def with_central(self):
+        """Machine A as in first_machine, plus a central repo (empty remote, first commit pushed)."""
+        self.first_machine()
+        self.make_central()
+        (self.central / "README.md").write_text("central\n")
+        self.g(self.central, "add", "README.md")
+        self.g(self.central, "commit", "-qm", "init")
+        self.g(self.central, "push", "-q", "-u", "origin", "HEAD:main")
+        self.g(self.central, "branch", "-M", "main")
+        self.g(self.central, "branch", "-u", "origin/main")
+        self.ok(self.loome("restore", "--env", "local", "--central", str(self.central)))
+
+    def add(self, kind: str, title: str, *extra, env=None):
+        env = env or self.env
+        script = Path(env["HOME"]) / ".loome/core/store/loome_data.py"
+        sh(self.target, sys.executable, "-B", str(script), "add", kind, "--title", title, *extra, env=env)
+
+    def export_to(self, db: Path, out: Path, slug: str, title: str):
+        script = self.home / ".loome/core/store/loome_data.py"
+        sh(self.tmp, sys.executable, "-B", str(script), "--db", str(db), "init", env=self.env)
+        sh(self.tmp, sys.executable, "-B", str(script), "--db", str(db), "add", "decision", "--title", title,
+           "--project", slug, env=self.env)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        sh(self.tmp, sys.executable, "-B", str(script), "--db", str(db), "export", "--project", slug,
+           "--stable", "--out", str(out), env=self.env)
+
+    def test_restore_records_central_dir_and_keeps_it(self):
+        self.with_central()
+        env_file = self.home / ".loome/local/environment.json"
+        self.assertEqual(json.loads(env_file.read_text())["central_dir"], str(self.central.resolve()))
+        self.ok(self.loome("restore", "--env", "local"))  # no flag: carried forward
+        self.assertEqual(json.loads(env_file.read_text())["central_dir"], str(self.central.resolve()))
+        bad = self.loome("restore", "--env", "local", "--central", str(self.tmp / "missing"))
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+
+    def test_init_records_central_dir(self):
+        self.first_machine()
+        home_b, env_b = self.home_env("home-b-central")
+        central_b = self.tmp / "central-b"
+        self.g(self.tmp, "clone", "-q", str(self.central_remote), str(central_b), env=env_b)
+        p = self.loome("init", "--to", str(home_b / "code/project-repo"), "--clone", str(self.project_remote),
+                       "--person", f"file://{self.env_remote}", "--central", str(central_b), "--yes", env=env_b)
+        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+        self.assertEqual(json.loads((home_b / ".loome/local/environment.json").read_text())["central_dir"],
+                         str(central_b.resolve()))
+        missing = self.loome("init", "--to", str(home_b / "code/other"), "--clone", str(self.project_remote),
+                             "--central", str(self.tmp / "nope"), "--yes", env=env_b)
+        self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
+
+    def test_sync_exports_each_slug_to_the_central_repo_and_pushes(self):
+        self.with_central()
+        self.add("decision", "central one", "--project", "team-x")
+        self.add("decision", "other one", "--project", "other-y")
+        self.add("intake", "private request")
+        self.ok(self.loome("sync"))
+        for slug, own, foreign in (("team-x", "central one", "other one"), ("other-y", "other one", "central one")):
+            text = (self.central / CENTRAL_RECORDS.format(slug)).read_text()
+            self.assertIn(own, text)
+            self.assertNotIn(foreign, text)
+            self.assertNotIn("private request", text)
+        self.assertEqual(self.g(self.central, "status", "--porcelain").stdout, "")
+        self.assertEqual(self.g(self.central, "log", "-1", "--format=%s").stdout.strip(), "loome sync: records")
+        self.assertEqual(sorted(self.g(self.central, "show", "--name-only", "--format=", "HEAD").stdout.split()),
+                         sorted([CENTRAL_RECORDS.format("team-x"), CENTRAL_RECORDS.format("other-y")]))
+        self.assertEqual(self.g(self.central, "rev-list", "--count", "@{u}..HEAD").stdout.strip(), "0")
+        attrs = Path(self.g(self.central, "rev-parse", "--path-format=absolute", "--git-path",
+                            "info/attributes").stdout.strip()).read_text()
+        self.assertIn("projects/*/records.loome.jsonl merge=loome-data", attrs)
+        self.assertIn("a request", (self.env_repo / USER_RECORDS).read_text())
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("not yet synced", doc.stdout)
+
+    def test_a_remote_central_change_is_pulled_and_merged(self):
+        self.with_central()
+        self.add("decision", "mine", "--project", "team-x")
+        self.ok(self.loome("sync"))
+        other = self.make_central(self.tmp / "central-2")
+        self.export_to(self.tmp / "other.db", other / CENTRAL_RECORDS.format("team-x"), "team-x", "from elsewhere")
+        self.g(other, "add", "-A")
+        self.g(other, "commit", "-qm", "elsewhere")
+        self.g(other, "push", "-q")
+        # A merge of two exports (this machine's store has "mine", the remote has "from elsewhere").
+        self.ok(self.loome("sync", "--records-only"))
+        titles = {r["title"] for r in json.loads(sh(self.target, sys.executable, "-B", str(
+            self.home / ".loome/core/store/loome_data.py"), "q", "--project", "team-x", "--brief",
+            env=self.env).stdout)["data"]}
+        self.assertIn("from elsewhere", titles)
+        self.assertIn("mine", titles)
+        text = (self.central / CENTRAL_RECORDS.format("team-x")).read_text()
+        self.assertIn("from elsewhere", text)
+        self.assertIn("mine", text)
+        self.assertEqual(self.g(self.central, "rev-list", "--count", "@{u}..HEAD").stdout.strip(), "0")
+
+    def test_project_repo_commits_carry_no_records_with_a_central_repo(self):
+        self.with_central()
+        before = (self.target / PROJECT_RECORDS).read_text()
+        self.add("decision", "central only", "--project", "team-x")
+        (self.target / "notes.md").write_text("work\n")
+        self.g(self.target, "add", "notes.md")
+        self.g(self.target, "commit", "-qm", "work")
+        self.assertEqual(self.g(self.target, "show", "--name-only", "--format=", "HEAD").stdout.split(),
+                         ["notes.md"])
+        self.assertEqual((self.target / PROJECT_RECORDS).read_text(), before)
+        self.assertNotIn("central only", before)
+        # The commit's hook did the central export (committed there, not pushed until a push).
+        self.assertIn("central only", (self.central / CENTRAL_RECORDS.format("team-x")).read_text())
+        self.assertEqual(self.g(self.central, "status", "--porcelain").stdout, "")
+        self.g(self.target, "push", "-q")
+        self.assertEqual(self.g(self.central, "rev-list", "--count", "@{u}..HEAD").stdout.strip(), "0")
+
+    def test_a_legacy_project_records_file_is_merged_and_noted(self):
+        self.with_central()
+        legacy = self.tmp / "legacy.jsonl"
+        self.export_to(self.tmp / "legacy.db", legacy, "team-x", "legacy one")
+        (self.target / PROJECT_RECORDS).write_text(legacy.read_text())
+        p = self.ok(self.loome("sync", "--no-push"))
+        self.assertIn("superseded by the central repo", p.stdout)
+        self.assertIn("legacy one", (self.central / CENTRAL_RECORDS.format("team-x")).read_text())
+        self.assertEqual((self.target / PROJECT_RECORDS).read_text(), legacy.read_text())  # read, never written
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertIn("superseded by the central repo", doc.stdout)
+
+    def test_without_a_central_repo_nothing_changes(self):
+        self.first_machine()
+        self.add("decision", "stays in the project repo", "--project", "team-x")
+        p = self.ok(self.loome("sync", "--no-push"))
+        self.assertNotIn("central", p.stdout)
+        self.assertIn("stays in the project repo", (self.target / PROJECT_RECORDS).read_text())
+        self.assertFalse((self.code / "loome-central").exists())
+        self.assertNotIn("central_dir", (self.home / ".loome/local/environment.json").read_text())
+
+    def test_doctor_names_an_unsynced_central_and_a_missing_checkout(self):
+        self.with_central()
+        self.add("decision", "not exported yet", "--project", "team-x")
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertIn("records not yet synced into", doc.stdout)
+        self.assertIn("projects/team-x/records.loome.jsonl", doc.stdout)
+        self.ok(self.loome("sync", "--no-push"))
+        self.assertNotIn("not yet synced", self.ok(self.loome("doctor", "--user")).stdout)
+        import shutil  # noqa: PLC0415
+        shutil.rmtree(self.central)
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertIn("is recorded but is not a git checkout", doc.stdout)
+
+    def test_a_symlinked_projects_dir_is_not_written_through(self):
+        self.with_central()
+        outside = self.tmp / "escape-target"
+        outside.mkdir()
+        (self.central / "projects").symlink_to(outside)
+        self.add("decision", "no escape", "--project", "team-x")
+        p = self.loome("sync", "--no-push")
+        self.assertIn("a symlink or outside the repo; not read or written", p.stdout)
+        self.assertEqual(list(outside.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

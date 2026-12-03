@@ -1,6 +1,6 @@
 """loome init: set up or recover a whole loome environment in one rerun-safe command.
 
-    python3 install/loome.py init [--to DIR] [--from WORKSPACE | --clone URL] [--person DIR|URL]
+    python3 install/loome.py init [--to DIR] [--from WORKSPACE | --clone URL] [--person DIR|URL] [--central DIR]
                                   [--env ENV] [--project SLUG] [--drop PATH ...] [--keep PATH ...]
                                   [--person-skill PATH ...] [--rules FILE] [--answers FILE]
                                   [--scan DIR ...] [--register-repo NAME ...] [--clone-repos]
@@ -604,11 +604,11 @@ def _answers_path(target: Path) -> Path:
 
 
 _ANSWER_KEYS = {
-    "to", "from", "clone", "person", "env", "project", "drop", "keep",
+    "to", "from", "clone", "person", "central", "env", "project", "drop", "keep",
     "person_skill", "rules", "clone_repos", "scan", "register_repos",
     "strategy", "replace", "reconcile_trigger", "test_trigger",
 }
-_STR_ANSWER_KEYS = ("to", "from", "clone", "person", "env", "project", "rules", "strategy",
+_STR_ANSWER_KEYS = ("to", "from", "clone", "person", "central", "env", "project", "rules", "strategy",
                     "reconcile_trigger", "test_trigger")
 _LIST_ANSWER_KEYS = ("drop", "keep", "person_skill", "scan", "register_repos")
 _BOOL_ANSWER_KEYS = ("clone_repos", "replace")
@@ -637,7 +637,7 @@ def _validate_answers(data, label: str, base: Path) -> dict:
     for key in _BOOL_ANSWER_KEYS:
         if key in out and not isinstance(out[key], bool):
             raise LoomeError(f"{label}: '{key}' must be true or false")
-    for key in ("to", "from", "rules", "person"):
+    for key in ("to", "from", "rules", "person", "central"):
         val = out.get(key)
         if isinstance(val, str) and val and not is_url(val):
             vp = Path(val).expanduser()
@@ -1013,7 +1013,7 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         env_name: str | None = None, merge=None, skip_conflicts: bool = False,
         answers_file: Path | None = None, scan=(), register_repos=(),
         yes: bool = False, reconcile_trigger: str | None = None,
-        test_trigger: str | None = None) -> int:
+        test_trigger: str | None = None, central: str | Path | None = None) -> int:
     py = sys.executable
     launcher = str(source / "install" / "loome.py")
     # init's own commits must not run the sync hooks of a project repo set up before.
@@ -1028,6 +1028,8 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         clone = file_answers["clone"]
     if person is None and file_answers.get("person"):
         person = file_answers["person"]
+    if central is None and file_answers.get("central"):
+        central = file_answers["central"]
     if project is None and file_answers.get("project"):
         project = file_answers["project"]
     if rules is None and file_answers.get("rules"):
@@ -1040,6 +1042,10 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
                                        None if person is None else str(person), clone, recorded0, out,
                                        ask_user=ask_repos, ask_person=(env_name == "local"))
     person_url = None
+    if central is not None:
+        central = Path(central).expanduser().resolve()
+        if not central.is_dir():
+            raise LoomeError(f"--central {central}: not a directory")
     if person is not None and is_url(person):
         person_url, person = person, url_dir(person)
     person = Path(person) if person is not None else None
@@ -1513,6 +1519,8 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     cmd = [py, launcher, "restore", "--env", env_name, "--repo", str(target)] + flag
     if env_repo is not None and _is_repo_root(env_repo):
         cmd += ["--person", str(env_repo)]
+    if central is not None:
+        cmd += ["--central", str(central)]
 
     def restore(c: list[str]) -> tuple[int, str]:
         r = _run(c, source)

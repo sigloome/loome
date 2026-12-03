@@ -177,6 +177,7 @@ def diagnose(scope: Scope, trusted_root: Path | None = None) -> tuple[list[str],
         warnings.extend(sync.unsynced(scope))
         warnings.extend(sync.drift(root, scope))
         warnings.extend(sync.hook_problems(scope))
+        warnings.extend(sync.legacy_records(scope))
     problems.extend(machine_data_shared(scope))
     warnings.extend(machine_only_data(scope))
     warnings.extend(old_lease_warnings(scope))
@@ -259,7 +260,7 @@ def machine_only_data(scope: Scope) -> list[str]:
     into, sync.unsynced() names what they miss instead)."""
     if scope.kind == "user":
         from . import sync  # noqa: PLC0415
-        if sync.env_repo(scope) or sync.project_repos(scope):
+        if sync.env_repo(scope) or sync.project_repos(scope) or sync.central_repo(scope):
             return []
     state, _origin = resolve_state_root(scope)
     override = os.environ.get("LOOME_DATA_DB")  # the store's own override (core/store)

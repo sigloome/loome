@@ -296,6 +296,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("restore", help="rebuild this HOME's environment from its layers")
     p.add_argument("--env", required=True, help="environment profile (core/environments/)")
     p.add_argument("--person", type=Path, help="person layer dir (the private env repo checkout)")
+    p.add_argument("--central", type=Path,
+                   help="the central repo checkout (every project's shared records); recorded and "
+                        "kept by later restores")
     p.add_argument("--repo", type=Path, action="append", default=[], help="a clone to restore")
     p.add_argument("--stub-connectors", type=Path, metavar="DIR",
                    help="replace every connector by the recording stub; DIR/<name>.json are fixtures")
@@ -341,6 +344,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="the env repo: a checkout, a new directory to create, or a git URL to clone "
                         "into ~/code/<name> (default: the last restore's, else a terminal asks, else "
                         "a new local ~/code/loome-env filled from this machine's settings)")
+    p.add_argument("--central", type=Path, metavar="DIR",
+                   help="the central repo checkout (every project's shared records); recorded by "
+                        "restore (default: the last restore's, else none)")
     p.add_argument("--env", default=None, help="the environment to restore (core/environments/: "
                                                "local, cloud, bot, colleague; default local)")
     p.add_argument("--yes", action="store_true",
@@ -445,13 +451,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "restore":
             installer.check_source(SOURCE_ROOT, user_scope())
             return restore.run(SOURCE_ROOT, args.env, args.person, args.repo,
-                               args.stub_connectors, out, skip_conflicts=args.skip_conflicts)
+                               args.stub_connectors, out, skip_conflicts=args.skip_conflicts,
+                               central=args.central)
         if args.command == "init":
             installer.check_source(SOURCE_ROOT, user_scope())
             from loome_install import migrate as _m  # noqa: PLC0415
             return init.run(SOURCE_ROOT, args.dst, args.src, args.project, args.drop, args.keep,
                             args.dry_run, out, person=args.person, clone=args.clone,
                             clone_repos=args.clone_repos, person_skill=args.person_skill,
+                            central=args.central,
                             rules=args.rules, env_name=args.env,
                             skip_conflicts=args.skip_conflicts,
                             merge=_m.Merge(args.strategy, args.replace),

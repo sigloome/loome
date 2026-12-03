@@ -429,6 +429,14 @@ class TestMerge(DataStoreCase):
         self.assertEqual((got["rev"], got["data"]["status"]), (2, "decided"))
         self.assertEqual(len(self.cli("history", rec["alias"], db=self.b)["data"]), 2)
 
+    def test_projects_lists_the_slugs_of_the_project_part(self):
+        self.add(self.a, "decision", "one", "--project", "beta")
+        self.add(self.a, "decision", "two", "--project", "alpha")
+        self.add(self.a, "iteration", "three", "--set", 'projects=["alpha","gamma"]')
+        self.add(self.a, "decision", "no project")
+        self.add(self.a, "intake", "private", "--project", "secret")
+        self.assertEqual(self.cli("projects", db=self.a)["data"], ["alpha", "beta", "gamma"])
+
     def test_tampered_export_is_rejected(self):
         self.add(self.a, "decision", "d")
         out = self.tmp / "x.jsonl"

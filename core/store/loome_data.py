@@ -302,6 +302,7 @@ def build_parser() -> argparse.ArgumentParser:
     sm.add_argument("--remove", action="store_true", help="remove the registration")
 
     sub.add_parser("conflicts", help="list unresolved merge conflicts")
+    sub.add_parser("projects", help="list the project slugs the project part names")
 
     r = sub.add_parser("resolve", help="settle a merge conflict")
     r.add_argument("ref")
@@ -439,7 +440,7 @@ def run(args, adapter) -> tuple[object, list[str], int]:
         db = adapter.init(db_path, f"dev-{uuid.uuid4()}")
         return {"db": str(db_path), "device": db.device_id()}, warnings, EXIT_OK
 
-    readonly = args.cmd in ("get", "q", "history", "conflicts", "export")
+    readonly = args.cmd in ("get", "q", "history", "conflicts", "export", "projects")
     export_file = db_path if db_path.is_file() and not adapter.is_store_file(db_path) else None
     if export_file:
         # A JSONL export (e.g. one git left conflicted) works as a store: loaded in memory,
@@ -479,6 +480,8 @@ def run(args, adapter) -> tuple[object, list[str], int]:
                 warnings.append(f"{len(out['issues'])} item(s) could not be mapped cleanly; see data.issues")
         elif args.cmd == "conflicts":
             out = ops.conflict_details(db)
+        elif args.cmd == "projects":
+            out = ops.project_slugs(db)
         elif args.cmd == "resolve":
             out = ops.resolve_conflict(db, args.ref, args.take, parse_json(args.data, "--data"))
         elif args.cmd == "export":

@@ -58,6 +58,7 @@ The database is `<state root>/data/loome.db`, using the state root of the instal
 | `history <ref>` | every version of a record |
 | `link` / `unlink <src> <rel> <dst>` | add or remove a link |
 | `merge <file.db\|export.jsonl> [--include-private] [--dry-run]` | merge another store or export into this one |
+| `projects` | list the project slugs the project part names (the slugs `export --project` can write) |
 | `conflicts` | list records changed on both sides, with both versions |
 | `resolve <ref> --take ours\|theirs` or `--data JSON` | settle a conflict with a version whose parents are both heads |
 | `export [--out FILE] [--include-private] [--user \| --project SLUG] [--include-telemetry] [--stable]` | JSONL export: versions, heads, conflicts and link events, then an `end` line with counts so a truncated file is rejected. `--user` keeps the user part (the private kinds and records naming no project, excluding raw unpromoted `telemetry` intake unless `--include-telemetry` is passed; implies `--include-private`), `--project` one project's part (records naming it in `project` or `projects`; link events go with their source record). `--stable` leaves the device and time out of the meta line, so the same records give the same bytes; a rewritten `--out` file that would not change is left alone. `loome sync` keeps these parts in the env repo and the project repos |

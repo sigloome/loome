@@ -668,6 +668,15 @@ def part_of(db, rec: dict) -> str:
     return "project"
 
 
+def project_slugs(db) -> list[str]:
+    """The sorted slugs the project part names (what `export --project` can write)."""
+    slugs: set[str] = set()
+    for rec in db.records():
+        if part_of(db, rec) == "project":
+            slugs |= projects_of(head_data(db, rec))
+    return sorted(slugs)
+
+
 def is_local_only_telemetry(db, rec: dict) -> bool:
     """Raw high-frequency telemetry intake stays local unless it was ever promoted or regressed."""
     if rec["kind"] != "intake":
