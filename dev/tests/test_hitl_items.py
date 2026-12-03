@@ -579,6 +579,19 @@ class DingTalkOutletTests(Base):
             self.assertFalse(self.mod.reply(origin, "done", bare, run_cmd=self.run_cmd)["ok"])
         self.assertEqual(len(self.cmds), sent)
 
+    def test_bot_command_shapes_and_no_user_fallback(self):
+        from adapters.dingtalk.handoff import sender
+        group = sender.build_command({"target_kind": "group", "target": "cid1", "title": "t"}, "a\nb",
+                                     send_mode="bot", robot_code="R")
+        self.assertEqual(group, ["dws", "chat", "+messages-send", "--as=bot", "--robot-code=R", "--group=cid1",
+                                 "--title=t", "--text=a\n\nb", "--yes"])
+        dm = sender.build_command({"target_kind": "dm", "target": "u1"}, "x", send_mode="bot", robot_code="R",
+                                  dry_run=True)
+        self.assertEqual(dm[-3:], ["--users=u1", "--text=x", "--dry-run"])  # no title when none is given
+        for code in (None, ""):
+            with self.assertRaises(sender.HandoffError):
+                sender.build_command({"target_kind": "dm", "target": "u1"}, "x", send_mode="bot", robot_code=code)
+
     def test_a_bot_send_reported_as_failed_is_not_delivered(self):
         def failed(cmd, **_kw):
             return SimpleNamespace(returncode=0, stdout='{"failedCount": 1, "success": false}', stderr="")

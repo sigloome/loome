@@ -117,10 +117,13 @@ def build_command(
         raise HandoffError(f"refusing flag-like robot_code {robot_code!r}", "usage")
 
     mode_flag = "--dry-run" if dry_run else "--yes"
-    if send_mode == "bot" and robot_code:
-        # Bot identity through the unified send command; the bot's text is Markdown, so every line
-        # break becomes a paragraph break to keep lines apart. Bot sends take no idempotency key.
-        text = "\n\n".join(line for line in content.split("\n"))
+    if send_mode == "bot" and not robot_code:
+        raise HandoffError("bot send needs a robot code; refusing to fall back to the user's own account", "usage")
+    if send_mode == "bot":
+        # Bot identity through the unified send command. dws sends the bot's text as Markdown, so
+        # every line break becomes a paragraph break to keep lines apart, and Markdown markers in
+        # the content are rendered. Bot sends take no idempotency key.
+        text = content.replace("\n", "\n\n")
         title = " ".join(str(draft.get("title") or "").split())[:60]
         dest = {"group": f"--group={target}", "dm": f"--users={target}"}.get(target_kind)
         if dest is None:

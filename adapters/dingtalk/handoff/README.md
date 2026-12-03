@@ -1,7 +1,7 @@
 # dingtalk handoff (`adapters/dingtalk/handoff/`)
 
 Implements the `core/handoff/` outbound sender contract for DingTalk using the
-`dws` CLI (`chat +messages-send --as=user --group|--user --text`, or with `send_mode="bot"` and a robot code `chat +messages-send --as=bot --robot-code --group|--users --title --text`).
+`dws` CLI (`chat +messages-send --as=user --group|--user --text`, or with `send_mode="bot"` and a robot code `chat +messages-send --as=bot --robot-code --group|--users --title --text`; the bot's text is rendered as Markdown, and bot mode without a robot code is refused rather than sent as the user).
 
 Every outbound message passes through `DingTalkChannel.prepare_outbound`
 (mandatory sanitize step) before invoking `dws`, and is only executed after
