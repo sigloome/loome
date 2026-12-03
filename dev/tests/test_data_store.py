@@ -452,10 +452,10 @@ class TestMerge(DataStoreCase):
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             return json.loads(p.stdout)["data"]
 
-        # An older store without the column is upgraded in place, and writes outside git add nothing.
+        # An older store without the table is upgraded in place, and writes outside git add nothing.
         run_in(self.tmp, "init", db=self.a)
         con = sqlite3.connect(self.a)
-        con.execute("ALTER TABLE versions DROP COLUMN ctx")
+        con.execute("DROP TABLE version_ctx")
         con.commit()
         con.close()
         plain = run_in(self.tmp, "add", "decision", "--title", "plain", "--project", "p", db=self.a)["record"]
@@ -476,6 +476,47 @@ class TestMerge(DataStoreCase):
         run_in(self.tmp, "init", db=self.b)
         run_in(self.tmp, "merge", out, db=self.b)
         self.assertEqual(run_in(self.tmp, "history", rec["alias"], db=self.b)[0]["branch"], "side")
+
+    def test_branch_and_repo_converge_when_the_same_version_is_merged(self):
+        repo = self.tmp / "ctx-repo"
+        repo.mkdir()
+        for args in (("init", "-q", "-b", "side"), ("config", "user.email", "t@e.x"), ("config", "user.name", "t"),
+                     ("commit", "-q", "--allow-empty", "-m", "x")):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=self.env)
+        env = dict(self.env, LOOME_DATA_DB=str(self.a))
+        subprocess.run([sys.executable, str(CLI), "init"], check=True, capture_output=True, env=env, cwd=repo)
+        subprocess.run([sys.executable, str(CLI), "add", "decision", "--title", "t", "--project", "p"],
+                       check=True, capture_output=True, env=env, cwd=repo)
+        full = self.tmp / "full.jsonl"
+        self.cli("export", "--stable", "--out", full, db=self.a)
+
+        def variant(name, mutate):
+            lines = []
+            for line in full.read_text().splitlines():
+                item = json.loads(line)
+                if item["type"] == "version":
+                    mutate(item)
+                lines.append(json.dumps(item, sort_keys=True))
+            path = self.tmp / f"{name}.jsonl"
+            path.write_text("\n".join(lines) + "\n")
+            return path
+
+        bare = variant("bare", lambda v: (v.pop("branch"), v.pop("repo")))
+        other = variant("other", lambda v: v.update(branch="zzz"))
+
+        def merged(*sources):
+            db = self.tmp / f"m{len(list(self.tmp.glob('m*.db')))}.db"
+            self.cli("init", db=db)
+            for src in sources:
+                self.cli("merge", src, db=db)
+            out = self.tmp / (db.stem + ".jsonl")
+            self.cli("export", "--stable", "--out", out, db=db)
+            return out.read_bytes()
+
+        self.assertEqual(merged(bare, full), merged(full, bare))
+        self.assertEqual(merged(bare, full), full.read_bytes())  # the one with a context fills the other
+        self.assertEqual(merged(full, other), merged(other, full))
+        self.assertIn(b'"branch": "side"', merged(other, full))  # the smaller of the two wins
 
     def test_tampered_export_is_rejected(self):
         self.add(self.a, "decision", "d")

@@ -19,8 +19,9 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS versions (
     hash TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL,
     parents TEXT NOT NULL, rev INTEGER NOT NULL, data TEXT NOT NULL,
-    device TEXT NOT NULL, at TEXT NOT NULL, ctx TEXT);
+    device TEXT NOT NULL, at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS versions_id ON versions(id);
+CREATE TABLE IF NOT EXISTS version_ctx (hash TEXT PRIMARY KEY, ctx TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS records (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, alias TEXT NOT NULL,
     head TEXT NOT NULL REFERENCES versions(hash));
@@ -47,20 +48,15 @@ class StoreError(Exception):
 
 
 def _version(row) -> dict:
-    v = {"hash": row["hash"], "id": row["id"], "kind": row["kind"],
-         "parents": json.loads(row["parents"]), "rev": row["rev"],
-         "data": json.loads(row["data"]), "device": row["device"], "at": row["at"]}
-    # The writer's branch and repo: only versions written after they were recorded have them.
-    if "ctx" in row.keys() and row["ctx"]:
-        v.update(json.loads(row["ctx"]))
-    return v
+    return {"hash": row["hash"], "id": row["id"], "kind": row["kind"],
+            "parents": json.loads(row["parents"]), "rev": row["rev"],
+            "data": json.loads(row["data"]), "device": row["device"], "at": row["at"]}
 
 
 def _upgrade(conn: sqlite3.Connection) -> None:
-    """Add the versions.ctx column to a store made before it existed."""
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(versions)")]
-    if cols and "ctx" not in cols:
-        conn.execute("ALTER TABLE versions ADD COLUMN ctx TEXT")
+    """Add the version_ctx table to a store made before it existed. It is a table of its own
+    (not a column of versions), so an older loome on the same file keeps reading and writing."""
+    conn.execute("CREATE TABLE IF NOT EXISTS version_ctx (hash TEXT PRIMARY KEY, ctx TEXT NOT NULL)")
 
 
 def _event(row) -> dict:
@@ -106,22 +102,38 @@ class Backend:
 
     # -- versions and records ---------------------------------------------
 
+    def _ctx(self, hashes: list[str]) -> dict[str, dict]:
+        """The writer's branch and repo of these versions (only those written after it was recorded)."""
+        try:
+            rows = self.conn.execute(
+                f"SELECT hash, ctx FROM version_ctx WHERE hash IN ({','.join('?' * len(hashes))})", hashes)
+            return {r[0]: json.loads(r[1]) for r in rows}
+        except sqlite3.OperationalError:  # a read-only store made before the table existed
+            return {}
+
     def get_version(self, h: str) -> dict | None:
         row = self.conn.execute("SELECT * FROM versions WHERE hash=?", (h,)).fetchone()
-        return _version(row) if row else None
+        return {**_version(row), **self._ctx([h]).get(h, {})} if row else None
 
     def versions(self, ident: str) -> list[dict]:
-        rows = self.conn.execute("SELECT * FROM versions WHERE id=? ORDER BY rev, hash", (ident,))
-        return [_version(r) for r in rows]
+        out = [_version(r) for r in
+               self.conn.execute("SELECT * FROM versions WHERE id=? ORDER BY rev, hash", (ident,))]
+        ctx = self._ctx([v["hash"] for v in out]) if out else {}
+        return [{**v, **ctx.get(v["hash"], {})} for v in out]
 
     def put_version(self, v: dict) -> bool:
-        ctx = {k: v[k] for k in ("branch", "repo") if isinstance(v.get(k), str)}
         cur = self.conn.execute(
-            "INSERT OR IGNORE INTO versions (hash, id, kind, parents, rev, data, device, at, ctx) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO versions VALUES (?,?,?,?,?,?,?,?)",
             (v["hash"], v["id"], v["kind"], json.dumps(v["parents"]), v["rev"],
-             json.dumps(v["data"], ensure_ascii=False, sort_keys=True), v["device"], v["at"],
-             json.dumps(ctx, sort_keys=True) if ctx else None))
+             json.dumps(v["data"], ensure_ascii=False, sort_keys=True), v["device"], v["at"]))
+        # The writer's branch and repo (outside the hash): a copy that has none takes the other's,
+        # and two different ones settle on the smallest, so every store ends with the same.
+        ctx = {k: v[k] for k in ("branch", "repo") if isinstance(v.get(k), str)}
+        if ctx:
+            mine = json.dumps(ctx, sort_keys=True)
+            row = self.conn.execute("SELECT ctx FROM version_ctx WHERE hash=?", (v["hash"],)).fetchone()
+            if row is None or mine < row[0]:
+                self.conn.execute("INSERT OR REPLACE INTO version_ctx VALUES (?,?)", (v["hash"], mine))
         return cur.rowcount == 1
 
     def get_record(self, ident: str) -> dict | None:

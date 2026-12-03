@@ -1118,6 +1118,127 @@ class CentralWorktreeTests(SyncTestCase):
             p = self.loome("restore", "--env", "local", "--central", str(bad))
             self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
 
+    # --- review follow-ups ------------------------------------------------------------------
+
+    REL = ".loome/projects/team-x/records.loome.jsonl"
+
+    def hook_guard(self, repo: Path):
+        """What the pre-commit hook asks loome, for the repo's current index."""
+        return self.loome("sync", "--hook", "pre-commit", "--repo", str(repo))
+
+    def feature_without_records(self):
+        """A feature branch cut before the central file existed; origin/main then holds version 1."""
+        wt = self.central_worktree()
+        self.add("decision", "first", "--project", self.slug)
+        self.ok(self.loome("sync"))
+        added = self.g(self.target, "log", "--diff-filter=A", "--format=%H", "origin/main", "--", self.REL)
+        base = self.g(self.target, "rev-parse", added.stdout.split()[-1] + "^").stdout.strip()
+        self.assertNotIn(self.REL, self.g(self.target, "ls-tree", "-r", "--name-only", base).stdout)
+        self.g(self.target, "checkout", "-q", "-b", "feature", base)
+        (self.target / "notes.md").write_text("work\n")
+        self.g(self.target, "add", "notes.md")
+        self.g(self.target, "commit", "-qm", "feature work")
+        return wt
+
+    def test_merges_of_main_pass_the_guard_even_when_main_moved_on(self):
+        wt = self.feature_without_records()
+        # A stale local main (version 1) merged in, after origin/main already moved to version 2.
+        self.g(self.target, "branch", "-f", "stale-main", "origin/main")
+        self.add("decision", "second", "--project", self.slug)
+        self.ok(self.loome("sync"))
+        self.assertNotEqual(self.g(wt, "rev-parse", "HEAD").stdout, self.g(self.target, "rev-parse", "stale-main").stdout)
+        self.g(self.target, "merge", "-q", "--no-commit", "--no-ff", "stale-main")
+        self.assertEqual(self.hook_guard(self.target).returncode, 0)
+        self.g(self.target, "merge", "--abort")
+        # origin/main merged as it was fetched, then it moves again before the commit.
+        self.g(self.target, "merge", "-q", "--no-commit", "--no-ff", "origin/main")
+        self.add("decision", "third", "--project", self.slug)
+        self.ok(self.loome("sync"))
+        self.assertEqual(self.hook_guard(self.target).returncode, 0)
+        self.g(self.target, "merge", "--abort")
+        # A squash merge stages main's version without a MERGE_HEAD.
+        self.g(self.target, "merge", "-q", "--squash", "origin/main")
+        self.assertIn(self.REL, self.g(self.target, "diff", "--cached", "--name-only").stdout)
+        self.assertEqual(self.hook_guard(self.target).returncode, 0)
+
+    def test_a_hand_edited_record_file_is_still_refused_and_a_legacy_deletion_is_not(self):
+        self.central_worktree()
+        self.g(self.target, "checkout", "-q", "-b", "feature")
+        self.export_branch_file(self.target / self.REL, "hand made")
+        self.g(self.target, "add", self.REL)
+        refused = self.hook_guard(self.target)
+        self.assertEqual(refused.returncode, 4, refused.stdout + refused.stderr)
+        self.g(self.target, "reset", "-q", "--", self.REL)
+        (self.target / self.REL).unlink()
+        legacy = ".loome/records.loome.jsonl"
+        self.g(self.target, "rm", "-q", "--", legacy)
+        self.assertEqual(self.hook_guard(self.target).returncode, 0)  # deleting the legacy file is fine
+        other = self.target / ".loome/projects/team-x/config.json"  # not a records file: not guarded
+        other.write_text("{}\n")
+        self.g(self.target, "add", "-f", str(other))
+        self.assertEqual(self.hook_guard(self.target).returncode, 0)
+
+    def test_a_commit_inside_the_central_worktree_is_left_alone(self):
+        wt = self.central_worktree()
+        (wt / "scratch.txt").write_text("x\n")
+        self.g(wt, "add", "scratch.txt")
+        self.g(wt, "commit", "-qm", "by hand")  # the shared hook runs here and must not interfere
+        self.assertEqual(self.g(wt, "status", "--porcelain").stdout, "")
+
+    def test_setup_reuses_a_tracking_branch_and_refuses_other_cases(self):
+        self.first_machine()
+        norepo = self.tmp / "plain"
+        norepo.mkdir()
+        self.g(norepo, "init", "-q")
+        p = self.loome("sync", "--central-from", str(norepo), "--no-push")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)  # no remote default branch
+        self.g(self.target, "branch", "loome-central", "origin/main", "--no-track")
+        p = self.loome("sync", "--central-from", str(self.target), "--no-push")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("does not track origin/main", p.stdout + p.stderr)
+        self.g(self.target, "branch", "--set-upstream-to", "origin/main", "loome-central")
+        p = self.ok(self.loome("sync", "--central-from", str(self.target), "--no-push"))
+        self.assertIn("branch loome-central tracking origin/main", p.stdout)
+        # The project repo got loome's hooks, so the guard applies.
+        hooks = Path(self.g(self.target, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                     .stdout.strip()) / "hooks"
+        self.assertIn("-eq 4", (hooks / "pre-commit").read_text())
+
+    def test_a_rebase_conflict_in_the_central_worktree_is_surfaced_not_left_open(self):
+        wt = self.central_worktree()
+        script = self.home / ".loome/core/store/loome_data.py"
+        self.add("decision", "base", "--project", self.slug)
+        self.ok(self.loome("sync"))
+        other = self.tmp / "other-clone"
+        self.g(self.tmp, "clone", "-q", str(self.project_remote), str(other))
+        rid = json.loads(sh(self.target, sys.executable, "-B", str(script), "q", "--project", self.slug,
+                            env=self.env).stdout)["data"][0]["id"]
+        db = self.tmp / "o.db"
+        sh(self.tmp, sys.executable, "-B", str(script), "--db", str(db), "init", env=self.env)
+        sh(self.tmp, sys.executable, "-B", str(script), "--db", str(db), "merge", str(other / self.REL), env=self.env)
+        sh(self.tmp, sys.executable, "-B", str(script), "--db", str(db), "update", rid, "--title", "B edit",
+           env=self.env)
+        sh(self.tmp, sys.executable, "-B", str(script), "--db", str(db), "export", "--project", self.slug,
+           "--stable", "--out", str(other / self.REL), env=self.env)
+        self.g(other, "commit", "-qam", "B edit")
+        self.g(other, "push", "-q")
+        sh(self.target, sys.executable, "-B", str(script), "update", rid, "--title", "A edit", env=self.env)
+        self.ok(self.loome("sync", "--no-push"))
+        before = self.g(self.project_remote, "rev-parse", "main").stdout
+        res = self.loome("sync", env=dict(self.env, GIT_EDITOR="false"))
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+        self.assertFalse(sync._busy(wt))
+        self.assertEqual(self.g(self.project_remote, "rev-parse", "main").stdout, before)
+
+    def test_settle_branch_restores_nothing_when_nothing_was_pushed(self):
+        self.central_worktree()
+        self.g(self.target, "checkout", "-q", "-b", "feature")
+        self.export_branch_file(self.target / self.REL, "kept for later")
+        p = self.loome("sync", "--settle-branch", "--no-push", "--repo", str(self.target))
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("files not restored", p.stdout)
+        self.assertIn("kept for later", (self.target / self.REL).read_text())  # the branch's file stands
+
 
 if __name__ == "__main__":
     unittest.main()

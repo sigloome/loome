@@ -207,12 +207,14 @@ def git_context() -> dict:
 
 
 def make_version(ident: str, kind: str, parents: list[str], parent_revs: list[int],
-                 data: dict, device: str) -> dict:
+                 data: dict, device: str, context: bool = False) -> dict:
+    """A new version. `context` adds the writer's git branch and repo: only for a record a user or
+    agent command writes, never for versions loome makes itself (an auto-merge, a resolve)."""
     canonical(data)  # rejects NaN and non-JSON values early
     rev = 1 + max(parent_revs, default=0)
     return {"hash": version_hash(ident, kind, parents, data, rev), "id": ident, "kind": kind,
             "parents": sorted(parents), "rev": rev, "data": data, "device": device, "at": now(),
-            **git_context()}
+            **(git_context() if context else {})}
 
 
 def branch_stage(branch: str) -> str:

@@ -89,7 +89,7 @@ def add(db, kind: str, data: dict, op_id: str | None = None, ident: str | None =
             validate_id(kind, ident)
             if db.get_record(ident):
                 raise ModelError("conflict", f"{ident} already exists")
-        v = make_version(ident, kind, [], [], clean, db.device_id())
+        v = make_version(ident, kind, [], [], clean, db.device_id(), context=True)
         db.put_version(v)
         db.set_head(ident, kind, alias_of(ident), v["hash"])
         return {"created": True, "record": view(db, db.get_record(ident))}
@@ -127,7 +127,8 @@ def update(db, ref: str, changes: dict, expect_rev: int | None, replace: bool = 
         _check_parent(db, clean)
         if clean == cur["data"]:
             return {"changed": False, "record": view(db, rec)}
-        v = make_version(ident, rec["kind"], [cur["hash"]], [cur["rev"]], clean, db.device_id())
+        v = make_version(ident, rec["kind"], [cur["hash"]], [cur["rev"]], clean, db.device_id(),
+                         context=True)
         db.put_version(v)
         db.set_head(ident, rec["kind"], rec["alias"], v["hash"])
         return {"changed": True, "record": view(db, db.get_record(ident))}
