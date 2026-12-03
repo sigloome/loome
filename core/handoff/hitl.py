@@ -642,10 +642,11 @@ def flush(
     handoff_cfg: dict[str, Any] | None = None,
     delivery_cfg: dict[str, Any] | None = None,
     confirmed: bool = False,
+    only: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Send every queued open item together. Writes nothing when nothing is queued."""
+    """Send every queued open item together (only those in `only` when given). Writes nothing when nothing is queued."""
     queued = [i for i in list_items(state_root, status="open")
-              if i.get("queued") and i.get("policy") in (None, "send")]
+              if i.get("queued") and i.get("policy") in (None, "send") and (only is None or i["id"] in only)]
     if not queued:
         return []
     root = Path(loome_root) if loome_root else LOOME_ROOT

@@ -11,7 +11,7 @@
 - [shared-engineering-core.md](shared-engineering-core.md): shared verification loop, `testrun` records, `review_gate`, and the `dev/bench/` runner adapter port.
 - [principles.md](../principles.md): P1 (runs anywhere, configured once) and P2 (does the work; asks only for decisions).
 - [decisions/data-store.md](../decisions/data-store.md): "2026-11-30 (split decisions by stage: prototype, dev, online)" and "2026-11-30 (records synced into the env repo and the project repo)".
-- [decisions/delivery-workflow.md](../decisions/delivery-workflow.md): "2026-12-01 (automatic feedback chain: default agent cronjob trigger and rollout)" and "2026-11-30 (unified intake: absorb to-dos, direct chore completion, lineage and dependencies)".
+- [decisions/feedback-chain.md](../decisions/feedback-chain.md): "2026-12-01 (automatic feedback chain: default agent cronjob trigger and rollout)"; [decisions/delivery-workflow.md](../decisions/delivery-workflow.md): "2026-11-30 (unified intake: absorb to-dos, direct chore completion, lineage and dependencies)".
 - [decisions/principles-and-process.md](../decisions/principles-and-process.md): "2026-11-30 (decision labels and the capture loop)" and "2026-12-01 (harness forbids enumerating natural-language copy)".
 - [decisions/benchmark-and-eval.md](../decisions/benchmark-and-eval.md): paired-t / BCa CI statistics, pre-registered manifests, hybrid deterministic + calibrated rubric LLM-judge grading, and the benchmark-gated harness design rule (D11).
 

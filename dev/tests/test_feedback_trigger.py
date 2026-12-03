@@ -36,6 +36,8 @@ from core.handoff import hitl  # noqa: E402
 STUB_OUTLET = '''
 import json, os
 def send(item, ctx):
+    if os.path.exists(os.environ.get("STUB_FAIL", "")):
+        return {"ok": False, "error": "outlet down"}
     with open(os.environ["STUB_LOG"], "a") as fh:
         fh.write(json.dumps({"id": item["id"], "title": item["title"], "body": item["body"]}) + "\\n")
     return {"ok": True}
@@ -142,6 +144,17 @@ class NotifyTests(FeedbackBase):
         self.assertNotEqual(rc, 0, env)
         self.assertEqual(list(real.iterdir()), [])
 
+    def test_concurrent_runs_send_one_notice(self):
+        self.set_pipeline({"preset": "standard@1"})
+        self.add_finding("CR-1", "Missing timeout on HTTP call")
+        procs = [subprocess.Popen([sys.executable, "-B", str(REPO / "core" / "delivery-workflow" / "delivery.py"),
+                                   "feedback", "reconcile", "--notify"], cwd=self.repo, env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(3)]
+        for p in procs:
+            p.communicate(timeout=120)
+            self.assertEqual(p.returncode, 0)
+        self.assertEqual(len(self.notices()), 1)
+
     def test_notify_body_file_opens_one_notice(self):
         body = self.tmp / "digest.md"
         body.write_text("Daily digest\n- 2 drafts to review\ncontact bob@example.com\n", encoding="utf-8")
@@ -163,30 +176,119 @@ class NotifyTests(FeedbackBase):
             self.assertEqual((rc, env["error"]["code"]), (2, "usage"), env)
         self.assertEqual(self.notices(), [])
 
-    def test_notice_goes_through_the_configured_outlet_once(self):
-        root = self.tmp / "loome"
-        d = root / "adapters" / "stubchat" / "handoff"
+
+
+class DeliveryTests(FeedbackBase):
+    RESULT = {"enabled_stages": {"checks": "suggest"}, "next_actions": [
+        {"action": "derive_checks_from_findings", "stage": "checks", "count": 1,
+         "items": [{"id": "HA-1", "fingerprint": "abcd1234", "summary": "Missing timeout"}]}]}
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "loome"
+        d = self.root / "adapters" / "stubchat" / "handoff"
         d.mkdir(parents=True)
         (d / "outlet.py").write_text(STUB_OUTLET, encoding="utf-8")
+        self.log = self.tmp / "stub.log"
+        self.fail_flag = self.tmp / "fail.flag"
         write_json(self.state_root / "config" / "autopilot.json", {"outlets": ["stubchat"]})
         write_json(self.state_root / "identities.json",
                    {"alice": {"display_name": "Alice", "channels": {"im": {"actor_id": "u-alice"}}}})
         self.set_pipeline({"preset": "standard@1"}, roles={"owner": "alice"}, hitl={"default_adapter": "im"},
                           handoff={"allowed_targets": {"adapters": ["im"], "users": ["u-alice"]}})
-        self.add_finding("CR-1", "Missing timeout on HTTP call")
-        log = self.tmp / "stub.log"
-        with mock.patch.dict(os.environ, {**self.env, "STUB_LOG": str(log)}, clear=False):
-            conf = cfg_mod.load(str(self.config_path))
-            result = {"enabled_stages": {"checks": "suggest"}, "next_actions": [
-                {"action": "derive_checks_from_findings", "stage": "checks", "count": 1,
-                 "items": [{"id": "CR-1", "fingerprint": "abcd1234", "summary": "Missing timeout"}]}]}
-            first = delivery_mod.feedback_notify_new(conf, self.state_root, result, loome_root=root)
-            second = delivery_mod.feedback_notify_new(conf, self.state_root, result, loome_root=root)
-        sent = [json.loads(x) for x in log.read_text().splitlines() if x]
-        self.assertEqual(first["notified"], 1)
-        self.assertEqual(second["notified"], 0)
+        patcher = mock.patch.dict(os.environ, {**self.env, "STUB_LOG": str(self.log),
+                                               "STUB_FAIL": str(self.fail_flag)}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def notify_new(self, result=None, **kw):
+        conf = cfg_mod.load(str(self.config_path))
+        return delivery_mod.feedback_notify_new(conf, self.state_root, result or self.RESULT,
+                                                loome_root=self.root, **kw)
+
+    def sent(self):
+        return [json.loads(x) for x in self.log.read_text().splitlines() if x] if self.log.exists() else []
+
+    def saved_keys(self):
+        path = self.state_root / "feedback" / "last-notified.json"
+        return next(iter(json.loads(path.read_text())["projects"].values()))["keys"] if path.exists() else None
+
+    def test_success_sends_once_and_saves(self):
+        first = self.notify_new()
+        second = self.notify_new()
+        self.assertEqual((first["notified"], first["delivered"], second["notified"]), (1, True, 0))
+        sent = self.sent()
         self.assertEqual(len(sent), 1)
         self.assertIn("derive_checks_from_findings: 1", sent[0]["body"])
+        self.assertEqual(self.saved_keys(), ["derive_checks_from_findings:abcd1234"])
+
+    def test_failed_send_is_not_saved_stays_open_and_is_retried(self):
+        self.fail_flag.write_text("x")
+        first = self.notify_new()
+        self.assertEqual((first["notified"], first["delivered"], first["reason"]), (0, False, "not_delivered"))
+        self.assertIn("stubchat", first["errors"])
+        self.assertIsNone(self.saved_keys())
+        self.assertEqual(len(_open(self)), 1)
+        self.fail_flag.unlink()
+        again = self.notify_new()
+        self.assertEqual((again["notified"], again["delivered"]), (1, True))
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual(len(_open(self)), 0)  # the failed one was superseded, the new one closed
+        self.assertEqual(self.saved_keys(), ["derive_checks_from_findings:abcd1234"])
+
+    def test_digest_that_failed_is_retried_by_the_next_notice(self):
+        body = "digest body"
+        conf = cfg_mod.load(str(self.config_path))
+        self.fail_flag.write_text("x")
+        out = delivery_mod.feedback_open_notice(conf, self.state_root, "Digest", body, loome_root=self.root)
+        self.assertFalse(out["delivered"])
+        self.fail_flag.unlink()
+        delivery_mod.feedback_open_notice(conf, self.state_root, "Digest 2", "second", loome_root=self.root)
+        self.assertEqual(sorted(c["title"] for c in self.sent()), ["Digest", "Digest 2"])
+
+    def test_hold_policy_is_not_delivered_and_not_saved(self):
+        script = self.tmp / "policy.py"
+        script.write_text("print('hold')\n", encoding="utf-8")
+        write_json(self.state_root / "config" / "autopilot.json",
+                   {"outlets": ["stubchat"], "notify_policy": [sys.executable, str(script)]})
+        out = self.notify_new()
+        self.assertEqual((out["notified"], out["delivered"], out["reason"]), (0, False, "held"))
+        self.assertIsNone(self.saved_keys())
+        self.assertEqual(self.sent(), [])
+
+    def test_only_the_notice_is_flushed_not_other_queued_items(self):
+        other = hitl.open_item(self.state_root, hitl_type="triage_decision", title="other", body="b",
+                               origin={"kind": "notice", "record_kind": "intake"})
+        conf = cfg_mod.load(str(self.config_path))
+        hitl.notify(self.state_root, other, loome_root=self.root, handoff_cfg=conf.delivery["handoff"],
+                    delivery_cfg=conf.delivery)
+        self.notify_new()
+        self.assertEqual(len(self.sent()), 1)
+        self.assertNotEqual(self.sent()[0]["title"], "other")
+        self.assertTrue(hitl.get(self.state_root, other["id"])["queued"])
+
+    def test_warnings_keep_the_saved_set_from_shrinking(self):
+        self.notify_new()
+        empty = {"enabled_stages": {"checks": "suggest"}, "next_actions": []}
+        self.notify_new(empty, warnings=["collector failed"])
+        self.assertEqual(self.saved_keys(), ["derive_checks_from_findings:abcd1234"])
+        self.notify_new(empty)
+        self.assertEqual(self.saved_keys(), [])
+
+    def test_identity_prefers_fingerprint_over_a_repeated_rule_id(self):
+        keys = feedback_keys([{"action": "derive_checks_from_findings", "items": [
+            {"id": "HA-1", "fingerprint": "aaaa1111", "summary": "one"},
+            {"id": "HA-1", "fingerprint": "bbbb2222", "summary": "two"}]}])
+        self.assertEqual(len(keys), 2)
+
+
+def _open(case):
+    return [i for i in hitl.list_items(case.state_root, status="open")]
+
+
+def feedback_keys(next_actions):
+    import feedback as feedback_mod
+    return feedback_mod.actionable_keys(next_actions)
 
 
 class PipelineTriggerConfigTests(FeedbackBase):
@@ -224,9 +326,9 @@ class HookBase(FeedbackBase):
     def fake_spawn(self, config, state_root, fd):
         self.calls.append((config, state_root))
 
-    def fire(self, now=1_000_000.0, cwd=None, **extra):
+    def fire(self, now=1_000_000.0, cwd=None, spawn=None, **extra):
         return trigger.handle({"cwd": str(cwd or self.repo), **extra}, core=self.core, user_root=self.user_root,
-                              spawn=self.fake_spawn, now=now)
+                              spawn=spawn or self.fake_spawn, now=now)
 
 
 class HookDecisionTests(HookBase):
@@ -314,12 +416,47 @@ class HookProcessTests(HookBase):
         while time.time() < deadline and not rec.is_file():
             time.sleep(0.2)
         self.assertTrue(rec.is_file(), "background reconcile did not finish")
+        status = next((self.state_root / "feedback").glob("trigger-*.status.json"), None)
+        deadline = time.time() + 20
+        while status is None and time.time() < deadline:
+            time.sleep(0.2)
+            status = next((self.state_root / "feedback").glob("trigger-*.status.json"), None)
+        self.assertIsNotNone(status)
+        self.assertEqual(json.loads(status.read_text())["exit_code"], 0)
         # An immediate second stop is debounced: no second stamp change.
-        stamps = sorted((self.state_root / "feedback").glob("trigger-*.json"))
+        stamps = sorted(p for p in (self.state_root / "feedback").glob("trigger-*.json")
+                        if not p.name.endswith(".status.json"))
         self.assertEqual(len(stamps), 1)
         before = stamps[0].read_text()
         self.run_hook({"cwd": str(self.repo)})
         self.assertEqual(stamps[0].read_text(), before)
+
+
+class HookChildTests(HookBase):
+    def test_second_trigger_is_running_while_the_child_lives(self):
+        sleeper = [sys.executable, "-c", "import time; time.sleep(4)"]
+        with mock.patch.object(trigger, "child_argv", return_value=sleeper):
+            self.assertEqual(self.fire(spawn=trigger._spawn, now=1_000_000), "started")
+            # Past the interval, so only the inherited lock can say no.
+            self.assertEqual(self.fire(spawn=trigger._spawn, now=1_000_000 + 3600), "running")
+            self.assertEqual(self.fire(spawn=trigger._spawn, now=1_000_000 + 7200), "running")
+            deadline = time.time() + 20
+            state = "running"
+            while state == "running" and time.time() < deadline:
+                time.sleep(0.3)
+                state = self.fire(spawn=trigger._spawn, now=1_000_000 + 10_800)
+        self.assertEqual(state, "started")
+
+    def test_exit_status_and_stderr_tail_are_recorded_privately(self):
+        status = self.tmp / "st" / "trigger.status.json"
+        bad = [sys.executable, "-c", "import sys; sys.stderr.write('boom token=abcdefghijklmnop1234'); sys.exit(3)"]
+        self.assertEqual(trigger.run_and_record(status, bad), 3)
+        doc = json.loads(status.read_text())
+        self.assertEqual(doc["exit_code"], 3)
+        self.assertIn("boom", doc["stderr_tail"])
+        self.assertEqual(stat.S_IMODE(status.stat().st_mode), 0o600)
+        self.assertEqual(trigger.run_and_record(status, [sys.executable, "-c", "pass"]), 0)
+        self.assertEqual(json.loads(status.read_text())["exit_code"], 0)
 
 
 class HookRegistrationTests(unittest.TestCase):

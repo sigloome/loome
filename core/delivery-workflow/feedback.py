@@ -10,7 +10,9 @@ Python standard library only; names no host tool.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -931,7 +933,8 @@ def last_notified_path(state_root: Path) -> Path:
 
 def _item_identity(item: dict) -> str | None:
     """The identity feedback.py already gives an item: record id, group/finding fingerprint, intake ref, alias."""
-    for key in ("id", "fingerprint", "ref", "alias"):
+    # A fingerprint is unique per finding or group; a finding's `id` is its rule ID and repeats (HA-1).
+    for key in ("fingerprint", "id", "ref", "alias"):
         val = item.get(key)
         if isinstance(val, str) and val:
             return val
@@ -974,11 +977,39 @@ def notify_delta(conf, state_root: Path, next_actions: list[dict]) -> dict:
     return {"new": new, "counts": counts, "current": sorted(current), "stale": bool(seen - set(current))}
 
 
-def commit_notified(conf, state_root: Path, keys: list[str], *, now_dt: dt.datetime | None = None) -> None:
-    """Persist the notified set for this project (0600, atomic). Writes nothing when it would stay empty."""
+@contextlib.contextmanager
+def notify_lock(state_root: Path):
+    """Exclusive lock over read-compute-send-save of one notification, across cron and hook runs.
+
+    Separate from the feedback lock so a slow outlet never blocks the signal hook's appends.
+    """
+    fdir, _ = signals_mod._check_feedback_dirs(state_root, create=True)
+    lock_file = fdir / ".notify.lock"
+    signals_mod._reject_symlink(lock_file)
+    fd = os.open(str(lock_file), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def commit_notified(conf, state_root: Path, keys: list[str], *, shrink: bool = True,
+                    now_dt: dt.datetime | None = None) -> None:
+    """Persist the notified set for this project (0600, atomic); call under `notify_lock`.
+
+    `shrink=False` (the run had collector warnings, so `keys` may be incomplete) only adds to the saved set.
+    Writes nothing when it would stay empty.
+    """
     pk = _project_key(conf)
     with signals_mod._feedback_lock(state_root):
         projects = _read_notified(state_root)
+        keys = set(keys)
+        if not shrink:
+            keys |= set((projects.get(pk) or {}).get("keys") or [])
         if not keys and pk not in projects:
             return
         projects[pk] = {"at": (now_dt or dt.datetime.now(dt.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),

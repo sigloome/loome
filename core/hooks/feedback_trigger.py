@@ -84,15 +84,46 @@ def _state_root(install: Path) -> Path:
     return signal_hook._resolve_state_root(install)
 
 
+def child_argv(config: Path) -> list[str]:
+    return [sys.executable, "-B", str(DELIVERY_DIR / "delivery.py"), "--config", str(config),
+            "feedback", "reconcile", "--notify"]
+
+
+def _status_path(state_root: Path, project: str) -> Path:
+    tag = hashlib.sha256(project.encode("utf-8")).hexdigest()[:16]
+    return state_root / "feedback" / f"trigger-{tag}.status.json"
+
+
 def _spawn(config: Path, state_root: Path, lock_fd: int) -> None:
-    """Start `delivery.py feedback reconcile --notify` detached; the child inherits (and so keeps) the lock."""
+    """Start the reconcile detached, through this script's `--run` mode, which records how it ended.
+
+    The wrapper inherits (and so keeps) the lock descriptor until the reconcile exits.
+    """
     env = dict(os.environ, LOOME_STATE_ROOT=str(state_root))
+    status = _status_path(state_root, str(config.parents[2].resolve()))
     subprocess.Popen(
-        [sys.executable, "-B", str(DELIVERY_DIR / "delivery.py"), "--config", str(config),
-         "feedback", "reconcile", "--notify"],
+        [sys.executable, "-B", str(Path(__file__).resolve()), "--run", str(status), "--", *child_argv(config)],
         cwd=str(config.parents[2]), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, pass_fds=(lock_fd,),
     )
+
+
+def run_and_record(status: Path, argv: list[str]) -> int:
+    """Run `argv`, then write `{finished_at, exit_code, stderr_tail}` (redacted, 0600) to `status`."""
+    import signals as signals_mod  # noqa: PLC0415
+
+    try:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              text=True, errors="replace")
+        code, tail = proc.returncode, (proc.stderr or "")[-600:]
+    except OSError as exc:
+        code, tail = 127, str(exc)[-600:]
+    doc = {"finished_at": time.time(), "exit_code": code, "stderr_tail": signals_mod.redact(tail, 600)}
+    try:
+        signals_mod._write_atomic(status, json.dumps(doc, ensure_ascii=False) + "\n", mode=0o600)
+    except Exception:  # noqa: BLE001 - recording is best effort
+        pass
+    return code
 
 
 def start_if_due(plan: dict, state_root: Path, *, now: float | None = None, spawn=_spawn) -> str:
@@ -144,6 +175,9 @@ def handle(payload: dict, *, core: Path = CORE, user_root: Path | None = None, s
 
 
 def main() -> int:
+    if len(sys.argv) > 3 and sys.argv[1] == "--run" and sys.argv[3] == "--":
+        run_and_record(Path(sys.argv[2]), sys.argv[4:])
+        return 0
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}

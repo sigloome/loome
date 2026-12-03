@@ -1045,48 +1045,72 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
     return out
 
 
-def feedback_open_notice(conf, sr, title, body, *, now_dt=None, loome_root=None) -> dict:
-    """Open one feedback notice (origin notice/feedback), send it through the HITL outlets, close it at once.
+def _open_feedback_notices(sr) -> list[dict]:
+    return [h for h in hitl_items.list_items(sr, status="open")
+            if (h.get("origin") or {}).get("kind") == "notice" and (h.get("origin") or {}).get("record_kind") == "feedback"]
 
-    Same pattern as the `intake push` overview: routing, G1 to G4 and the outlets are the HITL loop's.
+
+def feedback_open_notice(conf, sr, title, body, *, source="digest", now_dt=None, loome_root=None) -> dict:
+    """Open one feedback notice (origin notice/feedback), send it through the HITL outlets, close it once delivered.
+
+    Same pattern as the `intake push` overview, but a notice no outlet took (send error, `hold`) stays open
+    and queued, so a later flush retries it; `delivered` says whether the owner can have it. Call under
+    `feedback.notify_lock`. Only this notice and earlier undelivered digests are flushed (batching of other
+    sources is left alone). An older undelivered reconcile notice is superseded by a new one (it has the same
+    items and more).
     """
     delivery = conf.delivery
     handoff_cfg = delivery.get("handoff") if isinstance(delivery.get("handoff"), dict) else {}
     ctx = {"loome_root": loome_root or LOOME_ROOT, "handoff_cfg": handoff_cfg, "delivery_cfg": delivery}
-    for h in hitl_items.list_items(sr, status="open"):  # a notice left open by an interrupted run
-        origin = h.get("origin") or {}
-        if origin.get("kind") == "notice" and origin.get("record_kind") == "feedback":
-            hitl_items.close_item(sr, h["id"], reason="notice", by="feedback")
+    retry = set()
+    for h in _open_feedback_notices(sr):
+        if source == "reconcile" == (h.get("origin") or {}).get("source") or not (
+                h.get("queued") and h.get("policy") in (None, "send")):
+            hitl_items.close_item(sr, h["id"], reason="superseded", by="feedback")
+        else:
+            retry.add(h["id"])
     notice = hitl_items.open_item(
         sr, hitl_type="triage_decision", title=title, body=body,
-        origin={"kind": "notice", "record_kind": "feedback"}, now=now_dt)
-    try:
-        hitl_items.notify(sr, notice, **ctx)
-        flushed = hitl_items.flush(sr, **ctx)
-    finally:
+        origin={"kind": "notice", "record_kind": "feedback", "source": source}, now=now_dt)
+    action = hitl_items.notify(sr, notice, **ctx).get("action")
+    flushed = hitl_items.flush(sr, only=retry | {notice["id"]}, **ctx)
+    cur = hitl_items.get(sr, notice["id"])
+    delivered = bool(cur.get("sent")) or action == "drop"  # `drop` is the owner's own policy: nothing to retry
+    if delivered:
         hitl_items.close_item(sr, notice["id"], reason="notice", by="feedback")
-    return {"notice": notice["id"], "flushed": flushed}
+    return {"notice": notice["id"], "delivered": delivered, "held": action == "hold",
+            "errors": cur.get("send_errors") or {}, "flushed": flushed}
 
 
-def feedback_notify_new(conf, sr, result, *, now_dt=None, loome_root=None) -> dict:
+def feedback_notify_new(conf, sr, result, *, warnings=None, now_dt=None, loome_root=None) -> dict:
     """Notify the owner once about actionable `next_actions` items not notified before (`reconcile --notify`).
 
     Stages in off/observe never reach `next_actions` (PS-1); nothing is written when none are enabled.
-    The notified set is saved only after the notice went through the HITL loop.
+    Read, send and save run under `feedback.notify_lock`; the notified set is saved only when an outlet took the
+    notice, and does not shrink when the run had collector warnings.
     """
     out = {"notified": 0, "notice": None, "reason": None}
     if not result.get("enabled_stages"):
         out["reason"] = "no_enabled_stages"
         return out
-    delta = feedback_mod.notify_delta(conf, sr, result.get("next_actions") or [])
-    if delta["new"]:
-        sent = feedback_open_notice(conf, sr, feedback_mod.notice_title(conf, len(delta["new"])),
-                                    feedback_mod.notice_body(delta), now_dt=now_dt, loome_root=loome_root)
-        out.update(notified=len(delta["new"]), notice=sent["notice"], flushed=sent["flushed"])
-    else:
-        out["reason"] = "no_new_items"
-    if delta["new"] or delta["stale"]:
-        feedback_mod.commit_notified(conf, sr, delta["current"], now_dt=now_dt)
+    with feedback_mod.notify_lock(sr):
+        delta = feedback_mod.notify_delta(conf, sr, result.get("next_actions") or [])
+        if delta["new"]:
+            sent = feedback_open_notice(conf, sr, feedback_mod.notice_title(conf, len(delta["new"])),
+                                        feedback_mod.notice_body(delta), source="reconcile",
+                                        now_dt=now_dt, loome_root=loome_root)
+            out.update(notice=sent["notice"], delivered=sent["delivered"], errors=sent["errors"])
+            if not sent["delivered"]:
+                out["reason"] = "held" if sent["held"] else "not_delivered"
+                return out
+            out["notified"] = len(delta["new"])
+        else:
+            out["reason"] = "no_new_items"
+            for h in _open_feedback_notices(sr):
+                if (h.get("origin") or {}).get("source") == "reconcile":
+                    hitl_items.close_item(sr, h["id"], reason="superseded", by="feedback")
+        if delta["new"] or (delta["stale"] and not warnings):
+            feedback_mod.commit_notified(conf, sr, delta["current"], shrink=not warnings, now_dt=now_dt)
     return out
 
 
@@ -1309,7 +1333,7 @@ def run(a):
             out = feedback_mod.reconcile(conf, db, sr, retention_days=a.retention_days)
             warnings.extend(out.pop("warnings", []) or [])
             if a.notify:
-                out["notify"] = feedback_notify_new(conf, sr, out)
+                out["notify"] = feedback_notify_new(conf, sr, out, warnings=warnings)
             return out, warnings
         if a.fcmd == "notify":
             body_path = Path(a.body_file)
@@ -1318,7 +1342,8 @@ def run(a):
             body = body_path.read_text(encoding="utf-8")
             if not body.strip():
                 raise feedback_mod.FeedbackError("--body-file is empty", "usage")
-            return feedback_open_notice(conf, sr, a.title or "反馈汇总", body), warnings
+            with feedback_mod.notify_lock(sr):
+                return feedback_open_notice(conf, sr, a.title or "反馈汇总", body), warnings
         if a.fcmd == "draft":
             extra: dict[str, str] = {}
             for pair in a.field or []:
