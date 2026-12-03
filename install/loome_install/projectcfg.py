@@ -185,21 +185,50 @@ def has_config(project: Path, install_root: Path | None = None) -> bool:
     return _shares_central(project, place) and _central_cfg(place, project) is not None
 
 
+_NOTED: set[str] = set()
+
+
+def _belongs_to(found: ProjectConfig, slug: str) -> bool:
+    if found.slug == slug:
+        return True
+    try:
+        named = (json.loads((found.config_dir / "project.json").read_text(encoding="utf-8"))
+                 .get("delivery") or {}).get("project")
+    except (OSError, ValueError, AttributeError):
+        named = None
+    return named == slug or slug in remote_config_slugs(found.project_root)
+
+
 def project_config(path: str | Path | None, install_root: Path | None = None,
                    mapped: bool = True) -> ProjectConfig | None:
     """The config of the project `path` belongs to, or None. See the module docstring for the order.
-    With `mapped` off only the checkout's own config counts (what a project repo's clone has)."""
+    With `mapped` off only the checkout's own config counts (what a project repo's clone has).
+    When the recorded central worktree is missing, a result that belongs to the central project
+    (its slug, `delivery.project`, or a slug its remote default branch holds) is withheld with a
+    one-time note; other projects keep their own config."""
     if path is None:
         return None
     root = Path(install_root) if install_root else default_root()
+    found = _resolve(path, root, mapped)
+    gone = missing_central(root) if found is not None else None
+    if gone is None:
+        return found
+    slug = environment(root).get("central_slug")
+    if not safe_slug(slug):
+        slug = gone.name
+    if not _belongs_to(found, slug):
+        return found
+    if str(gone) not in _NOTED:
+        _NOTED.add(str(gone))
+        print(f"loome: the recorded central config worktree {gone} is missing, so no local project "
+              "config is used for this project; recreate it with `loome sync --central-from "
+              "<project repo>`", file=sys.stderr)
+    return None
+
+
+def _resolve(path: str | Path, root: Path, mapped: bool) -> ProjectConfig | None:
     top = toplevel(Path(path))
     if top is None:
-        return None
-    gone = missing_central(root)
-    if gone is not None:  # a recorded central place that is not there: no (possibly stale) local copy
-        print(f"loome: the recorded central config worktree {gone} is missing, so no local project "
-              "config is used; recreate it with `loome sync --central-from <project repo>`",
-              file=sys.stderr)
         return None
     place = central_place(root)
     if _shares_central(top, place):

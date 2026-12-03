@@ -155,10 +155,31 @@ class MissingCentralTests(CentralConfigCase):
         feature = self.feature_branch()
         self.make_central()
         shutil.rmtree(self.central)  # the recorded worktree is gone
+        projectcfg._NOTED.clear()
         with mock.patch("sys.stderr", new=io.StringIO()) as err:
             self.assertIsNone(projectcfg.project_config(feature, self.root))
             self.assertIsNone(projectcfg.project_config(self.proj, self.root))
         self.assertIn("loome sync --central-from", err.getvalue())
+        self.assertEqual(err.getvalue().count("loome sync --central-from"), 1)  # once per process
+
+    def test_central_project_without_delivery_project_is_matched_by_its_remote(self):
+        feature = self.feature_branch()
+        self.make_central()
+        (feature / ".loome/config/project.json").write_text("{}")
+        shutil.rmtree(self.central)
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertIsNone(projectcfg.project_config(feature, self.root))
+
+    def test_unrelated_project_keeps_its_config_while_the_central_worktree_is_missing(self):
+        self.make_central()
+        shutil.rmtree(self.central)
+        other = self.git_init(self.tmp / "other")
+        (other / ".loome/config").mkdir(parents=True)
+        (other / ".loome/config/project.json").write_text(json.dumps({"delivery": {"project": "b"}}))
+        with mock.patch("sys.stderr", new=io.StringIO()) as err:
+            found = projectcfg.project_config(other, self.root)
+        self.assertEqual(found.config_dir, other / ".loome/config")
+        self.assertEqual(err.getvalue(), "")
 
     def test_doctor_warns_that_the_recorded_central_worktree_is_missing(self):
         from loome_install import common, sync
