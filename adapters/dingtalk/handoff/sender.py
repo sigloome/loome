@@ -80,6 +80,20 @@ def _format_mentions(body: str, mentions: list[Any] | None) -> str:
     return f"{' '.join(tags)}\n{body}"
 
 
+RESOLVE_ATTEMPTS = 3
+DWS_VALIDATION_EXIT = 3
+
+
+def _is_validation_error(text: str) -> bool:
+    """dws's structured error envelope: `{"error": {"category": "validation", ...}}`."""
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return False
+    err = obj.get("error") if isinstance(obj, dict) else None
+    return isinstance(err, dict) and err.get("category") == "validation"
+
+
 def build_command(
     draft: dict[str, Any],
     content: str,
@@ -156,16 +170,22 @@ def send(
         draft, content, dry_run=dry_run, dws_bin=bin_name, send_mode=eff_mode, robot_code=eff_robot,
     )
 
-    try:
-        proc = run_cmd(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        raise HandoffError(f"DingTalk dws send timed out after {timeout}s", "send_timeout") from exc
-    except OSError as exc:
-        raise HandoffError(f"cannot run {bin_name}: {exc}", "send_failed") from exc
+    # dws resolves a userId through a contact search that intermittently misses; it then
+    # exits with a validation error before anything is sent, so the DM send is retried.
+    attempts = RESOLVE_ATTEMPTS if draft.get("target_kind") == "dm" and "--as=user" in cmd else 1
+    for attempt in range(attempts):
+        try:
+            proc = run_cmd(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise HandoffError(f"DingTalk dws send timed out after {timeout}s", "send_timeout") from exc
+        except OSError as exc:
+            raise HandoffError(f"cannot run {bin_name}: {exc}", "send_failed") from exc
 
-    stdout = (getattr(proc, "stdout", None) or "").strip()
-    stderr = (getattr(proc, "stderr", None) or "").strip()
-    rc = getattr(proc, "returncode", 1)
+        stdout = (getattr(proc, "stdout", None) or "").strip()
+        stderr = (getattr(proc, "stderr", None) or "").strip()
+        rc = getattr(proc, "returncode", 1)
+        if not (rc == DWS_VALIDATION_EXIT and _is_validation_error(stderr or stdout)) or attempt + 1 >= attempts:
+            break
     if rc != 0:
         detail = stderr or stdout or f"exit status {rc}"
         raise HandoffError(f"DingTalk dws failed (exit {rc}): {detail}", "send_failed")
