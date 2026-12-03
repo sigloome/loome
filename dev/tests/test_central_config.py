@@ -392,6 +392,13 @@ class EntryPointTests(CentralConfigCase):
                       "print(str(r[0]))")
         self.assertEqual(Path(out).resolve(), other.resolve())  # cfg.parent, as before
 
+    def test_pre_push_check_env_override_at_a_central_path_roots_at_the_pushed_checkout(self):
+        self.env["LOOME_PROJECT_CONFIG"] = str(self.central / CENTRAL_CFG / "project.json")
+        out = self.py("import pre_push_check as m; r = m.resolve_project_and_repo("
+                      f"Path({str(self.feature)!r}), install_root=Path({str(self.root)!r}));"
+                      "print(str(r[0]))")
+        self.assertEqual(Path(out).resolve(), self.feature.resolve())
+
     def test_feedback_trigger_reads_the_central_config(self):
         out = self.py("import feedback_trigger as m;"
                       f"print(m._project_config({str(self.feature)!r}, Path({str(self.root / 'core')!r})))")

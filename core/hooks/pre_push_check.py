@@ -82,6 +82,22 @@ def _legacy_lookup(repo_root: Path, primary_root: Path, install_root: Path):
     return None, None
 
 
+def _central_env_root(repo_root: Path, install_root: Path) -> Path:
+    """The project root for a LOOME_PROJECT_CONFIG that names a central config: the resolver's root
+    for the checkout being pushed, which is the checkout itself (never the central worktree)."""
+    inst_dir = str(install_root / "install")
+    sys.path.insert(0, inst_dir)
+    try:
+        from loome_install import projectcfg  # noqa: PLC0415
+        found = projectcfg.project_config(repo_root, install_root)
+        return found.project_root if found is not None else repo_root
+    except Exception:  # noqa: BLE001
+        return repo_root
+    finally:
+        if sys.path and sys.path[0] == inst_dir:
+            sys.path.pop(0)
+
+
 def resolve_project_and_repo(target: Path, install_root: Path = INSTALL_ROOT) -> tuple[Path | None, Path | None, str]:
     """Return (project_root, project_config_path, logical_repo_name)."""
     top_str = _git(target, "rev-parse", "--show-toplevel")
@@ -95,7 +111,11 @@ def resolve_project_and_repo(target: Path, install_root: Path = INSTALL_ROOT) ->
         cand = Path(env_cfg).expanduser()
         if not cand.is_symlink() and cand.is_file():
             cfg = cand.resolve()
-            proj_root = cfg.parents[2] if len(cfg.parents) >= 3 and cfg.parent.name == "config" else cfg.parent
+            if (len(cfg.parents) >= 4 and cfg.parent.name == "config"
+                    and cfg.parents[2].name == "projects" and cfg.parents[3].name == ".loome"):
+                proj_root = _central_env_root(repo_root, install_root)  # a central config path
+            else:
+                proj_root = cfg.parents[2] if len(cfg.parents) >= 3 and cfg.parent.name == "config" else cfg.parent
 
     if cfg is None:
         # One resolver (loome_install.projectcfg): the central place, else the legacy
