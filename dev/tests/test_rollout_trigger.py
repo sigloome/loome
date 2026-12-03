@@ -215,9 +215,9 @@ class RolloutAndTriggerTests(LoomeTestCase):
 
     def test_decision_record_has_2026_12_01_rollout_entry(self):
         index = (REPO / "docs" / "decisions.md").read_text(encoding="utf-8")
-        topic = (REPO / "docs" / "decisions" / "delivery-workflow.md").read_text(encoding="utf-8")
+        topic = (REPO / "docs" / "decisions" / "feedback-chain.md").read_text(encoding="utf-8")
         slug = "2026-12-01-automatic-feedback-chain-default-agent-cronjob-trigger-and-rollout"
-        self.assertIn(f"decisions/delivery-workflow.md#{slug}", index)
+        self.assertIn(f"decisions/feedback-chain.md#{slug}", index)
         self.assertIn("## 2026-12-01 (automatic feedback chain: default agent cronjob trigger and rollout)", topic)
         self.assertIn("use cronjob in agents by default", topic)
 

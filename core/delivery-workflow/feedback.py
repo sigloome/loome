@@ -918,6 +918,90 @@ def reconcile(
     return result
 
 
+# -- Notify: which actionable items the owner has not been told about yet -------
+
+
+LAST_NOTIFIED_NAME = "last-notified.json"
+NOTICE_TITLE_ITEMS = 5
+
+
+def last_notified_path(state_root: Path) -> Path:
+    return signals_mod.feedback_dir(state_root) / LAST_NOTIFIED_NAME
+
+
+def _item_identity(item: dict) -> str | None:
+    """The identity feedback.py already gives an item: record id, group/finding fingerprint, intake ref, alias."""
+    for key in ("id", "fingerprint", "ref", "alias"):
+        val = item.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def actionable_keys(next_actions: list[dict]) -> dict[str, dict]:
+    """`<action>:<identity>` -> {action, title} for every item of `next_actions` (already stage-filtered, PS-1)."""
+    out: dict[str, dict] = {}
+    for act in next_actions:
+        for item in act.get("items") or []:
+            ident = _item_identity(item) if isinstance(item, dict) else None
+            if ident is None:
+                continue
+            title = item.get("title") or item.get("sample_detail") or item.get("summary") or ident
+            out[f"{act['action']}:{ident}"] = {"action": act["action"], "title": str(title)}
+    return out
+
+
+def _read_notified(state_root: Path) -> dict:
+    path = last_notified_path(state_root)
+    if signals_mod.feedback_dir(state_root).is_symlink() or path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    projects = doc.get("projects") if isinstance(doc, dict) else None
+    return projects if isinstance(projects, dict) else {}
+
+
+def notify_delta(conf, state_root: Path, next_actions: list[dict]) -> dict:
+    """Items of `next_actions` not in this project's last-notified set (`new`) and per-action counts of them."""
+    current = actionable_keys(next_actions)
+    seen = set((_read_notified(state_root).get(_project_key(conf)) or {}).get("keys") or [])
+    new = [{"key": k, **v} for k, v in current.items() if k not in seen]
+    counts: dict[str, int] = {}
+    for n in new:
+        counts[n["action"]] = counts.get(n["action"], 0) + 1
+    return {"new": new, "counts": counts, "current": sorted(current), "stale": bool(seen - set(current))}
+
+
+def commit_notified(conf, state_root: Path, keys: list[str], *, now_dt: dt.datetime | None = None) -> None:
+    """Persist the notified set for this project (0600, atomic). Writes nothing when it would stay empty."""
+    pk = _project_key(conf)
+    with signals_mod._feedback_lock(state_root):
+        projects = _read_notified(state_root)
+        if not keys and pk not in projects:
+            return
+        projects[pk] = {"at": (now_dt or dt.datetime.now(dt.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "keys": sorted(keys)}
+        signals_mod._write_atomic(last_notified_path(state_root),
+                                  json.dumps({"projects": projects}, indent=2, ensure_ascii=False) + "\n", mode=0o600)
+
+
+def notice_title(conf, count: int) -> str:
+    return f"反馈待处理（{getattr(conf, 'project', None) or 'project'}）：新增 {count} 条"
+
+
+def notice_body(delta: dict) -> str:
+    """Counts per action, the newest few titles, and how to act. Structural fields only."""
+    lines = [f"{act}: {n}" for act, n in sorted(delta["counts"].items())]
+    shown = delta["new"][-NOTICE_TITLE_ITEMS:]
+    lines.append("")
+    lines.extend(f"- {n['title']}" for n in reversed(shown))
+    lines.append("")
+    lines.append("在项目里运行 skill `reconciling-feedback` 处理；否则每日定时运行会继续汇总。")
+    return "\n".join(lines)
+
+
 # -- Step 8: harness feedback report (draft & confirmed send, §7) ------------
 
 

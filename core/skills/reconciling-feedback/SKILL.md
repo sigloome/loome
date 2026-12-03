@@ -58,7 +58,17 @@ Runs the agent half of the automatic feedback chain on top of the deterministic 
 | RC-4 | The report to the person contains only decisions and drafts to confirm, grouped, each with a recommendation; nothing about stages that are off | C | Must-fix |
 | RC-5 | Nothing was sent outside and no config was changed without the person's confirmation in this run | C | Must-fix |
 
+### RN — notifying the owner
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| RN-1 | After a scheduled run the digest is pushed with `delivery.py feedback notify --body-file <file> [--title T]` (one owner notice through the HITL outlets), not left only in the session | Scheduled or unattended run with something to report | Must-fix |
+| RN-2 | The digest body carries counts, titles and the next step only; it names nothing from a stage in `off` (PS-1) and no raw transcript text | RN-1 | Must-fix |
+| RN-3 | `feedback reconcile --notify` is used instead of `notify` when the run only needs the deterministic "new actionable items" notice; it stays silent when nothing is new | Deterministic runs (completion trigger, launchd, cron) | Suggestion |
+
 ## Trigger setup (print only — never install automatically)
+
+Two triggers run together. The **completion trigger** is built in: the `feedback-trigger` hook on `stop` starts a background `feedback reconcile --notify` after an agent finishes a turn (debounced, `delivery.pipeline.trigger.min_interval_minutes`, default 30; nothing to set up). The **daily schedule** below is the default scheduled trigger and the safety net for days without sessions.
 
 ### RT — reconcile trigger setup rubric
 

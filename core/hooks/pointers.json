@@ -48,6 +48,12 @@
     },
     {
       "kind": "hook",
+      "id": "feedback-trigger",
+      "event": "stop",
+      "command": "f=\"{loome}/core/hooks/feedback_trigger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\""
+    },
+    {
+      "kind": "hook",
       "id": "capture-ask",
       "event": "post_tool_use",
       "matcher": "AskUserQuestion",

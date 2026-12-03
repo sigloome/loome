@@ -660,6 +660,11 @@ def build_parser() -> argparse.ArgumentParser:
     fsub = fp.add_subparsers(dest="fcmd", required=True)
     s = fsub.add_parser("reconcile", help="collect signals, group, update telemetry intake, sync checks, list next_actions")
     s.add_argument("--retention-days", type=int, default=signals_mod.RETENTION_DAYS)
+    s.add_argument("--notify", action="store_true",
+                   help="after reconciling, tell the owner (one HITL notice) about actionable items not notified before")
+    s = fsub.add_parser("notify", help="open one owner notice with a given body (a digest) through the HITL outlets")
+    s.add_argument("--body-file", required=True, help="Markdown/text file holding the notice body")
+    s.add_argument("--title", help="notice title (default: feedback digest)")
     s = fsub.add_parser("draft", help="write a redacted Markdown issue/comment draft for a harness signal group")
     s.add_argument("fingerprint", help="signal group fingerprint (bare or fp:<fingerprint>)")
     s.add_argument("--title", help="override draft title (redacted)")
@@ -1040,6 +1045,51 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
     return out
 
 
+def feedback_open_notice(conf, sr, title, body, *, now_dt=None, loome_root=None) -> dict:
+    """Open one feedback notice (origin notice/feedback), send it through the HITL outlets, close it at once.
+
+    Same pattern as the `intake push` overview: routing, G1 to G4 and the outlets are the HITL loop's.
+    """
+    delivery = conf.delivery
+    handoff_cfg = delivery.get("handoff") if isinstance(delivery.get("handoff"), dict) else {}
+    ctx = {"loome_root": loome_root or LOOME_ROOT, "handoff_cfg": handoff_cfg, "delivery_cfg": delivery}
+    for h in hitl_items.list_items(sr, status="open"):  # a notice left open by an interrupted run
+        origin = h.get("origin") or {}
+        if origin.get("kind") == "notice" and origin.get("record_kind") == "feedback":
+            hitl_items.close_item(sr, h["id"], reason="notice", by="feedback")
+    notice = hitl_items.open_item(
+        sr, hitl_type="triage_decision", title=title, body=body,
+        origin={"kind": "notice", "record_kind": "feedback"}, now=now_dt)
+    try:
+        hitl_items.notify(sr, notice, **ctx)
+        flushed = hitl_items.flush(sr, **ctx)
+    finally:
+        hitl_items.close_item(sr, notice["id"], reason="notice", by="feedback")
+    return {"notice": notice["id"], "flushed": flushed}
+
+
+def feedback_notify_new(conf, sr, result, *, now_dt=None, loome_root=None) -> dict:
+    """Notify the owner once about actionable `next_actions` items not notified before (`reconcile --notify`).
+
+    Stages in off/observe never reach `next_actions` (PS-1); nothing is written when none are enabled.
+    The notified set is saved only after the notice went through the HITL loop.
+    """
+    out = {"notified": 0, "notice": None, "reason": None}
+    if not result.get("enabled_stages"):
+        out["reason"] = "no_enabled_stages"
+        return out
+    delta = feedback_mod.notify_delta(conf, sr, result.get("next_actions") or [])
+    if delta["new"]:
+        sent = feedback_open_notice(conf, sr, feedback_mod.notice_title(conf, len(delta["new"])),
+                                    feedback_mod.notice_body(delta), now_dt=now_dt, loome_root=loome_root)
+        out.update(notified=len(delta["new"]), notice=sent["notice"], flushed=sent["flushed"])
+    else:
+        out["reason"] = "no_new_items"
+    if delta["new"] or delta["stale"]:
+        feedback_mod.commit_notified(conf, sr, delta["current"], now_dt=now_dt)
+    return out
+
+
 def run(a):
     warnings = []
     if a.cmd in pure.COMMANDS:
@@ -1258,7 +1308,17 @@ def run(a):
         if a.fcmd == "reconcile":
             out = feedback_mod.reconcile(conf, db, sr, retention_days=a.retention_days)
             warnings.extend(out.pop("warnings", []) or [])
+            if a.notify:
+                out["notify"] = feedback_notify_new(conf, sr, out)
             return out, warnings
+        if a.fcmd == "notify":
+            body_path = Path(a.body_file)
+            if body_path.is_symlink() or not body_path.is_file():
+                raise feedback_mod.FeedbackError(f"--body-file {a.body_file!r} is not a regular file", "usage")
+            body = body_path.read_text(encoding="utf-8")
+            if not body.strip():
+                raise feedback_mod.FeedbackError("--body-file is empty", "usage")
+            return feedback_open_notice(conf, sr, a.title or "反馈汇总", body), warnings
         if a.fcmd == "draft":
             extra: dict[str, str] = {}
             for pair in a.field or []:

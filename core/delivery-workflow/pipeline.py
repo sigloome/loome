@@ -62,9 +62,10 @@ PROVIDERS = ("default", "external")
 DEFAULT_PRESET = "minimal@1"
 DEFAULT_THRESHOLDS = {"group_count": 3, "group_sessions": 2, "window_days": 14}
 DEFAULT_HYGIENE = {"stale_telemetry_days": 30, "stale_work_days": 60, "needs_info_grace_days": 14}
+DEFAULT_TRIGGER = {"min_interval_minutes": 30}
 DEFAULT_DESTINATION = "origin"
 
-PROJECT_KEYS = {"preset", "stages", "checks", "thresholds", "thresholds_by_kind", "hygiene", "person_approval"}
+PROJECT_KEYS = {"preset", "stages", "checks", "thresholds", "thresholds_by_kind", "hygiene", "trigger", "person_approval"}
 SIGNAL_KINDS = (
     "tool_error", "permission", "nudge", "correction", "bot_failure",
     "test_failure", "flake", "review_finding", "decision_conflict",
@@ -467,6 +468,26 @@ def resolve(
                         hygiene[k] = v
                         hygiene_sources[k] = "project"
 
+    # Completion trigger (core/hooks/feedback_trigger.py): minimum minutes between background reconciles.
+    trigger = dict(DEFAULT_TRIGGER)
+    trigger_sources = {k: "default" for k in DEFAULT_TRIGGER}
+    proj_trigger = proj.get("trigger")
+    if proj_trigger is not None:
+        if not isinstance(proj_trigger, dict):
+            errors.append("delivery.pipeline.trigger must be an object")
+        else:
+            extra = sorted(set(proj_trigger) - set(DEFAULT_TRIGGER))
+            if extra:
+                errors.append(f"delivery.pipeline.trigger: unknown key(s) {', '.join(extra)}")
+            for k in DEFAULT_TRIGGER:
+                if k in proj_trigger:
+                    v = proj_trigger[k]
+                    if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                        errors.append(f"delivery.pipeline.trigger.{k} must be a positive integer")
+                    else:
+                        trigger[k] = v
+                        trigger_sources[k] = "project"
+
     # person_approval (§4.3, Q3).
     person_approval = bool(preset_data.get("person_approval", True))
     pa_source = f"preset:{preset_id}" if "person_approval" in preset_data else "default"
@@ -540,6 +561,7 @@ def resolve(
         "thresholds": {**thresholds, "sources": threshold_sources},
         "thresholds_by_kind": thresholds_by_kind,
         "hygiene": {**hygiene, "sources": hygiene_sources},
+        "trigger": {**trigger, "sources": trigger_sources},
         "person_approval": {"value": person_approval, "source": pa_source},
         "sessions": {
             "value": sessions_val,
