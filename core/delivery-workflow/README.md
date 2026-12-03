@@ -46,7 +46,7 @@ Python standard library only.
 
 ## Project config
 
-The settings live in the project's `.loome/config/project.json` (see `core/router.md`, "Project config"): workflow settings in its `delivery` object, project docs and locations in `paths`. `delivery.py` finds the file by `--config`, then `LOOME_PROJECT_CONFIG`, then `<git top level>/.loome/config/project.json`. Relative paths resolve against the repo root. No machine paths, accounts or secrets go in it. Example: [config/project.example.json](config/project.example.json).
+The settings live in the project's `.loome/config/project.json` (see `core/router.md`, "Project config"): workflow settings in its `delivery` object, project docs and locations in `paths`. `delivery.py` finds the file by `--config`, then `LOOME_PROJECT_CONFIG`, then the project config the one resolver finds (`loome_install/projectcfg.py`: `.loome/projects/<slug>/config/project.json` of the central place when the project has one, else `<git top level>/.loome/config/project.json`, else the mapped project's). Relative paths resolve against the checkout (the repo root), never the central worktree. No machine paths, accounts or secrets go in it. Example: [config/project.example.json](config/project.example.json).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
