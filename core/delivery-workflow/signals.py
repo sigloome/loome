@@ -63,6 +63,8 @@ _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:1[3-9]\d{9}|\d{3}[-.\s]\d{3}[-.\s]\d{4})(?!\d)")
 _HOME_UNIX_RE = re.compile(r"/(?:Users|home)/[^/\s\"']+")
 _MONTH_FILE_RE = re.compile(r"^(\d{4})-(\d{2})\.jsonl$")
+# A repo is one directory or registry name: no path separators, "<repo>:<branch>" pairs or whitespace.
+_REPO_NAME_RE = re.compile(r"[^\s:/\\]+")
 
 
 class SignalError(ValueError):
@@ -240,6 +242,9 @@ def validate_event(event: dict) -> dict:
     host = _str("host", "unknown") or "unknown"
     session = _str("session", "unknown") or "unknown"
     repo = _str("repo", "")
+    if repo and not _REPO_NAME_RE.fullmatch(repo):
+        # Keep the signal, drop an unusable repo (e.g. text a transcript reader took for a cwd).
+        repo = ""
     subject_version = _str("subject_version", "")
     raw_features = event.get("features")
     if kind == "tool_error" and isinstance(raw_features, dict) and raw_features.get("error_class") in (None, "", "tool_error"):

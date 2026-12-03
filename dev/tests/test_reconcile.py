@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import subprocess
 import sys
@@ -185,6 +186,71 @@ class ReconcileTests(TestsTestCase):
         })
         r3 = self.ok("feedback", "reconcile")
         self.assertNotIn("derive_checks_for_decisions", {a["action"] for a in r3["next_actions"]})
+
+    def write_raw_events(self, events: list[dict]) -> None:
+        """Write events straight into the log, as an older loome version may have left them."""
+        edir = self.state_root / "feedback" / "events"
+        edir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (self.state_root / "feedback").chmod(0o700)
+        by_month: dict[str, list[str]] = {}
+        for ev in events:
+            by_month.setdefault(ev["at"][:7], []).append(json.dumps(ev))
+        for month, lines in by_month.items():
+            path = edir / f"{month}.jsonl"
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            path.chmod(0o600)
+
+    def test_reconcile_drops_malformed_repo_and_skips_a_failing_group(self):
+        # The loome project's daily reconcile aborted on a logged Antigravity event whose repo was
+        # a regex fragment ("\s*|Active Workspaces:...") the transcript reader had taken for a cwd.
+        self.set_pipeline({
+            "preset": "full@1",
+            "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14},
+        })
+        now = dt.datetime.now(dt.timezone.utc)
+        at = [(now - dt.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ") for h in (3, 2, 1)]
+        bad_repo = '\\s*|Active Workspaces:\\s*\\n\\s*-\\s*)([^\\n]+)")'
+        poison = "poison-marker-7f3a"
+
+        def ev(when, session, repo, tool, detail):
+            return {"at": when, "host": "antigravity", "session": session, "repo": repo,
+                    "kind": "tool_error", "features": {"tool": tool}, "detail": detail}
+
+        self.write_raw_events([
+            ev(at[0], "s1", bad_repo, "bash", "regex repo"),
+            ev(at[1], "s2", "loome", "bash", "regex repo"),
+            ev(at[0], "s1", "app", "grep", poison),
+            ev(at[2], "s2", "app", "grep", poison),
+        ])
+        # A data CLI that refuses any write mentioning the poison marker stands in for a store
+        # validation error on one group.
+        real_cli = REPO / "core" / "store" / "loome_data.py"
+        wrapper = self.tmp / "failing_data_cli.py"
+        wrapper.write_text(
+            "import io, json, runpy, sys\n"
+            "data = sys.stdin.read()\n"
+            "sys.stdin = io.StringIO(data)\n"
+            f"if {poison!r} in data or any({poison!r} in a for a in sys.argv[1:]):\n"
+            "    print(json.dumps({'ok': False, 'error': {'code': 'invalid', 'message': 'refused for test'}}))\n"
+            "    sys.exit(2)\n"
+            f"sys.argv[0] = {str(real_cli)!r}\n"
+            f"runpy.run_path({str(real_cli)!r}, run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        self.env["LOOME_DATA_CLI"] = str(wrapper)
+
+        code, envelope = self.run_cli("feedback", "reconcile")
+        self.assertEqual(code, 0, envelope)
+        res = envelope["data"]
+        self.assertEqual(res["grouping"]["crossing"], 2)
+        self.assertEqual(len(res["intake"]["created"]), 1)
+        self.assertTrue(any("skipped signal group" in w and "refused for test" in w
+                            for w in envelope["warnings"]), envelope["warnings"])
+        groups_doc = json.loads((self.state_root / "feedback" / "groups.json").read_text(encoding="utf-8"))
+        bash_group = next(g for g in groups_doc["groups"] if g["sample_details"] == ["regex repo"])
+        self.assertEqual(bash_group["repos"], ["loome"])
+        shown = self.ok("intake", "show", res["intake"]["created"][0]["alias"])
+        self.assertNotIn(bad_repo, json.dumps(shown))
 
     def test_session_rules_ps2_downgrade_and_cross_project_isolation(self):
         def run_session(cwd_path: Path):

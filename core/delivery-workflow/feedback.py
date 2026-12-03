@@ -646,12 +646,17 @@ def reconcile(
                 f"(hosts: {', '.join(g.get('hosts') or []) or 'unknown'}). "
                 f"Detail: {sample}"
             ).strip()
-            out = intake_q.add(_add_intake_args(
-                "telemetry", ref, title, summary,
-                repos=g.get("repos") or [],
-                received_at=g.get("last_seen"),
-                subject_version=pass_ver,
-            ))
+            try:
+                out = intake_q.add(_add_intake_args(
+                    "telemetry", ref, title, summary,
+                    repos=g.get("repos") or [],
+                    received_at=g.get("last_seen"),
+                    subject_version=pass_ver,
+                ))
+            except (DataError, intake_mod.IntakeError) as exc:
+                # One unusable group must not abort the whole run; report it and go on.
+                warnings.append(f"skipped signal group {ref}: {exc}")
+                continue
             if out.get("regressed") or out.get("reopened"):
                 regressed_items.append(out)
             elif out.get("duplicate_ref"):
