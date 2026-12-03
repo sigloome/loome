@@ -439,7 +439,7 @@ def _stalled_chains(conf, db, pipe: dict, *, intake_items: list[dict]) -> dict:
             d = dec["data"]
             if d.get("status") != "decided" or d.get("scope") == "person":
                 continue
-            if d.get("no_check_reason") or d.get("manual"):
+            if checks_mod._manual_ok(d):
                 continue
             if ck_since and not checks_mod._after_since(checks_mod._record_created_at(dec), ck_since):
                 continue

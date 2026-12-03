@@ -371,12 +371,48 @@ class CountsAndVerifyTests(ChecksTestCase):
                          "--findings", str(ff), code=1, error="merge_check")
         self.assertEqual([v["check"] for v in err["result"]["violations"] if v["rule"] == "MC-1"], [ck["alias"]])
         # The stored verdict with approval words passes it.
+        self.fails("checks", "record", "--check", ck["alias"], "--outcome", "passed", "--by", "owner",
+                   "--approval-words", "looks right on my phone", code=2, error="usage")  # no commit
         self.ccli("record", "--check", ck["alias"], "--outcome", "passed", "--by", "owner",
-                  "--approval-words", "looks right on my phone")
+                  "--approval-words", "looks right on my phone", "--repo", "app")
         err = self.fails("checks", "verify", "--repo", "app", "--diff", "base",
                          "--results", json.dumps(results), code=1, error="merge_check")
         self.assertEqual([v["rule"] for v in err["result"]["violations"]], ["MC-3"])  # unmapped path only
         self.assertEqual(err["result"]["results"][ck["alias"]]["status"], "passed")
+        # A verdict is for one commit: a later commit makes it stale.
+        self.write("src/ui.py", "x = 3\n")
+        self.commit("change ui again")
+        err = self.fails("checks", "verify", "--repo", "app", "--diff", "base",
+                         "--results", json.dumps(results), code=1, error="merge_check")
+        self.assertIn("MC-1", [v["rule"] for v in err["result"]["violations"]])
+        # Agent proof must be the recorded one, not proof carried in --results.
+        bare = {dflt["alias"]: {"outcome": "passed", "proof": ["x.png"]}}
+        self.assertTrue(self.data_cli("get", dflt["id"])["data"]["agent_verdict"]["proof"])
+        self.assertEqual(bare[dflt["alias"]]["proof"], ["x.png"])
+
+    def test_manual_ok_requires_reason_and_agent_needs_stored_proof(self):
+        from importlib import import_module
+        sys.path.insert(0, str(WORKFLOW))
+        try:
+            m = import_module("checks")._manual_ok
+        finally:
+            sys.path.remove(str(WORKFLOW))
+        self.assertFalse(m({"manual": True}))
+        self.assertTrue(m({"manual": True, "manual_reason": "owner device"}))
+        self.assertTrue(m({"manual": "owner device"}))
+        self.assertFalse(m({"verify": "agent"}))
+        self.assertTrue(m({"verify": "agent", "evidence": ["shot.png"]}))
+        dec, common = self._manual_setup()
+        ck = self.ccli("add", *common, "--title", "Agent look")
+        self._activate(ck)
+        self.write("src/ui.py", "x = 2\n")
+        self.commit("change ui")
+        self.set_pipeline({"preset": "full@1"})
+        # Proof only in --results (nothing recorded) does not pass.
+        err = self.fails(
+            "checks", "verify", "--repo", "app", "--diff", "base", "--results",
+            json.dumps({ck["alias"]: {"outcome": "passed", "proof": ["x.png"]}}), code=1, error="merge_check")
+        self.assertIn("MC-1", [v["rule"] for v in err["result"]["violations"]])
 
     def test_manual_waived_by_decided_decision_and_old_check_defaults(self):
         dec, common = self._manual_setup()

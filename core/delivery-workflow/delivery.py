@@ -649,6 +649,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reason", help="reason for waiver or non-action")
     s.add_argument("--by", help="reviewer or actor recording the result")
     s.add_argument("--evidence", help="gate-evidence.json to record results into")
+    s.add_argument("--repo", help="with --check on a manual check: take --commit from this repo's HEAD")
+    s.add_argument("--root", help="repo checkout path (default: current git top level) for --repo")
     s.add_argument("--proof", action="append",
                    help="evidence for a passing verdict: screenshot/log path, TR-… alias or URL (repeatable; "
                         "required when the check is verified by an agent)")
@@ -1324,6 +1326,7 @@ def run(a):
                 waived_by=a.waived_by, reason=a.reason, by=a.by,
                 evidence_path=a.evidence,
                 approval_words=a.approval_words, proof=a.proof,
+                root=checkout(a) if (a.repo or a.root) else None,
             ), warnings
         root = checkout(a) if (a.diff or a.head_ref) else (Path(a.root).expanduser() if a.root else None)
         parsed_results = checks_mod._parse_json_or_text(a.results) if a.results else None

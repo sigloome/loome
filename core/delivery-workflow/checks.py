@@ -1021,6 +1021,7 @@ def record(
     evidence_path: str | None = None,
     approval_words: str | None = None,
     proof: list[str] | None = None,
+    root: Path | None = None,
 ) -> dict:
     """Record check results and update behavioral counts (§4.3).
 
@@ -1131,12 +1132,18 @@ def record(
 
         upd: dict = {"counts": counts}
         if outcome == "passed" and vmode == "manual":
+            if not commit and root is not None:
+                commit = testing.head_commit(root.resolve())[0]
+            if not commit:
+                raise ChecksError(
+                    "a manual verdict is for one commit: pass --commit <sha>, or --repo/--root to use HEAD", "usage")
             # Verify reads this stored verdict, never caller-supplied results.
             upd["manual_verdict"] = {
-                "outcome": "passed", "approval_words": approval_words.strip(), "at": ts,
-                **({"by": by} if by else {}), **({"commit": commit} if commit else {}),
-                **({"proof": proofs} if proofs else {}),
+                "outcome": "passed", "approval_words": approval_words.strip(), "at": ts, "commit": commit,
+                **({"by": by} if by else {}), **({"proof": proofs} if proofs else {}),
             }
+        elif outcome == "passed" and vmode == "agent":
+            upd["agent_verdict"] = {"proof": proofs, "at": ts, **({"commit": commit} if commit else {})}
         new_rec = db.update(rec["id"], upd, expect_rev=rec["rev"])["record"]
         if tr_rec is not None:
             db.link(tr_rec["id"], "verifies", rec["id"])
@@ -1547,14 +1554,16 @@ def verify(
                 # results and findings do not (a decided waiver still does).
                 has_verdict = (
                     bool(isinstance(mv, dict) and mv.get("outcome") == "passed"
-                         and (mv.get("approval_words") or "").strip() and _res_matches_head(mv, head_sha))
+                         and (mv.get("approval_words") or "").strip()
+                         and mv.get("commit") and head_sha and mv["commit"] == head_sha)
                     or waived_ok
                 )
             else:
                 needs_proof = ck_rec["data"].get("verify") == "agent"  # unset = pre-field check, exempt
                 has_verdict = (
                     bool(res_fresh and res and res.get("outcome") == "passed"
-                         and (not needs_proof or res.get("proof")))
+                         and (not needs_proof
+                              or (ck_rec["data"].get("agent_verdict") or {}).get("proof")))
                     or waived_ok
                     or (bool(ck_findings) and not open_mf)
                 )
