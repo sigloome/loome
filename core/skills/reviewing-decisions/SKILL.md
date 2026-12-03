@@ -34,7 +34,7 @@ Batched review of raw user turns captured in `<state-root>/capture/ledger.jsonl`
    3. **Recorded missing user's words (`用户原话`)**
    4. **Preferences / standing rules** (separate list; proposed as rules, never applied automatically)
 
-   Each numbered row shows: `#`, `ledger_id`, verbatim quote, paired question/context, proposed `type` / `scope` / `repos`, `scope`, and action.
+   Each numbered row shows: `#`, `ledger_id`, verbatim quote, paired question/context, proposed `type` / `scope` / `repos`, and action.
 5. **Stage 4 — Record confirmed items deterministically** (only after user confirms):
    - For every confirmed decision, run `decisions record` with `--ledger-id <id>` so the script copies the verbatim quote straight from `ledger.jsonl` without paraphrasing:
      ```bash

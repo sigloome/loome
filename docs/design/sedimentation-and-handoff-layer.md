@@ -10,10 +10,10 @@
 - [automatic-feedback-chain.md](automatic-feedback-chain.md): opt-in stage contracts, modes (`off | observe | suggest | enforce`), versioned presets, the `check` store kind, privacy rules (`PV-1`–`PV-6`), silence rules (`PS-1`–`PS-5`), and rubrics `CD`, `RC`, and `MC`.
 - [shared-engineering-core.md](shared-engineering-core.md): shared verification loop, `testrun` records, `review_gate`, and the `dev/bench/` runner adapter port.
 - [principles.md](../principles.md): P1 (runs anywhere, configured once) and P2 (does the work; asks only for decisions).
-- [decisions.md](../decisions.md) (data-store decisions): "2026-11-30 (split decisions by stage: prototype, dev, online)" and "2026-11-30 (records synced into the env repo and the project repo)".
-- [decisions.md](../decisions.md) (feedback-chain decisions): "2026-12-01 (automatic feedback chain: default agent cronjob trigger and rollout)"; [decisions.md](../decisions.md) (delivery-workflow decisions): "2026-11-30 (unified intake: absorb to-dos, direct chore completion, lineage and dependencies)".
-- [decisions.md](../decisions.md) (principles-and-process decisions): "2026-11-30 (decision labels and the capture loop)" and "2026-12-01 (harness forbids enumerating natural-language copy)".
-- [decisions.md](../decisions.md) (benchmark-and-eval decisions): paired-t / BCa CI statistics, pre-registered manifests, hybrid deterministic + calibrated rubric LLM-judge grading, and the benchmark-gated harness design rule (D11).
+- [decisions.md](../decisions.md) (loome decision records): "2026-11-30 (split decisions by stage: prototype, dev, online)" and "2026-11-30 (records synced into the env repo and the project repo)".
+- [decisions.md](../decisions.md) (loome decision records): "2026-12-01 (automatic feedback chain: default agent cronjob trigger and rollout)"; [decisions.md](../decisions.md) (loome decision records): "2026-11-30 (unified intake: absorb to-dos, direct chore completion, lineage and dependencies)".
+- [decisions.md](../decisions.md) (loome decision records): "2026-11-30 (decision labels and the capture loop)" and "2026-12-01 (harness forbids enumerating natural-language copy)".
+- [decisions.md](../decisions.md) (loome decision records): paired-t / BCa CI statistics, pre-registered manifests, hybrid deterministic + calibrated rubric LLM-judge grading, and the benchmark-gated harness design rule (D11).
 
 ## 1. Summary and diagnosis
 
@@ -41,7 +41,7 @@ Today `loome` has strong single-purpose primitives, but for the general problem 
 
 ### 1.2 Compliance with the natural-language copy rule
 
-Per `docs/decisions.md` (principles-and-process decisions) ("2026-12-01 (harness forbids enumerating natural-language copy)"), no new module specified in this RFC may introduce hardcoded natural-language phrase lists, keyword sets, or prose-matching regexes to classify or gate free text. Deterministic code enforces only structural schemas, identity/role checks, explicit protocol syntax (CLI flags, record IDs, git refs, shell command grammar), secret/PII redaction patterns, and verbatim containment checks. Semantic classification, deduplication, conflict judgement, and prose consolidation are delegated to rubric-guided LLM passes evaluated under Track B benchmarks (§10).
+Per `docs/decisions.md` (loome decision records) ("2026-12-01 (harness forbids enumerating natural-language copy)"), no new module specified in this RFC may introduce hardcoded natural-language phrase lists, keyword sets, or prose-matching regexes to classify or gate free text. Deterministic code enforces only structural schemas, identity/role checks, explicit protocol syntax (CLI flags, record IDs, git refs, shell command grammar), secret/PII redaction patterns, and verbatim containment checks. Semantic classification, deduplication, conflict judgement, and prose consolidation are delegated to rubric-guided LLM passes evaluated under Track B benchmarks (§10).
 
 ## 2. Five-layer decoupled architecture (D1)
 
@@ -381,7 +381,7 @@ Every managed prompt rule (`rules.md` or `loome-env/rules/`) gets a short ID (`R
 
 ## 10. Delivery partition: Track A vs. Track B (benchmark-gated, D11)
 
-Per the confirmed harness engineering principle (D11) and [decisions.md](../decisions.md) (benchmark-and-eval decisions), implementation is strictly partitioned into two tracks.
+Per the confirmed harness engineering principle (D11) and [decisions.md](../decisions.md) (loome decision records), implementation is strictly partitioned into two tracks.
 
 ### 10.1 Track A — Deterministic infrastructure (direct implementation)
 
@@ -405,8 +405,8 @@ Track A covers unambiguous plumbing, schemas, security gates, and mechanical inv
 **Mandatory governance rule (D11):** None of the five pipelines below has a single externally settled optimal algorithm. None may ship a single unverified implementation directly to production. For every Track B pipeline, implementation **must**:
 1. **Survey** feasible candidate approaches;
 2. **Implement at least 2–3 competing pipelines** behind a shared interface;
-3. **Build or extend a pre-registered real-scenario benchmark** (aligned with `dev/bench/` and `docs/decisions.md` (benchmark-and-eval decisions): frozen manifest, desensitized real traces, paired statistics / BCa CI, and deterministic + human-calibrated hybrid rubric LLM judge where semantic grading is needed);
-4. **Select the production winner strictly by benchmark score** (with zero safety violations as a hard bar) and record the evidence and chosen pipeline in `docs/decisions/`.
+3. **Build or extend a pre-registered real-scenario benchmark** (aligned with `dev/bench/` and `docs/decisions.md` (loome decision records): frozen manifest, desensitized real traces, paired statistics / BCa CI, and deterministic + human-calibrated hybrid rubric LLM judge where semantic grading is needed);
+4. **Select the production winner strictly by benchmark score** (with zero safety violations as a hard bar) and record the evidence and chosen pipeline as a `project=loome` decision record (`docs/decisions.md`).
 
 | # | Track B pipeline | Competing pipeline variants to implement & compare | Benchmark dataset (real-scenario) | Evaluation metrics & selection bar |
 | --- | --- | --- | --- | --- |
@@ -458,7 +458,7 @@ Written in loome's rubric format (`AGENTS.md`); moved into `core/skills/reconcil
 | --- | --- | --- | --- |
 | BG-1 | Every Track B pipeline (§10.2) surveys feasible approaches and implements at least two competing variants behind a common interface | Before selection | Must-fix |
 | BG-2 | Competing variants are evaluated on a pre-registered real-scenario benchmark manifest with paired statistics / BCa CI and zero safety violations | Before merge | Must-fix |
-| BG-3 | The winning pipeline and its benchmark scores are recorded in `docs/decisions/` before enabling it as the default | Before rollout | Must-fix |
+| BG-3 | The winning pipeline and its benchmark scores are recorded as a `project=loome` decision record (`docs/decisions.md`) before enabling it as the default | Before rollout | Must-fix |
 
 ## 13. What would make this design wrong
 

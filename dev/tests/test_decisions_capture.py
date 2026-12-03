@@ -453,6 +453,90 @@ class CaptureLoopTests(LoomeTestCase):
         self.assertEqual(doc.returncode, 1)
         self.assertIn("capture/ledger.jsonl", doc.stdout)
 
+    def _data_add(self, db, kind, data):
+        proc = subprocess.run([sys.executable, str(DATA_CLI), "--db", str(db), "add", kind, "--data", json.dumps(data)],
+                              capture_output=True, text=True, env=self.env, cwd=self.proj)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)["data"]["record"]["alias"]
+
+    def test_loome_record_notes_label_guards_and_superseded_audit(self):
+        db = self.state_root / "data" / "loome.db"
+        subprocess.run([sys.executable, str(DATA_CLI), "--db", str(db), "init"], check=True,
+                       capture_output=True, text=True, env=self.env, cwd=self.proj)
+        for tid, text in (("t1", "First loome decision, said in the user's own words"),
+                          ("t2", "Second loome decision, also in the user's own words")):
+            self.run_hook("UserPromptSubmit", {"session_id": "s1", "turn_id": tid, "cwd": str(self.proj),
+                                               "prompt": text}, self.proj)
+        pairs = self.decisions("review")["data"]["pending_pairs"]
+
+        def record(lid, *extra):
+            proc = subprocess.run(
+                [sys.executable, str(self.loome_script), "decisions", "record", "--ledger-id", lid,
+                 "--type", "process", "--scope", "loome", "--title", "T" + lid, "--decision", "D", *extra],
+                capture_output=True, text=True, env=self.env, cwd=self.proj)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout), proc.stderr
+
+        # No central place: NOTE; --project is replaced with a warning, never kept.
+        out, err = record(pairs[0]["ledger_id"], "--project", "other")
+        self.assertEqual(out["data"]["record"]["data"]["project"], "loome")
+        self.assertNotIn("projects", out["data"]["record"]["data"])
+        self.assertTrue(any("--project other was replaced by loome" in w for w in out["warnings"]), out)
+        self.assertTrue(any("central place" in w and "--central-from" in w for w in out["warnings"]), out)
+        self.assertIn("NOTE:", err)
+
+        # A central repo that holds the loome project: no NOTE.
+        central = self.git_init(self.tmp / "central")
+        (central / ".loome" / "projects" / "loome").mkdir(parents=True)
+        (self.state_root / "environment.json").write_text(json.dumps({"central_dir": str(central)}), encoding="utf-8")
+        out, err = record(pairs[1]["ledger_id"])
+        self.assertEqual(out["warnings"], [])
+        self.assertNotIn("NOTE:", err)
+
+        # Label guards.
+        proj_dec = self._data_add(db, "decision", {"title": "proj", "status": "decided", "type": "process",
+                                                   "scope": "project", "project": "my-proj",
+                                                   "decided_by": "human:t", "user_words": "w"})
+        loome_dec = self._data_add(db, "decision", {"title": "ld", "status": "decided", "type": "process",
+                                                    "scope": "person", "project": "loome",
+                                                    "decided_by": "human:t", "user_words": "w"})
+        note = self._data_add(db, "note", {"title": "n", "body": "b", "project": "loome"})
+        manifest = self.tmp / "g.json"
+
+        def labels(*items):
+            manifest.write_text(json.dumps(list(items)), encoding="utf-8")
+            return self.decisions("apply-labels", "--manifest", str(manifest))["data"]
+
+        res = labels({"ref": proj_dec, "type": "product", "scope": "project"},
+                     {"ref": note, "type": "product", "scope": "loome"},
+                     {"ref": loome_dec, "type": "process", "scope": "project"})
+        self.assertEqual((res["matched"], res["updated"], len(res["refused"])), (0, 0, 3), res)
+        res = labels({"ref": loome_dec, "type": "technical", "scope": "loome"})
+        self.assertEqual(res["updated"], 1)
+        q = subprocess.run([sys.executable, str(DATA_CLI), "--db", str(db), "get", loome_dec],
+                           capture_output=True, text=True, env=self.env, cwd=self.proj)
+        got = json.loads(q.stdout)["data"]["data"]
+        self.assertEqual((got["scope"], got["project"], got["type"]), ("loome", "loome", "technical"))
+
+        # append-verbatim refuses a non-decision record.
+        self.run_hook("UserPromptSubmit", {"session_id": "s1", "turn_id": "t3", "cwd": str(self.proj),
+                                           "prompt": "Third prompt with enough words in it"}, self.proj)
+        lid3 = self.decisions("review")["data"]["pending_pairs"][0]["ledger_id"]
+        bad = self.decisions("record", "--ledger-id", lid3, "--append-verbatim", note, expect=1)
+        self.assertIn("not a decision", bad["error"]["message"])
+
+        # The audit skips a superseded record.
+        old = self._data_add(db, "decision", {"title": "old", "status": "decided", "type": "process",
+                                              "scope": "loome", "project": "loome", "decided_by": "human:t"})
+        before = len(self.decisions("review")["data"]["doc_audit"]["missing_verbatim"])
+        new = self._data_add(db, "decision", {"title": "new", "status": "decided", "type": "process",
+                                              "scope": "loome", "project": "loome", "decided_by": "human:t",
+                                              "user_words": "w"})
+        subprocess.run([sys.executable, str(DATA_CLI), "--db", str(db), "link", new, "supersedes", old],
+                       check=True, capture_output=True, text=True, env=self.env, cwd=self.proj)
+        after = len(self.decisions("review")["data"]["doc_audit"]["missing_verbatim"])
+        self.assertEqual(after, before - 1)
+
 
 if __name__ == "__main__":
     unittest.main()

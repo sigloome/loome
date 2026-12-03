@@ -362,7 +362,7 @@ Same input gives the same bytes, `--dry-run` writes nothing, and the exit codes 
 python3 ~/.loome/install/loome.py migrate layout [--user | --repo ROOT] [--dry-run] [--approve] [--backup-dir DIR] [--json]
 ```
 
-Code: `loome_install/layout_migrate.py`; decision: docs/decisions.md (principles-and-process decisions) (2026-11-26). Upgrades an install whose on-disk layout predates the current schema (for example a legacy pre-stateless-pointers ledger carrying `"pointers"` or `schema < 1`), without touching user-owned files (`config/`, `local/` data, `user/`, `secrets.env`).
+Code: `loome_install/layout_migrate.py`; decision: docs/decisions.md (loome decision records) (2026-11-26). Upgrades an install whose on-disk layout predates the current schema (for example a legacy pre-stateless-pointers ledger carrying `"pointers"` or `schema < 1`), without touching user-owned files (`config/`, `local/` data, `user/`, `secrets.env`).
 
 - **Plan and approval:** `--dry-run` prints the planned steps and backup path and writes nothing. Without `--approve`, an interactive terminal asks `y/N` and a non-interactive run exits `1` without changing anything or creating a backup.
 - **Backup first:** before any migration step runs, the install root is copied to `<state-root>/backups/layout-<UTC>-<pid>/` (mode `0700`, or `--backup-dir DIR`, refused if non-empty or inside a git-tracked path) with a `backup-manifest.json` and checksum verification. `secrets.env` is skipped so raw credentials are never duplicated onto disk. There is no flag to skip backup.

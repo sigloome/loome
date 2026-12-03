@@ -97,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
     rc.add_argument("--db", help="override data store path")
     rc.add_argument("--ledger-id", action="append", required=True, metavar="ID",
                     help="capture ledger entry ID to copy verbatim user_words from (repeatable)")
-    rc.add_argument("--target", choices=("store",), default="store", help="records always go to the data store")
+    rc.add_argument("--target", choices=("store",), default="store", help="deprecated: records always go to the data store")
     rc.add_argument("--type", choices=record_mod.DECISION_TYPES)
     rc.add_argument("--scope", choices=record_mod.DECISION_SCOPES)
     rc.add_argument("--title")
@@ -208,6 +208,9 @@ def main(argv: list[str] | None = None) -> int:
                     links=_parse_links(args.link),
                     dry_run=args.dry_run,
                 )
+            for note in res.get("notes") or []:
+                warnings.append(note)
+                print(note, file=sys.stderr)
             emit({"schema": 1, "ok": True, "data": res, "warnings": warnings})
             return EXIT_OK
 

@@ -1,6 +1,6 @@
 # runner
 
-Host-neutral headless execution port (see [docs/decisions.md](../../docs/decisions.md) (bot-and-channels decisions)).
+Host-neutral headless execution port (see [docs/decisions.md](../../docs/decisions.md) (loome decision records)).
 
 - `RunnerRequest`: prompt, system prompt, working directory, model, allowed tools/skills, plugin directories, extra readable directories, MCP config, session persistence flag (`persist_session`, default `True` so bot runs keep local session records on this machine) and optional manual slash-command invocation.
 - `RunnerResult`: output text, session identifier, exit code, error flag, cost/usage metadata and structured events.

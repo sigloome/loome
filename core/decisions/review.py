@@ -55,7 +55,8 @@ def audit_loome_decisions(store_decisions: list[dict]) -> dict:
     checked = 0
     for rec in store_decisions:
         d = rec.get("data", {})
-        if d.get("project") != LOOME_PROJECT or d.get("status", "decided") != "decided":
+        if (d.get("project") != LOOME_PROJECT or d.get("status", "decided") != "decided"
+                or rec.get("superseded_by")):
             continue
         checked += 1
         ref = rec.get("number") or rec.get("alias") or rec["id"]
@@ -119,7 +120,7 @@ def dedupe_pair(pair: dict, store_decisions: list[dict]) -> dict:
             "matches": [],
         }
 
-    # 3. Distinctive quote match against store user_words .
+    # 3. Distinctive quote match against store user_words.
     probe = ut_norm[:60] if len(ut_norm) > 60 else ut_norm
     matches = []
     for rec in store_decisions:

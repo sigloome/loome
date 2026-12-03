@@ -25,6 +25,8 @@ python3 <loome>/install/loome.py decisions record --ledger-id <id> --type <t> --
 
 `--ledger-id` copies the quote from the capture ledger by ID, so it is never paraphrased; `scope=loome` records get `project=loome` automatically. Without a ledger entry, `delivery.py data add decision --project loome --type … --scope loome --title … --decision … --set user_words=…`. To revise a decision, add a new record and link it (`data link <new> supersedes <old>`) or `data update` the old one. Skill `reviewing-decisions` does the batched review and recording.
 
+A `project=loome` record reaches the workspace repo only through a central place on this machine. When none holds the `loome` project yet (no `central_dir` in the environment record, or no `.loome/projects/loome/` in it), `record` prints a `NOTE:` that the record stays on this machine until you run `loome sync --central-from <workspace repo>`. `--scope loome` always sets `project=loome`; a different `--project` is replaced, with a warning.
+
 ## Labels
 
 Every decision carries (2026-11-30, "decision labels and the capture loop"):

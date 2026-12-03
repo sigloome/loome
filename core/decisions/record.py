@@ -32,6 +32,19 @@ import ops as store_ops  # noqa: E402
 DECISION_TYPES = store_model.DECISION_TYPES
 DECISION_SCOPES = store_model.DECISION_SCOPES
 LOOME_PROJECT = "loome"
+CENTRAL_NOTE = ("NOTE: this loome decision stays on this machine until a central place is set up "
+                "(`loome sync --central-from <workspace repo>`); it is not yet in the workspace repo's "
+                ".loome/projects/loome/records.loome.jsonl")
+
+
+def central_holds_loome(state_root: Path) -> bool:
+    """Whether this machine has a central repo that already has the `loome` project's records directory."""
+    try:
+        env = json.loads((state_root / "environment.json").read_text(encoding="utf-8"))
+        central = Path(env["central_dir"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return (central / ".git").exists() and (central / ".loome" / "projects" / LOOME_PROJECT).is_dir()
 
 
 class RecordError(ValueError):
@@ -284,8 +297,13 @@ def record_to_store(
         data["question"] = question.strip()
     if recommendation:
         data["recommendation"] = recommendation.strip()
+    notes: list[str] = []
     if decision_scope == "loome":
+        if project and project != LOOME_PROJECT:
+            notes.append(f"--project {project} was replaced by {LOOME_PROJECT}: scope=loome records belong to project loome")
         data["project"] = LOOME_PROJECT
+        if not central_holds_loome(state_root):
+            notes.append(CENTRAL_NOTE)
     elif project and decision_scope == "project":
         data["project"] = project
     if repos:
@@ -302,7 +320,7 @@ def record_to_store(
     op_id = "caprec-" + hashlib.sha256(op_seed.encode("utf-8")).hexdigest()[:16]
 
     if dry_run:
-        return {"dry_run": True, "target": "store", "data": data, "links": links or []}
+        return {"dry_run": True, "target": "store", "data": data, "links": links or [], "notes": notes}
 
     db = _open_store(db_path)
     created_links = []
@@ -320,7 +338,7 @@ def record_to_store(
     if not res.get("replayed"):
         ledger_mod.update_metrics(state_root, proposed=1, accepted=1)
     return {"target": "store", "record": rec, "replayed": bool(res.get("replayed")),
-            "links": created_links}
+            "links": created_links, "notes": notes}
 
 
 def append_verbatim(state_root: Path, db_path: Path, *, ref: str, ledger_ids: list[str],
@@ -331,7 +349,10 @@ def append_verbatim(state_root: Path, db_path: Path, *, ref: str, ledger_ids: li
     try:
         with db.tx():
             ident = store_ops.resolve(db, ref)
-            have = (store_ops.head_data(db, db.get_record(ident)).get("user_words") or "").strip()
+            rec = db.get_record(ident)
+            if rec["kind"] != "decision":
+                raise RecordError(f"{ref} is a {rec['kind']} record, not a decision", "invalid")
+            have = (store_ops.head_data(db, rec).get("user_words") or "").strip()
             if quote in have:
                 return {"target": "store", "mode": "append-verbatim", "id": ident, "changed": False}
             words = f"{have}\n\n{quote}" if have else quote
@@ -373,6 +394,7 @@ def apply_labels(db_path: Path, manifest: list[dict], *, dry_run: bool = False) 
 
     matched = updated = unchanged = 0
     missing: list[str] = []
+    refused: list[str] = []
     db = _open_store(db_path)
     try:
         with db.tx():
@@ -391,9 +413,22 @@ def apply_labels(db_path: Path, manifest: list[dict], *, dry_run: bool = False) 
                         missing.append(f"{heading} ({len(hits)} matches)")
                         continue
                     ident = hits[0]["id"]
+                rec = db.get_record(ident)
+                cur = store_ops.head_data(db, rec)
+                if rec["kind"] != "decision":
+                    refused.append(f"{ref or heading}: a {rec['kind']} record, not a decision")
+                    continue
+                if ref and cur.get("project") != LOOME_PROJECT:
+                    refused.append(f"{ref}: not a project=loome decision")
+                    continue
+                if item["scope"] != "loome" and (cur.get("scope") == "loome" or cur.get("project") == LOOME_PROJECT):
+                    refused.append(f"{ref or heading}: moving a loome decision to scope={item['scope']} needs a target "
+                                   "project; not supported here")
+                    continue
                 matched += 1
-                cur = store_ops.head_data(db, db.get_record(ident))
                 want = {"type": item["type"], "scope": item["scope"]}
+                if item["scope"] == "loome":
+                    want["project"] = LOOME_PROJECT
                 repos = list(dict.fromkeys(item.get("repos") or []))
                 if repos:
                     want["repos"] = repos
@@ -407,4 +442,4 @@ def apply_labels(db_path: Path, manifest: list[dict], *, dry_run: bool = False) 
         if hasattr(db, "close"):
             db.close()
     return {"dry_run": dry_run, "matched": matched, "updated": updated, "unchanged": unchanged,
-            "missing": missing}
+            "missing": missing, "refused": refused}

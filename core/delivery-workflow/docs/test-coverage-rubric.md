@@ -2,7 +2,7 @@
 
 Pass/fail checks for whether a change's tests thoroughly verify the real feature or bugfix chain instead of producing a mocked "illusion of green". The agent applies them during planning and implementation (`development-workflow`); the reviewer hands this document to one independent review agent (`reviewing-changes`, trigger table), kept separate from [test-rubric.md](test-rubric.md) (`TD-1`..`TD-12`) so each review agent stays within the 25-clause IFScale limit.
 
-Basis: `docs/decisions.md` (delivery-workflow decisions), "2026-11-30 (shared engineering core: the user's answers)" (Q3) and "2026-12-01 (chain-level test coverage, benchmark-gated rubric rollout, and workspace test config)"; benchmarked against monolithic and condensed variants in `dev/bench/test_coverage_rubric/`.
+Basis: `docs/decisions.md` (loome decision records), "2026-11-30 (shared engineering core: the user's answers)" (Q3) and "2026-12-01 (chain-level test coverage, benchmark-gated rubric rollout, and workspace test config)"; benchmarked against monolithic and condensed variants in `dev/bench/test_coverage_rubric/`.
 
 ## Sources
 

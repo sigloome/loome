@@ -38,7 +38,7 @@ STATES = {
 }
 DEFAULT_STATE = {"iteration": "draft", "task": "draft", "decision": "proposed", "check": "draft"}
 
-# Decision labels (docs/decisions.md (principles-and-process decisions), "decision labels and the capture
+# Decision labels (docs/decisions.md (loome decision records), "decision labels and the capture
 # loop"). Both are optional, so records written before the labels existed stay valid.
 # `type`: who has the final say. `scope`: where the decision is kept. `scope` (one label) is not
 # `scopes` (the list of <repo>:<path glob> a decision binds).
@@ -54,7 +54,7 @@ CHECK_KINDS = ("test", "guard", "rubric")
 CHECK_LEVELS = ("must-fix", "suggestion")
 CHECK_WHEN_CODES = ("P", "D", "R", "M", "V", "C", "S")
 
-# Lifecycle stage (docs/decisions.md (data-store decisions), "split decisions by stage"). Optional so older
+# Lifecycle stage (docs/decisions.md (loome decision records), "split decisions by stage"). Optional so older
 # records stay valid (`q --stage none` lists them). Derived from or validated against branch refs
 # in `repos` (<repo>:<branch>) and `scopes` (<repo>@<branch>:<path glob> or <repo>:<branch>).
 STAGES = ("prototype", "dev", "online")
