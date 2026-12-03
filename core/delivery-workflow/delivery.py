@@ -661,7 +661,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = fsub.add_parser("reconcile", help="collect signals, group, update telemetry intake, sync checks, list next_actions")
     s.add_argument("--retention-days", type=int, default=signals_mod.RETENTION_DAYS)
     s.add_argument("--since-days", type=int,
-                   help="one-off backfill: read session transcripts this many days back (default: window_days)")
+                   help="one-off backfill: read session transcripts this many days back (default: window_days; more than the retention adds nothing)")
     s.add_argument("--notify", action="store_true",
                    help="after reconciling, tell the owner (one HITL notice) about actionable items not notified before")
     s = fsub.add_parser("notify", help="open one owner notice with a given body (a digest) through the HITL outlets")
@@ -1217,7 +1217,7 @@ def run(a):
         return {**conf.summary(), "data_cli": str(db.cli),
                 "sources": list(intake.sources())}, warnings
     if a.cmd == "pipeline":
-        out = pipeline_mod.status(conf)
+        out = pipeline_mod.resolve_signal_hosts(pipeline_mod.status(conf))
         warnings.extend(out.get("warnings") or [])
         return out, warnings
     if a.cmd == "gate":

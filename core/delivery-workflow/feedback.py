@@ -525,6 +525,8 @@ def reconcile(
     """Run the deterministic half of feedback reconciliation and persist last-reconcile.json."""
     if isinstance(retention_days, bool) or not isinstance(retention_days, int) or retention_days <= 0:
         raise FeedbackError("retention_days must be a positive integer (PV-4)", "usage")
+    if since_days is not None and (isinstance(since_days, bool) or not isinstance(since_days, int) or since_days <= 0):
+        raise FeedbackError("since_days must be a positive integer (values above retention_days add nothing)", "usage")
     sr = Path(state_root)
     pipe = pipeline_mod.status(conf, user_root=user_root)
     stages = pipe["stages"]
@@ -540,12 +542,16 @@ def reconcile(
             new_events: list[dict] = []
             # Personal sessions only when PV-1 consent is effective (and not bot/cloud, PV-6).
             if pipe["sessions"]["effective"]:
+                seen = len(pipe["warnings"])
+                pipeline_mod.resolve_signal_hosts(pipe, user_root)
+                warnings.extend(pipe["warnings"][seen:])
                 new_events.extend(signals_mod.collect_transcript_events(
                     loome_root=loome_root or LOOME_ROOT,
                     env=env,
                     since_days=since_days or pipe["thresholds"]["window_days"],
                     user_root=user_root,
                     hosts=pipe["signals_hosts"]["effective"],
+                    warnings=warnings,
                 ))
             # Shared sources follow the project's signals mode.
             new_events.extend(_collect_testrun_events(db))

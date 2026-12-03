@@ -594,16 +594,43 @@ def resolve(
 
 
 def effective_signal_hosts(user_root: Path | None = None) -> dict:
-    """Hosts of the enabled scheduling pools (the configured agents); `effective` None = no pools, all adapters."""
-    import scheduling  # lazy: only status needs the pool config
+    """Hosts of the enabled scheduling pools (the configured agents) plus load warnings.
 
-    pools = scheduling.load_config(user_root=user_root).get("pools")
+    `effective` None means read every adapter: no pools configured, or all pools disabled (pausing
+    scheduling must not stop feedback signals; the latter adds a warning).
+    """
+    import scheduling  # lazy: only callers that read transcripts need the pool config
+
+    cfg = scheduling.load_config(user_root=user_root)
+    warnings = [f"scheduling config: {e}" for e in cfg.get("_load_errors") or []]
+    pools = cfg.get("pools")
     if not isinstance(pools, dict) or not pools:
-        return {"effective": None, "source": "all adapters (no pools configured)"}
+        return {"effective": None, "source": "all adapters (no pools configured)", "warnings": warnings}
     hosts = sorted({p["host"] for p in pools.values()
                     if isinstance(p, dict) and p.get("enabled", True) is True
                     and isinstance(p.get("host"), str) and p["host"]})
-    return {"effective": hosts, "source": "enabled scheduling pools"}
+    if not hosts:
+        warnings.append("all scheduling pools are disabled; signals read every adapter's sessions")
+        return {"effective": None, "source": "all adapters (all pools disabled)", "warnings": warnings}
+    return {"effective": hosts, "source": "enabled scheduling pools", "warnings": warnings}
+
+
+def resolve_signal_hosts(res: dict, user_root: Path | None = None) -> dict:
+    """Fill `res["signals_hosts"]["effective"]` (override list, else the enabled pools); warnings join `res["warnings"]`."""
+    sh = res["signals_hosts"]
+    if sh["value"] is None:
+        found = effective_signal_hosts(user_root)
+        sh["effective"], sh["source"] = found["effective"], found["source"]
+        res.setdefault("warnings", []).extend(found["warnings"])
+    else:
+        import scheduling
+
+        sh["effective"] = list(sh["value"])
+        known = {p.parent.parent.name for p in (scheduling.adapters_root()).glob("*/transcripts/transcripts.py")}
+        res.setdefault("warnings", []).extend(
+            f"delivery.pipeline.signals.hosts: no adapter reads sessions for {h!r}"
+            for h in sh["effective"] if h not in known)
+    return res
 
 
 def status(conf, user_root: Path | None = None, presets_dir: Path | None = None) -> dict:
@@ -613,11 +640,6 @@ def status(conf, user_root: Path | None = None, presets_dir: Path | None = None)
     res = resolve(proj_pipe, person_pipe, env_name=env_name, presets_dir=presets_dir)
     if load_errors:
         res["errors"] = load_errors + res["errors"]
-    sh = res["signals_hosts"]
-    if sh["value"] is None:
-        sh.update(effective_signal_hosts(user_root))
-    else:
-        sh["effective"] = list(sh["value"])
     res["config"] = str(conf.path) if conf.path else None
     res["person_config"] = person_src
     return res

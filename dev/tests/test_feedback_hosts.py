@@ -60,14 +60,54 @@ class HostFilterTests(unittest.TestCase):
                          ["claude-code"])
         self.assertEqual(signals.collect_transcript_events(root, hosts=[], **kw), [])
 
-    def test_effective_hosts_follow_enabled_pools(self):
+    def _sched(self, scheduling) -> Path:
         user = self.home / ".loome"
         (user / "local" / "environment.json").write_text(json.dumps({
-            "env": "local",
-            "delivery": {"scheduling": {"pools": {"codex": {"enabled": False}}}}}), encoding="utf-8")
+            "env": "local", "delivery": {"scheduling": scheduling}}), encoding="utf-8")
+        return user
+
+    def _pool_hosts(self, user: Path, *, enabled: bool) -> set:
+        import scheduling
+        pools = scheduling.load_config(user_root=user)["pools"]
+        return {p["host"] for p in pools.values() if p.get("enabled", True) is enabled}
+
+    def test_effective_hosts_follow_enabled_pools(self):
+        user = self._sched({"pools": {"codex": {"enabled": False}}})
         res = pipeline.effective_signal_hosts(user)
-        self.assertEqual(res["effective"], ["antigravity", "claude-code"])
+        self.assertEqual(set(res["effective"]), self._pool_hosts(user, enabled=True))
         self.assertNotIn("codex", res["effective"])
+        self.assertEqual(res["warnings"], [])
+
+    def test_all_pools_disabled_falls_back_to_all_adapters_with_warning(self):
+        import scheduling
+        names = scheduling.load_config(user_root=self.home / ".loome")["pools"]
+        user = self._sched({"pools": {n: {"enabled": False} for n in names}})
+        res = pipeline.effective_signal_hosts(user)
+        self.assertIsNone(res["effective"])
+        self.assertTrue(any("disabled" in w for w in res["warnings"]), res)
+
+    def test_broken_scheduling_config_is_a_warning(self):
+        user = self._sched("not-an-object")
+        res = pipeline.effective_signal_hosts(user)
+        self.assertTrue(res["warnings"], res)
+
+    def test_broken_adapter_warns_and_other_hosts_still_collected(self):
+        self._person({})
+        root = self._loome("claude-code")
+        bad = root / "adapters" / "broken" / "transcripts"
+        bad.mkdir(parents=True)
+        (bad / "transcripts.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+        warns: list = []
+        evs = signals.collect_transcript_events(root, env=self.env, user_root=self.home / ".loome",
+                                                warnings=warns)
+        self.assertEqual(self._hosts(evs), ["claude-code"])
+        self.assertTrue(any("broken" in w for w in warns), warns)
+
+    def test_override_host_without_adapter_warns(self):
+        res = {"signals_hosts": {"value": ["claude-code", "nope-host"], "source": "project"}, "warnings": []}
+        pipeline.resolve_signal_hosts(res, self.home / ".loome")
+        self.assertTrue(any("nope-host" in w for w in res["warnings"]), res)
+        self.assertEqual(res["signals_hosts"]["effective"], ["claude-code", "nope-host"])
 
     def test_no_pools_means_all_adapters(self):
         empty = self.tmp / "no-adapters"
@@ -77,7 +117,8 @@ class HostFilterTests(unittest.TestCase):
 
     def test_project_override_list_and_validation(self):
         res = pipeline.resolve({"signals": {"hosts": ["claude-code"]}})
-        self.assertEqual(res["signals_hosts"], {"value": ["claude-code"], "source": "project"})
+        self.assertEqual(res["signals_hosts"]["value"], ["claude-code"])
+        self.assertEqual(res["signals_hosts"]["source"], "project")
         self.assertEqual(res["errors"], [])
         bad = pipeline.resolve({"signals": {"hosts": "claude-code"}})
         self.assertTrue(any("signals.hosts" in e for e in bad["errors"]))
@@ -110,6 +151,23 @@ class ReconcileSinceDaysTests(TestsTestCase):
         self.assertEqual(self.ok("feedback", "reconcile")["signals"]["collected"], 0)
         res = self.ok("feedback", "reconcile", "--since-days", "40")
         self.assertGreater(res["signals"]["collected"], 0)
+
+    def test_since_days_must_be_positive(self):
+        for bad in ("0", "-3"):
+            self.fails("feedback", "reconcile", "--since-days", bad, error="usage")
+
+    def test_reconcile_follows_enabled_pools(self):
+        path = self.repo / ".loome" / "config" / "project.json"
+        conf = json.loads(path.read_text(encoding="utf-8"))
+        conf["delivery"]["pipeline"] = {"preset": "full@1"}
+        write_json(path, conf)
+        env_file = self.home / ".loome" / "local" / "environment.json"
+        base = {"env": "local", "delivery": {"pipeline": {"sessions": True}}}
+        write_json(env_file, {**base, "delivery": {**base["delivery"], "scheduling": {
+            "pools": {"claude": {"enabled": False}}}}})
+        self.assertEqual(self.ok("feedback", "reconcile", "--since-days", "40")["signals"]["collected"], 0)
+        write_json(env_file, base)
+        self.assertGreater(self.ok("feedback", "reconcile", "--since-days", "40")["signals"]["collected"], 0)
 
     def test_pipeline_status_shows_effective_hosts(self):
         res = self.ok("pipeline", "status")
