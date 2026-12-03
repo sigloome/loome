@@ -1023,6 +1023,8 @@ class Intake:
                 pushed = item["prep"].get("pushed")
                 row["prep"] = {"summary": item["prep"].get("summary"), "digest": prep_suggestion(item),
                                "questions": item["prep"].get("questions") or [],
+                               # Absolute path of the prep details when they are on this host, else None.
+                               "detail": (str(found) if (found := self._prep_detail_file(item["prep"])) else None),
                                "pushed": ({"at": pushed.get("at"), "hitl_id": pushed.get("hitl_id"),
                                            "current": bool((open_hitl or {}).get(pushed.get("hitl_id"))
                                                            == prep_push_key(item["prep"]))}
@@ -1383,6 +1385,23 @@ class Intake:
         return out
 
     @staticmethod
+    def _prep_detail_file(prep: dict):
+        """The prep details file on this host (a Path inside the state root), or None when absent here."""
+        path = prep.get("path")
+        if not (isinstance(path, str) and path.startswith(PREP_PATH_PREFIX)):
+            return None
+        try:
+            import config as cfg_mod  # noqa: PLC0415 - only callers that show details need the state root
+            root = cfg_mod.state_root()
+        except Exception:  # noqa: BLE001 - an unresolved state root just means no details here
+            return None
+        if root is None:
+            return None
+        candidate = (Path(root).expanduser() / path).resolve()
+        inside = Path(root).expanduser().resolve() in candidate.parents
+        return candidate if inside and candidate.is_file() else None
+
+    @staticmethod
     def _prep_start_info(item: dict) -> dict:
         """`prep_state` and `prep_path` for `start`. Details exist only on the host that wrote them;
         the prep itself is never copied into the (shared) iteration."""
@@ -1390,18 +1409,8 @@ class Intake:
         prep = item.get("prep")
         if not isinstance(prep, dict):
             return info
-        path, host = prep.get("path"), prep.get("host")
-        found = None
-        if isinstance(path, str) and path.startswith(PREP_PATH_PREFIX):
-            try:
-                import config as cfg_mod  # noqa: PLC0415 - only `start` needs the state root
-                root = cfg_mod.state_root()
-            except Exception:  # noqa: BLE001 - an unresolved state root just means no details here
-                root = None
-            if root is not None:
-                candidate = (Path(root).expanduser() / path).resolve()
-                inside = Path(root).expanduser().resolve() in candidate.parents
-                found = candidate if inside and candidate.is_file() else None
+        host = prep.get("host")
+        found = Intake._prep_detail_file(prep)
         if found:
             info["prep_path"] = str(found)
         else:

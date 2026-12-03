@@ -189,7 +189,7 @@ class DecideViewTests(PushBase):
         # The needs_info item was decided after its prep, so it is not offered again ...
         self.assertEqual(sorted(r["title"] for r in rows), ["fresh item"])
         row = rows[0]
-        self.assertEqual(row["prep"], {"summary": "a short summary", "digest": SUGGEST, "questions": [], "pushed": None})
+        self.assertEqual(row["prep"], {"summary": "a short summary", "digest": SUGGEST, "questions": [], "detail": None, "pushed": None})
         self.assertEqual((row["prep_state"], row["alias"]), ("fresh", fresh["alias"]))
         # ... until its content changes and it is processed again.
         self.ok("intake", "edit", needs["alias"], "--note", "the answer came", "--by", "alice")
@@ -218,6 +218,21 @@ class DecideViewTests(PushBase):
         self.ok("intake", "edit", item["alias"], "--note", "new facts", "--by", "alice")
         self.record(item["alias"], SUGGEST)
         self.assertIsNone(self.decide_rows()[0]["prep"]["pushed"])
+
+    def test_detail_is_the_prep_file_on_this_host_or_null(self):
+        item = self.processed("p1", "with details", SUGGEST)
+        self.assertIsNone(self.decide_rows()[0]["prep"]["detail"])
+        detail = self.state / "research" / "intake" / item["alias"] / "prep.md"
+        detail.parent.mkdir(parents=True)
+        detail.write_text("# details\n", encoding="utf-8")
+        path = self.tmp / "prep.json"
+        write_json(path, {"type": "feature", "summary": "s", "digest": SUGGEST,
+                          "path": f"research/intake/{item['alias']}/prep.md"})
+        self.ok("intake", "prep-record", item["alias"], "--data", f"@{path}", "--by", "agent:processor")
+        self.assertEqual(self.decide_rows()[0]["prep"]["detail"], str(detail.resolve()))
+        # A path recorded on another host (file absent here) shows as null.
+        detail.unlink()
+        self.assertIsNone(self.decide_rows()[0]["prep"]["detail"])
 
     def test_config_defaults_and_validation(self):
         cfg = intake_mod.processor_config(None)
