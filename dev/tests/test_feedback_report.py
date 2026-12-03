@@ -38,7 +38,9 @@ class FeedbackReportTests(TestsTestCase):
             f"#!{sys.executable}\n"
             "import json, os, sys\n"
             "if sys.argv[1:2] == ['auth']:\n"
-            f"    sys.exit(1 if os.path.exists({str(self.fake_bin / (name + '.noauth'))!r}) else 0)\n"
+            f"    bad = os.path.exists({str(self.fake_bin / (name + '.noauth'))!r})\n"
+            f"    bad_inactive = os.path.exists({str(self.fake_bin / (name + '.noauth-inactive'))!r}) and '--active' not in sys.argv\n"
+            "    sys.exit(1 if bad or bad_inactive else 0)\n"
             f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
             "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             f"if {stderr_out!r}:\n"
@@ -336,6 +338,70 @@ class FeedbackReportTests(TestsTestCase):
         self.fails("feedback", "record", fp, "--confirm", "--issue-url", "https://gitlab.example.com/group/other/-/issues/3", code=1, error="invalid")
         rec = self.ok("feedback", "record", fp, "--confirm", "--issue-url", "https://gitlab.example.com/group/my-ext/-/issues/3")
         self.assertEqual(rec["issue_url"], "https://gitlab.example.com/group/my-ext/-/issues/3")
+
+    def _gui_ready(self, destination="github:org/loome", **draft_kw):
+        self.set_pipeline({
+            "preset": "standard@1",
+            "stages": {"report": {"mode": "suggest", "destination": destination}},
+        })
+        fp = self._seed_group("permission", "loome hook prompt on delivery.py")
+        draft = self.ok("feedback", "draft", fp)
+        self.env["PATH"] = f"{self.fake_bin}:/usr/bin:/bin"
+        return fp, draft
+
+    def test_record_is_bound_to_the_draft_that_send_handed_over(self):
+        fp, draft = self._gui_ready()
+        url = "https://github.com/org/loome/issues/9"
+        # (A) record without a prior send (gui hand-over) is refused; nothing is marked sent.
+        self.fails("feedback", "record", fp, "--confirm", "--issue-url", url, code=1, error="state")
+        reports = self.state_root / "feedback" / "reports.json"
+        self.assertNotIn("last_sent_at", json.loads(reports.read_text())[fp])
+        # (B) the draft changed after the hand-over: refused.
+        self.ok("feedback", "send", fp, "--confirm")
+        self.assertIn("gui_pending_sha256", json.loads(reports.read_text())[fp])
+        dpath = Path(draft["draft_path"])
+        dpath.write_text(dpath.read_text(encoding="utf-8") + "\nextra line\n", encoding="utf-8")
+        self.fails("feedback", "record", fp, "--confirm", "--issue-url", url, code=1, error="state")
+        # Restoring the handed-over content records it and clears the pending marker.
+        dpath.write_text(dpath.read_text(encoding="utf-8").replace("\nextra line\n", ""), encoding="utf-8")
+        self.ok("feedback", "record", fp, "--confirm", "--issue-url", url.replace("org/loome", "ORG/Loome"))
+        self.assertNotIn("gui_pending_sha256", json.loads(reports.read_text())[fp])
+
+    def test_record_report_stage_off_and_comment_number_and_gitlab_path(self):
+        fp, draft = self._gui_ready()
+        self.ok("feedback", "send", fp, "--confirm")
+        # GitHub never accepts the GitLab `/-/issues/N` form.
+        self.fails("feedback", "record", fp, "--confirm", "--issue-url", "https://github.com/org/loome/-/issues/9", code=1, error="invalid")
+        self.ok("feedback", "record", fp, "--confirm", "--issue-url", "https://github.com/org/loome/issues/9")
+        self.ok("feedback", "draft", fp)
+        self.ok("feedback", "send", fp, "--confirm")
+        # The comment must be on the recorded issue.
+        self.fails("feedback", "record", fp, "--confirm", "--comment-url", "https://github.com/org/loome/issues/10#issuecomment-1", code=1, error="invalid")
+        self.set_pipeline({"preset": "minimal@1"})
+        self.fails("feedback", "record", fp, "--confirm", "--comment-url", "https://github.com/org/loome/issues/9#issuecomment-1", code=1, error="state")
+
+    def test_gui_url_keeps_scheme_and_port_and_record_compares_them(self):
+        write_json(self.home / ".loome" / "user" / "extensions.json", {
+            "extensions": {"my-ext": {"source": {"git": "http://gitlab.example.com:8080/group/my-ext.git"}}}
+        })
+        self.set_pipeline({"preset": "standard@1"})
+        fp = self._seed_group("tool_error", "my-ext skill failed", repo="my-ext")
+        self.ok("feedback", "draft", fp, "--extension", "my-ext")
+        self.env["PATH"] = f"{self.fake_bin}:/usr/bin:/bin"
+        gui = self.ok("feedback", "send", fp, "--confirm")
+        self.assertTrue(gui["new_issue_url"].startswith("http://gitlab.example.com:8080/group/my-ext/-/issues/new?"))
+        self.fails("feedback", "record", fp, "--confirm", "--issue-url", "https://gitlab.example.com/group/my-ext/-/issues/3", code=1, error="invalid")
+        self.fails("feedback", "record", fp, "--confirm", "--issue-url", "http://gitlab.example.com:9090/group/my-ext/-/issues/3", code=1, error="invalid")
+        self.ok("feedback", "record", fp, "--confirm", "--issue-url", "http://gitlab.example.com:8080/Group/my-ext/-/issues/3")
+
+    def test_gh_inactive_account_failure_does_not_force_gui(self):
+        fp, _ = self._gui_ready()
+        gh_log = self.tmp / "gh.log"
+        self._install_mock_cli("gh", gh_log, "https://github.com/org/loome/issues/42")
+        (self.fake_bin / "gh.noauth-inactive").write_text("", encoding="utf-8")
+        sent = self.ok("feedback", "send", fp, "--confirm")
+        self.assertEqual(sent["action"], "create")
+        self.assertEqual(sent["issue_url"], "https://github.com/org/loome/issues/42")
 
 
 if __name__ == "__main__":
