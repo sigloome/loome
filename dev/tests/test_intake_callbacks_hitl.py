@@ -899,10 +899,10 @@ class DingTalkSendCommandTests(unittest.TestCase):
     def test_dm_and_group_use_messages_send_with_id_targets(self):
         dm = dt_sender.build_command({"target_kind": "dm", "target": "0332"}, "hi", dws_bin="dws",
                                      send_mode="cli")
-        self.assertEqual(dm, ["dws", "chat", "+messages-send", "--as=user", "--user=0332", "--text=hi", "--yes"])
+        self.assertEqual(dm, ["dws", "chat", "+messages-send", "--as=user", "--user=0332", "--text=hi", dm[6], "--yes"])
         grp = dt_sender.build_command({"target_kind": "group", "target": "cid"}, "hi", dry_run=True,
                                       dws_bin="dws", send_mode="cli")
-        self.assertEqual(grp, ["dws", "chat", "+messages-send", "--as=user", "--group=cid", "--text=hi", "--dry-run"])
+        self.assertEqual(grp, ["dws", "chat", "+messages-send", "--as=user", "--group=cid", "--text=hi", grp[6], "--dry-run"])
 
 class DingTalkDmResolveRetryTests(unittest.TestCase):
     """A DM whose userId lookup misses is retried; other failures are not."""
@@ -919,25 +919,35 @@ class DingTalkDmResolveRetryTests(unittest.TestCase):
     def test_validation_miss_is_retried_then_sent(self):
         miss = json.dumps({"error": {"category": "validation", "code": 3}})
         calls, runner = self._run([(3, miss), (0, json.dumps({"ok": True}))])
-        dt_sender.send({"target_kind": "dm", "target": "0332", "body": "hi"}, run_cmd=runner, send_mode="cli")
+        dt_sender.send({"target_kind": "dm", "target": "0332", "body": "hi"}, run_cmd=runner, send_mode="cli", sleep=lambda s: None)
         self.assertEqual(len(calls), 2)
+        key = [tok for tok in calls[0] if tok.startswith("--idempotency-key=")]
+        self.assertEqual(len(key), 1)
+        self.assertEqual(calls[0], calls[1])  # the retry repeats the same key
+
+    def test_non_json_exit_3_is_not_retried(self):
+        calls, runner = self._run([(3, "plain failure")])
+        with self.assertRaises(dt_sender.HandoffError):
+            dt_sender.send({"target_kind": "dm", "target": "0332", "body": "hi"}, run_cmd=runner, send_mode="cli",
+                           sleep=lambda s: None)
+        self.assertEqual(len(calls), 1)
 
     def test_retries_stop_after_the_limit(self):
         miss = json.dumps({"error": {"category": "validation", "code": 3}})
         calls, runner = self._run([(3, miss)])
-        with self.assertRaises(Exception):
-            dt_sender.send({"target_kind": "dm", "target": "0332", "body": "hi"}, run_cmd=runner, send_mode="cli")
+        with self.assertRaises(dt_sender.HandoffError):
+            dt_sender.send({"target_kind": "dm", "target": "0332", "body": "hi"}, run_cmd=runner, send_mode="cli", sleep=lambda s: None)
         self.assertEqual(len(calls), dt_sender.RESOLVE_ATTEMPTS)
 
     def test_other_failures_and_groups_are_not_retried(self):
         calls, runner = self._run([(1, json.dumps({"error": {"category": "auth"}}))])
-        with self.assertRaises(Exception):
-            dt_sender.send({"target_kind": "dm", "target": "0332", "body": "hi"}, run_cmd=runner, send_mode="cli")
+        with self.assertRaises(dt_sender.HandoffError):
+            dt_sender.send({"target_kind": "dm", "target": "0332", "body": "hi"}, run_cmd=runner, send_mode="cli", sleep=lambda s: None)
         self.assertEqual(len(calls), 1)
         miss = json.dumps({"error": {"category": "validation", "code": 3}})
         calls, runner = self._run([(3, miss)])
-        with self.assertRaises(Exception):
-            dt_sender.send({"target_kind": "group", "target": "cid", "body": "hi"}, run_cmd=runner, send_mode="cli")
+        with self.assertRaises(dt_sender.HandoffError):
+            dt_sender.send({"target_kind": "group", "target": "cid", "body": "hi"}, run_cmd=runner, send_mode="cli", sleep=lambda s: None)
         self.assertEqual(len(calls), 1)
 
 

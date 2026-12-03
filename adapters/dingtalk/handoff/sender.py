@@ -9,9 +9,11 @@ Python standard library only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
+import time
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -81,6 +83,7 @@ def _format_mentions(body: str, mentions: list[Any] | None) -> str:
 
 
 RESOLVE_ATTEMPTS = 3
+RETRY_DELAY_S = 1.0
 DWS_VALIDATION_EXIT = 3
 
 
@@ -133,12 +136,15 @@ def build_command(
 
     # User-identity send through `dws chat +messages-send` (dws >= the unified send command);
     # the target is an id (open conversation id or userId), never a display name.
+    # A stable idempotency key makes a retried user-identity send safe to repeat.
+    key = str(draft.get("idempotency_key") or "").strip() or hashlib.sha256(
+        f"{target_kind}\0{target}\0{content}".encode("utf-8")).hexdigest()[:40]
     if target_kind == "group":
         return [dws_bin, "chat", "+messages-send", "--as=user", f"--group={target}",
-                f"--text={content}", mode_flag]
+                f"--text={content}", f"--idempotency-key={key}", mode_flag]
     if target_kind == "dm":
         return [dws_bin, "chat", "+messages-send", "--as=user", f"--user={target}",
-                f"--text={content}", mode_flag]
+                f"--text={content}", f"--idempotency-key={key}", mode_flag]
     raise HandoffError(f"unsupported DingTalk target_kind {target_kind!r}", "usage")
 
 
@@ -151,6 +157,7 @@ def send(
     send_mode: str | None = None,
     robot_code: str | None = None,
     timeout: int = DEFAULT_TIMEOUT,
+    sleep: Callable[[float], Any] = time.sleep,
 ) -> dict[str, Any]:
     """Send (or dry-run) a confirmed handoff draft to DingTalk via `dws`."""
     raw_body = str(draft.get("body") or "").strip()
@@ -186,6 +193,7 @@ def send(
         rc = getattr(proc, "returncode", 1)
         if not (rc == DWS_VALIDATION_EXIT and _is_validation_error(stderr or stdout)) or attempt + 1 >= attempts:
             break
+        sleep(RETRY_DELAY_S)
     if rc != 0:
         detail = stderr or stdout or f"exit status {rc}"
         raise HandoffError(f"DingTalk dws failed (exit {rc}): {detail}", "send_failed")
