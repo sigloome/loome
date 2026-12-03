@@ -228,6 +228,50 @@ class InstallSideTests(CentralConfigCase):
                   check=False)
         self.assertNotEqual(gone.returncode, 0)
 
+    def _multiline_base(self):
+        doc = {"delivery": {"project": SLUG}, "paths": {"repositories": "project/repositories.md"},
+               "a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6}
+        (self.cfg / "project.json").write_text(json.dumps(doc, indent=1) + "\n")
+        for args in (("add", "-A"), ("commit", "-q", "-m", "multiline"), ("push", "-q", "origin", "main")):
+            sh(self.proj, "git", *args, env=self.env)
+        return doc
+
+    def _commit(self, feature):
+        return sh(feature, sys.executable, "-B", str(self.root / "install/loome.py"), "config", "commit",
+                  "--repo", str(feature), "-m", "cfg", ".loome/config/project.json", env=self.env,
+                  check=False)
+
+    def _target_edit(self, doc, **edit):
+        """Main (central path) gets the base plus `edit`."""
+        new = dict(doc, **edit)
+        (self.central / CENTRAL_CFG / "project.json").write_text(json.dumps(new, indent=1) + "\n")
+        sh(self.central, "git", "commit", "-qam", "target edit", env=self.env)
+        sh(self.central, "git", "push", "-q", "origin", "HEAD:main", env=self.env)
+        return new
+
+    def test_config_commit_succeeds_when_ours_already_has_the_targets_change(self):
+        doc = self._multiline_base()
+        feature = self.feature_branch()
+        self.make_central()
+        theirs = self._target_edit(doc, a=10)
+        (feature / ".loome/config/project.json").write_text(
+            json.dumps(dict(theirs, f=60), indent=1) + "\n")
+        p = self._commit(feature)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        shown = json.loads(sh(self.bare, "git", "show", f"main:{CENTRAL_CFG}/project.json",
+                              env=self.env).stdout)
+        self.assertEqual((shown["a"], shown["f"]), (10, 60))
+
+    def test_config_commit_still_stops_on_a_real_conflict_after_the_move(self):
+        doc = self._multiline_base()
+        feature = self.feature_branch()
+        self.make_central()
+        self._target_edit(doc, a=10)
+        (feature / ".loome/config/project.json").write_text(
+            json.dumps(dict(doc, f=60), indent=1) + "\n")  # lacks the target's edit
+        p = self._commit(feature)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+
     def test_move_config_commits_in_the_central_worktree(self):
         self.make_central(move=False)
         p = self.loome("sync", "--move-config", "--no-push", cwd=self.proj)

@@ -189,6 +189,30 @@ def _blob(root: Path, rev: str, rel: str) -> str | None:
     return p.stdout.strip() if p.returncode == 0 else None
 
 
+def _has_change(root: Path, base: str | None, ours: str, theirs: str | None) -> bool:
+    """Whether our version already contains the target's change since `base`: a 3-way merge of
+    base/ours/theirs is clean and equals ours (so committing ours loses nothing of the target's)."""
+    if not base or not theirs:
+        return False
+    tmp = Path(tempfile.mkdtemp(prefix="loome-config-merge-"))
+    try:
+        names = {}
+        for name, blob in (("ours", ours), ("base", base), ("theirs", theirs)):
+            p = subprocess.run(["git", "-C", str(root), "cat-file", "blob", blob], capture_output=True,
+                               stdin=subprocess.DEVNULL)
+            if p.returncode != 0:
+                return False
+            (tmp / name).write_bytes(p.stdout)
+            names[name] = str(tmp / name)
+        m = subprocess.run(["git", "merge-file", "-p", names["ours"], names["base"], names["theirs"]],
+                           capture_output=True, stdin=subprocess.DEVNULL)
+        return m.returncode == 0 and m.stdout == (tmp / "ours").read_bytes()
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _build(root: Path, tip: str | None, files: dict[str, tuple[str, str]], message: str) -> str:
     """Commit on `tip` with each path's tree entry replaced; GIT_INDEX_FILE keeps the real index."""
     tmp = Path(tempfile.mkdtemp(prefix="loome-config-commit-"))
@@ -410,6 +434,9 @@ def _run(root, rels, message, branch, push, dry_run, data, notes, emit, sources=
                 started = _blob(root, base_rev, rel) if base_rev else None
                 if started is None and base_rev and rel in legacy:
                     started = _blob(root, base_rev, legacy[rel])  # a branch from before the move
+                    if _has_change(root, started, blob, theirs):
+                        changed[rel] = (blob, _mode(root, tip, rel))  # the user merged the target in
+                        continue
                 if blob == started:
                     continue  # we did not change it; the target's newer version stays
                 if theirs != started and not (last and theirs == _blob(root, last, rel)):
