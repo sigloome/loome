@@ -2,8 +2,7 @@
 
 Part of [the development process skill](../SKILL.md).
 
-
-Applies to user feedback in any project, in chat, from the bot, or as the user's comments in reviews. Red/green mechanics are `TD-4`/`TD-5` in ``<loome>/core/delivery-workflow/docs/test-rubric.md``; formal bug items follow `bug-workflow.md` and `FB-2` (register with `--derived-from <IT alias>`).
+Applies to user feedback in any project, in chat, from the bot, or as the user's comments in reviews. Red/green mechanics are `TD-4`/`TD-5` in `<loome>/core/delivery-workflow/docs/test-rubric.md`; formal bug items follow `bug-workflow.md` and `FB-2` (register with `--derived-from <IT alias>`).
 
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
