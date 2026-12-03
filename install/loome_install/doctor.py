@@ -182,6 +182,7 @@ def diagnose(scope: Scope, trusted_root: Path | None = None) -> tuple[list[str],
         warnings.extend(sync.hook_problems(scope))
         warnings.extend(sync.legacy_records(scope))
         warnings.extend(sync.legacy_config(scope, extensions.git_toplevel(Path.cwd())))
+        warnings.extend(sync.central_missing(scope))
         warnings.extend(sync.central_coverage(scope))
         warnings.extend(sync.config_schedules(scope))
     problems.extend(machine_data_shared(scope))

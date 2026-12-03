@@ -1118,6 +1118,16 @@ def central_coverage(user: Scope) -> list[str]:
     return out
 
 
+def central_missing(user: Scope) -> list[str]:
+    """doctor: the central worktree recorded in the environment is gone, so no project config is
+    read on this machine until it is recreated."""
+    gone = projectcfg.missing_central(user.root)
+    if gone is None:
+        return []
+    return [f"the recorded central config worktree {gone} is missing (no .git): project config is not "
+            "read here; recreate it with `loome sync --central-from <project repo>`"]
+
+
 def config_schedules(user: Scope) -> list[str]:
     """doctor: a cron entry or LaunchAgent that passes `--config <repo>/.loome/config/project.json`
     for a project whose config moved to the central place."""

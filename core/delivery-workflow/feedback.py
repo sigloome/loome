@@ -1370,6 +1370,12 @@ def _parse_skill_feedback_fields(md_path: Path) -> list[dict]:
     return fields
 
 
+def conf_config_dir(conf) -> Path | None:
+    """The directory the project's config was read from (central, moved or legacy), when it has one."""
+    path = getattr(conf, "path", None)
+    return Path(path).parent if path else None
+
+
 def collect_skill_fields(
     *,
     loome_root: Path = LOOME_ROOT,
@@ -1386,8 +1392,9 @@ def collect_skill_fields(
     ]
     if project_root is not None:
         proot = Path(project_root)
-        if config_dir is not None:  # the project config is in the central place
-            search_dirs.append((config_dir / "skills", config_dir.parent))
+        if config_dir is not None:  # where the resolver found the project config
+            under = config_dir.is_relative_to(proot)
+            search_dirs.append((config_dir / "skills", proot if under else config_dir.parent))
         else:
             search_dirs.append((proot / ".loome" / "config" / "skills", proot))
         search_dirs.append((proot / ".agents" / "skills", proot))
@@ -1518,7 +1525,7 @@ def draft_issue(
     declared = collect_skill_fields(
         loome_root=loome_root, user_root=user_root,
         project_root=getattr(conf, "root", None),
-        config_dir=Path(conf.path).parent if getattr(conf, "central", False) and getattr(conf, "path", None) else None,
+        config_dir=conf_config_dir(conf),
     )
     auto_defaults = {
         "project": str(getattr(conf, "project", None) or ""),

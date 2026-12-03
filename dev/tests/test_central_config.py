@@ -7,8 +7,10 @@ config for any checkout or branch of the project and its mapped business repos, 
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -146,6 +148,26 @@ class ResolverTests(CentralConfigCase):
         found = projectcfg.project_config(self.proj, self.root)
         self.assertFalse(found.central)
         self.assertEqual(found.config_dir, self.cfg)
+
+
+class MissingCentralTests(CentralConfigCase):
+    def test_recorded_central_without_git_reads_no_stale_legacy_config(self):
+        feature = self.feature_branch()
+        self.make_central()
+        shutil.rmtree(self.central)  # the recorded worktree is gone
+        with mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.assertIsNone(projectcfg.project_config(feature, self.root))
+            self.assertIsNone(projectcfg.project_config(self.proj, self.root))
+        self.assertIn("loome sync --central-from", err.getvalue())
+
+    def test_doctor_warns_that_the_recorded_central_worktree_is_missing(self):
+        from loome_install import common, sync
+        self.make_central()
+        user = common.Scope("user", self.home, self.root)
+        self.assertEqual(sync.central_missing(user), [])
+        shutil.rmtree(self.central)
+        notes = sync.central_missing(user)
+        self.assertTrue(any(str(self.central) in n and "loome sync --central-from" in n for n in notes), notes)
 
 
 class HookTests(CentralConfigCase):
@@ -418,6 +440,22 @@ class EntryPointTests(CentralConfigCase):
         central, root = json.loads(out)
         self.assertTrue(central)
         self.assertEqual(Path(root).resolve(), self.feature.resolve())
+
+
+class FeedbackSkillFieldsTests(CentralConfigCase):
+    def test_skill_fields_come_from_the_moved_config_in_the_checkouts_own_tree(self):
+        self.make_central()
+        (self.root / "local/environment.json").write_text("{}")  # no central place on this machine
+        sh(self.proj, "git", "pull", "-q", "origin", "main", env=self.env)
+        skill = self.proj / CENTRAL_CFG / "skills/mine"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "---\nname: mine\ndescription: t\n---\n\n## Feedback fields\n\n- `moved_slot`: slot\n")
+        out = self.py("import config as c, feedback as f; conf = c.load(cwd=Path("
+                      f"{str(self.proj)!r})); print(json.dumps([x['name'] for x in f.collect_skill_fields("
+                      f"user_root=Path({str(self.root)!r}), project_root=conf.root, "
+                      "config_dir=f.conf_config_dir(conf))]))")
+        self.assertIn("moved_slot", json.loads(out))
 
 
 class FailureAndGuardTests(CentralConfigCase):

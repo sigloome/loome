@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -126,6 +127,14 @@ def central_place(install_root: Path | None = None) -> tuple[Path, str] | None:
     return (central, slug) if slug else None
 
 
+def missing_central(install_root: Path | None = None) -> Path | None:
+    """The recorded central worktree when its `.git` is gone (deleted, moved, never created here)."""
+    raw = environment(Path(install_root) if install_root else default_root()).get("central_dir")
+    if isinstance(raw, str) and raw and not (Path(raw) / ".git").exists():
+        return Path(raw)
+    return None
+
+
 def central_config_dir(install_root: Path | None = None) -> Path | None:
     place = central_place(install_root)
     return place[0] / CENTRAL_BASE / place[1] / "config" if place else None
@@ -185,6 +194,12 @@ def project_config(path: str | Path | None, install_root: Path | None = None,
     root = Path(install_root) if install_root else default_root()
     top = toplevel(Path(path))
     if top is None:
+        return None
+    gone = missing_central(root)
+    if gone is not None:  # a recorded central place that is not there: no (possibly stale) local copy
+        print(f"loome: the recorded central config worktree {gone} is missing, so no local project "
+              "config is used; recreate it with `loome sync --central-from <project repo>`",
+              file=sys.stderr)
         return None
     place = central_place(root)
     if _shares_central(top, place):
