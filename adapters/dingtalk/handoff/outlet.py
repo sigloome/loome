@@ -5,7 +5,7 @@ normal message into a chat thread. Both go through the existing handoff sender
 (`sender.send`, which sanitizes and shells out to `dws`), so HTTP and redaction are not
 re-implemented here.
 
-Gap: the existing outbound path (`dws +dm`, `chat message send-by-bot`) carries text only.
+Gap: the existing outbound path (`dws chat +messages-send`, `chat message send-by-bot`) carries text only.
 `build_card` produces the interactive-card payload (one button per choice, callback value
 `{"hitl_id", "choice"}`, recommended choice marked) as a pure function, but until a card
 send path exists the delivered message is the text rendering of that card (`delivered_as`

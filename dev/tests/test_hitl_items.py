@@ -554,7 +554,7 @@ class DingTalkOutletTests(Base):
         rec = self.mod.send(it, ctx, run_cmd=self.run_cmd)
         self.assertEqual((rec["ok"], rec["degraded"], rec["external_ref"]), (True, "text", "m1"))
         self.assertNotIn("card", rec)
-        self.assertIn("--to=staff-1", self.cmds[0])
+        self.assertIn("--user=staff-1", self.cmds[0])
         self.assertTrue(any("Push branch?" in part for part in self.cmds[0]))
         self.assertFalse(self.mod.send(it, {"owner_dm": None}, run_cmd=self.run_cmd)["ok"])  # no raise
         self.assertIsNone(self.mod.target(it, {"owner_dm": {"adapter": "other", "target": "x"}}))

@@ -832,7 +832,8 @@ class TestAC7DingTalkHandoffAdapter(DeliveryWorktreeTestBase):
         )
         self.assertTrue(dry["dry_run"])
         self.assertIn("--dry-run", captured_cmds[-1])
-        self.assertIn("+send-to-group", captured_cmds[-1])
+        self.assertEqual(captured_cmds[-1][1:5], ["chat", "+messages-send", "--as=user", "--group=cid-allowed-group"])
+        self.assertTrue(captured_cmds[-1][5].startswith("--markdown="))
         self.assertTrue(dry["preview"]["content"].startswith("@熊朝洋\n"))
         self.assertFalse(handoff_drafts.sent_log_path(self.state_root).exists())
 
@@ -886,12 +887,22 @@ class TestAC7DingTalkHandoffAdapter(DeliveryWorktreeTestBase):
         )
         self.assertGreater(len(dry_long["preview"]["content"]), 260)
         self.assertIn("\n    indented second line", dry_long["preview"]["content"])
-        self.assertTrue(any(tok.startswith("--content=- ") for tok in captured_cmds[-1]))
+        self.assertTrue(any(tok.startswith("--markdown=- ") for tok in captured_cmds[-1]))
 
         with self.assertRaises(handoff_drafts.HandoffError) as ctx:
             dt_sender.build_command({"target_kind": "group", "target": "--evil"}, "hello")
         self.assertEqual(ctx.exception.code, "usage")
 
+class DingTalkSendCommandTests(unittest.TestCase):
+    """The user-identity send uses the unified `dws chat +messages-send` with an id target."""
+
+    def test_dm_and_group_use_messages_send_with_id_targets(self):
+        dm = dt_sender.build_command({"target_kind": "dm", "target": "0332"}, "hi", dws_bin="dws",
+                                     send_mode="cli")
+        self.assertEqual(dm, ["dws", "chat", "+messages-send", "--as=user", "--user=0332", "--markdown=hi", "--yes"])
+        grp = dt_sender.build_command({"target_kind": "group", "target": "cid"}, "hi", dry_run=True,
+                                      dws_bin="dws", send_mode="cli")
+        self.assertEqual(grp, ["dws", "chat", "+messages-send", "--as=user", "--group=cid", "--markdown=hi", "--dry-run"])
 
 if __name__ == "__main__":
     unittest.main()

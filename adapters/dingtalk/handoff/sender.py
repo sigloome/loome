@@ -117,10 +117,14 @@ def build_command(
                 mode_flag,
             ]
 
+    # User-identity send through `dws chat +messages-send` (dws >= the unified send command);
+    # the target is an id (open conversation id or userId), never a display name.
     if target_kind == "group":
-        return [dws_bin, "+send-to-group", f"--group={target}", f"--content={content}", mode_flag]
+        return [dws_bin, "chat", "+messages-send", "--as=user", f"--group={target}",
+                f"--markdown={content}", mode_flag]
     if target_kind == "dm":
-        return [dws_bin, "+dm", f"--to={target}", f"--content={content}", mode_flag]
+        return [dws_bin, "chat", "+messages-send", "--as=user", f"--user={target}",
+                f"--markdown={content}", mode_flag]
     raise HandoffError(f"unsupported DingTalk target_kind {target_kind!r}", "usage")
 
 
