@@ -88,17 +88,26 @@ def discover_readers(root: Path) -> list[QuotaReader]:
     return discover_readers_with_errors(root)[0]
 
 
-def discover_default_pools(root: Path) -> dict[str, dict]:
-    """Merge each adapter quota package's `DEFAULT_POOLS` (pool id -> pool entry).
+def discover_default_pools_with_errors(root: Path) -> tuple[dict[str, dict], dict[str, str]]:
+    """Merge each adapter quota package's `DEFAULT_POOLS` (pool id -> pool entry); also return {adapter: error}.
 
     An entry may carry `task_rank` (task type -> position, lower first), which the scheduling
     loader turns into the tool-neutral `task_types` default.
     """
     out: dict[str, dict] = {}
-    for _, module, _err in _load(root):
-        defaults = getattr(module, "DEFAULT_POOLS", None) if module is not None else None
+    errors: dict[str, str] = {}
+    for adapter, module, err in _load(root):
+        if module is None:
+            errors[adapter] = err or "import failed"
+            continue
+        defaults = getattr(module, "DEFAULT_POOLS", None)
         if isinstance(defaults, dict):
             for pool, entry in defaults.items():
                 if isinstance(pool, str) and isinstance(entry, dict):
                     out.setdefault(pool, dict(entry))
-    return out
+    return out, errors
+
+
+def discover_default_pools(root: Path) -> dict[str, dict]:
+    """Like `discover_default_pools_with_errors`, without the errors (broken adapters are skipped)."""
+    return discover_default_pools_with_errors(root)[0]

@@ -12,6 +12,8 @@ Extends "2026-12-03 (feedback reconcile also runs after a task finishes, and not
 - **Backfill:** `feedback reconcile --since-days N` scans further back once (default stays `window_days`); grouping thresholds are unchanged.
 - **Execution:** implementation derived from feedback is dispatched through `run start` (pool chosen by quota across the enabled agents) and its review runs on a different host; `reconciling-feedback` stays the coordinator and nothing leaves without confirmation.
 
+- 〔Agent's reading, to be confirmed by the user〕 Dispatching feedback-derived, write-enabled implement and review runs to the person's own configured scheduling pools (for example agy) is not "sending outside" under RC-5, based on the user's words below ("要包括配置的所有的 agents … 和多 agents 的配置联动"). The brief must be redacted (no raw transcript text, no secrets); that is a rubric obligation in `reconciling-feedback`, not enforced by code. With `balancing.enabled` false (the default) runs stay on the primary pool.
+
 ### 用户原话
 
 > 完成后安装应用，然后把最近几周的会话都扫描一下，然后按照约定好的方案执行

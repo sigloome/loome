@@ -86,6 +86,17 @@ class HostFilterTests(unittest.TestCase):
         self.assertIsNone(res["effective"])
         self.assertTrue(any("disabled" in w for w in res["warnings"]), res)
 
+    def test_broken_quota_package_is_a_warning_and_other_pools_stay(self):
+        adapters = self.tmp / "adapters"
+        for name, body in (("good", "DEFAULT_POOLS = {'p': {'host': 'good'}}\n"), ("bad", "raise RuntimeError('x')\n")):
+            d = adapters / name / "quota"
+            d.mkdir(parents=True)
+            (d / "__init__.py").write_text(body, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"LOOME_ADAPTERS_ROOT": str(adapters)}):
+            res = pipeline.effective_signal_hosts(self.home / ".loome")
+        self.assertEqual(res["effective"], ["good"])
+        self.assertTrue(any("bad" in w and "quota" in w for w in res["warnings"]), res)
+
     def test_broken_scheduling_config_is_a_warning(self):
         user = self._sched("not-an-object")
         res = pipeline.effective_signal_hosts(user)

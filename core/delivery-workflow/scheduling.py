@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from core.runner.quota import discover_default_pools  # noqa: E402
+from core.runner.quota import discover_default_pools_with_errors  # noqa: E402
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PATH = Path(__file__).resolve().parent / "config" / "scheduling.default.json"
@@ -71,13 +71,15 @@ def adapters_root() -> Path:
     return Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
 
 
-def adapter_defaults(root: Path | None = None) -> dict:
+def adapter_defaults(root: Path | None = None, errors: list[str] | None = None) -> dict:
     """Tool-specific defaults supplied by the adapters: their pools and the `task_types` order.
 
     Each adapter's quota package exposes `DEFAULT_POOLS`; a pool's `task_rank` (task type ->
     position, lower first) orders the pools of each task type. Core names no tool.
     """
-    pools = discover_default_pools(root or adapters_root())
+    pools, failed = discover_default_pools_with_errors(root or adapters_root())
+    if errors is not None:
+        errors.extend(f"adapter {a!r} quota package failed to import: {e}" for a, e in sorted(failed.items()))
     ranked: dict[str, list[tuple[float, str]]] = {}
     for name, entry in pools.items():
         for tt, rank in (entry.pop("task_rank", None) or {}).items():

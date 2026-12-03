@@ -603,6 +603,9 @@ def effective_signal_hosts(user_root: Path | None = None) -> dict:
 
     cfg = scheduling.load_config(user_root=user_root)
     warnings = [f"scheduling config: {e}" for e in cfg.get("_load_errors") or []]
+    failed: list[str] = []
+    scheduling.adapter_defaults(errors=failed)  # a quota package that fails to import loses its pool
+    warnings.extend(failed)
     pools = cfg.get("pools")
     if not isinstance(pools, dict) or not pools:
         return {"effective": None, "source": "all adapters (no pools configured)", "warnings": warnings}
