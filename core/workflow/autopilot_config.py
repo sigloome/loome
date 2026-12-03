@@ -25,6 +25,8 @@ DEFAULTS: dict[str, Any] = {
     "ceiling": "T1",
     "gates": {},
     "outlets": ["local"],
+    # Per-outlet settings, keyed by outlet name; each outlet sees only its own entry.
+    "outlet_settings": {},
     "notify_policy": None,
 }
 
@@ -39,7 +41,7 @@ class AutopilotConfigSymlinkError(AutopilotConfigError):
 
 _SECTION_TYPES = {
     "enabled": bool, "slots": dict, "admission": dict, "resume": dict, "models": dict,
-    "ceiling": str, "gates": dict, "outlets": list,
+    "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
 }
 
 

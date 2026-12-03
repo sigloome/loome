@@ -44,7 +44,7 @@ def _log(kind, payload):
     with open(os.environ["STUB_LOG"], "a") as fh:
         fh.write(json.dumps({{"kind": kind, "outlet": NAME, **payload}}) + "\\n")
 def send(item, ctx):
-    _log("send", {{"id": item["id"], "fields": sorted(item), "ctx": sorted(ctx)}})
+    _log("send", {{"id": item["id"], "fields": sorted(item), "ctx": sorted(ctx), "settings": ctx.get("settings")}})
     return {{"ok": True, "external_ref": "ref-" + item["id"]}}
 def reply(origin, text, ctx):
     _log("reply", {{"text": text, "thread": origin.get("thread")}})
@@ -431,7 +431,12 @@ class NotifyTests(Base):
         row = self.calls("send")[0]
         self.assertNotIn("origin", row["fields"])
         self.assertNotIn("sent", row["fields"])
-        self.assertEqual(row["ctx"], ["owner_dm"])
+        self.assertEqual((row["ctx"], row["settings"]), (["owner_dm", "settings"], {}))
+
+    def test_each_outlet_gets_only_its_own_settings(self):  # sends as the bot need the robot code
+        self.config(outlets=["stubchat"], outlet_settings={"stubchat": {"robot_code": "R1"}, "other": {"x": 1}})
+        hitl.notify(self.sr, self.item(), **self.ctx())
+        self.assertEqual(self.calls("send")[0]["settings"], {"robot_code": "R1"})
 
     def test_one_broken_outlet_does_not_stop_the_others(self):  # [HITL1.AC7]
         self.add_outlet("stubboom", extra=TARGETS + "\ndef send(item, ctx):\n    raise RuntimeError('boom')\n")
@@ -547,14 +552,47 @@ class DingTalkOutletTests(Base):
             with self.assertRaises(ValueError):
                 self.mod.parse_card_action(bad)
 
+    def test_sends_and_replies_as_the_bot_never_as_the_owner(self):
+        # Regression: HITL messages went out through `--as=user`, i.e. from the owner's own account,
+        # so the owner could not answer them to the bot. They must come from the bot.
+        it = self.item(title="Push branch?", body="line one\nline two")
+        ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}, "settings": {"robot_code": "ROBOT1"}}
+        rec = self.mod.send(it, ctx, run_cmd=self.run_cmd)
+        self.assertTrue(rec["ok"], rec)
+        cmd = self.cmds[-1]
+        for flag in ("--as=bot", "--robot-code=ROBOT1", "--users=staff-1"):
+            self.assertIn(flag, cmd)
+        self.assertNotIn("--as=user", cmd)
+        self.assertFalse(any(part.startswith("--idempotency-key") for part in cmd))
+        text = next(part for part in cmd if part.startswith("--text="))
+        self.assertIn("line one\n\nline two", text)  # markdown keeps each line
+        origin = {"kind": "chat_thread", "outlet": "dingtalk", "thread": {"target_kind": "group", "target": "cid9"}}
+        self.assertTrue(self.mod.reply(origin, "done", ctx, run_cmd=self.run_cmd)["ok"])
+        self.assertIn("--group=cid9", self.cmds[-1])
+        self.assertIn("--as=bot", self.cmds[-1])
+        # Without a robot code nothing is sent, and never as the owner.
+        sent = len(self.cmds)
+        for bare in ({"owner_dm": ctx["owner_dm"]}, {"owner_dm": ctx["owner_dm"], "settings": {}}):
+            rec = self.mod.send(it, bare, run_cmd=self.run_cmd)
+            self.assertFalse(rec["ok"])
+            self.assertIn("robot_code", rec["error"])
+            self.assertFalse(self.mod.reply(origin, "done", bare, run_cmd=self.run_cmd)["ok"])
+        self.assertEqual(len(self.cmds), sent)
+
+    def test_a_bot_send_reported_as_failed_is_not_delivered(self):
+        def failed(cmd, **_kw):
+            return SimpleNamespace(returncode=0, stdout='{"failedCount": 1, "success": false}', stderr="")
+        ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}, "settings": {"robot_code": "R"}}
+        self.assertFalse(self.mod.send(self.item(), ctx, run_cmd=failed)["ok"])
+
     def test_send_and_reply_go_through_sender(self):  # [HITL1.AC10]
         it = self.item(title="Push branch?")
-        ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}}
+        ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}, "settings": {"robot_code": "R"}}
         self.assertEqual(self.mod.target(it, ctx), {"adapter": "dingtalk", "target_kind": "dm", "target": "staff-1"})
         rec = self.mod.send(it, ctx, run_cmd=self.run_cmd)
         self.assertEqual((rec["ok"], rec["degraded"], rec["external_ref"]), (True, "text", "m1"))
         self.assertNotIn("card", rec)
-        self.assertIn("--user=staff-1", self.cmds[0])
+        self.assertIn("--users=staff-1", self.cmds[0])
         self.assertTrue(any("Push branch?" in part for part in self.cmds[0]))
         self.assertFalse(self.mod.send(it, {"owner_dm": None}, run_cmd=self.run_cmd)["ok"])  # no raise
         self.assertIsNone(self.mod.target(it, {"owner_dm": {"adapter": "other", "target": "x"}}))
@@ -570,7 +608,7 @@ class DingTalkOutletTests(Base):
         def boom(cmd, **_kw):
             return SimpleNamespace(returncode=1, stdout="", stderr="denied")
 
-        ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}}
+        ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}, "settings": {"robot_code": "R"}}
         rec = self.mod.send(self.item(), ctx, run_cmd=boom)
         self.assertFalse(rec["ok"])
         self.assertIn("denied", rec["error"])
@@ -592,7 +630,7 @@ class DingTalkOutletTests(Base):
             env = {k: v for k, v in os.environ.items() if k != "DWS_BIN"}
             with mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch.object(sender, "resolve_dws", return_value="/x/dws"):
-                ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}}
+                ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}, "settings": {"robot_code": "R"}}
                 self.mod.send(self.item(), ctx, run_cmd=self.run_cmd)
                 self.assertEqual(self.cmds[-1][0], "/x/dws")
 

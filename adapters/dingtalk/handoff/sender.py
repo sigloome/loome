@@ -118,22 +118,15 @@ def build_command(
 
     mode_flag = "--dry-run" if dry_run else "--yes"
     if send_mode == "bot" and robot_code:
-        if target_kind == "group":
-            return [
-                dws_bin, "chat", "message", "send-by-bot",
-                f"--robot-code={robot_code}",
-                f"--open-conversation-id={target}",
-                f"--content={content}",
-                mode_flag,
-            ]
-        if target_kind == "dm":
-            return [
-                dws_bin, "chat", "message", "send-by-bot",
-                f"--robot-code={robot_code}",
-                f"--user-id={target}",
-                f"--content={content}",
-                mode_flag,
-            ]
+        # Bot identity through the unified send command; the bot's text is Markdown, so every line
+        # break becomes a paragraph break to keep lines apart. Bot sends take no idempotency key.
+        text = "\n\n".join(line for line in content.split("\n"))
+        title = " ".join(str(draft.get("title") or "").split())[:60]
+        dest = {"group": f"--group={target}", "dm": f"--users={target}"}.get(target_kind)
+        if dest is None:
+            raise HandoffError(f"unsupported DingTalk target_kind {target_kind!r}", "usage")
+        return [dws_bin, "chat", "+messages-send", "--as=bot", f"--robot-code={robot_code}", dest,
+                *([f"--title={title}"] if title else []), f"--text={text}", mode_flag]
 
     # User-identity send through `dws chat +messages-send` (dws >= the unified send command);
     # the target is an id (open conversation id or userId), never a display name.
@@ -222,7 +215,8 @@ def send(
             parsed = None
 
     if parsed is not None:
-        if parsed.get("ok") is False or (parsed.get("errcode") not in (None, 0)):
+        if (parsed.get("ok") is False or parsed.get("success") is False
+                or parsed.get("errcode") not in (None, 0) or parsed.get("failedCount") not in (None, 0)):
             msg = parsed.get("errmsg") or parsed.get("error") or stdout
             raise HandoffError(f"DingTalk dws rejected message: {msg}", "send_failed")
 

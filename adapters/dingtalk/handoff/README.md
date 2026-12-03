@@ -1,7 +1,7 @@
 # dingtalk handoff (`adapters/dingtalk/handoff/`)
 
 Implements the `core/handoff/` outbound sender contract for DingTalk using the
-`dws` CLI (`chat +messages-send --as=user --group|--user --text` or `chat message send-by-bot`).
+`dws` CLI (`chat +messages-send --as=user --group|--user --text`, or with `send_mode="bot"` and a robot code `chat +messages-send --as=bot --robot-code --group|--users --title --text`).
 
 Every outbound message passes through `DingTalkChannel.prepare_outbound`
 (mandatory sanitize step) before invoking `dws`, and is only executed after
@@ -14,7 +14,9 @@ and G3 (`--confirm` + exact `payload_sha256`).
 named in `autopilot.json` `outlets`. `send` builds an interactive card for the owner
 (`build_card`: one button per choice, callback value `{"hitl_id", "choice"}`, the
 recommended choice marked) and `reply` posts a normal message into a chat thread; both
-reuse `sender.send`. The owner DM is the routing owner's address (`ctx["owner_dm"]`); `target` and
+reuse `sender.send`, always as the bot, so the owner answers the bot: the robot code comes from
+`outlet_settings.dingtalk.robot_code` in `autopilot.json` (`{"outlet_settings": {"dingtalk": {"robot_code": "…"}}}`),
+and without one nothing is sent (there is no fallback to the owner's own account). The owner DM is the routing owner's address (`ctx["owner_dm"]`); `target` and
 `reply_target` declare the recipient so core applies G2 and decides G3. `parse_card_action(payload)` returns
 `(hitl_id, choice)` for the bot's card handler, which must check the clicker is the owner
 before calling `hitl answer`. Gap: the existing send path is text only, so the card is

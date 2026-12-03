@@ -25,7 +25,8 @@ handoff drafts for loome.
   - **Outlets**: the name in `<state-root>/config/autopilot.json` `outlets` (default `["local"]`) is the
     adapter directory; core loads `adapters/<name>/handoff/outlet.py`, else `adapters/<name>/notify/outlet.py`,
     by path. Contract: `send(item, ctx) -> receipt`, `target(item, ctx)` (required, fail closed; G2 checks it)
-    and, for chat replies, `reply(origin, text, ctx)` with `reply_target(origin, ctx)`.
+    and, for chat replies, `reply(origin, text, ctx)` with `reply_target(origin, ctx)`. `ctx` holds `owner_dm`
+    and `settings`, the outlet's own entry of `autopilot.json` `outlet_settings` (keyed by outlet name).
     G1 and G2 always apply, G4 keeps one receipt per (item, outlet) and per (item, "reply"), and G3 is
     skipped only when the declared target is the owner alone (owner device, or a DM to the routing owner).
   - **Delivery**: `notify` runs `notify_policy` (a configured argv command: item JSON on stdin,

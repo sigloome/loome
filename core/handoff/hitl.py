@@ -489,15 +489,19 @@ def _context(state_root: Path, item: dict[str, Any], handoff_cfg: dict[str, Any]
              delivery_cfg: dict[str, Any] | None) -> dict[str, Any]:
     route = _route_for(delivery_cfg, state_root, item)
     zone = (route or {}).get("trust_zone") or routing_mod.DEFAULT_ROUTES.get(item["hitl_type"], {}).get("trust_zone")
+    settings = load_config(state_root).get("outlet_settings")
     return {
         "handoff": handoff_cfg if isinstance(handoff_cfg, dict) else {},
         "trust_zone": zone if zone in routing_mod.TRUST_ZONES else "internal_im",
         "owner_dm": _owner_dm(delivery_cfg, state_root),
+        "outlet_settings": settings if isinstance(settings, dict) else {},
     }
 
 
-def _outlet_ctx(ctx: dict[str, Any]) -> dict[str, Any]:
-    return {"owner_dm": ctx["owner_dm"]}
+def _outlet_ctx(ctx: dict[str, Any], name: str) -> dict[str, Any]:
+    """What an outlet sees: the owner's DM address and its own `outlet_settings` entry."""
+    own = (ctx.get("outlet_settings") or {}).get(name)
+    return {"owner_dm": ctx["owner_dm"], "settings": dict(own) if isinstance(own, dict) else {}}
 
 
 def _check_target(tgt: Any, ctx: dict[str, Any], channel_origin: Any,
@@ -535,13 +539,13 @@ def _send_one(item: dict[str, Any], name: str, ctx: dict[str, Any], loome_root: 
         if findings:
             return fail("G1 trust-zone violation: " + ", ".join(findings))
         target_fn = getattr(mod, "target", None)
-        tgt = target_fn(view, _outlet_ctx(ctx)) if callable(target_fn) else None
+        tgt = target_fn(view, _outlet_ctx(ctx, name)) if callable(target_fn) else None
         owner_only, err = _check_target(tgt, ctx, (item.get("origin") or {}).get("channel_origin"))
         if err:
             return fail(err)
         if not owner_only and not confirmed:
             return fail("G3 confirmation required: recipient is not the owner alone")
-        receipt = mod.send(view, _outlet_ctx(ctx))
+        receipt = mod.send(view, _outlet_ctx(ctx, name))
     except Exception as exc:  # noqa: BLE001 - one outlet's failure never aborts the others
         return fail(f"{type(exc).__name__}: {exc}")
     receipt = dict(receipt) if isinstance(receipt, dict) else {"ok": bool(receipt)}
@@ -723,7 +727,7 @@ def _reply(state_root: Path, item_id: str, loome_root: Path, handoff_cfg, delive
             if not callable(reply_fn):
                 raise HitlError(f"outlet {origin['outlet']!r} does not support reply", "adapter_invalid")
             owner_only, err = _check_target(
-                target_fn(origin, _outlet_ctx(ctx)) if callable(target_fn) else None,
+                target_fn(origin, _outlet_ctx(ctx, origin["outlet"])) if callable(target_fn) else None,
                 ctx, origin.get("channel_origin") or origin.get("thread"), allow_device=False,
             )
             findings = _scan_text(reply_text, ctx)
@@ -735,7 +739,7 @@ def _reply(state_root: Path, item_id: str, loome_root: Path, handoff_cfg, delive
                 dispatch.update(ok=False, error=f"G3 confirmation required: the thread is not the owner alone; "
                                                 f"reply text: {reply_text!r}")
             else:
-                receipt = reply_fn(origin, reply_text, _outlet_ctx(ctx))
+                receipt = reply_fn(origin, reply_text, _outlet_ctx(ctx, origin["outlet"]))
                 dispatch.update(receipt if isinstance(receipt, dict) else {"ok": bool(receipt)})
                 dispatch.setdefault("ok", True)
         except Exception as exc:  # noqa: BLE001 - the answer is recorded; report the reply failure

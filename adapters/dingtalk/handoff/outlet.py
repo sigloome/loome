@@ -1,11 +1,12 @@
 """DingTalk HITL outlet for `core/handoff/hitl.py` (configured as `dingtalk` in `outlets`).
 
 `send(item, config)` delivers a HITL item to the owner; `reply(origin, text, config)` posts a
-normal message into a chat thread. Both go through the existing handoff sender
+normal message into a chat thread. Both send as the bot (`config["settings"]["robot_code"]`, from
+`outlet_settings.dingtalk` in the autopilot config) and refuse without it. Both go through the existing handoff sender
 (`sender.send`, which sanitizes and shells out to `dws`), so HTTP and redaction are not
 re-implemented here.
 
-Gap: the existing outbound path (`dws chat +messages-send`, `chat message send-by-bot`) carries text only.
+Gap: the existing outbound path (`dws chat +messages-send`) carries text only.
 `build_card` produces the interactive-card payload (one button per choice, callback value
 `{"hitl_id", "choice"}`, recommended choice marked) as a pure function, but until a card
 send path exists the delivered message is the text rendering of that card (`delivered_as`
@@ -119,14 +120,28 @@ def target(item: dict[str, Any], ctx: dict[str, Any]) -> dict[str, str] | None:
     return {"adapter": ADAPTER, "target_kind": "dm", "target": owner} if owner else None
 
 
+def _bot_kwargs(ctx: dict[str, Any] | None) -> dict[str, Any]:
+    """Sender arguments for a send as the bot (`outlet_settings.dingtalk.robot_code`).
+
+    HITL messages always come from the bot, so the owner answers them to the bot; there is no
+    fallback to the owner's own account. Raises when no robot code is configured.
+    """
+    settings = (ctx or {}).get("settings") if isinstance(ctx, dict) else None
+    code = settings.get("robot_code") if isinstance(settings, dict) else None
+    if not isinstance(code, str) or not code.strip():
+        raise sender.HandoffError("dingtalk outlet sends as the bot: set outlet_settings.dingtalk.robot_code "
+                                  "in the autopilot config", "usage")
+    return {"send_mode": "bot", "robot_code": code.strip()}
+
+
 def send(item: dict[str, Any], ctx: dict[str, Any], *, run_cmd: Callable[..., Any] | None = None) -> dict[str, Any]:
-    """Send the item to the owner; returns a receipt and never raises."""
+    """Send the item to the owner as the bot; returns a receipt and never raises."""
     owner = _owner_id(ctx)
     if not owner:
         return {"ok": False, "error": "no owner DM address for this adapter"}
-    draft = {"target_kind": "dm", "target": owner, "body": render_text(item)}
+    draft = {"target_kind": "dm", "target": owner, "body": render_text(item), "title": item.get("title")}
     try:
-        res = sender.send(draft, **({"run_cmd": run_cmd} if run_cmd else {}))
+        res = sender.send(draft, **_bot_kwargs(ctx), **({"run_cmd": run_cmd} if run_cmd else {}))
     except Exception as exc:  # noqa: BLE001 - failures are receipts, not crashes
         return {"ok": False, "error": str(exc)}
     # TODO: once a card send path exists, a "degraded" receipt must not count as delivered
@@ -161,7 +176,7 @@ def reply(origin: dict[str, Any], text: str, ctx: dict[str, Any] | None = None, 
         return {"ok": False, "error": "origin has no usable thread target"}
     draft = {"target_kind": dest[0], "target": dest[1], "body": text}
     try:
-        res = sender.send(draft, **({"run_cmd": run_cmd} if run_cmd else {}))
+        res = sender.send(draft, **_bot_kwargs(ctx), **({"run_cmd": run_cmd} if run_cmd else {}))
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
     return {"ok": True, "external_ref": res.get("external_ref")}
