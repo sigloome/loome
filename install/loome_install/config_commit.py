@@ -15,7 +15,7 @@ config, not a person's work, and a repo's hooks could block or rewrite it unatte
 
 Conflict rule: a path whose target version differs from ours, from the version this clone started
 from (its blob at the merge-base of HEAD and the target; absent when there is no merge-base) and
-from the version this tool last pushed there (kept in refs/loome/config-pushed/<remote>/<target>,
+from the version this tool last pushed there (kept in refs/loome/config-pushed/<worktree>/<remote>/<target>,
 a commit whose tree holds those blobs) stops with exit 3; so repeated runs from a feature branch
 do not conflict with themselves. The remote is the target branch's configured one, else origin.
 
@@ -27,6 +27,7 @@ fast-forward, is a note, not a failure), 1 push failed, 2 invalid input (nothing
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import shlex
@@ -45,6 +46,10 @@ CONFIG_DIR = (".loome", "config")
 # Caller git environment that would redirect our plumbing to another repo or index.
 STRIP_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
              "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX")
+class InvalidInput(LoomeError):
+    """Bad arguments: nothing was tried (exit 2)."""
+
+
 RETRYABLE = ("non-fast-forward", "fetch first", "failed to update ref", "cannot lock ref",
              "stale info")
 
@@ -102,7 +107,7 @@ def _case_clash(root: Path, tip: str, rel: str) -> None:
         names = {x.rsplit("/", 1)[-1] for x in _git(root, *args).stdout.split("\0") if x}
         twins = sorted(n for n in names if n.lower() == part.lower())
         if part not in names and twins:
-            raise LoomeError(f"{rel}: differs only in letter case from {twins[0]!r} on the "
+            raise InvalidInput(f"{rel}: differs only in letter case from {twins[0]!r} on the "
                              "target; use the target's spelling")
 
 
@@ -172,13 +177,13 @@ def _dirty_paths(root: Path) -> set[str]:
         if len(tok) < 4:
             continue
         out.add(tok[3:])
-        if tok[0] in "RC" and i < len(toks):  # a rename or copy lists its source next
+        if (tok[0] in "RC" or tok[1] in "RC") and i < len(toks):  # a rename or copy lists its source next
             out.add(toks[i])
             i += 1
     return out
 
 
-def _fast_forward(root: Path, target: str, new: str, mine: list[str]) -> str:
+def _fast_forward(root: Path, target: str, new: str, mine: dict[str, tuple[str, str]]) -> str:
     """Move the checked-out target branch to `new` without disturbing local edits; returns a
     status word: "" (not on the target), "fast-forwarded", or why it was left alone. Files are
     updated before the branch moves, and put back if the move fails."""
@@ -191,7 +196,11 @@ def _fast_forward(root: Path, target: str, new: str, mine: list[str]) -> str:
     changed = [x for x in _git(root, "diff", "--name-only", "-z", old, new).stdout.split("\0") if x]
     dirty = _dirty_paths(root)
     others = [c for c in changed if c not in mine]
-    if any(c in dirty for c in others) or any(_blob(root, new, c) is None for c in others):
+    # A file at an incoming path that HEAD does not track (untracked or git-ignored) would be
+    # overwritten by the checkout below.
+    clobbers = [c for c in others if _blob(root, old, c) is None and os.path.lexists(root / c)]
+    if (any(c in dirty for c in others) or clobbers
+            or any(_blob(root, new, c) is None for c in others)):
         return "local branch not updated (local edits or untracked files overlap the incoming changes)"
     if others:
         _git(root, "checkout", new, "--", *others)
@@ -201,7 +210,14 @@ def _fast_forward(root: Path, target: str, new: str, mine: list[str]) -> str:
         if others:
             _git(root, "checkout", old, "--", *others)
         return "local branch not updated (it moved meanwhile)"
-    mine_changed = [c for c in changed if c in mine]
+    # Our paths: index follows the branch, unless the user staged other content there.
+    mine_changed = []
+    for c in changed:
+        if c not in mine:
+            continue
+        staged = _git(root, "ls-files", "-s", "-z", "--", c).stdout.split()
+        if not staged or staged[1] in (_blob(root, old, c), mine[c][0]):
+            mine_changed.append(c)
     if mine_changed:
         _git(root, "reset", "-q", "--", *mine_changed)
     return "fast-forwarded"
@@ -227,12 +243,6 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
     if dry_run:
         data["dry_run"] = True
     notes: list[str] = []
-    blobs: dict[str, tuple[str, str]] = {}
-    for rel in rels:
-        f = root / rel
-        write = [] if dry_run else ["-w"]
-        blob = _git(root, "hash-object", *write, "--path", rel, str(f)).stdout.strip()
-        blobs[rel] = (blob, "100755" if os.access(f, os.X_OK) else "100644")
 
     def emit(ok: bool, code: int, error: str | None = None, nxt: str | None = None) -> int:
         if notes:
@@ -244,6 +254,34 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
             env["error"] = {"message": error, "code": code}
         print(json.dumps(env, indent=2, ensure_ascii=False), file=out)
         return code
+
+    try:
+        return _run(root, rels, message, branch, push, dry_run, data, notes, emit)
+    except InvalidInput:
+        raise
+    except (LoomeError, OSError) as exc:  # runtime trouble (remote, git, disk): not bad input
+        return emit(False, EXIT_PUSH_FAILED, str(exc),
+                    f"fix the problem named above, then rerun `{_rerun(root, rels, message, branch)}`")
+
+
+def _mode(root: Path, tip: str, rel: str) -> str:
+    """The file mode: the target's if it has the path, else the index's, else plain."""
+    for args in (("ls-tree", tip, "--", rel), ("ls-files", "-s", "--", rel)):
+        fields = _git(root, *args, check=False).stdout.split()
+        if fields and fields[0] in ("100644", "100755"):
+            return fields[0]
+    return "100644"
+
+
+def _run(root, rels, message, branch, push, dry_run, data, notes, emit) -> int:
+    blobs: dict[str, str] = {}
+    for rel in rels:
+        write = [] if dry_run else ["-w"]
+        blobs[rel] = _git(root, "hash-object", *write, "--path", rel,
+                          str(root / rel)).stdout.strip()
+    # Worktrees of one clone share refs/loome, so the record is kept per worktree.
+    gitdir = _git(root, "rev-parse", "--absolute-git-dir").stdout.strip()
+    wt = hashlib.sha1(gitdir.encode()).hexdigest()[:12]
 
     with contextlib.ExitStack() as stack:
         try:  # one config commit at a time on this machine, with sync's own lock
@@ -272,19 +310,23 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
                 raise LoomeError(f"{remote}/{target} does not exist")
             for rel in rels:
                 _case_clash(root, tip, rel)
-            pushed_ref = f"refs/loome/config-pushed/{remote}/{target}"
+            pushed_ref = f"refs/loome/config-pushed/{wt}/{remote}/{target}"
             last = _git(root, "rev-parse", "--verify", "-q", pushed_ref, check=False).stdout.strip()
             base_rev = _git(root, "merge-base", "HEAD", tip, check=False).stdout.strip()
             changed: dict[str, tuple[str, str]] = {}
+            same: dict[str, tuple[str, str]] = {}
             conflicts: list[str] = []
-            for rel, (blob, mode) in blobs.items():
+            for rel, blob in blobs.items():
                 theirs = _blob(root, tip, rel)
                 if theirs == blob:
+                    same[rel] = (blob, _mode(root, tip, rel))
                     continue
                 started = _blob(root, base_rev, rel) if base_rev else None
+                if blob == started:
+                    continue  # we did not change it; the target's newer version stays
                 if theirs != started and not (last and theirs == _blob(root, last, rel)):
                     conflicts.append(rel)
-                changed[rel] = (blob, mode)
+                changed[rel] = (blob, _mode(root, tip, rel))
             if conflicts:
                 data["conflicts"] = conflicts
                 look = shlex.join(["git", "-C", str(root), "diff", f"{remote}/{target}", "--",
@@ -296,9 +338,9 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
                             f"working file, then rerun `{_rerun(root, rels, message, branch)}`")
             if not changed:
                 data["commit"] = tip
-                if push and not dry_run:
+                if push and not dry_run and same:
                     try:
-                        _remember(root, pushed_ref, last, blobs)
+                        _remember(root, pushed_ref, last, same)
                     except Exception as exc:  # noqa: BLE001
                         notes.append(f"warning: could not record the pushed versions: {exc}")
                 notes.append("unchanged")
@@ -321,7 +363,7 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
                 except Exception as exc:  # noqa: BLE001
                     notes.append(f"warning: could not record the pushed versions: {exc}")
                 try:
-                    data["local_branch"] = _fast_forward(root, target, new, list(changed))
+                    data["local_branch"] = _fast_forward(root, target, new, changed)
                 except Exception as exc:  # noqa: BLE001
                     data["local_branch"] = "local branch not updated"
                     notes.append(f"warning: local fast-forward failed: {exc}")

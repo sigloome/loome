@@ -343,6 +343,78 @@ class ConfigCommitTest(unittest.TestCase):
         self.assertTrue(res["data"]["pushed"])
         self.assertEqual(self.remote_file(CFG), '{"v": 2}')
 
+    def test_r1_worktrees_do_not_share_last_pushed(self):
+        w1, w2 = self.tmp / "w1", self.tmp / "w2"
+        git(self.a, "worktree", "add", "-q", "-b", "f1", str(w1))
+        git(self.a, "worktree", "add", "-q", "-b", "f2", str(w2))
+        (w1 / GUIDE).write_text("A\n")
+        self.cc(w1, "-m", "a", GUIDE)
+        (w2 / GUIDE).write_text("C\n")
+        self.cc(w2, "-m", "c", GUIDE, expect=3)
+        self.assertEqual(self.remote_file(GUIDE), "A")
+
+    def test_r2_runtime_failure_is_json_exit_1(self):
+        git(self.a, "remote", "set-url", "origin", str(self.tmp / "nowhere.git"))
+        (self.a / CFG).write_text('{"v": 2}\n')
+        res = self.cc(self.a, "-m", "cfg", CFG, expect=1)
+        self.assertFalse(res["ok"])
+        self.assertIn("fetch", res["error"]["message"])
+        self.assertIn("next", res["data"])
+
+    def test_r3_path_unchanged_by_us_is_skipped_not_a_conflict(self):
+        self.advance_remote(GUIDE, "guide theirs\n")
+        (self.a / CFG).write_text('{"v": 2}\n')
+        self.cc(self.a, "-m", "both", GUIDE, CFG)
+        self.assertEqual(self.remote_file(CFG), '{"v": 2}')
+        self.assertEqual(self.remote_file(GUIDE), "guide theirs")
+
+    def test_r4_ignored_local_file_at_incoming_path_is_kept(self):
+        (self.a / ".gitignore").write_text("ig.txt\n")
+        git(self.a, "add", ".gitignore")
+        git(self.a, "commit", "-q", "-m", "ignore")
+        git(self.a, "push", "-q", "origin", "main")
+        git(self.b, "pull", "-q")
+        (self.b / "ig.txt").write_text("remote\n")
+        git(self.b, "add", "-f", "ig.txt")
+        git(self.b, "commit", "-q", "-m", "force add")
+        git(self.b, "push", "-q", "origin", "main")
+        (self.a / "ig.txt").write_text("mine ignored\n")
+        (self.a / CFG).write_text('{"v": 2}\n')
+        res = self.cc(self.a, "-m", "cfg", CFG)
+        self.assertIn("not updated", res["data"]["local_branch"])
+        self.assertEqual((self.a / "ig.txt").read_text(), "mine ignored\n")
+
+    def test_r5_other_staged_content_of_our_path_stays_staged(self):
+        (self.a / CFG).write_text('{"v": "staged"}\n')
+        git(self.a, "add", CFG)
+        (self.a / CFG).write_text('{"v": 3}\n')
+        self.cc(self.a, "-m", "cfg", CFG)
+        self.assertIn(CFG, git(self.a, "diff", "--cached", "--name-only"))
+
+    def test_r6_status_rename_in_either_column_lists_its_source(self):
+        from types import SimpleNamespace
+        import sys
+        sys.path.insert(0, str(REPO / "install"))
+        from loome_install import config_commit  # noqa: PLC0415
+        orig = config_commit._git
+        self.addCleanup(setattr, config_commit, "_git", orig)
+        for xy in ("R ", " R"):
+            config_commit._git = lambda *a, _xy=xy, **k: SimpleNamespace(
+                stdout=f"{_xy} new.txt\0old.txt\0?? other.txt\0")
+            self.assertEqual(config_commit._dirty_paths(Path(".")),
+                             {"new.txt", "old.txt", "other.txt"})
+
+    def test_r7_mode_follows_the_target_not_the_disk(self):
+        (self.a / CFG).write_text('{"v": 2}\n')
+        (self.a / CFG).chmod(0o755)
+        self.cc(self.a, "-m", "cfg", CFG)
+        self.assertTrue(git(self.bare, "ls-tree", "main", CFG).startswith("100644"))
+
+    def test_r8_help_names_the_config_dir(self):
+        p = subprocess.run(["python3", str(LOOME), "config", "--help"], capture_output=True,
+                           text=True, env=self.env, stdin=subprocess.DEVNULL)
+        self.assertIn(".loome/config/", p.stdout)
+
     def test_explicit_branch(self):
         git(self.a, "push", "-q", "origin", "main:release")
         (self.a / CFG).write_text('{"v": 2}\n')

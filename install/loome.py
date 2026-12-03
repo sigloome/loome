@@ -402,11 +402,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--debounce", type=float, default=None, help=argparse.SUPPRESS)
     p.add_argument("--yes", action="store_true", help="no questions: conflicts are merged (--strategy merge)")
     _merge_args(p)
-    p = sub.add_parser("config", help="commit changed shared config files (under .loome/ of a project "
+    p = sub.add_parser("config", help="commit changed shared config files (under .loome/config/ of a project "
                                       "repo) onto its target branch without a checkout: rebase and push; "
                                       "exit 0 done or unchanged, 1 push failed, 2 invalid, 3 conflict (needs the user)")
     p.add_argument("action", choices=("commit",))
-    p.add_argument("paths", nargs="+", metavar="PATH", help="files under .loome/ of the repo")
+    p.add_argument("paths", nargs="+", metavar="PATH", help="files under .loome/config/ of the repo")
     p.add_argument("--repo", type=Path, required=True, help="the project repo")
     p.add_argument("--message", "-m", required=True, help="commit message")
     p.add_argument("--branch", help="target branch (default: the remote's default branch)")
