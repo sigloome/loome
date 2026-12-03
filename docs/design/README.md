@@ -1,6 +1,6 @@
 # Design proposals
 
-Architecture-level proposals that await the user's decision. A proposal here is not a decision: nothing in it is built until the user answers its questions and the answers are recorded in [../decisions/](../decisions/) with the user's words (see AGENTS.md). Once decided, the proposal is marked with the decision's section title, or removed when the decision text replaces it.
+Architecture-level proposals that await the user's decision. A proposal here is not a decision: nothing in it is built until the user answers its questions and the answers are recorded in [../decisions.md](../decisions.md) with the user's words (see AGENTS.md). Once decided, the proposal is marked with the decision's section title, or removed when the decision text replaces it.
 
 | Proposal | Date | Status |
 | --- | --- | --- |

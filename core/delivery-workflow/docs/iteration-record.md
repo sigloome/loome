@@ -39,7 +39,7 @@ A decision is a `decision` record:
 
 ### Product and technical decisions
 
-The labels come from docs/decisions/principles-and-process.md, "decision labels and the capture loop". Product and technical decisions move differently:
+The labels come from docs/decisions.md (principles-and-process decisions), "decision labels and the capture loop". Product and technical decisions move differently:
 
 | `type` | Who decides | Lifecycle |
 | --- | --- | --- |

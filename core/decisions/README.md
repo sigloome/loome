@@ -2,7 +2,7 @@
 
 The batched decision-capture loop: collect raw user prompts and the preceding assistant message via cheap hooks, review pending turns on demand (prompted by a one-line `SessionStart` notice), confirm one batched digest, and record confirmed decisions with verbatim quotes copied straight from the ledger by ID.
 
-Design: `docs/decisions/principles-and-process.md`, "2026-11-30 (decision labels and the capture loop)". Python standard library only.
+Design: `docs/decisions.md`, "2026-11-30 (decision labels and the capture loop)"; loome's own decisions are store records of project `loome`. Python standard library only.
 
 ## Privacy and retention
 
@@ -22,15 +22,15 @@ Every decision carries three labels:
 
 ```bash
 python3 ~/.loome/install/loome.py decisions status
-python3 ~/.loome/install/loome.py decisions review [--loome-repo DIR] [--format json|markdown]
-python3 ~/.loome/install/loome.py decisions record --ledger-id <id> --type <t> --scope <s> --title "…" --decision "…" [--target store|loome-doc] […]
+python3 ~/.loome/install/loome.py decisions review [--format json|markdown]
+python3 ~/.loome/install/loome.py decisions record --ledger-id <id> --type <t> --scope <s> --title "…" --decision "…" [--append-verbatim <ref>] […]
 python3 ~/.loome/install/loome.py decisions mark-reviewed <id> [<id> …] [--outcome already_recorded|non_decision|skipped]
 python3 ~/.loome/install/loome.py decisions prune [--days 90]
-python3 ~/.loome/install/loome.py decisions apply-labels --manifest <file.json> --loome-repo <dir> [--dry-run]
+python3 ~/.loome/install/loome.py decisions apply-labels --manifest <file.json> [--dry-run]
 ```
 
-- `record` always copies `user_words` (or `### 用户原话`) byte-for-byte from `ledger.jsonl` by `--ledger-id`; it has no flag to supply a paraphrased quote.
-- `review` pairs each unreviewed turn with its preceding assistant message (and a snippet of the following assistant reply), attaches conservative dedupe hints (short replies are never auto-dismissed by substring match alone), and audits `docs/decisions/*.md` for agent deferrals and non-agent sections missing `### 用户原话`.
+- `record` always copies `user_words` byte-for-byte from `ledger.jsonl` by `--ledger-id`; it has no flag to supply a paraphrased quote.
+- `review` pairs each unreviewed turn with its preceding assistant message (and a snippet of the following assistant reply), attaches conservative dedupe hints (short replies are never auto-dismissed by substring match alone), and audits the store's `project=loome` decision records for agent deferrals and non-agent records missing `user_words`.
 
 ## Host coverage
 

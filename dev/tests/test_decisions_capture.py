@@ -266,17 +266,10 @@ class CaptureLoopTests(LoomeTestCase):
         self.assertFalse(bad_link["ok"])
         self.assertEqual(bad_link["error"]["code"], "not_found")
 
-        # 5. Path traversal and symlink rejected by apply-labels.
-        fake_loome = self.tmp / "fake-loome-sec"
-        (fake_loome / "docs" / "decisions").mkdir(parents=True)
-        (fake_loome / "docs" / "decisions.md").write_text("# Index\n", encoding="utf-8")
+        # 5. An empty or invalid label manifest is rejected.
         bad_manifest = self.tmp / "bad-labels.json"
-        bad_manifest.write_text(json.dumps([{
-            "file": "../../escape.md", "heading": "2026-11-30 (x)",
-            "type": "process", "scope": "loome", "repos": [],
-        }]), encoding="utf-8")
-        trav = self.decisions("apply-labels", "--manifest", str(bad_manifest),
-                              "--loome-repo", str(fake_loome), expect=2)
+        bad_manifest.write_text("[]", encoding="utf-8")
+        trav = self.decisions("apply-labels", "--manifest", str(bad_manifest), expect=2)
         self.assertFalse(trav["ok"])
         self.assertEqual(trav["error"]["code"], "usage")
 
@@ -324,23 +317,7 @@ class CaptureLoopTests(LoomeTestCase):
         self.assertIn("Decision review: 3 unreviewed user turn(s)", ctx)
         self.assertIn("decisions review", ctx)
 
-    def test_record_copies_verbatim_by_id_to_store_and_loome_docs_and_never_exports_ledger(self):
-        # Create a fake loome checkout with docs/decisions/ to test loome-doc writes + doc audit.
-        fake_loome = self.tmp / "fake-loome"
-        (fake_loome / "install").mkdir(parents=True)
-        (fake_loome / "install" / "loome.py").write_text("# stub\n", encoding="utf-8")
-        (fake_loome / "docs" / "decisions").mkdir(parents=True)
-        (fake_loome / "docs" / "decisions.md").write_text(
-            "# Decision record\n\n## Index\n\n"
-            "- 2026-11-28 [existing section](decisions/principles-and-process.md#2026-11-28-existing-section)\n",
-            encoding="utf-8",
-        )
-        (fake_loome / "docs" / "decisions" / "principles-and-process.md").write_text(
-            "# Principles\n\n## 2026-11-28 (existing section)\n\n"
-            "- Deferred: agent postponed this without approval.\n",
-            encoding="utf-8",
-        )
-
+    def test_record_copies_verbatim_by_id_to_store_and_audits_loome_records(self):
         exact_proj = "Keep 90 days locally — NEVER paraphrase this exact quote!"
         exact_loome = "Also label the related business repos"
         self.run_hook("UserPromptSubmit", {
@@ -349,16 +326,37 @@ class CaptureLoopTests(LoomeTestCase):
         self.run_hook("UserPromptSubmit", {
             "session_id": "s1", "turn_id": "t2", "cwd": str(self.proj), "prompt": exact_loome,
         }, self.proj)
+        db = self.state_root / "data" / "loome.db"
 
-        rev = self.decisions("review", "--loome-repo", str(fake_loome))["data"]
+        # Two imported-style loome records: one agent deferral, one without user_words.
+        subprocess.run([sys.executable, str(DATA_CLI), "--db", str(db), "init"], check=True,
+                       capture_output=True, text=True, env=self.env, cwd=self.proj)
+        aliases = {}
+        for title, extra in (
+            ("existing deferral", {"decision": "Deferred: agent postponed this without approval.",
+                                   "user_words": "keep it"}),
+            ("existing no words", {"decision": "Plain decision."}),
+        ):
+            add = subprocess.run(
+                [sys.executable, str(DATA_CLI), "--db", str(db), "add", "decision", "--data",
+                 json.dumps({"title": title, "status": "decided", "type": "process", "scope": "loome",
+                             "project": "loome", "decided_by": "human:tester",
+                             "legacy_heading": f"2026-11-28 ({title})", **extra})],
+                capture_output=True, text=True, env=self.env, cwd=self.proj)
+            self.assertEqual(add.returncode, 0, add.stdout + add.stderr)
+            aliases[title] = json.loads(add.stdout)["data"]["record"]["alias"]
+
+        rev = self.decisions("review")["data"]
         self.assertEqual(len(rev["doc_audit"]["deferrals"]), 1)
+        self.assertEqual(rev["doc_audit"]["deferrals"][0]["heading"], "2026-11-28 (existing deferral)")
         self.assertEqual(len(rev["doc_audit"]["missing_verbatim"]), 1)
+        self.assertEqual(rev["stats"]["loome_decisions_checked"], 2)
         lid1 = rev["pending_pairs"][0]["ledger_id"]
         lid2 = rev["pending_pairs"][1]["ledger_id"]
 
         # 1. Record to store (project scope) -> verbatim copied straight from ledger.
         rec1 = self.decisions(
-            "record", "--ledger-id", lid1, "--target", "store",
+            "record", "--ledger-id", lid1,
             "--type", "process", "--scope", "project", "--project", "my-proj",
             "--repo", "DemoWeb", "--title", "Capture ledger retention",
             "--decision", "Keep private ledger for 90 days.",
@@ -366,54 +364,54 @@ class CaptureLoopTests(LoomeTestCase):
         self.assertEqual(rec1["data"]["user_words"], exact_proj)
         self.assertEqual(rec1["data"]["type"], "process")
         self.assertEqual(rec1["data"]["scope"], "project")
+        self.assertEqual(rec1["data"]["project"], "my-proj")
         self.assertEqual(rec1["data"]["repos"], ["DemoWeb"])
         self.assertEqual(rec1["data"]["source"]["ledger_id"], lid1)
 
-        # 2. Record to loome-doc (new section + index line).
-        doc_res = self.decisions(
-            "record", "--ledger-id", lid2, "--target", "loome-doc",
-            "--loome-repo", str(fake_loome), "--doc", "principles-and-process.md",
+        # 2. A loome-scope decision becomes a store record of project loome (no Markdown written).
+        rec2 = self.decisions(
+            "record", "--ledger-id", lid2,
             "--type", "product", "--scope", "loome", "--repo", "demo_service",
             "--title", "Business repo label",
             "--decision", "Every decision labels affected business repos.",
-        )["data"]
-        self.assertTrue(doc_res["changed"])
-        topic = (fake_loome / "docs" / "decisions" / "principles-and-process.md").read_text(encoding="utf-8")
-        index = (fake_loome / "docs" / "decisions.md").read_text(encoding="utf-8")
-        self.assertIn("Labels: type=product, scope=loome, repos=demo_service", topic)
-        self.assertIn(f"> {exact_loome}", topic)
-        self.assertIn("[product|loome] [Business repo label]", index)
+        )["data"]["record"]
+        self.assertEqual(rec2["data"]["project"], "loome")
+        self.assertEqual(rec2["data"]["user_words"], exact_loome)
+        self.assertEqual(rec2["data"]["repos"], ["demo_service"])
+        self.assertEqual(self.decisions("review")["data"]["stats"]["loome_decisions_checked"], 3)
 
-        # 3. Append missing verbatim to an existing loome section.
-        app_res = self.decisions(
-            "record", "--ledger-id", lid1, "--target", "loome-doc",
-            "--loome-repo", str(fake_loome), "--doc", "principles-and-process.md",
-            "--append-verbatim", "2026-11-28 (existing section)",
-        )["data"]
+        # 3. Append missing verbatim to an existing loome record, copied from the ledger.
+        app_res = self.decisions("record", "--ledger-id", lid1, "--append-verbatim",
+                                 "existing-no-words-ref-placeholder", expect=1)
+        self.assertEqual(app_res["error"]["code"], "not_found")
+        q = subprocess.run([sys.executable, str(DATA_CLI), "--db", str(db), "q", "--kind", "decision",
+                            "--project", "loome", "--text", "2026-11-28 (existing no words)"],
+                           capture_output=True, text=True, env=self.env, cwd=self.proj)
+        self.assertEqual(q.returncode, 0, q.stderr)
+        self.assertIn(aliases["existing no words"], q.stdout)
+        ref = aliases["existing no words"]
+        app_res = self.decisions("record", "--ledger-id", lid1, "--append-verbatim", ref)["data"]
         self.assertTrue(app_res["changed"])
-        topic_after = (fake_loome / "docs" / "decisions" / "principles-and-process.md").read_text(encoding="utf-8")
-        self.assertIn(f"> {exact_proj}", topic_after)
+        self.assertEqual(self.decisions("review")["data"]["doc_audit"]["missing_verbatim"], [])
 
         # 4. Cursor advanced: pending count is now 0, and metrics recorded.
         st = self.decisions("status")["data"]
         self.assertEqual(st["pending_count"], 0)
         self.assertGreaterEqual(st["metrics"]["accepted"], 2)
 
-        # 5. Apply batch labels cleanly & idempotently.
+        # 5. Apply batch labels by legacy heading, idempotently.
         manifest = self.tmp / "labels.json"
         manifest.write_text(json.dumps([{
-            "file": "principles-and-process.md",
-            "heading": "2026-11-28 (existing section)",
-            "type": "process",
-            "scope": "loome",
-            "repos": [],
+            "heading": "2026-11-28 (existing deferral)", "type": "technical", "scope": "loome",
+            "repos": ["demo_service"],
         }]), encoding="utf-8")
-        al = self.decisions("apply-labels", "--manifest", str(manifest), "--loome-repo", str(fake_loome))["data"]
-        self.assertEqual((al["matched"], al["updated"], al["index_updated"]), (1, 1, 1))
-        al2 = self.decisions("apply-labels", "--manifest", str(manifest), "--loome-repo", str(fake_loome))["data"]
-        self.assertEqual((al2["updated"], al2["unchanged"], al2["index_updated"]), (0, 1, 0))
-        self.assertIn("- 2026-11-28 [process|loome] [existing section]",
-                      (fake_loome / "docs" / "decisions.md").read_text(encoding="utf-8"))
+        al = self.decisions("apply-labels", "--manifest", str(manifest))["data"]
+        self.assertEqual((al["matched"], al["updated"], al["missing"]), (1, 1, []))
+        al2 = self.decisions("apply-labels", "--manifest", str(manifest))["data"]
+        self.assertEqual((al2["updated"], al2["unchanged"]), (0, 1))
+        manifest.write_text(json.dumps([{"heading": "no such heading", "type": "process", "scope": "loome"}]),
+                            encoding="utf-8")
+        self.assertEqual(len(self.decisions("apply-labels", "--manifest", str(manifest))["data"]["missing"]), 1)
 
         # 6. Unknown ledger ID is rejected (no fabricated quotes).
         bad = self.decisions(

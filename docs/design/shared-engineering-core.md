@@ -215,13 +215,13 @@ In `.loome/config/project.json` (for loome itself, `dev/loome-project.json`). Ex
 - **No new top-level group.** The shared core is the verification part of `core/delivery-workflow/`, which already owns tests, bugs, gates and the `testrun` kind. A separate `core/verification/` would duplicate that category.
 - **No new store kind.** `testrun` holds both runners' runs; trials stay in the bench spool.
 - **No new adapter package.** The command runner is today's `testing.py` plus `adapters/test-runners/`; the bench runner stays in `dev/bench/` because task data is private and the bench is not installed (Q5).
-- **`docs/design/`** is new: proposals awaiting a decision have no home (`docs/decisions/` holds only confirmed decisions). If the user prefers, this file moves into `docs/decisions/delivery-workflow.md` as a proposed section once decided.
+- **`docs/design/`** is new: proposals awaiting a decision have no home (`docs/decisions/` holds only confirmed decisions). If the user prefers, this file moves into `docs/decisions.md` (delivery-workflow decisions) as a proposed section once decided.
 
 ## 5. Migration steps
 
 Each step is its own work item with its own tests, under the development process. Steps 3–6 can run in parallel once step 2 is written; step 7 waits for the bench session's current work.
 
-1. **Record the decision.** The user's answers to §6 go into `docs/decisions/delivery-workflow.md` (with `benchmark-and-eval.md` cross-referenced) and the index, with the user's words verbatim.
+1. **Record the decision.** The user's answers to §6 go into `docs/decisions.md` (delivery-workflow decisions) (with `benchmark-and-eval.md` cross-referenced) and the index, with the user's words verbatim.
 2. **Core doc.** Write `core/delivery-workflow/docs/verification.md` (vocabulary, loop, selection, gate, flakes, versions). Point tests.md, bug-workflow.md, stages.md and the development-workflow skill at it; move no rules yet.
 3. **Shared selection.** Extract the selection into a pure helper following SEL-1 to SEL-12 (§4.4): risk tags, the smoke set, last failures and SEL reasons in the record; keep `testing.py` behaviour identical for a repo with no tags or risk config. Part A of the rubric joins test-rubric.md. Tests in `dev/tests/`.
 4. **Run record fields.** Add `runner`, `subject`, `cases_version`, `error_class`, `flaky` to `testrun` writes and to `test record` (`--runner`, `--fingerprint`, `--cases-version`).

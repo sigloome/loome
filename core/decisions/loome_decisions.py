@@ -89,30 +89,27 @@ def build_parser() -> argparse.ArgumentParser:
     rv = sub.add_parser("review", help="build the pending decision review bundle (paired Q+A, dedupe hints, doc audit)")
     rv.add_argument("--state-root", help="override state root")
     rv.add_argument("--db", help="override data store path")
-    rv.add_argument("--loome-repo", help="loome checkout holding docs/decisions/")
     rv.add_argument("--all-scopes", action="store_true", help="include turns from repos outside loome/project/business")
     rv.add_argument("--format", choices=("json", "markdown"), default="json")
 
     rc = sub.add_parser("record", help="record one confirmed decision, copying verbatim user_words from the ledger by ID")
     rc.add_argument("--state-root", help="override state root")
     rc.add_argument("--db", help="override data store path")
-    rc.add_argument("--loome-repo", help="loome checkout (for --target loome-doc)")
     rc.add_argument("--ledger-id", action="append", required=True, metavar="ID",
                     help="capture ledger entry ID to copy verbatim user_words from (repeatable)")
-    rc.add_argument("--target", choices=("store", "loome-doc"), default="store")
+    rc.add_argument("--target", choices=("store",), default="store", help="records always go to the data store")
     rc.add_argument("--type", choices=record_mod.DECISION_TYPES)
     rc.add_argument("--scope", choices=record_mod.DECISION_SCOPES)
     rc.add_argument("--title")
     rc.add_argument("--decision", help="summary of the confirmed decision")
     rc.add_argument("--question", help="the question answered")
     rc.add_argument("--recommendation", help="the agent recommendation, if any")
-    rc.add_argument("--project", help="project slug (for scope=project store records)")
+    rc.add_argument("--project", help="project slug (for scope=project records; scope=loome records always get project loome)")
     rc.add_argument("--repo", action="append", help="affected business repo by registry name (repeatable)")
     rc.add_argument("--decided-by", default="user")
     rc.add_argument("--link", action="append", metavar="REL:REF", help="store link e.g. applies_to:IT-1234abcd")
-    rc.add_argument("--doc", help="topic filename under docs/decisions/ (for --target loome-doc)")
-    rc.add_argument("--append-verbatim", metavar="HEADING",
-                    help="append missing 用户原话 to an existing heading in --doc instead of adding a new section")
+    rc.add_argument("--append-verbatim", metavar="REF",
+                    help="append the ledger quote to an existing decision record's user_words instead of adding a record")
     rc.add_argument("--dry-run", action="store_true")
 
     mk = sub.add_parser("mark-reviewed", help="advance the review cursor for ledger IDs without recording")
@@ -124,9 +121,10 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--state-root", help="override state root")
     pr.add_argument("--days", type=int, default=ledger_mod.RETENTION_DAYS)
 
-    al = sub.add_parser("apply-labels", help="apply an approved JSON batch of (type, scope, repos) labels to loome docs/decisions/")
-    al.add_argument("--manifest", required=True, help="JSON file listing {file, heading, type, scope, repos}")
-    al.add_argument("--loome-repo", required=True, help="loome checkout path")
+    al = sub.add_parser("apply-labels", help="apply an approved JSON batch of (type, scope, repos) labels to decision records")
+    al.add_argument("--manifest", required=True, help="JSON file listing {ref | heading, type, scope, repos}")
+    al.add_argument("--state-root", help="override state root")
+    al.add_argument("--db", help="override data store path")
     al.add_argument("--dry-run", action="store_true")
     return p
 
@@ -140,14 +138,13 @@ def main(argv: list[str] | None = None) -> int:
 
     warnings: list[str] = []
     try:
+        state_root = resolve_state_root(getattr(args, "state_root", None))
         if args.cmd == "apply-labels":
-            raw = Path(args.manifest).expanduser().read_text(encoding="utf-8")
-            manifest = json.loads(raw)
-            res = record_mod.apply_labels(Path(args.loome_repo), manifest, dry_run=args.dry_run)
+            manifest = json.loads(Path(args.manifest).expanduser().read_text(encoding="utf-8"))
+            res = record_mod.apply_labels(resolve_db_path(args.db, state_root), manifest, dry_run=args.dry_run)
             emit({"schema": 1, "ok": True, "data": res, "warnings": warnings})
             return EXIT_OK
 
-        state_root = resolve_state_root(getattr(args, "state_root", None))
         if args.cmd == "status":
             summary = ledger_mod.pending_summary(state_root, min_count=args.min_count,
                                                  max_age_hours=args.max_age_hours)
@@ -173,11 +170,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "review":
             db_path = resolve_db_path(args.db, state_root)
-            loome_repo = Path(args.loome_repo) if args.loome_repo else None
             data = review_mod.build_review(
                 state_root,
                 db_path=db_path,
-                loome_repo=loome_repo,
                 include_all_scopes=args.all_scopes,
                 retention_days=ledger_mod.retention_days_for(LOOME_ROOT),
             )
@@ -188,31 +183,15 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_OK
 
         if args.cmd == "record":
-            if args.target == "loome-doc":
-                if not args.doc:
-                    raise UsageError("--doc is required with --target loome-doc")
-                repo = review_mod.find_loome_repo(Path(args.loome_repo) if args.loome_repo else None)
-                if repo is None:
-                    raise UsageError("pass --loome-repo pointing at a loome checkout")
-                res = record_mod.record_to_loome_doc(
-                    state_root,
-                    repo,
-                    doc_file=args.doc,
-                    ledger_ids=args.ledger_id,
-                    decision_type=args.type,
-                    decision_scope=args.scope,
-                    title=args.title,
-                    decision=args.decision,
-                    repos=args.repo,
-                    append_verbatim_heading=args.append_verbatim,
-                    dry_run=args.dry_run,
-                )
+            db_path = resolve_db_path(args.db, state_root)
+            if args.append_verbatim:
+                res = record_mod.append_verbatim(state_root, db_path, ref=args.append_verbatim,
+                                                 ledger_ids=args.ledger_id, dry_run=args.dry_run)
             else:
                 if not args.type or not args.scope or not args.title or not args.decision:
-                    raise UsageError("--type, --scope, --title and --decision are required for --target store")
+                    raise UsageError("--type, --scope, --title and --decision are required")
                 if args.scope == "project" and not args.project:
                     warnings.append("scope=project recorded without --project; loome sync will route it to the env repo until --project is set")
-                db_path = resolve_db_path(args.db, state_root)
                 res = record_mod.record_to_store(
                     state_root,
                     db_path,

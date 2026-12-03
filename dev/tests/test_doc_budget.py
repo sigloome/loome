@@ -37,7 +37,6 @@ class DocBudgetTest(unittest.TestCase):
     def test_decision_record_is_covered(self):
         files = covered()
         self.assertIn("docs/decisions.md", files)
-        self.assertTrue(any(f.startswith("docs/decisions/") for f in files), files)
 
     def test_no_block_overrun(self):
         err = io.StringIO()
@@ -46,9 +45,9 @@ class DocBudgetTest(unittest.TestCase):
         self.assertEqual(status, 0, err.getvalue())
 
     def test_block_rule_is_live(self):
-        # An oversized topic file must trip the budget, so the limits above are real.
+        # An oversized decision page must trip the budget, so the limits above are real.
         data = b"line\n" * 1000
-        message, block = doc_size.verdict(rules(), "docs/decisions/example.md", data)
+        message, block = doc_size.verdict(rules(), "docs/decisions.md", data)
         self.assertTrue(block, message)
 
 

@@ -1,7 +1,7 @@
 """HITL items: a private store, outlet dispatch and answer dispatch.
 
 Design: docs/design/autopilot-and-hitl-loop.md section 8; decisions in
-docs/decisions/autopilot-and-hitl.md.
+docs/decisions.md (autopilot-and-hitl decisions).
 
 Storage (`<state-root>/hitl/`, dir 0700, files 0600, symlinks refused):
 - `items.jsonl`: append-only events folded into items. Every event is

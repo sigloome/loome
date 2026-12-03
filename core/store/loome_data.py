@@ -266,7 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--repo", help="records that list this repo in `repos` or have a scope in it")
     q.add_argument("--text", action="append",
                    help="title, body, summary, a check's statement or a decision's question, "
-                        "recommendation, decision or user_words contains this text (repeatable: records matching any)")
+                        "recommendation, decision, user_words or legacy_heading (an imported section's original heading) contains this text (repeatable: records matching any)")
     q.add_argument("--include-superseded", action="store_true")
     q.add_argument("--limit", type=non_negative, default=0, help="at most N records (0: all)")
     q.add_argument("--offset", type=non_negative, default=0, help="skip the first N records")

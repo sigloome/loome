@@ -213,14 +213,6 @@ class RolloutAndTriggerTests(LoomeTestCase):
         for host_name in ("Claude", "Codex", "Antigravity"):
             self.assertNotIn(host_name, text)
 
-    def test_decision_record_has_2026_12_01_rollout_entry(self):
-        index = (REPO / "docs" / "decisions.md").read_text(encoding="utf-8")
-        topic = (REPO / "docs" / "decisions" / "feedback-chain.md").read_text(encoding="utf-8")
-        slug = "2026-12-01-automatic-feedback-chain-default-agent-cronjob-trigger-and-rollout"
-        self.assertIn(f"decisions/feedback-chain.md#{slug}", index)
-        self.assertIn("## 2026-12-01 (automatic feedback chain: default agent cronjob trigger and rollout)", topic)
-        self.assertIn("use cronjob in agents by default", topic)
-
     def _scheduled_tests_cfg(self, full_suite: str = "scheduled") -> dict:
         cfg = {
             "files": ["tests/test_*.py"],
@@ -341,20 +333,13 @@ class RolloutAndTriggerTests(LoomeTestCase):
         self.assertFalse((self.home / "Library" / "LaunchAgents").exists())
         self.ok(self.loome("doctor", "--user"))
 
-    def test_scheduled_test_trigger_docs_and_decision_record(self):
+    def test_scheduled_test_trigger_docs(self):
         tests_doc = (REPO / "core" / "delivery-workflow" / "docs" / "tests.md").read_text(encoding="utf-8")
         for cid in ("TT-1", "TT-2", "TT-3"):
             self.assertIn(f"| {cid} |", tests_doc)
         self.assertIn("delivery.py test trigger", tests_doc)
         for host_name in ("Claude", "Codex", "Antigravity"):
             self.assertNotIn(host_name, tests_doc)
-
-        index = (REPO / "docs" / "decisions.md").read_text(encoding="utf-8")
-        topic = (REPO / "docs" / "decisions" / "principles-and-process.md").read_text(encoding="utf-8")
-        slug = "2026-12-01-built-in-scheduled-full-suite-test-trigger"
-        self.assertIn(f"decisions/principles-and-process.md#{slug}", index)
-        self.assertIn("## 2026-12-01 (built-in scheduled full-suite test trigger)", topic)
-        self.assertIn("我建议是这个，且内置到 loome 中，方便初始化和后续手动配置", topic)
 
 
 if __name__ == "__main__":

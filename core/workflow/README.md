@@ -1,6 +1,6 @@
 # workflow
 
-Host- and channel-neutral request workflow and local SQLite run store (see [docs/decisions/bot-and-channels.md](../../docs/decisions/bot-and-channels.md)).
+Host- and channel-neutral request workflow and local SQLite run store (see [docs/decisions.md](../../docs/decisions.md) (bot-and-channels decisions)).
 
 - **Steps (`request.py`)**: `receive` -> `authorize` -> `route` -> `prepare` -> `run` -> `polish` -> `sanitize` -> `send` -> `record`.
 - **Run store (`run_store.py`)**: SQLite database in the active install's state root (`default_db_path(state_root)` is `<state-root>/workflow/runs.db`, the target location for chat and background runs alike, so slot counts are not split (the bot still opens its own path until it is moved); mode `0600`), storing per-run metadata, step transitions, retryable failure markers and local session records (`session_id`, `transcript_path`, `cost_usd`). Never contains message bodies or secret values.

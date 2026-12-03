@@ -2,7 +2,7 @@
 
     loome.py migrate layout [--user | --repo ROOT] [--dry-run] [--approve] [--backup-dir DIR] [--json]
 
-Design: docs/decisions/principles-and-process.md (2026-11-26):
+Design: docs/decisions.md (principles-and-process decisions) (2026-11-26):
   "User content produced by the old flow is not touched; layout changes go through
    a separate migration command, which backs up first and needs a person's approval."
 

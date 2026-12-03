@@ -1,141 +1,36 @@
 # Decision record
 
-Only confirmed decisions are recorded, newest first. When the user makes or changes a decision in a conversation, it is recorded on the spot, and the user's reply is quoted verbatim under "用户原话" (the user's own words) at the end of that section, neither rewritten nor translated: research and state are easy to redo, but what the user said and why it was decided that way is hard to reproduce. The decision is the agent's summary of those words; when the two differ, the words win, and the decision and the affected docs and skills are corrected. Research and alternatives are kept in the workspace that started the research, not here.
+loome's own decisions are **store records of project `loome`** (kind `decision`, `project=loome`), not Markdown files. They sync with the other shared records to the workspace repo's `main` branch, at `.loome/projects/loome/records.loome.jsonl`, so every environment sees the same set. Only confirmed decisions are recorded. Research and alternatives stay in the workspace that started the research, not in a decision record.
 
-The sections live in topic files under [decisions/](decisions/); this file is their index. **To record a new decision**, add its section at the top of the matching topic file (newest first; a new topic file only when none fits) and add its line at the top of the index below. Section titles stay as cited elsewhere ("docs/decisions.md <date> (<title>)"), so find a cited section here by its title.
+Each record carries a `title`, the `decision` (the agent's summary), `decided_at`, `decided_by`, the labels below and `user_words` (the user's own words, "用户原话"). Records imported from the former topic files also carry `source` (`docs/decisions/<file>.md#<anchor>`, the file they came from) and `legacy_heading` (the original `## <date> (<title>)` heading).
 
-**Labels** (2026-11-30, "decision labels and the capture loop"): every decision carries three labels — one primary `type` (`product`: what loome/the project does, scope, user-visible behaviour and policy; `technical`: how it is built — layout, formats, mechanisms, tooling; `process`: how work, reviews and records run), one `scope` (`loome`: shared harness; `project`: project repo and store; `person`: user-managed env repo), and `repos` (affected business repos by registry name, omitted when none). Mixed decisions stay one record whose primary `type` is what the user's words decide. Write `Labels: type=<t>, scope=<s>` (plus `, repos=<r1,r2>` when non-empty) right under the section heading, and `[<t>|<s>]` after the date on its index line so the index can be filtered with grep.
+## Query
 
-## Index
+```bash
+python3 <loome>/core/delivery-workflow/delivery.py data q --kind decision --project loome --text "<words>"
+python3 <loome>/core/delivery-workflow/delivery.py data get <ref>
+```
 
-- 2026-12-03 [technical|loome] [one central repo for every project's config and shared records](decisions/data-store.md#2026-12-03-one-central-repo-for-every-projects-config-and-shared-records)
-- 2026-12-03 [technical|loome] [config changes are committed, rebased and pushed automatically: `loome.py config commit`](decisions/config-layers-and-restore.md#2026-12-03-config-changes-are-committed-rebased-and-pushed-automatically-loomepy-config-commit)
-- 2026-12-03 [process|loome] [project review rules default, agent-first verification, weekly review guide](decisions/rules-skills-and-hooks.md#2026-12-03-project-review-rules-default-agent-first-verification-weekly-review-guide)
-- 2026-12-03 [process|loome] [user feedback becomes a test first](decisions/rules-skills-and-hooks.md#2026-12-03-user-feedback-becomes-a-test-first)
-- 2026-12-03 [product|loome] [feedback signals and implementation follow the configured agents](decisions/feedback-chain.md#2026-12-03-feedback-signals-and-implementation-follow-the-configured-agents)
-- 2026-12-03 [product|loome] [feedback reconcile also runs after a task finishes, and notifies the owner](decisions/feedback-chain.md#2026-12-03-feedback-reconcile-also-runs-after-a-task-finishes-and-notifies-the-owner)
-- 2026-12-02 [product|loome] [intake processor: periodic HITL push to the owner](decisions/intake.md#2026-12-02-intake-processor-periodic-hitl-push-to-the-owner)
-- 2026-12-02 [technical|loome] [intake processor: digest and preprocess owner-related intake before triage](decisions/intake.md#2026-12-02-intake-processor-digest-and-preprocess-owner-related-intake-before-triage)
-- 2026-12-02 [process|loome] [apply loome changes after merge without asking](decisions/install-and-scope.md#2026-12-02-apply-loome-changes-after-merge-without-asking)
-- 2026-12-02 [technical|loome] [multi-subscription quota balancing across Claude Code, Codex and Antigravity](decisions/autopilot-and-hitl.md#2026-12-02-multi-subscription-quota-balancing-across-claude-code-codex-and-antigravity)
-- 2026-12-02 [technical|loome] [autopilot code placement under the core-skeleton standard](decisions/autopilot-and-hitl.md#2026-12-02-autopilot-code-placement-under-the-core-skeleton-standard)
-- 2026-12-02 [process|loome] [after failed EQ retries, and a queue for non-blocking HITL items](decisions/autopilot-and-hitl.md#2026-12-02-after-failed-eq-retries-and-a-queue-for-non-blocking-hitl-items)
-- 2026-12-02 [process|loome] [denied permission requests: EQ / SKIP / GATE](decisions/autopilot-and-hitl.md#2026-12-02-denied-permission-requests-eq--skip--gate)
-- 2026-12-02 [product|loome] [HITL outlets and progress view: phase-1 boundaries](decisions/autopilot-and-hitl.md#2026-12-02-hitl-outlets-and-progress-view-phase-1-boundaries)
-- 2026-12-02 [product|loome] [owner-only notices skip the G3 confirmation](decisions/autopilot-and-hitl.md#2026-12-02-owner-only-notices-skip-the-g3-confirmation)
-- 2026-12-02 [technical|loome] [autopilot scheduler and HITL loop: phase-1 boundaries](decisions/autopilot-and-hitl.md#2026-12-02-autopilot-scheduler-and-hitl-loop-phase-1-boundaries)
-- 2026-12-02 [technical|loome] [harness core is a skeleton; capabilities are plugins; the bot is loome plus bot plugins](decisions/principles-and-process.md#2026-12-02-harness-core-is-a-skeleton-capabilities-are-plugins-the-bot-is-loome-plus-bot-plugins)
-- 2026-12-02 [product|loome] [host-specific parallelism adaptation across Claude Code, Codex and Antigravity, with L1–L3 verification](decisions/rules-skills-and-hooks.md#2026-12-02-host-specific-parallelism-adaptation-across-claude-code-codex-and-antigravity-with-l1l3-verification)
-- 2026-12-01 [technical|loome] [multi-device intake sync via git rebase, deterministic IDs and optimistic claim](decisions/data-store.md#2026-12-01-multi-device-intake-sync-via-git-rebase-deterministic-ids-and-optimistic-claim)
-- 2026-12-01 [product|loome] [intake callbacks, HITL routing, and tiered input manageability](decisions/delivery-workflow.md#2026-12-01-intake-callbacks-hitl-routing-and-tiered-input-manageability)
-- 2026-12-01 [process|loome] [chain-level test coverage, benchmark-gated rubric rollout, and workspace test config](decisions/delivery-workflow.md#2026-12-01-chain-level-test-coverage-benchmark-gated-rubric-rollout-and-workspace-test-config)
-- 2026-12-01 [product|loome] [built-in scheduled full-suite test trigger](decisions/principles-and-process.md#2026-12-01-built-in-scheduled-full-suite-test-trigger)
-- 2026-12-01 [process|loome] [default-continue autonomy: stop only at hard HITL gates](decisions/principles-and-process.md#2026-12-01-default-continue-autonomy-stop-only-at-hard-hitl-gates)
-- 2026-12-01 [process|loome] [benchmark-gated harness design for uncertain research-derived pipelines](decisions/benchmark-and-eval.md#2026-12-01-benchmark-gated-harness-design-for-uncertain-research-derived-pipelines)
-- 2026-12-01 [process|loome] [parallel test runner, diff-scoped pre-merge check and scheduled full suite](decisions/principles-and-process.md#2026-12-01-parallel-test-runner-diff-scoped-pre-merge-check-and-scheduled-full-suite)
-- 2026-12-01 [technical|loome] [harness forbids enumerating natural-language copy](decisions/principles-and-process.md#2026-12-01-harness-forbids-enumerating-natural-language-copy)
-- 2026-12-01 [process|loome] [parallel browser verification and reviews, plus opt-in host auto-swarm](decisions/rules-skills-and-hooks.md#2026-12-01-parallel-browser-verification-and-reviews-plus-opt-in-host-auto-swarm)
-- 2026-12-01 [product|loome] [automatic feedback chain: default agent cronjob trigger and rollout](decisions/feedback-chain.md#2026-12-01-automatic-feedback-chain-default-agent-cronjob-trigger-and-rollout)
-- 2026-12-01 [process|loome] [personal main branch: sync and push automatically via `delivery.py personal-main`](decisions/codex-and-hosts.md#2026-12-01-personal-main-branch-sync-and-push-automatically-via-deliverypy-personal-main)
-- 2026-12-01 [technical|loome] [repo-scope store stays in gitignored local directory](decisions/data-store.md#2026-12-01-repo-scope-store-stays-in-gitignored-local-directory)
-- 2026-12-01 [process|loome] [benchmark hardening before confirmatory run: improvements 1 to 4](decisions/benchmark-and-eval.md#2026-12-01-benchmark-hardening-before-confirmatory-run-improvements-1-to-4)
-- 2026-12-01 [process|loome] [benchmark runner, v1 task set with hybrid LLM judge, pass bar and regression loop](decisions/benchmark-and-eval.md#2026-12-01-benchmark-runner-v1-task-set-with-hybrid-llm-judge-pass-bar-and-regression-loop)
-- 2026-12-01 [process|loome] [personal main rule: "under control" means controlled by others](decisions/codex-and-hosts.md#2026-12-01-personal-main-rule-under-control-means-controlled-by-others)
-- 2026-12-01 [product|loome] [doctor auto-allow is a user setting, not a built-in rule](decisions/permissions-and-prompts.md#2026-12-01-doctor-auto-allow-is-a-user-setting-not-a-built-in-rule)
-- 2026-12-01 [product|loome] [external installers stay minimal; old workspace deprecated](decisions/config-layers-and-restore.md#2026-12-01-external-installers-stay-minimal-old-workspace-deprecated)
-- 2026-12-01 [product|loome] [loome doctor prompt-free command plus agent slash command, and secrets.env template](decisions/permissions-and-prompts.md#2026-12-01-loome-doctor-prompt-free-command-plus-agent-slash-command-and-secretsenv-template)
-- 2026-11-30 [technical|loome] [permission-prompt audit across Claude Code, Codex and Antigravity, with short single-prompt mode](decisions/permissions-and-prompts.md#2026-11-30-permission-prompt-audit-across-claude-code-codex-and-antigravity-with-short-single-prompt-mode)
-- 2026-11-30 [product|loome] [bot deployment with common project configs and Docker cloud-setup verification](decisions/bot-and-channels.md#2026-11-30-bot-deployment-with-common-project-configs-and-docker-cloud-setup-verification)
-- 2026-11-30 [product|loome] [simpler init and optional repo discovery](decisions/install-and-scope.md#2026-11-30-simpler-init-and-optional-repo-discovery)
-- 2026-11-30 [technical|loome] [secrets-guard hook and doctor safety: decided by the agent](decisions/permissions-and-prompts.md#2026-11-30-secrets-guard-hook-and-doctor-safety-decided-by-the-agent)
-- 2026-11-30 [process|loome] [parallel work uses git worktrees](decisions/rules-skills-and-hooks.md#2026-11-30-parallel-work-uses-git-worktrees)
-- 2026-11-30 [process|loome] [personal main branch: prefix `loome/<user>/master`, rebuilt on each sync](decisions/codex-and-hosts.md#2026-11-30-personal-main-branch-prefix-loomeusermaster-rebuilt-on-each-sync)
-- 2026-11-30 [process|loome] [benchmark task source: hand-written v1 set vs user-described mining loop](decisions/benchmark-and-eval.md#2026-11-30-benchmark-task-source-hand-written-v1-set-vs-user-described-mining-loop)
-- 2026-11-30 [technical|loome] [benchmark runner: direct agent SDKs instead of promptfoo, recorded from eval session](decisions/benchmark-and-eval.md#2026-11-30-benchmark-runner-direct-agent-sdks-instead-of-promptfoo-recorded-from-eval-session)
-- 2026-11-30 [process|loome] [unified intake: absorb to-dos, direct chore completion, lineage and dependencies](decisions/delivery-workflow.md#2026-11-30-unified-intake-absorb-to-dos-direct-chore-completion-lineage-and-dependencies)
-- 2026-11-30 [process|loome] [parallel work by default, switchable: decided by the agent](decisions/rules-skills-and-hooks.md#2026-11-30-parallel-work-by-default-switchable-decided-by-the-agent)
-- 2026-11-30 [technical|loome] [Antigravity adapter](decisions/codex-and-hosts.md#2026-11-30-antigravity-adapter)
-- 2026-11-30 [automatic feedback chain: the open design questions](decisions/feedback-chain.md#2026-11-30-automatic-feedback-chain-the-open-design-questions)
-- 2026-11-30 [product|loome] [automatic feedback chain: opt-in per stage](decisions/feedback-chain.md#2026-11-30-automatic-feedback-chain-opt-in-per-stage)
-- 2026-11-30 [process|loome] [autonomous switchable technical choices during PM prototyping](decisions/delivery-workflow.md#2026-11-30-autonomous-switchable-technical-choices-during-pm-prototyping)
-- 2026-11-30 [technical|loome] [split decisions by stage: prototype, dev, online](decisions/data-store.md#2026-11-30-split-decisions-by-stage-prototype-dev-online)
-- 2026-11-30 [technical|loome] [product prototypes in core: decision labels, ports, a PM profile: decided by the agent](decisions/delivery-workflow.md#2026-11-30-product-prototypes-in-core-decision-labels-ports-a-pm-profile-decided-by-the-agent)
-- 2026-11-30 [process|loome] [shared engineering core: the user's answers](decisions/delivery-workflow.md#2026-11-30-shared-engineering-core-the-users-answers)
-- 2026-11-30 [product|loome] [automatic feedback chain: the user's answers](decisions/feedback-chain.md#2026-11-30-automatic-feedback-chain-the-users-answers)
-- 2026-11-30 [process|loome] [switch to loome now, and build the rest with it](decisions/principles-and-process.md#2026-11-30-switch-to-loome-now-and-build-the-rest-with-it)
-- 2026-11-30 [process|loome] [decision labels and the capture loop](decisions/principles-and-process.md#2026-11-30-decision-labels-and-the-capture-loop)
-- 2026-11-30 [technical|loome] [config sync: decided by the agent](decisions/config-layers-and-restore.md#2026-11-30-config-sync-decided-by-the-agent)
-- 2026-11-30 [process|loome] [decisions for loome are recorded in loome; a loop that collects decisions](decisions/principles-and-process.md#2026-11-30-decisions-for-loome-are-recorded-in-loome-a-loop-that-collects-decisions)
-- 2026-11-30 [product|loome] [config repos at init: pick or create, diffs and conflicts, sync with the workspace's commits](decisions/install-and-scope.md#2026-11-30-config-repos-at-init-pick-or-create-diffs-and-conflicts-sync-with-the-workspaces-commits)
-- 2026-11-30 [product|loome] [bots, cloud runs and colleagues restore from the same repos](decisions/config-layers-and-restore.md#2026-11-30-bots-cloud-runs-and-colleagues-restore-from-the-same-repos)
-- 2026-11-30 [product|loome] [host settings drift: captured automatically and by hand](decisions/config-layers-and-restore.md#2026-11-30-host-settings-drift-captured-automatically-and-by-hand)
-- 2026-11-30 [product|loome] [records synced into the env repo and the project repo](decisions/data-store.md#2026-11-30-records-synced-into-the-env-repo-and-the-project-repo)
-- 2026-11-30 [product|loome] [secret values: interactive and non-interactive, checked by doctor](decisions/config-layers-and-restore.md#2026-11-30-secret-values-interactive-and-non-interactive-checked-by-doctor)
-- 2026-11-30 [product|loome] [user-specific permissions and settings live in the env repo](decisions/permissions-and-prompts.md#2026-11-30-user-specific-permissions-and-settings-live-in-the-env-repo)
-- 2026-11-30 [product|loome] [repos sync follow-ups: the user's answers](decisions/rules-skills-and-hooks.md#2026-11-30-repos-sync-follow-ups-the-users-answers)
-- 2026-11-30 [technical|loome] [project rules in business repo sessions: decided by the agent](decisions/rules-skills-and-hooks.md#2026-11-30-project-rules-in-business-repo-sessions-decided-by-the-agent)
-- 2026-11-30 [product|loome] [workspace setup: the user's answers](decisions/install-and-scope.md#2026-11-30-workspace-setup-the-users-answers)
-- 2026-11-30 [technical|loome] [loome init: one bootstrap, also a project repo from a workspace: decided by the agent](decisions/install-and-scope.md#2026-11-30-loome-init-one-bootstrap-also-a-project-repo-from-a-workspace-decided-by-the-agent)
-- 2026-11-30 [product|loome] [project file edits without a prompt in the local environment](decisions/permissions-and-prompts.md#2026-11-30-project-file-edits-without-a-prompt-in-the-local-environment)
-- 2026-11-29 [technical|loome] [output names records by the user's number](decisions/permissions-and-prompts.md#2026-11-29-output-names-records-by-the-users-number)
-- 2026-11-29 [process|loome] [docs pass after the conformance review](decisions/conformance.md#2026-11-29-docs-pass-after-the-conformance-review)
-- 2026-11-29 [technical|loome] [fewer prompts on loome's own files, second round](decisions/permissions-and-prompts.md#2026-11-29-fewer-prompts-on-loomes-own-files-second-round)
-- 2026-11-29 [product|loome] [Codex: the local profile is the default](decisions/codex-and-hosts.md#2026-11-29-codex-the-local-profile-is-the-default)
-- 2026-11-29 [technical|loome] [fewer prompts on loome's own files](decisions/permissions-and-prompts.md#2026-11-29-fewer-prompts-on-loomes-own-files)
-- 2026-11-29 [technical|loome] [conformance fixes: install, config and retention match the recorded decisions](decisions/conformance.md#2026-11-29-conformance-fixes-install-config-and-retention-match-the-recorded-decisions)
-- 2026-11-29 [technical|loome] [conformance fixes: data store, review, bugs, tests](decisions/conformance.md#2026-11-29-conformance-fixes-data-store-review-bugs-tests)
-- 2026-11-29 [technical|loome] [project rules and prompts on loome's own commands, after the final A/B run](decisions/permissions-and-prompts.md#2026-11-29-project-rules-and-prompts-on-loomes-own-commands-after-the-final-ab-run)
-- 2026-11-28 [technical|loome] [project permissions with a user-level install: decided by the agent](decisions/permissions-and-prompts.md#2026-11-28-project-permissions-with-a-user-level-install-decided-by-the-agent)
-- 2026-11-28 [technical|loome] [config migration: decided by the agent](decisions/config-layers-and-restore.md#2026-11-28-config-migration-decided-by-the-agent)
-- 2026-11-28 [technical|loome] [permission parity with the workspace: decided by the agent](decisions/permissions-and-prompts.md#2026-11-28-permission-parity-with-the-workspace-decided-by-the-agent)
-- 2026-11-28 [technical|loome] [decision lookup over-reports: decided by the agent](decisions/delivery-workflow.md#2026-11-28-decision-lookup-over-reports-decided-by-the-agent)
-- 2026-11-28 [technical|loome] [install source ignores dev-only commits: decided by the agent](decisions/benchmark-and-eval.md#2026-11-28-install-source-ignores-dev-only-commits-decided-by-the-agent)
-- 2026-11-28 [process|loome] [K=5 waits for loome fixes: decided by the agent](decisions/benchmark-and-eval.md#2026-11-28-k5-waits-for-loome-fixes-decided-by-the-agent)
-- 2026-11-28 [technical|loome] [tests as the definition of done: decided by the agent](decisions/delivery-workflow.md#2026-11-28-tests-as-the-definition-of-done-decided-by-the-agent)
-- 2026-11-28 [process|loome] [tests as the definition of done: the user's answers](decisions/delivery-workflow.md#2026-11-28-tests-as-the-definition-of-done-the-users-answers)
-- 2026-11-28 [process|loome] [tests as the definition of done for project work](decisions/delivery-workflow.md#2026-11-28-tests-as-the-definition-of-done-for-project-work)
-- 2026-11-28 [process|loome] [loome's own pre-merge check: decided by the agent](decisions/principles-and-process.md#2026-11-28-loomes-own-pre-merge-check-decided-by-the-agent)
-- 2026-11-28 [technical|loome] [always-on rules through a session-start hook: decided by the agent](decisions/rules-skills-and-hooks.md#2026-11-28-always-on-rules-through-a-session-start-hook-decided-by-the-agent)
-- 2026-11-28 [product|loome] [user extensions: trust and project control](decisions/user-extensions.md#2026-11-28-user-extensions-trust-and-project-control)
-- 2026-11-28 [technical|loome] [user extensions: decided by the agent](decisions/user-extensions.md#2026-11-28-user-extensions-decided-by-the-agent)
-- 2026-11-28 [product|loome] [user extensions: any user can plug in their own add-ons](decisions/user-extensions.md#2026-11-28-user-extensions-any-user-can-plug-in-their-own-add-ons)
-- 2026-11-28 [process|loome] [bench preflight, fresh-environment bootstrap, and testing loome itself](decisions/benchmark-and-eval.md#2026-11-28-bench-preflight-fresh-environment-bootstrap-and-testing-loome-itself)
-- 2026-11-28 [technical|loome] [delivery workflow port: decided by the agent](decisions/delivery-workflow.md#2026-11-28-delivery-workflow-port-decided-by-the-agent)
-- 2026-11-28 [technical|loome] [built-in hooks: decided by the agent](decisions/rules-skills-and-hooks.md#2026-11-28-built-in-hooks-decided-by-the-agent)
-- 2026-11-28 [technical|loome] [restore, Claude MCP rendering and fingerprint](decisions/config-layers-and-restore.md#2026-11-28-restore-claude-mcp-rendering-and-fingerprint)
-- 2026-11-28 [technical|loome] [porting the workspace rules and core skills: decided by the agent](decisions/rules-skills-and-hooks.md#2026-11-28-porting-the-workspace-rules-and-core-skills-decided-by-the-agent)
-- 2026-11-28 [technical|loome] [benchmark transcript collection: decided by the agent](decisions/benchmark-and-eval.md#2026-11-28-benchmark-transcript-collection-decided-by-the-agent)
-- 2026-11-28 [process|loome] [the user decides on replacing the workspace after seeing the benchmark result](decisions/benchmark-and-eval.md#2026-11-28-the-user-decides-on-replacing-the-workspace-after-seeing-the-benchmark-result)
-- 2026-11-28 [process|loome] [A/B pass criteria and v1 scope: decided by the agent](decisions/benchmark-and-eval.md#2026-11-28-ab-pass-criteria-and-v1-scope-decided-by-the-agent)
-- 2026-11-28 [process|loome] [validating loome v1 against the current workspace](decisions/benchmark-and-eval.md#2026-11-28-validating-loome-v1-against-the-current-workspace)
-- 2026-11-28 [process|loome] [bug workflow decisions](decisions/delivery-workflow.md#2026-11-28-bug-workflow-decisions)
-- 2026-11-28 [product|loome] [core principles](decisions/principles-and-process.md#2026-11-28-core-principles)
-- 2026-11-28 [process|loome] [bug fixing as a workflow: report, reproduce, fix](decisions/delivery-workflow.md#2026-11-28-bug-fixing-as-a-workflow-report-reproduce-fix)
-- 2026-11-28 [technical|loome] [first-version data store: decided by the agent](decisions/data-store.md#2026-11-28-first-version-data-store-decided-by-the-agent)
-- 2026-11-28 [technical|loome] [store survey: "no preference" on the four follow-up questions](decisions/data-store.md#2026-11-28-store-survey-no-preference-on-the-four-follow-up-questions)
-- 2026-11-28 [technical|loome] [store for the first version: local SQLite](decisions/data-store.md#2026-11-28-store-for-the-first-version-local-sqlite)
-- 2026-11-28 [product|loome] [store selection: constraint answers](decisions/data-store.md#2026-11-28-store-selection-constraint-answers)
-- 2026-11-28 [process|loome] [store selection: a full database comparison first](decisions/data-store.md#2026-11-28-store-selection-a-full-database-comparison-first)
-- 2026-11-28 [technical|loome] [data model answers: CLI-first, one shared store](decisions/data-store.md#2026-11-28-data-model-answers-cli-first-one-shared-store)
-- 2026-11-28 [technical|loome] [project data model: decisions, iterations, intake, IDs](decisions/data-store.md#2026-11-28-project-data-model-decisions-iterations-intake-ids)
-- 2026-11-28 [process|loome] [pushing and eval budget](decisions/principles-and-process.md#2026-11-28-pushing-and-eval-budget)
-- 2026-11-28 [technical|loome] [decided by the agent under the "when to ask" rubric](decisions/principles-and-process.md#2026-11-28-decided-by-the-agent-under-the-when-to-ask-rubric)
-- 2026-11-28 [product|loome] [retention modes: declaration and enforcement](decisions/config-layers-and-restore.md#2026-11-28-retention-modes-declaration-and-enforcement)
-- 2026-11-28 [product|loome] [per-side-effect retention in repos](decisions/config-layers-and-restore.md#2026-11-28-per-side-effect-retention-in-repos)
-- 2026-11-28 [technical|loome] [where project data lives](decisions/data-store.md#2026-11-28-where-project-data-lives)
-- 2026-11-28 [product|loome] [the bot is a channel, a workflow and an environment](decisions/bot-and-channels.md#2026-11-28-the-bot-is-a-channel-a-workflow-and-an-environment)
-- 2026-11-28 [technical|loome] [skill placement: weekly report, Figma, DingTalk, humanizer](decisions/rules-skills-and-hooks.md#2026-11-28-skill-placement-weekly-report-figma-dingtalk-humanizer)
-- 2026-11-28 [product|loome] [Codex hook trust, bot manifest pin, branch merging](decisions/codex-and-hosts.md#2026-11-28-codex-hook-trust-bot-manifest-pin-branch-merging)
-- 2026-11-28 [process|loome] [language of docs and skills](decisions/principles-and-process.md#2026-11-28-language-of-docs-and-skills)
-- 2026-11-28 [product|loome] [decisions after the env comparison (env 对比后的决定)](decisions/config-layers-and-restore.md#2026-11-28-decisions-after-the-env-comparison)
-- 2026-11-28 [technical|loome] [config layers and secrets in practice (配置分层与密钥的落地)](decisions/config-layers-and-restore.md#2026-11-28-config-layers-and-secrets-in-practice)
-- 2026-11-28 [product|loome] [portable environments and config layers (环境可移植与配置分层)](decisions/config-layers-and-restore.md#2026-11-28-portable-environments-and-config-layers)
-- 2026-11-27 [technical|loome] [Codex adapter](decisions/codex-and-hosts.md#2026-11-27-codex-adapter)
-- 2026-11-27 [product|loome] [feedback loop and the bot (反馈回路与 bot)](decisions/bot-and-channels.md#2026-11-27-feedback-loop-and-the-bot)
-- 2026-11-27 [product|loome] [reproducibility and AGENTS.md injection (可复现与 AGENTS.md 注入)](decisions/install-and-scope.md#2026-11-27-reproducibility-and-agentsmd-injection)
-- 2026-11-27 [technical|loome] [loading sibling repos' rules (兄弟仓库规则的加载)](decisions/rules-skills-and-hooks.md#2026-11-27-loading-sibling-repos-rules)
-- 2026-11-27 [technical|loome] [implementing install scopes and stateless pointers (安装范围与无状态指针的实现)](decisions/install-and-scope.md#2026-11-27-implementing-install-scopes-and-stateless-pointers)
-- 2026-11-27 [technical|loome] [install and doctor (安装与体检)](decisions/install-and-scope.md#2026-11-27-install-and-doctor)
-- 2026-11-27 [technical|loome] [(untitled: adapter packaging, source groups, config places, work-item states, intake)](decisions/principles-and-process.md#2026-11-27)
-- 2026-11-26 [technical|loome] [(untitled: remotes, naming, IDs, hook events, upgrades, multi-repo)](decisions/principles-and-process.md#2026-11-26)
-- 2026-11-25 [product|loome] [(untitled: separate repo, the loome name, pointers only, delivery model)](decisions/principles-and-process.md#2026-11-25)
+`--text` matches the title, decision, `user_words` and `legacy_heading`. Add `--type`, `--scope` or `--repo` to filter by label.
+
+**A section cited elsewhere** as `docs/decisions.md <date> (<title>)` or `(decisions.md, "<date> (<title>)")`: query with `--text "<title>"` (or the whole `<date> (<title>)`), then `data get` the match. Those citations stay as written; they remain findable by title.
+
+## Record a new decision
+
+When the user makes or changes a decision in a conversation, record it on the spot and quote their reply verbatim in `user_words`, neither rewritten nor translated: research and state are easy to redo, but what the user said and why it was decided is hard to reproduce. The decision is the agent's summary of those words; when the two differ, the words win, and the decision and the affected docs and skills are corrected.
+
+```bash
+python3 <loome>/install/loome.py decisions record --ledger-id <id> --type <t> --scope loome --title "…" --decision "…" [--repo <name>]
+```
+
+`--ledger-id` copies the quote from the capture ledger by ID, so it is never paraphrased; `scope=loome` records get `project=loome` automatically. Without a ledger entry, `delivery.py data add decision --project loome --type … --scope loome --title … --decision … --set user_words=…`. To revise a decision, add a new record and link it (`data link <new> supersedes <old>`) or `data update` the old one. Skill `reviewing-decisions` does the batched review and recording.
+
+## Labels
+
+Every decision carries (2026-11-30, "decision labels and the capture loop"):
+
+- `type`: `product` (what loome or the project does, scope, user-visible behaviour, policy), `technical` (how it is built: layout, formats, mechanisms, tooling) or `process` (how work, reviews and records run). Mixed decisions stay one record whose primary `type` is what the user's words decide.
+- `scope`: `loome` (shared harness), `project` (project repo and store) or `person` (user-managed env repo).
+- `repos`: affected business repos by registry name, omitted when none.
+
+Relabel a batch with `loome.py decisions apply-labels --manifest <file.json>`.

@@ -7,7 +7,7 @@ metadata:
 
 # Rubric: writing agent-friendly CLIs
 
-Pass/fail checks for designing, implementing and reviewing CLIs meant to be invoked by agents (decisions: `docs/decisions/install-and-scope.md` 2026-11-27, "The command line is mainly for agents, not for people"; `docs/decisions/permissions-and-prompts.md` 2026-11-29). Apply every applicable check during design (`D`), code review (`R`), and test authoring (`T`). A CLI change is ready only when all applicable `Must-fix` checks pass.
+Pass/fail checks for designing, implementing and reviewing CLIs meant to be invoked by agents (decisions: `docs/decisions.md` (install-and-scope decisions) 2026-11-27, "The command line is mainly for agents, not for people"; `docs/decisions.md` (permissions-and-prompts decisions) 2026-11-29). Apply every applicable check during design (`D`), code review (`R`), and test authoring (`T`). A CLI change is ready only when all applicable `Must-fix` checks pass.
 
 ## Why these checks exist
 

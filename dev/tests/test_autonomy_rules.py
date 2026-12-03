@@ -21,16 +21,9 @@ ROUTER = REPO / "core/router.md"
 FDP_SKILL = REPO / "core/skills/following-development-process/SKILL.md"
 FDP_REF = REPO / "core/skills/following-development-process/references/development-process.md"
 DW_SKILL = REPO / "core/skills/development-workflow/SKILL.md"
-DECISIONS_INDEX = REPO / "docs/decisions.md"
-DECISIONS_PRINCIPLES = REPO / "docs/decisions/principles-and-process.md"
 
 RUBRIC_HEADER = "| ID | Check: passes when | When | Level |"
 ASKING_RULE_LINK = "<loome>/core/rules/asking-the-user.md"
-
-VERBATIM_USER_WORDS = (
-    "另外还看看这种情况怎么调整 loome 才能让 agent 直接自动进行，而不是停下来询问，"
-    "默认需要在遇到必须 hitl 的地方才停下来，这里应该自动继续，调研测试后直接改到 loome 并应用"
-)
 
 HOST_TOOL_NAMES = ("edge-devtools", "antigravity", "run_workflow", "/swarm", "claude", "codex")
 
@@ -107,20 +100,6 @@ class AutonomyRulesTests(unittest.TestCase):
             with self.subTest(skill=path.relative_to(REPO).as_posix()):
                 self.assertLessEqual(lines, 200)
 
-    def test_decision_record_and_index_capture_verbatim_user_words(self):
-        section_heading = "## 2026-12-01 (default-continue autonomy: stop only at hard HITL gates)"
-        anchor = "decisions/principles-and-process.md#2026-12-01-default-continue-autonomy-stop-only-at-hard-hitl-gates"
-        principles = DECISIONS_PRINCIPLES.read_text(encoding="utf-8")
-        index = DECISIONS_INDEX.read_text(encoding="utf-8")
-        self.assertIn(section_heading, principles)
-        section = principles.split(section_heading, 1)[1].split("\n## ", 1)[0]
-        self.assertIn("Labels: type=process, scope=loome", section)
-        self.assertIn("### 用户原话", section)
-        self.assertIn(VERBATIM_USER_WORDS, section)
-        self.assertIn(
-            f"- 2026-12-01 [process|loome] [default-continue autonomy: stop only at hard HITL gates]({anchor})",
-            index,
-        )
 
 
 if __name__ == "__main__":

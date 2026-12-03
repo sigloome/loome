@@ -63,4 +63,4 @@ Self-install of this repository: `python3 install/loome.py install --repo .` (th
 - Hook-manager merging handles husky, lefthook (`lefthook.yml`/`.yaml`, `.lefthook.yml`/`.yaml`) and pre-commit (`.pre-commit-config.yaml`) block YAML configs; unsupported flow/tab/multi-doc YAML configs get a NOTE to add the line by hand. Per-host limits for user skills are the extension manifest's `hosts` (see install/README.md, "User extensions").
 - Host adapters other than Claude Code, Codex and git are not written.
 
-Decisions are recorded in [docs/decisions.md](docs/decisions.md). Proposals awaiting a decision are in [docs/design/](docs/design/README.md).
+Decisions are store records of project `loome`; [docs/decisions.md](docs/decisions.md) says how to query and record them. Proposals awaiting a decision are in [docs/design/](docs/design/README.md).
