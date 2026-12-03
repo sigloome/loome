@@ -2,6 +2,36 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-03 (one central repo for every project's config and shared records)
+
+Labels: type=technical, scope=loome
+
+Revises "2026-12-01 (multi-device intake sync via git rebase, deterministic IDs and optimistic claim)" (its first point deferred a standalone data repo) and the project half of "2026-11-30 (records synced into the env repo and the project repo)":
+
+- **One central repo for all projects**, hosted on the company GitLab. It holds each project's config (`projects/<slug>/config/`, what is now a project repo's `.loome/config/`) and its shared records (`projects/<slug>/records.loome.jsonl`), so content that spans projects has one source, is maintained in one place, and can later be swapped for online storage.
+- **It is not tied to any business or workspace branch.** loome commits and pushes it on its own, like the env repo; records no longer join the commit being made in a project repo.
+- **The private part stays in the user's env repo**: the private kinds (`intake`, `note`) and records that name no project, as today.
+- **loome's own decisions become records of project `loome` in the central repo**, shared with everyone who can read it. The topic files under `docs/decisions/` are imported section by section (date, labels, decision text and 用户原话 kept) and then deleted; `docs/decisions.md` then says where decisions live and how to query them. Decisions about loome recorded under other projects or under no project are relabelled `project=loome`.
+- Background research: the workspace's `project/research/linear-comparison/` ("跨仓库现状与“单独的集中仓库”方向", "集中仓迁移草案").
+
+### 用户原话
+
+> 我现在还是倾向于所有的都放在同一个单独的 repo 中，存放项目配置，这样避免跨项目内容有多个源头，方便统一维护，也方便以后如果想替换成在线存储等场景
+
+On one central repo for all projects or one per project:
+
+> 所有项目共用一个
+
+On whether the private part reuses the env repo or a new private repo:
+
+> 沿用 env 的，且所以项目级的 loome 放在一起，供大家一起用
+
+On whether loome's `docs/decisions` also move into the central repo:
+
+> 要
+
+On where the central repo is hosted (company GitLab or GitHub), whether project config moves too, what happens to `docs/decisions` after the import, and whether to start: the user picked "Company GitLab", "Move it too", "Delete, point there" and "Start it".
+
 ## 2026-12-01 (multi-device intake sync via git rebase, deterministic IDs and optimistic claim)
 
 Labels: type=technical, scope=loome

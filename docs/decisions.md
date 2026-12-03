@@ -8,6 +8,7 @@ The sections live in topic files under [decisions/](decisions/); this file is th
 
 ## Index
 
+- 2026-12-03 [technical|loome] [one central repo for every project's config and shared records](decisions/data-store.md#2026-12-03-one-central-repo-for-every-projects-config-and-shared-records)
 - 2026-12-03 [technical|loome] [config changes are committed, rebased and pushed automatically: `loome.py config commit`](decisions/config-layers-and-restore.md#2026-12-03-config-changes-are-committed-rebased-and-pushed-automatically-loomepy-config-commit)
 - 2026-12-03 [process|loome] [project review rules default, agent-first verification, weekly review guide](decisions/rules-skills-and-hooks.md#2026-12-03-project-review-rules-default-agent-first-verification-weekly-review-guide)
 - 2026-12-03 [process|loome] [user feedback becomes a test first](decisions/rules-skills-and-hooks.md#2026-12-03-user-feedback-becomes-a-test-first)
