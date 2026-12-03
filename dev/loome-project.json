@@ -90,6 +90,7 @@
           {"from": "core/router\\.md", "to": "dev/tests/test_skills.py"},
           {"from": "core/router\\.md", "to": "dev/tests/test_always_on_rules.py"},
           {"from": "core/router\\.md", "to": "dev/tests/test_project_rules.py"},
+          {"from": "core/router\\.md", "to": "dev/tests/test_hooks.py"},
 
           {"from": "core/skills/auditing-permission-prompts/.*", "to": "dev/tests/test_permission_audit.py"},
           {"from": "core/skills/development-workflow/scripts/check_gate\\.py", "to": "dev/tests/test_delivery.py"},
