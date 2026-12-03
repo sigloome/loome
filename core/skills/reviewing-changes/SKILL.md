@@ -37,3 +37,12 @@ The project review guide is regenerated weekly under [references/review-guide.md
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
 | RH-1 | When `delivery.py quota pick --task-type review --impl-host <host that wrote the change>` returns a pool on a different host than the current session (only possible when the person enabled `delivery.scheduling.cross_host_review` or `balancing`), each review Agent runs there through `delivery.py run start --task-type review --impl-host <host> --pool <pool> --cwd <worktree> --prompt-file <brief> --out <findings file>` and the review is read from that file only when the result says `started: true` and the run ended `ready` (a missing file or another status means the review did not finish: rerun it or fall back to the current host); otherwise review Agents are dispatched in the current host as usual. A pick with no pool (quota exhausted) falls back to the current host and the conclusion says so | R | Must-fix |
+
+## UI verification
+
+Every change that affects what a person sees is verified in the real surface before review passes (loome decision D-e0db09d7).
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| UV-1 | When the change affects anything a person sees (web, app or mini-program pages and components, styles or on-screen copy, chat bot messages and cards, emails, notifications), it was rendered in the real surface after its last UI-affecting edit (browser, device or simulator, or one test message to the owner) and the conclusion carries the proof: a screenshot path, or the owner's confirmation in their own words. Without proof the conclusion says "UI not verified" and does not pass | R | Must-fix |
+| UV-2 | The verification covers each changed state a person can see (for example empty, long content, error, each message variant), or the conclusion names the states left unchecked | R | Suggestion |

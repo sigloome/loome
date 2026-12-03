@@ -4,6 +4,10 @@ Updated: 2026-11-26. Applies to UI design, review and development self-check; al
 
 Sources: general requirements confirmed in a dialog review on 2026-10-12; "new UI defaults to consistency with existing similar components" was added by a user requirement on 2026-10-20; "general components follow the project's existing components" and "do not use special characters as icons" were confirmed by the user on 2026-10-22. The rules below belong to UI review; the copy, headcounts and items per page of a specific requirement are still set by the requirement. The sections "Display format of the same field" and "Page data sources" are local supplements confirmed by the user during a manual acceptance on 2026-10-21, with no corresponding public standard.
 
+## Verification in the real surface
+
+Every UI-related change, including chat bot messages, emails and notifications, is rendered in the real surface with proof before review passes: [SKILL.md](../SKILL.md) UV-1 and UV-2.
+
 ## Page-level basis
 
 Page-level layout, blocks, fields and copy follow the design (the node registered in the iteration entry, including an Agent first draft) and the PRD breakdown in the UI chapter of the tech design, checked page by page per [pixel comparison against designs](design-comparison.md). "Consistent with existing similar components" below applies only to general components and interaction details and cannot replace the page-level comparison; deviations go into the improvement proposal table.
