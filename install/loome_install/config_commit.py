@@ -8,8 +8,11 @@ may sit on a feature branch with unrelated edits. This builds a commit straight 
 checkout, its branch, its index and every other file are never touched, and pushes it; when the
 push is rejected it re-fetches and rebuilds (the rebase), up to TRIES times. Never force-pushes.
 
-Conflict rule: a path whose target version changed since the version this clone started from (its
-blob at the merge-base of HEAD and origin/<target>) and differs from ours stops with exit 3.
+Conflict rule: a path whose target version differs from ours, from the version this clone started
+from (its blob at the merge-base of HEAD and the target) and from the version this tool last pushed
+there (kept in refs/loome/config-pushed/<remote>/<target>, a commit whose tree holds those blobs)
+stops with exit 3; so repeated runs from a feature branch do not conflict with themselves.
+The remote is the target branch's configured one, else origin.
 Exit codes: 0 committed or unchanged, 1 push failed, 2 invalid input, 3 conflict.
 """
 
@@ -27,7 +30,7 @@ from .common import LoomeError, repo_root, user_scope
 
 TRIES = 3
 EXIT_PUSH_FAILED, EXIT_CONFLICT = 1, 3
-REMOTE = "origin"
+DEFAULT_REMOTE = "origin"
 
 
 def _git(repo: Path, *args: str, env: dict | None = None, check: bool = True):
@@ -65,17 +68,26 @@ def _rel_paths(root: Path, paths: list[str]) -> list[str]:
     return out
 
 
-def _target(root: Path, branch: str | None) -> str:
+def _remote(root: Path, branch: str | None) -> str:
+    """The branch's configured remote, else origin."""
+    if branch:
+        p = _git(root, "config", f"branch.{branch}.remote", check=False)
+        if p.returncode == 0 and p.stdout.strip() and p.stdout.strip() != ".":
+            return p.stdout.strip()
+    return DEFAULT_REMOTE
+
+
+def _target(root: Path, remote: str, branch: str | None) -> str:
     if branch:
         return branch
-    p = _git(root, "symbolic-ref", "--short", f"refs/remotes/{REMOTE}/HEAD", check=False)
-    if p.returncode == 0 and p.stdout.strip().startswith(f"{REMOTE}/"):
-        return p.stdout.strip()[len(REMOTE) + 1:]
+    p = _git(root, "symbolic-ref", "--short", f"refs/remotes/{remote}/HEAD", check=False)
+    if p.returncode == 0 and p.stdout.strip().startswith(f"{remote}/"):
+        return p.stdout.strip()[len(remote) + 1:]
     for name in ("main", "master"):
-        if _git(root, "rev-parse", "--verify", "-q", f"refs/remotes/{REMOTE}/{name}",
+        if _git(root, "rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{name}",
                 check=False).returncode == 0:
             return name
-    raise LoomeError(f"cannot tell the default branch of {REMOTE}; pass --branch")
+    raise LoomeError(f"cannot tell the default branch of {remote}; pass --branch")
 
 
 def _blob(root: Path, rev: str, rel: str) -> str | None:
@@ -83,7 +95,7 @@ def _blob(root: Path, rev: str, rel: str) -> str | None:
     return p.stdout.strip() if p.returncode == 0 else None
 
 
-def _build(root: Path, tip: str, files: dict[str, tuple[str, str]], message: str) -> str:
+def _build(root: Path, tip: str | None, files: dict[str, tuple[str, str]], message: str) -> str:
     """Commit on `tip` with each path's tree entry replaced; GIT_INDEX_FILE keeps the real index."""
     tmp = Path(tempfile.mkdtemp(prefix="loome-config-commit-"))
     try:
@@ -91,13 +103,20 @@ def _build(root: Path, tip: str, files: dict[str, tuple[str, str]], message: str
         if not _git(root, "config", "user.email", check=False).stdout.strip():
             env.update(GIT_AUTHOR_NAME="loome", GIT_AUTHOR_EMAIL="loome@localhost",
                        GIT_COMMITTER_NAME="loome", GIT_COMMITTER_EMAIL="loome@localhost")
-        _git(root, "read-tree", tip, env=env)
+        if tip:
+            _git(root, "read-tree", tip, env=env)
         for rel, (blob, mode) in files.items():
             _git(root, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{rel}", env=env)
         tree = _git(root, "write-tree", env=env).stdout.strip()
-        return _git(root, "commit-tree", tree, "-p", tip, "-m", message, env=env).stdout.strip()
+        parent = ["-p", tip] if tip else []
+        return _git(root, "commit-tree", tree, *parent, "-m", message, env=env).stdout.strip()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _remember(root: Path, ref: str, last: str, files: dict[str, tuple[str, str]]) -> None:
+    """Record the blobs we pushed (or found already there) per path, for the conflict rule."""
+    _git(root, "update-ref", ref, _build(root, last or None, files, "loome config pushed"))
 
 
 def _fast_forward(root: Path, target: str, new: str, mine: list[str]) -> str:
@@ -151,16 +170,24 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
 
     for attempt in range(1, TRIES + 1):
         data["tries"] = attempt
-        fetched = _git(root, "fetch", "-q", REMOTE, check=False)
+        remote = _remote(root, branch)
+        fetched = _git(root, "fetch", "-q", remote, check=False)
+        target = data["target"] = _target(root, remote, branch)
+        configured = _remote(root, target)
+        if configured != remote:
+            remote = configured
+            fetched = _git(root, "fetch", "-q", remote, check=False)
+        data["remote"] = remote
         if fetched.returncode != 0 and push:
-            raise LoomeError(f"git fetch {REMOTE} failed: {fetched.stderr.strip()[-200:]}")
+            raise LoomeError(f"git fetch {remote} failed: {fetched.stderr.strip()[-200:]}")
         if fetched.returncode != 0:
             notes.append("fetch failed; built on the last known remote state")
-        target = data["target"] = _target(root, branch)
-        tip = _git(root, "rev-parse", "--verify", "-q", f"refs/remotes/{REMOTE}/{target}",
+        tip = _git(root, "rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{target}",
                    check=False).stdout.strip()
         if not tip:
-            raise LoomeError(f"{REMOTE}/{target} does not exist")
+            raise LoomeError(f"{remote}/{target} does not exist")
+        pushed_ref = f"refs/loome/config-pushed/{remote}/{target}"
+        last = _git(root, "rev-parse", "--verify", "-q", pushed_ref, check=False).stdout.strip()
         base_rev = _git(root, "merge-base", "HEAD", tip, check=False).stdout.strip()
         changed: dict[str, tuple[str, str]] = {}
         conflicts: list[str] = []
@@ -168,16 +195,19 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
             theirs = _blob(root, tip, rel)
             if theirs == blob:
                 continue
-            if base_rev and theirs != _blob(root, base_rev, rel):
+            if (base_rev and theirs != _blob(root, base_rev, rel)
+                    and not (last and theirs == _blob(root, last, rel))):
                 conflicts.append(rel)
             changed[rel] = (blob, mode)
         if conflicts:
             data["conflicts"] = conflicts
             return emit(False, EXIT_CONFLICT,
-                        f"{', '.join(conflicts)} changed on {REMOTE}/{target} since this clone's "
+                        f"{', '.join(conflicts)} changed on {remote}/{target} since this clone's "
                         "version and differs from ours; merge by hand")
         if not changed:
             data["commit"] = tip
+            if push:
+                _remember(root, pushed_ref, last, blobs)
             notes.append("unchanged")
             return emit(True, 0)
         new = data["commit"] = _build(root, tip, changed, message)
@@ -185,11 +215,12 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
             _git(root, "update-ref", f"refs/loome/config-pending/{target}", new)
             notes.append(f"not pushed; commit kept at refs/loome/config-pending/{target}")
             return emit(True, 0)
-        done = _git(root, "push", "-q", REMOTE, f"{new}:refs/heads/{target}", check=False)
+        done = _git(root, "push", "-q", remote, f"{new}:refs/heads/{target}", check=False)
         if done.returncode == 0:
             data["pushed"] = True
-            _git(root, "update-ref", f"refs/remotes/{REMOTE}/{target}", new, check=False)
+            _git(root, "update-ref", f"refs/remotes/{remote}/{target}", new, check=False)
+            _remember(root, pushed_ref, last, changed)
             data["local_branch"] = _fast_forward(root, target, new, list(changed))
             return emit(True, 0)
         data["push_error"] = done.stderr.strip()[-300:]
-    return emit(False, EXIT_PUSH_FAILED, f"push to {REMOTE}/{data['target']} rejected {TRIES} times")
+    return emit(False, EXIT_PUSH_FAILED, f"push to {data.get('remote')}/{data['target']} rejected {TRIES} times")

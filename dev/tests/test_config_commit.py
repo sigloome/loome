@@ -184,6 +184,43 @@ class ConfigCommitTest(unittest.TestCase):
         self.assertFalse(res["data"]["pushed"])
         self.assertEqual(git(self.bare, "rev-parse", "main"), before)
 
+    def test_second_commit_from_feature_branch_is_not_a_conflict(self):
+        git(self.a, "checkout", "-q", "-b", "feat/x")
+        (self.a / GUIDE).write_text("guide week 1\n")
+        self.cc(self.a, "-m", "w1", GUIDE)
+        (self.a / GUIDE).write_text("guide week 2\n")
+        res = self.cc(self.a, "-m", "w2", GUIDE)
+        self.assertTrue(res["data"]["pushed"])
+        self.assertEqual(self.remote_file(GUIDE), "guide week 2")
+        (self.a / GUIDE).write_text("guide week 3\n")
+        self.cc(self.a, "-m", "w3", GUIDE)
+        self.assertEqual(self.remote_file(GUIDE), "guide week 3")
+
+    def test_third_party_change_between_two_commits_is_a_conflict(self):
+        git(self.a, "checkout", "-q", "-b", "feat/x")
+        (self.a / GUIDE).write_text("guide week 1\n")
+        self.cc(self.a, "-m", "w1", GUIDE)
+        git(self.b, "pull", "-q")
+        (self.b / GUIDE).write_text("guide by a human\n")
+        git(self.b, "commit", "-q", "-am", "human edit")
+        git(self.b, "push", "-q", "origin", "main")
+        (self.a / GUIDE).write_text("guide week 2\n")
+        self.cc(self.a, "-m", "w2", GUIDE, expect=3)
+        self.assertEqual(self.remote_file(GUIDE), "guide by a human")
+
+    def test_uses_the_target_branchs_configured_remote(self):
+        other = self.tmp / "other.git"
+        git(self.tmp, "clone", "-q", "--bare", str(self.bare), str(other))
+        git(self.a, "remote", "rename", "origin", "upstream")
+        git(self.a, "config", "branch.main.remote", "upstream")
+        git(self.a, "remote", "add", "origin", str(other))
+        git(self.a, "fetch", "-q", "origin")
+        (self.a / CFG).write_text('{"v": 2}\n')
+        res = self.cc(self.a, "--branch", "main", "-m", "cfg", CFG)
+        self.assertEqual(res["data"]["remote"], "upstream")
+        self.assertEqual(self.remote_file(CFG), '{"v": 2}')
+        self.assertEqual(git(other, "show", f"main:{CFG}"), '{"v": 1}')
+
     def test_explicit_branch(self):
         git(self.a, "push", "-q", "origin", "main:release")
         (self.a / CFG).write_text('{"v": 2}\n')
