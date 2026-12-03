@@ -13,6 +13,8 @@ from pathlib import Path
 LOOME_DIRNAME = ".loome"
 LEDGER_NAME = "install-ledger.json"
 LOCAL_NAME = "local"
+# Machine-local bench state (holds a Codex login): never in the ledger, doctor skips it.
+CODEX_BENCH_NAME = "codex-bench"
 # In an install's local/: the checkout the install was last run from (machine-local, so
 # it is not in the ledger, which a repo install commits).
 SOURCE_RECORD = "install-source.json"

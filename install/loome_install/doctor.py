@@ -12,6 +12,7 @@ from .common import (
     CONFIG_NAME,
     INSTALLED_GROUPS,
     LEDGER_NAME,
+    CODEX_BENCH_NAME,
     LOCAL_NAME,
     USER_NAME,
     LoomeError,
@@ -88,7 +89,9 @@ def diagnose(scope: Scope, trusted_root: Path | None = None) -> tuple[list[str],
         elif sha256_file(path) != entry["sha256"]:
             problems.append(f"modified: {rel}")
 
-    skip = {root / LOCAL_NAME, root / CONFIG_NAME, root / USER_NAME}
+    # codex-bench/ is machine-local bench state (the bench tool's Codex login, logs and scratch
+    # files); like the secret store it never enters the ledger or a sync.
+    skip = {root / LOCAL_NAME, root / CONFIG_NAME, root / USER_NAME, root / CODEX_BENCH_NAME}
     for path in sorted(root.rglob("*")):
         if any(d == path or d in path.parents for d in skip):
             continue
@@ -222,7 +225,7 @@ def machine_data_shared(scope: Scope) -> list[str]:
     if not person or not (Path(person) / ".git").exists():
         return []
     hits = [f for f in _tracked(Path(person))
-            if f.endswith(_MACHINE_ONLY) or f.split("/", 1)[0] in (LOCAL_NAME, "data", "capture", "feedback")]
+            if f.endswith(_MACHINE_ONLY) or f.split("/", 1)[0] in (LOCAL_NAME, CODEX_BENCH_NAME, "data", "capture", "feedback")]
     return ([f"the env repo {person} tracks machine-only data, which syncing would copy to "
              f"other machines: {_listed(hits)}" + _UNTRACK] if hits else [])
 

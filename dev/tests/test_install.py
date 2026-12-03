@@ -361,6 +361,14 @@ class DoctorTests(LoomeTestCase):
         self.assertEqual(d.returncode, 1)
         self.assertIn("modified: install/loome_install/common.py", d.stdout)
 
+    def test_codex_bench_state_is_not_unmanaged(self):
+        # ~/.loome/codex-bench/ is machine-local bench state (a Codex login and logs), not install content.
+        (self.root / "codex-bench/log").mkdir(parents=True)
+        (self.root / "codex-bench/auth.json").write_text("{}\n")
+        (self.root / "codex-bench/log/codex-login.log").write_text("x\n")
+        d = self.doctor()
+        self.assertNotIn("codex-bench", d.stdout)
+
     def test_missing_and_unmanaged(self):
         (self.root / "practices/README.md").unlink()
         (self.root / "core/extra.md").write_text("x\n")
