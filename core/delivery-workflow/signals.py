@@ -63,8 +63,9 @@ _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:1[3-9]\d{9}|\d{3}[-.\s]\d{3}[-.\s]\d{4})(?!\d)")
 _HOME_UNIX_RE = re.compile(r"/(?:Users|home)/[^/\s\"']+")
 _MONTH_FILE_RE = re.compile(r"^(\d{4})-(\d{2})\.jsonl$")
-# A repo is one directory or registry name: no path separators, "<repo>:<branch>" pairs or whitespace.
-_REPO_NAME_RE = re.compile(r"[^\s:/\\]+")
+# A repo is a name, not a "<repo>:<branch>" pair (the store parses ":" as one), an escaped
+# string or multi-line text.
+_REPO_NAME_RE = re.compile(r"[^:\\\x00-\x1f\x7f]+")
 
 
 class SignalError(ValueError):

@@ -219,6 +219,7 @@ class ReconcileTests(TestsTestCase):
         self.write_raw_events([
             ev(at[0], "s1", bad_repo, "bash", "regex repo"),
             ev(at[1], "s2", "loome", "bash", "regex repo"),
+            ev(at[2], "s2", "My Project", "bash", "regex repo"),
             ev(at[0], "s1", "app", "grep", poison),
             ev(at[2], "s2", "app", "grep", poison),
         ])
@@ -226,17 +227,21 @@ class ReconcileTests(TestsTestCase):
         # validation error on one group.
         real_cli = REPO / "core" / "store" / "loome_data.py"
         wrapper = self.tmp / "failing_data_cli.py"
-        wrapper.write_text(
-            "import io, json, runpy, sys\n"
-            "data = sys.stdin.read()\n"
-            "sys.stdin = io.StringIO(data)\n"
-            f"if {poison!r} in data or any({poison!r} in a for a in sys.argv[1:]):\n"
-            "    print(json.dumps({'ok': False, 'error': {'code': 'invalid', 'message': 'refused for test'}}))\n"
-            "    sys.exit(2)\n"
-            f"sys.argv[0] = {str(real_cli)!r}\n"
-            f"runpy.run_path({str(real_cli)!r}, run_name='__main__')\n",
-            encoding="utf-8",
-        )
+        def write_wrapper(error_code: str) -> None:
+            wrapper.write_text(
+                "import io, json, runpy, sys\n"
+                "data = sys.stdin.read()\n"
+                "sys.stdin = io.StringIO(data)\n"
+                f"if {poison!r} in data or any({poison!r} in a for a in sys.argv[1:]):\n"
+                f"    print(json.dumps({{'ok': False, 'error': {{'code': {error_code!r}, "
+                "'message': 'refused for test'}}))\n"
+                "    sys.exit(2)\n"
+                f"sys.argv[0] = {str(real_cli)!r}\n"
+                f"runpy.run_path({str(real_cli)!r}, run_name='__main__')\n",
+                encoding="utf-8",
+            )
+
+        write_wrapper("invalid")
         self.env["LOOME_DATA_CLI"] = str(wrapper)
 
         code, envelope = self.run_cli("feedback", "reconcile")
@@ -248,9 +253,15 @@ class ReconcileTests(TestsTestCase):
                             for w in envelope["warnings"]), envelope["warnings"])
         groups_doc = json.loads((self.state_root / "feedback" / "groups.json").read_text(encoding="utf-8"))
         bash_group = next(g for g in groups_doc["groups"] if g["sample_details"] == ["regex repo"])
-        self.assertEqual(bash_group["repos"], ["loome"])
+        self.assertEqual(bash_group["repos"], ["My Project", "loome"])
         shown = self.ok("intake", "show", res["intake"]["created"][0]["alias"])
         self.assertNotIn(bad_repo, json.dumps(shown))
+
+        # A storage failure is not a bad group: it still aborts the run.
+        write_wrapper("storage")
+        code, envelope = self.run_cli("feedback", "reconcile")
+        self.assertNotEqual(code, 0, envelope)
+        self.assertEqual(envelope["error"]["code"], "storage", envelope)
 
     def test_session_rules_ps2_downgrade_and_cross_project_isolation(self):
         def run_session(cwd_path: Path):

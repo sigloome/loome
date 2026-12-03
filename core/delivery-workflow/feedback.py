@@ -654,7 +654,10 @@ def reconcile(
                     subject_version=pass_ver,
                 ))
             except (DataError, intake_mod.IntakeError) as exc:
-                # One unusable group must not abort the whole run; report it and go on.
+                # One group the store rejects must not abort the whole run; report it and go on.
+                # Storage or setup failures still abort.
+                if exc.code != "invalid":
+                    raise
                 warnings.append(f"skipped signal group {ref}: {exc}")
                 continue
             if out.get("regressed") or out.get("reopened"):
