@@ -290,7 +290,7 @@ class CountsAndVerifyTests(ChecksTestCase):
 
         # Passing record bumps last_selected ONLY (never hit).
         self.ccli("record", "--check", ck["alias"], "--outcome", "passed", "--by", "rev-1",
-                  "--proof", "TR-green1")
+                  "--proof", "TR-green1", "--commit", "abc123")
         counts = self.data_cli("get", ck["id"])["data"]["counts"]
         self.assertEqual((counts["hit"], counts["acted"], counts["ignored"]), (0, 0, 0))
         self.assertTrue(counts["last_selected"])
@@ -354,7 +354,7 @@ class CountsAndVerifyTests(ChecksTestCase):
         self.fails("checks", "record", "--check", dflt["alias"], "--outcome", "passed", "--by", "agent:r1",
                    code=2, error="usage")
         self.ccli("record", "--check", dflt["alias"], "--outcome", "passed", "--by", "agent:r1",
-                  "--proof", "shots/home.png")
+                  "--proof", "shots/home.png", "--repo", "app")
         # Caller-supplied results can never pass a manual check, whatever `by` says.
         results = {dflt["alias"]: {"outcome": "passed", "by": "agent:r1", "proof": ["shots/home.png"]},
                    ck["alias"]: {"outcome": "passed", "by": "owner", "approval_words": "ok"}}
@@ -384,7 +384,8 @@ class CountsAndVerifyTests(ChecksTestCase):
         self.commit("change ui again")
         err = self.fails("checks", "verify", "--repo", "app", "--diff", "base",
                          "--results", json.dumps(results), code=1, error="merge_check")
-        self.assertIn("MC-1", [v["rule"] for v in err["result"]["violations"]])
+        self.assertEqual(sorted(v["check"] for v in err["result"]["violations"] if v["rule"] == "MC-1"),
+                         sorted([ck["alias"], dflt["alias"]]))  # the agent proof is stale too
         # Agent proof must be the recorded one, not proof carried in --results.
         bare = {dflt["alias"]: {"outcome": "passed", "proof": ["x.png"]}}
         self.assertTrue(self.data_cli("get", dflt["id"])["data"]["agent_verdict"]["proof"])
@@ -517,7 +518,7 @@ class CountsAndVerifyTests(ChecksTestCase):
 
         # Record rubric pass + run testrun at HEAD -> now verify passes!
         self.ccli("record", "--check", ck_rubric["alias"], "--outcome", "passed",
-                  "--by", "rev-1", "--proof", "shot.png", "--evidence", str(ev_file))
+                  "--by", "rev-1", "--proof", "shot.png", "--repo", "app", "--evidence", str(ev_file))
         self.tcli("run", "--repo", "app", "--item", ck_test["alias"])
         v_pass = self.ccli("verify", "--repo", "app", "--diff", "base", "--evidence", str(ev_file))
         self.assertEqual(v_pass["verdict"], "pass")

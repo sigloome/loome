@@ -30,7 +30,7 @@ The project review guide is regenerated weekly under [references/review-guide.md
 | RS-1 | When `review_selection` is `off` in `delivery.py pipeline status`, derived check selection is skipped with no mention in output (PS-1) | R | Must-fix |
 | RS-2 | When `review_selection != off` and `provider != external`, `delivery.py checks select --repo <repo> --diff <base>` ran and its selected active checks and scoped decisions are in the review context pack | R | Must-fix |
 | RS-3 | When `review_selection` uses `provider: "external"`, the external tool's output is read rather than re-running selection (PS-5) | R | Must-fix |
-| RS-4 | When `review_selection != off`, `delivery.py checks record --from <findings.jsonl>` (plus `--check <ref> --outcome passed --proof <evidence>` for selected agent-verified checks with zero findings, never for `verify: manual` ones, and `--evidence <gate-evidence.json>` when applicable) ran after confirmation/re-check so check `hit`/`acted`/`ignored` counts and gate-evidence results are updated | R | Must-fix |
+| RS-4 | When `review_selection != off`, `delivery.py checks record --from <findings.jsonl>` (plus `--check <ref> --outcome passed --proof <evidence> --repo <repo>` for selected agent-verified checks with zero findings, never for `verify: manual` ones, and `--evidence <gate-evidence.json>` when applicable) ran after confirmation/re-check so check `hit`/`acted`/`ignored` counts and gate-evidence results are updated | R | Must-fix |
 
 ## Reviewer host
 

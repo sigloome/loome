@@ -1131,19 +1131,21 @@ def record(
         # Passing checks are not hits (§4.3): only last_selected is updated.
 
         upd: dict = {"counts": counts}
-        if outcome == "passed" and vmode == "manual":
+        if outcome == "passed" and vmode in ("manual", "agent"):
             if not commit and root is not None:
                 commit = testing.head_commit(root.resolve())[0]
             if not commit:
                 raise ChecksError(
-                    "a manual verdict is for one commit: pass --commit <sha>, or --repo/--root to use HEAD", "usage")
+                    "a manual or agent verdict is for one commit: pass --commit <sha>, or --repo/--root to use HEAD",
+                    "usage")
+        if outcome == "passed" and vmode == "manual":
             # Verify reads this stored verdict, never caller-supplied results.
             upd["manual_verdict"] = {
                 "outcome": "passed", "approval_words": approval_words.strip(), "at": ts, "commit": commit,
                 **({"by": by} if by else {}), **({"proof": proofs} if proofs else {}),
             }
         elif outcome == "passed" and vmode == "agent":
-            upd["agent_verdict"] = {"proof": proofs, "at": ts, **({"commit": commit} if commit else {})}
+            upd["agent_verdict"] = {"proof": proofs, "at": ts, "commit": commit}
         new_rec = db.update(rec["id"], upd, expect_rev=rec["rev"])["record"]
         if tr_rec is not None:
             db.link(tr_rec["id"], "verifies", rec["id"])
@@ -1348,6 +1350,12 @@ def _finding_dedup_key(f: dict) -> tuple:
         f.get("waived_by") or "",
         f.get("reason") or "",
     )
+
+
+def _agent_proof_at_head(ck_rec: dict, head_sha: str | None) -> bool:
+    """The stored agent proof exists and was recorded for HEAD (same rule as manual verdicts)."""
+    av = ck_rec["data"].get("agent_verdict") or {}
+    return bool(av.get("proof") and av.get("commit") and head_sha and av["commit"] == head_sha)
 
 
 def _res_matches_head(res: dict | None, head_sha: str | None) -> bool:
@@ -1562,8 +1570,7 @@ def verify(
                 needs_proof = ck_rec["data"].get("verify") == "agent"  # unset = pre-field check, exempt
                 has_verdict = (
                     bool(res_fresh and res and res.get("outcome") == "passed"
-                         and (not needs_proof
-                              or (ck_rec["data"].get("agent_verdict") or {}).get("proof")))
+                         and (not needs_proof or _agent_proof_at_head(ck_rec, head_sha)))
                     or waived_ok
                     or (bool(ck_findings) and not open_mf)
                 )
