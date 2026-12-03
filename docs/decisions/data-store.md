@@ -8,8 +8,9 @@ Labels: type=technical, scope=loome
 
 Revises "2026-12-01 (multi-device intake sync via git rebase, deterministic IDs and optimistic claim)" (its first point deferred a standalone data repo) and the project half of "2026-11-30 (records synced into the env repo and the project repo)":
 
-- **One central repo for all projects**, hosted on the company GitLab. It holds each project's config (`projects/<slug>/config/`, what is now a project repo's `.loome/config/`) and its shared records (`projects/<slug>/records.loome.jsonl`), so content that spans projects has one source, is maintained in one place, and can later be swapped for online storage.
-- **It is not tied to any business or workspace branch.** loome commits and pushes it on its own, like the env repo; records no longer join the commit being made in a project repo.
+- **One central place for all projects, for now the `main` branch of the loome-workspace repo** (company GitLab); a standalone repo is split out later only if needed. It holds each project's shared records (`.loome/projects/<slug>/records.loome.jsonl`, loome's own included) and, in a second step, each project's config, so content that spans projects has one source, is maintained in one place, and can later be swapped for online storage.
+- **Records live only on `main`, not on business or workspace branches.** loome commits them in a dedicated worktree on `main` and pushes `main` automatically, like the env repo; records no longer join the commit being made on a branch. A branch commit that changes a records file is refused with instructions to move its records into the store and restore the file from `main`.
+- **Every record version keeps when and on which branch and repo it was written**, so records made on a branch that is later dropped can be found and marked void or superseded. Sync commits say what changed (counts by kind, record numbers, device, branches).
 - **The private part stays in the user's env repo**: the private kinds (`intake`, `note`) and records that name no project, as today.
 - **loome's own decisions become records of project `loome` in the central repo**, shared with everyone who can read it. The topic files under `docs/decisions/` are imported section by section (date, labels, decision text and 用户原话 kept) and then deleted; `docs/decisions.md` then says where decisions live and how to query them. Decisions about loome recorded under other projects or under no project are relabelled `project=loome`.
 - Background research: the workspace's `project/research/linear-comparison/` ("跨仓库现状与“单独的集中仓库”方向", "集中仓迁移草案").
@@ -31,6 +32,24 @@ On whether loome's `docs/decisions` also move into the central repo:
 > 要
 
 On where the central repo is hosted (company GitLab or GitHub), whether project config moves too, what happens to `docs/decisions` after the import, and whether to start: the user picked "Company GitLab", "Move it too", "Delete, point there" and "Start it".
+
+Then, instead of a new repo:
+
+> 我觉得还是放在 loome-workspace 里面，以后有需要再拆
+
+> 我希望能统一维护到主干分支，方便多处一起协作，但是可能标记对应的状态或者分支，这样会有什么问题吗
+
+On the sync commit message, branches that already carry records, and records left by dropped branches:
+
+> 这个可以加更多信息
+
+> 有冲突要先处理才行，可以给一个处理的 instruction
+
+> 记录时间，方便后续处理
+
+On loome pushing records to the workspace's `main` automatically:
+
+> 自动推 main
 
 ## 2026-12-01 (multi-device intake sync via git rebase, deterministic IDs and optimistic claim)
 
