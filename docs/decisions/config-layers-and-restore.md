@@ -2,6 +2,16 @@
 
 Part of the [decision record](../decisions.md), which states how decisions are recorded and indexes every section. Newest first.
 
+## 2026-12-03 (config changes are committed, rebased and pushed automatically: `loome.py config commit`)
+
+Labels: type=technical, scope=loome
+
+Agents and scheduled jobs change a project's shared config (`.loome/config/project.json`, `review-guide.md`, ...) in a project clone that may be on a feature branch with unrelated uncommitted changes. `loome.py config commit --repo R --message M PATH... [--branch B] [--no-push]` takes the named files (only under `.loome/`, no symlinks), builds a commit on the latest `origin/<target>` (default branch unless `--branch`) with only those paths replaced, using git plumbing and a temporary index, so the checkout, branch and other files are never touched or committed. It pushes without force and, when rejected, re-fetches and rebuilds (the rebase), up to 3 tries. A path whose target version changed since this clone's version (blob at the merge-base of HEAD and the target) and differs from ours is a conflict (exit 3) and nothing is overwritten. If the current branch is the target and nothing overlaps, it is fast-forwarded. `"sync": {"push": false}` in the user install config acts like `--no-push`.
+
+### 用户原话
+
+> 这个最后也同步到共用的 loome 的 project 配置中，注意配置需要能自动 rebase 和 commit push
+
 ## 2026-12-01 (external installers stay minimal; old workspace deprecated)
 
 Labels: type=product, scope=loome

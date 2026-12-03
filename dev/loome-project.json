@@ -125,6 +125,8 @@
           {"from": "core/README\\.md", "to": "dev/tests/test_install.py"},
           {"from": "core/README\\.md", "to": "dev/tests/test_skills.py"},
 
+          {"from": "install/loome_install/config_commit\\.py", "to": "dev/tests/test_config_commit.py"},
+          {"from": "dev/tests/test_config_commit\\.py", "to": "dev/tests/test_config_commit.py"},
           {"from": "install/loome_install/sync\\.py", "to": "dev/tests/test_sync.py"},
           {"from": "install/loome_install/sync\\.py", "to": "dev/tests/test_intake_sync.py"},
           {"from": "install/loome_install/sync\\.py", "to": "dev/tests/test_init.py"},

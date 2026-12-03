@@ -40,6 +40,14 @@ python3 ~/.loome/install/loome.py secret set NAME [--from-env VAR | --stdin | --
 python3 ~/.loome/install/loome.py secret check [NAME …]
 ```
 
+Commit changed shared config files (only under `.loome/` of a project repo) onto the repo's target branch without checking it out, rebase and push (for agents and scheduled jobs; the checkout may be on a feature branch with other edits, which are never touched or committed):
+
+```bash
+python3 ~/.loome/install/loome.py config commit --repo PROJECT --message MSG PATH... [--branch B] [--no-push]
+```
+
+The target is `--branch`, else `origin/HEAD`, else `main`/`master`. It fetches, builds a commit on `origin/<target>` with only those files replaced (temporary index; no checkout, never forced), pushes it, and on a non-fast-forward rejection re-fetches and rebuilds, up to 3 tries. If the target's version of a path changed since the version this clone started from (its blob at the merge-base of HEAD and the target) and differs from ours, it stops with exit 3 and changes nothing. Files already equal on the target are a no-op ("unchanged"). When the current branch is the target and nothing local overlaps, it is fast-forwarded too. With `--no-push` or `"sync": {"push": false}` the commit stays at `refs/loome/config-pending/<target>`. Output is a JSON `{ok, data: {commit, target, pushed, tries, local_branch, ...}}`; exit 0 done or unchanged, 1 push failed, 2 invalid input (a path outside `.loome/`, a symlink), 3 conflict.
+
 Check with the installed copy (without a scope argument, it checks the install used by the current directory):
 
 ```bash

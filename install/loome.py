@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from loome_install import (  # noqa: E402
     status,
+    config_commit,
     doctor,
     ext_cli,
     extensions,
@@ -401,6 +402,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--debounce", type=float, default=None, help=argparse.SUPPRESS)
     p.add_argument("--yes", action="store_true", help="no questions: conflicts are merged (--strategy merge)")
     _merge_args(p)
+    p = sub.add_parser("config", help="commit changed shared config files (under .loome/ of a project "
+                                      "repo) onto its target branch without a checkout: rebase and push; "
+                                      "exit 0 done or unchanged, 1 push failed, 2 invalid, 3 conflict")
+    p.add_argument("action", choices=("commit",))
+    p.add_argument("paths", nargs="+", metavar="PATH", help="files under .loome/ of the repo")
+    p.add_argument("--repo", type=Path, required=True, help="the project repo")
+    p.add_argument("--message", "-m", required=True, help="commit message")
+    p.add_argument("--branch", help="target branch (default: the remote's default branch)")
+    p.add_argument("--no-push", action="store_true", help="build the commit, push nothing")
     p = sub.add_parser("secret", help="set a secret's value without showing it, or check which "
                                       "secrets the connectors need are there (names only)")
     p.add_argument("action", choices=("set", "check"))
@@ -488,6 +498,9 @@ def main(argv: list[str] | None = None) -> int:
             src = repo_root(args.src)
             dst = repo_root(args.dst) if args.dst else src
             return migrate.run(SOURCE_ROOT, src, dst, args.dry_run, args.json, out, _merge(args, out))
+        if args.command == "config":
+            return config_commit.run(args.repo, args.paths, args.message, args.branch,
+                                     args.no_push, out)
         if args.command == "stub-mcp":
             return stub_mcp.serve(args.name, args.fixture, args.log)
         if args.command == "secret":
