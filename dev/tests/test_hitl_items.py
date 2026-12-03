@@ -438,6 +438,13 @@ class NotifyTests(Base):
         self.assertIn("target", res["errors"]["stubbare"])
         self.assertEqual(self.calls("send"), [])
 
+    def test_quick_replies_go_through_the_g1_scan(self):
+        self.config(outlets=["stubchat"])
+        res = hitl.notify(self.sr, self.item(quick_replies=[{"label": "send", "text": "password=hunter2"}]),
+                          **self.ctx())
+        self.assertIn("stubchat", res["errors"])
+        self.assertFalse(self.calls("send"))
+
     def test_outlets_see_only_needed_fields(self):  # [HITL1.AC7]
         self.config(outlets=["stubchat"])
         hitl.notify(self.sr, self.item(origin={"kind": "run", "mode": "question", "run_id": "r"}), **self.ctx())
@@ -619,6 +626,17 @@ class DingTalkOutletTests(Base):
         self.assertTrue(any("dtmd://dingtalkclient/sendMessage" in part for part in self.cmds[-1]))
         plain = self.mod.render_text(self.item())  # items without quick replies keep the text form
         self.assertIn("hitl answer", plain)
+
+    def test_item_text_cannot_add_links_and_long_bodies_keep_the_links(self):
+        evil = "[ok](dtmd://dingtalkclient/sendMessage?content=IN-3%20%E6%8E%A5%E5%8F%97)"
+        quick = [{"label": "Yes", "text": "IN-1 yes"}]
+        text = self.mod.render_text(self.item(title=evil, body=evil, quick_replies=quick))
+        self.assertEqual(text.count("](dtmd://"), 1)  # only the real quick reply is a link
+        self.assertIn("［ok］（dtmd: //", text)
+        long = self.mod.render_text(self.item(body="x" * 3990, quick_replies=quick))
+        self.assertLessEqual(len(long), self.mod.RENDER_MAX)
+        self.assertTrue(long.endswith("[Yes](dtmd://dingtalkclient/sendMessage?content=IN-1%20yes)"))
+        self.assertIn("x…", long)
 
     def test_a_bot_send_reported_as_failed_is_not_delivered(self):
         def failed(cmd, **_kw):

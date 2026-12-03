@@ -60,8 +60,20 @@ def build_card(item: dict[str, Any]) -> dict[str, Any]:
 SEND_LINK = "dtmd://dingtalkclient/sendMessage?content="
 
 
+# Room left for the rendered message below the sender's 4000-character cut, so the links always fit.
+RENDER_MAX = 3800
+_INERT_BRACKETS = str.maketrans({"[": "［", "]": "］", "(": "（", ")": "）"})
+
+
+def _md_text(text: str) -> str:
+    """Item text made inert in Markdown: no link syntax and no tap-to-send scheme from item content."""
+    # Full-width brackets instead of backslash escapes, which DingTalk Markdown may show literally.
+    text = text.translate(_INERT_BRACKETS)
+    return re.sub(r"(?i)dtmd:", "dtmd: ", text)
+
+
 def _md_label(text: str) -> str:
-    return re.sub(r"([\[\]()])", r"\\\1", " ".join(text.split()))
+    return _md_text(" ".join(text.split()))
 
 
 def render_text(item: dict[str, Any]) -> str:
@@ -72,15 +84,15 @@ def render_text(item: dict[str, Any]) -> str:
     """
     quick = item.get("quick_replies") or []
     if quick:
-        lines = [f"**{_md_label(item.get('title') or '')}**"]
-        if item.get("body"):
-            lines.append(item["body"])
-        if item.get("deadline"):
-            lines.append(f"deadline: {item['deadline']}")
-        lines.append("—")
-        lines.append("  ".join(f"[{_md_label(q['label'])}]({SEND_LINK}{urllib.parse.quote(q['text'], safe='')})"
-                               for q in quick))
-        return "\n".join(lines)
+        links = "  ".join(f"[{_md_label(q['label'])}]({SEND_LINK}{urllib.parse.quote(q['text'], safe='')})"
+                          for q in quick)
+        head = f"**{_md_label(item.get('title') or '')}**"
+        tail = ([f"deadline: {item['deadline']}"] if item.get("deadline") else []) + ["—", links]
+        room = RENDER_MAX - len(head) - sum(len(t) + 1 for t in tail) - 1
+        body = _md_text(item.get("body") or "")
+        if len(body) > room:
+            body = body[:max(room - 1, 0)] + "…"
+        return "\n".join([head, *([body] if body else []), *tail])
     card = build_card(item)
     lines = [card["title"]]
     if card["body"]:

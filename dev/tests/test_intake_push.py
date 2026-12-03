@@ -328,6 +328,11 @@ class PushTests(PushBase):
         overview = hitl.get(self.state, out["overview"])
         self.assertEqual(overview["quick_replies"], [{"label": "✅ 全部按建议（1 条）", "text": f"全部按建议：{name}"}])
 
+    def test_the_all_suggested_reply_is_left_out_when_it_cannot_name_every_item(self):
+        rows = [{"alias": f"IN-{i:08x}", "prep": {"digest": {"decision": "accept"}}} for i in range(60)]
+        self.assertEqual(intake_mod.overview_quick_replies(rows), [])
+        self.assertEqual(len(intake_mod.overview_quick_replies(rows[:3])), 1)
+
     def test_questions_are_validated(self):
         item = self.add("q3", "bad questions")
         for bad in ("one", [""], [1], ["q"] * 6, ["x" * 201]):

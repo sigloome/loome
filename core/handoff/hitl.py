@@ -561,7 +561,8 @@ def _send_one(item: dict[str, Any], name: str, ctx: dict[str, Any], loome_root: 
     try:
         mod = load_outlet(loome_root, name)
         view = {k: item.get(k) for k in ITEM_FIELDS}
-        findings = _scan_text("\n".join([view["title"] or "", view["body"] or "", *view["choices"]]), ctx)
+        quick = [part for q in view.get("quick_replies") or [] for part in (q["label"], q["text"])]
+        findings = _scan_text("\n".join([view["title"] or "", view["body"] or "", *view["choices"], *quick]), ctx)
         if findings:
             return fail("G1 trust-zone violation: " + ", ".join(findings))
         target_fn = getattr(mod, "target", None)

@@ -76,6 +76,7 @@ PUSH_DECISION_LABELS = {"accept": "接受", "defer": "推迟", "decline": "拒�
 # Fixed labels of the quick replies in the owner message (structural, not parsed back by code).
 FOLLOW_UP_LABEL = "展开说说"
 ALL_SUGGESTED_LABEL = "全部按建议"
+QUICK_TEXT_MAX = 500  # core/handoff/hitl.py QUICK_TEXT_MAX
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -427,9 +428,11 @@ def hitl_item_fields(row: dict, summary: str | None, questions: list | None = No
 def overview_quick_replies(rows: list[dict]) -> list[dict]:
     """One quick reply that accepts every suggestion in the overview (items with a suggested decision)."""
     refs = [label(r) for r in rows if (r["prep"].get("digest") or {}).get("decision")]
-    if not refs:
+    text = f"{ALL_SUGGESTED_LABEL}：{'、'.join(refs)}"
+    # Left out when it cannot name every item (the HITL quick-reply text limit): a partial "all" would mislead.
+    if not refs or len(text) > QUICK_TEXT_MAX:
         return []
-    return [{"label": f"✅ {ALL_SUGGESTED_LABEL}（{len(refs)} 条）", "text": f"{ALL_SUGGESTED_LABEL}：{'、'.join(refs)}"}]
+    return [{"label": f"✅ {ALL_SUGGESTED_LABEL}（{len(refs)} 条）", "text": text}]
 
 
 def brief(item: dict) -> dict:
