@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS versions (
     hash TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL,
     parents TEXT NOT NULL, rev INTEGER NOT NULL, data TEXT NOT NULL,
-    device TEXT NOT NULL, at TEXT NOT NULL);
+    device TEXT NOT NULL, at TEXT NOT NULL, ctx TEXT);
 CREATE INDEX IF NOT EXISTS versions_id ON versions(id);
 CREATE TABLE IF NOT EXISTS records (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, alias TEXT NOT NULL,
@@ -47,9 +47,20 @@ class StoreError(Exception):
 
 
 def _version(row) -> dict:
-    return {"hash": row["hash"], "id": row["id"], "kind": row["kind"],
-            "parents": json.loads(row["parents"]), "rev": row["rev"],
-            "data": json.loads(row["data"]), "device": row["device"], "at": row["at"]}
+    v = {"hash": row["hash"], "id": row["id"], "kind": row["kind"],
+         "parents": json.loads(row["parents"]), "rev": row["rev"],
+         "data": json.loads(row["data"]), "device": row["device"], "at": row["at"]}
+    # The writer's branch and repo: only versions written after they were recorded have them.
+    if "ctx" in row.keys() and row["ctx"]:
+        v.update(json.loads(row["ctx"]))
+    return v
+
+
+def _upgrade(conn: sqlite3.Connection) -> None:
+    """Add the versions.ctx column to a store made before it existed."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(versions)")]
+    if cols and "ctx" not in cols:
+        conn.execute("ALTER TABLE versions ADD COLUMN ctx TEXT")
 
 
 def _event(row) -> dict:
@@ -104,10 +115,13 @@ class Backend:
         return [_version(r) for r in rows]
 
     def put_version(self, v: dict) -> bool:
+        ctx = {k: v[k] for k in ("branch", "repo") if isinstance(v.get(k), str)}
         cur = self.conn.execute(
-            "INSERT OR IGNORE INTO versions VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO versions (hash, id, kind, parents, rev, data, device, at, ctx) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             (v["hash"], v["id"], v["kind"], json.dumps(v["parents"]), v["rev"],
-             json.dumps(v["data"], ensure_ascii=False, sort_keys=True), v["device"], v["at"]))
+             json.dumps(v["data"], ensure_ascii=False, sort_keys=True), v["device"], v["at"],
+             json.dumps(ctx, sort_keys=True) if ctx else None))
         return cur.rowcount == 1
 
     def get_record(self, ident: str) -> dict | None:
@@ -214,6 +228,7 @@ def init(path: Path, device_id: str) -> Backend:
         conn.rollback()
         raise
     _check(conn, str(path))
+    _upgrade(conn)
     return Backend(conn)
 
 
@@ -237,6 +252,8 @@ def open_store(path: Path, readonly: bool = False) -> Backend:
     else:
         conn = _connect(str(path))
     _check(conn, str(path))
+    if not readonly:
+        _upgrade(conn)
     return Backend(conn, readonly=readonly)
 
 

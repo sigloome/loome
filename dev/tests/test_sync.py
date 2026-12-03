@@ -724,11 +724,11 @@ class OtherEnvironmentTests(SyncTestCase):
                 self.ok(self.loome("doctor", "--user", env=env))
 
 
-CENTRAL_RECORDS = "projects/{}/records.loome.jsonl"
+CENTRAL_RECORDS = ".loome/projects/{}/records.loome.jsonl"
 
 
 class CentralRepoTests(SyncTestCase):
-    """One central repo holds each project's shared records (projects/<slug>/records.loome.jsonl);
+    """One central repo holds each project's shared records (.loome/projects/<slug>/records.loome.jsonl);
     project repos no longer carry them."""
 
     def setUp(self):
@@ -802,13 +802,14 @@ class CentralRepoTests(SyncTestCase):
             self.assertNotIn(foreign, text)
             self.assertNotIn("private request", text)
         self.assertEqual(self.g(self.central, "status", "--porcelain").stdout, "")
-        self.assertEqual(self.g(self.central, "log", "-1", "--format=%s").stdout.strip(), "loome sync: records")
+        self.assertRegex(self.g(self.central, "log", "-1", "--format=%s").stdout.strip(),
+                         r"^loome sync: records \+4 new ~0 updated \(decision 3, iteration 1\)$")
         self.assertEqual(sorted(self.g(self.central, "show", "--name-only", "--format=", "HEAD").stdout.split()),
                          sorted([CENTRAL_RECORDS.format("team-x"), CENTRAL_RECORDS.format("other-y")]))
         self.assertEqual(self.g(self.central, "rev-list", "--count", "@{u}..HEAD").stdout.strip(), "0")
         attrs = Path(self.g(self.central, "rev-parse", "--path-format=absolute", "--git-path",
                             "info/attributes").stdout.strip()).read_text()
-        self.assertIn("projects/*/records.loome.jsonl merge=loome-data", attrs)
+        self.assertIn(".loome/projects/*/records.loome.jsonl merge=loome-data", attrs)
         self.assertIn("a request", (self.env_repo / USER_RECORDS).read_text())
         doc = self.ok(self.loome("doctor", "--user"))
         self.assertNotIn("not yet synced", doc.stdout)
@@ -877,7 +878,7 @@ class CentralRepoTests(SyncTestCase):
         self.add("decision", "not exported yet", "--project", "team-x")
         doc = self.ok(self.loome("doctor", "--user"))
         self.assertIn("records not yet synced into", doc.stdout)
-        self.assertIn("projects/team-x/records.loome.jsonl", doc.stdout)
+        self.assertIn(".loome/projects/team-x/records.loome.jsonl", doc.stdout)
         self.ok(self.loome("sync", "--no-push"))
         self.assertNotIn("not yet synced", self.ok(self.loome("doctor", "--user")).stdout)
         import shutil  # noqa: PLC0415
@@ -889,7 +890,8 @@ class CentralRepoTests(SyncTestCase):
         self.with_central()
         outside = self.tmp / "escape-target"
         outside.mkdir()
-        (self.central / "projects").symlink_to(outside)
+        (self.central / ".loome").mkdir()
+        (self.central / ".loome/projects").symlink_to(outside)
         self.add("decision", "no escape", "--project", "team-x")
         p = self.loome("sync", "--no-push")
         self.assertIn("a symlink or outside the repo; not read or written", p.stdout)
@@ -910,7 +912,7 @@ class CentralRepoTests(SyncTestCase):
         self.add("decision", "base", "--project", slug)
         self.ok(self.loome("sync"))
         rel = CENTRAL_RECORDS.format(slug)
-        self.assertIn(rel, self.g(self.central, "-c", "core.quotePath=false", "ls-files", "--", "projects")
+        self.assertIn(rel, self.g(self.central, "-c", "core.quotePath=false", "ls-files", "--", ".loome/projects")
                       .stdout.split())
         other = self.make_central(self.tmp / "central-2")
         rid = self.record_id(slug)
@@ -952,7 +954,7 @@ class CentralRepoTests(SyncTestCase):
         p = self.ok(self.loome("sync", "--no-push"))
         self.assertIn("not a usable directory name", p.stdout)
         self.assertIn("differ only in case", p.stdout)
-        names = sorted(d.name for d in (self.central / "projects").iterdir())
+        names = sorted(d.name for d in (self.central / ".loome/projects").iterdir())
         self.assertNotIn(".hidden", names)
         self.assertFalse({"Team", "team"} & set(names))
         self.assertIn("fine-one", names)
@@ -1023,6 +1025,98 @@ class CentralRepoTests(SyncTestCase):
             sync._store = orig
             __import__("os").environ.clear()
             __import__("os").environ.update(old_env)
+
+
+class CentralWorktreeTests(SyncTestCase):
+    """The central place is a linked worktree of the project repo's remote default branch."""
+
+    def setUp(self):
+        super().setUp()
+        self.slug = "team-x"
+
+    def central_worktree(self) -> Path:
+        self.first_machine()
+        p = self.ok(self.loome("sync", "--central-from", str(self.target), "--no-push"))
+        self.assertIn("tracking origin/main", p.stdout)
+        return self.home / ".loome/local/central" / self.slug
+
+    def add(self, kind: str, title: str, *extra):
+        script = self.home / ".loome/core/store/loome_data.py"
+        sh(self.target, sys.executable, "-B", str(script), "add", kind, "--title", title, *extra, env=self.env)
+
+    def test_central_from_makes_a_tracking_worktree_and_syncs_main(self):
+        wt = self.central_worktree()
+        env = json.loads((self.home / ".loome/local/environment.json").read_text())
+        self.assertEqual(env["central_dir"], str(wt))
+        self.assertEqual(self.g(wt, "rev-parse", "--abbrev-ref", "@{u}").stdout.strip(), "origin/main")
+        self.assertEqual(self.g(self.target, "branch", "--show-current").stdout.strip(), "main")  # user's own
+        again = self.ok(self.loome("sync", "--central-from", str(self.target), "--no-push"))
+        self.assertIn("exists", again.stdout)
+        main_before = self.g(self.target, "rev-parse", "HEAD").stdout
+        self.add("decision", "one", "--project", self.slug)
+        self.add("iteration", "two", "--project", self.slug)
+        self.ok(self.loome("sync"))
+        rel = ".loome/projects/team-x/records.loome.jsonl"
+        self.assertIn("one", self.g(self.project_remote, "show", f"main:{rel}").stdout)
+        self.assertEqual(self.g(self.target, "rev-parse", "HEAD").stdout, main_before)  # their checkout
+        subject, body = (self.g(wt, "log", "-1", "--format=%s%n--%n%b").stdout.split("--\n", 1) + [""])[:2]
+        self.assertRegex(subject.strip(), r"^loome sync: records \+2 new ~0 updated \(decision 1, iteration 1\)$")
+        self.assertLessEqual(len(subject.strip()), 72)
+        self.assertIn("decision new: one", body)
+        self.assertIn("device dev-", body)
+        self.assertIn("main @ 20", body)  # the writer's branch and time
+        # Updating one record: counted as updated.
+        rid = json.loads(sh(self.target, sys.executable, "-B", str(self.home / ".loome/core/store/loome_data.py"),
+                            "q", "--kind", "decision", "--project", self.slug, env=self.env).stdout)["data"][0]["id"]
+        sh(self.target, sys.executable, "-B", str(self.home / ".loome/core/store/loome_data.py"), "update", rid,
+           "--title", "one again", env=self.env)
+        self.ok(self.loome("sync"))
+        self.assertIn("+0 new ~1 updated", self.g(wt, "log", "-1", "--format=%s").stdout)
+        self.assertEqual(self.g(wt, "rev-list", "--count", "@{u}..HEAD").stdout.strip(), "0")
+
+    def test_the_guard_refuses_record_changes_in_a_checkout_and_settle_branch_fixes_it(self):
+        self.central_worktree()
+        self.g(self.target, "checkout", "-q", "-b", "feature")
+        rel = ".loome/projects/team-x/records.loome.jsonl"
+        self.export_branch_file(self.target / rel, "made on the branch")
+        (self.target / "notes.md").write_text("work\n")
+        self.g(self.target, "add", "notes.md", rel)
+        with self.assertRaises(AssertionError) as refused:  # sh() raises on a failing command
+            self.g(self.target, "commit", "-qm", "work")
+        out = str(refused.exception)
+        self.assertIn("commit refused", out)
+        self.assertIn("sync --settle-branch", out)
+        self.assertIn(f"git rm --cached -- {rel}", out)  # absent on origin/main
+        p = self.ok(self.loome("sync", "--settle-branch", "--repo", str(self.target)))
+        self.assertIn("restored from origin/main", p.stdout)  # the sync pushed it there first
+        titles = {r["title"] for r in json.loads(sh(self.target, sys.executable, "-B", str(
+            self.home / ".loome/core/store/loome_data.py"), "q", "--project", "team-x", "--brief",
+            env=self.env).stdout)["data"]}
+        self.assertIn("made on the branch", titles)
+        self.assertIn("made on the branch", self.g(self.project_remote, "show", f"main:{rel}").stdout)
+        self.g(self.target, "add", "notes.md")
+        ok = self.g(self.target, "commit", "-qm", "work")
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        # Only main's own version of the file rides along; another change to it would be refused again.
+        self.assertEqual(self.g(self.target, "show", ":" + rel).stdout,
+                         self.g(self.project_remote, "show", f"main:{rel}").stdout)
+
+    def export_branch_file(self, out: Path, title: str):
+        db = self.tmp / "branch.db"
+        script = self.home / ".loome/core/store/loome_data.py"
+        sh(self.tmp, sys.executable, "-B", str(script), "--db", str(db), "init", env=self.env)
+        sh(self.tmp, sys.executable, "-B", str(script), "--db", str(db), "add", "decision", "--title", title,
+           "--project", "team-x", env=self.env)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        sh(self.tmp, sys.executable, "-B", str(script), "--db", str(db), "export", "--project", "team-x",
+           "--stable", "--out", str(out), env=self.env)
+
+    def test_a_managed_worktree_passes_the_overlap_check_but_a_checkout_does_not(self):
+        wt = self.central_worktree()
+        self.ok(self.loome("restore", "--env", "local", "--central", str(wt)))
+        for bad in (self.target, self.env_repo):
+            p = self.loome("restore", "--env", "local", "--central", str(bad))
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
 
 
 if __name__ == "__main__":

@@ -398,6 +398,12 @@ def main(argv: list[str] | None = None) -> int:
                                     "push them; the git hooks run it on commit and push")
     p.add_argument("--repo", type=Path, help="only this project repo (default: every one restored here)")
     p.add_argument("--hook", choices=sync.HOOKS, help=argparse.SUPPRESS)
+    p.add_argument("--central-from", type=Path, metavar="PROJECT_REPO",
+                   help="make a worktree of PROJECT_REPO's remote default branch (under the user "
+                        "state) the central place for records, record it, then sync")
+    p.add_argument("--settle-branch", action="store_true",
+                   help="merge this checkout's record files into the store and the central branch, "
+                        "then restore them from it (no commit); --repo names the checkout")
     # init's own run: a conflict init has already reported stays open (kept as the repo's).
     p.add_argument("--keep-conflicts", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-push", action="store_true", help="commit locally; pull and push nothing")
@@ -525,6 +531,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise LoomeError("--pull-only cannot be combined with --debounce")
             if args.debounce is not None and (not math.isfinite(args.debounce) or args.debounce < 0):
                 raise LoomeError("--debounce must be a finite non-negative number")
+            if args.central_from is not None:
+                sync.setup_central(user_scope(), args.central_from, out)
+            if args.settle_branch:
+                if args.hook or args.records_only:
+                    raise LoomeError("--settle-branch cannot be combined with --hook or --records-only")
+                return sync.settle_branch(user_scope().root, user_scope(), args.repo, args.no_push,
+                                          _merge(args, out), out)
             if args.records_only:
                 if args.debounce is not None:
                     res = sync.debounced_records_sync(

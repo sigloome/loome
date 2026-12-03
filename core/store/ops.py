@@ -245,7 +245,7 @@ TEXT_FIELDS = ("title", "body", "summary", "question", "recommendation", "decisi
 
 def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=None,
           text=None, include_superseded=False, repo=None, decision_type=None,
-          decision_scope=None, type_=None, stage=None) -> list[dict]:
+          decision_scope=None, type_=None, stage=None, branch=None) -> list[dict]:
     # decision_type (alias type_): a decision label (model.DECISION_TYPES), or model.UNTYPED for records without one.
     # stage: a lifecycle stage (model.STAGES), or model.UNSTAGED for records without one.
     if decision_type is None and type_ is not None:
@@ -296,7 +296,16 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
             hay = "\n".join(str(data[k]) for k in TEXT_FIELDS if data.get(k) is not None).lower()
             if not any(w in hay for w in words):
                 continue
+        if branch:
+            # Versions written on that branch, with their times (versions made before the branch
+            # was recorded never match).
+            on = [{"rev": x["rev"], "at": x["at"], "device": x["device"], "repo": x.get("repo")}
+                  for x in db.versions(rec["id"]) if x.get("branch") == branch]
+            if not on:
+                continue
         item = view(db, rec)
+        if branch:
+            item["branch_versions"] = [{k: v for k, v in x.items() if v is not None} for x in on]
         _mark_replaced(db, item, replaced_by)
         out.append(item)
     return out
@@ -351,7 +360,8 @@ def brief(item: dict, clip: int) -> dict:
            "revised_by": [_brief_name(r) for r in item.get("revised_by", [])],
            "superseded_by": [_brief_name(r) for r in item.get("superseded_by", [])],
            "promoted_by": [_brief_name(r) for r in item.get("promoted_by", [])],
-           "conflicts": item.get("conflicts")}
+           "conflicts": item.get("conflicts"),
+           "branch_versions": item.get("branch_versions")}
     return {k: v for k, v in out.items() if v not in (None, "", [])}
 
 

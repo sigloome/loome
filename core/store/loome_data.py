@@ -187,7 +187,8 @@ def query_records(db, args, warnings: list[str]):
     out = ops.query(db, kind=args.kind, project=args.project, status=args.status, linked=args.linked,
                     rel=args.rel, path=args.path, text=args.text,
                     include_superseded=args.include_superseded, repo=args.repo,
-                    decision_type=args.type, decision_scope=args.scope, stage=args.stage)
+                    decision_type=args.type, decision_scope=args.scope, stage=args.stage,
+                    branch=args.branch)
     total = len(out)
     out = out[args.offset:]
     if args.limit:
@@ -260,6 +261,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--linked", help="only records linked to this one")
     q.add_argument("--rel", help="with --linked: only this relation")
     q.add_argument("--path", help="<repo>:<path>; records whose scopes match")
+    q.add_argument("--branch", help="records with a version written on this git branch "
+                                    "(adds branch_versions: rev, time, device, repo)")
     q.add_argument("--repo", help="records that list this repo in `repos` or have a scope in it")
     q.add_argument("--text", action="append",
                    help="title, body, summary, a check's statement or a decision's question, "

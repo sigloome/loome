@@ -6,7 +6,9 @@
 The config repos are the user's env repo (the person layer the last restore landed) and each
 project repo restore set up on this machine (a clone with a committed `.loome/config/`; business
 repos and repo installs are not config repos). A third repo, the central repo (`central_dir` in
-the environment record, set with `restore --central`), holds every project's shared records.
+the environment record, set with `restore --central`), holds every project's shared records: the remote default branch of a project repo, in a linked
+worktree made by `sync --central-from` (a standalone repo works the same). A branch guard (pre-commit)
+refuses record changes in other checkouts of that repo; `sync --settle-branch` fixes them.
 Design: docs/decisions.md "2026-11-30 (config sync: decided by the agent)" and "2026-12-03 (one
 central repo for every project's config and shared records)". In order:
 
@@ -19,14 +21,14 @@ central repo for every project's config and shared records)". In order:
  3. Records: each repo's export is merged into the local store, then the store's part is
     exported back, sorted and stable (`loome data export --stable`). The user part is
     `records.loome.jsonl` at the env repo root. Each project's part goes to
-    `projects/<slug>/records.loome.jsonl` in the central repo when there is one (a slug is every
+    `.loome/projects/<slug>/records.loome.jsonl` in the central repo when there is one (a slug is every
     project the store's project part names, plus every such directory already there), else to
     `.loome/records.loome.jsonl` in the project repo. The git merge driver is registered for
     these files, so a pull merges records, not lines. A bot run writes no user part. With a
     central repo, a project repo's own `.loome/records.loome.jsonl` is only read (merged into the
     store, with a NOTE that the central repo supersedes it), never written or staged.
  4. Commit: the env repo gets a `loome sync` commit of loome's files only, and the central repo a
-    `loome sync: records` commit of its `projects/*/records.loome.jsonl` only. Without a central
+    `loome sync: records +N new ~M updated (...)` commit of its `.loome/projects/*/records.loome.jsonl` only. Without a central
     repo a project repo's records file joins the commit being made (pre-commit hook), or gets
     its own commit; with one, project repos get no loome commit at all.
  5. Push (not in the pre-commit hook, not with --no-push or `"sync": {"push": false}`): each
@@ -61,7 +63,10 @@ from .common import CONFIG_NAME, LEDGER_NAME, LOCAL_NAME, LOOME_DIRNAME, USER_NA
 USER_RECORDS = "records.loome.jsonl"  # at the env repo root
 PROJECT_RECORDS = f"{LOOME_DIRNAME}/records.loome.jsonl"  # in a project repo
 CENTRAL_RECORDS_NAME = "records.loome.jsonl"
-CENTRAL_PATTERN = f"projects/*/{CENTRAL_RECORDS_NAME}"  # in the central repo, one file per project slug
+CENTRAL_DIRNAME = f"{LOOME_DIRNAME}/projects"
+CENTRAL_PATTERN = f"{CENTRAL_DIRNAME}/*/{CENTRAL_RECORDS_NAME}"  # one file per project slug
+CENTRAL_BRANCH = "loome-central"  # the local branch of a central worktree this module creates
+EXIT_GUARD = 4  # a pre-commit hook refuses the commit
 PERSON_FILES = ("connectors.json", "environments", USER_RECORDS)  # what sync commits in the env repo
 HOOK_MARK = "# loome sync hook"
 ACTIVE = "LOOME_SYNC_ACTIVE"  # set while loome itself commits: the hooks then do nothing
@@ -209,13 +214,13 @@ def central_repo(user: Scope) -> Path | None:
 
 
 def central_rel(slug: str) -> str:
-    return f"projects/{slug}/{CENTRAL_RECORDS_NAME}"
+    return f"{CENTRAL_DIRNAME}/{slug}/{CENTRAL_RECORDS_NAME}"
 
 
 def _is_central_records(rel: str) -> bool:
     parts = rel.split("/")
-    return (len(parts) == 3 and parts[0] == "projects" and _safe_slug(parts[1])
-            and parts[2] == CENTRAL_RECORDS_NAME)
+    return (len(parts) == 4 and parts[0] == LOOME_DIRNAME and parts[1] == "projects" and _safe_slug(parts[2])
+            and parts[3] == CENTRAL_RECORDS_NAME)
 
 
 def _is_records_file(rel: str, central: bool = False) -> bool:
@@ -230,13 +235,21 @@ def _safe_slug(slug: str) -> bool:
 
 def central_files(repo: Path) -> list[str]:
     """The central repo's records files that exist or are tracked (what its commits may hold)."""
-    found = {rel for rel in git(repo, "ls-files", "--", "projects").stdout.splitlines()
+    found = {rel for rel in git(repo, "ls-files", "--", CENTRAL_DIRNAME).stdout.splitlines()
              if _is_central_records(rel)}
-    base = repo / "projects"
-    if base.is_dir() and not base.is_symlink():
-        found |= {f"projects/{d.name}/{CENTRAL_RECORDS_NAME}" for d in base.iterdir()
-                  if d.is_dir() and not d.is_symlink() and (d / CENTRAL_RECORDS_NAME).is_file()}
+    base = repo / CENTRAL_DIRNAME
+    if base.is_dir() and not any(p.is_symlink() for p in (base, base.parent)):
+        found |= {central_rel(d.name) for d in base.iterdir()
+                  if d.is_dir() and not d.is_symlink() and _safe_slug(d.name)
+                  and (d / CENTRAL_RECORDS_NAME).is_file()}
     return sorted(found)
+
+
+def _linked(repo: Path, rel: str) -> bool:
+    """A path component of repo/rel is a symlink (or the repo's own directory is): not to be used."""
+    parts = rel.split("/")
+    chain = [repo.joinpath(*parts[:i]) for i in range(1, len(parts) + 1)]
+    return any(p.is_symlink() for p in chain + ([repo] if len(parts) == 1 else []))
 
 
 def check_central(user: Scope, central: Path, extra=()) -> Path:
@@ -245,7 +258,8 @@ def check_central(user: Scope, central: Path, extra=()) -> Path:
     central = central.expanduser().resolve()
     if not central.is_dir():
         raise LoomeError(f"--central {central}: not a directory")
-    if (central / LOOME_DIRNAME / CONFIG_NAME).is_dir():
+    managed = (user.local / "central").resolve() in central.parents  # made by `sync --central-from`
+    if not managed and (central / LOOME_DIRNAME / CONFIG_NAME).is_dir():
         raise LoomeError(f"--central {central}: has a committed .loome/config/, so it is a project repo; "
                          "the central repo is a separate checkout")
     try:
@@ -261,6 +275,53 @@ def check_central(user: Scope, central: Path, extra=()) -> Path:
             raise LoomeError(f"--central {central} equals or overlaps {o} (the env repo, a restored clone "
                              "or the project repo); the central repo is a separate checkout")
     return central
+
+
+def record_central(user: Scope, central: Path) -> None:
+    """Record `central_dir` in the environment record (what restore --central does)."""
+    path = user.root / LOCAL_NAME / extensions.ENVIRONMENT_FILE
+    data = extensions.environment(user.root)
+    data["central_dir"] = str(central)
+    write_atomic(path, dump_json(data))
+
+
+def setup_central(user: Scope, repo: Path, out) -> Path:
+    """`--central-from REPO`: a linked worktree of REPO under the user state, on a local branch that
+    tracks the remote default branch (never REPO's own checkout of it), recorded as `central_dir`."""
+    repo = Path(repo).expanduser().resolve()
+    top = git(repo, "rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        raise LoomeError(f"--central-from {repo}: not a git repo")
+    repo = Path(top.stdout.strip())
+    slug = project_slug(repo)
+    if not _safe_slug(slug):
+        raise LoomeError(f"--central-from {repo}: project slug {slug!r} is not a usable directory name")
+    dest = user.local / "central" / slug
+    if (dest / ".git").exists():
+        print(f"central worktree {dest}: exists", file=out)
+    else:
+        remote = git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD").stdout.strip()
+        if not remote:
+            for guess in ("origin/main", "origin/master"):
+                if git(repo, "rev-parse", "-q", "--verify", f"refs/remotes/{guess}").returncode == 0:
+                    remote = guess
+                    break
+        if not remote:
+            raise LoomeError(f"--central-from {repo}: no remote default branch found "
+                             "(`git remote set-head origin -a` names it)")
+        git(repo, "fetch", "-q", remote.split("/", 1)[0])
+        if dest.exists() and any(dest.iterdir()):
+            raise LoomeError(f"{dest} exists and is not a worktree; move it away")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        branch = CENTRAL_BRANCH
+        if git(repo, "rev-parse", "-q", "--verify", f"refs/heads/{branch}").returncode == 0:
+            branch = f"{CENTRAL_BRANCH}-{slug}"
+        p = git(repo, "worktree", "add", "--track", "-b", branch, str(dest), remote)
+        if p.returncode != 0:
+            raise LoomeError(f"cannot create the central worktree {dest}: {p.stderr.strip()[-300:]}")
+        print(f"central worktree {dest}: branch {branch} tracking {remote}", file=out)
+    record_central(user, dest)
+    return dest
 
 
 def upstream(repo: Path) -> str | None:
@@ -294,8 +355,7 @@ def _records_core(user: Scope, repo: Path, part: str, slug: str | None = None,
     path = repo / rel
     notes: list[str] = []
     # A committed link could send the export outside the repo: the file must be the repo's own.
-    links = (path, path.parent) + ((path.parent.parent,) if rel.count("/") > 1 else ())
-    if any(p.is_symlink() for p in links) or not _inside(path.parent, repo):
+    if _linked(repo, rel) or not _inside(path.parent, repo):
         return False, notes, [f"{path}: a symlink or outside the repo; not read or written"]
     if not store_exists(user):
         if not path.is_file():
@@ -360,7 +420,7 @@ def central_slugs(user: Scope, central: Path) -> tuple[list[str], list[str]]:
                           f"({(res.get('error') or {}).get('message') or f'exit {code}'}); "
                           "only the slugs already in the central repo are synced")
     for rel in central_files(central):
-        slugs.add(rel.split("/")[1])
+        slugs.add(rel.split("/")[2])
     errors += [f"{central}: project slug {s!r} is not a usable directory name; its records are not "
                "synced there" for s in sorted(slugs) if not _safe_slug(s)]
     safe = sorted(s for s in slugs if _safe_slug(s))
@@ -402,11 +462,25 @@ def _central_conflicts(central: Path) -> int:
 
 
 def _legacy_project_records(user: Scope, repo: Path, central: Path) -> tuple[list[str], list[str]]:
-    """With a central repo, a project repo's own `.loome/records.loome.jsonl` is only read (merged
-    into the store, never written or staged). (notes, errors); nothing when there is no file."""
-    if not (repo / PROJECT_RECORDS).is_file():
-        return [], []
-    _ch, notes, errors = _records_core(user, repo, "project", export=False)
+    """With a central repo, a project repo's own record files (`.loome/records.loome.jsonl`, and
+    `.loome/projects/*/` of a branch) are only read: merged into the store, never written or
+    staged. (notes, errors); nothing when there are none."""
+    notes: list[str] = []
+    errors: list[str] = []
+    if (repo / PROJECT_RECORDS).is_file():
+        _ch, n, e = _records_core(user, repo, "project", export=False)
+        notes += n
+        errors += e
+    # A checkout (a branch) may also carry central-layout files: read them the same way.
+    for rel in central_files(repo):
+        if (repo / rel).is_file():
+            _ch, n, e = _records_core(user, repo, "project", slug=rel.split("/")[2], export=False,
+                                      rel=rel, pattern=CENTRAL_PATTERN)
+            notes += n
+            errors += e
+    # One merge-driver block covers both layouts (each registration replaces the last).
+    _store(user, "setup-merge", "--repo", str(repo), "--pattern", PROJECT_RECORDS,
+           "--pattern", CENTRAL_PATTERN)
     return notes, errors
 
 
@@ -520,8 +594,7 @@ def unsynced(user: Scope) -> list[str]:
     for repo, part, rel, slug in targets:
         path = repo / rel
         have = path.read_text(encoding="utf-8", errors="replace") if (
-            not path.is_symlink() and not path.parent.is_symlink() and not path.parent.parent.is_symlink()
-            and _inside(path.parent, repo) and path.is_file()) else None
+            not _linked(repo, rel) and _inside(path.parent, repo) and path.is_file()) else None
         have_count = _record_count(have)
         if not has_store:
             if have_count > 0:
@@ -673,8 +746,59 @@ def drift(source: Path, user: Scope) -> list[str]:
     return out
 
 
-def commit(repo: Path, paths: list[str], message: str, own: bool = False) -> tuple[bool, str]:
-    """Commit exactly these paths (when they changed). (committed, error)."""
+def _version_lines(text: str) -> dict[str, dict]:
+    out = {}
+    for line in text.splitlines():
+        if line.startswith('{"') and '"type": "version"' in line:
+            try:
+                v = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(v, dict) and isinstance(v.get("hash"), str):
+                out[v["hash"]] = v
+    return out
+
+
+def _records_message(repo: Path, paths: list[str], own: bool = False) -> tuple[str, str | None]:
+    """The central repo's commit message from the staged change: which records are new or updated
+    (by their versions), with kind, title, the newest version's branch and time, and its device."""
+    new: dict[str, dict] = {}
+    old_ids: set[str] = set()
+    for rel in paths:
+        before = git(repo, "show", f"HEAD:{rel}", own=own)
+        after = git(repo, "show", f":{rel}", own=own)
+        was = _version_lines(before.stdout if before.returncode == 0 else "")
+        old_ids |= {v["id"] for v in was.values()}
+        for h, v in _version_lines(after.stdout if after.returncode == 0 else "").items():
+            if h not in was:
+                cur = new.get(v["id"])
+                if cur is None or (v.get("rev", 0), v.get("at", "")) > (cur.get("rev", 0), cur.get("at", "")):
+                    new[v["id"]] = v
+    if not new:
+        return "loome sync: records", None
+    kinds: dict[str, int] = {}
+    for v in new.values():
+        kinds[v.get("kind", "?")] = kinds.get(v.get("kind", "?"), 0) + 1
+    n_new = sum(1 for i in new if i not in old_ids)
+    subject = f"loome sync: records +{n_new} new ~{len(new) - n_new} updated"
+    detail = f"{subject} ({', '.join(f'{k} {n}' for k, n in sorted(kinds.items()))})"
+    lines = []
+    for ident, v in sorted(new.items(), key=lambda kv: (kv[1].get("kind", ""), kv[0])):
+        data = v.get("data") or {}
+        legacy = data.get("legacy")
+        name = legacy[0] if isinstance(legacy, list) and legacy else ident
+        title = " ".join(str(data.get("title") or "").split())
+        title = title if len(title) <= 60 else title[:59] + "…"
+        where = f"{v['branch']} @ {v.get('at', '?')}" if v.get("branch") else f"@ {v.get('at', '?')}"
+        lines.append(f"- {name} {v.get('kind', '?')} {'new' if ident not in old_ids else 'updated'}: "
+                     f"{title} ({where}, device {v.get('device', '?')})")
+    return (detail if len(detail) <= 72 else subject), "\n".join(lines)
+
+
+def commit(repo: Path, paths: list[str], message: str, own: bool = False,
+           describe=None) -> tuple[bool, str]:
+    """Commit exactly these paths (when they changed). (committed, error). `describe(repo, paths)`
+    may replace the message by (subject, body) from the staged change."""
     paths = [p for p in paths if (repo / p).exists() or git(repo, "ls-files", "--", p, own=own).stdout.strip()]
     if not paths:
         return False, ""
@@ -683,7 +807,11 @@ def commit(repo: Path, paths: list[str], message: str, own: bool = False) -> tup
         return False, a.stderr.strip()[-200:]
     if not git(repo, "diff", "--cached", "--name-only", "--", *paths, own=own).stdout.strip():
         return False, ""
-    c = git(repo, "commit", "-q", "-m", message, "--only", "--", *paths, own=own)
+    msgs = ["-m", message]
+    if describe is not None:
+        subject, body = describe(repo, paths, own)
+        msgs = ["-m", subject] + (["-m", body] if body else [])
+    c = git(repo, "commit", "-q", *msgs, "--only", "--", *paths, own=own)
     return (c.returncode == 0), ("" if c.returncode == 0 else c.stderr.strip()[-200:])
 
 
@@ -730,7 +858,8 @@ def pull(repo: Path, *, records_only: bool = False, pull_only: bool = False,
         # never create a commit and treat all dirty tracked files as protected WIP.
         own = sorted(p for p in dirty if _is_records_file(p, central))
         if not pull_only and own:
-            _ok, err = commit(repo, own, "loome sync: records")
+            _ok, err = commit(repo, own, "loome sync: records",
+                              describe=_records_message if central else None)
             if err:
                 return f"cannot commit local {', '.join(own)} before pull: {err}"
             dirty = _dirty_tracked(repo)
@@ -829,7 +958,8 @@ def hook_text(event: str) -> str:
             "# or set \"sync\": {\"auto\": false} in ~/.loome/config/loome.json)\n"
             f"[ -n \"${ACTIVE}\" ] && exit 0\n"
             "f=\"$HOME/.loome/install/loome.py\"; [ -f \"$f\" ] || exit 0\n"
-            f"python3 \"$f\" sync --hook {event} --repo \"$(git rev-parse --show-toplevel)\" || true\n"
+            f"python3 \"$f\" sync --hook {event} --repo \"$(git rev-parse --show-toplevel)\"\n"
+            f"[ $? -eq {EXIT_GUARD} ] && exit 1  # the branch guard (records live on the central branch only)\n"
             "exit 0\n")
 
 
@@ -903,6 +1033,93 @@ def legacy_records(user: Scope) -> list[str]:
         return []
     return [_superseded(repo / PROJECT_RECORDS, central)
             for repo in project_repos(user) if (repo / PROJECT_RECORDS).is_file()]
+
+
+def _common_dir(repo: Path) -> Path | None:
+    p = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(p.stdout.strip()).resolve() if p.returncode == 0 and p.stdout.strip() else None
+
+
+def _record_paths(paths) -> list[str]:
+    return sorted(p for p in paths if p == PROJECT_RECORDS or p.startswith(CENTRAL_DIRNAME + "/"))
+
+
+def branch_guard(user: Scope, repo: Path) -> list[str] | None:
+    """Pre-commit: in any other checkout or worktree of a repo that has a central worktree, a commit
+    must not change record files (they live on the central branch only), except to the central
+    branch's own version. The refusal text, or None."""
+    central = central_repo(user)
+    if central is None or repo.resolve() == central.resolve():
+        return None
+    common = _common_dir(central)
+    if common is None or common != _common_dir(repo):
+        return None
+    up = upstream(central) or "origin/main"
+
+    def blob(ref: str) -> str | None:
+        p = git(repo, "rev-parse", "-q", "--verify", ref, own=True)
+        return p.stdout.strip() if p.returncode == 0 else None
+
+    # A path whose staged content is exactly the central branch's version is what step 2 produces:
+    # that commit is allowed.
+    changed = [p for p in _record_paths(git(repo, "diff", "--cached", "--name-only", own=True).stdout.splitlines())
+               if blob(f":{p}") != blob(f"{up}:{p}")]
+    if not changed:
+        return None
+    present = [p for p in changed if git(repo, "cat-file", "-e", f"{up}:{p}").returncode == 0]
+    absent = [p for p in changed if p not in present]
+    quoted = " ".join(shlex.quote(p) for p in present)
+    lines = [f"loome: commit refused. It changes record files, which live only on {up} "
+             f"(central worktree {central}):"]
+    lines += [f"  {p}" for p in changed]
+    lines += ["Fix it in three steps:",
+              f"  1. python3 ~/.loome/install/loome.py sync --settle-branch --repo {shlex.quote(str(repo.resolve()))}",
+              "     (merges this checkout's records into the store and the central branch, and does step 2)",
+              "     by hand: `python3 ~/.loome/install/loome.py sync` after merging each file above with "
+              "`python3 ~/.loome/core/store/loome_data.py merge <file>`"]
+    if present:
+        lines.append(f"  2. git checkout {up} -- {quoted}")
+    if absent:
+        lines.append(f"  2. git rm --cached -- {' '.join(shlex.quote(p) for p in absent)}   "
+                     f"(absent on {up}; delete the file too)")
+    lines.append("  3. commit again")
+    return lines
+
+
+def settle_branch(source: Path, user: Scope, repo: Path | None, no_push: bool, merge, out) -> int:
+    """Steps 1 and 2 of the branch guard for this checkout (no commit): its record files are merged
+    into the store, everything is synced to the central branch, then the files are restored from it."""
+    central = central_repo(user)
+    if central is None:
+        raise LoomeError("--settle-branch: no central repo is set (see `sync --central-from`)")
+    top = git(repo or Path.cwd(), "rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        raise LoomeError(f"--settle-branch: {repo or Path.cwd()} is not in a git checkout")
+    top = Path(top.stdout.strip())
+    if top.resolve() == central.resolve():
+        raise LoomeError("--settle-branch: this is the central worktree itself")
+    files = [r for r in [PROJECT_RECORDS, *central_files(top)] if (top / r).is_file()]
+    for rel in files:
+        slug = rel.split("/")[2] if rel != PROJECT_RECORDS else None
+        _ch, notes, errors = _records_core(user, top, "project", slug=slug, export=False, rel=rel,
+                                           pattern=CENTRAL_PATTERN if slug else None)
+        for n in notes:
+            print(f"  records {n}", file=out)
+        if errors:
+            for e in errors:
+                print(f"PROBLEM {e}", file=out)
+            return EXIT_PROBLEM
+    code = run(source, user, None, None, no_push, merge, out)
+    up = upstream(central) or "origin/main"
+    for rel in files:
+        if git(top, "cat-file", "-e", f"{up}:{rel}").returncode == 0:
+            r = git(top, "checkout", up, "--", rel)
+            print(f"  {rel}: restored from {up}" if r.returncode == 0 else f"PROBLEM {rel}: {r.stderr.strip()[-160:]}",
+                  file=out)
+        elif git(top, "ls-files", "--", rel).stdout.strip():
+            git(top, "rm", "-q", "--cached", "--", rel)
+            print(f"  {rel}: not on {up}; unstaged (delete the file if it is not needed)", file=out)
+    return code
 
 
 def hook_problems(user: Scope) -> list[str]:
@@ -1036,7 +1253,7 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
         if pull_only:
             return
 
-        ok_c, err = commit(repo, files(), "loome sync: records")
+        ok_c, err = commit(repo, files(), "loome sync: records", describe=_records_message if kw else None)
         if err:
             problems.append(f"{repo}: commit failed: {err}")
             write_records_sync_state(user, last_error=err)
@@ -1070,7 +1287,8 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
                         notes.extend(c_notes)
                         problems.extend(c_errors)
                         res["conflicts"] += conflicts()
-                        _ok, c_err = commit(repo, files(), "loome sync: records")
+                        _ok, c_err = commit(repo, files(), "loome sync: records",
+                                            describe=_records_message if kw else None)
                         if c_err:
                             problems.append(f"{repo}: commit failed: {c_err}")
                         needs.append(f"{repo}: record(s) changed on both sides; settle them with "
@@ -1162,6 +1380,11 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
     cfg = settings(user.root)
     if hook and (not cfg["auto"] or os.environ.get(ACTIVE)):
         return EXIT_OK
+    if hook == "pre-commit" and repo is not None:
+        refusal = branch_guard(user, repo)
+        if refusal:
+            print("\n".join(refusal), file=out)
+            return EXIT_GUARD
     env = extensions.environment(user.root)
     env_name = env.get("env")
     person = env_repo(user)
@@ -1282,7 +1505,8 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
         elif ok:
             say(f"committed in {person}")
     if central_sync is not None and central_sync not in blocked:
-        ok, err = commit(central_sync, central_files(central_sync), "loome sync: records")
+        ok, err = commit(central_sync, central_files(central_sync), "loome sync: records",
+                         describe=_records_message)
         if err:
             problems.append(f"{central_sync}: commit failed: {err}")
         elif ok:
@@ -1333,7 +1557,8 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
                     else:
                         records(user, r, part)
                     # Commit the re-exported conflict state so the next pull() does not see a dirty file.
-                    _ok, err = commit(r, central_files(r) if is_central else [rel], "loome sync: records")
+                    _ok, err = commit(r, central_files(r) if is_central else [rel], "loome sync: records",
+                                      describe=_records_message if is_central else None)
                     if err:
                         problems.append(f"{r}: commit failed: {err}")
                     needs.append(f"{r}: record(s) changed on both sides; settle them with "

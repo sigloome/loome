@@ -437,6 +437,46 @@ class TestMerge(DataStoreCase):
         self.add(self.a, "intake", "private", "--project", "secret")
         self.assertEqual(self.cli("projects", db=self.a)["data"], ["alpha", "beta", "gamma"])
 
+    def test_versions_keep_branch_and_repo_outside_the_hash(self):
+        import sqlite3  # noqa: PLC0415
+        repo = self.tmp / "work-repo"
+        repo.mkdir()
+        for args in (("init", "-q", "-b", "side"), ("config", "user.email", "t@e.x"), ("config", "user.name", "t"),
+                     ("commit", "-q", "--allow-empty", "-m", "x")):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=self.env)
+
+        def run_in(cwd, *args, db):
+            env = dict(self.env, LOOME_DATA_DB=str(db))
+            p = subprocess.run([sys.executable, str(CLI), *map(str, args)], capture_output=True, text=True,
+                               env=env, cwd=cwd)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            return json.loads(p.stdout)["data"]
+
+        # An older store without the column is upgraded in place, and writes outside git add nothing.
+        run_in(self.tmp, "init", db=self.a)
+        con = sqlite3.connect(self.a)
+        con.execute("ALTER TABLE versions DROP COLUMN ctx")
+        con.commit()
+        con.close()
+        plain = run_in(self.tmp, "add", "decision", "--title", "plain", "--project", "p", db=self.a)["record"]
+        self.assertNotIn("branch", run_in(self.tmp, "history", plain["alias"], db=self.a)[0])
+        rec = run_in(repo, "add", "decision", "--title", "on side", "--project", "p", db=self.a)["record"]
+        first = run_in(repo, "history", rec["alias"], db=self.a)[0]
+        self.assertEqual((first["branch"], first["repo"]), ("side", "work-repo"))
+        # The hash is the one the fields alone give (so branch-less copies merge as the same version).
+        self.assertEqual(first["hash"], model.version_hash(first["id"], first["kind"], first["parents"],
+                                                           first["data"], first["rev"]))
+        found = run_in(self.tmp, "q", "--branch", "side", db=self.a)
+        self.assertEqual([r["id"] for r in found], [first["id"]])
+        self.assertEqual(found[0]["branch_versions"][0]["at"], first["at"])
+        self.assertEqual(run_in(self.tmp, "q", "--branch", "nowhere", db=self.a), [])
+        # Export and merge carry the context.
+        out = self.tmp / "ctx.jsonl"
+        run_in(self.tmp, "export", "--out", out, db=self.a)
+        run_in(self.tmp, "init", db=self.b)
+        run_in(self.tmp, "merge", out, db=self.b)
+        self.assertEqual(run_in(self.tmp, "history", rec["alias"], db=self.b)[0]["branch"], "side")
+
     def test_tampered_export_is_rejected(self):
         self.add(self.a, "decision", "d")
         out = self.tmp / "x.jsonl"

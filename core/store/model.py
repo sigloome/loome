@@ -179,12 +179,40 @@ def version_hash(ident: str, kind: str, parents: list[str], data: dict, rev: int
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
+_CONTEXT: dict[str, dict] = {}
+_REPO_LOCAL_GIT_VARS = ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_PREFIX")
+
+
+def git_context() -> dict:
+    """Where the writer is: `branch` (a detached HEAD gives `detached`) and `repo` (the name of the
+    work tree's top directory) of the current directory, or {} outside a git repo. Like the device
+    and the time, it is kept beside a version and stays out of its hash."""
+    import subprocess  # noqa: PLC0415
+    cwd = os.getcwd()
+    if cwd not in _CONTEXT:
+        env = {k: v for k, v in os.environ.items() if k not in _REPO_LOCAL_GIT_VARS}
+        ctx: dict = {}
+        try:
+            top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True,
+                                 text=True, env=env, stdin=subprocess.DEVNULL, timeout=5)
+            if top.returncode == 0 and top.stdout.strip():
+                branch = subprocess.run(["git", "-C", cwd, "symbolic-ref", "-q", "--short", "HEAD"],
+                                        capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
+                                        timeout=5).stdout.strip()
+                ctx = {"branch": branch or "detached", "repo": os.path.basename(top.stdout.strip())}
+        except (OSError, subprocess.SubprocessError):
+            ctx = {}
+        _CONTEXT[cwd] = ctx
+    return _CONTEXT[cwd]
+
+
 def make_version(ident: str, kind: str, parents: list[str], parent_revs: list[int],
                  data: dict, device: str) -> dict:
     canonical(data)  # rejects NaN and non-JSON values early
     rev = 1 + max(parent_revs, default=0)
     return {"hash": version_hash(ident, kind, parents, data, rev), "id": ident, "kind": kind,
-            "parents": sorted(parents), "rev": rev, "data": data, "device": device, "at": now()}
+            "parents": sorted(parents), "rev": rev, "data": data, "device": device, "at": now(),
+            **git_context()}
 
 
 def branch_stage(branch: str) -> str:
