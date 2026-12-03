@@ -222,7 +222,7 @@ def _central_config(top: Path, install_root: Path | None) -> bool:
     try:
         sys.path.insert(0, str(inst))
         from loome_install import projectcfg  # noqa: PLC0415
-        for root in (install_root, Path(os.path.expanduser("~")) / ".loome"):
+        for root in dict.fromkeys((install_root, Path(os.path.expanduser("~")) / ".loome")):
             if root is not None and getattr(projectcfg.project_config(top, root, mapped=False),
                                             "central", False):
                 return True

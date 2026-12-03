@@ -287,7 +287,19 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
     for var in STRIP_ENV:  # the caller's git environment must not redirect any of our git calls
         os.environ.pop(var, None)
     root = repo_root(repo)
-    rels, sources, legacy = _rel_paths(root, paths, _central_config(root))
+    central = _central_config(root)
+    rels, sources, legacy = _rel_paths(root, paths, central)
+    fixed = central_wt = None
+    if central is not None:
+        # The central config lives on the central worktree's upstream branch only.
+        central_wt = central.config_dir.parents[3]
+        up = sync.upstream(central_wt)
+        if not up or "/" not in up:
+            raise LoomeError(f"the central worktree {central_wt} has no upstream branch")
+        fixed = tuple(up.split("/", 1))
+        if branch and branch != fixed[1]:
+            raise InvalidInput(f"--branch {branch}: this project's config lives on {up} (the central "
+                               "place); it cannot be committed to another branch")
     push = not no_push and sync.settings(user_scope().root)["push"]
     data: dict = {"repo": str(root), "paths": rels, "target": None, "commit": None,
                   "pushed": False, "tries": 0, "local_branch": ""}
@@ -307,7 +319,8 @@ def run(repo: Path, paths: list[str], message: str, branch: str | None, no_push:
         return code
 
     try:
-        return _run(root, rels, message, branch, push, dry_run, data, notes, emit, sources, legacy)
+        return _run(root, rels, message, branch, push, dry_run, data, notes, emit, sources, legacy,
+                    fixed, central_wt)
     except InvalidInput:
         raise
     except (LoomeError, OSError) as exc:  # runtime trouble (remote, git, disk): not bad input
@@ -324,7 +337,23 @@ def _mode(root: Path, tip: str, rel: str) -> str:
     return "100644"
 
 
-def _run(root, rels, message, branch, push, dry_run, data, notes, emit, sources=None, legacy=None) -> int:
+def _ff_central(central_wt: Path, remote: str, target: str, notes: list) -> None:
+    """Bring the central worktree (which this machine reads the config from) to the pushed commit,
+    unless it has local changes or an operation in progress."""
+    try:
+        if sync._busy(central_wt) or _git(central_wt, "status", "--porcelain", check=False).stdout.strip():
+            notes.append(f"central worktree {central_wt} not updated (busy or has local changes); "
+                         "`loome sync` brings it up to date")
+            return
+        moved = _git(central_wt, "merge", "--ff-only", "-q", f"refs/remotes/{remote}/{target}", check=False)
+        if moved.returncode != 0:
+            notes.append(f"central worktree {central_wt} not fast-forwarded; `loome sync` brings it up to date")
+    except Exception as exc:  # noqa: BLE001 - the push is done; only a note
+        notes.append(f"warning: central worktree not updated: {exc}")
+
+
+def _run(root, rels, message, branch, push, dry_run, data, notes, emit, sources=None, legacy=None,
+         fixed=None, central_wt=None) -> int:
     sources, legacy = sources or {}, legacy or {}
     blobs: dict[str, str] = {}
     for rel in rels:
@@ -342,13 +371,18 @@ def _run(root, rels, message, branch, push, dry_run, data, notes, emit, sources=
             pass
         for attempt in range(1, TRIES + 1):
             data["tries"] = attempt
-            remote = _remote(root, branch)
-            fetched = None if dry_run else _git(root, "fetch", "-q", remote, check=False)
-            target = data["target"] = _target(root, remote, branch)
-            configured = _remote(root, target)
-            if configured != remote:
-                remote = configured
+            if fixed:
+                remote, target = fixed
+                data["target"] = target
                 fetched = None if dry_run else _git(root, "fetch", "-q", remote, check=False)
+            else:
+                remote = _remote(root, branch)
+                fetched = None if dry_run else _git(root, "fetch", "-q", remote, check=False)
+                target = data["target"] = _target(root, remote, branch)
+                configured = _remote(root, target)
+                if configured != remote:
+                    remote = configured
+                    fetched = None if dry_run else _git(root, "fetch", "-q", remote, check=False)
             data["remote"] = remote
             if fetched is not None and fetched.returncode != 0 and push:
                 raise LoomeError(f"git fetch {remote} failed: {fetched.stderr.strip()[-200:]}")
@@ -416,6 +450,8 @@ def _run(root, rels, message, branch, push, dry_run, data, notes, emit, sources=
                     _remember(root, pushed_ref, last, changed)
                 except Exception as exc:  # noqa: BLE001
                     notes.append(f"warning: could not record the pushed versions: {exc}")
+                if central_wt is not None:
+                    _ff_central(central_wt, remote, target, notes)
                 try:
                     data["local_branch"] = _fast_forward(root, target, new, changed)
                 except Exception as exc:  # noqa: BLE001

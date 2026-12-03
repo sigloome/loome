@@ -112,8 +112,16 @@ def find_config(root: Path, given: str | None) -> Path | None:
         found = projectcfg.project_config(root, install, mapped=False)
         if found is not None:
             config_dir = found.config_dir
-    except Exception:  # noqa: BLE001 - no resolver (an older install): the repo's own config
-        pass
+    except Exception as exc:  # noqa: BLE001 - no resolver: the repo's own config, unless central
+        try:
+            recorded = bool(json.loads((install / "local" / "environment.json").read_text(
+                encoding="utf-8")).get("central_dir"))
+        except Exception:  # noqa: BLE001
+            recorded = False
+        if recorded:
+            print(f"doc-size: cannot resolve the project config ({exc}); a central place is "
+                  "recorded, so no local copy is used", file=sys.stderr)
+            return None
     finally:
         sys.path.pop(0)
     candidate = config_dir / CONFIG_NAME

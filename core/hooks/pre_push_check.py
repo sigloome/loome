@@ -49,6 +49,39 @@ def _primary_repo_root(repo_root: Path) -> Path:
     return repo_root
 
 
+def _legacy_ok(install: Path, exc: Exception) -> bool:
+    """Whether the legacy `.loome/config/` lookup may stand in for a resolver that failed: only on a
+    machine without a central place; with one recorded, say so and read no (possibly stale) copy."""
+    try:
+        recorded = bool(json.loads((install / "local" / "environment.json").read_text(
+            encoding="utf-8")).get("central_dir"))
+    except Exception:  # noqa: BLE001
+        recorded = False
+    if recorded:
+        print(f"loome: cannot resolve the project config ({exc}); a central place is recorded, so "
+              "no local copy is used", file=sys.stderr)
+    return not recorded
+
+
+def _legacy_lookup(repo_root: Path, primary_root: Path, install_root: Path):
+    """The pre-resolver lookup: the checkout's own `.loome/config/`, then the mapped project's."""
+    for cand_root in dict.fromkeys((repo_root, primary_root)):
+        cand = cand_root / ".loome" / "config" / "project.json"
+        if not cand.is_symlink() and cand.is_file():
+            return cand_root, cand
+    try:
+        from loome_install import repos  # noqa: PLC0415
+        for cand_root in dict.fromkeys((repo_root, primary_root)):
+            mapped = repos.project_for(install_root, cand_root)
+            if mapped is not None:
+                cand = mapped / ".loome" / "config" / "project.json"
+                if not cand.is_symlink() and cand.is_file():
+                    return mapped, cand
+    except Exception:  # noqa: BLE001
+        pass
+    return None, None
+
+
 def resolve_project_and_repo(target: Path, install_root: Path = INSTALL_ROOT) -> tuple[Path | None, Path | None, str]:
     """Return (project_root, project_config_path, logical_repo_name)."""
     top_str = _git(target, "rev-parse", "--show-toplevel")
@@ -62,8 +95,7 @@ def resolve_project_and_repo(target: Path, install_root: Path = INSTALL_ROOT) ->
         cand = Path(env_cfg).expanduser()
         if not cand.is_symlink() and cand.is_file():
             cfg = cand.resolve()
-            in_repo = len(cfg.parents) >= 3 and cfg.parent.name == "config" and cfg.parents[1].name == ".loome"
-            proj_root = cfg.parents[2] if in_repo else repo_root
+            proj_root = cfg.parents[2] if len(cfg.parents) >= 3 and cfg.parent.name == "config" else cfg.parent
 
     if cfg is None:
         # One resolver (loome_install.projectcfg): the central place, else the legacy
@@ -79,8 +111,9 @@ def resolve_project_and_repo(target: Path, install_root: Path = INSTALL_ROOT) ->
                     if not cand.is_symlink() and cand.is_file():
                         proj_root, cfg = found.project_root, cand
                         break
-        except Exception:  # noqa: BLE001 - an older install without the resolver: no fallback
-            pass
+        except Exception as exc:  # noqa: BLE001
+            if _legacy_ok(install_root, exc):
+                proj_root, cfg = _legacy_lookup(repo_root, primary_root, install_root)
         finally:
             if sys.path and sys.path[0] == inst_dir:
                 sys.path.pop(0)

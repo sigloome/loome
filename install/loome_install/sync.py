@@ -306,7 +306,22 @@ def _default_remote_branch(repo: Path) -> str | None:
     return None
 
 
-def setup_central(user: Scope, repo: Path, out) -> Path:
+def _remote_slug(repo: Path, remote: str) -> str | None:
+    """The slug whose config the remote default branch already holds under .loome/projects/ (a fresh
+    machine after the config moved); the one named like the project when there are several."""
+    slugs = projectcfg.remote_config_slugs(repo, remote)
+    if len(slugs) == 1:
+        return slugs[0]
+    if len(slugs) > 1:
+        own = project_slug(repo)
+        if own in slugs:
+            return own
+        raise LoomeError(f"--central-from {repo}: {remote} holds the config of several projects "
+                         f"({', '.join(slugs)}) and none is named like this repo; nothing was set up")
+    return None
+
+
+def setup_central(user: Scope, repo: Path, out, force: bool = False) -> Path:
     """`--central-from REPO`: a linked worktree of REPO under the user state, on a local branch that
     tracks the remote default branch (never REPO's own checkout of it), recorded as `central_dir`.
     REPO also gets loome's sync hooks, so the branch guard applies to its commits."""
@@ -316,16 +331,24 @@ def setup_central(user: Scope, repo: Path, out) -> Path:
         raise LoomeError(f"--central-from {repo}: not a git repo")
     repo = Path(top.stdout.strip())
     slug = project_slug(repo)
-    if not _safe_slug(slug):
-        raise LoomeError(f"--central-from {repo}: project slug {slug!r} is not a usable directory name")
     remote = _default_remote_branch(repo)
     if not remote:
+        if not _safe_slug(slug):
+            raise LoomeError(f"--central-from {repo}: project slug {slug!r} is not a usable directory name")
         raise LoomeError(f"--central-from {repo}: no remote default branch found "
                          "(`git remote set-head origin -a` names it)")
     fetched = git(repo, "fetch", "-q", remote.split("/", 1)[0])
     if fetched.returncode != 0:
         raise LoomeError(f"--central-from {repo}: fetching {remote.split('/', 1)[0]} failed "
                          f"({fetched.stderr.strip()[-200:]}); nothing was set up")
+    slug = _remote_slug(repo, remote) or slug
+    if not _safe_slug(slug):
+        raise LoomeError(f"--central-from {repo}: project slug {slug!r} is not a usable directory name")
+    recorded = central_repo(user)
+    if recorded is not None and not force and _common_dir(recorded) != _common_dir(repo):
+        raise LoomeError(f"--central-from {repo}: this install's central place {recorded} belongs to "
+                         "another project, and one install has one central place; pass --force-central "
+                         "to switch it (the other project's records and config then stop syncing here)")
     dest = user.local / "central" / slug
     git(repo, "worktree", "prune")
     if (dest / ".git").exists():
@@ -1070,6 +1093,65 @@ def legacy_records(user: Scope) -> list[str]:
             for repo in project_repos(user) if (repo / PROJECT_RECORDS).is_file()]
 
 
+def _restored_clones(user: Scope) -> list[Path]:
+    try:
+        clones = json.loads((user.local / "restored-clones.json").read_text(encoding="utf-8"))["clones"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    return [Path(c) for c in clones if (Path(c) / ".git").exists()]
+
+
+def central_coverage(user: Scope) -> list[str]:
+    """doctor: a restored project repo whose default branch moved its config to the central place
+    while this install's central place is another project's (or none)."""
+    central = central_repo(user)
+    out = []
+    for repo in _restored_clones(user):
+        if central is not None and _common_dir(central) == _common_dir(repo):
+            continue
+        slugs = projectcfg.remote_config_slugs(repo)
+        if slugs:
+            out.append(f"{repo}: its default branch holds the project config in "
+                       f"{CENTRAL_DIRNAME}/{slugs[0]}/config/, but this install's central place is "
+                       f"{central or 'not set'}: its config is not read here; run "
+                       f"`loome sync --central-from {repo}`")
+    return out
+
+
+def config_schedules(user: Scope) -> list[str]:
+    """doctor: a cron entry or LaunchAgent that passes `--config <repo>/.loome/config/project.json`
+    for a project whose config moved to the central place."""
+    moved = []
+    for repo in _restored_clones(user):
+        found = projectcfg.project_config(repo, user.root, mapped=False)
+        if (found and found.central) or projectcfg.remote_config_slugs(repo):
+            moved.append(repo)
+    if not moved:
+        return []
+    texts: list[tuple[str, str]] = []
+    try:
+        p = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5,
+                           stdin=subprocess.DEVNULL)
+        if p.returncode == 0:
+            texts.append(("crontab", p.stdout))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    agents = user.host / "Library" / "LaunchAgents"
+    try:
+        for f in sorted(agents.glob("*.plist")):
+            texts.append((str(f), f.read_text(encoding="utf-8", errors="ignore")))
+    except OSError:
+        pass
+    out = []
+    for repo in moved:
+        legacy = f"{repo}/{LOOME_DIRNAME}/{CONFIG_NAME}/project.json"
+        for where, text in texts:
+            if legacy in text:
+                out.append(f"{where} passes --config {legacy}, but this project's config moved to the "
+                           f"central place; run the command from the checkout without --config")
+    return out
+
+
 def legacy_config(user: Scope, extra: Path | None = None) -> list[str]:
     """doctor: a checkout that still carries `.loome/config/` while the project's config is in the
     central place; the central one is read and the copy is stale."""
@@ -1200,6 +1282,11 @@ def move_config(user: Scope, out) -> bool:
         raise LoomeError(f"--move-config: {central} has no .loome/config/ to move")
     if _busy(central):
         raise LoomeError(f"--move-config: a rebase or merge is in progress in {central}")
+    dirty = git(central, "status", "--porcelain", "--ignored", "--untracked-files=all", "--",
+                f"{LOOME_DIRNAME}/{CONFIG_NAME}").stdout.strip()
+    if dirty:
+        raise LoomeError(f"--move-config: {central}/.loome/config has uncommitted, untracked or ignored "
+                         f"files; commit or remove them first:\n{dirty[:400]}")
     up = upstream(central)
     if up:
         git(central, "fetch", "-q", up.split("/", 1)[0])

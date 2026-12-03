@@ -125,6 +125,10 @@
           {"from": "core/README\\.md", "to": "dev/tests/test_install.py"},
           {"from": "core/README\\.md", "to": "dev/tests/test_skills.py"},
 
+          {"from": "install/loome_install/(projectcfg|config_commit|sync|repos|restore|retention|doctor|status|fingerprint|extensions|permissions|init|migrate)\\.py", "to": "dev/tests/test_central_config.py"},
+          {"from": "core/hooks/(session_rules|pre_push_check|doc_size|signal_hook|feedback_trigger)\\.py", "to": "dev/tests/test_central_config.py"},
+          {"from": "core/(decisions/ledger|connectors/proxy|delivery-workflow/(config|feedback))\\.py", "to": "dev/tests/test_central_config.py"},
+          {"from": "dev/tests/test_central_config\\.py", "to": "dev/tests/test_central_config.py"},
           {"from": "install/loome_install/config_commit\\.py", "to": "dev/tests/test_config_commit.py"},
           {"from": "dev/tests/test_config_commit\\.py", "to": "dev/tests/test_config_commit.py"},
           {"from": "install/loome_install/sync\\.py", "to": "dev/tests/test_sync.py"},

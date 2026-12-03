@@ -35,8 +35,14 @@ def load_project_connectors(project_root: Path) -> dict[str, dict[str, Any]]:
             sys.path.remove(inst)
         if found is not None:
             config_dir, central = found.config_dir, found.central
-    except Exception:  # noqa: BLE001 - no resolver: the legacy path
-        pass
+    except Exception as exc:  # noqa: BLE001 - no resolver: the legacy path, unless a central place is set
+        try:
+            env = json.loads((Path(__file__).resolve().parents[2] / "local" / "environment.json")
+                             .read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            env = {}
+        if env.get("central_dir"):
+            return {}
     path = config_dir / "connectors.json"
     if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
         return {}

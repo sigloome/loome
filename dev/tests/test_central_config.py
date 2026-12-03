@@ -88,6 +88,16 @@ class CentralConfigCase(LoomeTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"] if proc.stdout else ""
 
+    def py(self, code: str, path: Path | None = None) -> str:
+        """Run `code` in a fresh interpreter (fake HOME) with the installed core importable."""
+        pre = (f"import sys, json; from pathlib import Path; sys.path.insert(0, {str(path or self.root)!r});"
+               f"sys.path.insert(0, {str(self.root / 'core/hooks')!r});"
+               f"sys.path.insert(0, {str(self.root / 'core/delivery-workflow')!r});")
+        p = subprocess.run([sys.executable, "-B", "-c", pre + code], capture_output=True, text=True,
+                           env=self.env, stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p.stdout.strip()
+
     def business_repo(self) -> Path:
         biz = self.git_init(self.tmp / "biz")
         (biz / "a.txt").write_text("a\n")
@@ -170,14 +180,9 @@ class HookTests(CentralConfigCase):
     def test_doc_budget_comes_from_the_central_config(self):
         self.make_central()
         (self.central / CENTRAL_CFG / "doc-budget.conf").write_text("block 1 0 0 *.md\n")
-        sys.path.insert(0, str(self.root / "core/hooks"))
-        try:
-            import importlib
-            doc_size = importlib.import_module("doc_size")
-            found = doc_size.find_config(self.proj, None)
-        finally:
-            sys.path.pop(0)
-        self.assertEqual(found.resolve(), (self.central / CENTRAL_CFG / "doc-budget.conf").resolve())
+        out = self.py(f"import doc_size; print(doc_size.find_config(Path({str(self.proj)!r}), None))",
+                      path=self.root / "core/hooks")
+        self.assertEqual(Path(out).resolve(), (self.central / CENTRAL_CFG / "doc-budget.conf").resolve())
 
 
 class InstallSideTests(CentralConfigCase):
@@ -249,6 +254,194 @@ class InstallSideTests(CentralConfigCase):
         sh(feature, "git", "reset", "-q", "--hard", env=self.env)
         sh(feature, "git", "rm", "-rq", ".loome/config", env=self.env)
         self.assertEqual(sync.branch_guard(user, feature), (None, None))
+
+
+class ResolverEdgeTests(CentralConfigCase):
+    def test_config_dir_outside_the_central_worktree_or_through_a_symlink_is_ignored(self):
+        self.make_central()
+        cfg = self.central / CENTRAL_CFG
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "project.json").write_text("{}")
+        for p in sorted(cfg.iterdir()):
+            p.unlink()
+        cfg.rmdir()
+        cfg.symlink_to(elsewhere)
+        found = projectcfg.project_config(self.proj, self.root)
+        self.assertFalse(found is not None and found.central, found)
+
+    def test_unsafe_recorded_slug_is_not_used(self):
+        self.make_central()
+        env_file = self.root / "local/environment.json"
+        env = json.loads(env_file.read_text())
+        env["central_slug"] = "../" + SLUG
+        env_file.write_text(json.dumps(env))
+        place = projectcfg.central_place(self.root)
+        self.assertEqual(place[1], SLUG)  # the only real slug, not the recorded one
+
+    def test_machine_without_a_central_place_reads_the_moved_config_in_its_own_tree(self):
+        self.make_central()
+        env_file = self.root / "local/environment.json"
+        env_file.write_text("{}")  # no central_dir: a colleague or the bot
+        sh(self.proj, "git", "pull", "-q", "origin", "main", env=self.env)
+        self.assertFalse((self.proj / ".loome/config").exists())
+        found = projectcfg.project_config(self.proj, self.root)
+        self.assertEqual((found.config_dir, found.project_root, found.central),
+                         (self.proj / CENTRAL_CFG, self.proj, False))
+        self.assertTrue(projectcfg.has_config(self.proj, self.root))
+        biz = self.business_repo()
+        self.assertEqual(projectcfg.project_config(biz, self.root).config_dir, self.proj / CENTRAL_CFG)
+        # Two moved configs in one tree are ambiguous: none is guessed.
+        (self.proj / ".loome/projects/other/config").mkdir(parents=True)
+        self.assertIsNone(projectcfg.project_config(self.proj, self.root))
+
+    def test_central_location_names_a_moved_config_before_any_central_place(self):
+        self.make_central()
+        (self.root / "local/environment.json").write_text("{}")
+        self.assertIn(f".loome/projects/{SLUG}/config", projectcfg.central_location(self.proj))
+
+
+class EntryPointTests(CentralConfigCase):
+    def setUp(self):
+        super().setUp()
+        self.feature = self.feature_branch()
+        self.make_central()
+        self.want = str((self.central / CENTRAL_CFG).resolve())
+
+    def test_pre_push_check_resolves_the_central_project_config(self):
+        out = self.py("import pre_push_check as m; r = m.resolve_project_and_repo("
+                      f"Path({str(self.feature)!r}), install_root=Path({str(self.root)!r}));"
+                      "print(json.dumps([str(r[0]), str(r[1])]))")
+        proj_root, cfg = json.loads(out)
+        self.assertEqual(Path(proj_root).resolve(), self.feature.resolve())
+        self.assertEqual(Path(cfg).resolve(), Path(self.want) / "project.json")
+
+    def test_pre_push_check_env_override_keeps_its_old_root(self):
+        other = self.tmp / "other-config"
+        other.mkdir()
+        (other / "project.json").write_text("{}")
+        self.env["LOOME_PROJECT_CONFIG"] = str(other / "project.json")
+        out = self.py("import pre_push_check as m; r = m.resolve_project_and_repo("
+                      f"Path({str(self.feature)!r}), install_root=Path({str(self.root)!r}));"
+                      "print(str(r[0]))")
+        self.assertEqual(Path(out).resolve(), other.resolve())  # cfg.parent, as before
+
+    def test_feedback_trigger_reads_the_central_config(self):
+        out = self.py("import feedback_trigger as m;"
+                      f"print(m._project_config({str(self.feature)!r}, Path({str(self.root / 'core')!r})))")
+        self.assertEqual(Path(out).resolve(), Path(self.want) / "project.json")
+        root = self.py("import feedback_trigger as m;"
+                       f"print(m._project_root({str(self.feature)!r}, Path({out!r})))")
+        self.assertEqual(Path(root).resolve(), self.feature.resolve())
+
+    def test_signal_hook_pipeline_comes_from_the_central_config(self):
+        cfg = self.central / CENTRAL_CFG / "project.json"
+        data = json.loads(cfg.read_text())
+        data["delivery"]["pipeline"] = {"marker": "central"}
+        cfg.write_text(json.dumps(data))
+        out = self.py("import signal_hook as m;"
+                      f"print(json.dumps(m._project_pipeline({str(self.feature)!r}, Path({str(self.root)!r}),"
+                      f" Path({str(self.root)!r}))))")
+        self.assertEqual(json.loads(out), {"marker": "central"})
+
+    def test_ledger_classifies_a_central_project_repo(self):
+        out = self.py("import importlib.util as u;"
+                      f"sp = u.spec_from_file_location('ledger_t', {str(self.root / 'core/decisions/ledger.py')!r});"
+                      "m = u.module_from_spec(sp); sp.loader.exec_module(m);"
+                      f"print(json.dumps(m.classify_repo({str(self.feature)!r}, Path({str(self.root)!r}))))")
+        self.assertEqual(json.loads(out)[1], "project")
+
+    def test_connectors_proxy_reads_the_central_connectors(self):
+        (self.central / CENTRAL_CFG / "connectors.json").write_text(json.dumps({"servers": {"srv": {}}}))
+        out = self.py("import importlib.util as u;"
+                      f"sp = u.spec_from_file_location('proxy_t', {str(self.root / 'core/connectors/proxy.py')!r});"
+                      "m = u.module_from_spec(sp); sys.modules['proxy_t'] = m; sp.loader.exec_module(m);"
+                      f"print(json.dumps(sorted(m.load_project_connectors(Path({str(self.feature)!r})))))")
+        self.assertEqual(json.loads(out), ["srv"])
+
+    def test_restore_permission_policy_comes_from_the_central_config(self):
+        from loome_install import common, permissions
+        (self.central / CENTRAL_CFG / "permissions.json").write_text(
+            json.dumps({"commands": {"allow": [["make", "central"]]}}))
+        found = projectcfg.project_config(self.feature, self.root)
+        policy = permissions.config_policy(
+            common.Scope("repo", found.project_root, found.project_root / ".loome"), found.config_dir)
+        self.assertEqual(policy["commands"]["allow"], [["make", "central"]])
+
+    def test_delivery_config_reports_central_and_feedback_search_uses_it(self):
+        out = self.py("import config as c; conf = c.load(cwd=Path("
+                      f"{str(self.feature)!r})); print(json.dumps([conf.central, str(conf.root)]))")
+        central, root = json.loads(out)
+        self.assertTrue(central)
+        self.assertEqual(Path(root).resolve(), self.feature.resolve())
+
+
+class FailureAndGuardTests(CentralConfigCase):
+    def test_move_config_refuses_a_dirty_central_config(self):
+        self.make_central(move=False)
+        (self.central / ".loome/config/extra.txt").write_text("uncommitted\n")
+        p = self.loome("sync", "--move-config", "--no-push", cwd=self.proj)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("uncommitted", p.stdout + p.stderr)
+        self.assertTrue((self.central / ".loome/config/project.json").is_file())
+        self.assertFalse((self.central / CENTRAL_CFG).exists())
+
+    def test_config_commit_takes_only_the_central_branch_and_updates_the_central_worktree(self):
+        feature = self.feature_branch()
+        self.make_central()
+        (feature / ".loome/config/rules.md").write_text("NEWER RULES\n")
+        loome = str(self.root / "install/loome.py")
+        bad = sh(feature, sys.executable, "-B", loome, "config", "commit", "--repo", str(feature),
+                 "-m", "x", "--branch", "other", ".loome/config/rules.md", env=self.env, check=False)
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+        ok = sh(feature, sys.executable, "-B", loome, "config", "commit", "--repo", str(feature),
+                "-m", "x", "--branch", "main", ".loome/config/rules.md", env=self.env, check=False)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual((self.central / CENTRAL_CFG / "rules.md").read_text(), "NEWER RULES\n")
+
+    def test_central_from_takes_the_slug_from_the_remote_and_refuses_a_second_project(self):
+        from loome_install import common, sync
+        self.make_central()
+        (self.root / "local/environment.json").write_text("{}")
+        sh(self.proj, "git", "worktree", "remove", "--force", str(self.central), env=self.env)
+        clone = self.tmp / "fresh-clone-name"
+        sh(self.tmp, "git", "clone", "-q", str(self.bare), str(clone), env=self.env)
+        user = common.Scope("user", self.home, self.root)
+        import io
+        dest = sync.setup_central(user, clone, io.StringIO())
+        self.assertEqual(dest.name, SLUG)
+        self.assertEqual(projectcfg.central_place(self.root)[1], SLUG)
+        other_bare = self.tmp / "other.git"
+        sh(self.tmp, "git", "init", "-q", "--bare", "-b", "main", str(other_bare), env=self.env)
+        other = self.git_init(self.tmp / "other")
+        for args in (("commit", "-q", "--allow-empty", "-m", "i"), ("branch", "-M", "main"),
+                     ("remote", "add", "origin", str(other_bare)), ("push", "-q", "-u", "origin", "main")):
+            sh(other, "git", *args, env=self.env)
+        with self.assertRaises(common.LoomeError) as cm:
+            sync.setup_central(user, other, io.StringIO())
+        self.assertIn("--force-central", str(cm.exception))
+
+    def test_doctor_names_an_uncovered_moved_project_and_stale_schedules(self):
+        from loome_install import common, sync
+        self.make_central()
+        user = common.Scope("user", self.home, self.root)
+        (self.root / "local/restored-clones.json").write_text(json.dumps({"clones": [str(self.proj)]}))
+        self.assertEqual(sync.central_coverage(user), [])
+        agents = self.home / "Library/LaunchAgents"
+        agents.mkdir(parents=True)
+        legacy = f"{self.proj}/.loome/config/project.json"
+        (agents / "com.loome.reconcile.plist").write_text(f"<string>--config</string><string>{legacy}</string>")
+        notes = sync.config_schedules(user)
+        self.assertTrue(any(legacy in n and "central" in n for n in notes), notes)
+        env_file = self.root / "local/environment.json"
+        env_file.write_text("{}")
+        self.assertTrue(any("central-from" in n for n in sync.central_coverage(user)))
+
+    def test_migrate_config_refuses_a_project_whose_config_is_central(self):
+        self.make_central()
+        p = self.loome("migrate", "config", "--from", str(self.proj), "--to", str(self.proj))
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("central place", p.stdout + p.stderr)
 
 
 if __name__ == "__main__":

@@ -89,8 +89,10 @@ def _project_pipeline(cwd: str, install_root: Path, user_root: Path) -> dict:
     try:  # the one resolver: the central place, the checkout's own config, or the mapped project's
         from loome_install import projectcfg  # noqa: PLC0415
         found = projectcfg.project_config(p, install_root)
-    except Exception:  # noqa: BLE001 - no resolver: the walk below
+    except Exception as exc:  # noqa: BLE001 - no resolver: the walk below, unless a central place is set
         found = None
+        if not session_rules._legacy_ok(install_root, exc):
+            return {}
     if found is not None:
         data = _load_json(found.config_dir / "project.json")
         pipe = (data.get("delivery") or {}).get("pipeline") if isinstance(data.get("delivery"), dict) else None

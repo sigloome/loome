@@ -571,8 +571,12 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         found = projectcfg.project_config(root, user.root)
         cfg_root = found.project_root if found else root
         cfg_dir = found.config_dir if found else root / LOOME_DIRNAME / CONFIG_NAME
-        where = (f".loome/projects/{found.slug}/config" if found and found.central
-                 else ".loome/config")
+        where = ".loome/config"
+        if found is not None:
+            try:  # the config's place relative to its checkout; the central worktree is elsewhere
+                where = found.config_dir.relative_to(cfg_root).as_posix()
+            except ValueError:
+                where = f".loome/projects/{found.slug}/config (central)"
         project = mcp_config.load_file(cfg_dir / "connectors.json",
                                        f"{cfg_root.name}/{where}/connectors.json")
         retention.project_modes(root, override)  # validates the project's and overriding layers' settings

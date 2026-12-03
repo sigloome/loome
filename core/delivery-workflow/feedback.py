@@ -1386,7 +1386,7 @@ def collect_skill_fields(
     ]
     if project_root is not None:
         proot = Path(project_root)
-        if config_dir is not None and proot not in config_dir.parents:  # central place
+        if config_dir is not None:  # the project config is in the central place
             search_dirs.append((config_dir / "skills", config_dir.parent))
         else:
             search_dirs.append((proot / ".loome" / "config" / "skills", proot))
@@ -1518,7 +1518,7 @@ def draft_issue(
     declared = collect_skill_fields(
         loome_root=loome_root, user_root=user_root,
         project_root=getattr(conf, "root", None),
-        config_dir=Path(conf.path).parent if getattr(conf, "path", None) else None,
+        config_dir=Path(conf.path).parent if getattr(conf, "central", False) and getattr(conf, "path", None) else None,
     )
     auto_defaults = {
         "project": str(getattr(conf, "project", None) or ""),

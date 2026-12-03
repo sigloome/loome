@@ -41,6 +41,7 @@ from urllib.parse import unquote, urlparse
 
 from . import mcp_config, permissions, pointers, secrets
 from . import posture as posture_mod
+from . import projectcfg
 from .common import (CONFIG_NAME, LOOME_DIRNAME, LoomeError, Scope, dump_json, user_scope,
                      write_atomic)
 
@@ -786,6 +787,12 @@ def _leaks(values: set[str], blobs: list[bytes]) -> bool:
 
 def run(source: Path, src_repo: Path, dst_repo: Path, dry_run: bool, as_json: bool, out,
         merge: "Merge | None" = None) -> int:
+    where = projectcfg.central_location(dst_repo)
+    if where:
+        print(f"loome migrate: {dst_repo}'s project config lives in the central place ({where}); "
+              "migrate would recreate .loome/config/. Change shared config with "
+              "`loome.py config commit`", file=out)
+        return EXIT_INPUT
     try:
         m, files = build(source, src_repo)
         rules = project_rules(m, src_repo, dst_repo)

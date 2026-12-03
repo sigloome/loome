@@ -130,10 +130,37 @@ def _toplevel(cwd: str | None) -> Path | None:
     return Path(proc.stdout.strip()) if proc.returncode == 0 and proc.stdout.strip() else None
 
 
+def _legacy_ok(install: Path, exc: Exception) -> bool:
+    """Whether the legacy `.loome/config/` lookup may stand in for a resolver that failed: only on a
+    machine without a central place; with one recorded, say so and read no (possibly stale) copy."""
+    try:
+        recorded = bool(json.loads((install / "local" / "environment.json").read_text(
+            encoding="utf-8")).get("central_dir"))
+    except Exception:  # noqa: BLE001
+        recorded = False
+    if recorded:
+        print(f"loome: cannot resolve the project config ({exc}); a central place is recorded, so "
+              "no local copy is used", file=sys.stderr)
+    return not recorded
+
+
+_CACHE: dict | None = None  # set by main() so one hook run resolves each cwd once
+
+
 def _project(cwd: str | None) -> tuple[Path | None, Path | None, Path | None]:
     """(project root, business repo, config dir) for cwd's repo, from the one resolver
     (loome_install.projectcfg: the central place, else the repo's own `.loome/config/`, else the
     project whose registry lists the repo, from `local/repos.json`). Never raises."""
+    key = cwd
+    if _CACHE is not None and key in _CACHE:
+        return _CACHE[key]
+    result = _project_uncached(cwd)
+    if _CACHE is not None:
+        _CACHE[key] = result
+    return result
+
+
+def _project_uncached(cwd: str | None) -> tuple[Path | None, Path | None, Path | None]:
     top = _toplevel(cwd)
     if top is None:
         return None, None, None
@@ -142,9 +169,9 @@ def _project(cwd: str | None) -> tuple[Path | None, Path | None, Path | None]:
         sys.path.insert(0, str(install / "install"))
         from loome_install import projectcfg  # noqa: PLC0415
         found = projectcfg.project_config(top, install)
-    except Exception:  # noqa: BLE001 - a broken map must not block sessions
+    except Exception as exc:  # noqa: BLE001 - a broken map must not block sessions
         found = None
-        if (top / ".loome" / "config").is_dir():
+        if _legacy_ok(install, exc) and (top / ".loome" / "config").is_dir():
             return top, None, top / ".loome" / "config"
     finally:
         sys.path.pop(0)
@@ -526,6 +553,8 @@ def _parse_host_arg(argv: list[str]) -> str | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _CACHE
+    _CACHE = {}  # one run resolves each cwd once
     args = sys.argv[1:] if argv is None else argv
     try:
         payload = json.loads(sys.stdin.read() or "{}")

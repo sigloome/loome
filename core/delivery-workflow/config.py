@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
@@ -52,15 +53,25 @@ def project_config(top: Path):
     try:
         from loome_install import projectcfg  # noqa: E402
         return projectcfg.project_config(top, LOOME_ROOT)
-    except Exception:  # noqa: BLE001 - no resolver (an older install): the legacy lookup below
-        return None
+    except Exception as exc:  # noqa: BLE001 - no resolver: the checkout's own config, unless central
+        try:
+            recorded = bool(json.loads((LOOME_ROOT / "local" / "environment.json").read_text(
+                encoding="utf-8")).get("central_dir"))
+        except Exception:  # noqa: BLE001
+            recorded = False
+        if recorded:
+            print(f"loome: cannot resolve the project config ({exc}); a central place is recorded, "
+                  "so no local copy is used", file=sys.stderr)
+            return None
+        own = top / CONFIG_REL.parent
+        return SimpleNamespace(config_dir=own, project_root=top, central=False) if own.is_dir() else None
     finally:
         sys.path.pop(0)
 
 
 class Config:
-    def __init__(self, path: Path | None, data: dict, root: Path):
-        self.path, self.root = path, root
+    def __init__(self, path: Path | None, data: dict, root: Path, central: bool = False):
+        self.path, self.root, self.central = path, root, central
         self.delivery = data.get("delivery") or {}
         self.paths = data.get("paths") or {}
 
@@ -106,6 +117,7 @@ def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
     base_cwd = cwd or Path.cwd()
     top = git_toplevel(base_cwd)
     root: Path | None = None
+    central = False
     if value:
         path = Path(value).expanduser().resolve()
         if not path.is_file():
@@ -115,8 +127,7 @@ def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
         found = project_config(top) if top else None
         if found is not None:
             path, root = found.config_dir / "project.json", found.project_root
-        elif top is not None:
-            path = top / CONFIG_REL
+            central = bool(found.central)
         if path is None or not path.is_file():
             return Config(None, {}, top or base_cwd)
     try:
@@ -133,4 +144,4 @@ def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
     if root is None:
         in_repo = path.parent.name == "config" and path.parent.parent.name == ".loome"
         root = path.parents[2] if in_repo else (top or path.parent)
-    return Config(path, data, root)
+    return Config(path, data, root, central)

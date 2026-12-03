@@ -44,7 +44,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import extensions, pointers, repos, retention
+from . import extensions, pointers, projectcfg, repos, retention
 from . import sync as sync_mod
 from .common import LoomeError, dump_json, git, home, sha256_bytes, user_scope, write_atomic
 
@@ -888,7 +888,8 @@ def _choose_reconcile_trigger(interactive: bool, yes: bool, out) -> str:
 
 def _reconcile_trigger_note(mode: str, project_slug: str, target: Path) -> str:
     """Format the summary setup line for the selected reconcile trigger (never installs OS jobs)."""
-    cfg_path = target / ".loome" / "config" / "project.json"
+    found = projectcfg.project_config(target, mapped=False)
+    cfg_path = (found.config_dir if found else target / ".loome" / "config") / "project.json"
     if mode == "agent-cron":
         return (f"reconcile trigger (agent-cron, default): schedule a recurring agent task in your "
                 f'host with prompt: "Run the reconciling-feedback skill for {project_slug}." '
@@ -1048,6 +1049,11 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     if not (source / "core" / "environments" / f"{env_name}.json").is_file():
         raise LoomeError(f"--env {env_name}: unknown environment")
     target, src, person = validate(target, src, clone, person)
+    where = projectcfg.central_location(target) if (target / ".git").exists() else None
+    if where:
+        raise LoomeError(f"{target}: this project's config lives in the central place ({where}); init "
+                         "would recreate .loome/config/. Change shared config with "
+                         "`loome.py config commit`")
     if central is not None:
         central = sync_mod.check_central(user_scope(), Path(central), [p for p in (target, person) if p])
 

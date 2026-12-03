@@ -401,6 +401,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--central-from", type=Path, metavar="PROJECT_REPO",
                    help="make a worktree of PROJECT_REPO's remote default branch (under the user "
                         "state) the central place for records, record it, then sync")
+    p.add_argument("--force-central", action="store_true",
+                   help="with --central-from: switch this install's central place to another project")
     p.add_argument("--move-config", action="store_true",
                    help="move the project's .loome/config/ to .loome/projects/<slug>/config/ in the "
                         "central worktree and commit it (then sync pushes it)")
@@ -536,7 +538,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.debounce is not None and (not math.isfinite(args.debounce) or args.debounce < 0):
                 raise LoomeError("--debounce must be a finite non-negative number")
             if args.central_from is not None:
-                sync.setup_central(user_scope(), args.central_from, out)
+                sync.setup_central(user_scope(), args.central_from, out, force=args.force_central)
             if args.move_config:
                 if args.hook or args.records_only:
                     raise LoomeError("--move-config cannot be combined with --hook or --records-only")
