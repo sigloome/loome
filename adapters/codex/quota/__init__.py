@@ -129,5 +129,5 @@ READER = CodexQuotaReader()
 
 # Default pool entry merged by core's scheduling loader; `task_rank` orders pools per task type.
 DEFAULT_POOLS = {
-    "codex": {"host": "codex", "task_rank": {"implement": 2, "review": 1, "research": 2, "chore": 1}},
+    "codex": {"host": "codex", "task_rank": {"implement": 2, "repro": 2, "review": 1, "research": 2, "chore": 1}},
 }

@@ -76,7 +76,7 @@ class ConfigTest(Base):
     def test_effective_defaults_come_from_adapters_and_core_names_no_tool(self):
         cfg = self.cfg()
         self.assertEqual(cfg["task_types"], {
-            "implement": ["claude", "codex"], "review": ["codex", "agy-gemini", "claude"],
+            "implement": ["claude", "codex"], "repro": ["claude", "codex"], "review": ["codex", "agy-gemini", "claude"],
             "research": ["agy-gemini", "codex", "claude"], "chore": ["codex", "agy-gemini"]})
         self.assertEqual(cfg["pools"]["claude"], {"host": "claude-code", "primary": True, "reserve_weekly": 0.05})
         self.assertEqual(cfg["pools"]["agy-gemini"], {"host": "antigravity", "group": "Gemini Models"})
@@ -84,6 +84,11 @@ class ConfigTest(Base):
         text = scheduling.DEFAULT_PATH.read_text(encoding="utf-8").lower()
         for word in ("claude", "codex", "antigravity", "gemini", "agy"):
             self.assertNotIn(word, text)
+
+    def test_repro_runs_use_the_claude_pool_when_codex_is_disabled(self):
+        # IN-530896d6: autopilot repro runs follow the dev runs' pools; codex is off on the owner's machine.
+        self.write_env({"pools": {"codex": {"enabled": False}}}, "user/environments/local.json")
+        self.assertEqual(scheduling.select_pool("repro", [], self.cfg())["pool"], "claude")
 
     def test_jitter_and_attempts_validation(self):
         for bad in ([5, 1], [-1, 2], [1], "1-5", [True, 2], ["a", "b"]):

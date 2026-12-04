@@ -28,7 +28,7 @@ new ──┬─ accept ─────> accepted ──┬─ start ───�
 - Declining, deferring, asking for information and marking duplicates are human decisions. Rules may only accept; items no rule accepts stay `new`.
 - `needs_info` records who it waits on (`waiting_on`) and, optionally, when to look again (`revisit_at`).
 - Declining, deferring and marking duplicate need a reason.
-- A bug is accepted only with a reproduction on record (`repro`); see [bug-workflow.md](bug-workflow.md). A rule that matches a bug without one is kept as `rule_match` and applied when `intake repro` records it.
+- A bug is accepted only with a reproduction on record (`repro`); see [bug-workflow.md](bug-workflow.md). A rule that matches a bug without one is kept as `rule_match` and applied when `intake repro` records it. When that match has `auto_start: true`, the autopilot reproduces the bug itself ([Automatic reproduction](#automatic-reproduction)).
 - After `linked`, progress lives on the iteration and the task platform. The intake item keeps only `work_items` and a `led_to` link to each iteration.
 - Items imported from the workspace with `started` read as `linked`.
 
@@ -101,6 +101,15 @@ The project gives a JSON rules file (config `paths.intake_rules`). Rules are tri
 - `when` keys: `source`, `requester`, `assignee`, `kind`, `project` (matches the item's `repos`; the name is kept so workspace rule files work unchanged), and `text_any` (title or summary contains any keyword, case-insensitive). Each value is a non-empty list of strings; one match in a list is enough; `$owner` means `owner`. `when` can't be empty; unknown keys are errors. All keys must match.
 - `then`: `priority` (if omitted, keep the item's suggested value, else `default_priority`) and `auto_start` (start or run automatically once accepted and ready). A match accepts the item, with `rule:<id>` as the decider.
 - Rules cover only what fields can decide. Anything that needs the content understood goes to a person.
+
+### Automatic reproduction
+
+Owner decision 2026-12-03 (IN-530896d6): a bug the rules will accept and start once it is reproduced does not wait for a person to reproduce it. The autopilot tick (when enabled and admitted) takes `new` bugs without a `repro` whose `rule_match` has `auto_start: true` and that name exactly one resolvable repo, after ready work, in the free background slots, ordered by the match's priority and then `received_at`.
+
+- Each such bug gets **one** background run of task type `repro` (pools as for `implement`), in its own remote-less clone on `autopilot/repro-<item>`, with no `intake start`. The attempt is recorded in `<state-root>/autopilot/repro-attempts.json` before the run row is made, and any repro row of the item also counts; the item is never tried again by the tick. While that file is unreadable no repro run starts.
+- The run follows the "Reproduce" step of [bug-workflow.md](bug-workflow.md) and writes `.loome-repro.json` (`{"reproduced": true|false, "evidence": "…"}`, one regular file of at most 16 KB) in the clone's root; the evidence holds the script or test itself, because the clone is removed. It does not change the item.
+- When the run ends `ready` with `reproduced: true` and non-empty evidence, the tick runs `intake repro <item> --evidence … --by autopilot`; the stored match then accepts the item with `auto_start`, and a later tick starts it as usual.
+- Otherwise (not reproduced, no or invalid result file, the run stopped, or recording failed) the item stays `new` and the owner gets one `triage_decision` notice suggesting `needs_info` (also when the run was escalated with an H6 item). The clone is removed either way, denied requests are raised as for any run, and a handled repro row no longer holds the item, so it starts once it is ready.
 
 ## Into development (or direct completion)
 

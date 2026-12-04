@@ -1895,7 +1895,27 @@ def autopilot_hooks(a) -> dict:
         sibling = root.parent / name
         return sibling.resolve() if sibling.is_dir() else None
 
-    return {"intake_ready": ready, "intake_start": start, "resolve_repo": resolve_repo}
+    def repro_pending() -> list[dict]:
+        """New bugs without a reproduction whose stored rule match will accept and auto-start them."""
+        out = []
+        for item in project()["q"].all():
+            match = item.get("rule_match") or {}
+            if (item["status"] != "new" or item.get("kind") != "bug" or item.get("repro") or item.get("bucket") != "work"
+                    or match.get("auto_start") is not True):
+                continue
+            out.append({"id": item["_id"], "alias": item.get("_alias"), "title": item.get("title"),
+                        "kind": "bug", "summary": item.get("summary"), "repos": list(item.get("repos") or []),
+                        "_order": (match.get("priority") or "P9", item.get("received_at") or "")})
+        out.sort(key=lambda i: i.pop("_order"))
+        return out
+
+    def record_repro(item_id: str, evidence: str):
+        a2 = build_parser().parse_args([*glob, "intake", "repro", item_id, f"--evidence={evidence}", "--by", "autopilot"])
+        with _deadline(60, "intake repro"):
+            return run(a2)[0]
+
+    return {"intake_ready": ready, "intake_start": start, "resolve_repo": resolve_repo,
+            "intake_repro_pending": repro_pending, "intake_repro": record_repro}
 
 
 def run_autopilot(a):

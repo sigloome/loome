@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import uuid
@@ -73,6 +74,30 @@ Rules for this run:
   those is a decision for the owner: stop and say so in your final report.
 - If a permission request is denied, do not look for another route to the same effect.
 - Finish with a short report: what changed, which tests ran, what is left.
+"""
+
+REPRO_RESULT = ".loome-repro.json"  # a repro run's result, in its clone's root; the tick reads it
+MAX_RESULT_BYTES = 16384
+MAX_EVIDENCE = 4000
+REPRO_PROMPT = """\
+Reproduce this reported bug. Do not fix it.
+
+Item: {ref} (bug)
+Title: {title}
+{summary}
+Rules for this run:
+- Follow the "Reproduce" step of the delivery workflow's bug workflow: set up the environment from the
+  report and reproduce the problem with a script or a failing test in this directory, on the branch
+  you are on. This directory is removed after the run, so the evidence must hold the script or test
+  itself (short), not only its path.
+- When it reproduces, write the file `{result}` in this directory's root (do not commit it):
+  {{"reproduced": true, "evidence": "<the script or failing test, the command that shows the failure,
+  the environment it ran in, and what it printed>"}}
+  When it does not reproduce, write {{"reproduced": false, "evidence": "<what you tried and saw>"}}.
+  Write nothing else to that file. The autopilot records the reproduction from it.
+- Do not change the intake item, push, merge, deploy, or send anything outside this worktree.
+- If a permission request is denied, do not look for another route to the same effect.
+- Finish with a short report: reproduced or not, and how.
 """
 
 
@@ -483,10 +508,11 @@ class _Ctx:
     """Everything the launch phase shares."""
 
     def __init__(self, sr, store, cfg, items, ctx, launcher, intake_start, resolve_repo, intake_ready,
-                 sched_cfg, now, out):
+                 sched_cfg, now, out, intake_repro_pending=None):
         self.sr, self.store, self.cfg, self.items, self.hitl_ctx = sr, store, cfg, items, ctx
         self.launcher, self.intake_start, self.resolve_repo = launcher, intake_start, resolve_repo
         self.intake_ready, self.sched_cfg, self.now, self.out = intake_ready, sched_cfg, now, out
+        self.intake_repro_pending = intake_repro_pending
         self.reserved = {"background": 0, "chat": 0}
 
     def limit(self, kind: str) -> int:
@@ -538,6 +564,29 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
         sa.setdefault("task_type", "implement")
 
 
+def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
+    """Clone and branch for a repro run, and its prompt. No `intake start`: the item is still `new`."""
+    ap = _ap(sa)
+    item = ap["repro"]
+    repo = c.resolve_repo(item["repos"][0]) if c.resolve_repo else None
+    if repo is None:
+        raise AutopilotError("repo not resolvable", "no_repo")
+    key = _slug(str(item.get("alias") or item["id"]))
+    branch = f"autopilot/repro-{key}"
+    path = ap_dir(c.sr) / "worktrees" / f"{_slug(item['repos'][0])}-repro-{key}-{row['run_id'][-6:]}"
+    ap["base"] = _clone_run_dir(repo, path, branch)
+    ap["repo"], ap["clone"] = str(repo), str(path)
+    c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
+    summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
+    sa["cwd"] = str(path)
+    sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], REPRO_PROMPT.format(
+        ref=item.get("alias") or item["id"], title=item.get("title") or "", summary=summary, result=REPRO_RESULT))
+    sa["write_access"] = True
+    sa["dev_run"] = True
+    sa.setdefault("timeout", DEV_TIMEOUT)
+    sa["task_type"] = "repro"
+
+
 def _start_args_for(row: dict, sa: dict, nonce: str) -> list[str]:
     argv = ["run", "start", "--run-id", row["run_id"], "--nonce", nonce, "--cwd", sa["cwd"],
             "--prompt-file", sa["prompt_file"]]
@@ -575,7 +624,7 @@ def _launch_row(c: _Ctx, row: dict) -> str:
         if code:
             _escalate(c.store, c.items, row, code, c.out, from_status="queued")
             return "manual"
-    elif not sa.get("cwd") and not ap.get("item"):
+    elif not sa.get("cwd") and not ap.get("item") and not ap.get("repro"):
         _fail_row(c, row, "no_start_args")
         return "manual"
     if sa.get("write_access") and row.get("kind") == "background":
@@ -598,6 +647,9 @@ def _launch_row(c: _Ctx, row: dict) -> str:
         else:
             if "item" in ap and not sa.get("cwd"):
                 _prepare_item_row(c, row, sa)
+                c.store.set_fields(row["run_id"], start_args=sa)
+            elif "repro" in ap and not sa.get("cwd"):
+                _prepare_repro_row(c, row, sa)
                 c.store.set_fields(row["run_id"], start_args=sa)
             pid = c.launcher(_start_args_for(c.store.get_run(row["run_id"]), sa, nonce), row["run_id"])
             _record_launcher(c, row["run_id"], nonce, pid)
@@ -715,33 +767,44 @@ def _quota_resume(c: _Ctx) -> None:
             c.reserved["background"] += 1
 
 
+def _busy(store: RunStore) -> set:
+    """Items an open row holds. A repro row the tick has handled holds nothing: its item may start."""
+    return {r.get("intake_ref") for s in OPEN_STATUSES for r in _rows(store, s)
+            if not _ap(_sa(r)).get("repro_done")}
+
+
+def _pick(c: _Ctx, candidates: list[dict], busy: set, tried: set[str]) -> dict | None:
+    """The first candidate not busy or tried that names exactly one resolvable repo; the others are
+    skipped with a reason and added to `tried`."""
+    for item in candidates:
+        if item["id"] in busy or item["id"] in tried:
+            continue
+        repos = item.get("repos") or []
+        if len(repos) != 1:
+            c.out["skipped"].append({"item": item["id"], "reason": "needs_exactly_one_repo"})
+            tried.add(item["id"])
+            continue
+        if c.resolve_repo is None or c.resolve_repo(repos[0]) is None:
+            c.out["skipped"].append({"item": item["id"], "reason": "repo_not_resolvable"})
+            tried.add(item["id"])
+            continue
+        return item
+    return None
+
+
 def _new_background(c: _Ctx) -> None:
     ready = c.intake_ready
     if ready is None:
         return
     tried: set[str] = set(_blocked_items(c.sr))
     while c.limit("background") - c.store.count("background") > 0:
-        busy = {r.get("intake_ref") for s in OPEN_STATUSES for r in _rows(c.store, s)}
-        picked = None
+        busy = _busy(c.store)
         try:
             candidates = ready()
         except Exception as exc:  # noqa: BLE001
             c.out["warnings"].append(f"intake not readable: {type(exc).__name__}: {exc}")
             return
-        for item in candidates:
-            if item["id"] in busy or item["id"] in tried:
-                continue
-            repos = item.get("repos") or []
-            if len(repos) != 1:
-                c.out["skipped"].append({"item": item["id"], "reason": "needs_exactly_one_repo"})
-                tried.add(item["id"])
-                continue
-            if c.resolve_repo is None or c.resolve_repo(repos[0]) is None:
-                c.out["skipped"].append({"item": item["id"], "reason": "repo_not_resolvable"})
-                tried.add(item["id"])
-                continue
-            picked = item
-            break
+        picked = _pick(c, candidates, busy, tried)
         if picked is None:
             return
         tried.add(picked["id"])
@@ -755,7 +818,133 @@ def _new_background(c: _Ctx) -> None:
             return
 
 
-def _finished(sr: Path, store: RunStore, items: _Items, out: dict) -> None:
+# -- reproducing bugs a rule waits on (IN-530896d6) -----------------------------------------------
+
+
+def _attempts_path(sr: Path) -> Path:
+    return ap_dir(sr) / "repro-attempts.json"
+
+
+def _load_attempts(sr: Path) -> dict | None:
+    """The items already tried; {} when there is no file yet, None when it cannot be read."""
+    path = _attempts_path(sr)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _new_repro(c: _Ctx) -> None:
+    """New bugs a rule will accept and start once reproduced get one repro run each, in the free
+    background slots after ready work. The attempt is recorded before launch: never a second one."""
+    pending = c.intake_repro_pending
+    if pending is None:
+        return
+    attempts = _load_attempts(c.sr)
+    if attempts is None:  # never overwrite the record of what was tried
+        c.out["warnings"].append(f"{_attempts_path(c.sr)} is unreadable; no repro run is started")
+        return
+    tried: set[str] = set(attempts) | {r.get("intake_ref") for s in (*OPEN_STATUSES, "ready")
+                                       for r in _rows(c.store, s) if _ap(_sa(r)).get("repro")}
+    while c.limit("background") - c.store.count("background") > 0:
+        busy = _busy(c.store)
+        try:
+            candidates = pending()
+        except Exception as exc:  # noqa: BLE001
+            c.out["warnings"].append(f"intake repro queue not readable: {type(exc).__name__}: {exc}")
+            return
+        picked = _pick(c, candidates, busy, tried)
+        if picked is None:
+            return
+        tried.add(picked["id"])
+        run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
+        attempts[picked["id"]] = {"run_id": run_id, "at": _iso(c.now)}
+        _write_private(_attempts_path(c.sr), json.dumps(attempts))
+        c.store.create_run(run_id, kind="background", status="queued", intake_ref=picked["id"],
+                           task_type="repro", start_args={"autopilot": {"repro": {
+                               k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos")}}})
+        if _launch_row(c, c.store.get_run(run_id)) == "no_slot":  # nothing happened: not an attempt
+            c.store.delete_run(run_id)
+            del attempts[picked["id"]]
+            _write_private(_attempts_path(c.sr), json.dumps(attempts))
+            return
+
+
+def _repro_result(sr: Path, row: dict) -> dict | None:
+    """The result file a repro run left in its clone: one regular file (no link, FIFO or hard link)
+    holding a JSON object of at most MAX_RESULT_BYTES."""
+    if not _inside(sr, row.get("worktree")):
+        return None
+    try:
+        fd = os.open(str(Path(row["worktree"]) / REPRO_RESULT),
+                     os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:  # a FIFO would block the tick
+            os.close(fd)
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(MAX_RESULT_BYTES + 1)
+        data = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_RESULT_BYTES else None
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _repro_finished(sr: Path, store: RunStore, items: _Items, row: dict, status: str,
+                    intake_repro: Callable[[str, str], Any] | None, out: dict) -> list[str]:
+    """Record the reproduction a ready repro run found (the rule then accepts and starts the item),
+    or tell the owner once. The clone goes either way. Returns the HITL items opened."""
+    item = _ap(_sa(row))["repro"]
+    ref = item.get("alias") or item["id"]
+    result = _repro_result(sr, row) if status == "ready" else None
+    evidence = (result or {}).get("evidence")
+    evidence = evidence.strip()[:MAX_EVIDENCE] if isinstance(evidence, str) else ""
+    if status != "ready":
+        reason = f"The repro run stopped ({row.get('error_code') or status})."
+    elif result is None:
+        reason = "The repro run left no valid result file."
+    elif result.get("reproduced") is not True or not evidence:
+        reason = "The repro run could not reproduce it." + (f" It reported: {evidence[:500]}" if evidence else "")
+    elif intake_repro is None:
+        reason = "The reproduction could not be recorded (no intake hook)."
+    else:
+        try:
+            intake_repro(item["id"], evidence)
+            out["reproduced"].append({"run_id": row["run_id"], "item": item["id"]})
+            reason = None
+        except Exception as exc:  # noqa: BLE001 - e.g. the item was decided meanwhile
+            out["warnings"].append(f"{row['run_id']}: recording the reproduction of {ref} failed: "
+                                   f"{type(exc).__name__}: {exc}")
+            reason = f"Recording the reproduction failed ({type(exc).__name__})."
+    if _inside(sr, row.get("worktree")):
+        shutil.rmtree(row["worktree"], ignore_errors=True)
+    if reason is None:
+        return []
+    notice = items.open(
+        hitl_type="triage_decision", title=f"Bug {ref} was not reproduced automatically",
+        body=(f"{reason} Run {row['run_id']}; the autopilot does not try again. Suggested decision: "
+              f"needs_info, asking the reporter for steps to reproduce "
+              f"(`delivery.py intake decide {ref} --decision needs_info --waiting-on <reporter> --reason …`), "
+              f"or record a reproduction yourself with `intake repro`."),
+        choices=["noted"], recommended="noted", urgency="normal", origin=_item_origin(row["run_id"]), gate="H1")
+    return [notice["id"]]
+
+
+def _raise_denials(row: dict, sa: dict, items: _Items, out: dict) -> list[str]:
+    """Denied requests of a finished run: one GATE item (hard or a notice); returns its id."""
+    denials = [{**d, "_class": classify_denial(d)} for d in sa.get("denials") or [] if isinstance(d, dict)]
+    out["denials"].extend({"run_id": row["run_id"], "tool": d.get("tool"), "class": d["_class"]} for d in denials)
+    raised = [d for d in denials if d["_class"] != "SKIP"]
+    if not raised:
+        return []
+    return [items.gate(row, raised, any(d["_class"] in ("EQ", "GATE") for d in raised))["id"]]
+
+
+def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
+              intake_repro: Callable[[str, str], Any] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. Quota-waiting rows are `quota_runs`' and never touched here."""
     for status in ("ready", "manual", "waiting"):
@@ -764,16 +953,19 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict) -> None:
                 continue
             sa = _sa(row)
             ap = _ap(sa)
+            if ap.get("repro") and status in ("ready", "manual"):
+                # Handled once, even when `_escalate` already made it manual with an H6 item.
+                if ap.get("repro_done"):
+                    continue
+                opened = [] if ap.get("processed") == status else _raise_denials(row, sa, items, out)
+                opened += _repro_finished(sr, store, items, row, status, intake_repro, out)
+                ap["items"] = [*ap.get("items", []), *opened]
+                ap["processed"], ap["cleaned"], ap["repro_done"] = status, True, True
+                store.set_fields(row["run_id"], start_args=sa)
+                continue
             if ap.get("processed") == status:
                 continue
-            opened: list[str] = []
-            denials = [{**d, "_class": classify_denial(d)} for d in sa.get("denials") or [] if isinstance(d, dict)]
-            raised = [d for d in denials if d["_class"] != "SKIP"]
-            if raised:
-                hard = any(d["_class"] in ("EQ", "GATE") for d in raised)
-                opened.append(items.gate(row, raised, hard)["id"])
-            out["denials"].extend({"run_id": row["run_id"], "tool": d.get("tool"), "class": d["_class"]}
-                                  for d in denials)
+            opened = _raise_denials(row, sa, items, out)
             final = status
             if status == "ready" and ap.get("item"):
                 code = _branch_ready(row, ap) or _bring_back(row, ap)
@@ -842,7 +1034,9 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          intake_ready: Callable[[], list[dict]] | None = None,
          intake_start: Callable[[str, str], Any] | None = None,
          resolve_repo: Callable[[str], Path | None] | None = None,
-         sched_cfg: dict | None = None) -> dict:
+         sched_cfg: dict | None = None,
+         intake_repro_pending: Callable[[], list[dict]] | None = None,
+         intake_repro: Callable[[str, str], Any] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0)."""
     sr = Path(state_root)
     _private_dir(ap_dir(sr))
@@ -853,7 +1047,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
         except BlockingIOError:
             return {"busy": True, "message": "another tick running"}
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
-                     resolve_repo, sched_cfg)
+                     resolve_repo, sched_cfg, intake_repro_pending, intake_repro)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -868,11 +1062,12 @@ def _phase(out: dict, sr: Path, name: str, fn: Callable[..., Any], *args: Any) -
         return None
 
 
-def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg) -> dict:
+def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
+          intake_repro_pending=None, intake_repro=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "defaults_applied": [],
-        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [],
+        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [],
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -909,11 +1104,12 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                 except Exception as exc:  # noqa: BLE001 - quota resumes are skipped, the rest goes on
                     out["warnings"].append(f"scheduling config unusable: {exc}")
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
-                     intake_ready, sched_cfg, now, out)
+                     intake_ready, sched_cfg, now, out, intake_repro_pending)
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
             _phase(out, sr, "new_work", _new_background, c)
-        _phase(out, sr, "finished", _finished, sr, store, items, out)
+            _phase(out, sr, "repro", _new_repro, c)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "prune", _prune, sr, store, now)
         out["items_opened"] = items.opened

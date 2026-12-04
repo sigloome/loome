@@ -756,6 +756,160 @@ class FinishedTests(Base):
         self.assertIn("quota_attempts", items[0]["title"])
 
 
+class ReproTests(Base):
+    """[AP-TICK.AC34..AC36] a bug a rule will accept and start once it is reproduced gets one repro run
+    (IN-530896d6): the tick records the reproduction from the run's result file, or tells the owner."""
+
+    def setUp(self):
+        super().setUp()
+        self.recorded: list[tuple[str, str]] = []
+
+    def pending(self):
+        return [{"id": "b1", "alias": "IN-1", "title": "login broken", "kind": "bug", "summary": "s",
+                 "repos": ["r"]}]
+
+    def record(self, item_id, evidence):
+        self.recorded.append((item_id, evidence))
+
+    def kw(self, repo=None, ready=(), **extra):
+        return dict(intake_ready=lambda: list(ready), intake_start=lambda i, k: self.started_items.append((i, k)),
+                    resolve_repo=lambda n: repo, intake_repro_pending=self.pending, intake_repro=self.record,
+                    **extra)
+
+    def repro_row(self, run_id, status, result=None, ap=None, **fields):
+        path = self.sr / "autopilot" / "worktrees" / f"repro-{run_id}"
+        path.mkdir(parents=True)
+        git("init", "-q", "-b", f"autopilot/repro-{run_id}", cwd=path)
+        if result is not None:
+            (path / autopilot.REPRO_RESULT).write_text(json.dumps(result), encoding="utf-8")
+        self.mk(run_id, status, intake_ref="b1", worktree=str(path), branch=f"autopilot/repro-{run_id}",
+                start_args={**fields.pop("start_args", {}), "autopilot": {
+                    "repro": {"id": "b1", "alias": "IN-1", "title": "login broken"}, **(ap or {})}},
+                **fields)
+        return path
+
+    def test_ap_tick_ac34_pending_bug_gets_one_repro_run_in_its_own_clone(self):
+        """[AP-TICK.AC34] one `repro` run in a remote-less clone, no `intake start`, never a second attempt."""
+        repo = self.make_repo()
+        self.tick(**self.kw(repo))
+        row, = self.store().list_runs(kind="background")
+        self.assertEqual(row["intake_ref"], "b1")
+        args = self.launched[0][0]
+        self.assertEqual(args[args.index("--task-type") + 1], "repro")
+        self.assertIn("--write", args)
+        self.assertNotIn("--kind", args)
+        self.assertEqual(self.started_items, [])
+        self.assertEqual(autopilot._git_branch(row["worktree"]), "autopilot/repro-IN-1")
+        remotes = subprocess.run(["git", "-C", row["worktree"], "remote"], capture_output=True, text=True).stdout
+        self.assertEqual(remotes.strip(), "")
+        prompt = Path(row["start_args"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn(autopilot.REPRO_RESULT, prompt)
+        self.assertIn("IN-1", prompt)
+        self.assertEqual(self.recorded, [])
+        # The run ended without a result and the bug is still pending: it is never launched again.
+        self.store().transition(row["run_id"], ["running"], "ready")
+        self.tick(**self.kw(repo))
+        self.tick(**self.kw(repo))
+        self.assertEqual(len(self.launched), 1)
+        self.assertEqual(len(self.open_items("H1")), 1)
+
+    def test_ap_tick_ac34_an_existing_repro_row_or_an_unreadable_attempts_file_starts_nothing(self):
+        """[AP-TICK.AC34] a repro row of the item counts as its attempt; a damaged attempts file is never overwritten."""
+        repo = self.make_repo()
+        self.repro_row("old", "ready", ap={"processed": "ready", "repro_done": True})
+        self.tick(**self.kw(repo))
+        self.assertEqual(self.launched, [])
+        self.store().delete_run("old")
+        (self.sr / "autopilot" / "repro-attempts.json").write_text("not json", encoding="utf-8")
+        out = self.tick(**self.kw(repo))
+        self.assertEqual(self.launched, [])
+        self.assertTrue(any("repro-attempts" in w for w in out["warnings"]))
+        self.assertEqual((self.sr / "autopilot" / "repro-attempts.json").read_text(encoding="utf-8"), "not json")
+
+    def test_ap_tick_ac34_ready_dev_work_goes_first(self):
+        """[AP-TICK.AC34] with one background slot an accepted ready item starts before a repro run."""
+        repo = self.make_repo()
+        ready = [{"id": "i1", "alias": "IN-9", "title": "t", "kind": "feature", "summary": None, "repos": ["r"]}]
+        self.tick(**self.kw(repo, ready=ready))
+        self.assertEqual(self.started_items, [("i1", "IN-9")])
+        self.assertEqual([r["intake_ref"] for r in self.store().list_runs(kind="background")], ["i1"])
+
+    def test_ap_tick_ac35_reproduced_result_records_the_repro_once_and_removes_the_clone(self):
+        """[AP-TICK.AC35] a ready repro run whose result says reproduced is recorded once; no H4, no item."""
+        path = self.repro_row("r1", "ready", {"reproduced": True, "evidence": "tests/test_login.py fails"})
+        out = self.tick(**self.kw())
+        self.tick(**self.kw())
+        self.assertEqual(self.recorded, [("b1", "tests/test_login.py fails")])
+        self.assertEqual(out["reproduced"], [{"run_id": "r1", "item": "b1"}])
+        self.assertFalse(path.exists())
+        self.assertEqual(hitl.list_items(self.sr), [])
+
+    def test_ap_tick_ac37_a_handled_repro_row_never_blocks_the_dev_run(self):
+        """[AP-TICK.AC37] once a failed repro run is handled, the item starts when it becomes ready."""
+        repo = self.make_repo()
+        self.repro_row("r1", "manual", error_code="spawn_failed")
+        self.tick(**self.kw(repo))
+        ready = [{"id": "b1", "alias": "IN-1", "title": "login broken", "kind": "bug", "summary": None, "repos": ["r"]}]
+        self.tick(**self.kw(repo, ready=ready))
+        self.assertEqual(self.started_items, [("b1", "IN-1")])
+
+    def test_ap_tick_ac37_escalated_repro_row_still_gets_the_notice(self):
+        """[AP-TICK.AC37] a repro row `_escalate` made manual (H6 already open) also gets the needs_info notice."""
+        path = self.repro_row("esc", "manual", error_code="resume_attempts", ap={"processed": "manual"})
+        self.tick(**self.kw())
+        self.assertEqual(len(self.open_items("H1")), 1)
+        self.assertFalse(path.exists())
+
+    def test_ap_tick_ac37_repro_run_denials_are_raised_like_any_run(self):
+        """[AP-TICK.AC37] a repro run's denied requests open the usual GATE item."""
+        self.repro_row("den", "ready", {"reproduced": True, "evidence": "fails"},
+                       start_args={"denials": [{"tool": "Bash", "source": "user"}]})
+        out = self.tick(**self.kw())
+        self.assertEqual(len(self.open_items("GATE")), 1)
+        self.assertEqual(out["denials"], [{"run_id": "den", "tool": "Bash", "class": "GATE"}])
+        self.assertEqual(self.recorded, [("b1", "fails")])
+
+    def test_ap_tick_ac37_a_fifo_or_oversize_result_does_not_hang_or_count(self):
+        """[AP-TICK.AC37] the result must be a small regular file: a FIFO or an oversize file is no result."""
+        fifo = self.repro_row("fifo", "ready")
+        os.mkfifo(fifo / autopilot.REPRO_RESULT)
+        big = self.repro_row("big", "ready")
+        (big / autopilot.REPRO_RESULT).write_text(json.dumps({"reproduced": True, "evidence": "x" * 20000}))
+        t = threading.Thread(target=self.tick, kwargs=self.kw(), daemon=True)
+        t.start()
+        t.join(30)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(self.recorded, [])
+        self.assertEqual(len(self.open_items("H1")), 2)
+
+    def test_ap_tick_ac36_no_reproduction_tells_the_owner_once_and_records_nothing(self):
+        """[AP-TICK.AC36] not reproduced, no or bad result, a failed run or a failed record: one notice each."""
+        paths = [self.repro_row("no", "ready", {"reproduced": False, "evidence": "passes on main"}),
+                 self.repro_row("none", "ready"),
+                 self.repro_row("empty", "ready", {"reproduced": True, "evidence": " "}),
+                 self.repro_row("bad", "manual", error_code="spawn_failed")]
+        link = self.repro_row("link", "ready")
+        target = self.tmp / "elsewhere.json"
+        target.write_text(json.dumps({"reproduced": True, "evidence": "x"}), encoding="utf-8")
+        os.symlink(target, link / autopilot.REPRO_RESULT)
+        self.tick(**self.kw())
+        self.tick(**self.kw())
+        self.assertEqual(self.recorded, [])
+        items = hitl.list_items(self.sr)
+        self.assertEqual(len(items), 5)
+        self.assertEqual({i["hitl_type"] for i in items}, {"triage_decision"})
+        self.assertEqual(self.open_items("H6"), [])
+        self.assertTrue(all("needs_info" in i["body"] and "IN-1" in i["title"] for i in items))
+        self.assertFalse(any(p.exists() for p in [*paths, link]))
+
+        def boom(item_id, evidence):
+            raise RuntimeError("item is no longer new")
+        self.repro_row("late", "ready", {"reproduced": True, "evidence": "fails"})
+        out = self.tick(**{**self.kw(), "intake_repro": boom})
+        self.assertEqual(len(hitl.list_items(self.sr)), 6)
+        self.assertTrue(any("late" in w for w in out["warnings"]))
+
+
 def tree_hash(root: Path) -> dict:
     out = {}
     for p in sorted(root.rglob("*")):
@@ -870,6 +1024,21 @@ class HooksTests(DeliveryTestCase):
         self.assertEqual(hooks["resolve_repo"]("svc"), sibling.resolve())
         hooks["intake_start"](ready[0]["id"], "k1")
         self.assertEqual(self.ok("intake", "show", ok["alias"])["status"], "linked")
+
+    def test_ap_tick_ac34_repro_pending_and_record_closures(self):
+        """[AP-TICK.AC34] only new bugs a rule will auto-start once reproduced are pending; recording one starts the rule."""
+        bug = self.add("m7", "export crashes", "chat", "--requester", "alice", "--kind", "bug", "--repo", "svc")
+        self.add("m8", "member bug", "chat", "--requester", "bob", "--kind", "bug", "--repo", "svc")
+        self.add("m9", "owner feature", "chat", "--requester", "alice", "--kind", "feature", "--repo", "svc")
+        self.add("m10", "telemetry bug", "chat", "--requester", "alice", "--kind", "bug", "--repo", "svc",
+                 "--bucket", "telemetry")
+        hooks = self.hooks()
+        pending = hooks["intake_repro_pending"]()
+        self.assertEqual([(i["alias"], i["repos"], i["kind"]) for i in pending], [(bug["alias"], ["svc"], "bug")])
+        hooks["intake_repro"](pending[0]["id"], "failing test tests/test_export.py")
+        item = self.ok("intake", "show", bug["alias"])
+        self.assertEqual((item["status"], item["auto_start"], item["repro"]["by"]), ("accepted", True, "autopilot"))
+        self.assertEqual(hooks["intake_repro_pending"](), [])
 
 
 class RunnerPortTests(unittest.TestCase):
