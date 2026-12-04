@@ -477,9 +477,13 @@ class IntakeSyncTestCase(SyncTestCase):
             return orig_records_sync(user_scope, pull_only=pull_only, no_push=no_push, out=out)
 
         old_env = dict(os.environ)
+        old_cwd = os.getcwd()
         os.environ.update(env_b)
         os.environ["LOOME_DATA_CLI"] = str(home_b / ".loome" / "core" / "store" / "loome_data.py")
         sync.records_sync = raced_sync
+        # Run as machine B does, from its project: the data CLI finds its store from the cwd,
+        # so a checkout with its own .loome/ must not stand in for B's.
+        os.chdir(target_b)
         try:
             conf_b = delivery_cfg.load(str(target_b / ".loome" / "config" / "project.json"), cwd=target_b)
             db_b = data_mod.Data(None)
@@ -491,6 +495,7 @@ class IntakeSyncTestCase(SyncTestCase):
             with self.assertRaises(intake_mod.IntakeError) as ctx:
                 intake_sync.claim_start(q_b, args_b, conf_b.workdir, conf_b.root, None)
         finally:
+            os.chdir(old_cwd)
             sync.records_sync = orig_records_sync
             os.environ.clear()
             os.environ.update(old_env)
