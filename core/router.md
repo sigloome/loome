@@ -25,7 +25,7 @@ Read this before starting a task in an environment that uses loome. It holds the
 - **Other repos' rules**: before working in a business repo, read its `AGENTS.md` (or equivalent); it still applies under loome.
 - **Record numbers:** use `number` (`D-258`, `IN-20261128-001`), `alias` only when there is none; `full_number` when shown as the command ref and in cross-iteration reports.
 - **Looking up recorded decisions** ([iteration-record.md](delivery-workflow/docs/iteration-record.md)): report only still-in-force decisions the change must obey, one line per effect. Query the store first, from the project dir: `python3 -B <loome>/core/delivery-workflow/delivery.py data q --kind decision --brief --text <word> --text <other word>` (repeat `--text` for OR; `--linked <iteration>` for one iteration), then `data get <ref> <ref>` (`--brief` omits `user_words`/`scopes`); read each `revised_by` reviser. Markdown only if the store is empty or fails, following supersede/revise chains. Omit related or background decisions.
-- **Code comments are in English**; loome docs and skills too, by default.
+- **Language**: code comments in English; docs and skills too, by default. Reply in the language of the user's latest message, not loome's.
 - **No secrets in docs**: no passwords, tokens, private keys, cookies, full auth config or real user data.
 - **Skill outputs** ([rules/artifact-placement.md](rules/artifact-placement.md)): skill dirs are read-only; outputs go to project docs, state root, user state or temp dirs by audience and lifetime.
 - **Feedback chain without hooks**: hosts without session-start hooks run `python3 -B <loome>/core/delivery-workflow/delivery.py pipeline status` before chain-related work.
