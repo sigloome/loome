@@ -60,7 +60,7 @@ When: `S` single-prompt mode, `B` batch audit mode, `A` applying an approved cha
    ```
 
    Pass `--host <host>` (repeatable or comma-separated) to audit one host, or omit it (`--host all`) to audit every installed host adapter that has local logs or transcripts. Pass `--project-root <path>` when auditing outside the target project's git top-level.
-2. **Review the classification.** Inspect redacted examples in `permissions.json` and nudge tails in `nudges.json` against [references/rubric.md](references/rubric.md) and each host's `guide.md`. Generic buckets (such as `shell other` and `rm -rf`) require checking the actual commands before assigning `A`/`B`/`C`.
+2. **Review the classification.** Inspect redacted examples in `permissions.json` and nudge candidates (`text` and `tail`) in `nudges.json` against [references/rubric.md](references/rubric.md) and each host's `guide.md`. Generic buckets (such as `shell other`, `rm -rf`, and `unclassified` short-reply nudges) require checking the actual commands or assistant tails before assigning `A`/`B`/`C` or nudge reasons.
 3. **Write `report.md`** in the same result directory satisfying PP-8 and PP-9 (and PP-10 if a prior audit exists).
 4. **Propose changes one by one** satisfying PP-5, PP-6, and PP-7. Apply each approved change only through the mechanism documented in the relevant host's `guide.md` (or loome's config layers).
 

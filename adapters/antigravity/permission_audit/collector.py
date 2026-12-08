@@ -27,6 +27,8 @@ from pathlib import Path
 HOST = "antigravity"
 
 SANDBOX_ERR = re.compile(r"There were sandbox errors that may or may not be related to the failure", re.I)
+NONZERO_EXIT_RE = re.compile(r"(?:^|\n)\s*(?:Command exited with code|Process exited with code|exit code[: ]+)\s*([1-9]\d*)", re.I)
+TOOL_ERR_RE = re.compile(r"Encountered error in tool execution", re.I)
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 META_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.S)
 SETTINGS_RE = re.compile(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", re.S)
@@ -77,6 +79,8 @@ def _tool_kind(name: str) -> str:
         return "read"
     if name == "ask_question":
         return "question"
+    if name == "ExitPlanMode":
+        return "plan"
     if name.startswith("mcp__") or "/" in name:
         return "mcp"
     return "other"
@@ -91,7 +95,7 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
     local_tz = helpers["LOCAL_TZ"]
     parse_iso = helpers["parse_iso"]
     safe_within = helpers["safe_within"]
-    nudge_re = helpers["NUDGE"]
+    is_nudge_candidate = helpers["is_nudge_candidate"]
     classify_nudge = helpers["classify_nudge"]
 
     transcripts: list[tuple[str, str, Path]] = []
@@ -124,8 +128,12 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
             continue
 
         n_sessions += 1
+        after_agent_turn = False
         last_asst = ""
         last_tool_kind = None
+        last_wrap = None
+        last_tool_error = False
+        pending_background = False
         pending_calls: list[dict] = []
 
         try:
@@ -159,18 +167,26 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
 
                 if stype == "PLANNER_RESPONSE":
                     pending_calls = []
-                    last_tool_kind = None
                     content = step.get("content")
                     tcs = step.get("tool_calls") or []
                     if isinstance(content, str) and content.strip():
                         last_asst = content
+                        after_agent_turn = True
+                        last_tool_kind = None
                     for ci, tc in enumerate(tcs):
                         if not isinstance(tc, dict):
                             continue
+                        after_agent_turn = True
+                        last_tool_error = False
                         name = str(tc.get("name") or "")
                         args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
                         tk = _tool_kind(name)
                         last_tool_kind = tk
+                        if name.endswith("wrap_up"):
+                            ask_val = _as_str(args.get("ask")).strip()
+                            last_wrap = {"ask": ask_val} if ask_val else {}
+                        if name in ("invoke_subagent", "run_workflow"):
+                            pending_background = True
                         bypass = _is_truthy(args.get("BypassSandbox")) if name == "run_command" else False
                         cmd = _as_str(args.get("CommandLine") or args.get("Path"))
                         desc = _as_str(args.get("toolSummary"))
@@ -232,6 +248,10 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                 elif stype == "GENERIC" and source == "MODEL" and pending_calls:
                     call = pending_calls.pop(0)
                     out_txt = str(step.get("content") or "")
+                    last_tool_error = bool(
+                        (call["name"] == "run_command" and NONZERO_EXIT_RE.search(out_txt))
+                        or TOOL_ERR_RE.search(out_txt)
+                    )
                     if call["emitted"] is not None:
                         call["emitted"]["result"] = out_txt[:1200]
                     elif (
@@ -258,15 +278,23 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                                 "mech_hint": "sandbox-error",
                             }
                         )
+                elif stype == "USER_INPUT" and source != "USER_EXPLICIT":
+                    # Non-explicit USER_INPUT carries system wakeups (for example completed background tasks).
+                    pending_background = False
                 elif source == "USER_EXPLICIT" and stype == "USER_INPUT":
                     pending_calls = []
                     txt = _extract_user_text(str(step.get("content") or ""))
                     nkey = (surface, conv_id, step_idx)
-                    if ts >= since and txt and nkey not in seen_nudges and (
-                        nudge_re.match(txt) or (len(txt) <= 6 and "继续" in txt)
+                    if ts >= since and nkey not in seen_nudges and is_nudge_candidate(
+                        txt, after_agent_turn=after_agent_turn
                     ):
                         seen_nudges.add(nkey)
-                        why, cont_like = classify_nudge(txt, last_asst, last_tool_kind, None)
+                        why = classify_nudge(
+                            last_tool_kind,
+                            last_wrap,
+                            last_tool_error=last_tool_error,
+                            pending_background=pending_background,
+                        )
                         nudges.append(
                             {
                                 "host": HOST,
@@ -275,13 +303,16 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                                 "session": f"{surface}:{conv_id}",
                                 "text": txt[:40],
                                 "why": why,
-                                "cont_like": cont_like,
-                                "ask": "",
+                                "ask": _as_str((last_wrap or {}).get("ask")) if why.startswith("wrap") else "",
                                 "tail": last_asst[-1200:],
                             }
                         )
+                    after_agent_turn = False
                     last_asst = ""
                     last_tool_kind = None
+                    last_wrap = None
+                    last_tool_error = False
+                    pending_background = False
 
     notes = []
     if n_sessions:

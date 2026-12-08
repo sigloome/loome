@@ -34,6 +34,7 @@ SANDBOX_ERR = re.compile(
     re.I,
 )
 EXIT_ZERO_RE = re.compile(r"(?i)(?:process exited with code|exit code[:\s]+)\s*0\b")
+NONZERO_EXIT_RE = re.compile(r"(?:^|\n)\s*(?:Process exited with code|exit code[: ]+)\s*([1-9]\d*)", re.I)
 INJECTED_PREFIXES = (
     "# AGENTS.md instructions",
     "<environment_context",
@@ -60,6 +61,8 @@ def _tool_kind(name: str) -> str:
         return "write"
     if name.startswith(QUESTION_TOOL_PREFIX):
         return "question"
+    if name == "ExitPlanMode":
+        return "plan"
     if name.startswith("mcp__") or "/" in name:
         return "mcp"
     return "other"
@@ -101,7 +104,7 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
     local_tz = helpers["LOCAL_TZ"]
     parse_iso = helpers["parse_iso"]
     safe_within = helpers["safe_within"]
-    nudge_re = helpers["NUDGE"]
+    is_nudge_candidate = helpers["is_nudge_candidate"]
     classify_nudge = helpers["classify_nudge"]
 
     rollouts: list[tuple[Path, bool]] = []
@@ -134,8 +137,11 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
         policy = None
         calls: dict[str, dict] = {}
         emitted_by_call: dict[str, dict] = {}
+        after_agent_turn = False
         last_asst = ""
         last_tool_kind = None
+        last_wrap = None
+        last_tool_error = False
         last_ts = None
 
         try:
@@ -172,7 +178,13 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                         policy = p["approval_policy"]
                 elif t == "event_msg":
                     et = str(p.get("type") or "")
-                    if et.endswith(APPROVAL_SUFFIX) and ts and ts >= since:
+                    if et == "turn_aborted" and p.get("reason") == "interrupted":
+                        after_agent_turn = False
+                        last_asst = ""
+                        last_tool_kind = None
+                        last_wrap = None
+                        last_tool_error = False
+                    elif et.endswith(APPROVAL_SUFFIX) and ts and ts >= since:
                         kind_prefix = et[: -len(APPROVAL_SUFFIX)] or "other"
                         call_id = str(p.get("call_id") or f"{session_id}:{idx}")
                         if kind_prefix == "exec":
@@ -216,11 +228,15 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                 elif t == "response_item":
                     pt = p.get("type")
                     if pt in ("function_call", "custom_tool_call"):
+                        after_agent_turn = True
+                        last_tool_error = False
                         name = str(p.get("name") or "")
                         call_id = str(p.get("call_id") or p.get("id") or f"{session_id}:{idx}")
                         args = _parse_args(p.get("arguments") or p.get("input"))
                         tk = _tool_kind(name)
                         last_tool_kind = tk
+                        if name.endswith("wrap_up"):
+                            last_wrap = args
                         cmd = _format_cmd(args.get("cmd") or args.get("command") or args.get("file_path") or "")
                         calls[call_id] = {"ts": ts, "name": name, "tk": tk, "args": args, "cmd": cmd}
 
@@ -281,6 +297,11 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                     elif pt in ("function_call_output", "custom_tool_call_output"):
                         call_id = str(p.get("call_id") or "")
                         out_txt = str(p.get("output") or "")
+                        info_for_err = calls.get(call_id)
+                        last_tool_error = bool(
+                            p.get("is_error") is True
+                            or (info_for_err and info_for_err["tk"] == "shell" and NONZERO_EXIT_RE.search(out_txt))
+                        )
                         if call_id in emitted_by_call:
                             emitted_by_call[call_id]["result"] = out_txt[:1200]
                         elif call_id in calls and SANDBOX_ERR.search(out_txt) and not EXIT_ZERO_RE.search(out_txt):
@@ -309,17 +330,23 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                         txt = _text(p.get("content"))
                         if txt.strip():
                             last_asst = txt
+                            after_agent_turn = True
                             last_tool_kind = None
                     elif pt == "message" and p.get("role") == "user":
                         txt = _text(p.get("content")).strip()
                         if not txt or txt.startswith(INJECTED_PREFIXES):
                             continue
-                        if ts and ts >= since and (nudge_re.match(txt) or (len(txt) <= 6 and "继续" in txt)):
+                        if ts and ts >= since and is_nudge_candidate(txt, after_agent_turn=after_agent_turn):
                             ts_iso = ts.astimezone(local_tz).isoformat()
                             nkey = (session_id, ts_iso, txt[:40])
                             if nkey not in seen_nudges:
                                 seen_nudges.add(nkey)
-                                why, cont_like = classify_nudge(txt, last_asst, last_tool_kind, None)
+                                why = classify_nudge(
+                                    last_tool_kind,
+                                    last_wrap,
+                                    last_tool_error=last_tool_error,
+                                    pending_background=False,
+                                )
                                 nudges.append(
                                     {
                                         "host": HOST,
@@ -328,13 +355,15 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                                         "session": session_id,
                                         "text": txt[:40],
                                         "why": why,
-                                        "cont_like": cont_like,
-                                        "ask": "",
+                                        "ask": str((last_wrap or {}).get("ask") or "") if why.startswith("wrap") else "",
                                         "tail": last_asst[-1200:],
                                     }
                                 )
+                        after_agent_turn = False
                         last_asst = ""
                         last_tool_kind = None
+                        last_wrap = None
+                        last_tool_error = False
 
     notes = []
     if n_sessions:

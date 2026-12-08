@@ -2,9 +2,12 @@
 """Signal hook: append redacted session signals to `<state-root>/feedback/events/<yyyy-mm>.jsonl`.
 
 Modes (argv[1]):
-  tool          - post_tool_use hook: records tool errors when tool_response signals an error.
+  tool          - post_tool_use hook: records tool errors when tool_response signals an error,
+                  and tracks whether the current turn ended with a structured question tool.
   tool-failure  - post_tool_use_failure hook: records explicit tool failures.
-  prompt        - user_prompt_submit hook: records nudges and user corrections (redacted; never raw text).
+  stop          - stop hook: marks the session as waiting for user input after an agent stop.
+  prompt        - user_prompt_submit hook: records structural short-reply nudges after an agent
+                  stop without a structured question (redacted; never raw text).
   permission    - permission_request hook: records permission prompt events.
 
 Privacy (design §5.4):
@@ -36,19 +39,74 @@ import signals as sig_mod  # noqa: E402
 # Presets whose `signals` stage is enabled (design §3.2). Unknown presets stay off (PS-1).
 SIGNALS_ON_PRESETS = ("standard@1", "full@1")
 INTERACTIVE_DECISION_TOOLS = ("AskUserQuestion",)
+STRUCTURED_QUESTION_TOOLS = ("AskUserQuestion", "ExitPlanMode")
+# Hosts without a hook bridge may forward `request_user_input*` directly on PostToolUse.
+STRUCTURED_QUESTION_PREFIXES = ("request_user_input",)
+SHORT_REPLY_MAX_LEN = 20
+_TURN_STATE_LIMIT = 200
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
-NUDGE_RE = re.compile(
-    r"^\s*(继续|继续吧|接着|接着做|接着来|然后呢|好的?[，,]?\s*继续|嗯[，,]?继续|你停了|怎么停了|"
-    r"go on|continue|keep going|carry on|proceed|ok,? continue)[。.!！~]*\s*$",
-    re.I,
-)
-CORRECTION_RE = re.compile(
-    r"^\s*(不对|错了|不是这样|别这样|不要这样|你搞错了|搞错了|不是这个|停止|停下|"
-    r"wrong|no[,.!]?\s+(?:don't|do not|stop|that's wrong|not like that)|"
-    r"stop doing that|that's not what i asked)",
-    re.I,
-)
+
+def _is_structured_question_tool(tool_name: str, tool_input: dict) -> bool:
+    if tool_name in STRUCTURED_QUESTION_TOOLS:
+        return True
+    if any(tool_name.startswith(p) for p in STRUCTURED_QUESTION_PREFIXES):
+        return True
+    if tool_name.endswith("wrap_up") and bool(tool_input.get("ask")):
+        return True
+    return False
+
+
+def _is_short_reply_candidate(text: str) -> bool:
+    """Structural check only: non-empty reply <= SHORT_REPLY_MAX_LEN, excluding protocol commands/tags."""
+    s = text.strip()
+    if not s or len(s) > SHORT_REPLY_MAX_LEN:
+        return False
+    return not s.startswith(("/", "<"))
+
+
+def _turn_state_path(state_root: Path) -> Path:
+    return sig_mod.feedback_dir(state_root) / "turn_state.json"
+
+
+def _save_turn_state(path: Path, state: dict) -> None:
+    if len(state) > _TURN_STATE_LIMIT:
+        items = sorted(
+            state.items(),
+            key=lambda kv: str((kv[1] or {}).get("at") or "") if isinstance(kv[1], dict) else "",
+        )
+        state = dict(items[-_TURN_STATE_LIMIT:])
+    sig_mod._write_atomic(path, json.dumps(state, ensure_ascii=False, sort_keys=True) + "\n", mode=0o600)
+
+
+def _update_turn_state(state_root: Path, key: str, *, stopped: bool | None = None,
+                       structured_ask: bool | None = None, ts: str = "") -> None:
+    path = _turn_state_path(state_root)
+    with sig_mod._feedback_lock(state_root):
+        state = _load_json(path)
+        prev = state.get(key) if isinstance(state.get(key), dict) else {}
+        next_stopped = prev.get("stopped", False) if stopped is None else stopped
+        next_ask = prev.get("structured_ask", False) if structured_ask is None else structured_ask
+        if not next_stopped and not next_ask:
+            if key not in state:
+                return
+            state.pop(key, None)
+        else:
+            state[key] = {"stopped": bool(next_stopped), "structured_ask": bool(next_ask), "at": ts}
+        _save_turn_state(path, state)
+
+
+def _consume_turn_state(state_root: Path, key: str) -> tuple[bool, bool]:
+    path = _turn_state_path(state_root)
+    if path.is_symlink() or not path.is_file():
+        return False, False
+    with sig_mod._feedback_lock(state_root):
+        state = _load_json(path)
+        prev = state.pop(key, None)
+        if not isinstance(prev, dict):
+            return False, False
+        _save_turn_state(path, state)
+        return bool(prev.get("stopped")), bool(prev.get("structured_ask"))
 
 
 def _load_json(path: Path) -> dict:
@@ -220,8 +278,17 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     cmd_head = _command_head(tool_input)
 
+    sr = state_root if state_root is not None else _resolve_state_root(install_root)
+    session_key = f"{host}:{session_id}"
+
     event: dict | None = None
     if mode == "tool":
+        if _is_structured_question_tool(tool_name, tool_input):
+            _update_turn_state(sr, session_key, stopped=False, structured_ask=True, ts=ts)
+        else:
+            # Clear prior turn state once the agent invokes a non-question tool.
+            if _turn_state_path(sr).is_file():
+                _update_turn_state(sr, session_key, stopped=False, structured_ask=False, ts=ts)
         is_err, err_text = _error_from_response(payload)
         if not is_err:
             return False
@@ -234,6 +301,8 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
             "detail": f"{tool_name or 'tool'}: {err_text}",
         }
     elif mode == "tool-failure":
+        if _turn_state_path(sr).is_file():
+            _update_turn_state(sr, session_key, stopped=False, structured_ask=False, ts=ts)
         err_text = str(payload.get("error") or payload.get("message") or "tool failure")
         err_class = str(payload.get("error_class") or "tool_error")
         features = {"tool": tool_name or "unknown", "error_class": err_class}
@@ -244,6 +313,9 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
             "kind": "tool_error", "features": features,
             "detail": f"{tool_name or 'tool'}: {err_text}",
         }
+    elif mode == "stop":
+        _update_turn_state(sr, session_key, stopped=True, ts=ts)
+        return False
     elif mode == "permission":
         if tool_name in INTERACTIVE_DECISION_TOOLS:
             return False
@@ -259,24 +331,18 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
         text = str(payload.get("prompt") or payload.get("user_prompt") or payload.get("message") or "").strip()
         if not text:
             return False
-        if NUDGE_RE.match(text):
+        stopped, structured_ask = _consume_turn_state(sr, session_key)
+        if stopped and not structured_ask and _is_short_reply_candidate(text):
             event = {
                 "at": ts, "host": host, "session": session_id, "repo": repo,
-                "kind": "nudge", "features": {"mech": "continue_nudge"},
-                "detail": "user sent a continue nudge",
-            }
-        elif CORRECTION_RE.match(text):
-            event = {
-                "at": ts, "host": host, "session": session_id, "repo": repo,
-                "kind": "correction", "features": {"mech": "user_correction"},
-                "detail": "user corrected previous agent action",
+                "kind": "nudge", "features": {"mech": "short_reply_after_stop"},
+                "detail": "short user reply after agent stop without structured question",
             }
         else:
             return False
     else:
         return False
 
-    sr = state_root if state_root is not None else _resolve_state_root(install_root)
     sig_mod.append_event(sr, event)
     return True
 
@@ -284,7 +350,7 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     mode = argv[0] if argv else ""
-    if mode not in ("tool", "tool-failure", "prompt", "permission"):
+    if mode not in ("tool", "tool-failure", "stop", "prompt", "permission"):
         return 0
     try:
         raw = sys.stdin.read()

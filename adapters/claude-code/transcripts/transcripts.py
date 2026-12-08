@@ -257,17 +257,13 @@ def count(path: Path) -> dict:
 
 # --- automatic feedback chain: signal event emission (design §5.1, §12 step 3) ---
 
-_NUDGE_RE = re.compile(
-    r"^\s*(继续|继续吧|接着|接着做|接着来|然后呢|好的?[，,]?\s*继续|嗯[，,]?继续|你停了|怎么停了|"
-    r"go on|continue|keep going|carry on|proceed|ok,? continue)[。.!！~]*\s*$",
-    re.I,
-)
-_CORRECTION_RE = re.compile(
-    r"^\s*(不对|错了|不是这样|别这样|不要这样|你搞错了|搞错了|不是这个|停止|停下|"
-    r"wrong|no[,.!]?\s+(?:don't|do not|stop|that's wrong|not like that)|"
-    r"stop doing that|that's not what i asked)",
-    re.I,
-)
+_SHORT_REPLY_MAX_LEN = 20
+_STRUCTURED_ASK_TOOLS = ("AskUserQuestion", "ExitPlanMode")
+
+
+def _is_short_reply(text: str) -> bool:
+    s = text.strip()
+    return bool(s) and len(s) <= _SHORT_REPLY_MAX_LEN and not s.startswith(("/", "<"))
 
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -345,6 +341,9 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
     events: list[dict] = []
 
     def _scan_file(file_path: Path, *, include_prompts: bool) -> None:
+        after_agent_turn = False
+        last_tool_kind: str | None = None
+        has_wrap_ask = False
         for rec in read_jsonl(file_path):
             ts = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else ""
             # A forked or resumed session copies earlier records, sessionId included, into a new
@@ -356,10 +355,27 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
             content = (rec.get("message") or {}).get("content")
             if t == "assistant" and isinstance(content, list):
                 for b in content:
-                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("type")
+                    if bt == "tool_use":
                         tid = b.get("id")
+                        name = b.get("name") or "unknown"
+                        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
                         if tid:
-                            tool_calls[tid] = (b.get("name") or "unknown", _cmd_head(b.get("input")))
+                            tool_calls[tid] = (name, _cmd_head(inp))
+                        if include_prompts and not rec.get("isSidechain"):
+                            after_agent_turn = True
+                            if name in _STRUCTURED_ASK_TOOLS:
+                                last_tool_kind = "question" if name == ASK_TOOL else "plan"
+                            else:
+                                last_tool_kind = "other"
+                            if name.endswith("wrap_up") and bool(inp.get("ask")):
+                                has_wrap_ask = True
+                    elif bt == "text" and isinstance(b.get("text"), str) and b["text"].strip():
+                        if include_prompts and not rec.get("isSidechain"):
+                            after_agent_turn = True
+                            last_tool_kind = None
                 continue
             if t != "user":
                 continue
@@ -403,7 +419,7 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                             "detail": _redact_text(f"{tname}: {rtext}"),
                         })
                 continue
-            if not include_prompts:
+            if not include_prompts or rec.get("isSidechain"):
                 continue
             raw_text = _text(content).lstrip()
             if raw_text.startswith(INTERRUPT_PREFIX):
@@ -413,22 +429,23 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                     "subject_version": subject_version,
                     "detail": "user interrupted agent turn",
                 })
+                after_agent_turn = False
+                last_tool_kind = None
+                has_wrap_ask = False
             elif _is_human(rec):
                 stripped = raw_text.strip()
-                if _NUDGE_RE.match(stripped):
+                if (after_agent_turn and not has_wrap_ask
+                        and last_tool_kind not in ("question", "plan")
+                        and _is_short_reply(stripped)):
                     events.append({
                         "at": ts, "host": "claude-code", "session": sid, "repo": derived_repo,
-                        "kind": "nudge", "features": {"mech": "continue_nudge"},
+                        "kind": "nudge", "features": {"mech": "short_reply_after_stop"},
                         "subject_version": subject_version,
-                        "detail": "user sent a continue nudge",
+                        "detail": "short user reply after agent stop without structured question",
                     })
-                elif _CORRECTION_RE.match(stripped):
-                    events.append({
-                        "at": ts, "host": "claude-code", "session": sid, "repo": derived_repo,
-                        "kind": "correction", "features": {"mech": "user_correction"},
-                        "subject_version": subject_version,
-                        "detail": "user corrected previous agent action",
-                    })
+                after_agent_turn = False
+                last_tool_kind = None
+                has_wrap_ask = False
 
     _scan_file(path, include_prompts=True)
     for sub in subagent_transcripts(path):

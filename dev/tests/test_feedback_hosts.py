@@ -153,7 +153,7 @@ class ReconcileSinceDaysTests(TestsTestCase):
         proj.mkdir(parents=True)
         tx = proj / "sess-old.jsonl"
         tx.write_text(json.dumps({"type": "user", "timestamp": "2026-11-10T10:00:00Z",
-                                  "origin": {"kind": "human"}, "message": {"content": "不对，重来"}}) + "\n",
+                                  "message": {"content": "[Request interrupted by user for tool use]"}}) + "\n",
                       encoding="utf-8")
         old = time.time() - 20 * 86400
         os.utime(tx, (old, old))

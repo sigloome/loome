@@ -79,6 +79,12 @@
     },
     {
       "kind": "hook",
+      "id": "signal-stop",
+      "event": "stop",
+      "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" stop"
+    },
+    {
+      "kind": "hook",
       "id": "signal-prompt",
       "event": "user_prompt_submit",
       "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" prompt"

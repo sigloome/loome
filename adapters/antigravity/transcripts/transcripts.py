@@ -14,8 +14,9 @@ Counting rules (only counts and identifiers leave `count()`, never raw content):
 
 Signal emission (`emit_events()`, design §5.1, §10):
   Reads compact `PLANNER_RESPONSE` / `GENERIC` / `USER_INPUT` steps, pairs tool calls FIFO with
-  model tool-output steps in the same turn, and emits redacted `permission`, `tool_error`, `nudge`,
-  and `correction` events (PV-2/PV-3: never stores raw user text or secrets).
+  model tool-output steps in the same turn, and emits redacted `permission`, `tool_error`, and
+  structural `nudge` events (PV-2/PV-3: never stores raw user text or secrets). Antigravity
+  `transcript.jsonl` records no interrupt markers, so no `correction` events are emitted.
 
 Standard library only. Never follows symlinks outside `brain/`.
 """
@@ -55,18 +56,13 @@ _SANDBOX_ERR_RE = re.compile(r"There were sandbox errors that may or may not be 
 _NONZERO_EXIT_RE = re.compile(r"(?:^|\n)\s*(?:Command exited with code|Process exited with code|exit code[: ]+)\s*([1-9]\d*)", re.I)
 _TOOL_ERR_RE = re.compile(r"Encountered error in tool execution", re.I)
 
-_NUDGE_RE = re.compile(
-    r"^\s*(继续|继续吧|接着|接着做|接着来|然后呢|好的?[，,]?\s*继续|嗯[，,]?继续|你停了|怎么停了|"
-    r"go on|continue|keep going|carry on|proceed|ok,? continue)[。.!！~]*\s*$",
-    re.I,
-)
-_CORRECTION_RE = re.compile(
-    r"^\s*(不对|错了|不是这样|别这样|不要这样|你搞错了|搞错了|不是这个|停止|停下|"
-    r"wrong|no[,.!]?\s+(?:don't|do not|stop|that's wrong|not like that)|"
-    r"stop doing that|that's not what i asked)",
-    re.I,
-)
+_SHORT_REPLY_MAX_LEN = 20
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _is_short_reply(text: str) -> bool:
+    s = text.strip()
+    return bool(s) and len(s) <= _SHORT_REPLY_MAX_LEN and not s.startswith(("/", "<"))
 _AUTH_HDR_RE = re.compile(r"(?i)(authorization[\s:=]+(?:(?:bearer|basic|token)\s+))[^\s\"',;]+")
 _SEC_RE = re.compile(
     r"(?i)((?:token|secret|password|passwd|cookie|authorization|api[_-]?key|bearer|private[_-]?key)"
@@ -387,6 +383,9 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
     last_ts = fallback_ts
     pending_calls: list[dict] = []
     events: list[dict] = []
+    after_agent_turn = False
+    last_tool_kind: str | None = None
+    has_wrap_ask = False
 
     for step in read_jsonl(path):
         raw_ts = step.get("created_at")
@@ -398,12 +397,25 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
 
         if stype == "PLANNER_RESPONSE":
             pending_calls = []
+            content = step.get("content")
+            if isinstance(content, str) and content.strip():
+                after_agent_turn = True
+                last_tool_kind = None
             for tc in step.get("tool_calls") or []:
                 if not isinstance(tc, dict):
                     continue
+                after_agent_turn = True
                 raw_name = str(tc.get("name") or "unknown")
                 canon_name = _canonical_tool(raw_name)
                 args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                if raw_name in ("ask_question", "AskUserQuestion"):
+                    last_tool_kind = "question"
+                elif raw_name == "ExitPlanMode":
+                    last_tool_kind = "plan"
+                else:
+                    last_tool_kind = "other"
+                if raw_name.endswith("wrap_up") and _as_str(args.get("ask")).strip():
+                    has_wrap_ask = True
                 bypass = _is_truthy(args.get("BypassSandbox")) if raw_name == "run_command" else False
                 cmd = _as_str(args.get("CommandLine")) if raw_name == "run_command" else ""
                 chead = _command_head(cmd)
@@ -452,19 +464,17 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
             txt = _extract_user_text(str(step.get("content") or ""))
             if not txt:
                 continue
-            if _NUDGE_RE.match(txt):
+            if (after_agent_turn and not has_wrap_ask
+                    and last_tool_kind not in ("question", "plan")
+                    and _is_short_reply(txt)):
                 events.append({
                     "at": ts, "host": "antigravity", "session": session_id, "repo": derived_repo,
-                    "kind": "nudge", "features": {"mech": "continue_nudge"},
+                    "kind": "nudge", "features": {"mech": "short_reply_after_stop"},
                     "subject_version": subject_version,
-                    "detail": "user sent a continue nudge",
+                    "detail": "short user reply after agent stop without structured question",
                 })
-            elif _CORRECTION_RE.match(txt):
-                events.append({
-                    "at": ts, "host": "antigravity", "session": session_id, "repo": derived_repo,
-                    "kind": "correction", "features": {"mech": "user_correction"},
-                    "subject_version": subject_version,
-                    "detail": "user corrected previous agent action",
-                })
+            after_agent_turn = False
+            last_tool_kind = None
+            has_wrap_ask = False
 
     return events

@@ -24,18 +24,6 @@ import ledger as ledger_mod  # noqa: E402
 # Short replies cannot be deduped by string match alone (offline spike finding:
 # "Yes, fix and re-run" matched two unrelated turns).
 MIN_DISTINCTIVE_QUOTE = 20
-GENERIC_REPLIES = frozenset({
-    "yes", "no", "ok", "okay", "both", "all", "sure", "agreed", "accept",
-    "accept all", "go ahead", "yes, go ahead", "yes, fix and re-run",
-    "yes, re-run after", "yes, fix and stop", "keep, add allow",
-    "可以", "没问题", "好的", "同意", "按建议", "去掉，按建议", "是", "是的",
-    "都行", "接受", "两个都接受，记下来", "按建议，四项都同意",
-})
-
-DEFERRAL_RE = re.compile(
-    r"(?i)\b(deferred|not fixed here|not shipped|by the relayed scope|"
-    r"not in this change|to be confirmed)\b"
-)
 LOOME_PROJECT = "loome"
 
 
@@ -44,12 +32,17 @@ def norm(text: str | None) -> str:
 
 
 def is_distinctive_quote(text: str) -> bool:
-    n = norm(text)
-    return len(n) >= MIN_DISTINCTIVE_QUOTE and n not in GENERIC_REPLIES
+    return len(norm(text)) >= MIN_DISTINCTIVE_QUOTE
 
 
 def audit_loome_decisions(store_decisions: list[dict]) -> dict:
-    """Audit decided decision records of project `loome`: agent deferrals and missing `user_words`."""
+    """Audit decided decision records of project `loome` by structural metadata.
+
+    Lists every agent-decided (`decided_by` starts with `agent:`) or non-verbatim
+    (missing `user_words`) record in `deferrals` for the reviewing-decisions model
+    to inspect for unapproved agent deferrals or unconfirmed choices (DC-3), and
+    lists non-agent records missing `user_words` in `missing_verbatim`.
+    """
     deferrals = []
     missing_verbatim = []
     checked = 0
@@ -62,13 +55,13 @@ def audit_loome_decisions(store_decisions: list[dict]) -> dict:
         ref = rec.get("number") or rec.get("alias") or rec["id"]
         title = d.get("legacy_heading") or d.get("title") or ""
         text = "\n".join(str(d[k]) for k in ("question", "recommendation", "decision") if d.get(k))
-        dm = DEFERRAL_RE.search(text)
-        if dm:
-            excerpt = " ".join(text[max(0, dm.start() - 60): dm.end() + 120].split())
-            deferrals.append({"ref": ref, "heading": title, "matched_phrase": dm.group(0),
-                              "excerpt": excerpt})
-        by_agent = str(d.get("decided_by") or "").startswith("agent:") or "decided by the agent" in title.lower()
-        if not by_agent and not (d.get("user_words") or "").strip():
+        by_agent = str(d.get("decided_by") or "").startswith("agent:")
+        has_verbatim = bool((d.get("user_words") or "").strip())
+        if by_agent or not has_verbatim:
+            reason = "agent_decided" if by_agent else "missing_user_words"
+            excerpt = " ".join(text.split())[:200]
+            deferrals.append({"ref": ref, "heading": title, "reason": reason, "excerpt": excerpt})
+        if not by_agent and not has_verbatim:
             missing_verbatim.append({"ref": ref, "heading": title})
     return {"checked": checked, "deferrals": deferrals, "missing_verbatim": missing_verbatim}
 
@@ -186,9 +179,9 @@ def format_markdown(review: dict) -> str:
     ]
     da = review["doc_audit"]
     if da["deferrals"]:
-        lines.append(f"## 1. Audit: agent deferrals / unconfirmed ({len(da['deferrals'])})")
+        lines.append(f"## 1. Audit: agent-decided or non-verbatim loome decisions ({len(da['deferrals'])})")
         for i, item in enumerate(da["deferrals"], 1):
-            lines.append(f"{i}. `{item['ref']}` **{item['heading']}** — `{item['matched_phrase']}`: {item['excerpt']}")
+            lines.append(f"{i}. `{item['ref']}` **{item['heading']}** ({item['reason']}): {item['excerpt']}")
         lines.append("")
     if review["pending_pairs"]:
         lines.append(f"## 2. Unreviewed user turns ({len(review['pending_pairs'])})")

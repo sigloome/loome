@@ -328,29 +328,39 @@ class CaptureLoopTests(LoomeTestCase):
         }, self.proj)
         db = self.state_root / "data" / "loome.db"
 
-        # Two imported-style loome records: one agent deferral, one without user_words.
+        # Three loome records: one agent-decided, one human missing user_words, and one human
+        # record with user_words whose prose mentions "deferred" (must NOT be flagged by phrase).
         subprocess.run([sys.executable, str(DATA_CLI), "--db", str(db), "init"], check=True,
                        capture_output=True, text=True, env=self.env, cwd=self.proj)
         aliases = {}
         for title, extra in (
-            ("existing deferral", {"decision": "Deferred: agent postponed this without approval.",
-                                   "user_words": "keep it"}),
+            ("existing deferral", {"decision": "Agent chose default for now.",
+                                   "decided_by": "agent:developer"}),
             ("existing no words", {"decision": "Plain decision."}),
+            ("human deferred prose", {"decision": "Deferred to follow-up.",
+                                      "user_words": "Defer that piece until after v1 ships."}),
         ):
+            rec_data = {
+                "title": title, "status": "decided", "type": "process", "scope": "loome",
+                "project": "loome", "decided_by": "human:tester",
+                "legacy_heading": f"2026-11-28 ({title})", **extra,
+            }
             add = subprocess.run(
                 [sys.executable, str(DATA_CLI), "--db", str(db), "add", "decision", "--data",
-                 json.dumps({"title": title, "status": "decided", "type": "process", "scope": "loome",
-                             "project": "loome", "decided_by": "human:tester",
-                             "legacy_heading": f"2026-11-28 ({title})", **extra})],
+                 json.dumps(rec_data)],
                 capture_output=True, text=True, env=self.env, cwd=self.proj)
             self.assertEqual(add.returncode, 0, add.stdout + add.stderr)
             aliases[title] = json.loads(add.stdout)["data"]["record"]["alias"]
 
         rev = self.decisions("review")["data"]
-        self.assertEqual(len(rev["doc_audit"]["deferrals"]), 1)
-        self.assertEqual(rev["doc_audit"]["deferrals"][0]["heading"], "2026-11-28 (existing deferral)")
+        deferral_by_heading = {item["heading"]: item["reason"] for item in rev["doc_audit"]["deferrals"]}
+        self.assertEqual(deferral_by_heading, {
+            "2026-11-28 (existing deferral)": "agent_decided",
+            "2026-11-28 (existing no words)": "missing_user_words",
+        })
         self.assertEqual(len(rev["doc_audit"]["missing_verbatim"]), 1)
-        self.assertEqual(rev["stats"]["loome_decisions_checked"], 2)
+        self.assertEqual(rev["doc_audit"]["missing_verbatim"][0]["heading"], "2026-11-28 (existing no words)")
+        self.assertEqual(rev["stats"]["loome_decisions_checked"], 3)
         lid1 = rev["pending_pairs"][0]["ledger_id"]
         lid2 = rev["pending_pairs"][1]["ledger_id"]
 
@@ -378,7 +388,7 @@ class CaptureLoopTests(LoomeTestCase):
         self.assertEqual(rec2["data"]["project"], "loome")
         self.assertEqual(rec2["data"]["user_words"], exact_loome)
         self.assertEqual(rec2["data"]["repos"], ["demo_service"])
-        self.assertEqual(self.decisions("review")["data"]["stats"]["loome_decisions_checked"], 3)
+        self.assertEqual(self.decisions("review")["data"]["stats"]["loome_decisions_checked"], 4)
 
         # 3. Append missing verbatim to an existing loome record, copied from the ledger.
         app_res = self.decisions("record", "--ledger-id", lid1, "--append-verbatim",
@@ -536,6 +546,27 @@ class CaptureLoopTests(LoomeTestCase):
                        check=True, capture_output=True, text=True, env=self.env, cwd=self.proj)
         after = len(self.decisions("review")["data"]["doc_audit"]["missing_verbatim"])
         self.assertEqual(after, before - 1)
+
+    def test_review_module_uses_length_and_metadata_without_phrase_enums(self):
+        sys.path.insert(0, str(REPO / "core" / "decisions"))
+        try:
+            import review as review_mod  # noqa: PLC0415
+            self.assertFalse(hasattr(review_mod, "GENERIC_REPLIES"))
+            self.assertFalse(hasattr(review_mod, "DEFERRAL_RE"))
+            self.assertFalse(review_mod.is_distinctive_quote("x" * (review_mod.MIN_DISTINCTIVE_QUOTE - 1)))
+            self.assertTrue(review_mod.is_distinctive_quote("x" * review_mod.MIN_DISTINCTIVE_QUOTE))
+            md = review_mod.format_markdown({
+                "stats": {"pending_turns": 0, "pruned_expired": 0, "retention_days": 90,
+                          "store_decisions_checked": 1, "loome_decisions_checked": 1},
+                "doc_audit": {
+                    "deferrals": [{"ref": "D-1", "heading": "H", "reason": "agent_decided", "excerpt": "chosen"}],
+                    "missing_verbatim": [],
+                },
+                "pending_pairs": [],
+            })
+            self.assertIn("(agent_decided): chosen", md)
+        finally:
+            sys.path.remove(str(REPO / "core" / "decisions"))
 
 
 if __name__ == "__main__":

@@ -230,6 +230,18 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
              "message": {"content": "继续"}},
             {"type": "user", "timestamp": "2026-11-30T10:00:05Z", "origin": {"kind": "human"},
              "message": {"content": "不对，不要删那个secret_file"}},
+            {"type": "user", "timestamp": "2026-11-30T10:00:06Z",
+             "message": {"content": "[Request interrupted by user for tool use]"}},
+            # Structured question tool followed by a short reply must NOT emit a nudge.
+            {"type": "assistant", "timestamp": "2026-11-30T10:00:07Z",
+             "message": {"content": [{"type": "tool_use", "id": "tu3", "name": "ExitPlanMode", "input": {}}]}},
+            {"type": "user", "timestamp": "2026-11-30T10:00:08Z", "origin": {"kind": "human"},
+             "message": {"content": "ok"}},
+            # Slash command after an assistant stop must NOT emit a nudge.
+            {"type": "assistant", "timestamp": "2026-11-30T10:00:09Z",
+             "message": {"content": [{"type": "text", "text": "Ready."}]}},
+            {"type": "user", "timestamp": "2026-11-30T10:00:10Z", "origin": {"kind": "human"},
+             "message": {"content": "/compact"}},
         ]
         claude_tx.write_text("\n".join(json.dumps(x) for x in claude_lines) + "\n", encoding="utf-8")
 
@@ -258,6 +270,12 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
              "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue"}]}},
             {"type": "event_msg", "timestamp": "2026-11-30T11:00:05Z",
              "payload": {"type": "turn_aborted", "reason": "interrupted"}},
+            # Structured request_user_input followed by short reply must NOT emit a nudge.
+            {"type": "response_item", "timestamp": "2026-11-30T11:00:06Z",
+             "payload": {"type": "function_call", "call_id": "c3", "name": "request_user_input",
+                         "arguments": json.dumps({"questions": [{"question": "Proceed?"}]})}},
+            {"type": "response_item", "timestamp": "2026-11-30T11:00:07Z",
+             "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "yes"}]}},
         ]
         codex_tx.write_text("\n".join(json.dumps(x) for x in codex_lines) + "\n", encoding="utf-8")
 
@@ -283,6 +301,13 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
             ("codex", "nudge"),
             ("codex", "correction"),
         })
+        # Structural signal checks: nudges use short_reply_after_stop; corrections are interrupts only.
+        nudge_evs = [e for e in evs if e["kind"] == "nudge"]
+        self.assertEqual(len(nudge_evs), 2)
+        self.assertTrue(all(e["features"].get("mech") == "short_reply_after_stop" for e in nudge_evs))
+        corr_evs = [e for e in evs if e["kind"] == "correction"]
+        self.assertEqual(len(corr_evs), 2)
+        self.assertTrue(all(e["features"].get("mech") == "user_interrupt" for e in corr_evs))
         # Non-shell read_file was not falsely counted as tool_error.
         codex_errs = [e for e in evs if e["host"] == "codex" and e["kind"] == "tool_error"]
         self.assertEqual(len(codex_errs), 1)
@@ -520,7 +545,7 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
             self._run([sys.executable, str(SIGNAL_HOOK), "tool-failure"], stdin_text=payload_err)
         self.assertEqual(signals.load_events(self.state), [])
 
-        # Enabled in local env -> test all 4 hook modes + AskUserQuestion skip + normal prompt skip.
+        # Enabled in local env -> test all hook modes + AskUserQuestion skip + structural nudge boundaries.
         self._set_env("local", {"sessions": True})
         self._run([sys.executable, str(SIGNAL_HOOK), "tool-failure"], stdin_text=payload_err)
         self._run([sys.executable, str(SIGNAL_HOOK), "tool"], stdin_text=json.dumps({
@@ -535,11 +560,70 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
             "cwd": str(proj), "session_id": "s-hook", "tool_name": "Bash",
             "tool_input": {"command": "git push origin main"},
         }))
+        # Short prompt without a preceding stop must NOT emit a nudge.
         self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
             "cwd": str(proj), "session_id": "s-hook", "prompt": "继续",
         }))
+        # Stop without structured question -> short reply emits nudge (short_reply_after_stop).
+        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook",
+        }))
         self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "prompt": "不对，不要碰secret_pw",
+            "cwd": str(proj), "session_id": "s-hook", "prompt": "继续",
+        }))
+        # Structured question tool followed by stop -> short reply must NOT emit a nudge.
+        self._run([sys.executable, str(SIGNAL_HOOK), "tool"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "tool_name": "AskUserQuestion",
+            "tool_input": {"questions": [{"question": "Pick A or B?"}]},
+            "tool_response": {"answers": {"Pick A or B?": "A"}},
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook",
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "prompt": "A",
+        }))
+        # wrap_up with non-empty ask followed by stop -> short reply must NOT emit a nudge.
+        self._run([sys.executable, str(SIGNAL_HOOK), "tool"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "tool_name": "mcp__loome__wrap_up",
+            "tool_input": {"ask": "Proceed with deploy?"},
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook",
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "prompt": "yes",
+        }))
+        # A subsequent non-question tool clears structured_ask so a later stop + short reply emits a nudge.
+        self._run([sys.executable, str(SIGNAL_HOOK), "tool"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "tool_name": "AskUserQuestion",
+            "tool_input": {"questions": [{"question": "Continue?"}]},
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "tool"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "tool_name": "Read",
+            "tool_input": {"file_path": "README.md"},
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook",
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "prompt": "go on",
+        }))
+        # Stop followed by slash command or long reply (even with correction prose) -> no nudge/correction.
+        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook",
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "prompt": "/help",
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook",
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook", "prompt": "不对，不要碰secret_pw，请重新检查这个文件",
+        }))
+        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
+            "cwd": str(proj), "session_id": "s-hook",
         }))
         self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
             "cwd": str(proj), "session_id": "s-hook", "prompt": "please explain this function",
@@ -547,7 +631,10 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
 
         evs = signals.load_events(self.state)
         self.assertEqual(len(evs), 5)
-        self.assertEqual({e["kind"] for e in evs}, {"tool_error", "permission", "nudge", "correction"})
+        self.assertEqual({e["kind"] for e in evs}, {"tool_error", "permission", "nudge"})
+        nudges = [e for e in evs if e["kind"] == "nudge"]
+        self.assertEqual(len(nudges), 2)
+        self.assertTrue(all(n["features"]["mech"] == "short_reply_after_stop" for n in nudges))
         dumped = json.dumps(evs)
         for leak in ("abc123secret", "sec1", "secret_pw"):
             self.assertNotIn(leak, dumped)

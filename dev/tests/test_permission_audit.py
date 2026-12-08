@@ -284,7 +284,7 @@ class PermissionAuditTests(unittest.TestCase):
 
         self.assertEqual(len(nudges), 1)
         self.assertEqual(nudges[0]["host"], "claude-code")
-        self.assertEqual(nudges[0]["why"], "asked to proceed in text")
+        self.assertEqual(nudges[0]["why"], "tool error")
 
     def test_codex_rollout_approvals_escalations_dedup_and_nudges(self):
         codex_home = self.tmp / "codex_home"
@@ -434,7 +434,7 @@ class PermissionAuditTests(unittest.TestCase):
 
         self.assertEqual(len(nudges), 1)
         self.assertEqual(nudges[0]["host"], "codex")
-        self.assertEqual(nudges[0]["why"], "stopped mid-task (no ask)")
+        self.assertEqual(nudges[0]["why"], "unclassified")
 
     def test_antigravity_app_and_cli_transcripts(self):
         t0 = self.now - timedelta(minutes=8)
@@ -549,22 +549,29 @@ class PermissionAuditTests(unittest.TestCase):
         self.assertEqual(len(nudges), 1)
         self.assertEqual(nudges[0]["host"], "antigravity")
         self.assertEqual(nudges[0]["text"], "继续")
-        self.assertEqual(nudges[0]["why"], "asked to proceed in text")
+        self.assertEqual(nudges[0]["why"], "unclassified")
 
     def test_symlink_traversal_skipped_across_all_hosts(self):
         outside = self.tmp / "outside_secret"
         outside.mkdir()
-        # External transcript files that must never be followed via symlinks
+        # External transcript files that must never be followed via symlinks.
+        # Each fixture has an assistant turn before the short user reply so it WOULD emit a nudge if traversed.
+        t_asst = (self.now - timedelta(seconds=5)).isoformat()
         ext_claude = outside / "evil-claude.jsonl"
         write_jsonl(
             ext_claude,
             [
                 {
+                    "type": "assistant",
+                    "timestamp": t_asst,
+                    "message": {"content": [{"type": "text", "text": "Step done."}]},
+                },
+                {
                     "type": "user",
                     "uuid": "u-evil",
                     "timestamp": self.now.isoformat(),
                     "message": {"content": "继续"},
-                }
+                },
             ],
         )
         c_dir = self.home / ".claude/projects/p1"
@@ -576,6 +583,15 @@ class PermissionAuditTests(unittest.TestCase):
             ext_codex_dir / "rollout-evil.jsonl",
             [
                 {
+                    "timestamp": t_asst,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Step done."}],
+                    },
+                },
+                {
                     "timestamp": self.now.isoformat(),
                     "type": "response_item",
                     "payload": {
@@ -583,7 +599,7 @@ class PermissionAuditTests(unittest.TestCase):
                         "role": "user",
                         "content": [{"type": "input_text", "text": "continue"}],
                     },
-                }
+                },
             ],
         )
         codex_sess = self.home / ".codex/sessions/2026"
@@ -596,11 +612,18 @@ class PermissionAuditTests(unittest.TestCase):
             [
                 {
                     "step_index": 0,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": t_asst,
+                    "content": "Step done.",
+                },
+                {
+                    "step_index": 1,
                     "source": "USER_EXPLICIT",
                     "type": "USER_INPUT",
                     "created_at": self.now.isoformat(),
                     "content": "<USER_REQUEST>继续</USER_REQUEST>",
-                }
+                },
             ],
         )
         agy_brain = self.home / ".gemini/antigravity/brain"
@@ -623,6 +646,11 @@ class PermissionAuditTests(unittest.TestCase):
         write_jsonl(
             self.home / ".claude/projects/p/s1.jsonl",
             [
+                {
+                    "type": "assistant",
+                    "timestamp": (t_earlier - timedelta(seconds=5)).isoformat(),
+                    "message": {"content": [{"type": "text", "text": "Step 1 done."}]},
+                },
                 {"type": "user", "uuid": "u1", "timestamp": t_earlier.isoformat(), "message": {"content": "继续"}},
             ],
         )
@@ -631,17 +659,160 @@ class PermissionAuditTests(unittest.TestCase):
             [
                 {
                     "step_index": 0,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": (t_later - timedelta(seconds=5)).isoformat(),
+                    "content": "Step 1 done.",
+                },
+                {
+                    "step_index": 1,
                     "source": "USER_EXPLICIT",
                     "type": "USER_INPUT",
                     "created_at": t_later.isoformat(),
                     "content": "<USER_REQUEST>continue</USER_REQUEST>",
-                }
+                },
             ],
         )
 
         self.run_audit(str(self.out), "--host", "all")
         nudges = json.loads((self.out / "nudges.json").read_text(encoding="utf-8"))
         self.assertEqual([n["host"] for n in nudges], ["claude-code", "antigravity"])
+
+    def test_structural_nudge_candidate_and_classification(self):
+        mod = load_audit_module()
+        # No phrase-enumerating regexes remain in audit.py.
+        for removed in ("NUDGE", "ASKS", "USER_ACT"):
+            self.assertFalse(hasattr(mod, removed), f"unexpected phrase regex {removed} in audit.py")
+        self.assertTrue(mod.is_nudge_candidate("ok", after_agent_turn=True))
+        self.assertTrue(mod.is_nudge_candidate("x" * mod.SHORT_REPLY_MAX_LEN, after_agent_turn=True))
+        self.assertFalse(mod.is_nudge_candidate("x" * (mod.SHORT_REPLY_MAX_LEN + 1), after_agent_turn=True))
+        self.assertFalse(mod.is_nudge_candidate("ok", after_agent_turn=False))
+        self.assertFalse(mod.is_nudge_candidate("/compact", after_agent_turn=True))
+        self.assertFalse(mod.is_nudge_candidate("<task-notification>", after_agent_turn=True))
+        self.assertEqual(mod.classify_nudge(last_tool_error=True), "tool error")
+        self.assertEqual(mod.classify_nudge(pending_background=True), "background task")
+        self.assertEqual(mod.classify_nudge(last_wrap={"ask": "Proceed?"}, pending_background=True), "wrap_up ask (go-ahead)")
+        self.assertEqual(mod.classify_nudge(last_tool_kind="question", pending_background=True), "decision tool")
+        self.assertEqual(mod.classify_nudge(last_tool_kind="plan"), "decision tool")
+        self.assertEqual(mod.classify_nudge(last_tool_kind="shell"), "unclassified")
+
+    def test_collectors_reset_on_interrupts_unquote_wrap_and_track_background(self):
+        t0 = self.now - timedelta(minutes=5)
+        # Claude Code: interrupt resets turn state so post-interrupt short reply is NOT a nudge;
+        # background Bash without notification classifies next short reply as "background task".
+        write_jsonl(
+            self.home / ".claude/projects/p/s-int.jsonl",
+            [
+                {
+                    "type": "assistant",
+                    "timestamp": t0.isoformat(),
+                    "message": {"content": [{"type": "tool_use", "id": "b1", "name": "Bash",
+                                             "input": {"command": "sleep 10"}}]},
+                },
+                {
+                    "type": "user",
+                    "timestamp": (t0 + timedelta(seconds=1)).isoformat(),
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "is_error": True,
+                                             "content": "interrupted"}]},
+                },
+                {
+                    "type": "user",
+                    "uuid": "u-int",
+                    "timestamp": (t0 + timedelta(seconds=2)).isoformat(),
+                    "message": {"content": "[Request interrupted by user for tool use]"},
+                },
+                {
+                    "type": "user",
+                    "uuid": "u-after-int",
+                    "timestamp": (t0 + timedelta(seconds=3)).isoformat(),
+                    "message": {"content": "stop"},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": (t0 + timedelta(seconds=10)).isoformat(),
+                    "message": {"content": [{"type": "tool_use", "id": "bg1", "name": "Bash",
+                                             "input": {"command": "pytest", "run_in_background": True}}]},
+                },
+                {
+                    "type": "user",
+                    "uuid": "u-bg",
+                    "timestamp": (t0 + timedelta(seconds=15)).isoformat(),
+                    "message": {"content": "status?"},
+                },
+            ],
+        )
+        # Codex: turn_aborted(interrupted) resets turn state so post-interrupt short reply is NOT a nudge.
+        codex_home = self.tmp / "codex_int"
+        write_jsonl(
+            codex_home / "sessions/2026/11/30/rollout-20261130-int.jsonl",
+            [
+                {"timestamp": t0.isoformat(), "type": "session_meta", "payload": {"id": "sess-int"}},
+                {
+                    "timestamp": (t0 + timedelta(seconds=1)).isoformat(),
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Working..."}]},
+                },
+                {
+                    "timestamp": (t0 + timedelta(seconds=2)).isoformat(),
+                    "type": "event_msg",
+                    "payload": {"type": "turn_aborted", "reason": "interrupted"},
+                },
+                {
+                    "timestamp": (t0 + timedelta(seconds=3)).isoformat(),
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": "stop"}]},
+                },
+            ],
+        )
+        # Antigravity: JSON-encoded empty ask ('""') is unquoted (not wrap_up ask), and
+        # non-USER_EXPLICIT wakeup clears pending_background from invoke_subagent.
+        write_jsonl(
+            self.home / ".gemini/antigravity/brain/conv-bg/.system_generated/logs/transcript.jsonl",
+            [
+                {
+                    "step_index": 0,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": t0.isoformat(),
+                    "tool_calls": [{"name": "invoke_subagent", "args": {"Role": '"R"'}}],
+                },
+                {
+                    "step_index": 1,
+                    "source": "SYSTEM",
+                    "type": "USER_INPUT",
+                    "created_at": (t0 + timedelta(seconds=2)).isoformat(),
+                    "content": "<SYSTEM_MESSAGE>subagent done</SYSTEM_MESSAGE>",
+                },
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": (t0 + timedelta(seconds=4)).isoformat(),
+                    "content": "All set.",
+                    "tool_calls": [{"name": "mcp__loome__wrap_up", "args": {"ask": '""'}}],
+                },
+                {
+                    "step_index": 3,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": (t0 + timedelta(seconds=6)).isoformat(),
+                    "content": "<USER_REQUEST>ok</USER_REQUEST>",
+                },
+            ],
+        )
+
+        env = dict(self.env, CODEX_HOME=str(codex_home))
+        self.run_audit(str(self.out), "--host", "all", "--project-root", str(self.project), env=env)
+        nudges = json.loads((self.out / "nudges.json").read_text(encoding="utf-8"))
+        by_host = {n["host"]: n for n in nudges}
+        self.assertEqual(sorted(by_host), ["antigravity", "claude-code"])
+        self.assertEqual(by_host["claude-code"]["text"], "status?")
+        self.assertEqual(by_host["claude-code"]["why"], "background task")
+        self.assertEqual(by_host["antigravity"]["text"], "ok")
+        self.assertEqual(by_host["antigravity"]["why"], "unclassified")
+        self.assertEqual(by_host["antigravity"]["ask"], "")
 
     def test_host_filter_and_unknown_host(self):
         self.run_audit(str(self.out), "--host", "codex,antigravity")

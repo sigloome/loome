@@ -143,7 +143,7 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
     local_tz = helpers["LOCAL_TZ"]
     parse_iso = helpers["parse_iso"]
     safe_within = helpers["safe_within"]
-    nudge_re = helpers["NUDGE"]
+    is_nudge_candidate = helpers["is_nudge_candidate"]
     classify_nudge = helpers["classify_nudge"]
 
     def parse_local(ts: str) -> datetime:
@@ -337,7 +337,7 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                 }
             )
 
-    # 3. Continue nudges (top-level sessions, deduplicated by message uuid)
+    # 3. Structural short-reply nudge candidates (top-level sessions, deduplicated by message uuid)
     nudges = []
     seen_uuid: set[str] = set()
     for cli, p in sorted(paths.items()):
@@ -346,27 +346,58 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
         ev = get_session(cli, with_sub=False)
         if not ev:
             continue
+        after_agent_turn = False
         last_asst, last_tool_kind, last_wrap = "", None, None
+        last_tool_error = False
+        pending_background = False
         for ts, kind, b, o in ev:
             if kind == "assistant_text":
                 if str(b).strip():
                     last_asst = str(b)
+                    after_agent_turn = True
                     last_tool_kind = None
             elif kind == "tool_use":
+                after_agent_turn = True
+                last_tool_error = False
                 name = b.get("name") or ""
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
                 last_tool_kind = _tool_kind(name)
                 if name.endswith("wrap_up"):
-                    last_wrap = b.get("input") or {}
-            elif kind == "user_text" and not o.get("isMeta") and not str(b).startswith("<"):
-                txt = str(b).strip()
+                    last_wrap = inp
+                if inp.get("run_in_background") is True:
+                    pending_background = True
+            elif kind == "tool_result":
+                last_tool_error = bool(b.get("err"))
+            elif kind == "user_text":
+                raw_u = str(b)
+                if raw_u.lstrip().startswith("<task-notification>"):
+                    pending_background = False
+                    continue
+                if raw_u.lstrip().startswith("[Request interrupted by user"):
+                    after_agent_turn = False
+                    last_asst, last_tool_kind, last_wrap = "", None, None
+                    last_tool_error = False
+                    pending_background = False
+                    continue
+                if o.get("isMeta") or raw_u.startswith("<"):
+                    continue
+                txt = raw_u.strip()
                 uid = o.get("uuid")
                 if ts < since or (uid and uid in seen_uuid):
+                    after_agent_turn = False
                     last_asst, last_tool_kind, last_wrap = "", None, None
+                    last_tool_error = False
+                    pending_background = False
                     continue
                 if uid:
                     seen_uuid.add(uid)
-                if nudge_re.match(txt) or (len(txt) <= 6 and "继续" in txt):
-                    why, cont_like = classify_nudge(txt, last_asst, last_tool_kind, last_wrap)
+                if is_nudge_candidate(txt, after_agent_turn=after_agent_turn):
+                    why = classify_nudge(
+                        last_tool_kind,
+                        last_wrap,
+                        last_tool_error=last_tool_error,
+                        pending_background=pending_background,
+                    )
                     nudges.append(
                         {
                             "host": HOST,
@@ -375,12 +406,14 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                             "session": cli,
                             "text": txt[:40],
                             "why": why,
-                            "cont_like": cont_like,
                             "ask": str((last_wrap or {}).get("ask") or "") if why.startswith("wrap") else "",
                             "tail": last_asst[-1200:],
                         }
                     )
+                after_agent_turn = False
                 last_asst, last_tool_kind, last_wrap = "", None, None
+                last_tool_error = False
+                pending_background = False
 
     coverage = (
         "desktop-logs+transcripts"

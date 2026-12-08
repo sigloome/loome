@@ -40,24 +40,7 @@ PREFIXED_SECRET = re.compile(r"\b(?:glpat|figd|ghp|gho|ghu|ghs|sk)-[A-Za-z0-9_\-
 LONGHEX = re.compile(r"\b[A-Za-z0-9_\-]{32,}\b")
 FRAC_SEC = re.compile(r"(\.\d{6})\d+")
 
-NUDGE = re.compile(
-    r"^\s*(继续|继续吧|接着|接着做|接着来|然后呢|好的?[，,]?\s*继续|嗯[，,]?继续|你停了|怎么停了|"
-    r"go on|continue|keep going|carry on|proceed|ok,? continue|好|好的|可以|行|是的?|对|"
-    r"yes|y|ok|okay|嗯|go|do it|做吧|开始吧|开始|执行吧|改吧|提交吧|可以的|没问题|1|ok 继续)"
-    r"[。.!！~]*\s*$",
-    re.I,
-)
-ASKS = re.compile(
-    r"(要我继续|是否继续|要不要我|需要我.{0,12}吗|我可以.{0,20}吗|"
-    r"shall I|should I|want me to|would you like me|do you want me|let me know if|"
-    r"确认后|等你确认|你确认|请确认)",
-    re.I,
-)
-USER_ACT = re.compile(
-    r"(告诉我|告诉我一声|好了之后|之后告诉|tell me|let me know when|reply|"
-    r"登录|解锁|扫码|输入.{0,10}验证码|点.{0,6}(确定|允许)|unlock|log in|sign in)",
-    re.I,
-)
+SHORT_REPLY_MAX_LEN = 20
 RO_MCP = re.compile(
     r"^(get|list|read|query|search|find|tabs_context|screenshot|health|whoami|help|guide|discover|describe|fetch|show)"
 )
@@ -136,39 +119,33 @@ def parse_iso(ts: str) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=LOCAL_TZ)
 
 
+def is_nudge_candidate(txt: str, *, after_agent_turn: bool = True) -> bool:
+    """True for a short non-command user reply after an agent turn (structural only)."""
+    s = (txt or "").strip()
+    if not s or not after_agent_turn:
+        return False
+    if s.startswith(("/", "<")):
+        return False
+    return len(s) <= SHORT_REPLY_MAX_LEN
+
+
 def classify_nudge(
-    txt: str,
-    last_asst: str,
     last_tool_kind: str | None = None,
     last_wrap: dict | None = None,
-) -> tuple[str, bool]:
-    """Classify why a short user continuation message was sent."""
-    cont_like = bool(re.search(r"继续|接着|continue|go on|keep going|停了|然后呢", txt, re.I))
-    if re.search(r"limit|quota|rate.?limit|usage limit|额度", last_asst, re.I):
-        why = "quota/limit"
-    elif re.search(r"(error|failed|失败|报错|API Error)", last_asst[-300:], re.I):
-        why = "error"
-    elif re.search(
-        r"(后台|background|等待.*完成|will notify|运行中|still running|回来后|结果回来|subagent|子 ?Agent)",
-        last_asst[-400:],
-        re.I,
-    ):
-        why = "background task"
-    elif USER_ACT.search(last_asst[-400:]) or USER_ACT.search(str((last_wrap or {}).get("ask") or "")):
-        why = "waited for user physical step"
-    elif re.search(r"compact|summary of the conversation|上下文", last_asst[-300:], re.I):
-        why = "compaction"
-    elif last_wrap and last_wrap.get("ask"):
-        why = "wrap_up ask (go-ahead)"
-    elif ASKS.search(last_asst[-400:]):
-        why = "asked to proceed in text"
-    elif last_tool_kind in ("question", "plan"):
-        why = "decision tool"
-    elif cont_like:
-        why = "stopped mid-task (no ask)"
-    else:
-        why = "short reply to question"
-    return why, cont_like
+    *,
+    last_tool_error: bool = False,
+    pending_background: bool = False,
+) -> str:
+    """Classify a short user reply using structural turn facts only; prose meaning is left to the model (PP-8)."""
+    if last_tool_error:
+        return "tool error"
+    if last_wrap and last_wrap.get("ask"):
+        return "wrap_up ask (go-ahead)"
+    if last_tool_kind in ("question", "plan"):
+        return "decision tool"
+    if pending_background:
+        return "background task"
+    return "unclassified"
 
 
 def subcommands(s: str) -> list[str]:
@@ -509,8 +486,8 @@ def main(argv: list[str] | None = None) -> int:
         "redact": redact,
         "parse_iso": parse_iso,
         "classify_nudge": classify_nudge,
+        "is_nudge_candidate": is_nudge_candidate,
         "safe_within": safe_within,
-        "NUDGE": NUDGE,
         "LOCAL_TZ": LOCAL_TZ,
     }
 
@@ -609,7 +586,6 @@ def main(argv: list[str] | None = None) -> int:
     print("\n## nudges by why")
     for k, v in Counter(n["why"] for n in nudges).most_common():
         print(f"{k}\t{v}")
-    print(f"cont_like\t{sum(1 for n in nudges if n.get('cont_like'))} of {len(nudges)}")
     return 0
 
 
