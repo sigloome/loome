@@ -206,7 +206,11 @@ def send_card(
         parsed = json.loads(stdout) if stdout else {}
     except ValueError:
         parsed = {}
-    if not isinstance(parsed, dict) or parsed.get("success") is not True:
+    # notify prints the dws result envelope {"ok", "outcome", "data": {"success", "delivered", ...}}.
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True or not isinstance(parsed.get("data"), dict):
+        raise HandoffError(f"DingTalk dws notify did not report success: {stdout or 'no output'}", "send_failed")
+    parsed = parsed["data"]
+    if parsed.get("success") is not True:
         raise HandoffError(f"DingTalk dws notify did not report success: {stdout or 'no output'}", "send_failed")
     ids = parsed.get("outTrackIds")
     return {

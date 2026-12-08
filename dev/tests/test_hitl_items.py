@@ -541,7 +541,9 @@ class OutletLoadingTests(Base):
 
 
 # What `dws dev connect notify` prints on success (`messageId` is what the plain text send reports).
-OK_SEND = '{"success": true, "delivered": "card", "outTrackIds": ["m1"], "messageId": "m1"}'
+OK_SEND = '{"success": true, "messageId": "m1"}'
+# `dws dev connect notify` answers with the dws result envelope.
+OK_NOTIFY = '{"ok": true, "outcome": "success", "data": {"success": true, "delivered": "card", "outTrackIds": ["m1"]}}'
 
 
 class DingTalkOutletTests(Base):
@@ -552,7 +554,8 @@ class DingTalkOutletTests(Base):
 
         def run_cmd(cmd, **_kw):
             self.cmds.append(cmd)
-            return SimpleNamespace(returncode=0, stdout=OK_SEND, stderr="")
+            out = OK_NOTIFY if "notify" in cmd else OK_SEND
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
 
         self.run_cmd = run_cmd
 

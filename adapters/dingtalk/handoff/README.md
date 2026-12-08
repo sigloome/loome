@@ -32,7 +32,7 @@ and its text form, so no user-visible layout lives here.
   category, the labels of loome's fixed autopilot choices, the fixed autopilot titles (`Run X needs a
   person`, `Branch ready for X`, …) and the fixed lines by `hitl_type`; free-text bodies stay as written.
   Fields are clamped to the contract limits (summary 40, label 12, body 6000 runes, 6 actions); a quick
-  reply whose text does not fit a context value (256) is left out rather than cut.
+  reply whose text does not fit a context value (1024) is left out rather than cut.
 - `sender.send_card(spec, target, robot_code, app_id)` redacts every string field (G1) and runs
   `dws dev connect notify --robot-code=… --users=… [--unified-app-id=…] --spec=- --format=json`
   (spec on stdin). dws answers `{"success", "delivered": "card"|"text", "outTrackIds", "fallback"}`; exit 3

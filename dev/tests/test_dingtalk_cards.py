@@ -43,7 +43,9 @@ outlet = _load("adapters/dingtalk/handoff/outlet.py", "dt_outlet_cards")
 
 CTX = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"},
        "settings": {"robot_code": "ROBOT1", "unified_app_id": "APP1"}}
-OK_OUT = json.dumps({"success": True, "delivered": "card", "outTrackIds": ["dws_owner_1"]})
+# `dws dev connect notify` prints the unified result envelope; the result is under "data".
+OK_OUT = json.dumps({"ok": True, "outcome": "success",
+                     "data": {"success": True, "delivered": "card", "outTrackIds": ["dws_owner_1"]}})
 
 
 def fixtures():
@@ -81,7 +83,7 @@ class SpecGoldenTests(unittest.TestCase):
                 self.assertLessEqual(len(a["context"]), 8)
                 for v in a["context"].values():
                     self.assertIsInstance(v, str)
-                    self.assertLessEqual(len(v), 256)
+                    self.assertLessEqual(len(v), card.CONTEXT_VALUE_MAX)
             for f in spec.get("facts", []):
                 self.assertNotIn("\n", f["value"])
             self.assertNotRegex(spec.get("body", ""), r"(?m)^#{1,6} ")
@@ -163,7 +165,9 @@ class SenderCardTests(unittest.TestCase):
 
     def test_failures_raise(self):  # [DC.AC2]
         for out, rc, err in ((OK_OUT, 3, '{"error": {"category": "validation"}}'), ("", 1, "boom"),
-                             (json.dumps({"success": False}), 0, "")):
+                             (json.dumps({"ok": True, "data": {"success": False}}), 0, ""),
+                             (json.dumps({"ok": False, "outcome": "failure"}), 0, ""),
+                             (json.dumps({"success": True, "delivered": "card"}), 0, "")):
             run, _ = self.run_cmd(out, rc, err)
             with self.assertRaises(sender.HandoffError):
                 sender.send_card(self.spec(), "staff-1", "R", "A", run_cmd=run, dws_bin="dws")
@@ -215,7 +219,8 @@ class OutletCardTests(unittest.TestCase):
         self.assertNotIn("degraded", rec)
 
     def test_receipt_is_degraded_only_when_dws_fell_back_to_text(self):  # [DC.AC4]
-        text_out = json.dumps({"success": True, "delivered": "text", "outTrackIds": [], "fallback": "card failed"})
+        text_out = json.dumps({"ok": True, "outcome": "success",
+                               "data": {"success": True, "delivered": "text", "outTrackIds": [], "fallback": "card failed"}})
         rec = outlet.send(self.ITEM, CTX, run_cmd=lambda c, **k: SimpleNamespace(returncode=0, stdout=text_out, stderr=""))
         self.assertEqual((rec["ok"], rec["degraded"], rec["delivered"]), (True, "text", "text"))
         self.assertIsNone(rec["external_ref"])
@@ -249,3 +254,15 @@ class DwsContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LongQuickReplyTests(unittest.TestCase):
+    def test_accept_all_with_many_items_keeps_its_button(self):  # IN-9691ebe6: was dropped above 256 chars
+        text = "全部按建议：" + "、".join(f"IN-{i:08x}" for i in range(40))
+        self.assertGreater(len(text), 256)
+        item = {"id": "H-0a1b2c3d", "hitl_type": "notice", "title": "待决定 intake：40 条", "body": "b",
+                "choices": [], "recommended": None, "deadline": None, "urgency": "info",
+                "quick_replies": [{"label": "✅ 全部按建议（40 条）", "text": text}]}
+        actions = card.item_card(item)["actions"]
+        self.assertEqual(actions[0]["context"], {"text": text})
+        self.assertEqual(actions[0]["text"], text)
