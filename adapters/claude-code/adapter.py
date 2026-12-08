@@ -102,7 +102,7 @@ def render_permissions(policy: dict, ctx: dict) -> dict:
         rules = ["Bash(" + " ".join(words) + ":*)" for words in policy["commands"][decision]]
         if decision != "allow":
             # Claude matches the words as written, so `git push` misses `git -C <path> push`; a `*` may
-            # stand mid-rule (docs, "Wildcard patterns"). Stricter rules only, so allow is unchanged.
+            # stand mid-rule (docs, "Wildcard patterns"). Stricter rules only, so allow is unchanged; `*` may also match a longer path, which costs only an extra prompt.
             rules += [f"Bash(git {flag} * " + " ".join(words[1:]) + ":*)"
                       for words in policy["commands"][decision] if words[0] == "git" and len(words) > 1
                       for flag in ("-C", "-c")]

@@ -962,26 +962,58 @@ class RmPolicyMatchesGuardTests(unittest.TestCase):
                 prompted = [e for e in self.ask_rules() if words[:len(e)] == e]
                 self.assertEqual(prompted, [], "... so the host must not ask either")
 
-    def guard(self, cmd, cwd='/work/repo', state_root='/state'):
-        payload = json.dumps({'tool_name': 'Bash', 'cwd': cwd, 'tool_input': {'command': cmd}})
-        with mock.patch.dict(os.environ, {'LOOME_STATE_ROOT': state_root}), \
-                mock.patch('sys.stdin', io.StringIO(payload)), mock.patch('sys.stderr', io.StringIO()):
-            return rm_guard.main()
+    def guard(self, cmd, cwd=None, state_root=None):
+        """Run the installed-layout hook as the host does: `<home>/.loome/core/hooks/rm_guard.py`."""
+        if not hasattr(self, "state"):
+            home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+            hooks = home / ".loome/core/hooks"
+            hooks.mkdir(parents=True)
+            shutil.copy(REPO / "core/hooks/rm_guard.py", hooks)
+            shutil.copytree(REPO / "install/loome_install", home / ".loome/install/loome_install",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            self.home, self.hook = home, hooks / "rm_guard.py"
+            self.state = home / "state"
+            (self.state / "tmp/agent-20261126-demo").mkdir(parents=True)
+        payload = json.dumps({'tool_name': 'Bash', 'cwd': cwd or str(self.state / "tmp/agent-20261126-demo"),
+                              'tool_input': {'command': cmd}})
+        env = {**os.environ, 'HOME': str(self.home), 'LOOME_STATE_ROOT': str(state_root or self.state)}
+        # The sandbox's own temp dirs hold the fake install, so the system temp roots are switched off;
+        # everything else (layout, state-root lookup, exit code) is the hook as the host runs it.
+        runner = ("import importlib.util as u, sys; sp = u.spec_from_file_location('rm_guard', sys.argv[1]); "
+                  "m = u.module_from_spec(sp); sp.loader.exec_module(m); m.TEMP_ROOTS[:] = ['/nonexistent']; "
+                  "sys.exit(m.main())")
+        return subprocess.run([sys.executable, "-c", runner, str(self.hook)], input=payload, text=True,
+                              capture_output=True, env=env).returncode
 
     def test_guard_allows_a_relative_delete_inside_the_agent_temp_folder(self):
-        self.assertEqual(self.guard('rm -rf rt/runs rt/reply.txt', cwd='/state/tmp/agent-20261126-demo'), 0)
+        self.assertEqual(self.guard('rm -rf rt/runs rt/reply.txt'), 0)
 
     def test_guard_allows_an_absolute_delete_under_the_state_root_tmp(self):
-        self.assertEqual(self.guard('rm -rf /state/tmp/agent-20261126-demo/out'), 0)
+        self.guard('true')
+        self.assertEqual(self.guard(f'rm -rf {self.state}/tmp/agent-20261126-demo/out'), 0)
+        self.assertEqual(self.guard(f'rm -rf {self.state}/tmp/agent-20261126-demo'), 0)
 
-    def test_guard_still_blocks_a_delete_outside_the_state_root_tmp(self):
-        self.assertEqual(self.guard('rm -rf /state/capture'), 2)
-        self.assertEqual(self.guard('rm -rf /state/tmp'), 2)
-        self.assertEqual(self.guard('rm -rf /state/tmp/agent-20261126-demo'), 0)
-        self.assertEqual(self.guard('rm -rf /state/tmp/notes.md'), 2)
-        self.assertEqual(self.guard('rm -rf /state/tmp/other/agent-x'), 2)
-        self.assertEqual(self.guard('rm -rf rt', cwd='/state/tmp/other'), 2)
-        self.assertEqual(self.guard('rm -rf /work/repo/src'), 2)
+    def test_guard_still_blocks_a_delete_outside_the_agent_temp_folders(self):
+        self.guard('true')
+        st = self.state
+        for cmd in (f'rm -rf {st}/capture', f'rm -rf {st}/tmp', f'rm -rf {st}/tmp/notes.md',
+                    f'rm -rf {st}/tmp/other/agent-x', 'rm -rf /work/repo/src'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.guard(cmd), 2)
+        self.assertEqual(self.guard('rm -rf rt', cwd=str(st / "tmp")), 2)
+
+    def test_guard_does_not_trust_a_relative_path_after_cd(self):
+        for cmd in ('cd /work && rm -rf repo', 'pushd /work; rm -rf repo', 'cd .. && rm -rf x'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.guard(cmd), 2)
+
+    def test_guard_blocks_a_delete_through_a_symlink_that_leaves_the_temp_folder(self):
+        self.guard('true')
+        outside = self.state / "keep"
+        outside.mkdir()
+        (self.state / "tmp/agent-20261126-demo/link").symlink_to(outside)
+        self.assertEqual(self.guard('rm -rf link/'), 2)
+        self.assertEqual(self.guard('rm -rf link'), 0)  # removes the link itself
 
 
 if __name__ == "__main__":

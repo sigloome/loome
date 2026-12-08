@@ -46,7 +46,8 @@ KEYWORDS = {'do', 'then', 'else', 'elif', 'if', 'while', 'until', '{', '!', '('}
 EXPAND_TMPDIR = True
 EXTRA_ROOTS = []
 AGENT_BASE = ''  # `<state-root>/tmp`; only its `agent-*` folders are exempt
-INSTALL_ROOT = Path(__file__).resolve().parents[1]
+INSTALL_ROOT = Path(__file__).resolve().parents[2]  # <install>/core/hooks/<this file>
+CWD_CHANGE = re.compile(r'\b(cd|pushd|popd|chdir)\b')
 TMPDIR_ASSIGNED = re.compile(r'\bTMPDIR=|\b(export|declare|typeset|local|readonly)\b[^;&|\n]*\bTMPDIR\b')
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
 SEPARATORS = {';', '&&', '||', '|', '&', '\n', '(', ')'}
@@ -228,10 +229,13 @@ def is_temp(path, cwd):
             path = os.environ['TMPDIR'] + path[len(var):]
     if any(ch in path for ch in '$`*?[{~'):
         return False
-    p = Path(os.path.normpath(os.path.join(cwd, path)))
+    joined = os.path.normpath(os.path.join(cwd, path))
+    # Symlinks resolve; a trailing `/` follows the last one too, otherwise the link itself is the target.
+    p = Path(os.path.realpath(joined) if path.endswith('/')
+             else os.path.join(os.path.realpath(os.path.dirname(joined)), os.path.basename(joined)))
     if AGENT_BASE and any(q.parent == Path(AGENT_BASE) and q.name.startswith('agent-') for q in (p, *p.parents)):
         return True
-    return any(Path(r) in p.parents for r in (os.path.normpath(x) for x in TEMP_ROOTS + EXTRA_ROOTS))
+    return any(Path(r) in p.parents for r in (os.path.realpath(x) for x in TEMP_ROOTS + EXTRA_ROOTS))
 
 
 def find_offending(words, cwd):
@@ -343,9 +347,12 @@ def main():
         # Hosts start hooks in the project (or session) directory when the payload has no cwd.
         cwd = data.get('cwd') or os.getcwd()
         global EXPAND_TMPDIR, EXTRA_ROOTS, AGENT_BASE
+        if CWD_CHANGE.search(cmd):  # relative paths may no longer mean `cwd`: judge them against `/`
+            cwd = '/'
         EXPAND_TMPDIR = not TMPDIR_ASSIGNED.search(cmd)  # the command may redefine $TMPDIR
-        EXTRA_ROOTS = [os.path.join(cwd, 'local', 'tmp')]  # workspace-local agent temp dir
-        AGENT_BASE = os.path.normpath(state_tmp()) if state_tmp() else ''
+        EXTRA_ROOTS = [os.path.join(data.get('cwd') or os.getcwd(), 'local', 'tmp')]  # workspace-local agent temp dir
+        base = state_tmp()
+        AGENT_BASE = os.path.realpath(base) if base else ''
         bad = analyze(cmd, cwd)
     except (ValueError, AttributeError, TypeError):  # malformed input: allow rather than break the session
         return 0
