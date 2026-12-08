@@ -136,9 +136,9 @@ def iso(d):
     return d.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def bucket(pool, window, rem, reset_in, read_at=NOW):
+def bucket(pool, window, rem, reset_in, read_at=NOW, base=NOW):
     return {"pool": pool, "window": window, "remaining_fraction": rem,
-            "reset_at": iso(NOW + reset_in), "source": "fake", "read_at": iso(read_at)}
+            "reset_at": iso(base + reset_in), "source": "fake", "read_at": iso(read_at)}
 
 
 HEALTHY = [
@@ -672,6 +672,11 @@ class CliTest(Base):
         profile.parent.mkdir(parents=True)
         sched = copy.deepcopy(self.cfg)
         profile.write_text(json.dumps({"env": "t", "delivery": {"scheduling": sched}}))
+        # The CLI runs in a subprocess on the real clock, so its fixture must be dated relative to now,
+        # not to the fixed NOW (otherwise the weekly windows reset and the pick depends on the date).
+        now = datetime.datetime.now(UTC).replace(microsecond=0)
+        self.set_quota([bucket("pa", "weekly", 0.9, datetime.timedelta(days=3), read_at=now, base=now),
+                        bucket("pb", "weekly", 0.5, datetime.timedelta(days=3), read_at=now, base=now)])
         self.env = {**os.environ, "LOOME_STATE_ROOT": str(self.state), "LOOME_ADAPTERS_ROOT": str(self.adapters)}
 
     def cli(self, *args):
