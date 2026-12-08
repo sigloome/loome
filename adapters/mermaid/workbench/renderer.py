@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import shlex
+from urllib.parse import quote
 
 TABLE_CAP = 12      # rows per group in "Waiting on me"
 GRAPH_INTAKE_CAP = 20
@@ -18,6 +20,10 @@ GANTT_CAP = 40      # bars
 GANTT_WINDOW_H = 72
 ACTIVE_RUN = ("queued", "running", "waiting")
 NEEDS_PERSON = ("manual", "failed")
+# Mermaid gantt statements: a task name starting with one would be read as that statement.
+GANTT_WORDS = {"section", "title", "click", "dateformat", "axisformat", "tickinterval", "excludes", "includes",
+               "todaymarker", "weekday", "weekend", "topaxis", "accTitle".lower(), "accDescr".lower(), "gantt",
+               "vert", "end"}
 URGENCY_ORDER = {"blocking": 0, "normal": 1}
 DELIVERY = "delivery.py"
 
@@ -46,12 +52,18 @@ def plain(text, limit: int = 40) -> str:
 def cell(text, limit: int = 90) -> str:
     """A Markdown table cell."""
     s = _flat(text, limit).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    return s.replace("|", "\\|").replace("`", "'")
+    s = re.sub(r"(?i)\b(https?|ftp):", r"\1&#58;", s)  # no autolinks
+    for ch in "[]()!|`":  # no links, images or code spans from user text
+        s = s.replace(ch, "\\" + ch)
+    return s
 
 
-def code(text, limit: int = 200) -> str:
-    """An inline code span inside a table cell."""
-    return "`" + _flat(text, limit).replace("`", "'").replace("|", "\\|") + "`"
+def code(text) -> str:
+    """An inline code span inside a table cell: the text byte for byte, no cap."""
+    s = str(text).replace("\n", " ")
+    fence = "`" * (max((len(m) for m in re.findall(r"`+", s)), default=0) + 1)
+    pad = " " if s.startswith("`") or s.endswith("`") else ""
+    return f"{fence}{pad}{s.replace('|', chr(92) + '|')}{pad}{fence}"
 
 
 def short(run_id) -> str:
@@ -87,8 +99,10 @@ def _open_cell(links: list[dict]) -> str:
     for link in links or []:
         if link.get("command"):
             parts.append(code(link["command"]))
-        elif link.get("url"):
-            parts.append(f"[{cell(link.get('label') or 'open', 30)}]({link['url']})")
+        elif re.match(r"https?://", str(link.get("url") or "")):
+            url = quote(str(link["url"]), safe=":/?&=#%@+,;~*'!$")
+            label = _flat(link.get("label") or "open", 30)
+            parts.append(f"[{re.sub(r'[][]', ' ', label)}]({url.replace('(', '%28').replace(')', '%29')})")
     return "<br>".join(parts)
 
 
@@ -122,7 +136,7 @@ def _waiting_rows(snap: dict) -> list[str]:
             bits.append("recommended: " + str(h["recommended"]))
         links = _open_cell(((runs.get(origin.get("run_id")) or {}).get("open") or [])[:1])
         cmd = code(f"{DELIVERY} hitl show {h['id']}")
-        return (f"| Decision {code(h['id'], 20)} | {cell(h.get('title'))} | {cell(' · '.join(str(b) for b in bits if b))} "
+        return (f"| Decision {code(h['id'])} | {cell(h.get('title'))} | {cell(' · '.join(str(b) for b in bits if b))} "
                 f"| {cmd}{('<br>' + links) if links else ''} |")
 
     open_hitl = sorted(snap.get("hitl") or [],
@@ -133,7 +147,7 @@ def _waiting_rows(snap: dict) -> list[str]:
         def build(r: dict) -> str:
             why = r.get("error_code") or r.get("wait_reason") or r.get("status")
             what = f"{r.get('branch') or '-'} ({r.get('intake_ref') or 'no intake'})"
-            return (f"| {label} {code(short(r['run_id']), 20)} | {cell(what)} | {cell(why)} · {cell(r.get('host') or '-')} "
+            return (f"| {label} {code(short(r['run_id']))} | {cell(what)} | {cell(why)} · {cell(r.get('host') or '-')} "
                     f"| {_open_cell(r.get('open'))} |")
         return build
 
@@ -145,7 +159,11 @@ def _waiting_rows(snap: dict) -> list[str]:
 
     expired = [x for x in snap.get("leases") or [] if x.get("expired")]
     def lease_row(x: dict) -> str:
-        release = f"{DELIVERY} lease release {x['resource']} --holder {x.get('holder')} --force"
+        args = ["lease", "release", x["resource"]]
+        if snap.get("lease_dir"):
+            args += ["--lease-dir", snap["lease_dir"]]
+        args += ["--holder", str(x.get("holder")), "--force"]
+        release = f"{DELIVERY} " + " ".join(shlex.quote(a) for a in args)
         return (f"| Expired lease | {cell(x['resource'])} held by {cell(x.get('holder'))} "
                 f"| expired {cell(x.get('expires_at'))} | {code(release)} |")
 
@@ -330,7 +348,10 @@ def _timeline(snap: dict) -> list[str]:
             n += 1
             if end <= start:
                 end = start + dt.timedelta(minutes=1)
-            lines.append(f"    {plain(name, 40)} :{tag + ', ' if tag else ''}g{n}, {_stamp(start)}, {_stamp(end)}")
+            label = plain(name, 40)
+            if label.split()[0].lower() in GANTT_WORDS:
+                label = "- " + label
+            lines.append(f"    {label} :{tag + ', ' if tag else ''}g{n}, {_stamp(start)}, {_stamp(end)}")
     return lines
 
 
@@ -374,8 +395,9 @@ def render(snapshot: dict) -> str:
         ("Hierarchy", "Iteration, intake, run (host) and branch; open decisions hang on their node. Only items with a "
                       "link to a run, decision or iteration are drawn; done runs are not.", _hierarchy(snap)),
         ("Status board: runs", f"Done runs are only counted. At most {KANBAN_CAP} cards per column.", _board_runs(snap)),
-        ("Status board: intake", "Closed items are only counted (" + ", ".join(
-            f"{k} {v}" for k, v in sorted(counts.items())) + ").", _board_intake(snap)),
+        ("Status board: intake", "Column headings count every item in that state (all states: " + ", ".join(
+            f"{k} {v}" for k, v in sorted(counts.items())) + f"). At most {KANBAN_CAP} cards per column; closed "
+            "items are only counted.", _board_intake(snap)),
         ("Timeline", f"Runs by host and slot, and leases, over the last {GANTT_WINDOW_H} hours.", _timeline(snap)),
     ]
     for title, note, lines in views:

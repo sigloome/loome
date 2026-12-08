@@ -92,6 +92,10 @@ class WorkbenchCase(DeliveryTestCase):
                       stdin=json.dumps({"title": "Iteration one", "status": "ready", "phase": "selected"}))
         self.data_cli("add", "iteration", "--data", "-", "--key", "it-done",
                       stdin=json.dumps({"title": "Old", "status": "done"}))
+        self.data_cli("add", "iteration", "--data", "-", "--key", "it-rel",
+                      stdin=json.dumps({"title": "Shipped", "status": "released"}))
+        self.data_cli("add", "iteration", "--data", "-", "--key", "it-other",
+                      stdin=json.dumps({"title": "Other project", "status": "ready", "project": "elsewhere"}))
         return item
 
 
@@ -116,7 +120,9 @@ class StatusTests(WorkbenchCase):
         self.assertIn("deadline", h)
         self.assertEqual(data["intake"]["counts"], {"new": 1})
         self.assertEqual([i["id"] for i in data["intake"]["open"]], [item["id"]])
-        self.assertEqual([i["title"] for i in data["iterations"]], ["Iteration one"])  # done ones are left out
+        # done and released ones are left out, and so is another project's, as for intake
+        self.assertEqual([i["title"] for i in data["iterations"]], ["Iteration one"])
+        self.assertIsNone(data["lease_dir"])
         [lease] = data["leases"]
         self.assertEqual((lease["resource"], lease["holder"], lease["expired"]), ("port-web", "someone", True))
         self.assertTrue(data["quota"]["stale"])
@@ -161,6 +167,20 @@ class StatusTests(WorkbenchCase):
         with mock.patch.dict(os.environ, env, clear=True):
             self.env = env
             self.fails("status", code=2, error="usage")
+
+
+    def test_wb_ac17_the_open_intake_list_is_capped_unless_full(self):
+        """[WB.AC17] counts cover every item; 25 per state are listed, plus those a run or decision names."""
+        item = self.seed()
+        for n in range(27):
+            self.add(f"bulk{n}", f"bulk {n}")
+        data = self.ok("status")
+        self.assertEqual(data["intake"]["counts"], {"new": 28})
+        self.assertEqual((data["intake"]["open_total"], len(data["intake"]["open"]), data["intake"]["truncated"]),
+                         (28, 25, True))
+        self.assertIn(item["id"], [i["id"] for i in data["intake"]["open"]])  # a run names it
+        full = self.ok("status", "--full")
+        self.assertEqual((len(full["intake"]["open"]), full["intake"]["truncated"]), (28, False))
 
 
 def snapshot_fixture() -> dict:
@@ -260,6 +280,56 @@ class RendererTests(unittest.TestCase):
             if line.startswith("    ") and " :" in line:
                 name = line.strip().split(" :", 1)[0]
                 self.assertNotRegex(name, r"[:;#,]")
+
+    def test_wb_ac18_user_text_cannot_make_links_images_or_code_in_the_page(self):
+        """[WB.AC18] Markdown link and image syntax in titles is neutralized in every table cell."""
+        evil = "[批准](https://evil.example/x) ![](https://tracker.example/p.png) see http://bare.example `x`"
+        snap = snapshot_fixture()
+        snap["hitl"][0]["title"] = evil
+        snap["runs"]["manual"][0]["branch"] = evil
+        snap["leases"][0]["holder"] = evil
+        page = self.mod.render(snap)
+        for line in page.splitlines():
+            if line.startswith("|") and "evil" in line:
+                text = re.sub(r"`[^`]*`", "", line)  # the commands are code spans
+                self.assertNotRegex(text, r"(?<!\\)[\[\]()!]")
+                self.assertNotRegex(text, r"(?i)https?://")
+        prose = re.sub(r"(`+) ?.*? ?\1", "", re.sub(r"```mermaid.*?```", "", page, flags=re.S))
+        self.assertNotIn("](", prose.replace("\\](", ""))
+        self.assertNotIn("![", prose.replace("\\![", ""))
+
+    def test_wb_ac19_commands_are_copied_byte_for_byte(self):
+        """[WB.AC19] no length cap, no whitespace collapse, backticks and pipes survive in the code span."""
+        cmd = "cd '/a  b' && echo `x` | tee " + "y" * 300 + " ``z``"
+        code = self.mod.code(cmd)
+        self.assertTrue(code.startswith("```") and code.endswith("```"))  # longer than any run inside
+        inner = code[3:-3].replace("\\|", "|")
+        self.assertEqual(inner[1:-1], cmd)  # one space of padding each side: the command ends in a backtick
+        self.assertEqual(self.mod.code("`a`"), "`` `a` ``")
+
+    def test_wb_ac20_the_lease_release_command_is_shell_quoted_and_keeps_a_custom_lease_dir(self):
+        """[WB.AC20] free-text holder and lease dir are quoted; --lease-dir is kept when not the default."""
+        snap = snapshot_fixture()
+        snap["leases"][0]["holder"] = "a b; rm -rf /"
+        snap["lease_dir"] = "/tmp/my leases"
+        page = self.mod.render(snap)
+        self.assertIn("delivery.py lease release port-web --lease-dir '/tmp/my leases' --holder 'a b; rm -rf /' --force",
+                      page)
+        snap["lease_dir"] = None
+        self.assertNotIn("--lease-dir", self.mod.render(snap))
+
+    def test_wb_ac21_gantt_names_cannot_become_statements_and_plugin_urls_are_safe(self):
+        """[WB.AC21] a lease named like a gantt keyword is prefixed; only http(s) URLs become links, escaped."""
+        snap = snapshot_fixture()
+        snap["leases"][0]["resource"] = "section"
+        gantt = next(b for b in self.mod.render(snap).split("```mermaid\n") if b.startswith("%%{init"))
+        self.assertIn("    - section expired :crit", gantt)
+        snap["runs"]["manual"][0]["open"] = [
+            {"label": "bad [x]", "url": "javascript:alert(1)"},
+            {"label": "ok [x]", "url": "http://127.0.0.1:3773/e/import:claudeAgent:a)b c"}]
+        waiting = self.mod.render(snap)
+        self.assertNotIn("javascript:", waiting)
+        self.assertIn("[ok  x ](http://127.0.0.1:3773/e/import:claudeAgent:a%29b%20c)", waiting)
 
     def test_wb_ac8_hierarchy_hangs_decisions_on_their_node_and_leaves_done_runs_out(self):
         """[WB.AC8] iteration to intake to run (host) to branch; HITL on its run or intake; capped."""

@@ -490,8 +490,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = apsub.add_parser("trigger", help="print the platform job that runs the tick (never installs it)")
     s.add_argument("--print", dest="print_job", action="store_true", help="required: print the job text")
 
-    sub.add_parser("status", help="one read-only snapshot of admission, slots, runs, HITL, intake, "
-                                  "iterations, leases and quota; writes nothing, no sync")
+    s = sub.add_parser("status", help="one read-only snapshot of admission, slots, runs, HITL, intake, "
+                                      "iterations, leases and quota; writes nothing, no sync")
+    s.add_argument("--full", action="store_true", help="list every open intake item (default: 25 per state)")
     wp = sub.add_parser("workbench", help="the read-only workbench page (a Markdown page with Mermaid views)")
     wsub = wp.add_subparsers(dest="wbcmd", required=True)
     s = wsub.add_parser("render", help="render the `status` snapshot through the installed workbench renderer")
@@ -1992,7 +1993,8 @@ def run_landscape(a):
     except cfg.ConfigError as exc:
         project = None
         warnings.append(f"no project config, intake is not project-filtered: {exc}")
-    snap = landscape.snapshot(sr, db=data_mod.Data(a.db), project=project, lease_dir=lease_dir(a, required=False))
+    snap = landscape.snapshot(sr, db=data_mod.Data(a.db), project=project, lease_dir=lease_dir(a, required=False),
+                             full=getattr(a, "full", False))
     warnings.extend(snap["warnings"])
     if a.cmd == "status":
         return snap, warnings

@@ -31,7 +31,8 @@ from core.workflow.run_store import RunStore, default_db_path
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
 RENDERER_ENV = "LOOME_WORKBENCH_RENDERER"
-CLOSED_ITERATIONS = ("done", "cancelled")
+CLOSED_ITERATIONS = ("done", "cancelled", "released")  # the same set feedback.py skips
+INTAKE_PER_STATE = 25
 LINKED_STATE = "linked"  # an intake item that leads an iteration: still live work, though not in OPEN_STATES
 RUN_KEYS = ("run_id", "kind", "status", "intake_ref", "host", "pool", "task_type", "worktree", "branch",
             "session_id", "wait_reason", "resume_after", "error_code", "error_detail", "attempts",
@@ -44,8 +45,11 @@ def _iso(t: dt.datetime) -> str:
 
 
 def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = None,
-             lease_dir: Path | None = None, reader: Any = None, now: dt.datetime | None = None) -> dict:
-    """One JSON-ready view of the whole landscape. `db` is the data store (`data.Data`) or None."""
+             lease_dir: Path | None = None, reader: Any = None, now: dt.datetime | None = None,
+             full: bool = False) -> dict:
+    """One JSON-ready view of the whole landscape. `db` is the data store (`data.Data`) or None.
+
+    Intake counts always cover every item; the open list keeps INTAKE_PER_STATE per state unless `full`."""
     sr = Path(state_root)
     now = now or dt.datetime.now(dt.timezone.utc)
     warnings: list[str] = []
@@ -60,16 +64,23 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
     empty_intake = {"counts": {}, "open": []}
     ap = section("autopilot", lambda: autopilot.status(sr, reader=reader, now=now), {})
     warnings.extend(ap.get("warnings") or [])
+    runs = section("runs", lambda: _runs(sr), {})
+    hitl_items = section("hitl", lambda: _hitl(sr), [])
+    # Items a run or a decision points at are always listed, so the page can draw them.
+    keep = {r.get("intake_ref") for rows in runs.values() for r in rows}
+    keep |= {(h.get("origin") or {}).get("ref") for h in hitl_items}
     return {
         "generated_at": _iso(now),
         "enabled": ap.get("enabled"),
         "admission": ap.get("admission"),
         "slots": ap.get("slots") or {},
         "last_tick": ap.get("last_tick"),
-        "runs": section("runs", lambda: _runs(sr), {}),
-        "hitl": section("hitl", lambda: _hitl(sr), []),
-        "intake": section("intake", lambda: _intake(db, project), empty_intake) if db else empty_intake,
-        "iterations": section("iterations", lambda: _iterations(db), []) if db else [],
+        "runs": runs,
+        "hitl": hitl_items,
+        "intake": (section("intake", lambda: _intake(db, project, full, keep), empty_intake)
+                   if db else empty_intake),
+        "iterations": section("iterations", lambda: _iterations(db, project), []) if db else [],
+        "lease_dir": str(lease_dir) if lease_dir and lease_dir != sr / "runtime" / "leases" else None,
         "leases": section("leases", lambda: _leases(lease_dir), []),
         "quota": section("quota", lambda: _quota(sr, now), None),
         "warnings": warnings,
@@ -90,20 +101,27 @@ def _hitl(sr: Path) -> list[dict]:
     return [{k: item.get(k) for k in HITL_KEYS} for item in hitl.list_items(sr, status="open")]
 
 
-def _intake(db: Any, project: str | None) -> dict:
+def _intake(db: Any, project: str | None, full: bool, keep: set) -> dict:
     items = intake.Intake(db, project, None).all()
     counts: dict[str, int] = {}
     for item in items:
         counts[item["status"]] = counts.get(item["status"], 0) + 1
-    live = [i for i in items if i["status"] in (*intake.OPEN_STATES, LINKED_STATE)]
-    return {"counts": counts, "open": [intake.brief(i) for i in sorted(live, key=intake.sort_key)]}
+    live = sorted((i for i in items if i["status"] in (*intake.OPEN_STATES, LINKED_STATE)), key=intake.sort_key)
+    shown: list[dict] = []
+    per_state: dict[str, int] = {}
+    for item in live:
+        per_state[item["status"]] = per_state.get(item["status"], 0) + 1
+        if full or per_state[item["status"]] <= INTAKE_PER_STATE or item["_id"] in keep:
+            shown.append(item)
+    return {"counts": counts, "open_total": len(live), "truncated": len(shown) < len(live),
+            "open": [intake.brief(i) for i in shown]}
 
 
-def _iterations(db: Any) -> list[dict]:
+def _iterations(db: Any, project: str | None) -> list[dict]:
     out = []
     for rec in db.q(kind="iteration"):
         data = rec.get("data") or {}
-        if data.get("status") in CLOSED_ITERATIONS:
+        if data.get("status") in CLOSED_ITERATIONS or (project and data.get("project") not in (None, project)):
             continue
         out.append({"id": rec["id"], "alias": rec.get("alias"), "number": rec.get("number"),
                     "title": data.get("title"), "status": data.get("status"), "phase": data.get("phase")})
@@ -157,7 +175,7 @@ def load_renderer(root: Path | None = None):
         if not path.is_file():
             raise autopilot.AutopilotError(f"{RENDERER_ENV} points to a missing file: {path}", "usage")
     else:
-        found = sorted((root or adapters_root()).glob("*/workbench/renderer.py"))
+        found = sorted(p for p in (root or adapters_root()).glob("*/workbench/renderer.py") if p.is_file())
         if len(found) != 1:
             names = ", ".join(str(p) for p in found) or "(none installed)"
             raise autopilot.AutopilotError(
@@ -172,7 +190,7 @@ def load_renderer(root: Path | None = None):
 def with_open_links(snap: dict, warnings: list[str], root: Path | None = None) -> dict:
     """A copy of the snapshot whose runs carry `open`: the links every installed host adapter offers."""
     modules = []
-    for path in sorted((root or adapters_root()).glob("*/workbench/links.py")):
+    for path in sorted(p for p in (root or adapters_root()).glob("*/workbench/links.py") if p.is_file()):
         try:
             mod = _load(path)
             if callable(getattr(mod, "open_with", None)):
