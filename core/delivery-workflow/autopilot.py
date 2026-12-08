@@ -40,6 +40,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -428,7 +429,8 @@ def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict)
             _escalate(store, items, row, code, out)
             continue
         ap["crash_attempts"] = n + 1
-        msgs = [] if ap.get("hold_messages") else _queued_messages(sr, row["run_id"])
+        msgs = _queued_messages(sr, row["run_id"])  # a hold does not apply: the attempt cap bounds this path
+        ap.pop("hold_messages", None)
         ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-resume{n + 1}",
                                                     "\n\n".join([RESUME_PREAMBLE, *(t for _p, t in msgs)])),
                         "reason": "crash", **({"messages": [str(p) for p, _t in msgs]} if msgs else {})}
@@ -500,6 +502,11 @@ def _settle_messages(sr: Path, store: RunStore, out: dict) -> None:
             sa = _sa(row)
             ap = _ap(sa)
             paths = ap.get("delivering")
+            if ap.get("hold_messages") and row.get("pid"):
+                # A later launch was adopted (the hold was set while `pid` was empty): the held
+                # messages are deliverable again.
+                ap.pop("hold_messages")
+                store.set_fields(row["run_id"], start_args=sa)
             if not paths:
                 continue
             if not row.get("pid"):
@@ -1299,13 +1306,15 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
         raise AutopilotError(f"{run_id} cannot be resumed: its worktree is missing or off its branch "
                              f"({_head_code(row)})", "invalid")
     key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-    path = _inbox(sr, run_id) / f"{key}.msg"
-    duplicate = path.exists()
+    adopted = {str(p) for p in (_ap(_sa(row)).get("delivering") or [])} if row.get("pid") else set()
+    waiting = [p for p in _inbox(sr, run_id).glob(f"{key}-*.msg") if str(p) not in adopted]
+    duplicate = bool(waiting)  # a copy the launcher already adopted is delivered: this is a new message
     if not duplicate:
-        _write_private(path, text)
+        _write_private(_inbox(sr, run_id) / f"{key}-{time.time_ns()}.msg", text)
     wake.drop(sr, f"send-{run_id}")
     if _ap(_sa(row)).get("hold_messages"):
-        note = "queued but held: an earlier delivery failed; `run retry` resumes the run with it"
+        note = ("queued but held after a failed delivery; `run retry` (manual or interrupted runs) or the "
+                "next resume delivers it")
     elif row["status"] in ("queued", "running"):
         note = "queued; delivered by the tick after the run stops"
     else:
@@ -1360,10 +1369,11 @@ def _identity(pid: Any, started_at: Any) -> str:
 
 
 def _signal(pid: int, sig: int) -> bool:
-    """Signal the process group when `pid` leads one (an agent runs in its own session, so its tool
-    and MCP children go too), else just the process. Never the caller's own group."""
+    """Signal the process group when `pid` leads its own session (an agent does, so its tool and MCP
+    children go too), else just the process. Never the caller's own group, and never a shell job's
+    group (a terminal job-control leader leads a group but not a session)."""
     try:
-        if os.getpgid(pid) == pid and pid != os.getpgrp():
+        if os.getpgid(pid) == pid == os.getsid(pid) and pid != os.getpgrp():
             os.killpg(pid, sig)
         else:
             os.kill(pid, sig)
@@ -1373,9 +1383,14 @@ def _signal(pid: int, sig: int) -> bool:
 
 
 def _recorded(row: dict) -> list[tuple[int, Any]]:
+    """The agent process recorded on the row. Until the launcher records it, `pid` is the launcher's
+    own (the tick's launcher record names it): that one is never signalled, because the launcher
+    ends the agent group itself once the row is no longer `running` (`quota_runs._on_pid_for`)."""
     launcher = _ap(_sa(row)).get("launcher") or {}
-    return [(int(p), t) for p, t in ((row.get("pid"), row.get("pid_started_at")),
-                                     (launcher.get("pid"), launcher.get("started_at"))) if p]
+    pid = row.get("pid")
+    if not pid or (launcher.get("pid") and int(pid) == int(launcher["pid"])):
+        return []
+    return [(int(pid), row.get("pid_started_at"))]
 
 
 def stop(state_root: Path | str, run_id: str, *, grace: float = 5.0) -> dict:
@@ -1385,11 +1400,10 @@ def stop(state_root: Path | str, run_id: str, *, grace: float = 5.0) -> dict:
     not guessed at: the row stays `running` and the result says why (`stopped: false`). Otherwise
     the row changes first, so the launcher's own end-state write finds it no longer `running`
     (and the launcher kills the agent group it has just spawned when its pid write is refused); the
-    row is then re-read for an agent pid recorded in the meantime. SIGKILL follows after `grace`
+    row is then re-read for an agent pid recorded in the meantime. The launcher is never signalled. SIGKILL follows after `grace`
     seconds for any process still ours. A run that is not running is a no-op.
     """
     import signal
-    import time
     sr = Path(state_root)
     store, row = _control_row(sr, run_id)
     if row["status"] != "running":
