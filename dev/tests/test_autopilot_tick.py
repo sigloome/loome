@@ -962,6 +962,8 @@ class StatusTests(Base):
         self.assertIn("create", text)  # the job notes that a first tick creates the directories
         self.assertEqual(plist["EnvironmentVariables"]["HOME"], str(self.home))
         self.assertIn("USER", plist["EnvironmentVariables"])
+        # User-level tools (python3, claude) installed in ~/.local/bin must win over the system ones.
+        self.assertEqual(plist["EnvironmentVariables"]["PATH"].split(":")[0], f"{self.home}/.local/bin")
         self.assertEqual(list(self.home.rglob("*.plist")), [])
 
     def test_ap_tick_ac13_trigger_cli_requires_print_and_uses_one_template(self):
