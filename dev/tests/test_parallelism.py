@@ -307,10 +307,12 @@ class HostParallelismMatrixTests(ParallelismTestCase):
 
     def test_session_rules_host_hints_all_hosts_tiers_and_budget(self):
         self.ok(self.install_user())
-        # Include a realistic ~300-estimated-token English project rules.md to verify budget headroom.
+        # Include a realistic English project rules.md (~190 estimated tokens, 8 lines) to verify the budget
+        # headroom. The always-on rules have grown (6.1k characters), so 13 lines (~300 tokens) with a long
+        # temp path no longer fit and correctly degrade to a pointer; keep a margin for long temp paths.
         proj_rules = self.repo / ".loome/config/rules.md"
         proj_rules.parent.mkdir(parents=True, exist_ok=True)
-        proj_rules.write_text("- Team rule: keep index files current and link designs before merging.\n" * 13)
+        proj_rules.write_text("- Team rule: keep index files current and link designs before merging.\n" * 8)
 
         claude_cmd = [h["command"] for g in self.read_claude()["hooks"]["SessionStart"]
                       for h in g["hooks"] if "session_rules.py" in h["command"]][0]
