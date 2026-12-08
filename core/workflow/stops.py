@@ -54,7 +54,7 @@ COMMAND_GATES: tuple[tuple[str, re.Pattern], ...] = tuple((gate, re.compile(pat,
                     + "|" + _B + r"(gh|glab)\s+auth\b|" + _B + r"aws\s+configure\b|" + _B + r"ssh-keygen\b"
                     + "|" + _B + r"security\s+\S*-(generic|internet)-password\b"),
     ("permission", _B + r"(sudo|chmod|chown|launchctl)\s|settings(\.local)?\.json\b|permissions\.json\b"),
-    ("shared_branch", _GIT + r"(push|merge)\b|" + _B + r"(gh\s+pr|glab\s+mr)\s+merge\b"),
+    ("shared_branch", _GIT + r"(push|merge)\b(?!-)|" + _B + r"(gh\s+pr|glab\s+mr)\s+merge\b"),
     ("outbound", _B + r"(gh|glab)\s+(pr|mr|issue|release)\s+(create|comment|edit|close|review)\b"
                  + "|" + _B + r"(gh|glab)\s+api\s.*(-X|--method)\s*(POST|PUT|PATCH|DELETE)\b"
                  + "|" + _B + r"(npm|pnpm|yarn|cargo)\s+publish\b|" + _B + r"twine\s+upload\b"),
@@ -470,6 +470,11 @@ def classify(event: dict, *, issue: dict | None, open_items: list[dict] | None =
     scan = text if channel != "stop" else _tail(text)
     scan = "\n".join([scan, *(str(a.get("label") or "") for a in actions)])
     found = gate_of_text(text) if DECLARED_RE.search(text) else gate_of_text(scan)
+    named = False
+    if found and channel == "stop" and found[1] == "command_class" and not has_question(text):
+        # A reply that names a gated command and asks nothing is usually a progress note, not a
+        # request: it is recorded as uncertain (never bounced), not as a wait on the user.
+        found, named = None, True
     if found:
         return {"class": f"hitl:{found[0]}", "rule": found[1]}
     action_gates = shapes.get("action_gates") if isinstance(shapes.get("action_gates"), dict) else {}
@@ -480,6 +485,8 @@ def classify(event: dict, *, issue: dict | None, open_items: list[dict] | None =
     if any(a.get("action") and a["action"] not in local_actions for a in actions):
         return {"class": "uncertain:app_action", "rule": "no_rule"}
     if channel == "wrap_up":
+        if not shapes:
+            return {"class": "uncertain:question", "rule": "no_rule"}  # the host's ask protocol is unknown
         cause = "continue" if len(actions) <= 1 else "adopt_recommendation"
         return {"class": f"avoidable:{cause}", "rule": RULES[cause]}
     if channel == "ask":
@@ -507,6 +514,8 @@ def classify(event: dict, *, issue: dict | None, open_items: list[dict] | None =
         return {"class": "done", "rule": "criteria_met"}
     if issue.get("status") != "ready":
         return {"class": "uncertain:not_ready", "rule": "no_criteria"}
+    if named:
+        return {"class": "uncertain:names_gated_command", "rule": "command_class"}
     return {"class": "avoidable:idle", "rule": RULES["idle"]}
 
 

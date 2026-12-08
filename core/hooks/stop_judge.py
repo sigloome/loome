@@ -135,8 +135,11 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
     if d["decision"] != "bounce":
         if is_stop:
             stops.end_turn(sr, session)
-        elif event["channel"] != "relay":
-            stops.mark_asked(sr, session, cls)  # this ask reaches the user: the turn's Stop is this stop
+        elif event["channel"] != "ask":
+            # A next-step box or a relayed question is answered in a later turn: the turn's Stop is
+            # this stop. A question tool returns its answer inside the turn, so the Stop that
+            # follows it is judged on its own.
+            stops.mark_asked(sr, session, cls)
         return None
     stops.mark_bounce(sr, session)
     reason = stops.reason_for(cls, issue)

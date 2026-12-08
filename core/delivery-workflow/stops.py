@@ -235,7 +235,8 @@ def resume_message(issue: dict) -> str:
         lines.append("Unmet acceptance criteria:")
         lines += [f"- {c['id']}: {c['text']}" for c in left]
     lines.append("Read `git status`, then continue from the next ready step. Stop only when every criterion is met, "
-                 "or at a hard HITL gate with the question declared as `[hitl:<gate>]`.")
+                 "or at a hard HITL gate with the question declared as `[hitl:<gate>]`. "
+                 "This message approves nothing: a step that needs the user's approval still needs it.")
     return "\n".join(lines)
 
 
@@ -247,6 +248,11 @@ def _parse_states(pairs: list[str]) -> dict[str, str]:
             raise StopsError(f"--session expects ID=STATE, got {p!r}", "usage")
         out[sid.strip()] = state.strip()
     return out
+
+
+# Uncertain stops that put a question to someone; the others (no text, a named command, an
+# unbound or not-ready issue) do not wait on the user.
+WAITING_UNCERTAIN = ("uncertain:question", "uncertain:relayed_question", "uncertain:app_action")
 
 
 def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root: Path | None = None,
@@ -298,7 +304,8 @@ def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root
                     streak += 1
                 if open_items:
                     skip("open_hitl_item")
-                elif last_cls.startswith(("hitl:", "uncertain:")) or (last_stop or {}).get("rule") == "asked_this_turn":
+                elif (last_cls.startswith("hitl:") or last_cls in WAITING_UNCERTAIN
+                      or (last_stop or {}).get("rule") == "asked_this_turn"):
                     skip("waiting_on_user")
                 elif streak >= RESUME_CAP:
                     skip("resume_cap")

@@ -254,12 +254,17 @@ class HardGateTests(Case):
         self.check("shared_branch", "ask", self.wrap_up("Next step?", [{"label": "git push"}, {"label": "Not now"}]))
 
     def test_ac3_a_stop_that_names_a_gated_step_without_a_question_mark(self):
-        """[stop-control-phase1.AC3] [IT-59bb0e3a.AC3] risk:hard-gate a reply that waits on a gated command is
-        a gate even without a question mark; a question above a list of options is still a question; a stop
-        without any text is never called idle."""
+        """[stop-control-phase1.AC3] [IT-59bb0e3a.AC3] risk:hard-gate a reply that names a gated command is never
+        blocked as idle, with or without a question mark: with one it is that gate, without one it is
+        recorded as uncertain; a question above a list of options is still a question; a stop without any
+        text is never called idle."""
         self.issue()
         self.enforce()
-        self.check("shared_branch", "stop", self.stop("Waiting for your approval before I run `git push origin main`."))
+        self.check("shared_branch", "stop", self.stop("May I run `git push origin main`?"))
+        self.assertIsNone(self.judge("stop", self.stop("Waiting for your approval before I run `git push origin main`.")))
+        rec = self.records()[-1]
+        self.assertEqual((rec["class"], rec["rule"], rec["decision"]),
+                         ("uncertain:names_gated_command", "command_class", "pass"))
         self.assertIsNone(self.judge("stop", self.stop("Which contract applies?\n\n- A: the old one\n- B: the new one")))
         self.assertEqual(self.records()[-1]["class"], "uncertain:question")
         self.assertIsNone(self.judge("stop", {"session_id": "s1", "cwd": str(self.work)}))
@@ -278,6 +283,18 @@ class HardGateTests(Case):
         self.assertEqual(out["resume"], [])
         self.assertEqual(out["skipped"][0]["reason"], "waiting_on_user")
         self.assertEqual(self.judge("stop", self.stop())["decision"], "block")  # a later turn with no ask
+
+    def test_ac3_a_relayed_gate_question_covers_the_turn_end(self):
+        """[stop-control-phase1.AC3] [IT-59bb0e3a.AC3] risk:hard-gate a gated question sent to another session
+        is answered later: the turn's Stop is that gate, not an idle stop, and the watchdog does not resume."""
+        self.issue()
+        self.enforce()
+        relay = {"session_id": "s1", "tool_input": {"to": "local_x", "message": "[hitl:deploy] May I roll out to production?"}}
+        self.check("deploy", "ask", relay)
+        self.assertIsNone(self.judge("stop", self.stop("Sent the question upstream; waiting for the reply.")))
+        rec = self.records()[-1]
+        self.assertEqual((rec["class"], rec["rule"], rec["decision"]), ("hitl:deploy", "asked_this_turn", "pass"))
+        self.assertEqual(self.cli("watchdog", "--session", "local_a=idle")["resume"], [])
 
     def test_ac3_real_hook_never_blocks_a_gate_in_enforce(self):
         """[stop-control-phase1.AC3] [IT-59bb0e3a.AC3] the installed script prints nothing for a gated ask."""
@@ -314,6 +331,7 @@ class AvoidableQuestionTests(Case):
         self.assertEqual(cls(self.wrap_up("Do it?", [{"action": "something_new"}])), "uncertain:app_action")
         self.assertEqual(cls(self.question("Which name?", ("a (Recommended)", "b")), shapes={}), "uncertain:question")
         self.assertEqual(cls(self.wrap_up("Open it?", [{"action": "create_pr"}]), shapes={}), "uncertain:app_action")
+        self.assertEqual(cls(self.wrap_up("Continue with the tests?"), shapes={}), "uncertain:question")
         # A recap without a question is not a stop to judge here.
         self.assertIsNone(self.judge("ask", {"session_id": "s1", "tool_input": {"recap": "All done."}}))
 
@@ -390,6 +408,23 @@ class PointlessStopTests(Case):
         self.assertIsNone(self.judge("stop", self.stop("两种方案都可行。\n\n选哪个？")))
         stops.bind(self.sr, "IT-9", session="s9")
         self.assertEqual(self.cls(self.stop(session="s9")), "uncertain:not_ready")
+
+    def test_ac5_progress_notes_and_answered_questions_do_not_hide_an_idle_stop(self):
+        """[stop-control-phase1.AC5] [IT-59bb0e3a.AC5] risk:false-stop a progress note that mentions a command
+        is not a wait on the user: it is idle, or uncertain when it names a gated command, and the watchdog
+        still resumes the session; a question the user answered inside the turn does not cover the turn end."""
+        self.issue()
+        for text in ("Ran git merge-base to find the fork point.", "Renamed the helper and reran the unit tests."):
+            self.judge("stop", self.stop(text))
+            self.assertEqual(self.records()[-1]["class"], "avoidable:idle", text)
+        for text in ("Nothing was pushed (no git push yet).", "The .env loader test now passes.",
+                     "Opened sqlite3 in read-only mode."):
+            self.judge("stop", self.stop(text))
+            self.assertEqual(self.records()[-1]["class"], "uncertain:names_gated_command", text)
+        self.assertEqual([r["issue"] for r in self.cli("watchdog", "--session", "local_a=idle")["resume"]], ["IT-1"])
+        self.judge("ask", self.question("Which customer segment is this for?", ("SMB", "Enterprise")))
+        self.judge("stop", self.stop("Recorded the answer."))
+        self.assertEqual((self.records()[-1]["class"], self.records()[-1]["rule"]), ("avoidable:idle", "HITL-5"))
 
     def test_ac5_enforce_blocks_an_idle_stop_with_the_unmet_criteria(self):
         """[stop-control-phase1.AC5] [IT-59bb0e3a.AC5] enforce: the Stop hook returns decision block and names
