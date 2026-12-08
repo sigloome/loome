@@ -428,15 +428,17 @@ def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict)
             _escalate(store, items, row, code, out)
             continue
         ap["crash_attempts"] = n + 1
-        ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-resume{n + 1}", RESUME_PREAMBLE),
-                        "reason": "crash"}
+        msgs = [] if ap.get("hold_messages") else _queued_messages(sr, row["run_id"])
+        ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-resume{n + 1}",
+                                                    "\n\n".join([RESUME_PREAMBLE, *(t for _p, t in msgs)])),
+                        "reason": "crash", **({"messages": [str(p) for p, _t in msgs]} if msgs else {})}
         ap.pop("processed", None)
         if store.transition(row["run_id"], ["interrupted"], "queued", start_args=sa):
             out["requeued"].append({"run_id": row["run_id"], "attempt": n + 1})
 
 
 def _inbox(sr: Path, run_id: str) -> Path:
-    return ap_dir(sr) / "inbox" / wake._SAFE.sub("_", run_id)
+    return ap_dir(sr) / "inbox" / hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:20]
 
 
 def _queued_messages(sr: Path, run_id: str) -> list[tuple[Path, str]]:
@@ -459,29 +461,61 @@ def _queued_messages(sr: Path, run_id: str) -> list[tuple[Path, str]]:
 def _messages(sr: Path, store: RunStore, out: dict) -> None:
     """Queued `run send` messages -> `queued` with them as the resume prompt (launched after admission).
 
-    Only a row that has stopped takes them (never a running one: one writer per session). Quota
-    waits are `quota_runs`' and keep their messages until the run has resumed and stopped again.
+    Only a row that has stopped and has no live process takes them (one writer per session). Not
+    taken here: quota waits (`quota_runs`'), human waits (the person answers through `hitl answer`),
+    interrupted rows (`_interrupted` adds the messages to its crash resume, under its attempt cap)
+    and rows whose delivery failed before (`hold_messages`; `run retry` clears that). A row whose
+    worktree HEAD is not on its branch keeps its messages. The files stay until the launcher adopts
+    the row (`_settle_messages`).
     """
-    for status in ("waiting", "interrupted", "ready", "manual"):
+    for status in ("waiting", "ready", "manual"):
         for row in _rows(store, status):
-            if status == "waiting" and row.get("wait_reason") == "quota":
+            if status == "waiting" and row.get("wait_reason") in ("quota", "human"):
+                continue
+            sa = _sa(row)
+            ap = _ap(sa)
+            if ap.get("hold_messages") or _alive(row):
                 continue
             msgs = _queued_messages(sr, row["run_id"])
             if not msgs:
                 continue
-            sa = _sa(row)
-            ap = _ap(sa)
+            code = _head_code(row)
+            if code:
+                out["held_messages"].append({"run_id": row["run_id"], "code": code})
+                continue
             ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-message",
                                                         "\n\n".join(t for _p, t in msgs)),
-                            "reason": "message"}
+                            "reason": "message", "messages": [str(p) for p, _t in msgs]}
             ap.pop("processed", None)
             if store.transition(row["run_id"], [status], "queued", wait_reason=None, start_args=sa):
-                for path, _t in msgs:
+                out["messages"].append({"run_id": row["run_id"], "count": len(msgs)})
+
+
+def _settle_messages(sr: Path, store: RunStore, out: dict) -> None:
+    """Delete the message files of a resume once its launcher adopted the row (`pid` is set). A row
+    that stopped without being adopted keeps them and is held: nothing re-delivers them until
+    `run retry`, so a failing launch cannot loop."""
+    for status in ("queued", "running", "waiting", "interrupted", "ready", "manual"):
+        for row in _rows(store, status):
+            sa = _sa(row)
+            ap = _ap(sa)
+            paths = ap.get("delivering")
+            if not paths:
+                continue
+            if not row.get("pid"):
+                if status in ("queued", "running"):
+                    continue  # the launcher has not adopted it yet
+                ap["hold_messages"] = True
+                out["held_messages"].append({"run_id": row["run_id"], "code": "not_adopted"})
+            else:
+                for path in paths:
                     try:
-                        path.unlink()
+                        Path(path).unlink()
                     except OSError:
                         pass
-                out["messages"].append({"run_id": row["run_id"], "count": len(msgs)})
+            ap.pop("delivering", None)
+            store.set_fields(row["run_id"], start_args=sa)
+
 
 
 # -- launching -------------------------------------------------------------------------------
@@ -688,6 +722,9 @@ def _launch_row(c: _Ctx, row: dict) -> str:
     nonce = uuid.uuid4().hex
     ap["nonce"] = nonce
     ap.pop("resume", None)
+    ap.pop("delivering", None)
+    if resume and resume.get("messages"):
+        ap["delivering"] = resume["messages"]
     ap.pop("processed", None)
     ap.pop("launcher", None)
     kind = _slot_kind(row)
@@ -853,6 +890,9 @@ def _new_background(c: _Ctx) -> None:
     if ready is None:
         return
     tried: set[str] = set(_blocked_items(c.sr))
+    if c.intake_only and c.limit("background") - c.store.count("background") <= 0:
+        c.out["skipped"].append({"item": c.intake_only, "reason": "no_slot"})
+        return
     while c.limit("background") - c.store.count("background") > 0:
         busy = _busy(c.store)
         try:
@@ -1074,15 +1114,32 @@ def _cleanup(sr: Path, store: RunStore, out: dict) -> None:
         out["cleaned"].append(row["run_id"])
 
 
-def _prune(sr: Path, store: RunStore, now: dt.datetime) -> None:
-    """Remove prompt, answer and log files older than KEEP_DAYS, except prompts a live row needs."""
+def _dirs(path: Path) -> list[Path]:
+    try:
+        return [p for p in path.iterdir() if p.is_dir() and not p.is_symlink()]
+    except OSError:
+        return []
+
+
+def _prune(sr: Path, store: RunStore, now: dt.datetime, out: dict | None = None) -> None:
+    """Remove prompt, answer and log files older than KEEP_DAYS, except prompts a live row needs.
+    Queued messages of a finished (`done` or `failed`) run and messages older than KEEP_DAYS go too."""
+    for status in ("done", "failed"):
+        for row in store.list_runs(status=status, kind="background", limit=BIG):
+            for path, _t in _queued_messages(sr, row["run_id"]):
+                try:
+                    path.unlink()
+                    if out is not None:
+                        out["dropped_messages"].append({"run_id": row["run_id"], "reason": status})
+                except OSError:
+                    pass
     keep: set[str] = set()
     for status in OPEN_STATUSES:
         for row in _rows(store, status):
             sa = _sa(row)
             keep.update(str(x) for x in (sa.get("prompt_file"), (_ap(sa).get("resume") or {}).get("prompt_file")) if x)
     cutoff = now.timestamp() - KEEP_DAYS * 86400
-    for sub in ("prompts", "answers", "logs"):
+    for sub in ("prompts", "answers", "logs", *(f"inbox/{d.name}" for d in _dirs(ap_dir(sr) / "inbox"))):
         d = ap_dir(sr) / sub
         if not d.is_dir() or d.is_symlink():
             continue
@@ -1138,7 +1195,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           intake_repro_pending=None, intake_repro=None, intake_only=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
-        "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "defaults_applied": [],
+        "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [],
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
@@ -1160,6 +1217,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             out["enabled"] = False
     if out["enabled"]:
         _phase(out, sr, "liveness", _check_liveness, store, now, reader, out)
+        _phase(out, sr, "settle_messages", _settle_messages, sr, store, out)
     _phase(out, sr, "defaults", _apply_defaults, sr, ctx, now, out)
     if out["enabled"]:
         _phase(out, sr, "answers", _answered_waits, sr, store, out)
@@ -1185,10 +1243,13 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                 _phase(out, sr, "repro", _new_repro, c)
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
+            out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
         _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
-        _phase(out, sr, "prune", _prune, sr, store, now)
+        _phase(out, sr, "prune", _prune, sr, store, now, out)
         out["items_opened"] = items.opened
+    if intake_only and not out["enabled"]:
+        out["skipped"].append({"item": intake_only, "reason": "autopilot_disabled"})
     try:
         out["flushed"] = hitl.flush(sr, **ctx)
     except Exception as exc:  # noqa: BLE001
@@ -1219,9 +1280,11 @@ def _control_row(sr: Path, run_id: str) -> tuple[RunStore, dict]:
 def send(state_root: Path | str, run_id: str, text: str) -> dict:
     """Queue a free-text message for a run; the tick delivers it by resume once the run has stopped.
 
-    Never touches a live process. Accepted while the run is queued, running, waiting, interrupted,
-    ready or manual; a `done` or `failed` run is over and refuses it. The message file is named by
-    the hash of the text, so the same text sent again before delivery is queued once.
+    Never touches a live process. Accepted while the run is queued, running, waiting (not on a
+    person), interrupted, ready or manual. Refused: a `done` or `failed` run (over), a run waiting
+    on a person (answer the HITL item with `hitl answer`) and a stopped run whose worktree is gone
+    or off its branch (it cannot be resumed). The message file is named by the hash of the text, so
+    the same text sent again before delivery is queued once.
     """
     sr = Path(state_root)
     if not text.strip():
@@ -1229,14 +1292,24 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
     _store, row = _control_row(sr, run_id)
     if row["status"] in ("done", "failed"):
         raise AutopilotError(f"{run_id} is {row['status']}; a finished run takes no message", "invalid")
+    if row["status"] == "waiting" and row.get("wait_reason") == "human":
+        raise AutopilotError(f"{run_id} is waiting on a person; answer its HITL item with `hitl answer`",
+                             "invalid")
+    if row["status"] in ("waiting", "interrupted", "ready", "manual") and _head_code(row):
+        raise AutopilotError(f"{run_id} cannot be resumed: its worktree is missing or off its branch "
+                             f"({_head_code(row)})", "invalid")
     key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
     path = _inbox(sr, run_id) / f"{key}.msg"
     duplicate = path.exists()
     if not duplicate:
         _write_private(path, text)
     wake.drop(sr, f"send-{run_id}")
-    note = ("queued; delivered by the tick after the run stops" if row["status"] in ("queued", "running")
-            else "queued; delivered by the next tick")
+    if _ap(_sa(row)).get("hold_messages"):
+        note = "queued but held: an earlier delivery failed; `run retry` resumes the run with it"
+    elif row["status"] in ("queued", "running"):
+        note = "queued; delivered by the tick after the run stops"
+    else:
+        note = "queued; delivered by the next tick"
     return {"run_id": run_id, "status": row["status"], "queued": True, "duplicate": duplicate, "key": key,
             "note": note}
 
@@ -1246,20 +1319,27 @@ def retry(state_root: Path | str, run_id: str) -> dict:
 
     A run that never started its session is started again. Quota `attempts` are untouched; a run the
     crash-resume cap sent to manual (`resume_attempts`) gets that crash budget back, since a person
-    asked for another go.
+    asked for another go. Queued messages go along in the resume prompt. A run whose process is
+    still alive is refused (one writer per session).
     """
     sr = Path(state_root)
     store, row = _control_row(sr, run_id)
     if row["status"] not in RETRY_FROM:
         raise AutopilotError(f"{run_id} is {row['status']}; retry takes a run that is "
                              f"{', '.join(RETRY_FROM)}", "invalid")
+    if _alive(row):
+        raise AutopilotError(f"{run_id} still has a live process; `run stop` it first", "invalid")
     sa = _sa(row)
     ap = _ap(sa)
     if row.get("host") or row.get("session_id"):
-        ap["resume"] = {"prompt_file": _prompt_file(sr, f"{run_id}-retry", RESUME_PREAMBLE), "reason": "retry"}
+        msgs = _queued_messages(sr, run_id)
+        ap["resume"] = {"prompt_file": _prompt_file(sr, f"{run_id}-retry",
+                                                    "\n\n".join([RESUME_PREAMBLE, *(t for _p, t in msgs)])),
+                        "reason": "retry", **({"messages": [str(p) for p, _t in msgs]} if msgs else {})}
     if row.get("error_code") == "resume_attempts":
         ap["crash_attempts"] = 0
     ap.pop("processed", None)
+    ap.pop("hold_messages", None)
     if not store.transition(run_id, [row["status"]], "queued", wait_reason=None, resume_after=None,
                             error_code=None, error_detail=None, retryable=False, start_args=sa):
         raise AutopilotError(f"{run_id} changed while retrying; look again", "invalid")
@@ -1267,19 +1347,46 @@ def retry(state_root: Path | str, run_id: str) -> dict:
     return {"run_id": run_id, "from": row["status"], "status": "queued", "resume": "resume" in ap}
 
 
-def _verified(pid: Any, started_at: Any) -> bool:
-    """`pid` is still the process recorded: same pid and the same recorded start time (a missing
-    start time never verifies, so a reused pid is not signalled)."""
-    return bool(pid and started_at) and liveness.process_started_at(int(pid)) == started_at
+def _identity(pid: Any, started_at: Any) -> str:
+    """Whether `pid` is the recorded process: "gone" (no such process, or another process now owns
+    the pid), "ours" (the recorded start time matches) or "unknown" (it exists but there is no
+    recorded or readable start time to compare, so it must not be signalled or assumed dead)."""
+    if not pid or not liveness.pid_exists(int(pid)):
+        return "gone"
+    current = liveness.process_started_at(int(pid))
+    if not started_at or current is None:
+        return "unknown"
+    return "ours" if current == started_at else "gone"
+
+
+def _signal(pid: int, sig: int) -> bool:
+    """Signal the process group when `pid` leads one (an agent runs in its own session, so its tool
+    and MCP children go too), else just the process. Never the caller's own group."""
+    try:
+        if os.getpgid(pid) == pid and pid != os.getpgrp():
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
+def _recorded(row: dict) -> list[tuple[int, Any]]:
+    launcher = _ap(_sa(row)).get("launcher") or {}
+    return [(int(p), t) for p, t in ((row.get("pid"), row.get("pid_started_at")),
+                                     (launcher.get("pid"), launcher.get("started_at"))) if p]
 
 
 def stop(state_root: Path | str, run_id: str, *, grace: float = 5.0) -> dict:
     """Stop a running run: mark it `manual` (code `stopped`), then SIGTERM its verified processes.
 
-    The row changes first, so the launcher's own end-state write finds it no longer `running` and
-    leaves it. The agent process and the launcher are signalled only while their pid and recorded
-    start time still match; SIGKILL follows after `grace` seconds for any that is still alive.
-    A run that is not running is a no-op.
+    A recorded process whose identity cannot be checked (no recorded or readable start time) is
+    not guessed at: the row stays `running` and the result says why (`stopped: false`). Otherwise
+    the row changes first, so the launcher's own end-state write finds it no longer `running`
+    (and the launcher kills the agent group it has just spawned when its pid write is refused); the
+    row is then re-read for an agent pid recorded in the meantime. SIGKILL follows after `grace`
+    seconds for any process still ours. A run that is not running is a no-op.
     """
     import signal
     import time
@@ -1288,38 +1395,39 @@ def stop(state_root: Path | str, run_id: str, *, grace: float = 5.0) -> dict:
     if row["status"] != "running":
         return {"run_id": run_id, "stopped": False, "status": row["status"],
                 "message": f"{run_id} is {row['status']}, not running; nothing to stop"}
+    states = {(p, t): _identity(p, t) for p, t in _recorded(row)}
+    unknown = sorted({p for (p, _t), st in states.items() if st == "unknown"})
+    if unknown:
+        return {"run_id": run_id, "stopped": False, "status": "running", "unverified": unknown,
+                "message": f"cannot verify process {unknown} (no readable start time); the run was left as it is"}
     sa = _sa(row)
-    launcher = _ap(sa).get("launcher") or {}
-    targets = [(row.get("pid"), row.get("pid_started_at")), (launcher.get("pid"), launcher.get("started_at"))]
-    live = [(p, t) for p, t in targets if _verified(p, t)]
-    nonce = _ap(sa).get("nonce")
-    if nonce:  # the tick must not open a manual-run item for a stop the owner asked for
-        store.merge_autopilot(run_id, nonce, processed="manual")
+    _ap(sa)["processed"] = "manual"  # the tick must not open a manual-run item for a stop the owner asked for
     if not store.transition(run_id, ["running"], "manual", error_code="stopped", error_detail="stopped by run stop",
-                            wait_reason=None, resume_after=None):
+                            wait_reason=None, resume_after=None, start_args=sa):
         return {"run_id": run_id, "stopped": False, "status": (store.get_run(run_id) or {}).get("status"),
                 "message": f"{run_id} changed state while stopping; look again"}
-    signalled = []
-    for pid, _t in live:
-        try:
-            os.kill(int(pid), signal.SIGTERM)
-            signalled.append(int(pid))
-        except OSError:
-            pass
+    ours = {(p, t) for (p, t), st in states.items() if st == "ours"}
+    signalled: list[int] = []
+    for p, _t in sorted(ours):
+        if _signal(p, signal.SIGTERM):
+            signalled.append(p)
     deadline = time.monotonic() + grace
-    while time.monotonic() < deadline and any(_verified(p, t) for p, t in live):
+    while True:
+        fresh = store.get_run(run_id) or {}
+        for p, t in _recorded(fresh):  # an agent pid the launcher recorded while we were stopping
+            if (p, t) not in ours and _identity(p, t) == "ours":
+                ours.add((p, t))
+                if _signal(p, signal.SIGTERM):
+                    signalled.append(p)
+        if time.monotonic() >= deadline or not any(_identity(p, t) == "ours" for p, t in ours):
+            break
         time.sleep(0.1)
     killed = []
-    for pid, started in live:
-        if _verified(pid, started):
-            try:
-                os.kill(int(pid), signal.SIGKILL)
-                killed.append(int(pid))
-            except OSError:
-                pass
+    for p, t in sorted(ours):
+        if _identity(p, t) == "ours" and _signal(p, signal.SIGKILL):
+            killed.append(p)
     return {"run_id": run_id, "stopped": True, "status": "manual", "error_code": "stopped",
-            "signalled": signalled, "killed": killed,
-            "unverified": [int(p) for p, _t in targets if p and (p, _t) not in live]}
+            "signalled": signalled, "killed": killed}
 
 
 # -- status (read-only) ---------------------------------------------------------------------------

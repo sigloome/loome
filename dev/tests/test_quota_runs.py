@@ -910,12 +910,16 @@ class AdoptionTest(Base):
     def test_ap_tick_ac34_superseded_process_cannot_write_pid_session_or_manual(self):
         """[AP-TICK.AC34] pid, session and manual writes are guarded by the launch nonce and the row status."""
         rid = self.claimed()
-        quota_runs._on_pid_for(self.store(), rid, "stale")(os.getpid())
+        with mock.patch.object(quota_runs.os, "killpg") as killpg:  # the refused writer ends its own agent group
+            quota_runs._on_pid_for(self.store(), rid, "stale")(os.getpid())
+        killpg.assert_called_once_with(os.getpid(), quota_runs.signal.SIGKILL)
         self.store().record_session(rid, session_id="x", nonce="stale")
         quota_runs._manual(self.store(), rid, "boom", "stale")
         row = self.store().get_run(rid)
         self.assertEqual((row["status"], row["pid"], row["session_id"]), ("running", None, None))
-        quota_runs._on_pid_for(self.store(), rid, "n1")(os.getpid())
+        with mock.patch.object(quota_runs.os, "killpg") as killpg:
+            quota_runs._on_pid_for(self.store(), rid, "n1")(os.getpid())
+        killpg.assert_not_called()
         self.assertEqual(self.store().get_run(rid)["pid"], os.getpid())
         # a non-running row is only moved from the status it was read in
         self.store().create_run("w1", kind="background", status="waiting", wait_reason="quota")

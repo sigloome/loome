@@ -12,6 +12,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
@@ -21,6 +22,8 @@ import autopilot  # noqa: E402
 from dev.tests.test_autopilot_tick import DELIVERY, Base  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 from core.workflow import liveness, wake  # noqa: E402
+from core.workflow.run_store import RunStore  # noqa: E402
+import quota_runs  # noqa: E402
 
 STARTED = {"cwd": "/x", "prompt_file": "p", "task_type": "implement"}
 
@@ -43,31 +46,35 @@ class Cli(Base):
 class SendTests(Cli):
     def test_runctl_ac1_send_waits_for_a_stopped_run_then_resumes_with_the_text(self):
         """[RUNCTL.AC1] a message to a running run is queued; once it stops the tick resumes it with the text."""
-        self.started_row("r1", "running", pid=os.getpid(), pid_started_at=liveness.process_started_at(os.getpid()))
+        self.started_row("r1", "running", pid=os.getpid())
         code, out = self.cli("run", "send", "r1", "--text", "also handle the empty case")
         self.assertEqual((code, out["ok"], out["data"]["queued"]), (0, True, True))
         self.assertEqual(self.store().get_run("r1")["status"], "running")
         self.assertTrue((wake.wake_dir(self.sr) / "send-r1").is_file())
         self.tick()
         self.assertEqual(self.launched, [])  # still running: never injected into a live process
-        self.store().transition("r1", ["running"], "ready")
+        self.store().transition("r1", ["running"], "ready", pid=None)
         self.tick()
         args, _ = self.launched[0]
         self.assertEqual(args[:2], ["run", "resume"])
         self.assertEqual(Path(args[args.index("--prompt-file") + 1]).read_text(), "also handle the empty case")
         self.assertEqual(self.row("r1")["status"], "running")
-        self.assertEqual(list((self.sr / "autopilot" / "inbox" / "r1").glob("*.msg")), [])
+        self.assertEqual(len(list(autopilot._inbox(self.sr, "r1").glob("*.msg"))), 1)  # until the launcher adopts
+        self.store().set_fields("r1", pid=os.getpid())  # the launcher adopted the row
+        self.tick()
+        self.assertEqual(list(autopilot._inbox(self.sr, "r1").glob("*.msg")), [])
 
     def test_runctl_ac1_every_stopped_status_takes_a_message(self):
         """[RUNCTL.AC1] waiting (human), interrupted and manual runs are resumed with the message."""
-        self.started_row("w", "waiting", wait_reason="human")
+        self.started_row("w", "waiting", wait_reason="input")
         self.started_row("m", "manual", error_code="x")
         self.started_row("i", "interrupted")
         for rid in ("w", "m", "i"):
             autopilot.send(self.sr, rid, f"hello {rid}")
         self.config(enabled=True, slots={"background": 3})
         out = self.tick()
-        self.assertEqual(sorted(m["run_id"] for m in out["messages"]), ["i", "m", "w"])
+        self.assertEqual(sorted(m["run_id"] for m in out["messages"]), ["m", "w"])
+        self.assertEqual([r["run_id"] for r in out["requeued"]], ["i"])  # interrupted: through the crash resume
         self.assertEqual(sorted(n for _a, n in self.launched), ["i", "m", "w"])
 
     def test_runctl_ac1_quota_waits_keep_their_message(self):
@@ -77,7 +84,7 @@ class SendTests(Cli):
         self.tick()
         self.assertEqual([a[:2] for a, _n in self.launched if a[1] == "resume"], [])
         self.assertEqual(self.row("q")["status"], "waiting")
-        self.assertTrue(list((self.sr / "autopilot" / "inbox" / "q").glob("*.msg")))
+        self.assertTrue(list(autopilot._inbox(self.sr, "q").glob("*.msg")))
 
     def test_runctl_ac1_identical_text_is_queued_once_and_messages_join(self):
         """[RUNCTL.AC1] the same text twice before delivery is one message; different ones go together."""
@@ -90,6 +97,77 @@ class SendTests(Cli):
         args, _ = self.launched[0]
         self.assertEqual(sorted(Path(args[args.index("--prompt-file") + 1]).read_text().split("\n\n")),
                          ["other", "same"])
+
+    def test_runctl_ac1_interrupted_run_gets_the_preamble_and_the_crash_cap(self):
+        """[RUNCTL.AC1] an interrupted run takes the message through the crash resume: preamble and attempt cap apply."""
+        self.started_row("i", "interrupted")
+        autopilot.send(self.sr, "i", "and also this")
+        self.tick()
+        text = Path(self.launched[0][0][self.launched[0][0].index("--prompt-file") + 1]).read_text()
+        self.assertTrue(text.startswith(autopilot.RESUME_PREAMBLE))
+        self.assertTrue(text.endswith("and also this"))
+        sa = {"autopilot": {"crash_attempts": 3}}
+        self.started_row("c", "interrupted", start_args={**STARTED, **sa})
+        autopilot.send(self.sr, "c", "again")
+        self.tick()
+        self.assertEqual(self.row("c")["status"], "manual")
+        self.assertEqual(self.row("c")["error_code"], "resume_attempts")
+
+    def test_runctl_ac1_a_message_is_not_lost_when_the_launch_fails(self):
+        """[RUNCTL.AC1] a spawn failure keeps the files and holds them; the next ticks do not loop; retry delivers."""
+        self.started_row("r1", "manual", error_code="x")
+        autopilot.send(self.sr, "r1", "keep me")
+
+        def boom(args, name):
+            raise OSError("nope")
+
+        self.tick(launcher=boom)
+        self.assertEqual(self.row("r1")["status"], "manual")
+        self.tick()
+        self.assertEqual(self.launched, [])
+        self.assertTrue(self.row("r1")["start_args"]["autopilot"].get("hold_messages"))
+        self.assertEqual(len(list(autopilot._inbox(self.sr, "r1").glob("*.msg"))), 1)
+        self.assertIn("held", autopilot.send(self.sr, "r1", "second")["note"])
+        autopilot.retry(self.sr, "r1")
+        self.tick()
+        text = Path(self.launched[0][0][self.launched[0][0].index("--prompt-file") + 1]).read_text()
+        self.assertIn("keep me", text)
+        self.assertIn("second", text)
+
+    def test_runctl_ac1_a_missing_or_moved_worktree_keeps_the_message_and_the_run(self):
+        """[RUNCTL.AC1] a ready run whose clone is gone refuses send; a HEAD that moved holds a queued message."""
+        self.started_row("r1", "ready")
+        autopilot.send(self.sr, "r1", "fine")
+        wt = Path(self.row("r1")["worktree"])
+        subprocess.run(["git", "-C", str(wt), "checkout", "-q", "-b", "other"], check=True, capture_output=True)
+        out = self.tick()
+        self.assertEqual(out["held_messages"], [{"run_id": "r1", "code": "head_moved"}])
+        self.assertEqual(self.row("r1")["status"], "ready")
+        self.assertEqual(self.launched, [])
+        self.started_row("g", "ready")
+        import shutil
+        shutil.rmtree(self.row("g")["worktree"])
+        with self.assertRaises(autopilot.AutopilotError):
+            autopilot.send(self.sr, "g", "x")
+
+    def test_runctl_ac1_a_run_waiting_on_a_person_refuses_a_message(self):
+        """[RUNCTL.AC1] a human wait is answered with `hitl answer`, not resumed by free text."""
+        self.started_row("h", "waiting", wait_reason="human")
+        with self.assertRaisesRegex(autopilot.AutopilotError, "hitl answer"):
+            autopilot.send(self.sr, "h", "x")
+
+    def test_runctl_ac1_messages_of_a_finished_run_are_pruned(self):
+        """[RUNCTL.AC1] a message queued for a run that then ended done is dropped by the tick and reported."""
+        self.started_row("r1", "running")
+        autopilot.send(self.sr, "r1", "too late")
+        self.store().transition("r1", ["running"], "done")
+        out = self.tick()
+        self.assertEqual(out["dropped_messages"], [{"run_id": "r1", "reason": "done"}])
+        self.assertEqual(list(autopilot._inbox(self.sr, "r1").glob("*.msg")), [])
+
+    def test_runctl_ac1_inbox_paths_do_not_collide(self):
+        """[RUNCTL.AC1] run ids that differ only in characters a name would flatten get separate inboxes."""
+        self.assertNotEqual(autopilot._inbox(self.sr, "a/b"), autopilot._inbox(self.sr, "a_b"))
 
     def test_runctl_ac1_finished_unknown_and_chat_runs_refuse(self):
         """[RUNCTL.AC1] done, failed, unknown and chat runs refuse with a clear error."""
@@ -132,6 +210,13 @@ class RetryTests(Cli):
         self.tick()
         self.assertEqual(self.launched[0][0][:2], ["run", "start"])
 
+    def test_runctl_ac3_a_live_process_refuses_retry(self):
+        """[RUNCTL.AC3] retry never starts a second writer on a session whose process is alive."""
+        self.started_row("r1", "manual", error_code="stopped", pid=os.getpid())
+        with self.assertRaisesRegex(autopilot.AutopilotError, "live process"):
+            autopilot.retry(self.sr, "r1")
+        self.assertEqual(self.row("r1")["status"], "manual")
+
     def test_runctl_ac3_other_statuses_refuse(self):
         """[RUNCTL.AC3] only failed, manual and interrupted runs are retried."""
         for status in ("running", "ready", "waiting", "queued", "done"):
@@ -141,18 +226,24 @@ class RetryTests(Cli):
 
 
 class StopTests(Cli):
+    """Start times are stubbed, so these checks do not depend on reading other processes."""
+
     def setUp(self):
         super().setUp()
-        self.proc = subprocess.Popen(["sleep", "60"])
+        self.proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
         self.addCleanup(lambda: (self.proc.kill(), self.proc.wait()))
+        self.readable = True
+        patch = mock.patch.object(liveness, "process_started_at",
+                                  lambda pid: "T1" if self.readable and pid == self.proc.pid else None)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_runctl_ac2_stop_marks_manual_and_ends_the_verified_process(self):
         """[RUNCTL.AC2] a running run becomes manual (stopped), its process ends, and no manual-run item opens."""
-        started = liveness.process_started_at(self.proc.pid)
-        self.started_row("r1", "running", pid=self.proc.pid, pid_started_at=started,
+        self.started_row("r1", "running", pid=self.proc.pid, pid_started_at="T1",
                          start_args={**STARTED, "autopilot": {"nonce": "n1"}})
-        code, out = self.cli("run", "stop", "r1")
-        self.assertEqual((code, out["data"]["stopped"], out["data"]["signalled"]), (0, True, [self.proc.pid]))
+        out = autopilot.stop(self.sr, "r1", grace=5)
+        self.assertEqual((out["stopped"], out["signalled"]), (True, [self.proc.pid]))
         self.assertIsNotNone(self.proc.wait(10))
         row = self.row("r1")
         self.assertEqual((row["status"], row["error_code"]), ("manual", "stopped"))
@@ -160,12 +251,48 @@ class StopTests(Cli):
         self.assertEqual(self.open_items(), [])
         self.assertEqual(self.launched, [])
 
-    def test_runctl_ac2_a_reused_pid_is_not_signalled(self):
-        """[RUNCTL.AC2] a pid whose start time differs from the recorded one is another process: not signalled."""
-        self.started_row("r1", "running", pid=self.proc.pid, pid_started_at="Mon Jan  1 00:00:00 2001")
+    def test_runctl_ac2_an_unverifiable_process_leaves_the_run_running(self):
+        """[RUNCTL.AC2] no readable start time: nothing is signalled, the row stays running, the reason is given."""
+        self.started_row("r1", "running", pid=self.proc.pid, pid_started_at="T1")
+        self.readable = False
         out = autopilot.stop(self.sr, "r1", grace=0)
-        self.assertEqual((out["stopped"], out["signalled"], out["unverified"]), (True, [], [self.proc.pid]))
+        self.assertEqual((out["stopped"], out["unverified"]), (False, [self.proc.pid]))
+        self.assertIn("cannot verify", out["message"])
+        self.assertEqual(self.row("r1")["status"], "running")
         self.assertIsNone(self.proc.poll())
+        self.readable = True
+        self.store().set_fields("r1", pid_started_at=None)  # never recorded
+        self.assertFalse(autopilot.stop(self.sr, "r1", grace=0)["stopped"])
+        self.assertEqual(self.row("r1")["status"], "running")
+        self.assertIsNone(self.proc.poll())
+
+    def test_runctl_ac2_a_reused_pid_is_not_signalled(self):
+        """[RUNCTL.AC2] a pid whose readable start time differs from the recorded one is another process."""
+        self.started_row("r1", "running", pid=self.proc.pid, pid_started_at="T0")
+        out = autopilot.stop(self.sr, "r1", grace=0)
+        self.assertEqual((out["stopped"], out["signalled"]), (True, []))
+        self.assertIsNone(self.proc.poll())
+
+    def test_runctl_ac2_an_agent_pid_recorded_during_the_stop_is_signalled(self):
+        """[RUNCTL.AC2] the launcher recorded the agent pid just before the stop took effect: that pid is ended too."""
+        self.started_row("r1", "running", pid=os.getpid(), pid_started_at=None)
+        self.store().set_fields("r1", pid=None)
+        real = RunStore.transition
+
+        def late_pid(store, run_id, *a, **kw):
+            store.set_guarded(run_id, None, pid=self.proc.pid, pid_started_at="T1")
+            return real(store, run_id, *a, **kw)
+
+        with mock.patch.object(RunStore, "transition", late_pid):
+            out = autopilot.stop(self.sr, "r1", grace=5)
+        self.assertEqual((out["stopped"], out["signalled"]), (True, [self.proc.pid]))
+        self.assertIsNotNone(self.proc.wait(10))
+
+    def test_runctl_ac2_the_launcher_ends_an_agent_it_could_not_record(self):
+        """[RUNCTL.AC2] when the pid write is refused (run stopped or replaced), the spawned agent group is killed."""
+        self.started_row("r1", "manual", error_code="stopped")
+        quota_runs._on_pid_for(self.store(), "r1", "nonce")(self.proc.pid)
+        self.assertIsNotNone(self.proc.wait(10))
 
     def test_runctl_ac2_not_running_is_a_no_op(self):
         """[RUNCTL.AC2] a run that is not running is left alone, with a clear message."""
@@ -208,6 +335,15 @@ class IntakeTickTests(Base):
         self.mk("busy", "running", pid=os.getpid(), start_args=dict(STARTED))
         self.go("IN-1")
         self.assertEqual(self.launched, [])
+
+    def test_runctl_ac4_disabled_and_full_slots_say_so(self):
+        """[RUNCTL.AC4] nothing started is never silent: the skip names autopilot_disabled or no_slot."""
+        self.mk("busy", "running", pid=os.getpid(), start_args=dict(STARTED))
+        out = self.go("IN-1")
+        self.assertEqual(out["skipped"], [{"item": "IN-1", "reason": "no_slot"}])
+        self.config(enabled=False)
+        out = self.go("IN-1")
+        self.assertEqual(out["skipped"], [{"item": "IN-1", "reason": "autopilot_disabled"}])
 
     def test_runctl_ac4_cli_flag_is_accepted(self):
         """[RUNCTL.AC4] `autopilot tick --intake` is a registered flag."""

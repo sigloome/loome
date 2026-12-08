@@ -106,8 +106,17 @@ def _on_pid_for(store: RunStore, run_id: str, nonce: str | None = None):
     """Callback for `_execute`: record the agent pid with its start time and the boot time,
     only while this launch still owns the row."""
     def on_pid(pid: int) -> None:
-        store.set_guarded(run_id, nonce, pid=pid, pid_started_at=liveness.process_started_at(pid),
-                          boot_time=liveness.boot_time())
+        if not store.set_guarded(run_id, nonce, pid=pid, pid_started_at=liveness.process_started_at(pid),
+                                 boot_time=liveness.boot_time()):
+            # Stopped or superseded before the agent pid could be recorded: nobody could find this
+            # process any more, so end its whole group (it leads its own session) here.
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
     return on_pid
 
 
