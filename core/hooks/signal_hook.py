@@ -299,4 +299,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import hook_timing
+
+    sys.exit(hook_timing.run("signal_hook", main))

@@ -265,4 +265,6 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    import hook_timing
+
+    sys.exit(hook_timing.run("doc_size", main, sys.argv[1:], read_stdin=sys.argv[1:2] == ["hook"]))

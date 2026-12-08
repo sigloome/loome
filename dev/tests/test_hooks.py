@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -25,6 +26,8 @@ from test_install import REPO, LoomeTestCase, sh
 sys.path.insert(0, str(REPO / "core/hooks"))
 import commit_gate  # noqa: E402
 import doc_size  # noqa: E402
+import hook_timing  # noqa: E402
+import signal_hook  # noqa: E402
 import rm_guard  # noqa: E402
 
 GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -322,6 +325,80 @@ class RegistrationTests(LoomeTestCase):
         (self.repo / "big.md").write_text("1\n2\n")
         self.git("add", "big.md")
         self.git("commit", "-q", "-m", "small")
+
+
+# --- hook timing ----------------------------------------------------------------
+
+
+class HookTimingTests(TempDirCase):
+    PAYLOAD = json.dumps({"tool_name": "Write", "cwd": "/work/repo", "session_id": "s-1",
+                          "hook_event_name": "PreToolUse"})
+
+    def setUp(self):
+        super().setUp()
+        self.state = self.tmp / "state"
+        self.state.mkdir()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        for patcher in (
+            mock.patch.dict(os.environ, {"HOME": str(self.home), "LOOME_STATE_ROOT": str(self.state)}),
+            mock.patch.object(hook_timing, "SLOW_SECONDS", 0.05),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def events(self):
+        return [json.loads(line) for f in sorted((self.state / "feedback" / "events").glob("*.jsonl"))
+                for line in f.read_text().splitlines()]
+
+    def run_hook(self, main, allowed=True):
+        seen = {}
+
+        def wrapped():
+            seen["stdin"] = sys.stdin.read()
+            return main()
+
+        with mock.patch("sys.stdin", io.StringIO(self.PAYLOAD)), \
+                mock.patch.object(signal_hook, "_signals_allowed", return_value=allowed):
+            result = hook_timing.run("fake_guard", wrapped)
+        return result, seen["stdin"]
+
+    def test_slow_run_is_a_signal_and_hook_output_is_unchanged(self):
+        result, stdin = self.run_hook(lambda: time.sleep(0.12) or 2)
+        self.assertEqual((result, stdin), (2, self.PAYLOAD))
+        (event,) = self.events()
+        self.assertEqual((event["kind"], event["session"], event["features"]),
+                         ("tool_error", "s-1", {"tool": "fake_guard", "error_class": "slow_hook"}))
+        self.assertRegex(event["detail"], r"^hook fake_guard took 0\.\d+s \(exit 2\) on PreToolUse Write$")
+
+    def test_fast_run_and_unconsented_run_write_nothing(self):
+        self.run_hook(lambda: 0)
+        self.run_hook(lambda: time.sleep(0.12) or 0, allowed=False)
+        self.assertEqual(self.events(), [])
+
+    def test_system_exit_code_is_recorded_and_reraised(self):
+        def blocked():
+            time.sleep(0.12)
+            sys.exit(2)
+
+        with self.assertRaises(SystemExit):
+            self.run_hook(blocked)
+        self.assertIn("(exit 2)", self.events()[0]["detail"])
+
+    def test_recording_failure_never_breaks_the_hook(self):
+        with mock.patch.object(hook_timing, "record_slow", side_effect=RuntimeError("disk full")):
+            result, _ = self.run_hook(lambda: time.sleep(0.12) or 0)
+        self.assertEqual(result, 0)
+
+    def test_real_gate_is_silent_without_session_consent(self):
+        with mock.patch("sys.stdin", io.StringIO(self.PAYLOAD)):
+            hook_timing.run("fake_guard", lambda: time.sleep(0.12))
+        self.assertEqual(self.events(), [])
+
+    def test_installed_hook_scripts_run_through_the_timer(self):
+        for name in ("commit_gate", "secret_guard", "doc_size", "capture_ledger", "feedback_trigger",
+                     "session_rules", "signal_hook"):
+            self.assertIn(f'hook_timing.run("{name}"', (REPO / "core/hooks" / f"{name}.py").read_text(), name)
 
 
 # --- rm guard (ported workspace tests) ------------------------------------------

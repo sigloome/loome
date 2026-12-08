@@ -16,6 +16,8 @@ loome's built-in agent hooks, ported from the workspace. Each is declared once i
 
 Host commands are `f="{loome}/core/hooks/<script>"; [ -f "$f" ] || exit 0; exec python3 "$f"`: once the install is gone the pointer does nothing instead of blocking every tool call.
 
+Every script's entry point runs through [hook_timing.py](hook_timing.py), which measures wall time. A run of 3 s or more (`SLOW_SECONDS`) is appended to the feedback signal log as a `tool_error` with `error_class: slow_hook` and the hook name as `tool` (same consent gates as `signal_hook.py`); the detail names the exit code, host event and tool. Fast runs write nothing. `rm_guard.py` is not yet routed through it.
+
 ## Which hosts register which
 
 A host adapter registers every hook unless its `hook-host` lists the id in `skip_hooks`; each adapter's README says which it skips and why. The version-control adapter's commit hook (repo installs only) also runs `doc_size.py check --staged`.
