@@ -962,11 +962,22 @@ class RmPolicyMatchesGuardTests(unittest.TestCase):
                 prompted = [e for e in self.ask_rules() if words[:len(e)] == e]
                 self.assertEqual(prompted, [], "... so the host must not ask either")
 
+    def guard(self, cmd, cwd='/work/repo', state_root='/state'):
+        payload = json.dumps({'tool_name': 'Bash', 'cwd': cwd, 'tool_input': {'command': cmd}})
+        with mock.patch.dict(os.environ, {'LOOME_STATE_ROOT': state_root}), \
+                mock.patch('sys.stdin', io.StringIO(payload)), mock.patch('sys.stderr', io.StringIO()):
+            return rm_guard.main()
+
     def test_guard_allows_a_relative_delete_inside_the_agent_temp_folder(self):
-        payload = json.dumps({'tool_name': 'Bash', 'cwd': '/work/repo/local/tmp/agent-20261126-demo',
-                              'tool_input': {'command': 'rm -rf rt/runs rt/reply.txt'}})
-        with mock.patch('sys.stdin', io.StringIO(payload)), mock.patch('sys.stderr', io.StringIO()):
-            self.assertEqual(rm_guard.main(), 0)  # only <cwd>/local/tmp is exempt today
+        self.assertEqual(self.guard('rm -rf rt/runs rt/reply.txt', cwd='/state/tmp/agent-20261126-demo'), 0)
+
+    def test_guard_allows_an_absolute_delete_under_the_state_root_tmp(self):
+        self.assertEqual(self.guard('rm -rf /state/tmp/agent-20261126-demo/out'), 0)
+
+    def test_guard_still_blocks_a_delete_outside_the_state_root_tmp(self):
+        self.assertEqual(self.guard('rm -rf /state/capture'), 2)
+        self.assertEqual(self.guard('rm -rf /state/tmp'), 2)
+        self.assertEqual(self.guard('rm -rf /work/repo/src'), 2)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 {
-  "description": "loome's default permission policy: loome's own read-only commands, local commands that neither run project code nor discard work, and the scoped `delivery.py personal-main sync` command (which only updates and pushes the user's own `<prefix>/<user>/master` branch) run without asking; raw pushes, commands that discard changes or branches, and recursive deletes ask; raw force-pushes are refused. Linters and test runners execute project code, so they are in the local environment profile. Format and layers: install/loome_install/permissions.py.",
+  "description": "loome's default permission policy: loome's own read-only commands, local commands that neither run project code nor discard work, and the scoped `delivery.py personal-main sync` command (which only updates and pushes the user's own `<prefix>/<user>/master` branch) and loome's own record writes run without asking; raw pushes, commands that discard changes or branches ask; raw force-pushes are refused. Linters and test runners execute project code, so they are in the local environment profile. Format and layers: install/loome_install/permissions.py.",
   "commands": {
     "allow": [
       ["python3", "{loome}/install/loome.py", "doctor"], ["python3", "{loome}/install/loome.py", "state-root"],
@@ -23,7 +23,29 @@
       ["git", "switch"], ["git", "worktree"], ["git", "write-tree"],
       ["jq"], ["lsof"], ["ps"], ["pgrep"],
       ["tsc"], ["gofmt", "-l"], ["go", "vet"],
-      ["adb", "devices"]
+      ["adb", "devices"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "add"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "update"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "link"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "unlink"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "add"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "decide"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "edit"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "repro"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "start"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "apply-rules"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "signals", "import"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "signals", "prune"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "add"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "transition"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "sync"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "record"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "verify"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "feedback", "reconcile"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "feedback", "draft"],
+      ["python3", "{loome}/install/loome.py", "decisions", "record"],
+      ["python3", "{loome}/install/loome.py", "decisions", "mark-reviewed"],
+      ["python3", "{loome}/install/loome.py", "decisions", "prune"]
     ],
     "ask": [
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "feedback", "send"],
@@ -32,8 +54,7 @@
       ["git", "checkout", "--"], ["git", "checkout", "."], ["git", "checkout", "-f"],
       ["git", "checkout", "-B"],
       ["git", "switch", "--discard-changes"], ["git", "switch", "-f"], ["git", "switch", "-C"],
-      ["git", "branch", "-D"], ["git", "branch", "--delete"], ["git", "worktree", "remove"],
-      ["rm", "-rf"], ["rm", "-fr"]
+      ["git", "branch", "-D"], ["git", "branch", "--delete"], ["git", "worktree", "remove"]
     ],
     "deny": [
       ["git", "push", "--force"], ["git", "push", "-f"], ["git", "push", "--force-with-lease"]

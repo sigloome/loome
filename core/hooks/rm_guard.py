@@ -9,7 +9,7 @@ nor inside an open `(` or backtick, and its `$(...)` when the delimiter is unquo
 here-document and run later (`cat <<EOF >s.sh; bash s.sh`) is not inspected. An unterminated
 here-document blocks when rm / unlink / -delete appears anywhere. A path argument is then judged:
 - every path argument resolves under a temporary directory (/tmp, /private/tmp, /var/folders,
-  $TMPDIR unless the command assigns it, <cwd>/local/tmp) -> allowed;
+  $TMPDIR unless the command assigns it, <cwd>/local/tmp, <state-root>/tmp) -> allowed;
 - anything else, including paths built from variables or globs that cannot be resolved -> exit 2
   with a hint to use `trash <path>` (macOS /usr/bin/trash, recoverable from the Trash).
 `find ... -delete` and `unlink` outside temp directories are blocked the same way.
@@ -45,6 +45,7 @@ KEYWORDS = {'do', 'then', 'else', 'elif', 'if', 'while', 'until', '{', '!', '('}
 # Set per invocation by main(): whether $TMPDIR may be expanded, and extra exempt roots.
 EXPAND_TMPDIR = True
 EXTRA_ROOTS = []
+INSTALL_ROOT = Path(__file__).resolve().parents[1]
 TMPDIR_ASSIGNED = re.compile(r'\bTMPDIR=|\b(export|declare|typeset|local|readonly)\b[^;&|\n]*\bTMPDIR\b')
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
 SEPARATORS = {';', '&&', '||', '|', '&', '\n', '(', ')'}
@@ -310,6 +311,23 @@ def analyze(cmd, cwd, depth=0):
     return bad
 
 
+def state_tmp():
+    """`<state-root>/tmp`, where rules/shell-commands.md keeps agent temp folders ('' if unresolvable)."""
+    inst_dir = str(INSTALL_ROOT / 'install')
+    sys.path.insert(0, inst_dir)
+    try:
+        from loome_install.common import Scope, resolve_state_root
+        host = INSTALL_ROOT.parent
+        home = Path(os.path.expanduser('~')).resolve()
+        scope = Scope('user' if host == home else 'repo', host, INSTALL_ROOT)
+        return os.path.join(resolve_state_root(scope)[0], 'tmp')
+    except Exception:  # an unreadable config must not break the session; the guard then just exempts less
+        return ''
+    finally:
+        if sys.path and sys.path[0] == inst_dir:
+            sys.path.pop(0)
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -323,7 +341,7 @@ def main():
         cwd = data.get('cwd') or os.getcwd()
         global EXPAND_TMPDIR, EXTRA_ROOTS
         EXPAND_TMPDIR = not TMPDIR_ASSIGNED.search(cmd)  # the command may redefine $TMPDIR
-        EXTRA_ROOTS = [os.path.join(cwd, 'local', 'tmp')]  # workspace-local agent temp dir
+        EXTRA_ROOTS = [r for r in (os.path.join(cwd, 'local', 'tmp'), state_tmp()) if r]  # workspace-local and state-root agent temp dirs
         bad = analyze(cmd, cwd)
     except (ValueError, AttributeError, TypeError):  # malformed input: allow rather than break the session
         return 0

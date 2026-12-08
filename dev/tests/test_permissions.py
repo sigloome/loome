@@ -22,6 +22,8 @@ from test_restore import RestoreTestCase  # noqa: E402
 FIXTURE = json.loads((Path(__file__).resolve().parent / "fixtures/workspace-allow-20261128.json")
                      .read_text())
 RULE_RE = re.compile(r"^prefix_rule\(pattern=\[(.*)\], decision=\"(allow|prompt|forbidden)\"\)$")
+# `rm -rf` is no longer an ask rule: the rm guard hook allows temp dirs and refuses the rest.
+ASKS = [r for r in FIXTURE["ask"] if r != "Bash(rm -rf *)"]
 
 
 def parse(rule: str):
@@ -78,7 +80,7 @@ class ParityTests(PermissionTestCase):
         missing = [r for r in FIXTURE["allow"]["loome"] if not covered(r, perms["allow"])]
         self.assertEqual(missing, [])
         # The destructive commands still ask (or are refused outright).
-        self.assertEqual([r for r in FIXTURE["ask"] if not covered(r, perms["ask"])], [])
+        self.assertEqual([r for r in ASKS if not covered(r, perms["ask"])], [])
         for words in (["git", "push", "--force"], ["git", "push", "-f"]):
             self.assertIn("Bash(" + " ".join(words) + ":*)", perms["deny"])
         # Person-layer rules are not loome's to add.
@@ -96,7 +98,7 @@ class ParityTests(PermissionTestCase):
         self.assertEqual([w for w in rules["allow"] if w[:2] != ("python3", "~/.loome/install/loome.py")
                           and w[:3] != ("python3", "-B", "~/.loome/core/delivery-workflow/delivery.py")], [])
         prompts = ["Bash(" + " ".join(w) + ":*)" for w in rules["prompt"]]
-        self.assertEqual([r for r in FIXTURE["ask"] if not covered(r, prompts)], [])
+        self.assertEqual([r for r in ASKS if not covered(r, prompts)], [])
         self.assertIn(("git", "push", "--force"), rules["forbidden"])
 
     def test_project_layer_carries_project_connector_tools(self):
@@ -174,7 +176,7 @@ class UserRulesTests(PermissionTestCase):
         self.assertIn(proc.returncode, (0, 3), proc.stdout + proc.stderr)
         new = json.loads((other / ".claude/settings.json").read_text())
         self.assertEqual([r for r in settings["permissions"]["allow"] if not covered(r, new["permissions"]["allow"])], [])
-        self.assertEqual([r for r in FIXTURE["ask"] if not covered(r, new["permissions"]["ask"])], [])
+        self.assertEqual([r for r in ASKS if not covered(r, new["permissions"]["ask"])], [])
         self.assertIn(str(other / ".othertool/bin/entry.mjs"), json.dumps(new["hooks"]["SessionStart"]))
         self.assertEqual(new["sandbox"], {"enabled": True, "autoAllowBashIfSandboxed": True,
                                           "filesystem": {"allowWrite": ["/private/tmp"]}})
@@ -195,6 +197,14 @@ class UserRulesTests(PermissionTestCase):
 
 
 class LayerTests(PermissionTestCase):
+    def test_loome_record_writes_are_allowed_outside_the_local_profile(self):
+        self.ok(self.install_user())
+        self.restore_env("colleague")
+        allow = self.claude_permissions()["allow"]
+        for words in ("data add", "intake add", "intake start", "checks record", "feedback reconcile"):
+            self.assertIn(f"Bash(python3 -B ~/.loome/core/delivery-workflow/delivery.py {words}:*)", allow)
+        self.assertIn("Bash(python3 ~/.loome/install/loome.py decisions record:*)", allow)
+
     def test_broad_rules_come_only_from_the_owners_env_repo(self):
         # loome holds no broad rule (2026-11-30): they are the owner's, in the env repo's
         # environments/local.json, and only the local environment renders them.
@@ -369,7 +379,7 @@ class CodexExecpolicyTests(PermissionTestCase):
         self.assertIsNone(self.check("python3", "x.py"))  # sandboxed, no escalation rule
         self.assertEqual(self.check("git", "checkout", "--", "."), "prompt")
         self.assertEqual(self.check("git", "push", "origin", "main"), "prompt")
-        self.assertEqual(self.check("rm", "-rf", "build"), "prompt")
+        self.assertIsNone(self.check("rm", "-rf", "build"))  # the rm guard hook decides, not an ask rule
         self.assertEqual(self.check("git", "push", "--force", "origin", "main"), "forbidden")
 
 

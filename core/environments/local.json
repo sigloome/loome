@@ -1,5 +1,5 @@
 {
-  "description": "This machine, driven by its owner. loome adds only its own record writes and the project edit allow; the owner's own rules (interpreters, package managers, network clients and the like) come from the env repo's environments/local.json.",
+  "description": "This machine, driven by its owner. loome adds only the project edit allow; the owner's own rules (interpreters, package managers, network clients and the like) come from the env repo's environments/local.json.",
   "connectors": {
     "project": true,
     "person": true
@@ -9,17 +9,6 @@
     "person": true
   },
   "permissions": {
-    "commands": {
-      "allow": [
-        ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "add"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "update"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "link"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "data", "unlink"],
-        ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "add"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "decide"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "edit"],
-        ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "repro"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "start"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "intake", "apply-rules"],
-        ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "signals", "import"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "signals", "prune"],
-        ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "add"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "transition"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "sync"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "record"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "verify"],
-        ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "feedback", "reconcile"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "feedback", "draft"],
-        ["python3", "{loome}/install/loome.py", "decisions", "record"], ["python3", "{loome}/install/loome.py", "decisions", "mark-reviewed"], ["python3", "{loome}/install/loome.py", "decisions", "prune"]
-      ]
-    },
     "files": {
       "allow": [["edit", "**"]],
       "ask": [
