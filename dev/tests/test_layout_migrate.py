@@ -32,7 +32,10 @@ class LayoutMigrateTests(LoomeTestCase):
         led["pointers"] = [{"kind": "symlink", "path": ".agents/skills/loome-doctor", "written": True}]
         (root / "install-ledger.json").write_text(json.dumps(led, indent=2) + "\n", encoding="utf-8")
         # Plant a user-owned config edit and a 0600 secrets.env to verify neither is harmed or leaked.
-        (root / "config" / "loome.json").write_text(json.dumps({"state_root": None, "custom": True}) + "\n")
+        # The edit keeps the installed keys (dropping `agents_md` would turn the written blocks stale).
+        cfg_path = root / "config" / "loome.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_path.write_text(json.dumps({**cfg, "custom": True}) + "\n", encoding="utf-8")
         secrets = root / "secrets.env"
         secrets.write_text("TOP_SECRET=do-not-copy\n", encoding="utf-8")
         os.chmod(secrets, 0o600)
