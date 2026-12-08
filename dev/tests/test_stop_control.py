@@ -1166,6 +1166,13 @@ class CoverageTests(AutoBindCase):
                 self.judge("bind", {"session_id": session, "cwd": str(cwd)})
         self.assertEqual(self.bound("s-child"), ("payments-retry", "inherited"))
         self.assertEqual(self.bound("s-grand"), ("payments-retry", "inherited"))
+        # Nothing is inherited from a session a run placed (its stops belong to the tick).
+        stops.bind(self.sr, "IN-77", session="s-runner", auto="run_worktree")
+        self.desktop("local_runner", "s-runner")
+        self.desktop("local_runkid", "s-runkid", parent="local_runner")
+        with self.as_session("local_runkid"):
+            self.judge("bind", {"session_id": "s-runkid", "cwd": str(self.work)})
+        self.assertIsNone(self.bound("s-runkid"))
         self.assertEqual(self.bound("s-own"), ("search-filters", "branch"))
         self.assertIsNone(self.bound("s-mid"))
         recs = {r["session"]: (r["class"], r["rule"]) for r in self.records() if r["channel"] == "bind"}
@@ -1207,6 +1214,18 @@ class CoverageTests(AutoBindCase):
         self.cli("bind", "search-filters")
         self.assertEqual(stops.lookup(self.sr, "s-free", None, learn=False)["issue"]["ref"], "search-filters")
         self.assertEqual(stops.load_issues(self.sr)["payments-retry"]["sessions"], [])
+        # The line is said at the start only, not again after a resume or a compaction.
+        for name in env:
+            self.env.pop(name)
+        for source, said in (("startup", True), ("resume", False), ("compact", False)):
+            proc = self.hook("bind", {"session_id": "s-again", "cwd": str(self.work), "source": source})
+            self.assertEqual(bool(proc.stdout), said, source)
+        # A declaration does not replace a binding made by hand.
+        stops.bind(self.sr, "IT-hand", session="s-held")
+        self.env.update({"CLAUDE_CODE_SESSION_ID": "s-held", "CLAUDE_CODE_HOST_SESSION_ID": "local_held"})
+        self.assertIn("bound by hand", self.cli("bind", "payments-retry", ok=False)["message"])
+        self.assertEqual(self.bound("s-held"), ("IT-hand", None))
+        self.env.update(env)
         # Without a session to name, the command says so instead of binding a directory.
         for name in env:
             self.env.pop(name)
@@ -1220,18 +1239,26 @@ class CoverageTests(AutoBindCase):
 
     def test_ac18_the_first_prompt_binds_on_exactly_one_issue_key(self):
         """[stop-control-phase1.AC18] [IT-59bb0e3a.AC18] risk:false-stop a still-unbound session's first prompt
-        binds it when it contains exactly one open issue's key as a whole token (number, alias,
-        intake ref); none, several, a closed issue's key, a key inside a longer token or a later
-        prompt bind nothing; no prompt text is stored."""
-        self.index({"ref": "1.1.2", "keys": ["1.1.2", "IT-0a1b2c3d"], "acceptance": CRITERIA},
-                   {"ref": "IN-5ad5e989"}, {"ref": "search-filters"}, {"ref": "IT-9f9f9f9f", "status": "done"})
+        binds it when it contains exactly one open issue's key as a whole token (alias, intake ref,
+        requirement id); none, several, a closed issue's key, a key inside a longer token, a path or
+        a URL, a bare number or version, or a later prompt bind nothing; no prompt text is stored."""
+        self.index({"ref": "1.1.2", "keys": ["1.1.2", "IT-0a1b2c3d", "release-1.1.2"], "acceptance": CRITERIA},
+                   {"ref": "IN-5ad5e989"}, {"ref": "search-filters"}, {"ref": "IT-9f9f9f9f", "status": "done"},
+                   {"ref": "20261208"})
 
         def prompt(session, text):
             proc = self.hook("prompt", {"session_id": session, "cwd": str(self.work), "prompt": f"{MARK} {text}"})
             self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
             return self.bound(session)
 
-        self.assertEqual(prompt("p-number", "继续做 1.1.2 的开发"), ("1.1.2", "prompt_key"))
+        self.assertEqual(prompt("p-number", "继续做 release-1.1.2 的开发"), ("1.1.2", "prompt_key"))
+        # A bare number, a version or a date is never an issue key, whatever the index holds.
+        self.assertIsNone(prompt("p-version", "upgrade the package to 1.1.2 and see section 1.1.2."))
+        self.assertIsNone(prompt("p-date", "the report of 20261208"))
+        # A key inside a path, a URL or a file name is not a mention of the issue.
+        self.assertIsNone(prompt("p-path", "read docs/search-filters/notes.md, https://x.test/search-filters?a=1, "
+                                           "search-filters.md and search-filters_v2"))
+        self.assertEqual(prompt("p-far", "x" * stops.PROMPT_SCAN_CHARS + " IT-0a1b2c3d"), None)
         self.assertEqual(prompt("p-alias", "Implement IT-0a1b2c3d, see the requirement."), ("1.1.2", "prompt_key"))
         self.assertEqual(prompt("p-intake", "pick up (IN-5ad5e989)."), ("IN-5ad5e989", "prompt_key"))
         self.assertIsNone(prompt("p-two", "compare IT-0a1b2c3d with search-filters"))
@@ -1244,10 +1271,29 @@ class CoverageTests(AutoBindCase):
         recs = [r for r in self.records() if r["channel"] == "bind"]
         self.assertEqual({(r["class"], r["rule"]) for r in recs}, {("bind:prompt_key", "prompt_key")})
         self.assertEqual(len(recs), 3)
+        started = time.monotonic()  # a huge pasted prompt does not slow the hook down
+        stops.prompt_key(self.sr, "log line 1.1.2 search-filters/ \n" * 50000)
+        self.assertLess(time.monotonic() - started, 0.5)
         for f in (self.sr / "stops").iterdir():
             if f.is_file():
                 self.assertNotIn(MARK, f.read_text(), f.name)
         self.assertEqual(self.hook("prompt", {"session_id": "p-bad"}, raw="{not json").returncode, 0)
+
+    def test_ac18_an_intake_item_and_its_iteration_are_one_issue_in_the_index(self):
+        """[stop-control-phase1.AC18] [IT-59bb0e3a.AC18] an intake item and the iteration it led to share a
+        ref: the index holds one entry with both records' keys, the iteration's criteria, and closed
+        when the iteration is closed."""
+        recs = [{"kind": "iteration", "number": "IN-5ad5e989", "alias": "IT-0a1b2c3d",
+                 "data": {"status": "ready", "acceptance": CRITERIA, "legacy": ["IN-5ad5e989"]}},
+                {"kind": "intake", "alias": "IN-5ad5e989", "data": {"status": "linked"}}]
+        for order in (recs, recs[::-1]):
+            entries = stops_cli.index_entries(order)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual((entries[0]["keys"], entries[0]["acceptance"], entries[0]["status"]),
+                             (["IN-5ad5e989", "IT-0a1b2c3d"], CRITERIA, "ready"))
+        recs[0]["data"]["status"] = "done"
+        stops.save_index(self.sr, stops_cli.index_entries(recs[::-1]))
+        self.assertIsNone(stops.prompt_key(self.sr, "continue IN-5ad5e989")["ref"])
 
     def test_ac19_report_shows_bindings_by_source_and_the_unbound_share(self):
         """[stop-control-phase1.AC19] [IT-59bb0e3a.AC19] the report counts the sessions seen stopping by how

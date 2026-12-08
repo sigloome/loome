@@ -367,7 +367,7 @@ def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root
 def index_entries(records: list[dict]) -> list[dict]:
     """Index entries from the record store's iteration records: the keys a branch or worktree can
     carry (number, alias, requirement ids), the work folder, the record's own acceptance criteria."""
-    out = []
+    merged: dict[str, dict] = {}
     for rec in records or []:
         data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
         ref = rec.get("number") or rec.get("alias")
@@ -376,9 +376,19 @@ def index_entries(records: list[dict]) -> list[dict]:
         data = {**{k: rec[k] for k in ("status", "workdir", "acceptance", "legacy") if k in rec}, **data}
         keys = [k for k in [rec.get("number"), rec.get("full_number"), rec.get("alias"), *(data.get("legacy") or [])]
                 if isinstance(k, str) and k]
-        out.append({"ref": ref, "keys": sorted(set(keys)), "workdir": data.get("workdir"),
-                    "acceptance": data.get("acceptance") or [], "status": data.get("status")})
-    return out
+        entry = {"ref": ref, "keys": sorted(set(keys)), "workdir": data.get("workdir"),
+                 "acceptance": data.get("acceptance") or [], "status": data.get("status"), "kind": rec.get("kind")}
+        first = merged.get(ref)
+        if first is None:
+            merged[ref] = entry
+            continue
+        # An intake item and the iteration it led to share one ref: one entry, the iteration's
+        # criteria, work folder and status (closed when the iteration is closed).
+        main, other = (entry, first) if entry.get("kind") == "iteration" else (first, entry)
+        merged[ref] = {**main, "keys": sorted(set(main["keys"]) | set(other["keys"])),
+                       "workdir": main.get("workdir") or other.get("workdir"),
+                       "acceptance": main.get("acceptance") or other.get("acceptance") or []}
+    return list(merged.values())
 
 
 def index_records(db) -> list[dict]:
@@ -528,7 +538,9 @@ def backfill(sr: Path, *, days: int = 3, adapters_root: Path | None = None, env:
                     continue
                 for parent in port.lineage(e.get("listed"), env):
                     found = store.lookup(sr, parent.get("session"), None, learn=False, listed=parent.get("listed"))
-                    if found and found["via"] != "run_store":
+                    by_run = found and (found["via"] == "run_store"
+                                        or str((found.get("binding") or {}).get("auto") or "").startswith("run_"))
+                    if found and not by_run:
                         took(session, store.bind_as(sr, session, found["issue"]["ref"], "inherited",
                                                     desktop_session=e.get("listed")))
                         progressed = True

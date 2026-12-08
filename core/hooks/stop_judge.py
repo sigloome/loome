@@ -138,7 +138,9 @@ def _inherit(stops, sr: Path, session: str, listed: str | None) -> dict | None:
     """The issue of the nearest bound session this one was started from, bound to this session."""
     for parent in _lineage(listed):
         found = stops.lookup(sr, parent.get("session"), None, learn=False, listed=parent.get("listed"))
-        if found and found["via"] != "run_store":
+        by_run = found and (found["via"] == "run_store"
+                            or str((found.get("binding") or {}).get("auto") or "").startswith("run_"))
+        if found and not by_run:  # a run's sessions are the tick's; nothing is inherited from them
             return stops.bind_as(sr, session, found["issue"]["ref"], "inherited", desktop_session=listed)
     return None
 
@@ -234,6 +236,8 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
             return _first_prompt(stops, sr, session, cwd, payload)
         if _bound(stops, sr, session, cwd, payload, force=True):
             return None
+        if payload.get("source") not in (None, "startup"):
+            return None  # the line is said once, at the start; not again after a resume or a compaction
         event = payload.get("hook_event_name")
         return {"hookSpecificOutput": {"hookEventName": event if isinstance(event, str) and event else "SessionStart",
                                        "additionalContext": DECLARE_HINT.format(cli=_cli())}}

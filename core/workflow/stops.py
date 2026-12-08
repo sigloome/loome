@@ -36,6 +36,7 @@ MIN_KEY_LEN = 6             # a shorter issue key is not trusted as a token of a
 CLOSED_STATUSES = ("done", "cancelled", "released", "declined", "duplicate", "archived")
 PROMPTED_FILE = "prompted.json"  # sessions whose first prompt was already looked at
 PROMPTED_TTL_S = 30 * 86400
+PROMPT_SCAN_CHARS = 20000
 SOURCES = ("hand", "auto", "inherited", "declared", "prompt_key")
 CONFIG_REL = ("config", "stop-control.json")
 MODES = ("observe", "enforce")
@@ -631,16 +632,23 @@ def declare(sr: Path | str, key: str, *, session: str | None, listed: str | None
     if len({e["ref"] for e in entries}) > 1:
         raise StopsError(f"{key!r} names more than one open issue: {', '.join(sorted({e['ref'] for e in entries}))}", "invalid")
     ref = entries[0]["ref"]
+    held = lookup(sr, session, None, learn=False, listed=listed)
+    if held and held.get("binding") and binding_source(held["binding"]) == "hand" and held["issue"]["ref"] != ref:
+        raise StopsError(f"this session is bound by hand to {held['issue']['ref']}; a declaration does not replace "
+                         "that (rebind it with --session)", "invalid")
     bind(sr, ref, session=session, desktop_session=listed, declared=True)
     issue = _take_criteria(sr, ref, entries[0])
     return {"bound": True, "ref": ref, "via": "declared", "no_criteria": not issue.get("criteria")}
 
 
 def _prompt_has(text: str, key: str) -> bool:
-    """`key` stands in `text` as a whole token (not inside a longer word, number or dotted number)."""
-    if not isinstance(key, str) or len(key) < 3 or not re.search(r"[^A-Za-z]", key):
+    """`key` stands in `text` as a whole token: not inside a longer word or number, a path, a URL
+    or a file name. A key must look like an identifier (letters and at least one digit or
+    separator), so a bare number, a version or a date in a prompt is never an issue key."""
+    if (not isinstance(key, str) or len(key) < MIN_KEY_LEN or not re.search(r"[A-Za-z]", key)
+            or not re.search(r"[^A-Za-z]", key)):
         return False
-    return re.search(r"(?<![A-Za-z0-9.])" + re.escape(key) + r"(?![A-Za-z0-9]|\.[0-9])", text) is not None
+    return re.search(r"(?<![A-Za-z0-9._/-])" + re.escape(key) + r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])", text) is not None
 
 
 def prompt_key(sr: Path | str, text: str | None) -> dict:
@@ -648,6 +656,7 @@ def prompt_key(sr: Path | str, text: str | None) -> dict:
     else {ref: None, reason}. A key lookup against the index; nothing else in the text is read."""
     if not isinstance(text, str) or not text.strip():
         return {"ref": None, "reason": "no_match"}
+    text = text[:PROMPT_SCAN_CHARS]  # a pasted log is not searched whole
     hits = {e["ref"]: e for e in _open_entries(sr)
             if any(_prompt_has(text, k) for k in e.get("keys") or [])}
     if len(hits) != 1:
