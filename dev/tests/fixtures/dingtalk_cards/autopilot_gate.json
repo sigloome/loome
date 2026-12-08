@@ -16,7 +16,7 @@
     "v": 1,
     "category": "需要你处理",
     "summary": "任务 IN-7：2 项请求被拒绝",
-    "body": "The host denied these requests and the run must not route around them:\n- Bash (class GATE, source host): command prefix git push",
+    "body": "宿主拒绝了这些请求，任务不得绕过：\n- Bash（类别 GATE，来源 host）：命令前缀 git push",
     "actions": [
       {
         "label": "不要（建议）",

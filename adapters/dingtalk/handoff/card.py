@@ -19,7 +19,7 @@ from typing import Any
 
 SPEC_VERSION = 1
 SUMMARY_MAX, BODY_MAX, FACT_VALUE_MAX, LABEL_MAX = 40, 6000, 200, 12
-ACTIONS_MAX, CONTEXT_VALUE_MAX, HINT_MAX = 6, 1024, 80
+ACTIONS_MAX, CONTEXT_VALUE_MAX, HINT_MAX, ACTION_TEXT_MAX = 6, 1024, 80, 1024
 
 CATEGORY = {
     "clarification": "待你确认",
@@ -52,7 +52,102 @@ TITLE_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     ),
 }
 
-_HEADING = re.compile(r"(?m)^#{1,6}[ \t]+")
+# dws's own rules (internal/helpers/owner_card.go): a body line `^\s{0,3}#{1,6}(\s|$)` outside ``` fences is rejected.
+_HEADING = re.compile(r"^\s{0,3}#{1,6}(\s|$)")
+_FENCE = re.compile(r"^\s{0,3}```")
+_HEADING_MARK = re.compile(r"^\s{0,3}#{1,6}[ \t]?")
+
+# Fixed bodies the autopilot opens (`autopilot.py`), per hitl_type: (pattern, Chinese template). Values
+# captured from the English text (run ids, branches, codes, free-text reasons) are kept as they are.
+_REPRO_REASONS = (
+    (re.compile(r"^The repro run stopped \((?P<code>.*)\)\.$", re.S), "复现任务已停止（{code}）。"),
+    (re.compile(r"^The repro run left no valid result file\.$"), "复现任务没有留下有效的结果文件。"),
+    (re.compile(r"^The repro run could not reproduce it\.(?: It reported: (?P<ev>.*))?$", re.S), None),
+    (re.compile(r"^The reproduction could not be recorded \(no intake hook\)\.$"), "复现结果无法记录（没有 intake 钩子）。"),
+    (re.compile(r"^Recording the reproduction failed \((?P<code>.*)\)\.$", re.S), "记录复现结果失败（{code}）。"),
+)
+BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
+    "permission_admin": (
+        (re.compile(r"^Run (?P<run>.+) is `manual`: (?P<code>.+?)\. It will not be resumed automatically\. "
+                    r"Worktree: (?P<wt>.*?); branch: (?P<br>.*)\.$", re.S),
+         "任务 {run} 已转人工（{code}），不会自动继续。工作目录：{wt}；分支：{br}。"),
+        (re.compile(r"^Preparing a run directory for item (?P<ref>.+) failed (?P<n>\d+) times in a row "
+                    r"\(last: (?P<code>.+)\)\. The autopilot stops retrying it until this item is closed\.$", re.S),
+         "为条目 {ref} 准备运行目录已连续失败 {n} 次（最近：{code}）。在你处理本事项之前，自动流程不再重试。"),
+    ),
+    "acceptance_release": (
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"It has commits and nothing was pushed, merged or deployed; the run directory was removed\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。分支上有提交，尚未推送、合并或部署；运行目录已清理。"),
+    ),
+    "triage_decision": (
+        (re.compile(r"^(?P<reason>.+?) Run (?P<run>\S+); the autopilot does not try again\. Suggested decision: "
+                    r"needs_info, asking the reporter for steps to reproduce \((?P<cmd>`[^`]*`)\), "
+                    r"or record a reproduction yourself with `intake repro`\.$", re.S),
+         "{reason} 任务 {run}；自动流程不会再试。建议决定：needs_info，向报告人询问复现步骤（{cmd}），或自己用 `intake repro` 记录复现。"),
+    ),
+}
+_GATE_HEADERS = {
+    "The host denied these requests and the run must not route around them:": "宿主拒绝了这些请求，任务不得绕过：",
+    "The host denied these requests; none could be classified, so the owner is told:": "宿主拒绝了这些请求，无法归类，所以告知你：",
+}
+_GATE_LINE = re.compile(r"^- (?P<tool>.+?) \(class (?P<cls>[^,]+), source (?P<src>[^)]*)\)(?:: (?P<parts>.*))?$")
+
+
+def _translate_gate_body(body: str) -> str | None:
+    lines = body.split("\n")
+    if lines[0] not in _GATE_HEADERS:
+        return None
+    out = [_GATE_HEADERS[lines[0]]]
+    for line in lines[1:]:
+        m = _GATE_LINE.match(line)
+        if not m:
+            return None
+        text = f"- {m['tool']}（类别 {m['cls']}，来源 {m['src']}）"
+        if m["parts"]:
+            text += "：" + m["parts"].replace("command prefix ", "命令前缀 ").replace("path class ", "路径类别 ")
+        out.append(text)
+    return "\n".join(out)
+
+
+def _translate_reason(reason: str) -> str:
+    for pattern, template in _REPRO_REASONS:
+        m = pattern.match(reason)
+        if m:
+            if template is None:
+                return "复现任务未能复现。" + (f"它报告：{m['ev']}" if m["ev"] else "")
+            return template.format(**m.groupdict())
+    return reason
+
+
+def _body_text(item: dict[str, Any]) -> str:
+    body = str(item.get("body") or "").strip()
+    kind = item.get("hitl_type") or ""
+    if kind == "permission_admin":
+        gate = _translate_gate_body(body)
+        if gate is not None:
+            return gate
+    for pattern, template in BODY_TEMPLATES.get(kind, ()):
+        m = pattern.match(body)
+        if m:
+            groups = m.groupdict()
+            if "reason" in groups:
+                groups["reason"] = _translate_reason(groups["reason"])
+            return template.format(**groups)
+    return body
+
+
+def _strip_headings(body: str) -> str:
+    """Remove `#` heading marks outside ``` fences (dws rejects them); fenced code stays untouched."""
+    lines, in_code = [], False
+    for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if _FENCE.match(line):
+            in_code = not in_code
+        elif not in_code:
+            while _HEADING.match(line):
+                line = _HEADING_MARK.sub("", line, count=1)
+        lines.append(line)
+    return "\n".join(lines).strip()
 
 
 def _clamp(text: Any, limit: int) -> str:
@@ -71,7 +166,8 @@ def _title(item: dict[str, Any]) -> str:
         if m:
             title = template.format(**m.groupdict())
             break
-    return _clamp(title.rstrip("。"), SUMMARY_MAX)
+    title = title.rstrip("。").strip()
+    return _clamp(title or "待处理事项", SUMMARY_MAX)
 
 
 def _answer_hint(item: dict[str, Any]) -> str:
@@ -79,36 +175,51 @@ def _answer_hint(item: dict[str, Any]) -> str:
     return _clamp(f"也可以回复「{item['id']} {what}」", HINT_MAX)
 
 
-def _choice_actions(item: dict[str, Any]) -> list[dict[str, Any]]:
-    actions = []
-    for choice in item.get("choices") or []:
-        recommended = choice == item.get("recommended")
-        label = CHOICE_LABEL.get(choice, choice)
-        if recommended:
-            label = _clamp(label, LABEL_MAX - 3) + "（建议）"
-        actions.append({
-            "label": _clamp(label, LABEL_MAX), "event": "hitl_answer",
-            "context": {"hitl_id": item["id"], "choice": _clamp(choice, CONTEXT_VALUE_MAX)},
-            "style": "primary" if recommended else "default",
-            "text": _clamp(f"/answer {item['id']} {choice}", 500),
-        })
-    return actions[:ACTIONS_MAX]
+def _choice_action(item: dict[str, Any], choice: str) -> dict[str, Any] | None:
+    shown = _one_line(choice)
+    if not shown:
+        return None
+    recommended = choice == item.get("recommended")
+    label = CHOICE_LABEL.get(choice, shown)
+    label = _clamp(label, LABEL_MAX - 4) + "（建议）" if recommended else _clamp(label, LABEL_MAX)
+    return {
+        "label": label, "event": "hitl_answer",
+        "context": {"hitl_id": item["id"], "choice": _clamp(choice, CONTEXT_VALUE_MAX)},
+        "style": "primary" if recommended else "default",
+        "text": _clamp(f"/answer {item['id']} {shown}", ACTION_TEXT_MAX),
+    }
 
 
-def _quick_actions(item: dict[str, Any]) -> list[dict[str, Any]]:
+def _choice_actions(item: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Up to six buttons (the recommended choice always among them) and the choices left without one."""
+    pairs = [(c, a) for c in item.get("choices") or [] if (a := _choice_action(item, c))]
+    keep = list(range(len(pairs)))[:ACTIONS_MAX]
+    rec = next((i for i, (c, _a) in enumerate(pairs) if c == item.get("recommended")), None)
+    if rec is not None and rec not in keep:
+        keep[-1] = rec
+        keep.sort()
+    hidden = [_one_line(c) for i, (c, _a) in enumerate(pairs) if i not in keep]
+    return [pairs[i][1] for i in keep], hidden
+
+
+def _quick_actions(item: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     """A quick reply is a `reply` action: tapping it sends its text to the bot like a typed message.
 
-    A text that cannot fit a context value is left out rather than cut (a cut reply would mislead);
-    the body still tells the owner how to answer by typing.
+    Replies that get no button (more than six, or a text that does not fit) come back as texts, which
+    `item_card` lists in the body so the owner can still type them.
     """
-    actions = []
+    actions, hidden = [], []
     for q in item.get("quick_replies") or []:
-        text = str(q.get("text") or "")
-        if not text or len(text) > CONTEXT_VALUE_MAX:
+        text = _one_line(q.get("text"))
+        if not text:
             continue
-        actions.append({"label": _clamp(_one_line(q.get("label")), LABEL_MAX), "event": "reply",
-                        "context": {"text": text}, "style": "default", "text": text})
-    return actions[:ACTIONS_MAX]
+        if len(actions) >= ACTIONS_MAX or len(text) > CONTEXT_VALUE_MAX:
+            hidden.append(text)
+            continue
+        label = _clamp(_one_line(q.get("label")) or text, LABEL_MAX)
+        actions.append({"label": label, "event": "reply", "context": {"text": text}, "style": "default",
+                        "text": text})
+    return actions, hidden
 
 
 def item_card(item: dict[str, Any]) -> dict[str, Any]:
@@ -118,15 +229,38 @@ def item_card(item: dict[str, Any]) -> dict[str, Any]:
     if category:
         spec["category"] = category
     spec["summary"] = _title(item)
-    body = _HEADING.sub("", str(item.get("body") or "").strip())
+    if item.get("quick_replies"):
+        actions, hidden = _quick_actions(item)
+        hidden_line = "也可以直接回复：" + "；".join(f"「{t}」" for t in hidden) if hidden else ""
+    else:
+        actions, hidden = _choice_actions(item)
+        hidden_line = "全部选项：" + "、".join(_one_line(c) for c in item.get("choices") or []) if hidden else ""
+    body = _strip_headings(_body_text(item))
+    if hidden_line:
+        body = f"{body}\n\n{hidden_line}" if body else hidden_line
     if body:
         spec["body"] = _clamp(body, BODY_MAX)
-    if item.get("deadline"):
+    if item.get("deadline") and _one_line(item["deadline"]):
         spec["facts"] = [{"key": "截止", "value": _clamp(_one_line(item["deadline"]), FACT_VALUE_MAX)}]
-    quick = _quick_actions(item) if item.get("quick_replies") else []
-    actions = quick or _choice_actions(item)
     if actions:
         spec["actions"] = actions
     if not item.get("quick_replies"):
         spec["footer"] = {"hint": _answer_hint(item)}
     return spec
+
+
+def item_text(item: dict[str, Any]) -> str:
+    """Plain Chinese text of the item, for when dws rejects the card spec (sent as a normal message)."""
+    spec = item_card(item)
+    lines = [f"【{spec['category']}】{spec['summary']}" if spec.get("category") else spec["summary"]]
+    if spec.get("body"):
+        lines.append(spec["body"])
+    for fact in spec.get("facts", []):
+        lines.append(f"{fact['key']}：{fact['value']}")
+    for a in spec.get("actions", []):
+        lines.append(f"- {a['label']}：回复「{a['text']}」")
+    if item.get("choices") and not item.get("quick_replies"):
+        lines.append(f"回复「{item['id']} 选项」作答")
+    elif not item.get("quick_replies"):
+        lines.append(f"回复「{item['id']} 你的回答」作答")
+    return "\n".join(lines)

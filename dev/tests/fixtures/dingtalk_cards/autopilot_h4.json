@@ -17,7 +17,7 @@
     "v": 1,
     "category": "待你验收",
     "summary": "IN-7 的分支已就绪，待验收",
-    "body": "Run r-1 finished: branch feat/x in loome, base main. It has commits and nothing was pushed, merged or deployed; the run directory was removed.",
+    "body": "任务 r-1 已完成：仓库 loome 的分支 feat/x，基线 main。分支上有提交，尚未推送、合并或部署；运行目录已清理。",
     "actions": [
       {
         "label": "接受",
