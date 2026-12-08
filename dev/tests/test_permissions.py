@@ -207,14 +207,6 @@ class LayerTests(PermissionTestCase):
             self.assertIn(f"Bash(git {flag} * push --force:*)", perms["deny"])
         self.assertNotIn("Bash(git -C * status:*)", perms["allow"])  # the allow side is unchanged
 
-    def test_loome_record_writes_are_allowed_outside_the_local_profile(self):
-        self.ok(self.install_user())
-        self.restore_env("colleague")
-        allow = self.claude_permissions()["allow"]
-        for words in ("data add", "intake add", "intake start", "checks record", "feedback reconcile"):
-            self.assertIn(f"Bash(python3 -B ~/.loome/core/delivery-workflow/delivery.py {words}:*)", allow)
-        self.assertIn("Bash(python3 ~/.loome/install/loome.py decisions record:*)", allow)
-
     def test_broad_rules_come_only_from_the_owners_env_repo(self):
         # loome holds no broad rule (2026-11-30): they are the owner's, in the env repo's
         # environments/local.json, and only the local environment renders them.

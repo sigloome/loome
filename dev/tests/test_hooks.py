@@ -977,6 +977,10 @@ class RmPolicyMatchesGuardTests(unittest.TestCase):
     def test_guard_still_blocks_a_delete_outside_the_state_root_tmp(self):
         self.assertEqual(self.guard('rm -rf /state/capture'), 2)
         self.assertEqual(self.guard('rm -rf /state/tmp'), 2)
+        self.assertEqual(self.guard('rm -rf /state/tmp/agent-20261126-demo'), 0)
+        self.assertEqual(self.guard('rm -rf /state/tmp/notes.md'), 2)
+        self.assertEqual(self.guard('rm -rf /state/tmp/other/agent-x'), 2)
+        self.assertEqual(self.guard('rm -rf rt', cwd='/state/tmp/other'), 2)
         self.assertEqual(self.guard('rm -rf /work/repo/src'), 2)
 
 

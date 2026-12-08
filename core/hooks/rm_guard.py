@@ -9,7 +9,7 @@ nor inside an open `(` or backtick, and its `$(...)` when the delimiter is unquo
 here-document and run later (`cat <<EOF >s.sh; bash s.sh`) is not inspected. An unterminated
 here-document blocks when rm / unlink / -delete appears anywhere. A path argument is then judged:
 - every path argument resolves under a temporary directory (/tmp, /private/tmp, /var/folders,
-  $TMPDIR unless the command assigns it, <cwd>/local/tmp, <state-root>/tmp) -> allowed;
+  $TMPDIR unless the command assigns it, <cwd>/local/tmp, <state-root>/tmp/agent-*) -> allowed;
 - anything else, including paths built from variables or globs that cannot be resolved -> exit 2
   with a hint to use `trash <path>` (macOS /usr/bin/trash, recoverable from the Trash).
 `find ... -delete` and `unlink` outside temp directories are blocked the same way.
@@ -45,6 +45,7 @@ KEYWORDS = {'do', 'then', 'else', 'elif', 'if', 'while', 'until', '{', '!', '('}
 # Set per invocation by main(): whether $TMPDIR may be expanded, and extra exempt roots.
 EXPAND_TMPDIR = True
 EXTRA_ROOTS = []
+AGENT_BASE = ''  # `<state-root>/tmp`; only its `agent-*` folders are exempt
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
 TMPDIR_ASSIGNED = re.compile(r'\bTMPDIR=|\b(export|declare|typeset|local|readonly)\b[^;&|\n]*\bTMPDIR\b')
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
@@ -228,6 +229,8 @@ def is_temp(path, cwd):
     if any(ch in path for ch in '$`*?[{~'):
         return False
     p = Path(os.path.normpath(os.path.join(cwd, path)))
+    if AGENT_BASE and any(q.parent == Path(AGENT_BASE) and q.name.startswith('agent-') for q in (p, *p.parents)):
+        return True
     return any(Path(r) in p.parents for r in (os.path.normpath(x) for x in TEMP_ROOTS + EXTRA_ROOTS))
 
 
@@ -339,9 +342,10 @@ def main():
             return 0
         # Hosts start hooks in the project (or session) directory when the payload has no cwd.
         cwd = data.get('cwd') or os.getcwd()
-        global EXPAND_TMPDIR, EXTRA_ROOTS
+        global EXPAND_TMPDIR, EXTRA_ROOTS, AGENT_BASE
         EXPAND_TMPDIR = not TMPDIR_ASSIGNED.search(cmd)  # the command may redefine $TMPDIR
-        EXTRA_ROOTS = [r for r in (os.path.join(cwd, 'local', 'tmp'), state_tmp()) if r]  # workspace-local and state-root agent temp dirs
+        EXTRA_ROOTS = [os.path.join(cwd, 'local', 'tmp')]  # workspace-local agent temp dir
+        AGENT_BASE = os.path.normpath(state_tmp()) if state_tmp() else ''
         bad = analyze(cmd, cwd)
     except (ValueError, AttributeError, TypeError):  # malformed input: allow rather than break the session
         return 0

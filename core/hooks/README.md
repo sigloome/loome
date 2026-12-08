@@ -47,7 +47,7 @@ One implementation for the commit check, the post-edit hook and the CLI (`doc_si
 
 ## Differences from the workspace versions
 
-- rm guard: a payload without `cwd` falls back to the process cwd, not a host-specific project-dir variable. `<cwd>/local/tmp` and `<state-root>/tmp` (the install's resolved state root, where `rules/shell-commands.md` keeps agent temp folders) are allowed temporary roots. `core/permissions.json` has no ask rule for `rm -rf`, so this guard alone decides: temp deletes run, the rest is refused with the `trash` hint.
+- rm guard: a payload without `cwd` falls back to the process cwd, not a host-specific project-dir variable. `<cwd>/local/tmp` and `<state-root>/tmp/agent-*` (the install's resolved state root, where `rules/shell-commands.md` keeps agent temp folders) are allowed temporary roots. `core/permissions.json` has no ask rule for `rm -rf`, so this guard alone decides: temp deletes run, the rest is refused with the `trash` hint.
 - commit gate: evidence is under the state root's `requirements/` instead of `<workspace>/local/requirements/` (the same place when `LOOME_STATE_ROOT` is the workspace's `local/`); the checker is found in the install instead of imported from the workspace; the doc-budget check at commit is new; messages name evidence relative to the state root.
 - doc size: no `--config` means the repo's `.loome/config/doc-budget.conf` (the workspace script required `--config`); the hook also accepts an absolute `--config`. A limit that is not a number never reports, as before.
 - Commit detection is the workspace's: `sudo git commit`, `env git commit` and `sh -c "git commit"` are not seen, as before.

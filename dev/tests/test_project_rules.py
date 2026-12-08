@@ -272,13 +272,13 @@ class OwnCommandTests(LoomeTestCase):
                 self.assertTrue(covered(f"Bash({cmd})", claude), (env, cmd))
                 self.assertTrue(self.codex_allows(codex, cmd), (env, cmd))
 
-    def test_record_writes_in_every_profile_and_nothing_broad(self):
+    def test_record_writes_only_in_the_local_profile_and_nothing_broad(self):
         write = f"python3 -B {STORE} intake add --source chat --ref 1 --title t"
         claude, codex = self.rendered("local")
         self.assertTrue(self.codex_allows(codex, write))
         claude, codex = self.rendered("colleague")
-        self.assertTrue(covered(f"Bash({write})", claude))
-        self.assertTrue(self.codex_allows(codex, write))
+        self.assertFalse(covered(f"Bash({write})", claude))
+        self.assertFalse(self.codex_allows(codex, write))
         for cmd in (f"python3 -B {STORE} data merge other.db", f"python3 -B {STORE} --db x data q",
                     f"python3 -B {STORE} data import --from x --root y --project p"):
             for env in ("local", "colleague"):
