@@ -23,6 +23,7 @@ subprocess with a fake HOME and a temporary state root.
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import json
 import os
 import shutil
@@ -475,7 +476,7 @@ class UnboundTests(Case):
                               ("ask", self.question("Which?", ("a (Recommended)", "b"), session="free"))):
             proc = self.hook(mode, payload)
             self.assertEqual((proc.returncode, proc.stdout), (0, ""))
-        recs = [r for r in self.records() if r["session"] == "free"]
+        recs = [r for r in self.records() if r["session"] == "free" and r["channel"] != "bind"]
         self.assertEqual([r["class"] for r in recs],
                          ["uncertain:unbound", "avoidable:continue", "avoidable:adopt_recommendation"])
         self.assertTrue(all(r["decision"] == "pass" and r["would"] == "pass" and r["issue"] is None for r in recs))
@@ -797,10 +798,12 @@ class PrivacyTests(Case):
         readme = (REPO / "core/hooks/README.md").read_text()
         self.assertIn("`stop-judge`", readme)
         self.assertIn("`stop-judge-ask`", readme)
+        self.assertIn("`stop-bind`", readme)
+        self.assertEqual((pointers["stop-bind"]["event"], pointers["stop-bind"]["command"][-5:]), ("session_start", " bind"))
         for host in ("codex", "antigravity"):
             data = json.loads((REPO / f"adapters/{host}/pointers.json").read_text())
             skip = next(p for p in data["pointers"] if p["kind"] == "hook-host")["skip_hooks"]
-            self.assertLessEqual({"stop-judge", "stop-judge-ask"}, set(skip), host)
+            self.assertLessEqual({"stop-judge", "stop-judge-ask", "stop-bind"}, set(skip), host)
 
     def test_ac12_no_host_tool_or_wordlist_in_the_classifier(self):
         """[stop-control-phase1.AC12] [IT-59bb0e3a.AC12] the store and the hook name no host tool; host words
@@ -814,6 +817,223 @@ class PrivacyTests(Case):
         shapes = json.loads((REPO / "adapters/claude-code/stops/shapes.json").read_text())
         self.assertEqual(shapes["action_gates"], {"create_pr": "outbound", "merge": "shared_branch"})
         self.assertEqual(stat.S_IMODE((self.sr / "config").stat().st_mode) if (self.sr / "config").exists() else 0, 0)
+
+
+class AutoBindCase(Case):
+    """Fixtures for automatic binding: checkouts written as files (no git process) and an issue index."""
+
+    def checkout(self, name, branch, linked=True):
+        """A working directory on `branch`: a linked worktree (`.git` file) or a main checkout (`.git/`)."""
+        d = self.tmp / name
+        d.mkdir(parents=True)
+        if linked:
+            gitdir = self.tmp / "gitdirs" / name.replace("/", "_")
+            gitdir.mkdir(parents=True)
+            (d / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+        else:
+            gitdir = d / ".git"
+            gitdir.mkdir()
+        (gitdir / "HEAD").write_text(f"ref: refs/heads/{branch}\n", encoding="utf-8")
+        return d
+
+    def index(self, *entries):
+        stops.save_index(self.sr, [{"keys": [e["ref"]], "workdir": None, "acceptance": [], "status": "in_progress", **e}
+                                   for e in entries])
+
+    def start(self, session, cwd):
+        """The session-start hook, as the real script."""
+        proc = self.hook("bind", {"session_id": session, "cwd": str(cwd), "hook_event_name": "SessionStart"})
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
+
+    def bound(self, session):
+        found = stops.lookup(self.sr, session, None, learn=False)
+        return (found["issue"]["ref"], found["binding"].get("auto")) if found else None
+
+
+class AutoBindTests(AutoBindCase):
+    def test_ac13_session_start_binds_by_branch_worktree_name_and_work_folder(self):
+        """[stop-control-phase1.AC13] [IT-59bb0e3a.AC13] at session start a session is bound to its issue from
+        the issue's key in the branch or worktree name, or from the issue's work folder, with nobody
+        running `stops bind`; the record says which record placed it."""
+        folder = self.sr / "requirements" / "billing-export"
+        folder.mkdir(parents=True)
+        self.index({"ref": "payments-retry", "keys": ["payments-retry", "IT-0a1b2c3d"], "acceptance": CRITERIA},
+                   {"ref": "search-filters"}, {"ref": "billing-export", "workdir": "state/requirements/billing-export"})
+        self.start("s-branch", self.checkout("wt-a", "feat/payments-retry"))
+        self.start("s-alias", self.checkout("main-co", "fix/IT-0a1b2c3d-flaky", linked=False))
+        self.start("s-name", self.checkout("search-filters-2", "scratch"))
+        self.start("s-folder", folder)
+        self.assertEqual(self.bound("s-branch"), ("payments-retry", "branch"))
+        self.assertEqual(self.bound("s-alias"), ("payments-retry", "branch"))
+        self.assertEqual(self.bound("s-name"), ("search-filters", "worktree_name"))
+        self.assertEqual(self.bound("s-folder"), ("billing-export", "workdir"))
+        recs = [r for r in self.records() if r["channel"] == "bind"]
+        self.assertEqual([(r["session"], r["class"], r["rule"]) for r in recs],
+                         [("s-branch", "bind:auto", "branch"), ("s-alias", "bind:auto", "branch"),
+                          ("s-name", "bind:auto", "worktree_name"), ("s-folder", "bind:auto", "workdir")])
+        # A linked worktree is bound as a directory too, so a second session there needs no search;
+        # a main checkout is shared, so only the session id is bound.
+        self.assertEqual(stops.lookup(self.sr, "s-other", str(self.tmp / "wt-a"))["issue"]["ref"], "payments-retry")
+        self.assertIsNone(stops.lookup(self.sr, "s-other2", str(self.tmp / "main-co")))
+        # The bound session is judged like a hand-bound one: criteria came from the issue's record.
+        self.enforce()
+        out = self.judge("stop", self.stop(session="s-branch"))
+        self.assertEqual(out["decision"], "block")
+        self.assertEqual(self.records()[-1]["class"], "avoidable:idle")
+
+    def test_ac13_run_start_binds_through_the_run_store(self):
+        """[stop-control-phase1.AC13] [IT-59bb0e3a.AC13] a started run's worktree and branch place the
+        sessions that work there, without a session id on the run."""
+        from core.workflow.run_store import RunStore, default_db_path
+        wt = self.checkout("auto-wt", "auto/IN-77-fix")
+        store = RunStore(default_db_path(self.sr))
+        store.create_run("run-1", kind="background", status="running", intake_ref="IN-77")
+        store.set_fields("run-1", worktree=str(wt), branch="auto/IN-77-fix")
+        (wt / "src").mkdir()
+        self.assertIsNone(self.judge("stop", self.stop(session="s-in-wt", cwd=str(wt / "src"))))
+        self.assertEqual(self.bound("s-in-wt"), ("IN-77", "run_worktree"))
+        elsewhere = self.checkout("copy", "auto/IN-77-fix")
+        self.start("s-same-branch", elsewhere)
+        self.assertEqual(self.bound("s-same-branch"), ("IN-77", "run_branch"))
+
+    def test_ac13_intake_start_makes_the_issue_known_at_once(self):
+        """[stop-control-phase1.AC13] [IT-59bb0e3a.AC13] `intake start` refreshes the issue index, so a session
+        on the new iteration's branch binds at its next stop with no other command."""
+        cfgp, db = self.tmp / "project.json", self.tmp / "loome.db"
+        reqs = self.tmp / "requirements"
+        reqs.mkdir()
+        cfgp.write_text(json.dumps({"paths": {"requirements": str(reqs)}, "delivery": {"project": "demo"}}), encoding="utf-8")
+
+        def delivery(*args):
+            proc = subprocess.run([sys.executable, "-B", str(DELIVERY), "--config", str(cfgp), "--db", str(db), *args],
+                                  capture_output=True, text=True, cwd=self.work,
+                                  env={**self.env, "LOOME_PROJECT_CONFIG": str(cfgp)})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)["data"]
+
+        wt = self.checkout("wt-new", "feat/coupon-stacking")
+        self.assertIsNone(self.judge("stop", self.stop(session="s-early", cwd=str(wt))))
+        self.assertEqual(self.records()[-1]["class"], "uncertain:unbound")
+        item = delivery("intake", "add", "--source", "chat", "--ref", "msg:1", "--title", "Stack coupons", "--requester", "li")
+        delivery("intake", "decide", item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        delivery("intake", "start", item["id"], "--key", "coupon-stacking", "--by", "alice")
+        self.assertIn("coupon-stacking", [k for e in stops.load_index(self.sr)["issues"] for k in e["keys"]])
+        self.start("s-new", wt)
+        self.assertEqual(self.bound("s-new")[1], "branch")
+        # The earlier session's miss is not retried before the retry window, then it binds too.
+        self.assertTrue(stops.auto_tried(self.sr, "s-early"))
+        later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=stops.AUTO_RETRY_S + 1)
+        self.assertFalse(stops.auto_tried(self.sr, "s-early", later))
+
+    def test_ac13_no_match_or_an_ambiguous_match_stays_unbound_and_is_never_bounced(self):
+        """[stop-control-phase1.AC13] [IT-59bb0e3a.AC13] risk:false-stop two issues that fit equally, a key
+        inside a longer word, a short key, a closed issue or no match at all leave the session unbound:
+        recorded with the reason, and never bounced in enforce mode."""
+        self.index({"ref": "alpha-export"}, {"ref": "gamma-export"}, {"ref": "retry"}, {"ref": "search"},
+                   {"ref": "old-cleanup", "status": "done"})
+        self.enforce()
+        cases = (("s-two", "feat/alpha-export-and-gamma-export", "ambiguous"),
+                 ("s-word", "feat/research-notes", "no_match"),          # `search` inside `research`
+                 ("s-short", "fix/retry", "no_match"),                   # shorter than a trusted key
+                 ("s-closed", "chore/old-cleanup", "no_match"),
+                 ("s-none", "feat/something-else", "no_match"))
+        for session, branch, reason in cases:
+            with self.subTest(session=session):
+                wt = self.checkout(f"wt-{session}", branch)
+                self.start(session, wt)
+                self.assertIsNone(self.bound(session))
+                rec = self.records()[-1]
+                self.assertEqual((rec["channel"], rec["class"], rec["rule"]), ("bind", "bind:unbound", reason))
+                self.assertIsNone(self.judge("stop", self.stop(session=session, cwd=str(wt))))
+                self.assertIsNone(self.judge("ask", self.wrap_up("Continue with the tests?", session=session)))
+                self.assertTrue(all(r["decision"] == "pass" for r in self.records() if r.get("session") == session
+                                    and r["channel"] != "bind"))
+        # The longer key wins when one issue's key contains another's.
+        self.index({"ref": "export"}, {"ref": "export-retries"}, {"ref": "exports-v2"})
+        self.start("s-long", self.checkout("wt-long", "feat/export-retries"))
+        self.assertEqual(self.bound("s-long"), ("export-retries", "branch"))
+        # A hand-made binding is never replaced by an automatic one.
+        self.issue("IT-hand", session="s-hand")
+        self.start("s-hand", self.checkout("wt-hand", "feat/export-retries-2"))
+        self.assertEqual(self.bound("s-hand"), ("IT-hand", None))
+
+    def test_ac13_the_stop_path_searches_an_unbound_session_once_per_window(self):
+        """[stop-control-phase1.AC13] [IT-59bb0e3a.AC13] a session unbound at start is searched again at a
+        stop, but not at every stop: one bind record per retry window."""
+        wt = self.checkout("wt-x", "feat/nothing-known")
+        for _ in range(3):
+            self.assertIsNone(self.judge("stop", self.stop(session="s-x", cwd=str(wt))))
+        self.assertEqual(len([r for r in self.records() if r["channel"] == "bind"]), 1)
+        self.assertEqual(len([r for r in self.records() if r["channel"] == "stop"]), 3)
+
+    def test_ac14_backfill_binds_existing_sessions_and_counts_the_rest_by_reason(self):
+        """[stop-control-phase1.AC14] [IT-59bb0e3a.AC14] one command binds the sessions that already exist
+        (the host's transcripts) the way a new session is bound, and reports how many were bound and
+        how many stayed unbound, by reason."""
+        cfgp, db = self.tmp / "project.json", self.tmp / "loome.db"
+        cfgp.write_text(json.dumps({"paths": {"requirements": str(self.tmp / "reqs")}, "delivery": {"project": "demo"}}),
+                        encoding="utf-8")
+        env = {**self.env, "LOOME_PROJECT_CONFIG": str(cfgp), "CLAUDE_CONFIG_DIR": str(self.home / ".claude")}
+
+        def delivery(*args):
+            proc = subprocess.run([sys.executable, "-B", str(DELIVERY), "--config", str(cfgp), "--db", str(db), *args],
+                                  capture_output=True, text=True, cwd=self.work, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)["data"]
+
+        delivery("data", "init")
+        delivery("data", "add", "iteration", "--title", "Retry payments", "--project", "demo", "--status", "in_progress",
+                 "--data", json.dumps({"legacy": ["payments-retry"], "acceptance": CRITERIA}))
+        delivery("data", "add", "iteration", "--title", "Filters", "--project", "demo", "--status", "in_progress",
+                 "--data", json.dumps({"legacy": ["search-filters"]}))
+        places = {"t-1": self.checkout("wt-pay", "feat/payments-retry"), "t-2": self.checkout("wt-pay2", "feat/payments-retry-b"),
+                  "t-3": self.checkout("wt-filters", "feat/search-filters"), "t-4": self.checkout("wt-none", "feat/unrelated-work")}
+        proj = self.home / ".claude" / "projects" / "p1"
+        proj.mkdir(parents=True)
+        for sid, cwd in places.items():
+            (proj / f"{sid}.jsonl").write_text(json.dumps({"type": "user", "cwd": str(cwd), "gitBranch": "x",
+                                                           "timestamp": stops.now_iso(), "message": {"content": MARK}}) + "\n")
+        stops.bind(self.sr, "IT-hand", session="t-2")  # already bound by hand: left alone
+        out = delivery("stops", "backfill")
+        self.assertEqual((out["sessions"], out["already_bound"], out["bound"], out["unbound"]), (4, 1, 2, 1))
+        self.assertEqual(out["unbound_by_reason"], {"no_match": 1})
+        self.assertEqual(out["bound_by_via"], {"branch": 2})
+        self.assertEqual(out["no_criteria"], [next(r for r in out["issues"] if self.bound("t-3")[0] == r)])
+        self.assertEqual(self.bound("t-2"), ("IT-hand", None))
+        self.assertEqual(self.bound("t-1")[1], "branch")
+        self.assertNotIn(MARK, json.dumps(out) + (self.sr / "stops" / "records.jsonl").read_text())
+        again = delivery("stops", "backfill")  # running it again binds nothing twice
+        self.assertEqual((again["already_bound"], again["bound"]), (3, 0))
+
+    def test_ac15_an_issue_without_criteria_is_bound_flagged_and_not_judged(self):
+        """[stop-control-phase1.AC15] [IT-59bb0e3a.AC15] risk:false-stop criteria come from the issue's own
+        record; an issue without them is still bound and recorded, is listed by the report as
+        "no criteria" (even before its first stop), and its idle stop is neither done nor bounced
+        until criteria exist. None are invented."""
+        self.index({"ref": "payments-retry", "acceptance": [{"id": "AC1", "title": "retries are capped"}]},
+                   {"ref": "search-filters"})
+        self.enforce()
+        with_wt, without_wt = self.checkout("wt-with", "feat/payments-retry"), self.checkout("wt-without", "feat/search-filters")
+        self.start("s-with", with_wt)
+        self.start("s-without", without_wt)
+        issues = stops.load_issues(self.sr)
+        self.assertEqual([c["text"] for c in issues["payments-retry"]["criteria"]], ["retries are capped"])
+        self.assertEqual((issues["payments-retry"]["status"], issues["search-filters"]["status"]), ("ready", "draft"))
+        self.assertEqual(issues["search-filters"]["criteria"], [])
+        self.assertEqual([r["no_criteria"] for r in self.records() if r["channel"] == "bind"], [False, True])
+        report = self.cli("report")
+        self.assertTrue(report["issues"]["search-filters"]["no_criteria"])
+        self.assertNotIn("payments-retry", report["issues"])  # nothing to flag, no stop yet
+        self.assertRegex(report["text"], r"search-filters\t.*\tno criteria")
+        self.assertIsNone(self.judge("stop", self.stop(session="s-without", cwd=str(without_wt))))
+        rec = self.records()[-1]
+        self.assertEqual((rec["issue"], rec["class"], rec["would"], rec["decision"]),
+                         ("search-filters", "uncertain:not_ready", "pass", "pass"))
+        self.assertEqual(self.cli("watchdog", "--session", "s-without=idle")["resume"], [])
+        # Once criteria exist the same stop is judged.
+        self.cli("ready", "search-filters", "--criterion", "filters persist")
+        self.assertEqual(self.judge("stop", self.stop(session="s-without", cwd=str(without_wt)))["decision"], "block")
+        self.assertFalse(self.cli("report")["issues"]["search-filters"]["no_criteria"])
 
 
 if __name__ == "__main__":

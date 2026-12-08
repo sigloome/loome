@@ -75,7 +75,7 @@ def report(sr: Path, *, days: int | None = None, issue: str | None = None, now: 
     total = 0
     for rec in store.read_records(sr):
         cls = rec.get("class")
-        if not isinstance(cls, str) or rec.get("channel") == "resume":
+        if not isinstance(cls, str) or rec.get("channel") in ("resume", "bind"):
             continue
         if rec.get("rule") == "asked_this_turn":
             continue  # the turn end after an ask that was already counted
@@ -97,7 +97,14 @@ def report(sr: Path, *, days: int | None = None, issue: str | None = None, now: 
             row["would_bounce"] += 1
         if rec.get("decision") == "bounce":
             row["bounced"] += 1
-    issues = {ref: {**row, "by_cause": dict(sorted(row["by_cause"].items()))} for ref, row in sorted(per_issue.items())}
+    known = store.load_issues(sr)
+    for ref, known_issue in known.items():  # a bound issue without criteria is listed even with no stop yet
+        if not known_issue.get("criteria") and known_issue.get("sessions") and (not issue or ref == issue):
+            per_issue.setdefault(ref, {"done": 0, "hitl": 0, "avoidable": 0, "uncertain": 0,
+                                       "would_bounce": 0, "bounced": 0, "by_cause": Counter()})
+    issues = {ref: {**row, "by_cause": dict(sorted(row["by_cause"].items())),
+                    "no_criteria": ref in known and not known[ref].get("criteria")}
+              for ref, row in sorted(per_issue.items())}
     out = {"stops": total, "days": days, "modes": store.load_modes(sr), "issues": issues,
            "by_cause": dict(sorted(per_cause.items()))}
     out["text"] = render_report(out)
@@ -110,7 +117,7 @@ def render_report(r: dict) -> str:
              "issue\tdone\thitl\tavoidable\tuncertain\twould-bounce\tbounced"]
     for ref, row in r["issues"].items():
         lines.append(f"{ref}\t{row['done']}\t{row['hitl']}\t{row['avoidable']}\t{row['uncertain']}"
-                     f"\t{row['would_bounce']}\t{row['bounced']}")
+                     f"\t{row['would_bounce']}\t{row['bounced']}" + ("\tno criteria" if row.get("no_criteria") else ""))
         lines += [f"  {cls}\t{n}" for cls, n in row["by_cause"].items()]
     lines.append("by cause:")
     lines += [f"  {cls}\t{n}" for cls, n in r["by_cause"].items()]
@@ -295,7 +302,7 @@ def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root
                 if open_items is None:
                     open_items = store.open_items_for(sr, ref)
                 mine = [r for r in records if r.get("issue") == ref and r.get("session") in ids]
-                last_stop = next((r for r in reversed(mine) if r.get("channel") != "resume"), None)
+                last_stop = next((r for r in reversed(mine) if r.get("channel") not in ("resume", "bind")), None)
                 last_cls = str((last_stop or {}).get("class") or "")
                 streak = 0
                 for r in reversed([r for r in mine if r.get("channel") == "resume"]):
@@ -317,6 +324,88 @@ def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root
                         store.append_record(sr, {"ts": store.now_iso(now), "channel": "resume", "class": "resume",
                                                  "issue": ref, "session": target, "met": met})
     out["note"] = "listed only: the scheduled task sends each message to its session"
+    return out
+
+
+# -- automatic binding: the issue index and the backfill ---------------------------------------------
+
+
+def index_entries(records: list[dict]) -> list[dict]:
+    """Index entries from the record store's iteration records: the keys a branch or worktree can
+    carry (number, alias, requirement ids), the work folder, the record's own acceptance criteria."""
+    out = []
+    for rec in records or []:
+        data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+        ref = rec.get("number") or rec.get("alias")
+        if not ref:
+            continue
+        keys = [k for k in [rec.get("number"), rec.get("alias"), *(data.get("legacy") or [])] if isinstance(k, str) and k]
+        out.append({"ref": ref, "keys": sorted(set(keys)), "workdir": data.get("workdir"),
+                    "acceptance": data.get("acceptance") or [], "status": data.get("status")})
+    return out
+
+
+def refresh_index(sr: Path, records: list[dict]) -> dict:
+    data = store.save_index(sr, index_entries(records))
+    return {"issues": len(data["issues"]), "at": data["at"]}
+
+
+def _transcript_ports(adapters_root: Path | None = None) -> list:
+    """The installed adapters' transcripts ports (`adapters/<host>/transcripts/transcripts.py`) that
+    can list sessions: `discover_transcripts(env, since_days=)` and `describe(path)`."""
+    import importlib.util  # noqa: PLC0415
+    root = Path(adapters_root) if adapters_root else Path(os.environ.get(ADAPTERS_ENV) or LOOME_ROOT / "adapters")
+    ports = []
+    for path in sorted(root.glob("*/transcripts/transcripts.py")):
+        spec = importlib.util.spec_from_file_location(f"loome_stops_transcripts_{path.parent.parent.name.replace('-', '_')}", path)
+        try:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        except Exception:  # noqa: BLE001 - a port that does not load lists no sessions
+            continue
+        if hasattr(mod, "discover_transcripts") and hasattr(mod, "describe"):
+            ports.append(mod)
+    return ports
+
+
+def backfill(sr: Path, *, days: int = 3, adapters_root: Path | None = None, env: dict | None = None) -> dict:
+    """Bind the sessions that already exist (the hosts' transcripts of the last `days` days) the way
+    a new session is bound. Returns counts and, per unbound reason, how many stayed unbound."""
+    out: dict[str, Any] = {"sessions": 0, "already_bound": 0, "bound": 0, "unbound": 0,
+                           "unbound_by_reason": Counter(), "bound_by_via": Counter(), "no_criteria": 0, "issues": set()}
+    for port in _transcript_ports(adapters_root):
+        for path in port.discover_transcripts(env if env is not None else os.environ, since_days=days):
+            try:
+                meta = port.describe(path)
+            except Exception:  # noqa: BLE001 - an unreadable transcript is one unbound session
+                meta = {}
+            session, cwd = meta.get("session_id"), meta.get("cwd")
+            out["sessions"] += 1
+            if not session:
+                out["unbound"] += 1
+                out["unbound_by_reason"]["unreadable"] += 1
+                continue
+            if store.lookup(sr, session, cwd, learn=True):
+                out["already_bound"] += 1
+                continue
+            res = store.auto_bind(sr, session, cwd, branch=meta.get("git_branch"))
+            store.append_record(sr, {"ts": store.now_iso(), "host": "backfill", "session": session,
+                                     "issue": res.get("ref"), "channel": "bind",
+                                     "class": "bind:auto" if res["bound"] else "bind:unbound",
+                                     "rule": res.get("via") or res.get("reason"),
+                                     "no_criteria": bool(res.get("no_criteria"))})
+            if res["bound"]:
+                out["bound"] += 1
+                out["bound_by_via"][res["via"]] += 1
+                out["issues"].add(res["ref"])
+            else:
+                out["unbound"] += 1
+                out["unbound_by_reason"][res["reason"]] += 1
+    issues = store.load_issues(sr)
+    out["issues"] = sorted(out["issues"])
+    out["no_criteria"] = sorted(r for r in out["issues"] if not issues.get(r, {}).get("criteria"))
+    out["unbound_by_reason"] = dict(sorted(out["unbound_by_reason"].items()))
+    out["bound_by_via"] = dict(sorted(out["bound_by_via"].items()))
     return out
 
 

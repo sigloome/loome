@@ -544,6 +544,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--session", action="append", default=[], metavar="ID=STATE",
                    help="a session and its state from the host's session list (repeatable)")
     s.add_argument("--mark", action="store_true", help="record the listed resumes (counts toward the resume cap)")
+    s = stsub.add_parser("index", help="refresh the issue index automatic binding reads (from the record store)")
+    s = stsub.add_parser("backfill", help="bind the sessions that already exist, the way a new session is bound")
+    s.add_argument("--days", type=int, default=3, help="sessions active in the last N days (default 3)")
     s = stsub.add_parser("task", help="print the prompt of a host scheduled task (never creates it)")
     s.add_argument("--print", dest="task_name", required=True, choices=stops_mod.TASKS)
 
@@ -1753,6 +1756,10 @@ def run(a):
             cb_res = callbacks_mod.emit_event(conf, db, sr, "intake.linked", intake_item=item, iteration_rec=it_rec)
             if cb_res.get("fired"):
                 res["callbacks"] = cb_res["fired"]
+            try:  # the new iteration is known to stop control at once, so its sessions bind without a command
+                stops_mod.refresh_index(sr, db.q(kind="iteration", limit=2000))
+            except Exception:  # noqa: BLE001 - binding then waits for the next index refresh
+                pass
         return res, warnings
     if a.icmd == "complete":
         res = q.complete(a)
@@ -2100,7 +2107,17 @@ def run_stops(a):
         return stops_mod.report(sr, days=a.days, issue=a.issue)
     if a.stcmd == "proposals":
         return stops_mod.proposals(Path(a.audit))
+    if a.stcmd == "index":
+        return stops_mod.refresh_index(sr, data_mod.Data(a.db).q(kind="iteration", limit=2000))
+    if a.stcmd == "backfill":
+        indexed = stops_mod.refresh_index(sr, data_mod.Data(a.db).q(kind="iteration", limit=2000))
+        return {"index": indexed, **stops_mod.backfill(sr, days=a.days)}
     if a.stcmd == "watchdog":
+        if st.index_stale(sr):  # the scheduled task keeps the index fresh for the hooks, which start no process
+            try:
+                stops_mod.refresh_index(sr, data_mod.Data(a.db).q(kind="iteration", limit=2000))
+            except Exception:  # noqa: BLE001 - a stale index only delays automatic binding
+                pass
         return stops_mod.watchdog(sr, a.session, mark=a.mark)
     return stops_mod.task_prompt(a.task_name)
 

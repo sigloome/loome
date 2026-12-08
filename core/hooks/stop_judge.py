@@ -6,6 +6,9 @@ Modes (argv[1]):
           no question against the bound issue (done / open HITL item / idle).
   ask   - pre_tool_use hook on the host's ask, next-step and cross-session send tools. The
           tool is recognised by the shape of its input, not by its name.
+  bind  - session_start hook: bind the session to its issue from records (the run store, the
+          issue index `stops index` writes); judges nothing. `stop` and `ask` do the same for a
+          session that is still unbound, at most once every few minutes.
 
 Every stop becomes one line in `<state-root>/stops/records.jsonl` (private, no message text)
 with the class and what enforce mode would do. Each avoidable cause has a mode in
@@ -100,14 +103,48 @@ def load_shapes(adapters_root: Path | None = None) -> dict:
     return out
 
 
+def _listed_id() -> str | None:
+    """The id the host's session list uses for this session, from the environment variable the
+    adapter names (`session_list_id_env` in `stops/shapes.json`)."""
+    name = load_shapes().get("session_list_id_env")
+    return (os.environ.get(name) or None) if isinstance(name, str) and name else None
+
+
+def auto_bind(stops, sr: Path, session: str, cwd: str, payload: dict, *, force: bool = False) -> dict | None:
+    """Place a session nobody bound, from records (`stops.auto_bind`), and record the outcome.
+    A miss is remembered for a while, so the Stop path does not repeat the search every turn."""
+    if session == "unknown" or (not force and stops.auto_tried(sr, session)):
+        return None
+    res = stops.auto_bind(sr, session, cwd, desktop_session=_listed_id())
+    if not res["bound"]:
+        stops.mark_auto_tried(sr, session)
+    stops.append_record(sr, {
+        "ts": stops.now_iso(), "host": _str(payload, "host") or os.environ.get("LOOME_HOST") or "unknown",
+        "session": session, "issue": res.get("ref"), "channel": "bind",
+        "class": "bind:auto" if res["bound"] else "bind:unbound", "rule": res.get("via") or res.get("reason"),
+        "no_criteria": bool(res.get("no_criteria"))})
+    return res
+
+
 def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict | None:
     """Judge one hook payload. Returns the hook output to print (a bounce) or None (pass)."""
     if not isinstance(payload, dict):
         return None
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
+    if mode == "bind":  # session start: bind the session to its issue, judge nothing
+        if state_root is None:
+            import session_rules  # noqa: PLC0415
+            if session_rules.repo_install_elsewhere(cwd, CORE):
+                return None
+        stops = _stops()
+        sr = Path(state_root) if state_root is not None else _state_root()
+        session = _str(payload, "session_id", "sessionId") or "unknown"
+        if not stops.lookup(sr, session, cwd):
+            auto_bind(stops, sr, session, cwd, payload, force=True)
+        return None
     event = event_of(mode, payload)
     if event is None:
         return None
-    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
     if state_root is None:
         import session_rules  # noqa: PLC0415
         if session_rules.repo_install_elsewhere(cwd, CORE):  # the repo install's own hook judges this session
@@ -116,7 +153,14 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
     sr = Path(state_root) if state_root is not None else _state_root()
     session = _str(payload, "session_id", "sessionId") or "unknown"
     found = stops.lookup(sr, session, cwd)
+    if not found and (auto_bind(stops, sr, session, cwd, payload) or {}).get("bound"):
+        found = stops.lookup(sr, session, cwd)
     issue = found["issue"] if found else None
+    binding = found.get("binding") if found else None
+    if binding and not binding.get("desktop_session"):
+        listed = _listed_id()
+        if listed:
+            stops.note_listed_id(sr, issue["ref"], session, listed)
     is_stop = event["channel"] == "stop"
     items = stops.open_items_for(sr, issue["ref"]) if issue and is_stop else []
     asked = stops.asked_this_turn(sr, session) if is_stop else None
@@ -152,7 +196,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     mode = argv[0] if argv else ""
-    if mode not in ("stop", "ask"):
+    if mode not in ("stop", "ask", "bind"):
         return 0
     try:
         raw = sys.stdin.read()

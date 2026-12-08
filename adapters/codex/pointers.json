@@ -7,7 +7,7 @@
       "path": ["hooks"],
       "dir_env": {"CODEX_HOME": ".codex"},
       "ref": {"user": "$HOME/.loome", "repo": "$(git rev-parse --show-toplevel)/.loome"},
-      "skip_hooks": ["rm-guard", "doc-size", "capture-ask", "stop-judge", "stop-judge-ask"],
+      "skip_hooks": ["rm-guard", "doc-size", "capture-ask", "stop-judge", "stop-judge-ask", "stop-bind"],
       "events": {
         "session_start": "SessionStart",
         "pre_tool_use": "PreToolUse",

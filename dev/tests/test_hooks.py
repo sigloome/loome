@@ -77,7 +77,9 @@ class RegistrationTests(LoomeTestCase):
         ])
         rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f" --host claude-code'
         # No matcher: Claude runs it for every source, including "compact".
-        self.assertEqual(claude["SessionStart"], [{"hooks": [{"type": "command", "command": rules_cmd}]}])
+        bind_cmd = 'f="$HOME/.loome/core/hooks/stop_judge.py"; [ -f "$f" ] || exit 0; exec python3 "$f" bind'
+        self.assertEqual(claude["SessionStart"], [{"hooks": [{"type": "command", "command": rules_cmd}]},
+                                                  {"hooks": [{"type": "command", "command": bind_cmd}]}])
         self.assertEqual([e["matcher"] for e in claude["PreToolUse"]],
                          ["Bash", "Bash", "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash",
                           "AskUserQuestion|mcp__ccd_turn__wrap_up|SendMessage|mcp__ccd_session_mgmt__send_message"])
@@ -106,7 +108,7 @@ class RegistrationTests(LoomeTestCase):
         codex_rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f" --host codex'
         self.assertEqual(self.commands(codex["SessionStart"]), [codex_rules_cmd])
         self.assertEqual(self.commands(codex["UserPromptSubmit"]), self.commands(claude["UserPromptSubmit"]))
-        # Codex skips the stop-control hooks (stop-judge, stop-judge-ask).
+        # Codex skips the stop-control hooks (stop-judge, stop-judge-ask, stop-bind).
         self.assertIn('exec python3 "$f" stop', self.commands(claude["Stop"])[-1])
         self.assertIn("stop_judge.py", self.commands(claude["Stop"])[-1])
         self.assertEqual(self.commands(codex["Stop"]), self.commands(claude["Stop"])[:-1])

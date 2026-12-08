@@ -28,6 +28,12 @@ DIRNAME = "stops"
 ISSUES_FILE = "issues.json"
 RECORDS_FILE = "records.jsonl"
 TURNS_FILE = "turns.json"
+INDEX_FILE = "index.json"   # the issues of the record store, written by `stops index`
+AUTO_FILE = "auto.json"     # sessions automatic binding could not place, and when it last tried
+INDEX_TTL_S = 600
+AUTO_RETRY_S = 600
+MIN_KEY_LEN = 6             # a shorter issue key is not trusted as a token of a branch or directory name
+CLOSED_STATUSES = ("done", "cancelled", "released")
 CONFIG_REL = ("config", "stop-control.json")
 MODES = ("observe", "enforce")
 CAUSES = ("continue", "adopt_recommendation", "idle")  # the avoidable causes; each has a mode
@@ -218,7 +224,7 @@ def normalize_criteria(items: Any) -> list[dict]:
 
 
 def bind(sr: Path | str, ref: str, *, session: str | None = None, cwd: str | None = None,
-         desktop_session: str | None = None) -> dict:
+         desktop_session: str | None = None, auto: str | None = None) -> dict:
     """Bind a session (by id and/or working directory) to an issue. Rebinding moves the session."""
     if not (session or cwd):
         raise StopsError("bind needs --session or --cwd (or both)", "usage")
@@ -237,8 +243,11 @@ def bind(sr: Path | str, ref: str, *, session: str | None = None, cwd: str | Non
                 kept.append(b)
             other["sessions"] = kept
         issue = _issue(issues, ref, create=True)
-        issue["sessions"].append({"ids": [session] if session else [], "cwd": cwd,
-                                  "desktop_session": desktop_session, "bound_at": now_iso()})
+        binding = {"ids": [session] if session else [], "cwd": cwd,
+                   "desktop_session": desktop_session, "bound_at": now_iso()}
+        if auto:
+            binding["auto"] = auto  # which record placed the session (`auto_resolve`)
+        issue["sessions"].append(binding)
         issue["updated_at"] = now_iso()
         _save_issues(sr, issues)
         return issue
@@ -308,6 +317,195 @@ def lookup(sr: Path | str, session: str | None, cwd: str | None = None, *, learn
         return {"issue": issues.get(ref) or {"ref": ref, "status": "draft", "criteria": [], "sessions": []},
                 "via": "run_store", "binding": None}
     return None
+
+
+# -- automatic binding ------------------------------------------------------------------------------
+#
+# A session is placed on an issue from records, never from titles or wording: the autopilot run
+# store (a run's worktree or branch), then the record store's issues as `stops index` wrote them
+# (the issue's work folder, or its key as a whole token of the branch or worktree name). More than
+# one answer, or none, leaves the session unbound.
+
+
+def load_index(sr: Path | str) -> dict:
+    data = _read_json(stops_dir(sr) / INDEX_FILE, {})
+    return data if isinstance(data, dict) and isinstance(data.get("issues"), list) else {"at": None, "issues": []}
+
+
+def save_index(sr: Path | str, entries: list[dict]) -> dict:
+    """Replace the index. Each entry: {ref, keys: [...], workdir, acceptance: [...], status}."""
+    data = {"schema": 1, "at": now_iso(), "issues": entries}
+    with _Lock(sr):
+        _write_private(stops_dir(sr) / INDEX_FILE, json.dumps(data, ensure_ascii=False))
+    return data
+
+
+def index_stale(sr: Path | str, now: dt.datetime | None = None) -> bool:
+    age = _age_s(load_index(sr).get("at"), now)
+    return age is None or age > INDEX_TTL_S
+
+
+def git_place(cwd: str | None) -> dict:
+    """{root, linked, branch} of the checkout holding `cwd`, read from files (no process is started)."""
+    out = {"root": None, "linked": False, "branch": None}
+    if not cwd:
+        return out
+    try:
+        here = Path(cwd).expanduser().resolve()
+        for d in (here, *here.parents):
+            dot = d / ".git"
+            if dot.is_dir():
+                gitdir, linked = dot, False
+            elif dot.is_file():
+                first = dot.read_text(encoding="utf-8").splitlines()[0]
+                if not first.startswith("gitdir:"):
+                    return out
+                gitdir, linked = (d / first[7:].strip()).resolve(), True
+            else:
+                continue
+            head = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
+            prefix = "ref: refs/heads/"
+            return {"root": str(d), "linked": linked, "branch": head[len(prefix):] if head.startswith(prefix) else None}
+    except (OSError, IndexError, UnicodeError):
+        pass
+    return out
+
+
+def _has_token(name: str | None, key: str) -> bool:
+    """`key` is in `name` as a whole token: not part of a longer word or number."""
+    if not name or not isinstance(key, str) or len(key) < MIN_KEY_LEN:
+        return False
+    return re.search(r"(?<![A-Za-z0-9])" + re.escape(key) + r"(?![A-Za-z0-9])", name) is not None
+
+
+def _workdir_path(sr: Path | str, value: Any) -> Path | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    p = Path(value).expanduser()
+    try:
+        return (p if p.is_absolute() else Path(sr).parent / p).resolve()
+    except OSError:
+        return None
+
+
+def _within(here: Path | None, root: Path | None) -> bool:
+    return bool(here and root) and (here == root or root in here.parents)
+
+
+def _run_store_places(sr: Path | str) -> list[tuple[str, str | None, str | None]]:
+    """(intake_ref, worktree, branch) of the runs that name an intake item (read-only)."""
+    db = Path(sr) / "workflow" / "runs.db"
+    if not db.is_file():
+        return []
+    try:
+        import sqlite3
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.2)
+        try:
+            return [(r[0], r[1], r[2]) for r in conn.execute(
+                "SELECT intake_ref, worktree, branch FROM runs WHERE intake_ref IS NOT NULL "
+                "AND (worktree IS NOT NULL OR branch IS NOT NULL) ORDER BY created_at DESC LIMIT 500")]
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - an unreadable run store places nothing
+        return []
+
+
+def auto_resolve(sr: Path | str, cwd: str | None, *, branch: str | None = None) -> dict:
+    """{ref, via, entry} for the issue a working directory belongs to, else {ref: None, reason}.
+
+    `branch` is used when none can be read from `cwd` (a transcript records one). reason: `no_place`
+    (no directory), `no_match`, `ambiguous`.
+    """
+    if not cwd:
+        return {"ref": None, "reason": "no_place"}
+    place = git_place(cwd)
+    branch = place["branch"] or branch
+    try:
+        here = Path(cwd).expanduser().resolve()
+    except OSError:
+        here = None
+    root = Path(place["root"]) if place["root"] else None
+    refs: dict[str, str] = {}
+    for ref, worktree, run_branch in _run_store_places(sr):
+        wt = _workdir_path(sr, worktree)
+        if _within(here, wt):
+            refs.setdefault(ref, "run_worktree")
+        elif run_branch and branch and run_branch == branch:
+            refs.setdefault(ref, "run_branch")
+    if len(refs) == 1:
+        ref, via = next(iter(refs.items()))
+        return {"ref": ref, "via": via, "entry": None}
+    if refs:
+        return {"ref": None, "reason": "ambiguous"}
+    hits: dict[str, tuple[str, int, dict]] = {}
+    for entry in load_index(sr)["issues"]:
+        if not isinstance(entry, dict) or not entry.get("ref") or entry.get("status") in CLOSED_STATUSES:
+            continue
+        if _within(here, _workdir_path(sr, entry.get("workdir"))):
+            hits[entry["ref"]] = ("workdir", 10 ** 6, entry)
+            continue
+        for key in sorted((k for k in entry.get("keys") or [] if isinstance(k, str)), key=len, reverse=True):
+            via = ("branch" if _has_token(branch, key) else
+                   "worktree_name" if root is not None and place["linked"] and _has_token(root.name, key) else None)
+            if via:
+                hits[entry["ref"]] = (via, len(key), entry)
+                break
+    if not hits:
+        return {"ref": None, "reason": "no_match"}
+    best = max(n for _, n, _ in hits.values())
+    top = [(ref, h) for ref, h in hits.items() if h[1] == best]
+    if len(top) != 1:
+        return {"ref": None, "reason": "ambiguous"}  # two issues fit equally well
+    ref, (via, _, entry) = top[0]
+    return {"ref": ref, "via": via, "entry": entry}
+
+
+def auto_bind(sr: Path | str, session: str | None, cwd: str | None, *, branch: str | None = None,
+              desktop_session: str | None = None) -> dict:
+    """Place a session by `auto_resolve` and store the binding. Returns {bound, ref, via|reason,
+    no_criteria}. The issue's criteria come from its own record when it has them; an issue without
+    criteria is bound all the same and stays `draft` (its idle stops are not judged)."""
+    found = auto_resolve(sr, cwd, branch=branch)
+    if not found.get("ref"):
+        return {"bound": False, "ref": None, "reason": found["reason"]}
+    ref = found["ref"]
+    place = git_place(cwd)
+    # A linked worktree belongs to one piece of work, so its directory is bound too; a main
+    # checkout is shared, so only the session id is.
+    bind_cwd = place["root"] if place["linked"] else None
+    if not session and not bind_cwd:
+        return {"bound": False, "ref": None, "reason": "no_session"}
+    issue = bind(sr, ref, session=session, cwd=bind_cwd, desktop_session=desktop_session, auto=found["via"])
+    criteria = normalize_criteria((found.get("entry") or {}).get("acceptance"))
+    if criteria and not issue.get("criteria"):
+        issue = mark_ready(sr, ref, criteria)
+    return {"bound": True, "ref": ref, "via": found["via"], "no_criteria": not issue.get("criteria")}
+
+
+def note_listed_id(sr: Path | str, ref: str, session: str, listed: str) -> None:
+    """Remember the id the host's session list uses for a bound session (the watchdog needs it)."""
+    with _Lock(sr):
+        issues = load_issues(sr)
+        for b in issues.get(ref, {}).get("sessions", []):
+            if session in b.get("ids", []) or (not b.get("ids") and b.get("cwd")):
+                if b.get("desktop_session") != listed and not b.get("desktop_session"):
+                    b["desktop_session"] = listed
+                    _save_issues(sr, issues)
+                return
+
+
+def auto_tried(sr: Path | str, session: str, now: dt.datetime | None = None) -> bool:
+    """Whether automatic binding failed for this session a short while ago (then it is not retried yet)."""
+    age = _age_s(_read_json(stops_dir(sr) / AUTO_FILE, {}).get(session), now)
+    return age is not None and age < AUTO_RETRY_S
+
+
+def mark_auto_tried(sr: Path | str, session: str, now: dt.datetime | None = None) -> None:
+    with _Lock(sr):
+        data = {k: v for k, v in _read_json(stops_dir(sr) / AUTO_FILE, {}).items()
+                if (_age_s(v, now) or AUTO_RETRY_S) < AUTO_RETRY_S}
+        data[session] = now_iso(now)
+        _write_private(stops_dir(sr) / AUTO_FILE, json.dumps(data))
 
 
 def _learn(sr: Path | str, ref: str, cwd: str, session: str) -> None:
