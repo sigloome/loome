@@ -63,11 +63,6 @@ SNAPSHOT_SCHEMA = "loome-bench/fs-snapshot@1"
 HASH_LIMIT = 1 << 20
 BASELINE_SUBJECT = "bench fixture"
 
-_BOOT_FALLBACKS = [
-    "/Users/dev/code/loome-worktrees/ab-bench/dev/bench",
-    "/Users/dev/code/loome/dev/bench",
-]
-
 
 def bootstrap_path() -> str:
     """Return the dev/bench directory (env LOOME_BENCH_CODE, else this file's parent)."""

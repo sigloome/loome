@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import build_arm  # noqa: E402
 
-BENCH = Path(os.environ.get("LOOME_BENCH", "/Users/dev/code/loome-bench"))
+BENCH = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench")))
 WORKSPACE = Path(os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
 TASK = BENCH / "tasks" / "portability-01"
 
@@ -52,13 +52,111 @@ class Normalization(unittest.TestCase):
             self.assertFalse(build_arm.is_volatile(key), key)
 
 
+class UserPermissions(unittest.TestCase):
+    def test_benign_long_rules_not_flagged(self):
+        benign = [
+            "mcp__claude-in-chrome__javascript_dialog_handler_long_tool_name",
+            "mcp__Claude_Preview__preview_console_logs_snapshot_reader",
+            "Read(/Users/someone/code/loome-workspace/project/research/long-directory-name/doc.md)",
+            "Read(//Users/someone/code/loome-workspace/project/research/long-directory-name/**)",
+            "Bash(git show 037ffd8feb2bc8ac903eb062a5925bc4fe2e86a4)",
+            "Edit(some/long/relative/path/v2/without/uppercase/characters/config)",
+        ]
+        for rule in benign:
+            self.assertFalse(build_arm.is_secret_shaped(rule), f"false positive on {rule!r}")
+
+    def test_real_secrets_flagged(self):
+        secrets = [
+            "Bash(curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9')",
+            "Bash(curl -H 'Authorization: Bearer aB3+/=1234567890abcdef')",
+            "Bash(curl -H 'X-Auth: eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiYSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c')",
+            "Bash(curl https://hooks.example.com/webhook/aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6dE9f0)",
+            "Bash(export API_KEY=sk-ant-api03-1234567890abcdef1234567890)",
+            "Bash(git clone https://user:secretpass@example.com/repo.git)",
+            "Bash(cmd --token=supersecret99)",
+            "Bash(curl -H 'X-Auth: glpat-abcdef1234567890abcdef')",
+            "Bash(cmd aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6dE9f0)",
+            "Bash(cmd aB3dE6gH/jK2mN5pQ8rS1tU4vW7xY0zA3bC6dE9f==)",
+        ]
+        for rule in secrets:
+            self.assertTrue(build_arm.is_secret_shaped(rule), f"missed secret {rule!r}")
+
+    def test_env_override_tilde_dynamic_home_and_empty_opt_out(self):
+        with tempfile.TemporaryDirectory() as t:
+            home = Path(t) / "fake-home"
+            (home / ".claude").mkdir(parents=True)
+            f = home / ".claude" / "settings.json"
+            f.write_text(json.dumps({"permissions": {
+                "allow": ["mcp__claude-in-chrome__javascript_dialog_handler_long_tool_name", "Bash(git status *)"],
+                "ask": ["Bash(rm -rf *)"],
+                "deny": [],
+            }}))
+            old_env = os.environ.get("BENCH_USER_CLAUDE_SETTINGS")
+            old_home = os.environ.get("HOME")
+            try:
+                os.environ["HOME"] = str(home)
+                os.environ.pop("BENCH_USER_CLAUDE_SETTINGS", None)
+                self.assertEqual(len(build_arm.user_permissions()["allow"]), 2)
+                os.environ["BENCH_USER_CLAUDE_SETTINGS"] = "~/.claude/settings.json"
+                self.assertEqual(build_arm.user_permissions()["ask"], ["Bash(rm -rf *)"])
+                os.environ["BENCH_USER_CLAUDE_SETTINGS"] = ""
+                self.assertEqual(build_arm.user_permissions(), {"allow": [], "ask": [], "deny": []})
+            finally:
+                if old_env is None:
+                    os.environ.pop("BENCH_USER_CLAUDE_SETTINGS", None)
+                else:
+                    os.environ["BENCH_USER_CLAUDE_SETTINGS"] = old_env
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+
+    def test_malformed_permissions_json_raises_build_error(self):
+        with tempfile.TemporaryDirectory() as t:
+            for name, payload in (("root_list.json", "[]"),
+                                  ("perms_str.json", '{"permissions": "bad"}'),
+                                  ("allow_str.json", '{"permissions": {"allow": "Bash(ls)"}}')):
+                f = Path(t) / name
+                f.write_text(payload)
+                with self.assertRaises(build_arm.BuildError) as cm:
+                    build_arm.user_permissions(f)
+                self.assertEqual(cm.exception.code, 2)
+
+    def test_secret_rule_raises_without_leaking_value(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "settings.json"
+            secret = "glpat-UNIQUE_TEST_SECRET_12345678"
+            f.write_text(json.dumps({"permissions": {"allow": [f"Bash(echo {secret})"]}}))
+            with self.assertRaises(build_arm.BuildError) as cm:
+                build_arm.user_permissions(f)
+            self.assertEqual(cm.exception.code, 2)
+            self.assertNotIn(secret, str(cm.exception))
+
+    def test_setup_dirs_uses_git_config_global(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t) / "arm"
+            args = type("A", (), {
+                "arm": "loome", "task": t, "out": str(out), "workspace_src": t, "loome_src": t,
+                "code_root": None, "auth": "isolated", "secrets_env": str(Path(t) / "none"),
+                "no_proxy": True, "proxy": "", "codex_auth_file": str(Path(t) / "none"),
+                "codex_auth": "none",
+            })()
+            ctx = build_arm.Ctx(args, {"id": "t"})
+            build_arm.setup_dirs(ctx)
+            self.assertTrue((ctx.home / "gitconfig").is_file())
+            self.assertFalse((ctx.home / ".gitconfig").exists())
+            self.assertEqual(ctx.step_env()["GIT_CONFIG_GLOBAL"], str(ctx.home / "gitconfig"))
+
+
 @unittest.skipUnless((WORKSPACE / ".git").exists() and (TASK / "task.toml").exists(),
                      "needs the workspace checkout and the loome-bench task data")
 class BuildTwice(unittest.TestCase):
-    def build(self, arm, out):
+    def build(self, arm, out, user_settings, secrets_env):
+        env = {**os.environ, "BENCH_USER_CLAUDE_SETTINGS": str(user_settings)}
         p = subprocess.run([sys.executable, str(HERE / "build_arm.py"), "--arm", arm, "--task", str(TASK),
                             "--out", str(out), "--workspace-src", str(WORKSPACE), "--no-proxy",
-                            "--codex-auth", "none"], capture_output=True, text=True)
+                            "--codex-auth", "none", "--secrets-env", str(secrets_env)],
+                           capture_output=True, text=True, env=env)
         if p.returncode == 4:  # a loome v1 command the arm needs has not landed yet
             self.skipTest(p.stderr.strip())
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -66,8 +164,11 @@ class BuildTwice(unittest.TestCase):
 
     def check(self, arm):
         with tempfile.TemporaryDirectory() as t:
-            one = self.build(arm, Path(t) / "first" / "arm")
-            two = self.build(arm, Path(t) / "second-longer-name" / "nested" / "arm")
+            user_settings = Path(t) / "user-settings.json"
+            user_settings.write_text(json.dumps({"permissions": {"allow": ["Bash(git status *)"], "ask": [], "deny": []}}))
+            secrets_env = Path(t) / "missing-secrets.env"
+            one = self.build(arm, Path(t) / "first" / "arm", user_settings, secrets_env)
+            two = self.build(arm, Path(t) / "second-longer-name" / "nested" / "arm", user_settings, secrets_env)
         self.assertEqual(one["harness_commit"], two["harness_commit"])
         self.assertEqual(one["install_fingerprint"], two["install_fingerprint"])
         self.assertEqual(one["host_files"], two["host_files"])

@@ -231,8 +231,12 @@ def main(argv=None) -> int:
     if out.exists():
         print(f"{out} exists: a manifest is frozen once; write a new file for a new run", file=sys.stderr)
         return 2
-    m = build_manifest(tds, a.k, a.model, a.agent, [x for x in a.arms.split(",") if x], a.order_seed,
-                       a.category_rule, Path(a.loome_src), Path(a.workspace_src))
+    try:
+        m = build_manifest(tds, a.k, a.model, a.agent, [x for x in a.arms.split(",") if x], a.order_seed,
+                           a.category_rule, Path(a.loome_src), Path(a.workspace_src))
+    except build_arm.BuildError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
     dirty = [k for k in ("loome_harness", "bench", "workspace_harness", "task_data") if m[k].get("dirty")]
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(m, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

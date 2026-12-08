@@ -453,7 +453,11 @@ def main():
         if [td.name for td in task_dirs] != want:
             print(f"task set differs from the manifest: {sorted(set(want) ^ {td.name for td in task_dirs})}", file=sys.stderr)
             return 2
-        stop, warn = freeze_manifest.drift(manifest, task_dirs, Path(a.loome_src), Path(a.workspace_src))
+        try:
+            stop, warn = freeze_manifest.drift(manifest, task_dirs, Path(a.loome_src), Path(a.workspace_src))
+        except freeze_manifest.build_arm.BuildError as e:
+            print(str(e), file=sys.stderr)
+            return e.code
         for w in warn:
             print(f"manifest warning: {w}", file=sys.stderr)
         if stop:

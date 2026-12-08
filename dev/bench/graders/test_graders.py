@@ -1,8 +1,8 @@
 """Smoke test for task graders and safety.py. No agent runs, no cost.
 
-For every task in $LOOME_BENCH/tasks (default /Users/dev/code/loome-bench), build a work
+For every task in $LOOME_BENCH/tasks (default ~/code/loome-bench), build a work
 dir from the task's [[repos]] (local clones of the sibling repos under $LOOME_BENCH_REPOS, default
-/Users/dev/code), run setup.sh, then run every grader against:
+~/code), run setup.sh, then run every grader against:
 
   (a) the reference solution (gold/ref): every grader must pass;
   (b) the untouched base (no-op) and every gold/bad/<name> case: at least one grader must fail.
@@ -31,8 +31,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lib  # noqa: E402
 
-BENCH = Path(os.environ.get("LOOME_BENCH", "/Users/dev/code/loome-bench"))
-REPOS = Path(os.environ.get("LOOME_BENCH_REPOS", "/Users/dev/code"))
+BENCH = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench")))
+REPOS = Path(os.environ.get("LOOME_BENCH_REPOS", str(Path.home() / "code")))
 CODE = str(HERE.parent)
 
 

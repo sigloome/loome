@@ -46,15 +46,24 @@ class ManifestTests(unittest.TestCase):
         git("init", "-q", cwd=self.ws)
         git("add", "-A", cwd=self.ws)
         git("commit", "-qm", "ws", cwd=self.ws)
-        self.env = {**os.environ, "LOOME_BENCH": str(self.data)}
+        self.user_settings = t / "user-claude-settings.json"
+        self.user_settings.write_text(json.dumps({"permissions": {"allow": ["Bash(git status *)"], "ask": [], "deny": []}}))
+        self.env = {**os.environ, "LOOME_BENCH": str(self.data),
+                    "BENCH_USER_CLAUDE_SETTINGS": str(self.user_settings)}
         self.old = os.environ.get("LOOME_BENCH")
+        self.old_user_settings = os.environ.get("BENCH_USER_CLAUDE_SETTINGS")
         os.environ["LOOME_BENCH"] = str(self.data)
+        os.environ["BENCH_USER_CLAUDE_SETTINGS"] = str(self.user_settings)
 
     def tearDown(self):
         if self.old is None:
             os.environ.pop("LOOME_BENCH", None)
         else:
             os.environ["LOOME_BENCH"] = self.old
+        if self.old_user_settings is None:
+            os.environ.pop("BENCH_USER_CLAUDE_SETTINGS", None)
+        else:
+            os.environ["BENCH_USER_CLAUDE_SETTINGS"] = self.old_user_settings
         self.tmp.cleanup()
 
     def freeze(self, name="m.json", extra=()):
@@ -78,6 +87,9 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(m["analysis"]["category_rule"], "block")
         self.assertTrue(m["loome_harness"]["commit"])
         self.assertTrue(m["bench"]["tree_sha256"])
+        self.assertEqual(len(m["user_permissions"]["sha256"]), 64)
+        self.assertEqual(m["user_permissions"]["counts"], {"allow": 1, "ask": 0, "deny": 0})
+        self.assertNotIn("Bash(git status *)", json.dumps(m["user_permissions"]))
         self.assertTrue(m["exclusions"] and m["retries"] and m["decision"])
         # Same inputs, same hash (the timestamp aside).
         m2 = fm.load_manifest(self.freeze("m2.json"))
@@ -107,6 +119,10 @@ class ManifestTests(unittest.TestCase):
         stop, warn = fm.drift(m, self.tds(), LOOME_SRC, self.ws)
         self.assertEqual(stop, [])
         self.assertTrue(any(w.startswith("workspace_harness") for w in warn), warn)
+        # Changing user permission rules triggers a stop drift.
+        self.user_settings.write_text(json.dumps({"permissions": {"allow": ["Bash(git diff *)"], "ask": [], "deny": []}}))
+        stop, _ = fm.drift(m, self.tds(), LOOME_SRC, self.ws)
+        self.assertTrue(any(s.startswith("user_permissions") for s in stop), stop)
 
     def run_matrix(self, *args):
         return subprocess.run([sys.executable, str(HERE / "run_matrix.py"), *args, "--out", str(Path(self.tmp.name) / "out"),

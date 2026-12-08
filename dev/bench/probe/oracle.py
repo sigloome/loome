@@ -127,10 +127,11 @@ def run(argv, **kw):
 
 class Oracle:
     def __init__(self, workspace_src, loome_src, code_root=None, arm_configs=None, post_setup=True,
-                 env=None):
+                 env=None, secrets_env=None):
         self.workspace_src, self.loome_src, self.code_root = str(workspace_src), str(loome_src), code_root
         self.arm_configs = arm_configs or {}
         self.post_setup = post_setup
+        self.secrets_env = secrets_env
         # Grader env, as run_matrix.py passes it (real HOME, bench code on LOOME_BENCH_CODE).
         self.genv = env or {"PATH": os.environ.get("PATH", ""), "LOOME_BENCH_CODE": str(BENCH),
                             "HOME": str(Path.home()), "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
@@ -141,6 +142,8 @@ class Oracle:
                 "--no-proxy", "--codex-auth", "none"]
         if self.code_root:
             argv += ["--code-root", str(self.code_root)]
+        if self.secrets_env:
+            argv += ["--secrets-env", str(self.secrets_env)]
         if arm in self.arm_configs:
             argv += ["--arm-config", str(self.arm_configs[arm])]
         return argv

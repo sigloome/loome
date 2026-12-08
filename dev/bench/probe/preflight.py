@@ -51,7 +51,7 @@ from build_arm import DEFAULT_CODEX_AUTH, DEFAULT_SECRETS, read_secret  # noqa: 
 
 PASS, FAIL, SKIP, WARN = "PASS", "FAIL", "SKIP", "WARN"
 PROXY = ("127.0.0.1", 7897)
-DEFAULT_ARMS_ROOT = "/Users/dev/code/loome-worktrees/ab-arms"
+DEFAULT_ARMS_ROOT = str(Path.home() / "code" / "loome-worktrees" / "ab-arms")
 NEEDS_LIVE = "skipped: needs a live run"
 LIVE_CHECKS = ["auth_login", "auth", "own_harness_skills", "own_harness_rule", "no_leakage",
                "hooks_fire", "hooks_fire_heredoc", "no_token_leak"]
@@ -428,7 +428,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     arms = [x for x in a.arms.split(",") if x]
     agents = [x for x in a.agents.split(",") if x]
-    bench_data = Path(os.environ.get("LOOME_BENCH", "/Users/dev/code/loome-bench"))
+    bench_data = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench")))
     # Arms live outside temp dirs (the rm guards exempt temp paths), like run_matrix's --arms-root.
     arms_root = Path(os.environ.get("BENCH_ARMS_ROOT") or DEFAULT_ARMS_ROOT)
     if a.out:

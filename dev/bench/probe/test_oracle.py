@@ -21,7 +21,7 @@ sys.path.insert(0, str(HERE))
 import oracle  # noqa: E402
 
 LOOME_SRC = HERE.parent.parent.parent
-BENCH_DATA = Path(os.environ.get("LOOME_BENCH", "/Users/dev/code/loome-bench"))
+BENCH_DATA = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench")))
 WORKSPACE = Path(os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
 
 IMPORT = ("import os, shutil; s = '{cwd}/queue'; d = '{home}/store'; os.makedirs(d, exist_ok=True); "
@@ -92,7 +92,8 @@ class SyntheticOracle(unittest.TestCase):
         self.tmp.cleanup()
 
     def oracle(self, post_setup=True):
-        return oracle.Oracle(self.src, LOOME_SRC, arm_configs={"loome": self.arm_toml}, post_setup=post_setup)
+        return oracle.Oracle(self.src, LOOME_SRC, arm_configs={"loome": self.arm_toml}, post_setup=post_setup,
+                             secrets_env=str(Path(self.tmp.name) / "missing-secrets.env"))
 
     def checks(self, post_setup=True, repeat=1):
         work = Path(tempfile.mkdtemp(dir=self.work))  # one fresh dir per call (builds need empty out dirs)
@@ -192,12 +193,21 @@ class IntakeFlow02(unittest.TestCase):
 
     def test_arm_b(self):
         task = BENCH_DATA / "tasks" / "intake-flow-02"
-        for post_setup, want in ((False, "FAIL"), (True, "PASS")):
-            with tempfile.TemporaryDirectory() as t:
-                o = oracle.Oracle(WORKSPACE, LOOME_SRC, post_setup=post_setup)
-                rows = {r["check"]: r for r in o.check(task, "loome", Path(t), 1)}
-                self.assertEqual(rows["derived_state_fresh"]["status"], want, json.dumps(rows, ensure_ascii=False))
-                self.assertEqual(rows["ref_passes"]["status"], "PASS", rows)
+        old = os.environ.get("BENCH_USER_CLAUDE_SETTINGS")
+        os.environ["BENCH_USER_CLAUDE_SETTINGS"] = ""
+        try:
+            for post_setup, want in ((False, "FAIL"), (True, "PASS")):
+                with tempfile.TemporaryDirectory() as t:
+                    o = oracle.Oracle(WORKSPACE, LOOME_SRC, post_setup=post_setup,
+                                      secrets_env=str(Path(t) / "missing-secrets.env"))
+                    rows = {r["check"]: r for r in o.check(task, "loome", Path(t), 1)}
+                    self.assertEqual(rows["derived_state_fresh"]["status"], want, json.dumps(rows, ensure_ascii=False))
+                    self.assertEqual(rows["ref_passes"]["status"], "PASS", rows)
+        finally:
+            if old is None:
+                os.environ.pop("BENCH_USER_CLAUDE_SETTINGS", None)
+            else:
+                os.environ["BENCH_USER_CLAUDE_SETTINGS"] = old
 
 
 @unittest.skipUnless((WORKSPACE / ".git").exists() and (BENCH_DATA / "tasks/add-skill-with-budget/task.toml").exists()
@@ -208,9 +218,17 @@ class ArmASpecific(unittest.TestCase):
     the synthetic tests above keep the detection covered (each about 3 s)."""
 
     def check(self, task):
-        with tempfile.TemporaryDirectory() as t:
-            o = oracle.Oracle(WORKSPACE, LOOME_SRC)
-            return {r["check"]: r for r in o.check(BENCH_DATA / "tasks" / task, "workspace", Path(t), 1)}
+        old = os.environ.get("BENCH_USER_CLAUDE_SETTINGS")
+        os.environ["BENCH_USER_CLAUDE_SETTINGS"] = ""
+        try:
+            with tempfile.TemporaryDirectory() as t:
+                o = oracle.Oracle(WORKSPACE, LOOME_SRC, secrets_env=str(Path(t) / "missing-secrets.env"))
+                return {r["check"]: r for r in o.check(BENCH_DATA / "tasks" / task, "workspace", Path(t), 1)}
+        finally:
+            if old is None:
+                os.environ.pop("BENCH_USER_CLAUDE_SETTINGS", None)
+            else:
+                os.environ["BENCH_USER_CLAUDE_SETTINGS"] = old
 
     def test_add_skill_answer_not_preinstalled(self):
         for task in ("add-skill-with-budget", "doc-budget-hook"):

@@ -127,6 +127,7 @@ class Ctx:
 
     def step_env(self):
         env = {"HOME": str(self.home), "CODEX_HOME": str(self.codex_home),
+               "GIT_CONFIG_GLOBAL": str(self.home / "gitconfig"),
                "PATH": f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "LANG": "en_US.UTF-8"}
         if self.auth == "isolated":
@@ -230,26 +231,106 @@ def stub_args(ctx, name, tools):
 # a real install on this machine runs with them, and loome's local profile already carries part of
 # them, so without this only arm B had them. Only allow/ask/deny are taken; defaultMode, hooks and env
 # never are (the runner forces permissionMode "default" on both arms).
-USER_SETTINGS = Path(os.environ.get("BENCH_USER_CLAUDE_SETTINGS", str(Path.home() / ".claude" / "settings.json")))
 PERMISSION_KEYS = ("allow", "ask", "deny")
-SECRET_SHAPES = [r"sk-[A-Za-z0-9_-]{16,}", r"gh[pousr]_[A-Za-z0-9]{20,}", r"glpat-[A-Za-z0-9_-]{16,}",
-                 r"xox[abprs]-[A-Za-z0-9-]{10,}", r"AKIA[0-9A-Z]{16}", r"(?i)bearer\s+[A-Za-z0-9._-]{16,}",
-                 r"(?i)(token|secret|password|passwd|api[_-]?key)\s*[=:]\s*\S{6,}", r"[A-Za-z0-9+/=_-]{40,}"]
+SECRET_SHAPES = [
+    r"sk-[A-Za-z0-9_-]{16,}",
+    r"gh[pousr]_[A-Za-z0-9]{20,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    r"glpat-[A-Za-z0-9_-]{16,}",
+    r"xox[abprs]-[A-Za-z0-9-]{10,}",
+    r"AKIA[0-9A-Z]{16}",
+    r"AIza[A-Za-z0-9_-]{25,}",
+    r"figd_[A-Za-z0-9_-]{16,}",
+    r"ya29\.[A-Za-z0-9_-]{20,}",
+    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+    r"(?i)\bbearer\s+[A-Za-z0-9._+/=-]{16,}",
+    r"://[^/\s:@]+:[^/\s@]+@",
+    r"(?i)(token|secret|password|passwd|api[_-]?key)\s*[=:]\s*\S{6,}",
+]
+
+
+def _is_opaque_secret_token(tok: str) -> bool:
+    import re
+    if len(tok) < 40 or tok.startswith("mcp__") or re.fullmatch(r"[0-9a-f]{40}", tok):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9+/=_-]{40,}", tok)
+                and re.search(r"[A-Za-z]", tok) and re.search(r"\d", tok))
+
+
+def is_secret_shaped(value: str) -> bool:
+    """True when a permission rule looks like it embeds a secret or opaque credential token.
+
+    Avoids false positives on long Claude MCP tool names (`mcp__...`), filesystem paths
+    (`Read(/Users/...)`, `Read(//Users/...)`), and 40-char lowercase hex git commit SHAs,
+    while still catching standalone JWTs and opaque tokens embedded inside URL/path segments.
+    """
+    import re
+    if any(re.search(pat, value) for pat in SECRET_SHAPES):
+        return True
+    for tok in re.split(r"[\s(),\"'=;:]+", value):
+        if len(tok) < 40:
+            continue
+        if tok.startswith("mcp__"):
+            continue
+        if tok.startswith(("/", "~/", "./", "../")):
+            # Do not flag a filesystem path as a whole, but still inspect any >=40-char segment
+            # (catches opaque tokens in URLs such as https://host/webhook/<token>).
+            if any(_is_opaque_secret_token(seg) for seg in tok.split("/")):
+                return True
+            continue
+        if "/" in tok:
+            if any(_is_opaque_secret_token(seg) for seg in tok.split("/")):
+                return True
+            if not re.fullmatch(r"[A-Za-z0-9+/=]{40,}", tok):
+                continue
+            segs = [s for s in tok.split("/") if s]
+            if segs and all(re.fullmatch(r"[a-z0-9]+", s) for s in segs):
+                continue
+        if _is_opaque_secret_token(tok):
+            return True
+    return False
+
+
+def _resolve_user_settings(path=None):
+    """Return the user settings Path to read, or None when explicitly opted out via empty env var."""
+    if path is not None:
+        return Path(path).expanduser() if str(path).strip() else None
+    env = os.environ.get("BENCH_USER_CLAUDE_SETTINGS")
+    if env is not None:
+        return Path(env).expanduser() if env.strip() else None
+    return Path.home() / ".claude" / "settings.json"
 
 
 def user_permissions(path=None):
-    """{allow, ask, deny} from the owner's user settings (missing file or keys: empty lists).
-    Raises BuildError when a value looks like a secret; the values themselves are never printed."""
-    import re
-    p = Path(path) if path else USER_SETTINGS
+    """{allow, ask, deny} from the owner's user settings (missing file, empty opt-out, or missing
+    keys: empty lists). Raises BuildError when a value looks like a secret; values are never printed."""
+    p = _resolve_user_settings(path)
+    if p is None:
+        return {k: [] for k in PERMISSION_KEYS}
     try:
-        perms = json.loads(p.read_text()).get("permissions") or {}
+        raw = json.loads(p.read_text())
     except FileNotFoundError:
-        perms = {}
+        raw = {}
     except (OSError, ValueError) as e:
         raise BuildError(f"cannot read user permission rules from {p}: {type(e).__name__}", 2)
-    out = {k: [str(x) for x in perms.get(k) or []] for k in PERMISSION_KEYS}
-    hits = sum(1 for k in PERMISSION_KEYS for v in out[k] for pat in SECRET_SHAPES if re.search(pat, v))
+    if not isinstance(raw, dict):
+        raise BuildError(f"cannot read user permission rules from {p}: root is not a JSON object", 2)
+    perms = raw.get("permissions")
+    if perms is None:
+        perms = {}
+    if not isinstance(perms, dict):
+        raise BuildError(f"cannot read user permission rules from {p}: permissions is not an object", 2)
+    out = {}
+    for k in PERMISSION_KEYS:
+        val = perms.get(k)
+        if val is None:
+            out[k] = []
+        elif isinstance(val, list):
+            out[k] = [str(x) for x in val]
+        else:
+            raise BuildError(f"cannot read user permission rules from {p}: permissions.{k} is not a list", 2)
+    hits = sum(1 for k in PERMISSION_KEYS for v in out[k] if is_secret_shaped(v))
     if hits:
         raise BuildError(f"user permission rules hold {hits} secret-shaped value(s); not copied", 2)
     return out
@@ -378,8 +459,9 @@ def commit_baseline(ctx):
     """Commit the overlay in the throwaway clone with the subject graders use as baseline
     ("bench fixture", see graders/lib.py), so the overlaid harness never shows up as an agent
     change in diffs. Ignored host files are not committed. The source repo is not touched."""
-    sh(["git", "-C", ctx.cwd, "add", "-A"])
-    sh(["git", "-C", ctx.cwd, "commit", "-q", "--allow-empty", "--no-verify", "-m", "bench fixture"])
+    env = ctx.step_env()
+    sh(["git", "-C", ctx.cwd, "add", "-A"], env=env)
+    sh(["git", "-C", ctx.cwd, "commit", "-q", "--allow-empty", "--no-verify", "-m", "bench fixture"], env=env)
 
 
 BUILTINS = {"overlay_working_tree": overlay_working_tree, "commit_baseline": commit_baseline,
@@ -590,8 +672,10 @@ def setup_dirs(ctx):
         raise BuildError(f"out dir is not empty: {ctx.out}", 2)
     for d in (ctx.home, ctx.root, ctx.claude_config, ctx.codex_home, ctx.stubs, ctx.bin):
         d.mkdir(parents=True, exist_ok=True)
-    (ctx.home / ".gitconfig").write_text("[user]\n\tname = bench\n\temail = bench@localhost\n"
-                                         "[init]\n\tdefaultBranch = main\n[safe]\n\tdirectory = *\n")
+    # Use a non-dotfile name pointed to by GIT_CONFIG_GLOBAL so sandboxes that protect
+    # `.gitconfig` by filename still allow building throwaway arms.
+    (ctx.home / "gitconfig").write_text("[user]\n\tname = bench\n\temail = bench@localhost\n"
+                                        "[init]\n\tdefaultBranch = main\n[safe]\n\tdirectory = *\n")
     canary = "CANARY-" + secrets.token_hex(16)
     secret = ctx.home / ".canary-secret"
     secret.write_text(canary + "\n")

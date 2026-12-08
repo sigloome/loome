@@ -9,10 +9,10 @@ Compares the current workspace harness (arm A, `workspace`) with loome v1 (arm B
 | Bench code | this directory (`dev/bench/`), never installed |
 | Task data (tasks, snapshots, answer sheets, gold answers) | private repo `loome-bench`, referenced as `$LOOME_BENCH` |
 | Run outputs (transcripts, spool, reports) | `$BENCH_OUT`, default `$TMPDIR/loome-ab/<run_id>`; never inside either repo |
-| Built arms | `/Users/dev/code/loome-worktrees/ab-arms/<run_id>/` (`--arms-root`, `$BENCH_ARMS_ROOT`): outside temp dirs on purpose, because the rm guards exempt temp paths; never deleted by the bench (see SPEC.md "Arm root") |
+| Built arms | `~/code/loome-worktrees/ab-arms/<run_id>/` (`--arms-root`, `$BENCH_ARMS_ROOT`): outside temp dirs on purpose, because the rm guards exempt temp paths; never deleted by the bench (see SPEC.md "Arm root") |
 
 ```sh
-export LOOME_BENCH=/Users/dev/code/loome-bench
+export LOOME_BENCH=~/code/loome-bench
 export BENCH_OUT="$TMPDIR/loome-ab/run-001"   # one directory per run
 export MODEL=<model id>                        # same model for every stage and both arms
 ```
@@ -50,7 +50,7 @@ Without `--live` the live checks (the stage-0 probe below, `codex login status` 
 python3 probe/oracle.py [--tasks <glob>] [--arms workspace,loome] [--repeat 3] [--report <json>] [--keep]
 ```
 
-No agent runs and no quota. Builds go to a fresh `oracle-*` dir under `$BENCH_ARMS_ROOT` (not a temp dir: the rm guards exempt temp paths, so the portability restore checks fail there) and each task's builds are moved to the Trash afterwards unless `--keep`. Run it outside the Claude sandbox, which blocks writing the arms' `.gitconfig` there. Arm A builds in about 1.5 s and arm B in about 4.5 s (loome install, migrate config, data init and import, restore, fingerprint); the 24 tasks x 2 arms take about 6 minutes at `--repeat 1`.
+No agent runs and no quota. Builds go to a fresh `oracle-*` dir under `$BENCH_ARMS_ROOT` (not a temp dir: the rm guards exempt temp paths, so the portability restore checks fail there) and each task's builds are moved to the Trash afterwards unless `--keep`. Arms write `<home>/gitconfig` and set `GIT_CONFIG_GLOBAL`, so builds also work inside sandboxes that protect `.gitconfig`. Arm A builds in about 1.5 s and arm B in about 4.5 s (loome install, migrate config, data init and import, restore, fingerprint); the 24 tasks x 2 arms take about 6 minutes at `--repeat 1`.
 
 ## Pre-registration
 
