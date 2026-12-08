@@ -36,6 +36,9 @@ class ClassifyTests(unittest.TestCase):
         "Bash: Exit code 1 tail: x: No such file or directory": "no_such_file",
         "Read: file does not exist": "no_such_file",
         "WebFetch: Socket is closed": "generic",
+        "Bash: Exit code -1 killed": "exit_other",
+        "Bash: Exit code 137 killed": "exit_other",
+        "Bash: Exit code 1 FAIL assertEqual: " + "x" * 120 + " Operation not permitted": "exit_1",
         "": "generic",
     }
 
@@ -75,6 +78,27 @@ class FingerprintTests(unittest.TestCase):
         lo = _ev("Bash: Exit code 1", head="git -c")
         self.assertEqual(up["features"]["command_head"], "git -C")
         self.assertNotEqual(up["fingerprint"], lo["fingerprint"])
+
+
+class PinnedFingerprintTests(unittest.TestCase):
+    """Fingerprints of other kinds must equal main's, or already-filed groups are orphaned."""
+
+    def test_permission_with_uppercase_command_head_is_unchanged(self):
+        feats = {"tool": "Bash", "mech": "permission", "command_head": "git -C"}
+        self.assertEqual(signals.fingerprint("permission", feats), "a463b9703d7a")
+        ev = signals.validate_event({"at": "2026-12-01T00:00:00Z", "kind": "permission", "features": feats})
+        self.assertEqual(ev["fingerprint"], "a463b9703d7a")
+
+    def test_nudge_is_unchanged(self):
+        self.assertEqual(signals.fingerprint("nudge", {"mech": "nudge"}), "6e587331d01b")
+
+
+class HookAndTranscriptShapesTests(unittest.TestCase):
+    def test_full_text_and_truncated_detail_give_the_same_class(self):
+        err = "Exit code 1 mkdir: x: Operation not permitted " + "y" * 500
+        full = _ev("Bash: " + err)
+        short = _ev(("Bash: " + err)[:200])
+        self.assertEqual(full["fingerprint"], short["fingerprint"])
 
 
 if __name__ == "__main__":

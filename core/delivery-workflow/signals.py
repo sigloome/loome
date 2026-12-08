@@ -142,7 +142,7 @@ def find_sensitive_data(text: str) -> str | None:
     return None
 
 
-def normalize_features(features: dict | None) -> dict[str, str]:
+def normalize_features(features: dict | None, kind: str = "") -> dict[str, str]:
     """Keep only normalized, redacted non-text feature keys used for fingerprinting (PV-2)."""
     if not isinstance(features, dict):
         return {}
@@ -151,35 +151,52 @@ def normalize_features(features: dict | None) -> dict[str, str]:
         val = features.get(key)
         if isinstance(val, str) and val.strip():
             # Redact BEFORE lowercasing so case-sensitive path/token patterns match.
-            # command_head keeps its case: `git -C` and `git -c` are different commands.
             cleaned = redact(val, 80).strip()
-            if key != "command_head":
+            # tool_error keeps command_head case (`git -C` is not `git -c`); other kinds stay
+            # lowercased so their already-filed fingerprints do not change.
+            if not (kind == "tool_error" and key == "command_head"):
                 cleaned = cleaned.lower()
             if cleaned:
                 out[key] = cleaned
     return out
 
 
-_ERROR_CLASS_RULES = (
+# Wrapper messages (hook refusals, tool_use_error) sit at the head of the text.
+_WRAPPER_RULES = (
     ("guard_rm", re.compile(r"rm[-_]guard", re.I)),
     ("guard_secret", re.compile(r"secret[-_]guard", re.I)),
     ("guard_worktree", re.compile(r"isolated git worktree", re.I)),
     ("not_read_yet", re.compile(r"has not been read yet", re.I)),
     ("modified_since_read", re.compile(r"modified since read", re.I)),
     ("hook_timeout", re.compile(r"hook did not respond", re.I)),
+)
+# Command output is only trusted for its first words, so a later quote of these phrases
+# (for example inside a test assertion) does not decide the class.
+_OUTPUT_RULES = (
     ("operation_not_permitted", re.compile(r"operation not permitted", re.I)),
     ("no_such_file", re.compile(r"no such file|does not exist", re.I)),
 )
-_EXIT_CODE_RE = re.compile(r"\bexit(?: code)?[ :]+(\d+)", re.I)
+_EXIT_CODE_RE = re.compile(r"\bexit(?: code)?[ :]+(-?\d+)", re.I)
+_WRAPPER_SPAN, _OUTPUT_SPAN = 160, 100
 
 
 def classify_tool_error(text: str) -> str:
-    """Coarse, redaction-safe class of a tool error; the text itself is never kept."""
+    """Coarse, redaction-safe class of a tool error; the text itself is never kept.
+
+    Classes: guard_rm, guard_secret, guard_worktree, not_read_yet, modified_since_read,
+    hook_timeout, operation_not_permitted, no_such_file, exit_1, exit_2, exit_126, exit_127,
+    exit_other (any other code, including -1 and 128+ signal exits), generic.
+    """
     text = str(text or "")
-    for name, rx in _ERROR_CLASS_RULES:
-        if rx.search(text):
+    head = text[:_WRAPPER_SPAN]
+    for name, rx in _WRAPPER_RULES:
+        if rx.search(head):
             return name
     m = _EXIT_CODE_RE.search(text[:80])
+    body = text[m.end():] if m else text
+    for name, rx in _OUTPUT_RULES:
+        if rx.search(body[:_OUTPUT_SPAN]):
+            return name
     if m:
         return f"exit_{m.group(1)}" if m.group(1) in ("1", "2", "126", "127") else "exit_other"
     return "generic"
@@ -189,7 +206,7 @@ def fingerprint(kind: str, features: dict | None = None) -> str:
     """Deterministic 12-hex fingerprint from kind + normalized non-text features (§5.2)."""
     if kind not in KINDS:
         raise SignalError(f"unknown signal kind {kind!r} (valid: {', '.join(KINDS)})")
-    norm = normalize_features(features)
+    norm = normalize_features(features, kind)
     payload = json.dumps({"kind": kind, "features": norm}, sort_keys=True, separators=(",", ":"),
                          ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
@@ -221,8 +238,8 @@ def validate_event(event: dict) -> dict:
     raw_features = event.get("features")
     if kind == "tool_error" and isinstance(raw_features, dict) and raw_features.get("error_class") in (None, "", "tool_error"):
         # Hosts emit the literal "tool_error"; derive the real class here so every host shares one rule.
-        raw_features = {**raw_features, "error_class": classify_tool_error(event.get("detail"))}
-    features = normalize_features(raw_features)
+        raw_features = {**raw_features, "error_class": classify_tool_error(redact(_str("detail", ""), MAX_DETAIL))}
+    features = normalize_features(raw_features, kind)
     fp = _str("fingerprint", "")
     if not fp:
         fp = fingerprint(kind, features)
