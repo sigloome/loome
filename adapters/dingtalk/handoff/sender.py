@@ -145,6 +145,81 @@ def build_command(
     raise HandoffError(f"unsupported DingTalk target_kind {target_kind!r}", "usage")
 
 
+# Structural spec fields (enumerations and event names validated by dws) are not user text: not redacted.
+_CARD_STRUCTURAL_KEYS = frozenset({"v", "level", "event", "style"})
+NOTIFY_TIMEOUT = 120
+
+
+def _redact_spec(value: Any, key: str = "") -> Any:
+    """Copy of a card spec with G1 redaction applied to every user-visible string field."""
+    if isinstance(value, dict):
+        return {k: _redact_spec(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_spec(v, key) for v in value]
+    if isinstance(value, str) and key not in _CARD_STRUCTURAL_KEYS:
+        return _redact_preserve_layout(value)
+    return value
+
+
+def send_card(
+    spec: dict[str, Any],
+    target: str,
+    robot_code: str,
+    app_id: str | None = None,
+    *,
+    dry_run: bool = False,
+    run_cmd: Callable[..., Any] = subprocess.run,
+    dws_bin: str | None = None,
+    timeout: int = NOTIFY_TIMEOUT,
+) -> dict[str, Any]:
+    """Send an owner card spec (see `adapters/dingtalk/handoff/card.py`) to one user as the bot.
+
+    Runs `dws dev connect notify`, which validates the spec, delivers it as a card and falls back to
+    its text form itself; the spec goes in on stdin. Every string field is G1-redacted first. Returns
+    `{"ok", "delivered": "card"|"text", "external_ref", "fallback", "command", "stdout"}` and raises
+    `HandoffError` when dws fails, rejects the spec (exit 3) or reports no success.
+    """
+    for what, val in (("target", target), ("robot_code", robot_code), ("unified app id", app_id)):
+        if val is not None and (not str(val).strip() or str(val).startswith("-")):
+            raise HandoffError(f"refusing empty or flag-like {what} {val!r}", "usage")
+    if not target or not robot_code:
+        raise HandoffError("a card send needs a target and a robot code", "usage")
+    bin_name = dws_bin or os.environ.get("DWS_BIN") or resolve_dws()
+    cmd = [bin_name, "dev", "connect", "notify", f"--robot-code={robot_code}", f"--users={target}",
+           *([f"--unified-app-id={app_id}"] if app_id else []), "--spec=-", "--format=json",
+           *(["--dry-run"] if dry_run else [])]
+    payload = json.dumps(_redact_spec(spec), ensure_ascii=False)
+    try:
+        proc = run_cmd(cmd, input=payload, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise HandoffError(f"DingTalk dws notify timed out after {timeout}s", "send_timeout") from exc
+    except OSError as exc:
+        raise HandoffError(f"cannot run {bin_name}: {exc}", "send_failed") from exc
+    stdout = (getattr(proc, "stdout", None) or "").strip()
+    stderr = (getattr(proc, "stderr", None) or "").strip()
+    rc = getattr(proc, "returncode", 1)
+    if rc != 0:
+        reason = "the card spec was rejected" if rc == DWS_VALIDATION_EXIT else "failed"
+        raise HandoffError(f"DingTalk dws notify {reason} (exit {rc}): {stderr or stdout or 'no output'}",
+                           "send_failed")
+    try:
+        parsed = json.loads(stdout) if stdout else {}
+    except ValueError:
+        parsed = {}
+    if not isinstance(parsed, dict) or parsed.get("success") is not True:
+        raise HandoffError(f"DingTalk dws notify did not report success: {stdout or 'no output'}", "send_failed")
+    ids = parsed.get("outTrackIds")
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "delivered": parsed.get("delivered"),
+        "external_ref": ids[0] if isinstance(ids, list) and ids else None,
+        "fallback": parsed.get("fallback"),
+        "command": cmd,
+        "stdout": stdout,
+    }
+
+
 def resolve_dws(name: str = "dws") -> str:
     """`dws` on PATH, else the installer's default `~/.local/bin/dws`.
 
