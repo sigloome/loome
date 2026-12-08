@@ -91,6 +91,17 @@ First step:
 3. A `stops report` command: classify each stop (code-level hard-gate check first, then a small-model label), join with the user's reply, print per issue and per cause with precision.
 4. Schedule `audit.py` weekly; propose the Antigravity path rule and Claude Code temp-`rm` EQ spelling first.
 
+## 7. Desktop resume experiment (2026-12-08)
+
+The user wants interrupted Desktop sessions resumed automatically, with computer use only as a fallback. Tested on this machine with a throwaway session holding a code word:
+
+| Step | Result |
+| --- | --- |
+| `kill -9` the session's Claude Code process, then send it a message from another session | delivered; the app restarted the process (new pid) and the session answered with its code word: context kept |
+| kill it again; a one-time Desktop scheduled task sends the message | task ran ~1 min after its time, delivered, session answered correctly; no permission prompt |
+
+Findings: a Desktop scheduled task can act as the watchdog (list issue runs via loome, message the stopped sessions with loome's resume text). In a scheduled-task run `SendMessage` is refused ("a session nobody opened in this app"); `mcp__ccd_session_mgmt__send_message` works. The task does not inherit the creating session's permission mode; this run needed no approval, but a watchdog that also runs loome commands must have its mode set by the user in the task's page. Not tested: a real reboot (missed tasks are documented to run on next app launch; needs the app as a login item), a session stuck on a permission prompt (a message cannot answer it; prevention by rules and hooks only), recurring tasks' up-to-15-minute dispatch delay, and the computer-use fallback (not needed so far).
+
 Open questions for the user:
 - Q1: Accept A plus the permission-rule lever as step one?
 - Q2: In B, is one bounce per turn plus an end-of-turn "decided under rule X" list enough visibility?
