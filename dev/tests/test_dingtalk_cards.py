@@ -252,8 +252,241 @@ class DwsContractTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"{path.name}: {proc.stderr or proc.stdout}")
 
 
-if __name__ == "__main__":
-    unittest.main()
+
+# --- review fixes ------------------------------------------------------------------------------
+
+def _bad_spec_reasons(spec):
+    """The dws validation rules (internal/helpers/owner_card.go) that item cards can break."""
+    out = []
+    if not spec.get("summary", "").strip() or "\n" in spec["summary"] or "\r" in spec["summary"]:
+        out.append("summary")
+    in_code = False
+    for line in spec.get("body", "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if re.match(r"^\s{0,3}```", line):
+            in_code = not in_code
+        elif not in_code and re.match(r"^\s{0,3}#{1,6}(\s|$)", line):
+            out.append("heading")
+    for f in spec.get("facts", []):
+        if not f["key"].strip() or not f["value"].strip() or "\n" in f["value"] + f["key"]:
+            out.append("fact")
+    for a in spec.get("actions", []):
+        for field in ("label", "text"):
+            if not a[field].strip() or "\n" in a[field] or "\r" in a[field] or len(a[field]) > (12 if field == "label" else 1024):
+                out.append(f"action.{field}")
+        if a["event"] == "reply" and not a["context"].get("text", "").strip():
+            out.append("reply text")
+    return out
+
+
+NASTY_BODIES = ["  # indented", "   ### three spaces", "#", "##", "ok\r# crlf heading\r\nnext", "a\r\n#\r\nb",
+                "```\n# inside fence\n```\nafter", "# #  # nested"]
+
+
+def _item(**over):
+    base = {"id": "H-0a1b2c3d", "hitl_type": "triage_decision", "title": "t", "body": "", "choices": [],
+            "recommended": None, "deadline": None, "urgency": "normal", "quick_replies": []}
+    base.update(over)
+    return base
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_headings_follow_the_dws_rule(self):  # review 1, 7
+        for body in NASTY_BODIES:
+            spec = card.item_card(_item(body=body))
+            self.assertEqual(_bad_spec_reasons(spec), [], (body, spec.get("body")))
+        fenced = card.item_card(_item(body="```\n# inside fence\n```\nafter"))["body"]
+        self.assertIn("# inside fence", fenced)  # fenced code is left untouched
+        self.assertEqual(card.item_card(_item(body="  # indented\ntext"))["body"], "indented\ntext")
+        self.assertEqual(card.item_card(_item(body="#hashtag"))["body"], "#hashtag")  # not a heading
+
+    def test_actions_and_summary_follow_the_dws_rules(self):  # review 7
+        nasty = _item(title="。", choices=["a\nb", " ", "c"], recommended="a\nb",
+                      quick_replies=[])
+        spec = card.item_card(nasty)
+        self.assertEqual(_bad_spec_reasons(spec), [])
+        self.assertTrue(spec["summary"].strip())
+        q = card.item_card(_item(title="\n", quick_replies=[{"label": " ", "text": "x\ny"}, {"label": "ok", "text": " "}]))
+        self.assertEqual(_bad_spec_reasons(q), [])
+        self.assertEqual([a["text"] for a in q["actions"]], ["x y"])
+
+    def test_more_than_six_choices_keep_the_recommended_one_and_list_all(self):  # review 3
+        choices = [f"opt{i}" for i in range(9)]
+        spec = card.item_card(_item(choices=choices, recommended="opt8", body="b"))
+        self.assertEqual(len(spec["actions"]), 6)
+        self.assertIn("opt8", [a["context"]["choice"] for a in spec["actions"]])
+        self.assertEqual([a["style"] for a in spec["actions"]].count("primary"), 1)
+        for c in choices:
+            self.assertIn(c, spec["body"])
+        self.assertTrue(spec["body"].startswith("b"))
+
+    def test_more_than_six_quick_replies_are_listed(self):  # review 3
+        quick = [{"label": f"r{i}", "text": f"IN-1 r{i}"} for i in range(8)]
+        spec = card.item_card(_item(quick_replies=quick))
+        self.assertEqual(len(spec["actions"]), 6)
+        self.assertIn("IN-1 r7", spec["body"])
+        self.assertIn("IN-1 r6", spec["body"])
+        self.assertNotIn("IN-1 r0", spec["body"])  # shown as buttons
+        over = card.item_card(_item(quick_replies=[{"label": "x", "text": "y" * 1100}]))
+        self.assertNotIn("actions", over)
+        self.assertIn("y" * 50, over["body"])
+
+    def test_recommended_label_is_not_clamped_twice(self):  # review 4
+        spec = card.item_card(_item(choices=["rebase first", "x"], recommended="rebase first"))
+        label = spec["actions"][0]["label"]
+        self.assertEqual(len(label), 12)
+        self.assertTrue(label.endswith("（建议）"))
+        self.assertEqual(label, "rebase …（建议）")
+        short = card.item_card(_item(choices=["abc"], recommended="abc"))["actions"][0]["label"]
+        self.assertEqual(short, "abc（建议）")
+
+    def test_parse_card_action_event_and_context_precedence(self):  # review 5
+        good = {"hitl_id": "H-0a1b2c3d", "choice": "yes"}
+        with self.assertRaises(ValueError):
+            outlet.parse_card_action({"event": "reply", "context": good})
+        with self.assertRaises(ValueError):
+            outlet.parse_card_action({"event": "feedback", "hitl_id": "H-0a1b2c3d", "choice": "x"})
+        other = {"hitl_id": "H-ffffffff", "choice": "no"}
+        self.assertEqual(outlet.parse_card_action({"event": "hitl_answer", "value": other, "context": good}),
+                         ("H-0a1b2c3d", "yes"))
+        self.assertEqual(outlet.parse_card_action({"context": good, "value": other}), ("H-0a1b2c3d", "yes"))
+
+    def test_missing_delivered_is_degraded(self):  # nit
+        out = json.dumps({"ok": True, "data": {"success": True, "outTrackIds": ["x"]}})
+        rec = outlet.send(OutletCardTests.ITEM, CTX,
+                          run_cmd=lambda c, **k: SimpleNamespace(returncode=0, stdout=out, stderr=""))
+        self.assertEqual(rec["degraded"], "text")
+
+    def test_commas_in_target_are_refused(self):  # nit
+        with self.assertRaises(sender.HandoffError):
+            sender.send_card({"v": 1, "summary": "s"}, "u1,u2", "R", "A", dws_bin="dws",
+                             run_cmd=lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""))
+
+    def test_invalid_spec_falls_back_to_plain_text(self):  # review 2
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[1:4] == ["dev", "connect", "notify"]:
+                return SimpleNamespace(returncode=3, stdout="", stderr='{"error":{"category":"validation"}}')
+            return SimpleNamespace(returncode=0, stdout='{"success": true, "messageId": "m9"}', stderr="")
+        item = _item(title="Branch ready for IN-7", hitl_type="acceptance_release", body="b\n# h", choices=["accept", "rework"],
+                     deadline="2026-12-09 10:00")
+        rec = outlet.send(item, CTX, run_cmd=run)
+        self.assertEqual((rec["ok"], rec["degraded"], rec["delivered"], rec["external_ref"]), (True, "text", "text", "m9"))
+        self.assertEqual(len(calls), 2)
+        fb = calls[1]
+        self.assertEqual(fb[1:3], ["chat", "+messages-send"])
+        for flag in ("--as=bot", "--robot-code=ROBOT1", "--users=staff-1"):
+            self.assertIn(flag, fb)
+        text = next(p for p in fb if p.startswith("--text="))
+        for want in ("【待你验收】", "IN-7 的分支已就绪", "截止", "接受", "返工", "H-0a1b2c3d"):
+            self.assertIn(want, text)
+        # a failing fallback is a failed receipt, and other dws failures are not retried as text
+        calls.clear()
+        boom = lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr="net")  # noqa: E731
+        self.assertFalse(outlet.send(item, CTX, run_cmd=boom)["ok"])
+
+    def test_item_text_is_chinese_plain_text(self):  # review 2
+        t = card.item_text(_item(title="Branch ready for IN-7", hitl_type="acceptance_release", choices=["accept"],
+                                 recommended="accept", quick_replies=[]))
+        self.assertTrue(t.startswith("【待你验收】IN-7 的分支已就绪，待验收"))
+        self.assertIn("接受（建议）", t)
+        self.assertIn("H-0a1b2c3d", t)
+        q = card.item_text(_item(quick_replies=[{"label": "接受", "text": "IN-1 接受"}]))
+        self.assertIn("IN-1 接受", q)
+
+
+class AutopilotTranslationTests(unittest.TestCase):
+    """Fixed autopilot titles and bodies, produced by autopilot.py's own code paths, all translate."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        cls.ap = _load("core/delivery-workflow/autopilot.py", "ap_for_cards")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.sr = Path(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def items(self):
+        ap, opened = self.ap, []
+
+        class Items(ap._Items):
+            def open(self, **kw):
+                opened.append({"id": "H-0a1b2c3d", "urgency": "normal", "deadline": None, "recommended": None,
+                               "quick_replies": [], **kw})
+                return opened[-1]
+
+        its = Items(self.sr, {}, __import__("datetime").datetime(2026, 12, 8))
+        row = {"run_id": "r-1", "worktree": "/w", "branch": "feat/x"}
+        its.h6(row, "manual")
+        its.h4(row, "loome", "main")
+        its.gate(row, [{"tool": "Bash", "_class": "GATE", "source": "host", "command_prefix": "git push", "path_class": "outside"}], True)
+        its.gate(row, [{"tool": "Edit", "_class": "UNKNOWN", "source": "host"}], False)
+        c = SimpleNamespace(sr=self.sr, items=its)
+        for _ in range(ap.MAX_PREPARE_FAILURES):
+            ap._prepare_failed(c, row, "item-1", "worktree_failed")
+        for status, kw in (("stopped", {}),):
+            row2 = {"run_id": "r-2", "start_args": {"autopilot": {"repro": {"id": "i1", "alias": "BUG-4"}}}}
+            ap._repro_finished(self.sr, None, its, row2, status, None, {"warnings": [], "reproduced": []})
+        return opened
+
+    def test_every_fixed_title_and_body_translates(self):
+        opened = self.items()
+        self.assertGreaterEqual(len(opened), 6)
+        for it in opened:
+            spec = card.item_card(it)
+            for field in (spec["summary"], spec.get("body", "")):
+                self.assertNotRegex(field, r"[A-Za-z]{4,} [a-z]{3,} [a-z]{3,}", (it["title"], field))
+            self.assertRegex(spec["summary"], r"[\u4e00-\u9fff]", it["title"])
+            self.assertRegex(spec["body"], r"[\u4e00-\u9fff]", it["title"])
+            self.assertNotIn("denied", spec["body"] + spec["summary"])
+
+    def test_translated_values_are_kept(self):
+        spec = {it["title"] + it["body"]: card.item_card(it) for it in self.items()}
+        gate = next(s for t, s in spec.items() if "denied request" in t and "GATE" in s["body"])
+        self.assertIn("Bash", gate["body"])
+        self.assertIn("git push", gate["body"])
+        self.assertIn("GATE", gate["body"])
+        h6 = next(s for t, s in spec.items() if "needs a person" in t)
+        self.assertIn("manual", h6["body"])
+        self.assertIn("feat/x", h6["body"])
+
+
+@unittest.skipUnless(os.environ.get("DWS_BIN"), "DWS_BIN not set: the dws dry-run checks are skipped")
+class DwsRuleTests(unittest.TestCase):
+    def dry(self, spec):
+        return subprocess.run([os.environ["DWS_BIN"], "dev", "connect", "notify", "--robot-code=R", "--users=u1",
+                               "--spec=-", "--format=json", "--dry-run"],
+                              input=json.dumps(spec, ensure_ascii=False), capture_output=True, text=True, timeout=60)
+
+    def test_nasty_items_pass_dws_validation(self):
+        items = [_item(body=b) for b in NASTY_BODIES]
+        items += [_item(title="。", choices=["a\nb", " ", "c"], recommended="a\nb"),
+                  _item(choices=[f"opt{i}" for i in range(9)], recommended="opt8"),
+                  _item(quick_replies=[{"label": f"r{i}", "text": f"IN-1 r{i}"} for i in range(8)]),
+                  _item(choices=["rebase first"], recommended="rebase first")]
+        for it in items:
+            proc = self.dry(card.item_card(it))
+            self.assertEqual(proc.returncode, 0, (it, proc.stderr or proc.stdout))
+
+    def test_dws_rejects_what_the_python_rules_reject(self):
+        for bad in ({"v": 1, "summary": " "}, {"v": 1, "summary": "s", "body": "  # h"},
+                    {"v": 1, "summary": "s", "actions": [{"label": "l", "event": "x", "text": "a\nb", "context": {}}]}):
+            self.assertEqual(self.dry(bad).returncode, 3, bad)
+
+    def test_dws_golden_specs_validate(self):
+        golden = Path(os.environ["DWS_BIN"]).resolve().parent / "internal" / "helpers" / "testdata" / "ownercard"
+        specs = sorted(golden.glob("*.spec.json"))
+        if not specs:
+            self.skipTest(f"no dws golden specs under {golden}")
+        for path in specs:
+            proc = subprocess.run([os.environ["DWS_BIN"], "dev", "connect", "notify", "--robot-code=R",
+                                   "--users=u1", f"--spec=@{path}", "--format=json", "--dry-run"],
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, f"{path.name}: {proc.stderr or proc.stdout}")
 
 
 class LongQuickReplyTests(unittest.TestCase):
@@ -266,3 +499,7 @@ class LongQuickReplyTests(unittest.TestCase):
         actions = card.item_card(item)["actions"]
         self.assertEqual(actions[0]["context"], {"text": text})
         self.assertEqual(actions[0]["text"], text)
+
+
+if __name__ == "__main__":
+    unittest.main()

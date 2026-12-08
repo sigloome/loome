@@ -29,7 +29,8 @@ from adapters.dingtalk.handoff import card, sender  # noqa: E402
 
 ADAPTER = "dingtalk"
 _ID_RE = re.compile(r"^H-[A-Za-z0-9]{4,32}$")
-_NESTED_KEYS = ("value", "actionValue", "params", "cardPrivateData", "callbackData", "context")
+_NESTED_KEYS = ("context", "value", "actionValue", "params", "cardPrivateData", "callbackData")
+ANSWER_EVENT = "hitl_answer"
 
 
 def parse_card_action(payload: Any) -> tuple[str, str]:
@@ -45,6 +46,8 @@ def parse_card_action(payload: Any) -> tuple[str, str]:
     for _ in range(3):
         if not isinstance(payload, dict):
             break
+        if "event" in payload and payload["event"] != ANSWER_EVENT:
+            raise ValueError(f"card action event {payload['event']!r} is not {ANSWER_EVENT!r}")
         if "hitl_id" in payload:
             break
         inner = next((payload[k] for k in _NESTED_KEYS if k in payload), None)
@@ -94,23 +97,43 @@ def _bot_kwargs(ctx: dict[str, Any] | None) -> dict[str, Any]:
     return {"send_mode": "bot", "robot_code": code.strip()}
 
 
+def _send_text(item: dict[str, Any], owner: str, robot_code: str, run_cmd: Callable[..., Any] | None) -> dict[str, Any]:
+    """Plain-text form of the item through the handoff sender, for when dws rejects the card spec."""
+    draft = {"target_kind": "dm", "target": owner, "body": card.item_text(item),
+             "title": _one_line_title(item)}
+    return sender.send(draft, send_mode="bot", robot_code=robot_code, **({"run_cmd": run_cmd} if run_cmd else {}))
+
+
+def _one_line_title(item: dict[str, Any]) -> str:
+    return card.item_card(item)["summary"]
+
+
 def send(item: dict[str, Any], ctx: dict[str, Any], *, run_cmd: Callable[..., Any] | None = None) -> dict[str, Any]:
-    """Send the item to the owner as a card from the bot; returns a receipt and never raises."""
+    """Send the item to the owner as a card from the bot; returns a receipt and never raises.
+
+    When dws rejects the spec (exit 3) the owner still gets the item as plain text, so a spec problem
+    never loses a decision; the receipt then says `degraded: "text"`.
+    """
     owner = _owner_id(ctx)
     if not owner:
         return {"ok": False, "error": "no owner DM address for this adapter"}
     try:
-        kwargs = _bot_kwargs(ctx)
+        robot_code = _bot_kwargs(ctx)["robot_code"]
         app_id = ((ctx or {}).get("settings") or {}).get("unified_app_id")
-        res = sender.send_card(card.item_card(item), owner, kwargs["robot_code"],
-                               app_id.strip() if isinstance(app_id, str) and app_id.strip() else None,
-                               **({"run_cmd": run_cmd} if run_cmd else {}))
+        try:
+            res = sender.send_card(card.item_card(item), owner, robot_code,
+                                   app_id.strip() if isinstance(app_id, str) and app_id.strip() else None,
+                                   **({"run_cmd": run_cmd} if run_cmd else {}))
+        except sender.HandoffError as exc:
+            if getattr(exc, "code", None) != "spec_rejected":
+                raise
+            res = {**_send_text(item, owner, robot_code, run_cmd), "delivered": "text"}
     except Exception as exc:  # noqa: BLE001 - failures are receipts, not crashes
         return {"ok": False, "error": str(exc)}
     receipt = {"ok": True, "external_ref": res.get("external_ref"), "delivered": res.get("delivered")}
-    if res.get("delivered") == "text":
-        # TODO: a "degraded" receipt should not count as delivered for G4 once core can re-send it
-        # as a card; until then the text message dws sent is final.
+    if res.get("delivered") != "card":
+        # An unknown outcome counts as degraded too. TODO: a "degraded" receipt should not count as
+        # delivered for G4 once core can re-send it as a card; until then the text message is final.
         receipt["degraded"] = "text"
     return receipt
 

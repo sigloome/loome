@@ -182,6 +182,8 @@ def send_card(
     for what, val in (("target", target), ("robot_code", robot_code), ("unified app id", app_id)):
         if val is not None and (not str(val).strip() or str(val).startswith("-")):
             raise HandoffError(f"refusing empty or flag-like {what} {val!r}", "usage")
+    if "," in str(target):
+        raise HandoffError(f"a card goes to one user, not {target!r}", "usage")
     if not target or not robot_code:
         raise HandoffError("a card send needs a target and a robot code", "usage")
     bin_name = dws_bin or os.environ.get("DWS_BIN") or resolve_dws()
@@ -201,7 +203,7 @@ def send_card(
     if rc != 0:
         reason = "the card spec was rejected" if rc == DWS_VALIDATION_EXIT else "failed"
         raise HandoffError(f"DingTalk dws notify {reason} (exit {rc}): {stderr or stdout or 'no output'}",
-                           "send_failed")
+                           "spec_rejected" if rc == DWS_VALIDATION_EXIT else "send_failed")
     try:
         parsed = json.loads(stdout) if stdout else {}
     except ValueError:
