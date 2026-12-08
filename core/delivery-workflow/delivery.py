@@ -48,7 +48,7 @@ import testing  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import hitl as hitl_items  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
-from core.workflow import wake as wake_files  # noqa: E402
+from core.workflow import autopilot_config, wake as wake_files  # noqa: E402
 from model import PROMOTED_INTAKE_STATES, lead  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
@@ -335,9 +335,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--priority", choices=intake.PRIORITIES)
     s.add_argument("--interactive", action="store_true", help="whether an interactive session is active")
 
-    s = hitlsub.add_parser("list", help="send queued HITL items to the configured outlets, then list the open ones")
+    s = hitlsub.add_parser("list", help="list the open HITL items; read-only (use `hitl flush` to send queued ones)")
     s.add_argument("--all", action="store_true", help="include closed items")
     s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
+    hitlsub.add_parser("flush", help="send queued HITL items to the configured outlets")
     s = hitlsub.add_parser("show", help="show one HITL item")
     s.add_argument("item_id")
     s = hitlsub.add_parser("answer", help="answer a HITL item by id; dispatches to its origin")
@@ -468,13 +469,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--prompt-file", required=True, help="file holding the resume prompt")
     s = rsub.add_parser("resume-due", help="resume one due quota-waiting run in its pinned pool and session")
     s.add_argument("--dry-run", action="store_true", help="list what is due; resume nothing")
+    s = rsub.add_parser("send", help="queue a message for a run; the tick resumes it with the text once it has stopped")
+    s.add_argument("run_id")
+    s.add_argument("--text", required=True, help="the message (the same text sent twice before delivery is queued once)")
+    s = rsub.add_parser("stop", help="stop a running run (verified pid and start time) and mark it manual; no-op otherwise")
+    s.add_argument("run_id")
+    s = rsub.add_parser("retry", help="re-queue a failed, manual or interrupted run for the tick to resume")
+    s.add_argument("run_id")
     s = rsub.add_parser("list", help="list runs")
     s.add_argument("--status", help="only runs in this status")
     s.add_argument("--limit", type=int, default=50)
 
     app = sub.add_parser("autopilot", help="unattended start, resume and status (docs/design/autopilot-and-hitl-loop.md)")
     apsub = app.add_subparsers(dest="apcmd", required=True)
-    apsub.add_parser("tick", help="one tick: wake files, liveness, HITL defaults, resumes, new work (exit 0 when busy)")
+    s = apsub.add_parser("tick", help="one tick: wake files, liveness, HITL defaults, resumes, new work (exit 0 when busy)")
+    s.add_argument("--intake", dest="intake_ref", help="start new work for this intake item (id or alias) only")
     s = apsub.add_parser("status", help="admission, slots, runs by status, open HITL items; writes nothing")
     s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
     s = apsub.add_parser("trigger", help="print the platform job that runs the tick (never installs it)")
@@ -1168,11 +1177,13 @@ def run(a):
         )
     if a.cmd == "autopilot":
         return run_autopilot(a)
+    if a.cmd == "run" and a.rcmd in ("send", "stop", "retry"):
+        return run_control(a)
     if a.cmd in ("quota", "run"):
         return quota_runs.dispatch(a, cfg.state_root())
     if a.cmd == "lease":
         return leases.run(lease_dir(a), a.lcmd, a), warnings
-    if a.cmd == "hitl" and a.hitlcmd in ("list", "show", "answer"):
+    if a.cmd == "hitl" and a.hitlcmd in ("list", "flush", "show", "answer"):
         return run_hitl(a), warnings
     if a.cmd == "observe":
         sr = cfg.state_root()
@@ -1803,7 +1814,7 @@ def _hitl_ctx(a) -> dict:
 
 
 def run_hitl(a):
-    """`hitl list|show|answer`: the private HITL item store (core/handoff/hitl.py)."""
+    """`hitl list|flush|show|answer`: the private HITL item store (core/handoff/hitl.py)."""
     sr = cfg.state_root()
     if sr is None:
         raise hitl_items.HitlError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
@@ -1816,10 +1827,10 @@ def run_hitl(a):
             return hitl_answer_intake(a, cfg.load(a.config), data_mod.Data(a.db), sr, ctx)
         return hitl_items.answer(
             sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, **ctx)
-    flushed = hitl_items.flush(sr, **ctx)
+    if a.hitlcmd == "flush":
+        return {"flushed": hitl_items.flush(sr, **ctx)}
     items = hitl_items.list_items(sr, status=None if a.all else "open")
     return {
-        "flushed": flushed,
         "items": [
             {"id": i["id"], "status": i["status"], "hitl_type": i["hitl_type"], "title": i["title"],
              "choices": i["choices"], "recommended": i["recommended"], "deadline": i["deadline"],
@@ -1918,6 +1929,27 @@ def autopilot_hooks(a) -> dict:
             "intake_repro_pending": repro_pending, "intake_repro": record_repro}
 
 
+def run_control(a):
+    """`run send|stop|retry`: thin writers; the autopilot tick does the resuming (autopilot.py)."""
+    sr = cfg.state_root()
+    if sr is None:
+        raise autopilot_mod.AutopilotError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    if a.rcmd == "send":
+        out = autopilot_mod.send(sr, a.run_id, a.text)
+    elif a.rcmd == "retry":
+        out = autopilot_mod.retry(sr, a.run_id)
+    else:
+        out = autopilot_mod.stop(sr, a.run_id)
+    warnings = []
+    try:
+        enabled = bool(autopilot_config.load(sr).get("enabled"))
+    except autopilot_config.AutopilotConfigError:
+        enabled = False
+    if a.rcmd != "stop" and not enabled:
+        warnings.append("autopilot is disabled: nothing resumes the run until it is enabled")
+    return out, warnings
+
+
 def run_autopilot(a):
     """`autopilot tick|status|trigger`: the tick wires intake, repositories and the launcher in here."""
     sr = cfg.state_root()
@@ -1935,7 +1967,7 @@ def run_autopilot(a):
             workdir = None
         return {"job": autopilot_mod.render_trigger(sr, workdir=workdir),
                 "note": "printed only; install it yourself (launchctl bootstrap)"}, warnings
-    out = autopilot_mod.tick(sr, hitl_ctx=_hitl_ctx(a), **autopilot_hooks(a))
+    out = autopilot_mod.tick(sr, hitl_ctx=_hitl_ctx(a), intake_only=a.intake_ref, **autopilot_hooks(a))
     return out, warnings
 
 

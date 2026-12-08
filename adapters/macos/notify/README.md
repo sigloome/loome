@@ -9,4 +9,4 @@ A failure (no `osascript`, non-zero exit, timeout) returns a receipt with `ok: f
 
 Notifications cannot be sent from inside an agent sandbox or from some launchd contexts
 (design section 11, unverified); the receipt then reports the failure and the item stays
-visible through `hitl list`.
+visible through `hitl list` (read-only; `hitl flush` sends queued items).

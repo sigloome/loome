@@ -16,7 +16,7 @@ fields an outlet needs and a small context `{"owner_dm": {...} | None}`):
 - `target(item, ctx) -> {"adapter", "target_kind", "target"}` (required, fail closed), or
   `{"owner_device": True}` for a notice that only ever reaches the owner's own machine;
 - optional `reply(origin, text, ctx)` with `reply_target(origin, ctx)` (same shape, required for reply).
-`local` is built in: it only marks an item as visible in `hitl list`.
+`local` is built in: it only marks an item as sent to the local outlet; `hitl list` shows every open item, queued or not.
 
 Handoff invariants on every outlet send: G1 (redaction, plus a scan before send),
 G2 (allowlist check of the declared target), G3 (skipped only when the declared target

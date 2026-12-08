@@ -39,7 +39,7 @@ handoff drafts for loome.
     calls the origin outlet's `reply`; `record` (origin `{"kind":"record","record_kind","ref","basis"}`)
     only closes the item and returns `dispatch` `{kind, record_kind, ref, basis, answer, text, meta}`
     for the record's owning CLI to apply (`answer` takes optional `meta`, stored as `answer_meta`).
-  - CLI: `delivery.py hitl list [--all]`, `hitl show <id>`, `hitl answer <id> <choice> [--text ..] --by <who>`.
+  - CLI: `delivery.py hitl list [--all]` (read-only), `hitl flush` (send the queued items; the tick also does this at its end), `hitl show <id>`, `hitl answer <id> <choice> [--text ..] --by <who>`.
 
 ## Boundary
 

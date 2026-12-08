@@ -750,7 +750,11 @@ class CliTests(Base):
         hitl.notify(self.sr, it, **self.ctx())  # queued (default outlet is local)
         code, out = self.run_cli("hitl", "list", "--json")
         self.assertEqual(code, 0)
+        self.assertNotIn("flushed", out["data"])  # list is read-only; `hitl flush` sends
+        self.assertTrue(hitl.get(self.sr, it["id"])["queued"])
+        code, out = self.run_cli("hitl", "flush")
         self.assertEqual([r["id"] for r in out["data"]["flushed"]], [it["id"]])
+        code, out = self.run_cli("hitl", "list")
         row = out["data"]["items"][0]
         self.assertEqual((row["id"], row["choices"], row["recommended"]), (it["id"], ["yes", "no"], "no"))
         self.assertEqual(row["origin"]["run_id"], "r1")

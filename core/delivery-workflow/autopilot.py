@@ -18,6 +18,11 @@ intake item a queued row will start), `base` (the commit the run branched from),
 status whose HITL items were already opened), `items` (their ids) and `answered` (answer items
 already consumed).
 
+Run control (`run send|stop|retry`, thin writers; the tick does the resuming): `send` drops a
+message file under `autopilot/inbox/<run_id>/` plus a wake file, and the `messages` phase turns the
+queued messages of a stopped row into a resume prompt; `retry` re-queues a failed, manual or
+interrupted row; `stop` marks a running row `manual` (code `stopped`) before it signals the process.
+
 Only background rows are the tick's. Bot-queued chat runs are left alone for now: starting or
 resuming one needs a later step that delivers the final reply (the run table keeps no result
 text yet), so the tick never starts them (known gap, design section 9).
@@ -27,6 +32,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -429,6 +435,55 @@ def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict)
             out["requeued"].append({"run_id": row["run_id"], "attempt": n + 1})
 
 
+def _inbox(sr: Path, run_id: str) -> Path:
+    return ap_dir(sr) / "inbox" / wake._SAFE.sub("_", run_id)
+
+
+def _queued_messages(sr: Path, run_id: str) -> list[tuple[Path, str]]:
+    """The message files waiting for `run_id`, oldest first (unreadable ones are skipped)."""
+    d = _inbox(sr, run_id)
+    out = []
+    try:
+        names = sorted(d.glob("*.msg"), key=lambda p: (p.stat().st_mtime, p.name))
+    except OSError:
+        return []
+    for p in names:
+        try:
+            if p.is_file() and not p.is_symlink():
+                out.append((p, p.read_text(encoding="utf-8")))
+        except (OSError, UnicodeDecodeError):
+            continue
+    return out
+
+
+def _messages(sr: Path, store: RunStore, out: dict) -> None:
+    """Queued `run send` messages -> `queued` with them as the resume prompt (launched after admission).
+
+    Only a row that has stopped takes them (never a running one: one writer per session). Quota
+    waits are `quota_runs`' and keep their messages until the run has resumed and stopped again.
+    """
+    for status in ("waiting", "interrupted", "ready", "manual"):
+        for row in _rows(store, status):
+            if status == "waiting" and row.get("wait_reason") == "quota":
+                continue
+            msgs = _queued_messages(sr, row["run_id"])
+            if not msgs:
+                continue
+            sa = _sa(row)
+            ap = _ap(sa)
+            ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-message",
+                                                        "\n\n".join(t for _p, t in msgs)),
+                            "reason": "message"}
+            ap.pop("processed", None)
+            if store.transition(row["run_id"], [status], "queued", wait_reason=None, start_args=sa):
+                for path, _t in msgs:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                out["messages"].append({"run_id": row["run_id"], "count": len(msgs)})
+
+
 # -- launching -------------------------------------------------------------------------------
 
 
@@ -508,11 +563,12 @@ class _Ctx:
     """Everything the launch phase shares."""
 
     def __init__(self, sr, store, cfg, items, ctx, launcher, intake_start, resolve_repo, intake_ready,
-                 sched_cfg, now, out, intake_repro_pending=None):
+                 sched_cfg, now, out, intake_repro_pending=None, intake_only=None):
         self.sr, self.store, self.cfg, self.items, self.hitl_ctx = sr, store, cfg, items, ctx
         self.launcher, self.intake_start, self.resolve_repo = launcher, intake_start, resolve_repo
         self.intake_ready, self.sched_cfg, self.now, self.out = intake_ready, sched_cfg, now, out
         self.intake_repro_pending = intake_repro_pending
+        self.intake_only = intake_only
         self.reserved = {"background": 0, "chat": 0}
 
     def limit(self, kind: str) -> int:
@@ -804,8 +860,18 @@ def _new_background(c: _Ctx) -> None:
         except Exception as exc:  # noqa: BLE001
             c.out["warnings"].append(f"intake not readable: {type(exc).__name__}: {exc}")
             return
+        if c.intake_only:
+            candidates = [i for i in candidates if c.intake_only in (i["id"], i.get("alias"))]
+            if not candidates:
+                c.out["skipped"].append({"item": c.intake_only, "reason": "item_not_ready"})
+                return
+            if candidates[0]["id"] in tried:
+                c.out["skipped"].append({"item": c.intake_only, "reason": "blocked"})
+                return
         picked = _pick(c, candidates, busy, tried)
         if picked is None:
+            if c.intake_only and not any(s.get("item") == candidates[0]["id"] for s in c.out["skipped"]):
+                c.out["skipped"].append({"item": candidates[0]["id"], "reason": "already_running"})
             return
         tried.add(picked["id"])
         run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
@@ -815,6 +881,8 @@ def _new_background(c: _Ctx) -> None:
         result = _launch_row(c, c.store.get_run(run_id))
         if result == "no_slot":  # nothing happened yet: the row is not worth keeping
             c.store.delete_run(run_id)
+            return
+        if c.intake_only:  # one explicitly named item: exactly one attempt
             return
 
 
@@ -1036,8 +1104,12 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          resolve_repo: Callable[[str], Path | None] | None = None,
          sched_cfg: dict | None = None,
          intake_repro_pending: Callable[[], list[dict]] | None = None,
-         intake_repro: Callable[[str, str], Any] | None = None) -> dict:
-    """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0)."""
+         intake_repro: Callable[[str, str], Any] | None = None,
+         intake_only: str | None = None) -> dict:
+    """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
+
+    `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
+    next ready one; it still goes through admission, slots and the usual item checks."""
     sr = Path(state_root)
     _private_dir(ap_dir(sr))
     fd = os.open(str(ap_dir(sr) / "tick.lock"), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -1047,7 +1119,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
         except BlockingIOError:
             return {"busy": True, "message": "another tick running"}
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
-                     resolve_repo, sched_cfg, intake_repro_pending, intake_repro)
+                     resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -1063,10 +1135,10 @@ def _phase(out: dict, sr: Path, name: str, fn: Callable[..., Any], *args: Any) -
 
 
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
-          intake_repro_pending=None, intake_repro=None) -> dict:
+          intake_repro_pending=None, intake_repro=None, intake_only=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
-        "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "defaults_applied": [],
+        "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [],
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
@@ -1091,6 +1163,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
     _phase(out, sr, "defaults", _apply_defaults, sr, ctx, now, out)
     if out["enabled"]:
         _phase(out, sr, "answers", _answered_waits, sr, store, out)
+        _phase(out, sr, "messages", _messages, sr, store, out)
         _phase(out, sr, "interrupted", _interrupted, sr, store, items, cfg, out)
         decision = _phase(out, sr, "admission", lambda: admission.check(
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
@@ -1104,11 +1177,14 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                 except Exception as exc:  # noqa: BLE001 - quota resumes are skipped, the rest goes on
                     out["warnings"].append(f"scheduling config unusable: {exc}")
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
-                     intake_ready, sched_cfg, now, out, intake_repro_pending)
+                     intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only)
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
             _phase(out, sr, "new_work", _new_background, c)
-            _phase(out, sr, "repro", _new_repro, c)
+            if not intake_only:
+                _phase(out, sr, "repro", _new_repro, c)
+        elif intake_only:
+            out["warnings"].append(f"{intake_only} not started: admission is closed")
         _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "prune", _prune, sr, store, now)
@@ -1122,6 +1198,128 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
          "started": len(out["started"]), "interrupted": len(out["interrupted"]),
          "warnings": out["warnings"], "errors": out["errors"]})))
     return out
+
+
+# -- run control (`run send|stop|retry`) ----------------------------------------------------------
+
+RETRY_FROM = ("failed", "manual", "interrupted")
+
+
+def _control_row(sr: Path, run_id: str) -> tuple[RunStore, dict]:
+    db = default_db_path(sr)
+    row = RunStore(db, read_only=True).get_run(run_id) if db.is_file() else None
+    if row is None:
+        raise AutopilotError(f"no run {run_id}", "usage")
+    if row.get("kind") != "background":
+        raise AutopilotError(f"{run_id} is a {row.get('kind')} run; only background runs are controlled here",
+                             "usage")
+    return RunStore(db), row
+
+
+def send(state_root: Path | str, run_id: str, text: str) -> dict:
+    """Queue a free-text message for a run; the tick delivers it by resume once the run has stopped.
+
+    Never touches a live process. Accepted while the run is queued, running, waiting, interrupted,
+    ready or manual; a `done` or `failed` run is over and refuses it. The message file is named by
+    the hash of the text, so the same text sent again before delivery is queued once.
+    """
+    sr = Path(state_root)
+    if not text.strip():
+        raise AutopilotError("--text is empty", "usage")
+    _store, row = _control_row(sr, run_id)
+    if row["status"] in ("done", "failed"):
+        raise AutopilotError(f"{run_id} is {row['status']}; a finished run takes no message", "invalid")
+    key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    path = _inbox(sr, run_id) / f"{key}.msg"
+    duplicate = path.exists()
+    if not duplicate:
+        _write_private(path, text)
+    wake.drop(sr, f"send-{run_id}")
+    note = ("queued; delivered by the tick after the run stops" if row["status"] in ("queued", "running")
+            else "queued; delivered by the next tick")
+    return {"run_id": run_id, "status": row["status"], "queued": True, "duplicate": duplicate, "key": key,
+            "note": note}
+
+
+def retry(state_root: Path | str, run_id: str) -> dict:
+    """Re-queue a failed, manual or interrupted run; the tick resumes it (admission and slots apply).
+
+    A run that never started its session is started again. Quota `attempts` are untouched; a run the
+    crash-resume cap sent to manual (`resume_attempts`) gets that crash budget back, since a person
+    asked for another go.
+    """
+    sr = Path(state_root)
+    store, row = _control_row(sr, run_id)
+    if row["status"] not in RETRY_FROM:
+        raise AutopilotError(f"{run_id} is {row['status']}; retry takes a run that is "
+                             f"{', '.join(RETRY_FROM)}", "invalid")
+    sa = _sa(row)
+    ap = _ap(sa)
+    if row.get("host") or row.get("session_id"):
+        ap["resume"] = {"prompt_file": _prompt_file(sr, f"{run_id}-retry", RESUME_PREAMBLE), "reason": "retry"}
+    if row.get("error_code") == "resume_attempts":
+        ap["crash_attempts"] = 0
+    ap.pop("processed", None)
+    if not store.transition(run_id, [row["status"]], "queued", wait_reason=None, resume_after=None,
+                            error_code=None, error_detail=None, retryable=False, start_args=sa):
+        raise AutopilotError(f"{run_id} changed while retrying; look again", "invalid")
+    wake.drop(sr, f"retry-{run_id}")
+    return {"run_id": run_id, "from": row["status"], "status": "queued", "resume": "resume" in ap}
+
+
+def _verified(pid: Any, started_at: Any) -> bool:
+    """`pid` is still the process recorded: same pid and the same recorded start time (a missing
+    start time never verifies, so a reused pid is not signalled)."""
+    return bool(pid and started_at) and liveness.process_started_at(int(pid)) == started_at
+
+
+def stop(state_root: Path | str, run_id: str, *, grace: float = 5.0) -> dict:
+    """Stop a running run: mark it `manual` (code `stopped`), then SIGTERM its verified processes.
+
+    The row changes first, so the launcher's own end-state write finds it no longer `running` and
+    leaves it. The agent process and the launcher are signalled only while their pid and recorded
+    start time still match; SIGKILL follows after `grace` seconds for any that is still alive.
+    A run that is not running is a no-op.
+    """
+    import signal
+    import time
+    sr = Path(state_root)
+    store, row = _control_row(sr, run_id)
+    if row["status"] != "running":
+        return {"run_id": run_id, "stopped": False, "status": row["status"],
+                "message": f"{run_id} is {row['status']}, not running; nothing to stop"}
+    sa = _sa(row)
+    launcher = _ap(sa).get("launcher") or {}
+    targets = [(row.get("pid"), row.get("pid_started_at")), (launcher.get("pid"), launcher.get("started_at"))]
+    live = [(p, t) for p, t in targets if _verified(p, t)]
+    nonce = _ap(sa).get("nonce")
+    if nonce:  # the tick must not open a manual-run item for a stop the owner asked for
+        store.merge_autopilot(run_id, nonce, processed="manual")
+    if not store.transition(run_id, ["running"], "manual", error_code="stopped", error_detail="stopped by run stop",
+                            wait_reason=None, resume_after=None):
+        return {"run_id": run_id, "stopped": False, "status": (store.get_run(run_id) or {}).get("status"),
+                "message": f"{run_id} changed state while stopping; look again"}
+    signalled = []
+    for pid, _t in live:
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+            signalled.append(int(pid))
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and any(_verified(p, t) for p, t in live):
+        time.sleep(0.1)
+    killed = []
+    for pid, started in live:
+        if _verified(pid, started):
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+                killed.append(int(pid))
+            except OSError:
+                pass
+    return {"run_id": run_id, "stopped": True, "status": "manual", "error_code": "stopped",
+            "signalled": signalled, "killed": killed,
+            "unverified": [int(p) for p, _t in targets if p and (p, _t) not in live]}
 
 
 # -- status (read-only) ---------------------------------------------------------------------------
