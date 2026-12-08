@@ -257,9 +257,13 @@ class PointerAndHookTests(AntigravityTestCase):
         self.assertFalse((self.home / ".gemini").exists())
         # Optional agents_md block at user scope goes to ~/.gemini/AGENTS.md.
         self.ok(self.install_user())
-        self.assertFalse((self.home / ".gemini/AGENTS.md").exists())
+        self.assertIn("<!-- loome -->", (self.home / ".gemini/AGENTS.md").read_text())
         cfg = self.root / "config/loome.json"
         data = json.loads(cfg.read_text())
+        data["agents_md"] = False
+        cfg.write_text(json.dumps(data) + "\n")
+        self.ok(self.install_user())
+        self.assertFalse((self.home / ".gemini/AGENTS.md").exists())
         data["agents_md"] = True
         cfg.write_text(json.dumps(data) + "\n")
         self.ok(self.install_user())

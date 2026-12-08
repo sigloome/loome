@@ -19,8 +19,9 @@ target or marker:
                   under "mcpServers"), recognised the same way
   managed-file    a whole file whose first line is the loome header
   agents-md       the `<!-- loome -->` ... `<!-- /loome -->` block in a rules
-                  file (AGENTS.md and the like); written only when the
-                  install's config/loome.json sets "agents_md": true
+                  file (AGENTS.md and the like); written unless the install's
+                  config/loome.json sets "agents_md": false (the template of a
+                  new install sets true)
 
 Some declarations expand into those records instead of naming one directly:
 
@@ -108,7 +109,8 @@ BLOCK_END = "<!-- /loome -->"
 BLOCK_RE = re.compile(r"^<!-- loome -->\r?\n.*?^<!-- /loome -->(?:\r?\n|\Z)", re.M | re.S)
 MARKER_RE = re.compile(r"^<!-- /?loome -->", re.M)
 BLOCK_TEXT = ("This environment uses loome. Before starting a task, read `{router}` and follow "
-              "it: it holds the always-on rules and says which skill to use for what.")
+              "it: it holds the always-on rules and says which skill to use for what (to read or control "
+              "flows with the CLI, use the `controlling-flows` skill).")
 ROUTER = "{loome}/core/router.md"
 
 
@@ -1042,10 +1044,15 @@ def _managed_content(spec: dict, scope: Scope) -> str:
 
 
 def agents_md_enabled(scope: Scope) -> bool:
-    """Whether the install's config asks for the AGENTS.md block (off by default)."""
+    """Whether the install's config asks for the AGENTS.md block.
+
+    No config file yet means a first install, which gets the template's value
+    (on) in the same run; an existing file without the key stays off, so no
+    installed config changes meaning.
+    """
     path = scope.root / CONFIG_FILE
     if not path.is_file():
-        return False
+        return True
     try:
         cfg = json.loads(path.read_text(encoding="utf-8"))
     except (ValueError, OSError) as exc:

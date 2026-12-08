@@ -1,8 +1,8 @@
 # agents-md
 
-The optional block loome writes into a rules file that hosts read at session start (`AGENTS.md` and the like), so agents find loome's router. Decided 2026-11-27 (`docs/decisions.md`): off by default; only a short when-to-use line plus a link to the router; markers `<!-- loome -->` … `<!-- /loome -->`; stateless and idempotent; the repo's own content is never touched.
+The optional block loome writes into a rules file that hosts read at session start (`AGENTS.md` and the like), so agents find loome's router. Decided 2026-11-27 (`docs/decisions.md`): on in the config template of a new install (owner decision D-9daa0243, 2026-12-08; existing configs are not changed); only a short when-to-use line plus a link to the router; markers `<!-- loome -->` … `<!-- /loome -->`; stateless and idempotent; the repo's own content is never touched.
 
-Turn it on in the install's `config/loome.json`:
+New installs get `"agents_md": true` from the template. To turn it on or off in an existing install, set it in the install's `config/loome.json`:
 
 ```json
 {"schema": 1, "state_root": null, "agents_md": true}
@@ -14,7 +14,7 @@ The block (`{router}` is `.loome/core/router.md` for a repo install, `~/.loome/c
 
 ```markdown
 <!-- loome -->
-This environment uses loome. Before starting a task, read `{router}` and follow it: it holds the always-on rules and says which skill to use for what.
+This environment uses loome. Before starting a task, read `{router}` and follow it: it holds the always-on rules and says which skill to use for what (to read or control flows with the CLI, use the `controlling-flows` skill).
 <!-- /loome -->
 ```
 

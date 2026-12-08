@@ -1,0 +1,50 @@
+---
+name: controlling-flows
+description: Use when an agent needs to read or control loome flows with the CLI - get an overview or status of intake, iterations, runs, HITL questions, leases and quota; list, show or answer HITL questions; send a message to, stop or retry a run; start work on an intake item; accept or send back a ready branch; or find the workbench view ("看一下现在的流程", "有哪些 run 在跑", "回答这个 HITL", "停掉这个 run", "给这条 intake 开工", "验收这个分支", "what is running", "show the flow status", "answer the pending question"). Not for recording or triaging requests (use triaging-intake) or for running the development phases (use following-development-process).
+metadata:
+  loome-kind: loome
+---
+
+# Controlling flows
+
+loome is the core of the flow; the CLI plus this skill let any agent host (Claude Code, Codex, agy, agents inside other tools) read and control flows. The workbench is only a read-only view of the same data and controls nothing.
+
+`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. Every command below is `python3 -B <loome>/core/delivery-workflow/delivery.py <args>`, run as one plain command with that full prefix (no `cd`, shell variables, loops, pipes or redirects). Output is a JSON envelope `{"ok","data","schema","warnings"}`; `--json` is accepted for symmetry. Run `<command> --help` for exact flags. The table omits the `python3 -B <loome>/core/delivery-workflow/delivery.py` prefix.
+
+## Commands
+
+Read commands are safe to run any time. Write commands change shared state.
+
+| Goal | Command | Writes |
+| --- | --- | --- |
+| Whole picture (intake, iterations, runs, HITL, leases, quota, admission) | `status` | no |
+| Admission, slots, runs by status, open HITL | `autopilot status` | no |
+| Intake queue / one item / next ready auto-start item | `intake list [--view ready\|decide\|triage] [--status …] [--no-sync]`, `intake show <ref>`, `intake next` | no (cross-machine sync is skipped with `--no-sync`) |
+| Iterations, tasks, decisions | `data q --kind iteration\|task\|decision --brief [--text … --linked <iteration> --limit N]`, `data get <ref> …`, `tasks <iteration>` | no |
+| Runs | `run list [--status … --limit N]` | no |
+| HITL questions (open, or `--all`) / one item | `hitl list [--all]`, `hitl show <H-id>` | no |
+| Leases / quota | `lease status [resource]`, `quota status` | no |
+| Workbench view | `workbench render` (writes the page and prints where; open it in a browser) | yes (the page only) |
+| Answer a HITL question | `hitl answer <H-id> <choice> --by <who> [--text …]` | yes |
+| Send queued HITL items to their exits | `hitl flush` | yes |
+| Message a run | `run send <run_id> --text <text>` | yes |
+| Stop / retry a run | `run stop <run_id>`, `run retry <run_id>` | yes |
+| Start work on an intake item | `intake start <ref> --by <who> (--key <id> \| --iteration <ref>)` (creates or links the iteration); to start its agent run now: `autopilot tick --intake <ref>` | yes |
+| Accept or send back a ready branch | `hitl list`, then `hitl answer <H-id> accept\|rework --by <who> [--text <why>]` on the item titled "Branch ready for <ref>" | yes |
+
+## Rubric
+
+When: `R` reading, `W` writing or controlling, `A` always.
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| CF-1 | Every flow read and write goes through `delivery.py` commands as in the table; no store file, run row, lease file or HITL item is edited by hand, and no state is inferred from the workbench page. | A | Must-fix |
+| CF-2 | Reading starts at `status` (or `autopilot status` when `status` is unavailable), then narrows with the specific list or show command; `--no-sync` is added to `intake` reads when only a quick look is needed. | R | Suggestion |
+| CF-3 | Records are named by `number` (`IN-…`, `D-…`, `H-…`, run id) in reports, and by `alias` only when there is no number. | A | Must-fix |
+| CF-4 | Before a write command, the target is re-read (`run list`, `hitl show`, `intake show`) and the write is made only if the current state still matches what the action assumes. | W | Must-fix |
+| CF-5 | A HITL question is answered only with one of its own choices (or free text when it has none), with `--by` naming the real answerer; an agent answers for the owner only when the owner's words in this session decide it, and otherwise surfaces the question with a recommendation (hard HITL gates in `router.md`). | W | Must-fix |
+| CF-6 | `accept` on a ready branch is made only on the owner's decision; it does not merge or push by itself, so merging still follows the normal merge gate. `rework` carries `--text` saying what to change. | W | Must-fix |
+| CF-7 | `run stop`, `run retry` and `run send` name one run id read from `run list` in this session; stop is used only when the owner asked or the run is clearly stuck, and a run in `manual` status is not retried without first reading why. | W | Must-fix |
+| CF-8 | Starting work on an intake item first passes the intake rules (`triaging-intake` IN-8 to IN-10: accepted, bug has a reproduction, no open trigger or unresolved `depends_on`); the iteration is created or linked with `intake start`, and the agent run is started with `autopilot tick --intake <ref>`, not by hand-assembled `run start` calls. | W | Must-fix |
+| CF-9 | `hitl flush` and `autopilot tick` run only when the owner asked or the project's automation does so; they send items outward and start work, so they are not used to "refresh" a view. | W | Must-fix |
+| CF-10 | The report after a write names the command run, the record it touched and the resulting state (read back), not just that it ran. | W | Suggestion |

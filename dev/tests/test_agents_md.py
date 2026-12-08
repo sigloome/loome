@@ -1,4 +1,4 @@
-"""The optional AGENTS.md block: off by default, stateless, idempotent.
+"""The AGENTS.md block: on in a new install's config, switchable off, stateless, idempotent.
 
 Every test runs the real command line against a fake HOME and throwaway git
 repositories (see test_install.LoomeTestCase).
@@ -15,28 +15,50 @@ from test_install import LoomeTestCase
 
 REPO_BLOCK = ("<!-- loome -->\nThis environment uses loome. Before starting a task, read "
               "`.loome/core/router.md` and follow it: it holds the always-on rules and says "
-              "which skill to use for what.\n<!-- /loome -->\n")
+              "which skill to use for what (to read or control flows with the CLI, use the "
+              "`controlling-flows` skill).\n<!-- /loome -->\n")
 USER_BLOCK = REPO_BLOCK.replace("`.loome/core/router.md`", "`~/.loome/core/router.md`")
 
 
 class AgentsMdTests(LoomeTestCase):
+    def start_off(self, install):
+        """A first install (block on from the template), then switched off and reinstalled."""
+        self.ok(install())
+        root = (self.repo / ".loome") if install == self.install_repo else (self.home / ".loome")
+        self.enable(root, on=False)
+        self.ok(install())
+
     def enable(self, root: Path, on=True):
         cfg = root / "config/loome.json"
         data = json.loads(cfg.read_text())
         data["agents_md"] = on
         cfg.write_text(json.dumps(data) + "\n")
 
-    def test_off_by_default(self):
+    def test_on_in_the_template_and_written_by_a_fresh_install(self):
+        template = json.loads((Path(__file__).resolve().parents[2] / "install/templates/config/loome.json").read_text())
+        self.assertIs(template["agents_md"], True)
         (self.repo / "AGENTS.md").write_text("# Rules\n")
         self.ok(self.install_repo())
+        self.assertEqual((self.repo / "AGENTS.md").read_text(), "# Rules\n\n" + REPO_BLOCK)
+        self.assertIn("controlling-flows", REPO_BLOCK)
         self.ok(self.install_user())
+        self.assertEqual((self.home / ".claude/CLAUDE.md").read_text(), USER_BLOCK)
+        self.assertEqual((self.home / ".codex/AGENTS.md").read_text(), USER_BLOCK)
+
+    def test_existing_config_is_not_flipped(self):
+        (self.repo / "AGENTS.md").write_text("# Rules\n")
+        self.ok(self.install_repo())
+        self.enable(self.repo / ".loome", on=False)
+        self.ok(self.install_repo())
         self.assertEqual((self.repo / "AGENTS.md").read_text(), "# Rules\n")
-        self.assertFalse((self.home / ".claude/CLAUDE.md").exists())
+        self.ok(self.install_user())
+        self.enable(self.home / ".loome", on=False)
+        self.ok(self.install_user())
         self.assertFalse((self.home / ".codex/AGENTS.md").exists())
 
     def test_repo_block_added_kept_and_removed(self):
         (self.repo / "AGENTS.md").write_text("# Rules\n\nKeep me.\n")
-        self.ok(self.install_repo())
+        self.start_off(self.install_repo)
         self.enable(self.repo / ".loome")
         r = self.ok(self.install_repo())
         self.assertIn("AGENTS.md: <!-- loome --> block", r.stdout)
@@ -118,8 +140,8 @@ class AgentsMdTests(LoomeTestCase):
 
     def test_symlinked_agents_md_blocks(self):
         (self.repo / "RULES.md").write_text("# Rules\n")
+        self.start_off(self.install_repo)
         os.symlink("RULES.md", self.repo / "AGENTS.md")
-        self.ok(self.install_repo())
         self.enable(self.repo / ".loome")
         r = self.install_repo()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -127,8 +149,8 @@ class AgentsMdTests(LoomeTestCase):
         self.assertEqual((self.repo / "RULES.md").read_text(), "# Rules\n")
 
     def test_unmatched_marker_blocks(self):
+        self.start_off(self.install_repo)
         (self.repo / "AGENTS.md").write_text("# Rules\n<!-- loome -->\nhalf\n")
-        self.ok(self.install_repo())
         self.enable(self.repo / ".loome")
         r = self.install_repo()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -200,7 +222,7 @@ class AgentsMdTests(LoomeTestCase):
         self.assertEqual(path.read_bytes(), b"# R\r\nline\r\n")
 
     def test_non_utf8_rules_file(self):
-        (self.home / ".claude").mkdir()
+        self.start_off(self.install_user)
         gbk = b"# \xc4\xe3\xba\xc3\n"
         (self.home / ".claude/CLAUDE.md").write_bytes(gbk)
         self.ok(self.install_user())  # off: the file is never read
