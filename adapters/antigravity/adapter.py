@@ -122,7 +122,7 @@ def owns_mcp(entry: dict, ctx: dict) -> bool:
 
 # --- permissions (CLI settings.json, user scope) ------------------------------
 # Format: command(<words>), mcp(<server>/<tool>), read_file(<path>), write_file(<path>).
-# Deny > Ask > Allow. The git ask/deny rules get no `-C`/`-c` variants here (Claude does). Workspace edits are auto-allowed and Antigravity file rules
+# Deny > Ask > Allow. The git ask/deny rules get no global-option variants here (Claude does): command() matches leading words with no documented wildcard. Workspace edits are auto-allowed and Antigravity file rules
 # take directory/file paths rather than gitignore globs, so policy["files"] is not rendered.
 
 

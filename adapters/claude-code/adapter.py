@@ -92,7 +92,8 @@ def owns_mcp(entry: dict, ctx: dict) -> bool:
 # A command prefix becomes `Bash(<words>:*)`, which matches the command alone and
 # with any arguments (the same as `Bash(<words> *)`); a tool becomes
 # `mcp__<server>__<tool>`. Claude applies deny, then ask, then allow. Ask and deny git entries also get
-# `-C`/`-c` variants (`git -C * push`), which the word-prefix match would otherwise miss.
+# a `git -* push` variant for global options before the subcommand (`-C`, `-c`, `--git-dir`,
+# `--work-tree`, `--no-pager` …), which the word-prefix match would otherwise miss.
 
 
 def render_permissions(policy: dict, ctx: dict) -> dict:
@@ -101,11 +102,13 @@ def render_permissions(policy: dict, ctx: dict) -> dict:
     for decision in ("allow", "ask", "deny"):
         rules = ["Bash(" + " ".join(words) + ":*)" for words in policy["commands"][decision]]
         if decision != "allow":
-            # Claude matches the words as written, so `git push` misses `git -C <path> push`; a `*` may
-            # stand mid-rule (docs, "Wildcard patterns"). Stricter rules only, so allow is unchanged; `*` may also match a longer path, which costs only an extra prompt.
-            rules += [f"Bash(git {flag} * " + " ".join(words[1:]) + ":*)"
-                      for words in policy["commands"][decision] if words[0] == "git" and len(words) > 1
-                      for flag in ("-C", "-c")]
+            # Claude matches the words as written, so `git push` misses `git -C <path> push` or
+            # `git --git-dir=<dir> push`. A `*` may stand mid-rule and, with no space before it, inside a
+            # word (docs, "Wildcard patterns"); every git global option starts with `-`, so `git -* push`
+            # covers them all, in any number. Stricter rules only, so allow is unchanged; `*` may also
+            # match a later ` push` (in a message, say), which costs only an extra prompt or a refusal.
+            rules += ["Bash(git -* " + " ".join(words[1:]) + ":*)"
+                      for words in policy["commands"][decision] if words[0] == "git" and len(words) > 1]
         rules += [f"mcp__{server}__{tool}" for server, tool in policy["tools"][decision]]
         # Edit rules cover every file-writing tool (Write, NotebookEdit too); `./` is the
         # session's current directory, the project, even from the user's settings file.

@@ -104,7 +104,8 @@ def owns_mcp(table: dict, ctx: dict) -> bool:
 
 
 # --- permissions ------------------------------------------------------------------
-# The git ask/deny rules get no `-C`/`-c` variants here (Claude does): `git -C <path> push` is not matched.
+# The git ask/deny rules get no global-option variants here (Claude does): prefix_rule matches whole
+# tokens with no wildcard, so `git -C <path> push` or `git --git-dir=<dir> push` is not matched.
 # Command prefixes become Starlark prefix_rule()s in rules/loome.rules; Codex's
 # decisions are allow / prompt / forbidden, and the strictest matching rule wins.
 # A Codex "allow" runs the command outside the sandbox without asking

@@ -196,16 +196,40 @@ class UserRulesTests(PermissionTestCase):
         self.assertIn("hosts", proc.stderr)
 
 
+def claude_matches(rules: list[str], command: str) -> bool:
+    """Whether a Bash rule matches the command, as Claude Code's wildcards do: `*` matches any
+    characters (spaces too), and a trailing `:*` matches the bare prefix or the prefix and arguments."""
+    for rule in rules:
+        if not (rule.startswith("Bash(") and rule.endswith(")")):
+            continue
+        body, tail = rule[5:-1], ""
+        if body.endswith(":*"):
+            body, tail = body[:-2], "( .*)?"
+        if re.fullmatch(".*".join(map(re.escape, body.split("*"))) + tail, command):
+            return True
+    return False
+
+
 class LayerTests(PermissionTestCase):
     def test_git_ask_and_deny_rules_also_cover_global_options_before_the_subcommand(self):
-        # Claude Code matches words as written, so `Bash(git push:*)` never sees `git -C <path> push`.
+        # Claude Code matches words as written, so `Bash(git push:*)` never sees `git -C <path> push`,
+        # `git --git-dir=<dir> push` or `git --no-pager push`.
         self.restore_env("local")
         perms = self.claude_permissions()
-        for flag in ("-C", "-c"):
-            self.assertIn(f"Bash(git {flag} * push:*)", perms["ask"])
-            self.assertIn(f"Bash(git {flag} * reset --hard:*)", perms["ask"])
-            self.assertIn(f"Bash(git {flag} * push --force:*)", perms["deny"])
-        self.assertNotIn("Bash(git -C * status:*)", perms["allow"])  # the allow side is unchanged
+        denied = ["git --git-dir=x push --force", "git --git-dir x push -f",
+                  "git --work-tree=w --git-dir=x push --force-with-lease", "git --no-pager push --force",
+                  "git -C p push --force", "git -c k=v push -f", "git -C p --no-pager push --force"]
+        asked = ["git --no-pager branch -D x", "git --work-tree=w branch -D x", "git --work-tree w branch -D x",
+                 "git --git-dir=x reset --hard", "git -C p push", "git -c k=v reset --hard",
+                 "git --no-pager -C p worktree remove w"]
+        for command in denied:
+            self.assertTrue(claude_matches(perms["deny"], command), command)
+        for command in asked:
+            self.assertTrue(claude_matches(perms["ask"] + perms["deny"], command), command)
+        for command in ("git --no-pager status", "git --git-dir=x log", "git -C p diff"):
+            self.assertFalse(claude_matches(perms["ask"] + perms["deny"], command), command)
+        # Stricter rules only: no allow rule starts with a global option, so allow is unchanged.
+        self.assertFalse([r for r in perms["allow"] if r.startswith("Bash(git -")])
 
     def test_broad_rules_come_only_from_the_owners_env_repo(self):
         # loome holds no broad rule (2026-11-30): they are the owner's, in the env repo's
