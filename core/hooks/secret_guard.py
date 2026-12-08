@@ -140,7 +140,8 @@ def _strip_obfuscation(cmd: str) -> str:
 
 
 def _mask_quoted_globs(cmd: str) -> str:
-    """Replace glob characters inside quotes with `_`: the shell never expands them."""
+    """Replace glob characters inside quotes with `_`: the shell never expands them (callers allow this
+    only for loome's own CLI, since other programs may re-interpret quoted text)."""
     out: list[str] = []
     quote: str | None = None
     i, n = 0, len(cmd)
@@ -159,6 +160,29 @@ def _mask_quoted_globs(cmd: str) -> str:
         out.append(c)
         i += 1
     return "".join(out)
+
+
+def _is_loome_cli(cmd: str) -> bool:
+    """True for one simple `python3 [-B] <loome install>/core/delivery-workflow/delivery.py|install/loome.py ...`
+    command: no separators, redirects, substitutions or newlines anywhere."""
+    if re.search(r"[;&|<>`\n]|\$\(", cmd):
+        return False
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return False
+    if words[:1] not in (["python3"], ["python"]):
+        return False
+    rest = words[1:]
+    if rest[:1] == ["-B"]:
+        rest = rest[1:]
+    if not rest:
+        return False
+    script = os.path.expandvars(os.path.expanduser(rest[0]))
+    home = os.path.expanduser("~")
+    roots = [os.path.join(home, ".loome"), str(INSTALL_ROOT)]
+    return any(os.path.normpath(script) == os.path.join(r, sub)
+               for r in roots for sub in ("core/delivery-workflow/delivery.py", "install/loome.py"))
 
 
 def _strip_comments(cmd: str) -> str:
@@ -306,7 +330,7 @@ def _bash_reason(cmd: str, targets: list[Path]) -> str | None:
     for name in names:
         if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(name)}(?![A-Za-z0-9_.-])", stripped):
             return f"Bash command references {name}"
-    if _globs_secret_dir(_strip_obfuscation(_mask_quoted_globs(cmd)), targets):
+    if _globs_secret_dir(_strip_obfuscation(_mask_quoted_globs(cmd) if _is_loome_cli(cmd) else cmd), targets):
         return "Bash command globs files directly inside the secrets directory"
 
     mentions_helper = bool(re.search(r"(?<![A-Za-z0-9_-])secret-(headers|exec)(?![A-Za-z0-9_-])", stripped))
