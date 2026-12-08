@@ -197,4 +197,6 @@ def main() -> int:
 if __name__ == "__main__":
     import hook_timing
 
-    sys.exit(hook_timing.run("feedback_trigger", main))
+    # `--run` is the detached reconcile that the hook spawns; it is long by design, so only the
+    # hook path is timed (timing it would feed every reconcile back into the next one).
+    sys.exit(main() if "--run" in sys.argv[1:] else hook_timing.run("feedback_trigger", main))

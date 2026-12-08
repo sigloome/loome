@@ -16,7 +16,7 @@ loome's built-in agent hooks, ported from the workspace. Each is declared once i
 
 Host commands are `f="{loome}/core/hooks/<script>"; [ -f "$f" ] || exit 0; exec python3 "$f"`: once the install is gone the pointer does nothing instead of blocking every tool call.
 
-Every script's entry point runs through [hook_timing.py](hook_timing.py), which measures wall time. A run of 3 s or more (`SLOW_SECONDS`) is appended to the feedback signal log as a `tool_error` with `error_class: slow_hook` and the hook name as `tool` (same consent gates as `signal_hook.py`); the detail names the exit code, host event and tool. Fast runs write nothing. `rm_guard.py` is not yet routed through it.
+Every script's entry point runs through [hook_timing.py](hook_timing.py), which measures wall time. A run of 3 s or more (`SLOW_SECONDS`) is appended to the feedback signal log as a `tool_error` with `error_class: slow_hook` and the hook name as `tool` (same consent gates as `signal_hook.py`); the detail names the exit code, host event and tool. Fast runs write nothing. It does not cover a hook the host kills on its own timeout (the wrapper cannot record on SIGKILL), nor interpreter startup and imports before the wrapper starts; host timeouts are the separate `hook_timeout` error class. `feedback_trigger.py --run` (the detached reconcile) is not timed. `rm_guard.py` is not yet routed through it.
 
 ## Which hosts register which
 

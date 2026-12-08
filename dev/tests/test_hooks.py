@@ -395,6 +395,42 @@ class HookTimingTests(TempDirCase):
             hook_timing.run("fake_guard", lambda: time.sleep(0.12))
         self.assertEqual(self.events(), [])
 
+    def test_exception_is_reported_as_raised_type(self):
+        def boom():
+            time.sleep(0.12)
+            raise ValueError("x")
+
+        with self.assertRaises(ValueError):
+            self.run_hook(boom)
+        self.assertIn("(raised ValueError)", self.events()[0]["detail"])
+
+    def run_script_with_recorder(self, script, argv, stdin=""):
+        """Run a real hook script in a child with SLOW_SECONDS=0 and a recorder printing to stderr."""
+        driver = (
+            "import runpy, sys\n"
+            f"sys.path.insert(0, {str(REPO / 'core/hooks')!r})\n"
+            "import hook_timing\n"
+            "hook_timing.SLOW_SECONDS = 0.0\n"
+            "hook_timing.record_slow = lambda *a: print('SLOW', a[0], a[2], file=sys.stderr)\n"
+            f"sys.argv = {[str(script), *argv]!r}\n"
+            f"runpy.run_path({str(script)!r}, run_name='__main__')\n"
+        )
+        return subprocess.run([sys.executable, "-c", driver], input=stdin, capture_output=True, text=True,
+                              env=dict(os.environ, HOME=str(self.home), PYTHONDONTWRITEBYTECODE="1"))
+
+    def test_feedback_trigger_run_mode_is_not_timed(self):
+        r = self.run_script_with_recorder(REPO / "core/hooks/feedback_trigger.py",
+                                          ["--run", str(self.tmp / "status.json"), "--", "true"])
+        self.assertNotIn("SLOW", r.stderr)
+
+    def test_real_guard_end_to_end_with_low_threshold(self):
+        payload = json.dumps({"tool_name": "Read", "cwd": str(self.tmp),
+                              "tool_input": {"file_path": str(self.home / ".loome" / ("secrets" + ".env"))}})
+        r = self.run_script_with_recorder(REPO / "core/hooks/secret_guard.py", [], payload)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("is blocked", r.stderr)
+        self.assertIn("SLOW secret_guard 2", r.stderr)
+
     def test_installed_hook_scripts_run_through_the_timer(self):
         for name in ("commit_gate", "secret_guard", "doc_size", "capture_ledger", "feedback_trigger",
                      "session_rules", "signal_hook"):

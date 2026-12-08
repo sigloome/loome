@@ -38,7 +38,8 @@ def record_slow(name: str, seconds: float, exit_code, payload: dict) -> bool:
         return False
     event_name = str(payload.get("hook_event_name") or "")
     tool = str(payload.get("tool_name") or "")
-    detail = (f"hook {name} took {seconds:.1f}s (exit {exit_code})"
+    status = exit_code if str(exit_code).startswith("raised ") else f"exit {exit_code}"
+    detail = (f"hook {name} took {seconds:.1f}s ({status})"
               + (f" on {event_name}" if event_name else "") + (f" {tool}" if tool else ""))
     event = {
         "host": str(payload.get("host") or os.environ.get("LOOME_HOST") or "unknown"),
@@ -73,6 +74,9 @@ def run(name: str, main, *args, read_stdin: bool = True) -> int | None:
         return code
     except SystemExit as exc:
         code = exc.code
+        raise
+    except BaseException as exc:
+        code = f"raised {type(exc).__name__}"
         raise
     finally:
         elapsed = time.monotonic() - start
