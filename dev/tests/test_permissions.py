@@ -197,6 +197,16 @@ class UserRulesTests(PermissionTestCase):
 
 
 class LayerTests(PermissionTestCase):
+    def test_git_ask_and_deny_rules_also_cover_global_options_before_the_subcommand(self):
+        # Claude Code matches words as written, so `Bash(git push:*)` never sees `git -C <path> push`.
+        self.restore_env("local")
+        perms = self.claude_permissions()
+        for flag in ("-C", "-c"):
+            self.assertIn(f"Bash(git {flag} * push:*)", perms["ask"])
+            self.assertIn(f"Bash(git {flag} * reset --hard:*)", perms["ask"])
+            self.assertIn(f"Bash(git {flag} * push --force:*)", perms["deny"])
+        self.assertNotIn("Bash(git -C * status:*)", perms["allow"])  # the allow side is unchanged
+
     def test_loome_record_writes_are_allowed_outside_the_local_profile(self):
         self.ok(self.install_user())
         self.restore_env("colleague")

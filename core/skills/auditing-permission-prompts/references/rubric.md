@@ -24,8 +24,8 @@ For host-specific rule syntax, config paths, sandbox behaviour, and log-coverage
 | Wrapper commands (`env`, `sudo`, `timeout`, `xargs`) or `$VAR` / `{a,b}` in an elevated command | Disables prefix-based auto-approval | `B` | Invoke the target binary directly with literal arguments (keep `sudo` as `C`) |
 | Whole `&&` / `;` chain run outside sandbox | One step needed network/outside-workspace access, elevating the whole chain | `B` | Split the chain: run prep/build/test sandboxed and elevate only the single step that needs it |
 | Write blocked by sandbox outside project (e.g. loome state dir) | Sandbox boundary caused an escalation retry | `A` / `B` | Add the specific state/data directory to the host's sandbox writable roots rather than adding a broad command allow |
-| `rm -rf` on temporary or rebuildable dirs (`/tmp`, scratchpad, `node_modules`, `dist`, `build`) | Ask rule on `rm -rf` | `B` | Create fresh temp dirs (`mktemp -d`), use `trash`, or `rm -r` without `-f` inside exempt temp dirs |
-| `rm -rf` on persistent paths | Ask rule | `C` | Keep confirmation |
+| `rm -rf` on temporary or rebuildable dirs (`/tmp`, scratchpad, `node_modules`, `dist`, `build`) | Old ask rule on `rm -rf` (current loome has none; the rm guard hook allows temp dirs, so a prompt means an install from before that change: reinstall) | `B` | Create fresh temp dirs (`mktemp -d`), use `trash`, or `rm -r` without `-f` inside exempt temp dirs |
+| `rm -rf` on persistent paths | Refused by the rm guard hook with a `trash` hint (older installs: ask rule) | `C` | Keep it refused; use `trash` |
 | `git push`, `git reset --hard`, destructive branch/checkout | Ask rule / external write | `C` | Keep confirmation (any narrowing, e.g. force-push only, is strictly the user's decision) |
 | Writing `~/.ssh`, host settings files, secret stores, shell rc files | Built-in sensitive-path check | `C` | Keep confirmation |
 | Desktop / computer-use app access grant | OS / app permission | `C` | Keep confirmation |
