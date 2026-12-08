@@ -22,10 +22,10 @@ Status: in place are the source groups, `install`/`uninstall`/`doctor` (user-lev
 **Set up or recover a loome environment** in one command from the loome source repository (clone it first on a new machine). It installs loome at user level, lands the person layer from the user's env repo (or creates a local one on the first machine), sets up the project repo (a "loome workspace": team rules, project docs, team skills and `.loome/config/`), checks the business repos the project registers, restores, adds missing secrets by name only and runs doctor, ending with a summary of what needs the user. With `--from`, an existing workspace repo is brought over: its files without what loome replaces, its host config (`migrate config`), its delivery settings and its records (intake, iterations, decisions). It is safe to rerun:
 
 ```bash
-python3 install/loome.py init --to <project repo> [--from <old workspace> | --clone <project repo URL>] [--person <env repo or URL>] [--env local|cloud|bot|colleague] [--clone-repos] [--dry-run]
+python3 install/loome.py init [--to <project repo>] [--from <old workspace> | --clone <project repo URL>] [--person <env repo or URL>] [--env local|cloud|bot|colleague] [--clone-repos] [--answers FILE] [--yes] [--dry-run]
 ```
 
-Run it with `--dry-run` first: `REVIEW` lines name directories that loome replaces only in part; settle each with `--drop PATH` or `--keep PATH` (or ask the user when nothing recorded decides it). The agent's how-to is the skill `setting-up-loome`; details: [install/README.md](install/README.md), "Setting up or recovering an environment (init)".
+Run it with `--dry-run` first: `REVIEW` lines name directories that loome replaces only in part. At a terminal, `init` asks each one with the recommended answer as the default; without a terminal, settle each with `--drop PATH` or `--keep PATH`, an `--answers FILE` (JSON), or `--yes` for the recommended defaults (or ask the user when nothing recorded decides it). Settled choices are recorded so reruns need no long flags, and can be changed later with flags, an answers file, or by editing `.loome/config/`. The agent's how-to is the skill `setting-up-loome`; details: [install/README.md](install/README.md), "Setting up or recovering an environment (init)".
 
 Install from the loome source repository (user-level by default, into `~/.loome/`):
 
