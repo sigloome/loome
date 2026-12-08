@@ -34,6 +34,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 DELIVERY = REPO / "core" / "delivery-workflow" / "delivery.py"
@@ -830,11 +831,16 @@ class AutoBindCase(Case):
             gitdir = self.tmp / "gitdirs" / name.replace("/", "_")
             gitdir.mkdir(parents=True)
             (d / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+            (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
         else:
             gitdir = d / ".git"
             gitdir.mkdir()
         (gitdir / "HEAD").write_text(f"ref: refs/heads/{branch}\n", encoding="utf-8")
         return d
+
+    def switch(self, d, branch):
+        gitdir = Path((d / ".git").read_text().split(":", 1)[1].strip()) if (d / ".git").is_file() else d / ".git"
+        (gitdir / "HEAD").write_text(f"ref: refs/heads/{branch}\n", encoding="utf-8")
 
     def index(self, *entries):
         stops.save_index(self.sr, [{"keys": [e["ref"]], "workdir": None, "acceptance": [], "status": "in_progress", **e}
@@ -895,6 +901,20 @@ class AutoBindTests(AutoBindCase):
         elsewhere = self.checkout("copy", "auto/IN-77-fix")
         self.start("s-same-branch", elsewhere)
         self.assertEqual(self.bound("s-same-branch"), ("IN-77", "run_branch"))
+        # Such a session is the tick's: recorded with its issue, never bounced.
+        self.enforce()
+        self.assertIsNone(self.judge("ask", self.wrap_up("Continue?", session="s-in-wt")))
+        self.assertEqual((self.records()[-1]["issue"], self.records()[-1]["guard"]), ("IN-77", "unbound"))
+        # A run started in a shared checkout places nothing below it, and a finished run places nothing.
+        shared = self.checkout("shared", "main", linked=False)
+        nested = self.checkout("shared/wts/other-work", "feat/other-work")
+        store.create_run("run-2", kind="background", status="running", intake_ref="IN-88")
+        store.set_fields("run-2", worktree=str(shared))
+        self.start("s-nested", nested)
+        self.assertIsNone(self.bound("s-nested"))
+        store.finish_run("run-2", "done")
+        self.start("s-shared", shared)
+        self.assertIsNone(self.bound("s-shared"))
 
     def test_ac13_intake_start_makes_the_issue_known_at_once(self):
         """[stop-control-phase1.AC13] [IT-59bb0e3a.AC13] `intake start` refreshes the issue index, so a session
@@ -930,12 +950,13 @@ class AutoBindTests(AutoBindCase):
         inside a longer word, a short key, a closed issue or no match at all leave the session unbound:
         recorded with the reason, and never bounced in enforce mode."""
         self.index({"ref": "alpha-export"}, {"ref": "gamma-export"}, {"ref": "retry"}, {"ref": "search"},
-                   {"ref": "old-cleanup", "status": "done"})
+                   {"ref": "old-cleanup", "status": "done"}, {"ref": "release"})
         self.enforce()
         cases = (("s-two", "feat/alpha-export-and-gamma-export", "ambiguous"),
                  ("s-word", "feat/research-notes", "no_match"),          # `search` inside `research`
                  ("s-short", "fix/retry", "no_match"),                   # shorter than a trusted key
                  ("s-closed", "chore/old-cleanup", "no_match"),
+                 ("s-plain", "release/2026-12", "no_match"),              # one plain word is not an identifier
                  ("s-none", "feat/something-else", "no_match"))
         for session, branch, reason in cases:
             with self.subTest(session=session):
@@ -956,6 +977,51 @@ class AutoBindTests(AutoBindCase):
         self.issue("IT-hand", session="s-hand")
         self.start("s-hand", self.checkout("wt-hand", "feat/export-retries-2"))
         self.assertEqual(self.bound("s-hand"), ("IT-hand", None))
+
+    def test_ac13_a_binding_does_not_outlive_its_branch_or_its_issue(self):
+        """[stop-control-phase1.AC13] [IT-59bb0e3a.AC13] risk:false-stop a worktree switched to another branch
+        is placed again (never judged on the old issue); an issue the record store closed loses its
+        automatic bindings; a hand-made directory binding survives both."""
+        self.index({"ref": "alpha-export", "acceptance": CRITERIA}, {"ref": "gamma-export", "acceptance": CRITERIA})
+        self.enforce()
+        wt = self.checkout("wt-switch", "feat/alpha-export")
+        self.start("s-1", wt)
+        self.assertEqual(self.bound("s-1"), ("alpha-export", "branch"))
+        self.switch(wt, "feat/gamma-export")
+        out = self.judge("stop", self.stop(session="s-2", cwd=str(wt)))
+        self.assertIn("gamma-export", out["reason"])
+        self.assertNotIn("alpha-export", out["reason"])
+        self.assertEqual(self.bound("s-2"), ("gamma-export", "branch"))
+        self.switch(wt, "feat/not-an-issue")
+        self.assertIsNone(self.judge("stop", self.stop(session="s-3", cwd=str(wt))))
+        self.assertEqual(self.records()[-1]["class"], "uncertain:unbound")
+        # Closed in the record store: the next index refresh unbinds it.
+        wt2 = self.checkout("wt-closed", "feat/alpha-export")
+        self.start("s-4", wt2)
+        hand = self.checkout("wt-hand-dir", "feat/alpha-export")
+        stops.bind(self.sr, "alpha-export", cwd=str(hand))
+        self.index({"ref": "alpha-export", "acceptance": CRITERIA, "status": "done"})
+        self.assertEqual(stops.sync_from_index(self.sr)["unbound_closed"], ["alpha-export"])
+        self.assertIsNone(stops.lookup(self.sr, "s-4", None, learn=False))
+        self.switch(hand, "feat/other-branch")
+        self.assertEqual(stops.lookup(self.sr, "s-5", str(hand))["issue"]["ref"], "alpha-export")
+        self.judge("stop", self.stop(session="s-5", cwd=str(hand)))
+        self.assertEqual(self.records()[-1]["issue"], "alpha-export")
+
+    def test_ac13_listed_id_goes_to_the_session_own_binding_and_a_failed_search_still_judges(self):
+        """[stop-control-phase1.AC13] [IT-59bb0e3a.AC13] risk:fail-open the id the host's session list uses is
+        stored on the binding that holds the session; an error while binding leaves the session
+        unbound, and its stop is still judged and recorded."""
+        stops.mark_ready(self.sr, "IT-9", stops.normalize_criteria(CRITERIA))
+        stops.bind(self.sr, "IT-9", cwd=str(self.checkout("wt-dir", "feat/x-1")))
+        stops.bind(self.sr, "IT-9", session="s-own")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_HOST_SESSION_ID": "local_own"}):
+            self.judge("stop", self.stop(session="s-own"))
+        by_ids = {tuple(b["ids"]): b.get("desktop_session") for b in stops.load_issues(self.sr)["IT-9"]["sessions"]}
+        self.assertEqual(by_ids, {(): None, ("s-own",): "local_own"})
+        with mock.patch.object(stops, "auto_bind", side_effect=RuntimeError("boom")):
+            self.assertIsNone(self.judge("stop", self.stop(session="s-err", cwd=str(self.checkout("wt-err", "feat/y-2")))))
+        self.assertEqual((self.records()[-1]["session"], self.records()[-1]["class"]), ("s-err", "uncertain:unbound"))
 
     def test_ac13_the_stop_path_searches_an_unbound_session_once_per_window(self):
         """[stop-control-phase1.AC13] [IT-59bb0e3a.AC13] a session unbound at start is searched again at a
@@ -986,12 +1052,15 @@ class AutoBindTests(AutoBindCase):
                  "--data", json.dumps({"legacy": ["payments-retry"], "acceptance": CRITERIA}))
         delivery("data", "add", "iteration", "--title", "Filters", "--project", "demo", "--status", "in_progress",
                  "--data", json.dumps({"legacy": ["search-filters"]}))
-        places = {"t-1": self.checkout("wt-pay", "feat/payments-retry"), "t-2": self.checkout("wt-pay2", "feat/payments-retry-b"),
-                  "t-3": self.checkout("wt-filters", "feat/search-filters"), "t-4": self.checkout("wt-none", "feat/unrelated-work")}
+        # t-3's checkout has moved on to another branch since: the transcript's own branch places it.
+        places = {"t-1": (self.checkout("wt-pay", "feat/payments-retry"), "feat/payments-retry"),
+                  "t-2": (self.checkout("wt-pay2", "feat/payments-retry-b"), "feat/payments-retry-b"),
+                  "t-3": (self.checkout("wt-shared", "feat/payments-retry-c"), "feat/search-filters"),
+                  "t-4": (self.checkout("wt-none", "feat/unrelated-work"), "feat/unrelated-work")}
         proj = self.home / ".claude" / "projects" / "p1"
         proj.mkdir(parents=True)
-        for sid, cwd in places.items():
-            (proj / f"{sid}.jsonl").write_text(json.dumps({"type": "user", "cwd": str(cwd), "gitBranch": "x",
+        for sid, (cwd, branch) in places.items():
+            (proj / f"{sid}.jsonl").write_text(json.dumps({"type": "user", "cwd": str(cwd), "gitBranch": branch,
                                                            "timestamp": stops.now_iso(), "message": {"content": MARK}}) + "\n")
         stops.bind(self.sr, "IT-hand", session="t-2")  # already bound by hand: left alone
         out = delivery("stops", "backfill")
@@ -1002,8 +1071,15 @@ class AutoBindTests(AutoBindCase):
         self.assertEqual(self.bound("t-2"), ("IT-hand", None))
         self.assertEqual(self.bound("t-1")[1], "branch")
         self.assertNotIn(MARK, json.dumps(out) + (self.sr / "stops" / "records.jsonl").read_text())
+        self.assertEqual(self.bound("t-3")[0], out["no_criteria"][0])
+        # The directory of a checkout now on another branch is not bound with the old session.
+        self.assertIsNone(stops.lookup(self.sr, "t-9", str(places["t-3"][0]), learn=False))
         again = delivery("stops", "backfill")  # running it again binds nothing twice
         self.assertEqual((again["already_bound"], again["bound"]), (3, 0))
+        # A backfilled session that was never seen stopping is not woken by the watchdog.
+        dog = delivery("stops", "watchdog", "--session", "t-1=idle")
+        self.assertEqual(dog["resume"], [])
+        self.assertIn("no_stop_recorded", [s["reason"] for s in dog["skipped"]])
 
     def test_ac15_an_issue_without_criteria_is_bound_flagged_and_not_judged(self):
         """[stop-control-phase1.AC15] [IT-59bb0e3a.AC15] risk:false-stop criteria come from the issue's own
@@ -1030,8 +1106,10 @@ class AutoBindTests(AutoBindCase):
         self.assertEqual((rec["issue"], rec["class"], rec["would"], rec["decision"]),
                          ("search-filters", "uncertain:not_ready", "pass", "pass"))
         self.assertEqual(self.cli("watchdog", "--session", "s-without=idle")["resume"], [])
-        # Once criteria exist the same stop is judged.
-        self.cli("ready", "search-filters", "--criterion", "filters persist")
+        # Once the issue's record gains criteria, the next index refresh makes the same stop judged.
+        self.index({"ref": "payments-retry", "acceptance": [{"id": "AC1", "title": "retries are capped"}]},
+                   {"ref": "search-filters", "acceptance": ["filters persist"]})
+        self.assertEqual(stops.sync_from_index(self.sr)["criteria_set"], ["search-filters"])
         self.assertEqual(self.judge("stop", self.stop(session="s-without", cwd=str(without_wt)))["decision"], "block")
         self.assertFalse(self.cli("report")["issues"]["search-filters"]["no_criteria"])
 

@@ -126,6 +126,21 @@ def auto_bind(stops, sr: Path, session: str, cwd: str, payload: dict, *, force: 
     return res
 
 
+def _bound(stops, sr: Path, session: str, cwd: str, payload: dict, *, force: bool = False) -> dict | None:
+    """The session's binding. An automatic binding made on another branch is dropped first, and a
+    session without a binding is placed from records; a failure there leaves it unbound."""
+    found = stops.lookup(sr, session, cwd)
+    try:
+        if found and stops.stale_auto(found, cwd):
+            stops.drop_auto(sr, found["issue"]["ref"], session=session, cwd=found["binding"].get("cwd"))
+            found = stops.lookup(sr, session, cwd)
+        if not found and (auto_bind(stops, sr, session, cwd, payload, force=force) or {}).get("bound"):
+            found = stops.lookup(sr, session, cwd)
+    except Exception:  # noqa: BLE001 - binding is best effort; the stop is still judged and recorded
+        pass
+    return found
+
+
 def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict | None:
     """Judge one hook payload. Returns the hook output to print (a bounce) or None (pass)."""
     if not isinstance(payload, dict):
@@ -139,8 +154,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
         stops = _stops()
         sr = Path(state_root) if state_root is not None else _state_root()
         session = _str(payload, "session_id", "sessionId") or "unknown"
-        if not stops.lookup(sr, session, cwd):
-            auto_bind(stops, sr, session, cwd, payload, force=True)
+        _bound(stops, sr, session, cwd, payload, force=True)
         return None
     event = event_of(mode, payload)
     if event is None:
@@ -152,9 +166,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
     stops = _stops()
     sr = Path(state_root) if state_root is not None else _state_root()
     session = _str(payload, "session_id", "sessionId") or "unknown"
-    found = stops.lookup(sr, session, cwd)
-    if not found and (auto_bind(stops, sr, session, cwd, payload) or {}).get("bound"):
-        found = stops.lookup(sr, session, cwd)
+    found = _bound(stops, sr, session, cwd, payload)
     issue = found["issue"] if found else None
     binding = found.get("binding") if found else None
     if binding and not binding.get("desktop_session"):
@@ -168,7 +180,9 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
     if verdict is None:
         return None
     cls = verdict["class"]
-    bound = bool(found) and found["via"] != "run_store"
+    by_run = bool(found) and (found["via"] == "run_store"
+                              or str((found.get("binding") or {}).get("auto") or "").startswith("run_"))
+    bound = bool(found) and not by_run
     d = stops.decide(sr, cls, session=session, bound=bound, stop_hook_active=bool(event.get("stop_hook_active")),
                      asked=verdict["rule"] == "asked_this_turn")
     stops.append_record(sr, {

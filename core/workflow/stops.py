@@ -224,7 +224,7 @@ def normalize_criteria(items: Any) -> list[dict]:
 
 
 def bind(sr: Path | str, ref: str, *, session: str | None = None, cwd: str | None = None,
-         desktop_session: str | None = None, auto: str | None = None) -> dict:
+         desktop_session: str | None = None, auto: str | None = None, branch: str | None = None) -> dict:
     """Bind a session (by id and/or working directory) to an issue. Rebinding moves the session."""
     if not (session or cwd):
         raise StopsError("bind needs --session or --cwd (or both)", "usage")
@@ -247,6 +247,7 @@ def bind(sr: Path | str, ref: str, *, session: str | None = None, cwd: str | Non
                    "desktop_session": desktop_session, "bound_at": now_iso()}
         if auto:
             binding["auto"] = auto  # which record placed the session (`auto_resolve`)
+            binding["branch"] = branch  # the branch it was placed on: a switch makes the binding stale
         issue["sessions"].append(binding)
         issue["updated_at"] = now_iso()
         _save_issues(sr, issues)
@@ -360,7 +361,8 @@ def git_place(cwd: str | None) -> dict:
                 first = dot.read_text(encoding="utf-8").splitlines()[0]
                 if not first.startswith("gitdir:"):
                     return out
-                gitdir, linked = (d / first[7:].strip()).resolve(), True
+                gitdir = (d / first[7:].strip()).resolve()
+                linked = (gitdir / "commondir").is_file()  # a submodule has a `.git` file too, without it
             else:
                 continue
             head = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
@@ -373,8 +375,8 @@ def git_place(cwd: str | None) -> dict:
 
 def _has_token(name: str | None, key: str) -> bool:
     """`key` is in `name` as a whole token: not part of a longer word or number."""
-    if not name or not isinstance(key, str) or len(key) < MIN_KEY_LEN:
-        return False
+    if not name or not isinstance(key, str) or len(key) < MIN_KEY_LEN or not re.search(r"[^A-Za-z]", key):
+        return False  # too short, or one plain word (a branch prefix such as a tool's name would match it)
     return re.search(r"(?<![A-Za-z0-9])" + re.escape(key) + r"(?![A-Za-z0-9])", name) is not None
 
 
@@ -403,7 +405,8 @@ def _run_store_places(sr: Path | str) -> list[tuple[str, str | None, str | None]
         try:
             return [(r[0], r[1], r[2]) for r in conn.execute(
                 "SELECT intake_ref, worktree, branch FROM runs WHERE intake_ref IS NOT NULL "
-                "AND (worktree IS NOT NULL OR branch IS NOT NULL) ORDER BY created_at DESC LIMIT 500")]
+                "AND (worktree IS NOT NULL OR branch IS NOT NULL) AND status NOT IN ('done', 'failed', 'cancelled') "
+                "ORDER BY created_at DESC LIMIT 500")]
         finally:
             conn.close()
     except Exception:  # noqa: BLE001 - an unreadable run store places nothing
@@ -413,13 +416,13 @@ def _run_store_places(sr: Path | str) -> list[tuple[str, str | None, str | None]
 def auto_resolve(sr: Path | str, cwd: str | None, *, branch: str | None = None) -> dict:
     """{ref, via, entry} for the issue a working directory belongs to, else {ref: None, reason}.
 
-    `branch` is used when none can be read from `cwd` (a transcript records one). reason: `no_place`
+    `branch` (a transcript records the session's own) wins over the branch `cwd` is on now. reason: `no_place`
     (no directory), `no_match`, `ambiguous`.
     """
     if not cwd:
         return {"ref": None, "reason": "no_place"}
     place = git_place(cwd)
-    branch = place["branch"] or branch
+    branch = branch or place["branch"]
     try:
         here = Path(cwd).expanduser().resolve()
     except OSError:
@@ -428,7 +431,7 @@ def auto_resolve(sr: Path | str, cwd: str | None, *, branch: str | None = None) 
     refs: dict[str, str] = {}
     for ref, worktree, run_branch in _run_store_places(sr):
         wt = _workdir_path(sr, worktree)
-        if _within(here, wt):
+        if wt is not None and root is not None and wt == root:  # the run's own checkout, not a folder above it
             refs.setdefault(ref, "run_worktree")
         elif run_branch and branch and run_branch == branch:
             refs.setdefault(ref, "run_branch")
@@ -470,12 +473,14 @@ def auto_bind(sr: Path | str, session: str | None, cwd: str | None, *, branch: s
         return {"bound": False, "ref": None, "reason": found["reason"]}
     ref = found["ref"]
     place = git_place(cwd)
-    # A linked worktree belongs to one piece of work, so its directory is bound too; a main
-    # checkout is shared, so only the session id is.
-    bind_cwd = place["root"] if place["linked"] else None
+    # A linked worktree belongs to one piece of work, so its directory is bound too (unless the
+    # session was placed by another branch than the one checked out now); a main checkout is
+    # shared, so only the session id is.
+    bind_cwd = place["root"] if place["linked"] and branch in (None, place["branch"]) else None
     if not session and not bind_cwd:
         return {"bound": False, "ref": None, "reason": "no_session"}
-    issue = bind(sr, ref, session=session, cwd=bind_cwd, desktop_session=desktop_session, auto=found["via"])
+    issue = bind(sr, ref, session=session, cwd=bind_cwd, desktop_session=desktop_session, auto=found["via"],
+                 branch=branch or place["branch"])
     criteria = normalize_criteria((found.get("entry") or {}).get("acceptance"))
     if criteria and not issue.get("criteria"):
         issue = mark_ready(sr, ref, criteria)
@@ -487,11 +492,60 @@ def note_listed_id(sr: Path | str, ref: str, session: str, listed: str) -> None:
     with _Lock(sr):
         issues = load_issues(sr)
         for b in issues.get(ref, {}).get("sessions", []):
-            if session in b.get("ids", []) or (not b.get("ids") and b.get("cwd")):
-                if b.get("desktop_session") != listed and not b.get("desktop_session"):
+            if session in b.get("ids", []):
+                if not b.get("desktop_session"):
                     b["desktop_session"] = listed
                     _save_issues(sr, issues)
                 return
+
+
+def stale_auto(found: dict | None, cwd: str | None) -> bool:
+    """An automatic binding made on another branch than the one `cwd` is on now."""
+    b = (found or {}).get("binding") or {}
+    if not b.get("auto") or not b.get("branch"):
+        return False
+    now_on = git_place(cwd)["branch"]
+    return now_on is not None and now_on != b["branch"]
+
+
+def drop_auto(sr: Path | str, ref: str, *, session: str | None = None, cwd: str | None = None) -> None:
+    """Remove an issue's automatic bindings of a session id or a directory (hand bindings stay)."""
+    with _Lock(sr):
+        issues = load_issues(sr)
+        issue = issues.get(ref)
+        if not issue:
+            return
+        kept = []
+        for b in issue.get("sessions", []):
+            if b.get("auto") and ((cwd and b.get("cwd") == cwd) or (session and session in b.get("ids", []))):
+                continue
+            kept.append(b)
+        if len(kept) != len(issue.get("sessions", [])):
+            issue["sessions"] = kept
+            _save_issues(sr, issues)
+
+
+def sync_from_index(sr: Path | str) -> dict:
+    """After an index refresh: an issue the record store closed loses its automatic bindings, and
+    a known issue without criteria takes the criteria its record has gained."""
+    entries = {e["ref"]: e for e in load_index(sr)["issues"] if isinstance(e, dict) and e.get("ref")}
+    out = {"unbound_closed": [], "criteria_set": []}
+    for ref, issue in load_issues(sr).items():
+        entry = entries.get(ref)
+        if not entry:
+            continue
+        if entry.get("status") in CLOSED_STATUSES and any(b.get("auto") for b in issue.get("sessions", [])):
+            with _Lock(sr):
+                issues = load_issues(sr)
+                issues[ref]["sessions"] = [b for b in issues[ref].get("sessions", []) if not b.get("auto")]
+                _save_issues(sr, issues)
+            out["unbound_closed"].append(ref)
+        elif not issue.get("criteria") and entry.get("status") not in CLOSED_STATUSES:
+            criteria = normalize_criteria(entry.get("acceptance"))
+            if criteria:
+                mark_ready(sr, ref, criteria)
+                out["criteria_set"].append(ref)
+    return out
 
 
 def auto_tried(sr: Path | str, session: str, now: dt.datetime | None = None) -> bool:

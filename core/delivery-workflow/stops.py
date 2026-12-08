@@ -311,6 +311,8 @@ def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root
                     streak += 1
                 if open_items:
                     skip("open_hitl_item")
+                elif b.get("auto") and last_stop is None:
+                    skip("no_stop_recorded")  # bound automatically and never seen stopping: not ours to wake
                 elif (last_cls.startswith("hitl:") or last_cls in WAITING_UNCERTAIN
                       or (last_stop or {}).get("rule") == "asked_this_turn"):
                     skip("waiting_on_user")
@@ -347,7 +349,7 @@ def index_entries(records: list[dict]) -> list[dict]:
 
 def refresh_index(sr: Path, records: list[dict]) -> dict:
     data = store.save_index(sr, index_entries(records))
-    return {"issues": len(data["issues"]), "at": data["at"]}
+    return {"issues": len(data["issues"]), "at": data["at"], **store.sync_from_index(sr)}
 
 
 def _transcript_ports(adapters_root: Path | None = None) -> list:
@@ -374,7 +376,11 @@ def backfill(sr: Path, *, days: int = 3, adapters_root: Path | None = None, env:
     out: dict[str, Any] = {"sessions": 0, "already_bound": 0, "bound": 0, "unbound": 0,
                            "unbound_by_reason": Counter(), "bound_by_via": Counter(), "no_criteria": 0, "issues": set()}
     for port in _transcript_ports(adapters_root):
-        for path in port.discover_transcripts(env if env is not None else os.environ, since_days=days):
+        try:
+            paths = port.discover_transcripts(env if env is not None else os.environ, since_days=days)
+        except Exception:  # noqa: BLE001 - one host's port failing does not stop the others
+            continue
+        for path in paths:
             try:
                 meta = port.describe(path)
             except Exception:  # noqa: BLE001 - an unreadable transcript is one unbound session
