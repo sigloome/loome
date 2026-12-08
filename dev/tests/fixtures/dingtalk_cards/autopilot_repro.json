@@ -1,0 +1,36 @@
+{
+  "item": {
+    "id": "H-0a1b2c3d",
+    "hitl_type": "triage_decision",
+    "title": "Bug BUG-4 was not reproduced automatically",
+    "body": "No repro. Run r-2; the autopilot does not try again.",
+    "choices": [
+      "noted"
+    ],
+    "recommended": "noted",
+    "deadline": null,
+    "urgency": "normal",
+    "quick_replies": []
+  },
+  "spec": {
+    "v": 1,
+    "category": "待你决定",
+    "summary": "Bug BUG-4 未能自动复现",
+    "body": "No repro. Run r-2; the autopilot does not try again.",
+    "actions": [
+      {
+        "label": "知道了（建议）",
+        "event": "hitl_answer",
+        "context": {
+          "hitl_id": "H-0a1b2c3d",
+          "choice": "noted"
+        },
+        "style": "primary",
+        "text": "/answer H-0a1b2c3d noted"
+      }
+    ],
+    "footer": {
+      "hint": "也可以回复「H-0a1b2c3d 选项」"
+    }
+  }
+}

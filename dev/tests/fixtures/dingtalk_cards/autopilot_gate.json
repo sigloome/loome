@@ -1,0 +1,36 @@
+{
+  "item": {
+    "id": "H-0a1b2c3d",
+    "hitl_type": "permission_admin",
+    "title": "Run IN-7: 2 denied request(s)",
+    "body": "The host denied these requests and the run must not route around them:\n- Bash (class GATE, source host): command prefix git push",
+    "choices": [
+      "do not"
+    ],
+    "recommended": "do not",
+    "deadline": null,
+    "urgency": "normal",
+    "quick_replies": []
+  },
+  "spec": {
+    "v": 1,
+    "category": "需要你处理",
+    "summary": "任务 IN-7：2 项请求被拒绝",
+    "body": "The host denied these requests and the run must not route around them:\n- Bash (class GATE, source host): command prefix git push",
+    "actions": [
+      {
+        "label": "不要（建议）",
+        "event": "hitl_answer",
+        "context": {
+          "hitl_id": "H-0a1b2c3d",
+          "choice": "do not"
+        },
+        "style": "primary",
+        "text": "/answer H-0a1b2c3d do not"
+      }
+    ],
+    "footer": {
+      "hint": "也可以回复「H-0a1b2c3d 选项」"
+    }
+  }
+}

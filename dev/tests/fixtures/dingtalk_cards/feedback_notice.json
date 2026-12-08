@@ -1,0 +1,22 @@
+{
+  "item": {
+    "id": "H-3333cccc",
+    "hitl_type": "triage_decision",
+    "title": "反馈待处理（loome）：新增 3 条",
+    "body": "新增 3 条：2 个待分诊，1 个已关联。",
+    "choices": [],
+    "recommended": null,
+    "deadline": null,
+    "urgency": "normal",
+    "quick_replies": []
+  },
+  "spec": {
+    "v": 1,
+    "category": "待你决定",
+    "summary": "反馈待处理（loome）：新增 3 条",
+    "body": "新增 3 条：2 个待分诊，1 个已关联。",
+    "footer": {
+      "hint": "也可以回复「H-3333cccc 你的回答」"
+    }
+  }
+}

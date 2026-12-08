@@ -1,0 +1,35 @@
+{
+  "item": {
+    "id": "H-2222bbbb",
+    "hitl_type": "triage_decision",
+    "title": "待决定 intake：2 条",
+    "body": "IN-3 Fix login — 建议 接受 P2\nIN-4 Dark mode — 无建议",
+    "choices": [],
+    "recommended": null,
+    "deadline": null,
+    "urgency": "normal",
+    "quick_replies": [
+      {
+        "label": "✅ 全部按建议（1 条）",
+        "text": "全部按建议：IN-3"
+      }
+    ]
+  },
+  "spec": {
+    "v": 1,
+    "category": "待你决定",
+    "summary": "待决定 intake：2 条",
+    "body": "IN-3 Fix login — 建议 接受 P2\nIN-4 Dark mode — 无建议",
+    "actions": [
+      {
+        "label": "✅ 全部按建议（1 条）",
+        "event": "reply",
+        "context": {
+          "text": "全部按建议：IN-3"
+        },
+        "style": "default",
+        "text": "全部按建议：IN-3"
+      }
+    ]
+  }
+}

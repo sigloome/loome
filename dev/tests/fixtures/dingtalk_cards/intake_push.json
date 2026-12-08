@@ -1,0 +1,61 @@
+{
+  "item": {
+    "id": "H-1111aaaa",
+    "hitl_type": "triage_decision",
+    "title": "IN-3 Fix login",
+    "body": "建议 接受 P2\n理由：影响登录\n摘要：登录页报错\n待你回答：\n1. 哪个环境？\n回答问题：直接回复「IN-3 1. …」",
+    "choices": [],
+    "recommended": null,
+    "deadline": null,
+    "urgency": "normal",
+    "quick_replies": [
+      {
+        "label": "接受 P2（建议）",
+        "text": "IN-3 接受"
+      },
+      {
+        "label": "拒绝",
+        "text": "IN-3 拒绝"
+      },
+      {
+        "label": "💬 展开说说",
+        "text": "IN-3 展开说说"
+      }
+    ]
+  },
+  "spec": {
+    "v": 1,
+    "category": "待你决定",
+    "summary": "IN-3 Fix login",
+    "body": "建议 接受 P2\n理由：影响登录\n摘要：登录页报错\n待你回答：\n1. 哪个环境？\n回答问题：直接回复「IN-3 1. …」",
+    "actions": [
+      {
+        "label": "接受 P2（建议）",
+        "event": "reply",
+        "context": {
+          "text": "IN-3 接受"
+        },
+        "style": "default",
+        "text": "IN-3 接受"
+      },
+      {
+        "label": "拒绝",
+        "event": "reply",
+        "context": {
+          "text": "IN-3 拒绝"
+        },
+        "style": "default",
+        "text": "IN-3 拒绝"
+      },
+      {
+        "label": "💬 展开说说",
+        "event": "reply",
+        "context": {
+          "text": "IN-3 展开说说"
+        },
+        "style": "default",
+        "text": "IN-3 展开说说"
+      }
+    ]
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "item": {
+    "id": "H-0a1b2c3d",
+    "hitl_type": "permission_admin",
+    "title": "Item IN-9 cannot be prepared (worktree_failed)",
+    "body": "Preparing a run directory for item IN-9 failed 3 times in a row (last: worktree_failed).",
+    "choices": [
+      "keep waiting"
+    ],
+    "recommended": "keep waiting",
+    "deadline": null,
+    "urgency": "normal",
+    "quick_replies": []
+  },
+  "spec": {
+    "v": 1,
+    "category": "需要你处理",
+    "summary": "条目 IN-9 无法准备（worktree_failed）",
+    "body": "Preparing a run directory for item IN-9 failed 3 times in a row (last: worktree_failed).",
+    "actions": [
+      {
+        "label": "继续等待（建议）",
+        "event": "hitl_answer",
+        "context": {
+          "hitl_id": "H-0a1b2c3d",
+          "choice": "keep waiting"
+        },
+        "style": "primary",
+        "text": "/answer H-0a1b2c3d keep waiting"
+      }
+    ],
+    "footer": {
+      "hint": "也可以回复「H-0a1b2c3d 选项」"
+    }
+  }
+}

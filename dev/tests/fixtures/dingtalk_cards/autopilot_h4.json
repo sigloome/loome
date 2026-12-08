@@ -1,0 +1,47 @@
+{
+  "item": {
+    "id": "H-0a1b2c3d",
+    "hitl_type": "acceptance_release",
+    "title": "Branch ready for IN-7",
+    "body": "Run r-1 finished: branch feat/x in loome, base main. It has commits and nothing was pushed, merged or deployed; the run directory was removed.",
+    "choices": [
+      "accept",
+      "rework"
+    ],
+    "recommended": null,
+    "deadline": null,
+    "urgency": "normal",
+    "quick_replies": []
+  },
+  "spec": {
+    "v": 1,
+    "category": "待你验收",
+    "summary": "IN-7 的分支已就绪，待验收",
+    "body": "Run r-1 finished: branch feat/x in loome, base main. It has commits and nothing was pushed, merged or deployed; the run directory was removed.",
+    "actions": [
+      {
+        "label": "接受",
+        "event": "hitl_answer",
+        "context": {
+          "hitl_id": "H-0a1b2c3d",
+          "choice": "accept"
+        },
+        "style": "default",
+        "text": "/answer H-0a1b2c3d accept"
+      },
+      {
+        "label": "返工",
+        "event": "hitl_answer",
+        "context": {
+          "hitl_id": "H-0a1b2c3d",
+          "choice": "rework"
+        },
+        "style": "default",
+        "text": "/answer H-0a1b2c3d rework"
+      }
+    ],
+    "footer": {
+      "hint": "也可以回复「H-0a1b2c3d 选项」"
+    }
+  }
+}

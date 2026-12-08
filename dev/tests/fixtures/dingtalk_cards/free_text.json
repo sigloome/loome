@@ -1,0 +1,22 @@
+{
+  "item": {
+    "id": "H-0a1b2c3d",
+    "hitl_type": "clarification",
+    "title": "Which environment should I use?",
+    "body": "Staging or production?",
+    "choices": [],
+    "recommended": null,
+    "deadline": null,
+    "urgency": "normal",
+    "quick_replies": []
+  },
+  "spec": {
+    "v": 1,
+    "category": "待你确认",
+    "summary": "Which environment should I use?",
+    "body": "Staging or production?",
+    "footer": {
+      "hint": "也可以回复「H-0a1b2c3d 你的回答」"
+    }
+  }
+}

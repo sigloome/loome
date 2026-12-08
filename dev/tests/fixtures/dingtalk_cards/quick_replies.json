@@ -1,0 +1,61 @@
+{
+  "item": {
+    "id": "H-0a1b2c3d",
+    "hitl_type": "triage_decision",
+    "title": "IN-3 Fix login",
+    "body": "建议 接受 P2",
+    "choices": [],
+    "recommended": null,
+    "deadline": null,
+    "urgency": "normal",
+    "quick_replies": [
+      {
+        "label": "接受 P2（建议）",
+        "text": "IN-3 接受"
+      },
+      {
+        "label": "推迟",
+        "text": "IN-3 推迟"
+      },
+      {
+        "label": "💬 展开说说",
+        "text": "IN-3 展开说说"
+      }
+    ]
+  },
+  "spec": {
+    "v": 1,
+    "category": "待你决定",
+    "summary": "IN-3 Fix login",
+    "body": "建议 接受 P2",
+    "actions": [
+      {
+        "label": "接受 P2（建议）",
+        "event": "reply",
+        "context": {
+          "text": "IN-3 接受"
+        },
+        "style": "default",
+        "text": "IN-3 接受"
+      },
+      {
+        "label": "推迟",
+        "event": "reply",
+        "context": {
+          "text": "IN-3 推迟"
+        },
+        "style": "default",
+        "text": "IN-3 推迟"
+      },
+      {
+        "label": "💬 展开说说",
+        "event": "reply",
+        "context": {
+          "text": "IN-3 展开说说"
+        },
+        "style": "default",
+        "text": "IN-3 展开说说"
+      }
+    ]
+  }
+}
