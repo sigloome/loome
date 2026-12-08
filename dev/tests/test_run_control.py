@@ -210,6 +210,15 @@ class RetryTests(Cli):
         self.tick()
         self.assertEqual(self.launched[0][0][:2], ["run", "start"])
 
+    def test_runctl_ac3_launch_failure_without_a_session_starts_again(self):
+        """[RUNCTL.AC3] a run whose host was picked but whose agent exited before any session
+        (e.g. agy exit 2 on a bad argv) has nothing to resume, so retry starts it fresh."""
+        self.mk("r1", "manual", error_code="exit_2", host="antigravity", start_args=dict(STARTED))
+        out = autopilot.retry(self.sr, "r1")
+        self.assertFalse(out["resume"])
+        self.tick()
+        self.assertEqual(self.launched[0][0][:2], ["run", "start"])
+
     def test_runctl_ac3_a_live_process_refuses_retry(self):
         """[RUNCTL.AC3] retry never starts a second writer on a session whose process is alive."""
         self.started_row("r1", "manual", error_code="stopped", pid=os.getpid())

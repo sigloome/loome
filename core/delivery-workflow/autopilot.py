@@ -1340,7 +1340,9 @@ def retry(state_root: Path | str, run_id: str) -> dict:
         raise AutopilotError(f"{run_id} still has a live process; `run stop` it first", "invalid")
     sa = _sa(row)
     ap = _ap(sa)
-    if row.get("host") or row.get("session_id"):
+    # Only a recorded session can be resumed; a host whose agent exited before any session
+    # (a launch failure) has nothing to resume, so the tick starts the run again.
+    if row.get("session_id") or sa.get("session_id"):
         msgs = _queued_messages(sr, run_id)
         ap["resume"] = {"prompt_file": _prompt_file(sr, f"{run_id}-retry",
                                                     "\n\n".join([RESUME_PREAMBLE, *(t for _p, t in msgs)])),
