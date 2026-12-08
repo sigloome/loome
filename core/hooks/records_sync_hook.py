@@ -9,8 +9,9 @@ turn is a natural point to publish what the turn wrote. The debounced sync holds
 overlapping turns coalesce into one push.
 
 Skips silently when: the host says the stop hook is already active, no user install, `"sync":
-{"auto": false}` or `LOOME_RECORDS_SYNC=0`, environment `bot` (bots sync synchronously), neither
-the env repo nor the central repo has an upstream, or the store is not newer than `last_push_at`.
+{"auto": false}` or `{"push": false}` or `LOOME_RECORDS_SYNC=0`, environment `bot` (bots sync synchronously), neither
+the env repo nor the central repo has an upstream, or the store is not newer than both `last_push_at` and the hook's own last start
+(`records-sync-hook.json`), so a failing sync is retried only after a new write.
 Never blocks or fails the turn and prints nothing.
 """
 
@@ -20,11 +21,13 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 INSTALL_ROOT = HERE.parent.parent
 DEBOUNCE_SECONDS = 30
+STAMP_NAME = "records-sync-hook.json"
 
 
 def _load_install():
@@ -49,20 +52,38 @@ def _store_mtime(db: Path) -> float:
 def due(user, *, common, extensions, sync) -> bool:
     if (os.environ.get("LOOME_RECORDS_SYNC") or "").strip().lower() in ("0", "false", "off", "no"):
         return False
-    if not user.ledger.is_file() or not sync.settings(user.root)["auto"]:
+    if not user.ledger.is_file():
+        return False
+    cfg = sync.settings(user.root)
+    if not cfg["auto"] or not cfg["push"]:
         return False
     if (extensions.environment(user.root).get("env") or "local") == "bot":
         return False
     repos = [r for r in (sync.env_repo(user), sync.central_repo(user)) if r is not None]
     if not any(sync.upstream(r) for r in repos):
         return False
-    changed = _store_mtime(common.resolve_state_root(user)[0] / "data" / "loome.db")
-    last = sync.read_records_sync_state(user).get("last_push_at") or 0
-    try:
-        last = float(last)
-    except (TypeError, ValueError):
-        last = 0.0
+    state_root = common.resolve_state_root(user)[0]
+    changed = _store_mtime(state_root / "data" / "loome.db")
+    # A failing sync is retried only after a new write, not on every turn.
+    marks = [sync.read_records_sync_state(user).get("last_push_at"), _read_stamp(state_root)]
+    last = 0.0
+    for m in marks:
+        try:
+            last = max(last, float(m or 0))
+        except (TypeError, ValueError):
+            pass
     return changed > last
+
+
+def _stamp_path(state_root: Path) -> Path:
+    return state_root / STAMP_NAME
+
+
+def _read_stamp(state_root: Path):
+    try:
+        return json.loads(_stamp_path(state_root).read_text(encoding="utf-8")).get("spawned_at")
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _spawn(user, sync) -> None:
@@ -82,6 +103,8 @@ def handle(payload: dict, *, user=None, spawn=_spawn) -> str:
     user = user or common.user_scope()
     if not due(user, common=common, extensions=extensions, sync=sync):
         return "skipped"
+    stamp = _stamp_path(common.resolve_state_root(user)[0])
+    stamp.write_text(json.dumps({"spawned_at": time.time()}) + "\n", encoding="utf-8")
     spawn(user, sync)
     return "started"
 

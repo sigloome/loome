@@ -31,7 +31,7 @@ class RecordsSyncHookTests(unittest.TestCase):
         ledger = self.tmp / "ledger.json"
         ledger.write_text("{}")
         self.user = SimpleNamespace(root=self.tmp, ledger=ledger)
-        self.cfg = {"auto": True}
+        self.cfg = {"auto": True, "push": True}
         self.env = {"env": "local"}
         self.state_doc = {"last_push_at": 0}
         self.upstreams = {"origin/main"}
@@ -86,6 +86,21 @@ class RecordsSyncHookTests(unittest.TestCase):
             self.assertEqual(self.run_hook(), "skipped")
         self.assertEqual(self.run_hook({"stop_hook_active": True}), "skipped")
         self.assertEqual(self.spawned, [])
+
+    def test_rs_6_push_off_skips(self):
+        self.cfg["push"] = False
+        self.assertEqual(self.run_hook(), "skipped")
+
+    def test_rs_7_failed_sync_not_retried_until_a_new_write(self):
+        self.assertEqual(self.run_hook(), "started")
+        self.assertEqual(self.run_hook(), "skipped")  # last_push_at unchanged: the sync failed
+        later = time.time() + 120
+        os.utime(self.db, (later, later))
+        self.assertEqual(self.run_hook(), "started")
+
+    def test_rs_8_bad_last_push_at_is_ignored(self):
+        self.state_doc["last_push_at"] = "oops"
+        self.assertEqual(self.run_hook(), "started")
 
     def test_rs_5_registered_on_the_stop_event(self):
         pointers = json.loads((REPO / "core/hooks/pointers.json").read_text(encoding="utf-8"))["pointers"]
