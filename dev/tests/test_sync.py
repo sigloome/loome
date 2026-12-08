@@ -712,6 +712,7 @@ class OtherEnvironmentTests(SyncTestCase):
         self.assertNotIn("records.loome.jsonl", doc.stdout)
 
     def test_non_local_envs_without_person_on_fresh_home(self):
+        proj_head = self.g(self.project_remote, "rev-parse", "main").stdout
         for env_name in ("cloud", "bot", "colleague"):
             with self.subTest(env_name=env_name):
                 h, env = self.home_env(f"fresh-{env_name}")
@@ -721,6 +722,10 @@ class OtherEnvironmentTests(SyncTestCase):
                 self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
                 self.assertIn(f"none (environment {env_name}: no person layer", p.stdout)
                 self.assertFalse((h / "code/loome-env").exists())
+                # IN-1554f090: first init on a fresh home leaves stable records untouched (no noise commit).
+                self.assertEqual(self.g(target, "rev-parse", "HEAD", env=env).stdout, proj_head)
+                self.assertEqual(self.g(target, "status", "--porcelain", env=env).stdout, "")
+                self.assertEqual(self.records(target / PROJECT_RECORDS)[0], {"type": "meta", "schema": 1})
                 self.ok(self.loome("doctor", "--user", env=env))
 
 

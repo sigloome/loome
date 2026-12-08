@@ -244,6 +244,18 @@ class InitTests(InitTestCase):
                          str(code_b / "loome-env"))
         self.ok(self.loome("doctor", "--user", env=env_b))
         self.assertEqual(sh(target_b, "git", "status", "--porcelain", env=env_b).stdout, "")
+        # IN-1554f090: first init on a new machine re-exports stable records (no at/device in
+        # line 1), so neither the project repo nor the env repo gets a noise commit.
+        self.assertEqual(sh(target_b, "git", "rev-parse", "HEAD", env=env_b).stdout,
+                         sh(self.target, "git", "rev-parse", "HEAD", env=self.env).stdout)
+        proj_recs_b = (target_b / ".loome/records.loome.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(proj_recs_b, (self.target / ".loome/records.loome.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(proj_recs_b.splitlines()[0]), {"type": "meta", "schema": 1})
+        self.assertEqual(sh(code_b / "loome-env", "git", "rev-parse", "HEAD", env=env_b).stdout,
+                         sh(env_repo, "git", "rev-parse", "HEAD", env=self.env).stdout)
+        env_recs_b = (code_b / "loome-env/records.loome.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(env_recs_b, (env_repo / "records.loome.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(env_recs_b.splitlines()[0]), {"type": "meta", "schema": 1})
 
     def test_dry_run_writes_nothing(self):
         p = self.init("--dry-run")
