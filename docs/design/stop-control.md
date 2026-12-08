@@ -1,0 +1,98 @@
+# Stop control: an issue stops only at a real HITL gate or when done
+
+Status: proposal (2026-12-08, revised the same day after the user widened the goal), awaiting the user's decision. Nothing here is built; no code or settings changed.
+
+Goal (user's words, 2026-12-08): "用 loome 管理整个流程，来保证每个 issue 都只在确实需要 hitl 或者完成时停下，而不要被不必要的权限请求或者没意义地停下".
+
+So the unit is the **issue run**, and every time it stops, the stop must be one of two legal kinds:
+
+- **DONE**: the issue's completion evidence holds (delivery status, checks, verification);
+- **HITL**: a hard gate from `asking-the-user.md` / tiers T2–T7 of [autopilot-and-hitl-loop.md](autopilot-and-hitl-loop.md) §6, an explicit user pause, a real product/architecture decision, or a conflict with a recorded decision.
+
+Every other stop is **avoidable** and has one of three causes: an unnecessary **question**, an unnecessary **permission prompt**, or a **pointless stop** (turn ends mid-chain with nothing asked, "shall I continue?", waiting on something the agent could do).
+
+## 1. Current state
+
+| Piece | Acts on | Blocks? |
+| --- | --- | --- |
+| `rm-guard`, `secret-guard`, `commit-gate`, `doc-size` | effects (tool calls, files) | yes |
+| `capture-prompt/stop/ask`, `signal_hook`, `feedback-trigger` | turns, tool errors | no (record only) |
+| `core/decisions/` review/record | user answers → decision store | no (on demand) |
+| `core/handoff/hitl.py` | HITL items with deadline and "do not" default for hard gates | n/a (autopilot) |
+| `asking-the-user.md` `HITL-1..7`, EQ/SKIP/GATE | rule text | no (model compliance) |
+| `auditing-permission-prompts` (`scripts/audit.py`) | permission prompts and "继续" nudges, after the fact | no |
+| autopilot design (tiers T0–T7, ceiling T1, run store) | unattended runs | designed, phase 1 not built |
+
+Nothing knows which issue a stop belongs to, nothing checks *why* a turn ended, and nothing checks questions.
+
+Where stops come from, and where a hook can see them before the user does:
+
+| Stop cause | Channel | Hook point |
+| --- | --- | --- |
+| question | reply body | Stop (`last_assistant_message`; `decision: block` makes the agent continue; text already shown) |
+| question | Desktop next-step box (`mcp__ccd_turn__wrap_up` `ask`) | PreToolUse on that MCP tool: deny before the box is drawn |
+| question | `AskUserQuestion` | PreToolUse deny |
+| question | relayed between sessions | PreToolUse on `SendMessage` in the relaying session |
+| permission prompt | host approval dialog | permission rules, sandbox, PreToolUse allow/deny, PermissionRequest hook, auto-mode classifier |
+| pointless stop | turn ends with no question and no DONE | Stop hook only |
+
+## 2. Numbers from this machine (aggregates only)
+
+**Questions** (capture ledger, ~3 weeks; 2,223 entries, 495 user prompts, 29 AskUserQuestion events): 210 user replies answered a question in the previous assistant message. 29 (14%) were "按推荐/可以", 24 (11%) a go-ahead on a reversible local step, 14 (7%) a go-ahead on a gated action (push, merge, deploy, DDL), 91 (43%) substantive answers, the rest follow-ups or unclassified. About **a quarter of questions were avoidable** under the existing rules. In 1.1.2, 55 of 645 recorded decisions adopt a recommendation and 9 were already settled by the progress session "按用户授权的原则" without asking.
+
+**Permission prompts** (`audit.py --days 21`, both hosts; 1,391 prompts in 947 sessions):
+
+| Host | Fixable (rubric B: equivalent approval-free route or a narrow allow rule exists) | Keep human (C) |
+| --- | --- | --- |
+| Antigravity | 908 — almost all "path outside project" (possible shell-syntax trigger) | 40 |
+| Claude Code | 78 — mainly `rm -rf` on temp/rebuildable dirs (56), writes, `cd … && git` | 363 — `git push` 81, `rm -rf` 43, `start_session` cards 88, question tool 163, destructive git 14 |
+
+So permission noise is dominated by **one Antigravity pattern** (fixable by rules, no model) and, on Claude Code, by prompts that should stay but partly come from the same avoidable questions (163 question-tool prompts) and session-offer cards (88).
+
+**Pointless stops** ("继续"-type nudges found by the audit, 31): waited for a user physical step 10, background task 5, stopped mid-task without asking 5, asked to proceed in text 3, wrap_up go-ahead 2, short reply to a question 5, quota 1. Roughly **10 of 31 are truly pointless** (mid-task stop, "proceed?" in text or wrap_up); the physical-step and quota ones are legitimate but could be turned into HITL items that do not block other work.
+
+Caveats: keyword classification, counts indicative only. Wait times are measured for 9 prompts (median 128 s), so time lost is not yet quantifiable.
+
+## 3. Prior art (reuse)
+
+- Claude Code: Stop/SubagentStop `decision: block` + reason (guard with `stop_hook_active`); PreToolUse `permissionDecision` on any tool, MCP included; hook `type: "prompt"` (small model judges hook input) and `type: "agent"` (subagent that can read files, e.g. query the decision store); auto mode classifier with fixed always-ask categories; permission allow rules.
+- Codex CLI: approval policies (`untrusted`/`on-request`/`never`) plus sandbox, "approve for session" memory; hooks exist in recent versions but turn-end blocking must be checked per version. Antigravity: loome's adapter rules; no turn-end block known.
+- Frameworks: LangGraph `interrupt()` + checkpoint resume; OpenAI Agents SDK `needs_approval` with remembered approvals; Cline/Roo auto-approve per category with a request cap. Shared pattern: **category policy + remembered choices + a non-overridable dangerous list**. None checks free-text questions or idle stops; that is loome's part. loome already has the remembered choices (decision store) and the dangerous list (tiers T2–T7, `hitl.py` "do not").
+
+## 4. Design: a stop contract per issue
+
+One rule, enforced in code: **a turn that belongs to an issue run may end only with a stop reason** — `done` (with evidence) or `hitl` (gate class + one question with a recommendation, opened as a `hitl.py` item). Hard-gate detection runs first, in plain code (tool names, command classes, tier mapping, `hitl.py` gate classes, explicit pause words); whatever it matches always reaches the user. Models may only *remove* a stop, never answer a gated question or approve a gated effect.
+
+Three levers, one per cause:
+
+1. **Permission prompts → rules, not models.** Turn `audit.py` from an on-demand report into a recurring job whose B-class output becomes proposed allow rules / EQ spellings per host (user approves each, as today). The Antigravity "path outside project" pattern alone is ~65% of all prompts. C-class stays.
+2. **Questions → question check** at Stop and at PreToolUse on `wrap_up` / `AskUserQuestion` / `SendMessage`: avoidable-continue, adopt-recommendation, or already answered by an in-force decision (`data q`) → deny with "proceed under HITL-3 / D-xxx, report it".
+3. **Pointless stops → completion check** at Stop: the turn has no question and the issue is not DONE (delivery status / `following-development-process` evidence) and no HITL item is open → block with "next ready step is …". Waiting on a physical step or quota becomes a HITL item and the run continues with independent work (`HITL-5`).
+
+Issue binding: the run store from the autopilot design (or, attended, the session's linked requirement/intake id) gives each session an issue id; the ledger, audit and HITL items are keyed by it, so per-issue reports show "stops: n done, n hitl, n avoidable (by cause)".
+
+## 5. Options, thin to thick
+
+| | A. Measure | B. Bounce back | C. Policy auto-answer |
+| --- | --- | --- | --- |
+| What | per-issue stop ledger: classify every stop (done / hitl / avoidable by cause) offline; permission audit on a schedule with rule proposals | A + Stop and PreToolUse hooks deny avoidable questions and pointless stops, once per turn, for categories A proved ≥95% precise | B + user-owned category policies ("adopt recommendation for UI details in 1.1.2") auto-answer and record `decided_by: policy:<id>` |
+| Removes | nothing directly; permission rules the user approves remove most Antigravity prompts | ~25% of questions, ~1/3 of "继续" nudges, already-answered repeats | recommendation-adoption questions with real options |
+| False-stop risk | none | agent continues where the user wanted a say; mitigated by precision threshold, one bounce per turn, an end-of-turn "decided under rule X" list, pause and decision conflicts as hard gates | policy drift; mitigated by expiry, digest, revoke; policies cannot name hard-gate classes (schema refuses) |
+| Cost per turn | 0 (offline; a few cents a week of small-model labelling) | asking turns: small-model prompt hook 1–3 s, ~1–2k tokens; store lookup via agent hook 5–15 s; plus one continuation when bounced | as B |
+| Hosts | all with capture adapters (Claude Code, Desktop, Codex, Antigravity) | Claude Code CLI and Desktop fully; Codex where turn-end hooks block, else A; Antigravity A plus rules | as B |
+
+## 6. Recommendation and first step
+
+Do **A** now, with the permission-rule lever, because it needs no model in the loop and covers the largest cause; move each category to **B** when A's numbers justify it; C is a later decision.
+
+First step:
+1. Issue binding: tag ledger and audit records with the session's issue id (requirement / intake / run id) where known.
+2. `capture-ask-pre`: record-only PreToolUse on `mcp__ccd_turn__wrap_up|AskUserQuestion|SendMessage` so structured asks and relays are captured.
+3. A `stops report` command: classify each stop (code-level hard-gate check first, then a small-model label), join with the user's reply, print per issue and per cause with precision.
+4. Schedule `audit.py` weekly; propose the Antigravity path rule and Claude Code temp-`rm` EQ spelling first.
+
+Open questions for the user:
+- Q1: Accept A plus the permission-rule lever as step one?
+- Q2: In B, is one bounce per turn plus an end-of-turn "decided under rule X" list enough visibility?
+- Q3: Which completion evidence counts as DONE for an attended issue (delivery status, passing checks, user acceptance)?
+- Q4: Relayed questions: check at the dev session, the progress session, or both?
