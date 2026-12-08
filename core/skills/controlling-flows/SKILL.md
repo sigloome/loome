@@ -7,9 +7,9 @@ metadata:
 
 # Controlling flows
 
-loome is the core of the flow; the CLI plus this skill let any agent host (Claude Code, Codex, agy, agents inside other tools) read and control flows. The workbench is only a read-only view of the same data and controls nothing.
+loome is the core of the flow; the CLI plus this skill let any agent host (any agent host) read and control flows. The workbench is only a read-only view of the same data and controls nothing.
 
-`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. Every command below is `python3 -B <loome>/core/delivery-workflow/delivery.py <args>`, run as one plain command with that full prefix (no `cd`, shell variables, loops, pipes or redirects). Output is a JSON envelope `{"ok","data","schema","warnings"}`; `--json` is accepted for symmetry. Run `<command> --help` for exact flags. The table omits the `python3 -B <loome>/core/delivery-workflow/delivery.py` prefix.
+`<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. Every command below is `python3 -B <loome>/core/delivery-workflow/delivery.py <args>`, run as one plain command with that full prefix (no `cd`, shell variables, loops, pipes or redirects). Output is a JSON envelope `{"ok","data","schema","warnings"}`; `hitl list` and `autopilot status` also accept `--json`, which changes nothing. Run `<command> --help` for exact flags. The table omits the `python3 -B <loome>/core/delivery-workflow/delivery.py` prefix.
 
 ## Commands
 
@@ -19,7 +19,7 @@ Read commands are safe to run any time. Write commands change shared state.
 | --- | --- | --- |
 | Whole picture (intake, iterations, runs, HITL, leases, quota, admission) | `status` | no |
 | Admission, slots, runs by status, open HITL | `autopilot status` | no |
-| Intake queue / one item / next ready auto-start item | `intake list [--view ready\|decide\|triage] [--status …] [--no-sync]`, `intake show <ref>`, `intake next` | no (cross-machine sync is skipped with `--no-sync`) |
+| Intake queue / one item / next ready auto-start item | `intake list [--view ready\|decide\|triage] [--status …] [--no-sync]`, `intake show <ref>`, `intake next` | local store sync only; add `--no-sync` for a pure read |
 | Iterations, tasks, decisions | `data q --kind iteration\|task\|decision --brief [--text … --linked <iteration> --limit N]`, `data get <ref> …`, `tasks <iteration>` | no |
 | Runs | `run list [--status … --limit N]` | no |
 | HITL questions (open, or `--all`) / one item | `hitl list [--all]`, `hitl show <H-id>` | no |
@@ -29,8 +29,8 @@ Read commands are safe to run any time. Write commands change shared state.
 | Send queued HITL items to their exits | `hitl flush` | yes |
 | Message a run | `run send <run_id> --text <text>` | yes |
 | Stop / retry a run | `run stop <run_id>`, `run retry <run_id>` | yes |
-| Start work on an intake item | `intake start <ref> --by <who> (--key <id> \| --iteration <ref>)` (creates or links the iteration); to start its agent run now: `autopilot tick --intake <ref>` | yes |
-| Accept or send back a ready branch | `hitl list`, then `hitl answer <H-id> accept\|rework --by <who> [--text <why>]` on the item titled "Branch ready for <ref>" | yes |
+| Start work on an intake item | `intake start` and `intake next` belong to `triaging-intake` (IN-8 to IN-10); once the item has an iteration, start or restart its agent run with `autopilot tick --intake <ref>` | yes |
+| Record the owner's verdict on a ready branch | `hitl list`, then `hitl answer <H-id> accept\|rework --by <who> [--text <why>]` on the item titled "Branch ready for <ref>". The item is informational: the answer only records the verdict and starts nothing | yes |
 
 ## Rubric
 
@@ -39,12 +39,12 @@ When: `R` reading, `W` writing or controlling, `A` always.
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
 | CF-1 | Every flow read and write goes through `delivery.py` commands as in the table; no store file, run row, lease file or HITL item is edited by hand, and no state is inferred from the workbench page. | A | Must-fix |
-| CF-2 | Reading starts at `status` (or `autopilot status` when `status` is unavailable), then narrows with the specific list or show command; `--no-sync` is added to `intake` reads when only a quick look is needed. | R | Suggestion |
+| CF-2 | Reading starts at `status` (or `autopilot status` when `status` is unavailable), then narrows with the specific list or show command; `--no-sync` is added to `intake` reads, which otherwise sync the local store with other machines. | R | Suggestion |
 | CF-3 | Records are named by `number` (`IN-…`, `D-…`, `H-…`, run id) in reports, and by `alias` only when there is no number. | A | Must-fix |
 | CF-4 | Before a write command, the target is re-read (`run list`, `hitl show`, `intake show`) and the write is made only if the current state still matches what the action assumes. | W | Must-fix |
 | CF-5 | A HITL question is answered only with one of its own choices (or free text when it has none), with `--by` naming the real answerer; an agent answers for the owner only when the owner's words in this session decide it, and otherwise surfaces the question with a recommendation (hard HITL gates in `router.md`). | W | Must-fix |
-| CF-6 | `accept` on a ready branch is made only on the owner's decision; it does not merge or push by itself, so merging still follows the normal merge gate. `rework` carries `--text` saying what to change. | W | Must-fix |
+| CF-6 | The verdict on a ready branch is recorded only on the owner's decision. Answering `accept` or `rework` only records it: it neither merges, pushes nor sends the branch back (the run is already finished). To actually rework, record `rework` with `--text` saying what to change, then start a new run for the intake item with `autopilot tick --intake <ref>`, and say so in the report; merging follows the normal merge gate. | W | Must-fix |
 | CF-7 | `run stop`, `run retry` and `run send` name one run id read from `run list` in this session; stop is used only when the owner asked or the run is clearly stuck, and a run in `manual` status is not retried without first reading why. | W | Must-fix |
-| CF-8 | Starting work on an intake item first passes the intake rules (`triaging-intake` IN-8 to IN-10: accepted, bug has a reproduction, no open trigger or unresolved `depends_on`); the iteration is created or linked with `intake start`, and the agent run is started with `autopilot tick --intake <ref>`, not by hand-assembled `run start` calls. | W | Must-fix |
+| CF-8 | Starting work on an intake item follows `triaging-intake` (IN-8 to IN-10: accepted, bug has a reproduction, no open trigger or unresolved `depends_on`; `intake start` creates or links the iteration); this skill only adds the run: `autopilot tick --intake <ref>`, not hand-assembled `run start` calls. | W | Must-fix |
 | CF-9 | `hitl flush` and `autopilot tick` run only when the owner asked or the project's automation does so; they send items outward and start work, so they are not used to "refresh" a view. | W | Must-fix |
 | CF-10 | The report after a write names the command run, the record it touched and the resulting state (read back), not just that it ran. | W | Suggestion |

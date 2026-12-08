@@ -45,14 +45,15 @@ class AgentsMdTests(LoomeTestCase):
         self.assertEqual((self.home / ".claude/CLAUDE.md").read_text(), USER_BLOCK)
         self.assertEqual((self.home / ".codex/AGENTS.md").read_text(), USER_BLOCK)
 
-    def test_existing_config_is_not_flipped(self):
+    def test_existing_config_without_the_key_stays_off(self):
         (self.repo / "AGENTS.md").write_text("# Rules\n")
-        self.ok(self.install_repo())
-        self.enable(self.repo / ".loome", on=False)
+        self.start_off(self.install_repo)
+        cfg = self.repo / ".loome/config/loome.json"
+        cfg.write_text('{"schema": 1, "state_root": null}\n')
         self.ok(self.install_repo())
         self.assertEqual((self.repo / "AGENTS.md").read_text(), "# Rules\n")
-        self.ok(self.install_user())
-        self.enable(self.home / ".loome", on=False)
+        self.start_off(self.install_user)
+        (self.home / ".loome/config/loome.json").write_text('{"schema": 1, "state_root": null}\n')
         self.ok(self.install_user())
         self.assertFalse((self.home / ".codex/AGENTS.md").exists())
 

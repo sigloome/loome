@@ -19,9 +19,10 @@ target or marker:
                   under "mcpServers"), recognised the same way
   managed-file    a whole file whose first line is the loome header
   agents-md       the `<!-- loome -->` ... `<!-- /loome -->` block in a rules
-                  file (AGENTS.md and the like); written unless the install's
-                  config/loome.json sets "agents_md": false (the template of a
-                  new install sets true)
+                  file (AGENTS.md and the like); written when the install's
+                  config/loome.json sets "agents_md": true (the template of a
+                  new install does) or the file does not exist yet; a file
+                  without the key stays off
 
 Some declarations expand into those records instead of naming one directly:
 
