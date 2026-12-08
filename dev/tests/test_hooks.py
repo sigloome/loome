@@ -107,8 +107,10 @@ class RegistrationTests(LoomeTestCase):
                          [self.commands(claude["PreToolUse"])[0], self.commands(claude["PreToolUse"])[2]])
         codex_rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f" --host codex'
         self.assertEqual(self.commands(codex["SessionStart"]), [codex_rules_cmd])
-        self.assertEqual(self.commands(codex["UserPromptSubmit"]), self.commands(claude["UserPromptSubmit"]))
-        # Codex skips the stop-control hooks (stop-judge, stop-judge-ask, stop-bind).
+        # Codex skips the stop-control hooks (stop-judge, stop-judge-ask, stop-bind, stop-bind-prompt).
+        self.assertIn('stop_judge.py"; [ -f "$f" ] || exit 0; exec python3 "$f" prompt',
+                      self.commands(claude["UserPromptSubmit"])[-1])
+        self.assertEqual(self.commands(codex["UserPromptSubmit"]), self.commands(claude["UserPromptSubmit"])[:-1])
         self.assertIn('exec python3 "$f" stop', self.commands(claude["Stop"])[-1])
         self.assertIn("stop_judge.py", self.commands(claude["Stop"])[-1])
         self.assertEqual(self.commands(codex["Stop"]), self.commands(claude["Stop"])[:-1])

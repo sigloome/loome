@@ -2,5 +2,6 @@
   "recommended_mark": "(recommended)",
   "action_gates": {"create_pr": "outbound", "merge": "shared_branch"},
   "local_actions": ["commit", "verify", "archive", "new_session"],
-  "session_list_id_env": "CLAUDE_CODE_HOST_SESSION_ID"
+  "session_list_id_env": "CLAUDE_CODE_HOST_SESSION_ID",
+  "session_id_env": "CLAUDE_CODE_SESSION_ID"
 }

@@ -106,9 +106,36 @@ def report(sr: Path, *, days: int | None = None, issue: str | None = None, now: 
                     "no_criteria": ref in known and not known[ref].get("criteria")}
               for ref, row in sorted(per_issue.items())}
     out = {"stops": total, "days": days, "modes": store.load_modes(sr), "issues": issues,
-           "by_cause": dict(sorted(per_cause.items()))}
+           "by_cause": dict(sorted(per_cause.items())), "coverage": coverage(sr, days=days, now=now)}
     out["text"] = render_report(out)
     return out
+
+
+def coverage(sr: Path, *, days: int | None = None, now: dt.datetime | None = None) -> dict:
+    """How many of the sessions seen stopping are bound, and by which source. A session counts once,
+    by its latest stop; its source is that of the binding holding it now (`run`: an autopilot run
+    found through the run store, which has no binding of its own)."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    latest: dict[str, Any] = {}
+    for rec in store.read_records(sr):
+        if rec.get("channel") in ("resume", "bind") or not rec.get("session"):
+            continue
+        if days is not None:
+            age = store._age_s(rec.get("ts"), now)
+            if age is None or age > days * 86400:
+                continue
+        latest[rec["session"]] = rec.get("issue")
+    source_of = {sid: store.binding_source(b) for issue in store.load_issues(sr).values()
+                 for b in issue.get("sessions", []) for sid in b.get("ids", [])}
+    by_source: Counter = Counter()
+    for session, ref in latest.items():
+        if ref:
+            by_source[source_of.get(session, "run")] += 1
+    bound = sum(by_source.values())
+    total = len(latest)
+    return {"sessions": total, "bound": bound, "unbound": total - bound,
+            "unbound_share": round((total - bound) / total, 3) if total else None,
+            "by_source": dict(sorted(by_source.items()))}
 
 
 def render_report(r: dict) -> str:
@@ -121,6 +148,11 @@ def render_report(r: dict) -> str:
         lines += [f"  {cls}\t{n}" for cls, n in row["by_cause"].items()]
     lines.append("by cause:")
     lines += [f"  {cls}\t{n}" for cls, n in r["by_cause"].items()]
+    cov = r.get("coverage") or {}
+    if cov.get("sessions"):
+        lines.append(f"binding coverage: {cov['bound']} of {cov['sessions']} sessions bound, "
+                     f"{cov['unbound']} unbound ({cov['unbound_share']:.0%})")
+        lines += [f"  {src}\t{n}" for src, n in cov["by_source"].items()]
     return "\n".join(lines)
 
 
@@ -341,9 +373,21 @@ def index_entries(records: list[dict]) -> list[dict]:
         ref = rec.get("number") or rec.get("alias")
         if not ref:
             continue
-        keys = [k for k in [rec.get("number"), rec.get("alias"), *(data.get("legacy") or [])] if isinstance(k, str) and k]
+        data = {**{k: rec[k] for k in ("status", "workdir", "acceptance", "legacy") if k in rec}, **data}
+        keys = [k for k in [rec.get("number"), rec.get("full_number"), rec.get("alias"), *(data.get("legacy") or [])]
+                if isinstance(k, str) and k]
         out.append({"ref": ref, "keys": sorted(set(keys)), "workdir": data.get("workdir"),
                     "acceptance": data.get("acceptance") or [], "status": data.get("status")})
+    return out
+
+
+def index_records(db) -> list[dict]:
+    """The records the index is built from: iterations and intake items (`db`: a record-store client)."""
+    out = list(db.q(kind="iteration", limit=2000) or [])
+    try:
+        out += list(db.q(kind="intake", limit=2000) or [])
+    except Exception:  # noqa: BLE001 - a store without intake items indexes its iterations
+        pass
     return out
 
 
@@ -370,14 +414,74 @@ def _transcript_ports(adapters_root: Path | None = None) -> list:
     return ports
 
 
+def _session_ports(adapters_root: Path | None = None) -> list:
+    """The installed adapters' session-family ports (`adapters/<host>/stops/sessions.py`):
+    `sessions(env, since_days=)` and `lineage(listed, env)`."""
+    import importlib.util  # noqa: PLC0415
+    root = Path(adapters_root) if adapters_root else Path(os.environ.get(ADAPTERS_ENV) or LOOME_ROOT / "adapters")
+    ports = []
+    for path in sorted(root.glob("*/stops/sessions.py")):
+        spec = importlib.util.spec_from_file_location(f"loome_stops_sessions_{path.parent.parent.name.replace('-', '_')}", path)
+        try:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        except Exception:  # noqa: BLE001 - a port that does not load knows no family
+            continue
+        if hasattr(mod, "sessions") and hasattr(mod, "lineage"):
+            ports.append(mod)
+    return ports
+
+
+def host_env(name: str, adapters_root: Path | None = None, env: dict | None = None) -> str | None:
+    """The value of the environment variable an adapter names in `stops/shapes.json` under `name`
+    (`session_id_env`, `session_list_id_env`): how a command learns which session calls it."""
+    root = Path(adapters_root) if adapters_root else Path(os.environ.get(ADAPTERS_ENV) or LOOME_ROOT / "adapters")
+    env = os.environ if env is None else env
+    for path in sorted(root.glob("*/stops/shapes.json")):
+        try:
+            var = json.loads(path.read_text(encoding="utf-8")).get(name)
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(var, str) and var and env.get(var):
+            return env[var]
+    return None
+
+
+def declare(sr: Path, key: str, *, adapters_root: Path | None = None, env: dict | None = None) -> dict:
+    """`stops bind <issue>` with no session named: the calling session declares its own issue."""
+    res = store.declare(sr, key, session=host_env("session_id_env", adapters_root, env),
+                        listed=host_env("session_list_id_env", adapters_root, env))
+    store.append_record(sr, {"ts": store.now_iso(), "host": "cli", "session": host_env("session_id_env", adapters_root, env),
+                             "issue": res["ref"], "channel": "bind", "class": "bind:declared", "rule": "declared",
+                             "no_criteria": bool(res.get("no_criteria"))})
+    return res
+
+
 def backfill(sr: Path, *, days: int = 3, adapters_root: Path | None = None, env: dict | None = None) -> dict:
     """Bind the sessions that already exist (the hosts' transcripts of the last `days` days) the way
-    a new session is bound. Returns counts and, per unbound reason, how many stayed unbound."""
-    out: dict[str, Any] = {"sessions": 0, "already_bound": 0, "bound": 0, "unbound": 0,
-                           "unbound_by_reason": Counter(), "bound_by_via": Counter(), "no_criteria": 0, "issues": set()}
+    a new session is bound: by its own directory and branch, else by the issue key in its first
+    prompt, else by the session it was started from. Returns counts by source and, per reason,
+    how many stayed unbound."""
+    env = os.environ if env is None else env
+    out: dict[str, Any] = {"sessions": 0, "already_bound": 0, "bound": 0, "unbound": 0}
+    by_via: Counter = Counter()
+    by_source: Counter = Counter()
+    bound_refs: set[str] = set()
+    pending: dict[str, str] = {}  # session -> why it is still unbound
+
+    def took(session: str, res: dict) -> None:
+        kind = res["via"] if res.get("via") in ("inherited", "prompt_key") else "auto"
+        store.append_record(sr, {"ts": store.now_iso(), "host": "backfill", "session": session, "issue": res["ref"],
+                                 "channel": "bind", "class": f"bind:{kind}", "rule": res["via"],
+                                 "no_criteria": bool(res.get("no_criteria"))})
+        by_via[res["via"]] += 1
+        by_source[kind] += 1
+        bound_refs.add(res["ref"])
+        pending.pop(session, None)
+
     for port in _transcript_ports(adapters_root):
         try:
-            paths = port.discover_transcripts(env if env is not None else os.environ, since_days=days)
+            paths = port.discover_transcripts(env, since_days=days)
         except Exception:  # noqa: BLE001 - one host's port failing does not stop the others
             continue
         for path in paths:
@@ -388,30 +492,57 @@ def backfill(sr: Path, *, days: int = 3, adapters_root: Path | None = None, env:
             session, cwd = meta.get("session_id"), meta.get("cwd")
             out["sessions"] += 1
             if not session:
-                out["unbound"] += 1
-                out["unbound_by_reason"]["unreadable"] += 1
+                pending[f"unreadable:{path}"] = "unreadable"
                 continue
             if store.lookup(sr, session, cwd, learn=True):
                 out["already_bound"] += 1
                 continue
             res = store.auto_bind(sr, session, cwd, branch=meta.get("git_branch"))
-            store.append_record(sr, {"ts": store.now_iso(), "host": "backfill", "session": session,
-                                     "issue": res.get("ref"), "channel": "bind",
-                                     "class": "bind:auto" if res["bound"] else "bind:unbound",
-                                     "rule": res.get("via") or res.get("reason"),
-                                     "no_criteria": bool(res.get("no_criteria"))})
+            if not res["bound"] and hasattr(port, "first_prompt"):
+                try:
+                    hit = store.prompt_key(sr, port.first_prompt(path))
+                except Exception:  # noqa: BLE001 - an unreadable prompt is no key
+                    hit = {}
+                if hit.get("ref"):
+                    res = store.bind_as(sr, session, hit["ref"], "prompt_key")
             if res["bound"]:
-                out["bound"] += 1
-                out["bound_by_via"][res["via"]] += 1
-                out["issues"].add(res["ref"])
+                took(session, res)
             else:
-                out["unbound"] += 1
-                out["unbound_by_reason"][res["reason"]] += 1
+                pending[session] = res["reason"]
+    # Inheritance: a session still unbound takes the issue of the nearest bound session it was started from.
+    for port in _session_ports(adapters_root):
+        try:
+            entries = [e for e in port.sessions(env, since_days=days) if isinstance(e, dict)]
+        except Exception:  # noqa: BLE001
+            continue
+        for e in entries:  # the list id of an already bound session, for the watchdog
+            if e.get("session") and e.get("listed"):
+                found = store.lookup(sr, e["session"], None, learn=False)
+                if found and found["via"] == "session":
+                    store.note_listed_id(sr, found["issue"]["ref"], e["session"], e["listed"])
+        for _ in range(8):  # parents before children, however the list is ordered
+            progressed = False
+            for e in entries:
+                session = e.get("session")
+                if not session or session not in pending:
+                    continue
+                for parent in port.lineage(e.get("listed"), env):
+                    found = store.lookup(sr, parent.get("session"), None, learn=False, listed=parent.get("listed"))
+                    if found and found["via"] != "run_store":
+                        took(session, store.bind_as(sr, session, found["issue"]["ref"], "inherited",
+                                                    desktop_session=e.get("listed")))
+                        progressed = True
+                        break
+            if not progressed:
+                break
     issues = store.load_issues(sr)
-    out["issues"] = sorted(out["issues"])
-    out["no_criteria"] = sorted(r for r in out["issues"] if not issues.get(r, {}).get("criteria"))
-    out["unbound_by_reason"] = dict(sorted(out["unbound_by_reason"].items()))
-    out["bound_by_via"] = dict(sorted(out["bound_by_via"].items()))
+    out["bound"] = sum(by_source.values())
+    out["unbound"] = len(pending)
+    out["bound_by_source"] = dict(sorted(by_source.items()))
+    out["bound_by_via"] = dict(sorted(by_via.items()))
+    out["unbound_by_reason"] = dict(sorted(Counter(pending.values()).items()))
+    out["issues"] = sorted(bound_refs)
+    out["no_criteria"] = sorted(r for r in bound_refs if not issues.get(r, {}).get("criteria"))
     return out
 
 

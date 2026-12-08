@@ -33,7 +33,10 @@ AUTO_FILE = "auto.json"     # sessions automatic binding could not place, and wh
 INDEX_TTL_S = 600
 AUTO_RETRY_S = 600
 MIN_KEY_LEN = 6             # a shorter issue key is not trusted as a token of a branch or directory name
-CLOSED_STATUSES = ("done", "cancelled", "released")
+CLOSED_STATUSES = ("done", "cancelled", "released", "declined", "duplicate", "archived")
+PROMPTED_FILE = "prompted.json"  # sessions whose first prompt was already looked at
+PROMPTED_TTL_S = 30 * 86400
+SOURCES = ("hand", "auto", "inherited", "declared", "prompt_key")
 CONFIG_REL = ("config", "stop-control.json")
 MODES = ("observe", "enforce")
 CAUSES = ("continue", "adopt_recommendation", "idle")  # the avoidable causes; each has a mode
@@ -224,9 +227,10 @@ def normalize_criteria(items: Any) -> list[dict]:
 
 
 def bind(sr: Path | str, ref: str, *, session: str | None = None, cwd: str | None = None,
-         desktop_session: str | None = None, auto: str | None = None, branch: str | None = None) -> dict:
+         desktop_session: str | None = None, auto: str | None = None, branch: str | None = None,
+         declared: bool = False) -> dict:
     """Bind a session (by id and/or working directory) to an issue. Rebinding moves the session."""
-    if not (session or cwd):
+    if not (session or cwd or desktop_session):
         raise StopsError("bind needs --session or --cwd (or both)", "usage")
     cwd = str(Path(cwd).expanduser().resolve()) if cwd else None
     with _Lock(sr):
@@ -240,6 +244,8 @@ def bind(sr: Path | str, ref: str, *, session: str | None = None, cwd: str | Non
                     b["ids"] = [i for i in b["ids"] if i != session]
                     if not b["ids"] and not b.get("cwd"):
                         continue
+                if declared and b.get("declared") and desktop_session and b.get("desktop_session") == desktop_session:
+                    continue  # the same session declaring again: the new declaration replaces the old
                 kept.append(b)
             other["sessions"] = kept
         issue = _issue(issues, ref, create=True)
@@ -248,6 +254,8 @@ def bind(sr: Path | str, ref: str, *, session: str | None = None, cwd: str | Non
         if auto:
             binding["auto"] = auto  # which record placed the session (`auto_resolve`)
             binding["branch"] = branch  # the branch it was placed on: a switch makes the binding stale
+        if declared:
+            binding["declared"] = True  # the session's agent named its issue itself
         issue["sessions"].append(binding)
         issue["updated_at"] = now_iso()
         _save_issues(sr, issues)
@@ -281,12 +289,14 @@ def _run_store_issue(sr: Path | str, session: str) -> str | None:
     return row[0] if row and row[0] else None
 
 
-def lookup(sr: Path | str, session: str | None, cwd: str | None = None, *, learn: bool = True) -> dict | None:
+def lookup(sr: Path | str, session: str | None, cwd: str | None = None, *, learn: bool = True,
+           listed: str | None = None) -> dict | None:
     """{issue, via, binding} for a session, else None.
 
-    Order: the session id, then the longest bound directory containing `cwd` (the id is then
-    remembered on that binding), then the autopilot run store (`via: run_store`; such a run has
-    no criteria here unless the issue was also set up in stop control).
+    Order: the session id, then the id the host's session list uses (`listed`; a declared binding
+    may know only that one), then the longest bound directory containing `cwd` (the session id is
+    then remembered on that binding), then the autopilot run store (`via: run_store`; such a run
+    has no criteria here unless the issue was also set up in stop control).
     """
     issues = load_issues(sr)
     if session:
@@ -294,6 +304,16 @@ def lookup(sr: Path | str, session: str | None, cwd: str | None = None, *, learn
             for b in issue.get("sessions", []):
                 if session in b.get("ids", []):
                     return {"issue": issue, "via": "session", "binding": b}
+    if listed:
+        for issue in issues.values():
+            for b in issue.get("sessions", []):
+                if b.get("desktop_session") == listed and not b.get("cwd"):
+                    if session and learn:
+                        try:
+                            _learn_listed(sr, issue["ref"], listed, session)
+                        except Exception:  # noqa: BLE001 - remembering the id is an optimisation
+                            pass
+                    return {"issue": issue, "via": "listed", "binding": b}
     if cwd:
         try:
             here = Path(cwd).resolve()
@@ -534,14 +554,14 @@ def sync_from_index(sr: Path | str) -> dict:
         entry = entries.get(ref)
         if not entry:
             continue
-        if entry.get("status") in CLOSED_STATUSES and any(b.get("auto") for b in issue.get("sessions", [])):
+        if entry.get("status") in CLOSED_STATUSES and any(binding_source(b) != "hand" for b in issue.get("sessions", [])):
             with _Lock(sr):
                 issues = load_issues(sr)
-                issues[ref]["sessions"] = [b for b in issues[ref].get("sessions", []) if not b.get("auto")]
+                issues[ref]["sessions"] = [b for b in issues[ref].get("sessions", []) if binding_source(b) == "hand"]
                 _save_issues(sr, issues)
             out["unbound_closed"].append(ref)
         elif (not issue.get("criteria") and entry.get("status") not in CLOSED_STATUSES
-              and any(b.get("auto") for b in issue.get("sessions", []))):  # a hand-bound issue is made ready by hand
+              and any(binding_source(b) != "hand" for b in issue.get("sessions", []))):  # a hand-bound issue is made ready by hand
             criteria = normalize_criteria(entry.get("acceptance"))
             if criteria:
                 mark_ready(sr, ref, criteria)
@@ -561,6 +581,100 @@ def mark_auto_tried(sr: Path | str, session: str, now: dt.datetime | None = None
                 if (_age_s(v, now) or AUTO_RETRY_S) < AUTO_RETRY_S}
         data[session] = now_iso(now)
         _write_private(stops_dir(sr) / AUTO_FILE, json.dumps(data))
+
+
+def _learn_listed(sr: Path | str, ref: str, listed: str, session: str) -> None:
+    with _Lock(sr):
+        issues = load_issues(sr)
+        for b in issues.get(ref, {}).get("sessions", []):
+            if b.get("desktop_session") == listed and not b.get("cwd") and session not in b.setdefault("ids", []):
+                b["ids"].append(session)
+                _save_issues(sr, issues)
+                return
+
+
+def binding_source(b: dict) -> str:
+    """How a binding came to be: by hand, declared by the session, or one of the automatic ways."""
+    if b.get("declared"):
+        return "declared"
+    auto = b.get("auto")
+    return auto if auto in ("inherited", "prompt_key") else "auto" if auto else "hand"
+
+
+def _open_entries(sr: Path | str) -> list[dict]:
+    return [e for e in load_index(sr)["issues"]
+            if isinstance(e, dict) and e.get("ref") and e.get("status") not in CLOSED_STATUSES]
+
+
+def _take_criteria(sr: Path | str, ref: str, entry: dict | None) -> dict:
+    """Give a bound issue without criteria the criteria of its own record, when it has them."""
+    issue = load_issues(sr).get(ref) or {}
+    criteria = normalize_criteria((entry or {}).get("acceptance"))
+    if criteria and not issue.get("criteria"):
+        issue = mark_ready(sr, ref, criteria)
+    return issue
+
+
+def declare(sr: Path | str, key: str, *, session: str | None, listed: str | None) -> dict:
+    """The session's own agent names its issue. `key` must be a key of an open issue in the
+    index (number, alias, requirement id); declaring again moves the session."""
+    if not (session or listed):
+        raise StopsError("no session to bind: this host does not say which session is calling; "
+                         "pass --session <id> or --cwd <worktree>", "usage")
+    key = (key or "").strip()
+    known = [e for e in load_index(sr)["issues"] if isinstance(e, dict) and (e.get("ref") == key or key in (e.get("keys") or []))]
+    if not known:
+        raise StopsError(f"{key!r} is not a known iteration or intake item (run `stops index` after creating one)", "invalid")
+    entries = [e for e in known if e.get("status") not in CLOSED_STATUSES]
+    if not entries:
+        raise StopsError(f"{key!r} is closed ({known[0].get('status')}); nothing to bind", "invalid")
+    if len({e["ref"] for e in entries}) > 1:
+        raise StopsError(f"{key!r} names more than one open issue: {', '.join(sorted({e['ref'] for e in entries}))}", "invalid")
+    ref = entries[0]["ref"]
+    bind(sr, ref, session=session, desktop_session=listed, declared=True)
+    issue = _take_criteria(sr, ref, entries[0])
+    return {"bound": True, "ref": ref, "via": "declared", "no_criteria": not issue.get("criteria")}
+
+
+def _prompt_has(text: str, key: str) -> bool:
+    """`key` stands in `text` as a whole token (not inside a longer word, number or dotted number)."""
+    if not isinstance(key, str) or len(key) < 3 or not re.search(r"[^A-Za-z]", key):
+        return False
+    return re.search(r"(?<![A-Za-z0-9.])" + re.escape(key) + r"(?![A-Za-z0-9]|\.[0-9])", text) is not None
+
+
+def prompt_key(sr: Path | str, text: str | None) -> dict:
+    """The one open issue whose key (number, alias, requirement id) a prompt contains: {ref, entry},
+    else {ref: None, reason}. A key lookup against the index; nothing else in the text is read."""
+    if not isinstance(text, str) or not text.strip():
+        return {"ref": None, "reason": "no_match"}
+    hits = {e["ref"]: e for e in _open_entries(sr)
+            if any(_prompt_has(text, k) for k in e.get("keys") or [])}
+    if len(hits) != 1:
+        return {"ref": None, "reason": "ambiguous" if hits else "no_match"}
+    ref, entry = next(iter(hits.items()))
+    return {"ref": ref, "entry": entry}
+
+
+def bind_as(sr: Path | str, session: str, ref: str, via: str, *, desktop_session: str | None = None) -> dict:
+    """Bind a session to `ref` by inheritance or by a prompt key (`via`). Returns like `auto_bind`."""
+    entry = next((e for e in load_index(sr)["issues"] if isinstance(e, dict) and e.get("ref") == ref), None)
+    bind(sr, ref, session=session, desktop_session=desktop_session, auto=via)
+    issue = _take_criteria(sr, ref, entry)
+    return {"bound": True, "ref": ref, "via": via, "no_criteria": not issue.get("criteria")}
+
+
+def prompted(sr: Path | str, session: str, now: dt.datetime | None = None) -> bool:
+    age = _age_s(_read_json(stops_dir(sr) / PROMPTED_FILE, {}).get(session), now)
+    return age is not None and age < PROMPTED_TTL_S
+
+
+def mark_prompted(sr: Path | str, session: str, now: dt.datetime | None = None) -> None:
+    with _Lock(sr):
+        data = {k: v for k, v in _read_json(stops_dir(sr) / PROMPTED_FILE, {}).items()
+                if (_age_s(v, now) or PROMPTED_TTL_S) < PROMPTED_TTL_S}
+        data[session] = now_iso(now)
+        _write_private(stops_dir(sr) / PROMPTED_FILE, json.dumps(data))
 
 
 def _learn(sr: Path | str, ref: str, cwd: str, session: str) -> None:

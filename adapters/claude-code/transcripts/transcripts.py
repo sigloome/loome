@@ -130,6 +130,20 @@ def _is_human(rec) -> bool:
     return bool(text) and not text.startswith(("<", INTERRUPT_PREFIX))
 
 
+def first_prompt(path: Path) -> str:
+    """The text of the session's first prompt (typed, or sent by the session that started it)."""
+    for rec in read_jsonl(path):
+        if rec.get("type") != "user" or rec.get("isSidechain") or rec.get("isMeta"):
+            continue
+        content = (rec.get("message") or {}).get("content")
+        if "toolUseResult" in rec or _tool_results(content):
+            continue
+        text = _text(content).strip()
+        if text:
+            return text
+    return ""
+
+
 def describe(path: Path) -> dict:
     meta = {"session_id": path.stem, "cli_version": None, "entrypoint": None, "cwd": None,
             "git_branch": None, "models": [], "started_at": None, "ended_at": None}

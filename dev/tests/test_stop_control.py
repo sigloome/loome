@@ -64,6 +64,12 @@ class Case(unittest.TestCase):
         self.env = {**os.environ, "HOME": str(self.home), "LOOME_STATE_ROOT": str(self.sr),
                     "PYTHONDONTWRITEBYTECODE": "1"}
         self.env.pop("LOOME_HOST", None)
+        for name in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):  # the test's own host session
+            self.env.pop(name, None)
+            patcher = mock.patch.dict(os.environ)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            os.environ.pop(name, None)
 
     # -- helpers --------------------------------------------------------------------------------
 
@@ -800,11 +806,13 @@ class PrivacyTests(Case):
         self.assertIn("`stop-judge`", readme)
         self.assertIn("`stop-judge-ask`", readme)
         self.assertIn("`stop-bind`", readme)
+        self.assertIn("`stop-bind-prompt`", readme)
+        self.assertEqual(pointers["stop-bind-prompt"]["event"], "user_prompt_submit")
         self.assertEqual((pointers["stop-bind"]["event"], pointers["stop-bind"]["command"][-5:]), ("session_start", " bind"))
         for host in ("codex", "antigravity"):
             data = json.loads((REPO / f"adapters/{host}/pointers.json").read_text())
             skip = next(p for p in data["pointers"] if p["kind"] == "hook-host")["skip_hooks"]
-            self.assertLessEqual({"stop-judge", "stop-judge-ask", "stop-bind"}, set(skip), host)
+            self.assertLessEqual({"stop-judge", "stop-judge-ask", "stop-bind", "stop-bind-prompt"}, set(skip), host)
 
     def test_ac12_no_host_tool_or_wordlist_in_the_classifier(self):
         """[stop-control-phase1.AC12] [IT-59bb0e3a.AC12] the store and the hook name no host tool; host words
@@ -849,7 +857,8 @@ class AutoBindCase(Case):
     def start(self, session, cwd):
         """The session-start hook, as the real script."""
         proc = self.hook("bind", {"session_id": session, "cwd": str(cwd), "hook_event_name": "SessionStart"})
-        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        self.assertEqual(proc.stdout == "", self.bound(session) is not None)  # only an unplaced session gets the hint
 
     def bound(self, session):
         found = stops.lookup(self.sr, session, None, learn=False)
@@ -1117,6 +1126,185 @@ class AutoBindTests(AutoBindCase):
         self.assertEqual(stops.sync_from_index(self.sr)["criteria_set"], ["search-filters"])
         self.assertEqual(self.judge("stop", self.stop(session="s-without", cwd=str(without_wt)))["decision"], "block")
         self.assertFalse(self.cli("report")["issues"]["search-filters"]["no_criteria"])
+
+
+class CoverageTests(AutoBindCase):
+    """Binding sources beyond the session's own directory: inherited, declared, prompt key."""
+
+    def desktop(self, listed, session, parent=None, cwd=None):
+        """One Desktop session metadata file, as the session-family port reads it."""
+        root = self.tmp / "desktop-sessions" / "acct" / "org"
+        root.mkdir(parents=True, exist_ok=True)
+        data = {"sessionId": listed, "cliSessionId": session, "cwd": str(cwd or self.work), "title": MARK}
+        if parent:
+            data["spawnedFrom"] = {"sessionId": parent, "title": MARK}
+        (root / f"{listed}.json").write_text(json.dumps(data), encoding="utf-8")
+        self.env["CLAUDE_DESKTOP_SESSIONS_DIR"] = str(self.tmp / "desktop-sessions")
+
+    def as_session(self, listed, session=None):
+        env = {"CLAUDE_CODE_HOST_SESSION_ID": listed, "CLAUDE_DESKTOP_SESSIONS_DIR": str(self.tmp / "desktop-sessions")}
+        if session:
+            env["CLAUDE_CODE_SESSION_ID"] = session
+        return mock.patch.dict(os.environ, env)
+
+    def test_ac16_a_session_inherits_the_issue_of_the_session_it_was_started_from(self):
+        """[stop-control-phase1.AC16] [IT-59bb0e3a.AC16] a session started from a bound session takes that
+        session's issue (also through an unbound session in between), unless its own directory or
+        branch places it on another issue; with no bound ancestor it stays unbound."""
+        self.index({"ref": "payments-retry", "acceptance": CRITERIA}, {"ref": "search-filters"})
+        stops.bind(self.sr, "payments-retry", session="s-parent")
+        self.desktop("local_parent", "s-parent")
+        self.desktop("local_mid", "s-mid", parent="local_other")      # its own parent is unknown
+        self.desktop("local_child", "s-child", parent="local_parent")
+        self.desktop("local_grand", "s-grand", parent="local_mid2")
+        self.desktop("local_mid2", "s-mid2", parent="local_parent")
+        own = self.checkout("wt-own", "feat/search-filters")
+        self.desktop("local_own", "s-own", parent="local_parent", cwd=own)
+        for listed, session, cwd in (("local_child", "s-child", self.work), ("local_grand", "s-grand", self.work),
+                                     ("local_own", "s-own", own), ("local_mid", "s-mid", self.work)):
+            with self.as_session(listed):
+                self.judge("bind", {"session_id": session, "cwd": str(cwd)})
+        self.assertEqual(self.bound("s-child"), ("payments-retry", "inherited"))
+        self.assertEqual(self.bound("s-grand"), ("payments-retry", "inherited"))
+        self.assertEqual(self.bound("s-own"), ("search-filters", "branch"))
+        self.assertIsNone(self.bound("s-mid"))
+        recs = {r["session"]: (r["class"], r["rule"]) for r in self.records() if r["channel"] == "bind"}
+        self.assertEqual(recs["s-child"], ("bind:inherited", "inherited"))
+        self.assertEqual(recs["s-mid"], ("bind:unbound", "no_match"))
+        # The inherited binding carries the list id (for the watchdog) and is judged like any other.
+        child = next(b for b in stops.load_issues(self.sr)["payments-retry"]["sessions"] if b["ids"] == ["s-child"])
+        self.assertEqual(child["desktop_session"], "local_child")
+        self.enforce()
+        self.assertEqual(self.judge("stop", self.stop(session="s-child"))["decision"], "block")
+        self.assertNotIn(MARK, (self.sr / "stops" / "records.jsonl").read_text() + (self.sr / "stops" / "issues.json").read_text())
+
+    def test_ac17_an_unplaced_session_is_told_once_how_to_declare_and_a_declaration_is_checked(self):
+        """[stop-control-phase1.AC17] [IT-59bb0e3a.AC17] session start gives an unplaced session one line of
+        context naming the declare command (and none to a bound session); `stops bind <issue>` with no
+        option binds the calling session as `declared`, refuses an unknown or closed issue, and
+        declaring again moves the session."""
+        self.index({"ref": "payments-retry", "keys": ["payments-retry", "IT-0a1b2c3d"], "acceptance": CRITERIA},
+                   {"ref": "search-filters"}, {"ref": "old-cleanup", "status": "done"})
+        proc = self.hook("bind", {"session_id": "s-free", "cwd": str(self.work), "hook_event_name": "SessionStart"})
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        hint = json.loads(proc.stdout)["hookSpecificOutput"]
+        self.assertEqual(hint["hookEventName"], "SessionStart")
+        self.assertEqual(len(hint["additionalContext"].splitlines()), 1)
+        self.assertIn("stops bind <issue>", hint["additionalContext"])
+        self.assertIn("belongs to no issue", hint["additionalContext"])
+        env = {"CLAUDE_CODE_SESSION_ID": "s-free", "CLAUDE_CODE_HOST_SESSION_ID": "local_free"}
+        self.env.update(env)
+        self.assertEqual(self.cli("bind", "ghost-issue", ok=False)["code"], "invalid")
+        self.assertIn("closed", self.cli("bind", "old-cleanup", ok=False)["message"])
+        self.assertIsNone(self.bound("s-free"))
+        out = self.cli("bind", "IT-0a1b2c3d")  # any key of the issue names it
+        self.assertEqual((out["ref"], out["via"], out["no_criteria"]), ("payments-retry", "declared", False))
+        binding = stops.lookup(self.sr, "s-free", None, learn=False)["binding"]
+        self.assertEqual((stops.binding_source(binding), binding["desktop_session"]), ("declared", "local_free"))
+        self.assertEqual(self.records()[-1]["class"], "bind:declared")
+        proc = self.hook("bind", {"session_id": "s-free", "cwd": str(self.work), "hook_event_name": "SessionStart"})
+        self.assertEqual(proc.stdout, "")  # bound: no hint
+        self.cli("bind", "search-filters")
+        self.assertEqual(stops.lookup(self.sr, "s-free", None, learn=False)["issue"]["ref"], "search-filters")
+        self.assertEqual(stops.load_issues(self.sr)["payments-retry"]["sessions"], [])
+        # Without a session to name, the command says so instead of binding a directory.
+        for name in env:
+            self.env.pop(name)
+        self.assertEqual(self.cli("bind", "payments-retry", ok=False)["code"], "usage")
+        # A host that gives only the list id: the hook finds the declaration through it.
+        self.env["CLAUDE_CODE_HOST_SESSION_ID"] = "local_listed"
+        self.cli("bind", "payments-retry")
+        with self.as_session("local_listed"):
+            self.judge("stop", self.stop(session="s-listed"))
+        self.assertEqual((self.records()[-1]["issue"], self.bound("s-listed")[0]), ("payments-retry", "payments-retry"))
+
+    def test_ac18_the_first_prompt_binds_on_exactly_one_issue_key(self):
+        """[stop-control-phase1.AC18] [IT-59bb0e3a.AC18] risk:false-stop a still-unbound session's first prompt
+        binds it when it contains exactly one open issue's key as a whole token (number, alias,
+        intake ref); none, several, a closed issue's key, a key inside a longer token or a later
+        prompt bind nothing; no prompt text is stored."""
+        self.index({"ref": "1.1.2", "keys": ["1.1.2", "IT-0a1b2c3d"], "acceptance": CRITERIA},
+                   {"ref": "IN-5ad5e989"}, {"ref": "search-filters"}, {"ref": "IT-9f9f9f9f", "status": "done"})
+
+        def prompt(session, text):
+            proc = self.hook("prompt", {"session_id": session, "cwd": str(self.work), "prompt": f"{MARK} {text}"})
+            self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
+            return self.bound(session)
+
+        self.assertEqual(prompt("p-number", "继续做 1.1.2 的开发"), ("1.1.2", "prompt_key"))
+        self.assertEqual(prompt("p-alias", "Implement IT-0a1b2c3d, see the requirement."), ("1.1.2", "prompt_key"))
+        self.assertEqual(prompt("p-intake", "pick up (IN-5ad5e989)."), ("IN-5ad5e989", "prompt_key"))
+        self.assertIsNone(prompt("p-two", "compare IT-0a1b2c3d with search-filters"))
+        self.assertIsNone(prompt("p-none", "fix the flaky login test"))
+        self.assertIsNone(prompt("p-closed", "reopen IT-9f9f9f9f"))
+        self.assertIsNone(prompt("p-longer", "upgrade to 1.1.20 and 11.1.2, read v1.1.2.3"))
+        self.assertIsNone(prompt("p-none", "now do 1.1.2"))  # only the first prompt is looked at
+        stops.bind(self.sr, "search-filters", session="p-hand")
+        self.assertEqual(prompt("p-hand", "work on 1.1.2"), ("search-filters", None))
+        recs = [r for r in self.records() if r["channel"] == "bind"]
+        self.assertEqual({(r["class"], r["rule"]) for r in recs}, {("bind:prompt_key", "prompt_key")})
+        self.assertEqual(len(recs), 3)
+        for f in (self.sr / "stops").iterdir():
+            if f.is_file():
+                self.assertNotIn(MARK, f.read_text(), f.name)
+        self.assertEqual(self.hook("prompt", {"session_id": "p-bad"}, raw="{not json").returncode, 0)
+
+    def test_ac19_report_shows_bindings_by_source_and_the_unbound_share(self):
+        """[stop-control-phase1.AC19] [IT-59bb0e3a.AC19] the report counts the sessions seen stopping by how
+        they were bound (hand, auto, inherited, declared, prompt key) and gives the unbound share."""
+        self.index({"ref": "payments-retry", "acceptance": CRITERIA})
+        stops.bind(self.sr, "IT-hand", session="c-hand")
+        self.start("c-auto", self.checkout("wt-cov", "feat/payments-retry"))
+        stops.bind_as(self.sr, "c-inh", "payments-retry", "inherited")
+        stops.bind_as(self.sr, "c-key", "payments-retry", "prompt_key")
+        stops.declare(self.sr, "payments-retry", session="c-decl", listed=None)
+        for session in ("c-hand", "c-auto", "c-inh", "c-key", "c-decl", "c-free-1", "c-free-2", "c-free-3"):
+            self.judge("stop", self.stop(session=session))
+        self.judge("stop", self.stop(session="c-free-1"))  # a session counts once
+        cov = self.cli("report")["coverage"]
+        self.assertEqual(cov, {"sessions": 8, "bound": 5, "unbound": 3, "unbound_share": 0.375,
+                               "by_source": {"auto": 1, "declared": 1, "hand": 1, "inherited": 1, "prompt_key": 1}})
+        text = self.cli("report")["text"]
+        self.assertIn("binding coverage: 5 of 8 sessions bound, 3 unbound (38%)", text)
+        self.assertRegex(text, r"inherited\t1")
+
+    def test_ac14_backfill_also_binds_by_prompt_key_and_by_inheritance(self):
+        """[stop-control-phase1.AC14] [IT-59bb0e3a.AC14] the backfill places an existing session by the issue
+        key in its first prompt and by the session it was started from, children of children included,
+        and reports the bound sessions by source."""
+        cfgp, db = self.tmp / "project.json", self.tmp / "loome.db"
+        cfgp.write_text(json.dumps({"paths": {"requirements": str(self.tmp / "reqs")}, "delivery": {"project": "demo"}}),
+                        encoding="utf-8")
+        self.desktop("local_a", "b-a")
+        self.desktop("local_b", "b-b", parent="local_a")
+        self.desktop("local_c", "b-c", parent="local_b")
+        self.desktop("local_d", "b-d")
+        env = {**self.env, "LOOME_PROJECT_CONFIG": str(cfgp), "CLAUDE_CONFIG_DIR": str(self.home / ".claude")}
+
+        def delivery(*args):
+            proc = subprocess.run([sys.executable, "-B", str(DELIVERY), "--config", str(cfgp), "--db", str(db), *args],
+                                  capture_output=True, text=True, cwd=self.work, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)["data"]
+
+        delivery("data", "init")
+        made = delivery("data", "add", "iteration", "--title", "Retry payments", "--project", "demo", "--status",
+                        "in_progress", "--data", json.dumps({"legacy": ["payments-retry"]}))
+        alias = (made.get("record") or made)["alias"]
+        proj = self.home / ".claude" / "projects" / "p1"
+        proj.mkdir(parents=True)
+        prompts = {"b-a": f"Please implement {alias} {MARK}", "b-b": "run the tests", "b-c": "review the diff",
+                   "b-d": "unrelated question"}
+        for sid, text in prompts.items():
+            (proj / f"{sid}.jsonl").write_text(json.dumps({"type": "user", "cwd": str(self.work), "timestamp": stops.now_iso(),
+                                                           "message": {"content": text}}) + "\n")
+        out = delivery("stops", "backfill")
+        self.assertEqual((out["sessions"], out["bound"], out["unbound"]), (4, 3, 1))
+        self.assertEqual(out["bound_by_source"], {"inherited": 2, "prompt_key": 1})
+        self.assertEqual(out["unbound_by_reason"], {"no_match": 1})
+        self.assertEqual({s: self.bound(s)[1] for s in ("b-a", "b-b", "b-c")},
+                         {"b-a": "prompt_key", "b-b": "inherited", "b-c": "inherited"})
+        self.assertNotIn(MARK, json.dumps(out) + (self.sr / "stops" / "records.jsonl").read_text())
 
 
 if __name__ == "__main__":

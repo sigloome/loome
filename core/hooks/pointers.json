@@ -107,6 +107,12 @@
       "id": "stop-bind",
       "event": "session_start",
       "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" bind"
+    },
+    {
+      "kind": "hook",
+      "id": "stop-bind-prompt",
+      "event": "user_prompt_submit",
+      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" prompt"
     }
   ]
 }

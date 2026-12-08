@@ -502,7 +502,8 @@ def build_parser() -> argparse.ArgumentParser:
     stp = sub.add_parser("stops", help="stop control: an issue stops only at a hard HITL gate or when done "
                                        "(docs/design/stop-control.md)")
     stsub = stp.add_subparsers(dest="stcmd", required=True)
-    s = stsub.add_parser("bind", help="bind a session (by id and/or working directory) to an issue")
+    s = stsub.add_parser("bind", help="bind a session to an issue: with no option, the calling session declares "
+                                      "its own issue (an open iteration or intake item); --session/--cwd bind by hand")
     s.add_argument("issue")
     s.add_argument("--session", help="the host's session id, as its hooks report it")
     s.add_argument("--cwd", help="the session's working directory (a worktree); its sessions are bound on first sight")
@@ -1757,7 +1758,7 @@ def run(a):
             if cb_res.get("fired"):
                 res["callbacks"] = cb_res["fired"]
             try:  # the new iteration is known to stop control at once, so its sessions bind without a command
-                stops_mod.refresh_index(sr, db.q(kind="iteration", limit=2000))
+                stops_mod.refresh_index(sr, stops_mod.index_records(db))
             except Exception:  # noqa: BLE001 - binding then waits for the next index refresh
                 pass
         return res, warnings
@@ -2075,6 +2076,8 @@ def run_stops(a):
         raise stops_mod.StopsError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
     st = stops_mod.store
     if a.stcmd == "bind":
+        if not (a.session or a.cwd):  # the calling session names its own issue
+            return stops_mod.declare(sr, a.issue)
         return st.bind(sr, a.issue, session=a.session, cwd=a.cwd, desktop_session=a.desktop_session)
     if a.stcmd == "unbind":
         return st.unbind(sr, a.issue)
@@ -2108,14 +2111,14 @@ def run_stops(a):
     if a.stcmd == "proposals":
         return stops_mod.proposals(Path(a.audit))
     if a.stcmd == "index":
-        return stops_mod.refresh_index(sr, data_mod.Data(a.db).q(kind="iteration", limit=2000))
+        return stops_mod.refresh_index(sr, stops_mod.index_records(data_mod.Data(a.db)))
     if a.stcmd == "backfill":
-        indexed = stops_mod.refresh_index(sr, data_mod.Data(a.db).q(kind="iteration", limit=2000))
+        indexed = stops_mod.refresh_index(sr, stops_mod.index_records(data_mod.Data(a.db)))
         return {"index": indexed, **stops_mod.backfill(sr, days=a.days)}
     if a.stcmd == "watchdog":
         if st.index_stale(sr):  # the scheduled task keeps the index fresh for the hooks, which start no process
             try:
-                stops_mod.refresh_index(sr, data_mod.Data(a.db).q(kind="iteration", limit=2000))
+                stops_mod.refresh_index(sr, stops_mod.index_records(data_mod.Data(a.db)))
             except Exception:  # noqa: BLE001 - a stale index only delays automatic binding
                 pass
         return stops_mod.watchdog(sr, a.session, mark=a.mark)

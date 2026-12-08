@@ -7,8 +7,12 @@ Modes (argv[1]):
   ask   - pre_tool_use hook on the host's ask, next-step and cross-session send tools. The
           tool is recognised by the shape of its input, not by its name.
   bind  - session_start hook: bind the session to its issue from records (the run store, the
-          issue index `stops index` writes); judges nothing. `stop` and `ask` do the same for a
-          session that is still unbound, at most once every few minutes.
+          issue index `stops index` writes), else to the issue of the session it was started
+          from; judges nothing. `stop` and `ask` do the same for a session that is still
+          unbound, at most once every few minutes. A session nothing can place gets one line of
+          context saying how its agent declares the issue (`stops bind <issue>`).
+  prompt - user_prompt_submit hook: a still-unbound session's first prompt binds it to the one
+          open issue whose key (number, alias) the prompt contains.
 
 Every stop becomes one line in `<state-root>/stops/records.jsonl` (private, no message text)
 with the class and what enforce mode would do. Each avoidable cause has a mode in
@@ -110,36 +114,107 @@ def _listed_id() -> str | None:
     return (os.environ.get(name) or None) if isinstance(name, str) and name else None
 
 
-def auto_bind(stops, sr: Path, session: str, cwd: str, payload: dict, *, force: bool = False) -> dict | None:
-    """Place a session nobody bound, from records (`stops.auto_bind`), and record the outcome.
-    A miss is remembered for a while, so the Stop path does not repeat the search every turn."""
-    if session == "unknown" or (not force and stops.auto_tried(sr, session)):
-        return None
-    res = stops.auto_bind(sr, session, cwd, desktop_session=_listed_id())
-    if not res["bound"]:
-        stops.mark_auto_tried(sr, session)
+def _lineage(listed: str | None, adapters_root: Path | None = None) -> list[dict]:
+    """The sessions this one was started from, nearest first, as the installed adapters'
+    `stops/sessions.py` ports report them ({listed, session}); [] when none knows."""
+    if not listed:
+        return []
+    import importlib.util  # noqa: PLC0415
+    root = adapters_root or Path(os.environ.get("LOOME_ADAPTERS_ROOT") or INSTALL_ROOT / "adapters")
+    for path in sorted(root.glob("*/stops/sessions.py")):
+        try:
+            spec = importlib.util.spec_from_file_location(f"loome_stops_sessions_{path.parent.parent.name.replace('-', '_')}", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            chain = mod.lineage(listed, os.environ)
+        except Exception:  # noqa: BLE001 - a port that fails knows no family
+            continue
+        if chain:
+            return [c for c in chain if isinstance(c, dict)]
+    return []
+
+
+def _inherit(stops, sr: Path, session: str, listed: str | None) -> dict | None:
+    """The issue of the nearest bound session this one was started from, bound to this session."""
+    for parent in _lineage(listed):
+        found = stops.lookup(sr, parent.get("session"), None, learn=False, listed=parent.get("listed"))
+        if found and found["via"] != "run_store":
+            return stops.bind_as(sr, session, found["issue"]["ref"], "inherited", desktop_session=listed)
+    return None
+
+
+def _record_bind(stops, sr: Path, session: str, payload: dict, res: dict) -> None:
+    kind = res.get("via") if res.get("via") in ("inherited", "prompt_key") else "auto"
     stops.append_record(sr, {
         "ts": stops.now_iso(), "host": _str(payload, "host") or os.environ.get("LOOME_HOST") or "unknown",
         "session": session, "issue": res.get("ref"), "channel": "bind",
-        "class": "bind:auto" if res["bound"] else "bind:unbound", "rule": res.get("via") or res.get("reason"),
+        "class": f"bind:{kind}" if res["bound"] else "bind:unbound", "rule": res.get("via") or res.get("reason"),
         "no_criteria": bool(res.get("no_criteria"))})
+
+
+def auto_bind(stops, sr: Path, session: str, cwd: str, payload: dict, *, force: bool = False) -> dict | None:
+    """Place a session nobody bound and record the outcome: from records of its own directory and
+    branch (`stops.auto_bind`), else from the session it was started from. A miss is remembered
+    for a while, so the Stop path does not repeat the search every turn."""
+    if session == "unknown" or (not force and stops.auto_tried(sr, session)):
+        return None
+    listed = _listed_id()
+    res = stops.auto_bind(sr, session, cwd, desktop_session=listed)
+    if not res["bound"]:
+        res = _inherit(stops, sr, session, listed) or res
+    if not res["bound"]:
+        stops.mark_auto_tried(sr, session)
+    _record_bind(stops, sr, session, payload, res)
     return res
 
 
 def _bound(stops, sr: Path, session: str, cwd: str, payload: dict, *, force: bool = False) -> dict | None:
     """The session's binding. An automatic binding made on another branch is dropped first, and a
     session without a binding is placed from records; a failure there leaves it unbound."""
-    found = stops.lookup(sr, session, cwd)
+    listed = _listed_id()
+    found = stops.lookup(sr, session, cwd, listed=listed)
     try:
         if found and stops.stale_auto(found, cwd):
             stale, found = found, None  # never judged on the old issue, even if the cleanup below fails
             stops.drop_auto(sr, stale["issue"]["ref"], session=session, cwd=stale["binding"].get("cwd"))
-            found = stops.lookup(sr, session, cwd)
+            found = stops.lookup(sr, session, cwd, listed=listed)
         if not found and (auto_bind(stops, sr, session, cwd, payload, force=force) or {}).get("bound"):
-            found = stops.lookup(sr, session, cwd)
+            found = stops.lookup(sr, session, cwd, listed=listed)
     except Exception:  # noqa: BLE001 - binding is best effort; the stop is still judged and recorded
         pass
     return found
+
+
+# One line of context for a session nothing could place: how its agent names the issue itself.
+DECLARE_HINT = ("Stop control: this session is not bound to an issue. Once you know which iteration or intake "
+                "item this work belongs to, run `python3 -B {cli} stops bind <issue>` once (its number or "
+                "alias); skip it for work that belongs to no issue.")
+
+
+def _cli() -> str:
+    path = CORE / "delivery-workflow" / "delivery.py"
+    try:
+        return "~/" + str(path.relative_to(Path.home()))
+    except ValueError:
+        return str(path)
+
+
+def _first_prompt(stops, sr: Path, session: str, cwd: str, payload: dict) -> None:
+    """A still-unbound session's first prompt: bind to the one open issue whose key it contains.
+    Only the first prompt is looked at; nothing of its text is stored."""
+    if session == "unknown" or stops.prompted(sr, session):
+        return None
+    try:
+        stops.mark_prompted(sr, session)
+        if stops.lookup(sr, session, cwd, listed=_listed_id()):
+            return None
+        hit = stops.prompt_key(sr, _str(payload, "prompt", "user_prompt"))
+        if hit.get("ref"):
+            _record_bind(stops, sr, session, payload,
+                         stops.bind_as(sr, session, hit["ref"], "prompt_key", desktop_session=_listed_id()))
+    except Exception:  # noqa: BLE001 - binding is best effort
+        pass
+    return None
 
 
 def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict | None:
@@ -147,7 +222,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
     if not isinstance(payload, dict):
         return None
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
-    if mode == "bind":  # session start: bind the session to its issue, judge nothing
+    if mode in ("bind", "prompt"):  # session start or a prompt: bind the session to its issue, judge nothing
         if state_root is None:
             import session_rules  # noqa: PLC0415
             if session_rules.repo_install_elsewhere(cwd, CORE):
@@ -155,8 +230,13 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
         stops = _stops()
         sr = Path(state_root) if state_root is not None else _state_root()
         session = _str(payload, "session_id", "sessionId") or "unknown"
-        _bound(stops, sr, session, cwd, payload, force=True)
-        return None
+        if mode == "prompt":
+            return _first_prompt(stops, sr, session, cwd, payload)
+        if _bound(stops, sr, session, cwd, payload, force=True):
+            return None
+        event = payload.get("hook_event_name")
+        return {"hookSpecificOutput": {"hookEventName": event if isinstance(event, str) and event else "SessionStart",
+                                       "additionalContext": DECLARE_HINT.format(cli=_cli())}}
     event = event_of(mode, payload)
     if event is None:
         return None
@@ -211,7 +291,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     mode = argv[0] if argv else ""
-    if mode not in ("stop", "ask", "bind"):
+    if mode not in ("stop", "ask", "bind", "prompt"):
         return 0
     try:
         raw = sys.stdin.read()
