@@ -7,7 +7,7 @@ metadata:
 
 # Controlling flows
 
-loome is the core of the flow; the CLI plus this skill let any agent host (any agent host) read and control flows. The workbench is only a read-only view of the same data and controls nothing.
+loome is the core of the flow; the CLI plus this skill let any agent host read and control flows. The workbench is only a read-only view of the same data and controls nothing.
 
 `<loome>` is the install in use: `.loome` at the repo root when `.loome/install-ledger.json` exists there, otherwise `~/.loome`. Every command below is `python3 -B <loome>/core/delivery-workflow/delivery.py <args>`, run as one plain command with that full prefix (no `cd`, shell variables, loops, pipes or redirects). Output is a JSON envelope `{"ok","data","schema","warnings"}`; `hitl list` and `autopilot status` also accept `--json`, which changes nothing. Run `<command> --help` for exact flags. The table omits the `python3 -B <loome>/core/delivery-workflow/delivery.py` prefix.
 
