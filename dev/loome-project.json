@@ -212,6 +212,8 @@
           {"from": "adapters/dingtalk/.*", "to": "dev/tests/test_bot_ports.py"},
           {"from": "adapters/dingtalk/handoff/.*", "to": "dev/tests/test_intake_callbacks_hitl.py"},
           {"from": "adapters/dingtalk/handoff/.*", "to": "dev/tests/test_hitl_items.py"},
+          {"from": "adapters/dingtalk/handoff/.*", "to": "dev/tests/test_dingtalk_cards.py"},
+          {"from": "dev/tests/fixtures/dingtalk_cards/.*", "to": "dev/tests/test_dingtalk_cards.py"},
           {"from": "adapters/dingtalk/.*", "to": "dev/tests/test_permissions.py"},
           {"from": "adapters/git/.*", "to": "dev/tests/test_hooks.py"},
           {"from": "adapters/git/.*", "to": "dev/tests/test_data_store.py"},

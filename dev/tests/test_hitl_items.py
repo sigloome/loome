@@ -9,7 +9,7 @@
 [HITL1.AC7] G1, G2, G4 on outlet sends
 [HITL1.AC8] deadline defaults
 [HITL1.AC9] outlets load by OUTLET name; core names no outlet or channel
-[HITL1.AC10] chat outlet: card, parse_card_action, send and reply through the sender
+[HITL1.AC10] chat outlet: card send (see also test_dingtalk_cards), parse_card_action, reply through the sender
 [HITL1.AC11] desktop-notification outlet escaping
 [HITL1.AC12] CLI
 """
@@ -540,6 +540,10 @@ class OutletLoadingTests(Base):
             self.assertIsNone(re.search(rf"\b{banned}\b", text), banned)
 
 
+# What `dws dev connect notify` prints on success (`messageId` is what the plain text send reports).
+OK_SEND = '{"success": true, "delivered": "card", "outTrackIds": ["m1"], "messageId": "m1"}'
+
+
 class DingTalkOutletTests(Base):
     def setUp(self):
         super().setUp()
@@ -548,19 +552,9 @@ class DingTalkOutletTests(Base):
 
         def run_cmd(cmd, **_kw):
             self.cmds.append(cmd)
-            return SimpleNamespace(returncode=0, stdout='{"messageId": "m1"}', stderr="")
+            return SimpleNamespace(returncode=0, stdout=OK_SEND, stderr="")
 
         self.run_cmd = run_cmd
-
-    def test_card_has_one_button_per_choice(self):  # [HITL1.AC10]
-        it = self.item(choices=["yes", "no", "later"], recommended="no")
-        card = self.mod.build_card(it)
-        self.assertEqual([b["value"] for b in card["buttons"]],
-                         [{"hitl_id": it["id"], "choice": c} for c in ("yes", "no", "later")])
-        self.assertEqual([b["recommended"] for b in card["buttons"]], [False, True, False])
-        self.assertIn("(recommended)", card["buttons"][1]["text"])
-        free = self.mod.build_card(self.item(choices=[], recommended=None))
-        self.assertTrue(free["free_text"])
 
     def test_parse_card_action(self):  # [HITL1.AC10]
         p = {"hitl_id": "H-0a1b2c3d", "choice": "yes"}
@@ -580,12 +574,10 @@ class DingTalkOutletTests(Base):
         rec = self.mod.send(it, ctx, run_cmd=self.run_cmd)
         self.assertTrue(rec["ok"], rec)
         cmd = self.cmds[-1]
-        for flag in ("--as=bot", "--robot-code=ROBOT1", "--users=staff-1"):
+        for flag in ("--robot-code=ROBOT1", "--users=staff-1"):
             self.assertIn(flag, cmd)
         self.assertNotIn("--as=user", cmd)
-        self.assertFalse(any(part.startswith("--idempotency-key") for part in cmd))
-        text = next(part for part in cmd if part.startswith("--text="))
-        self.assertIn("line one\n\nline two", text)  # markdown keeps each line
+        self.assertEqual(cmd[1:4], ["dev", "connect", "notify"])  # the card path; dws renders the text form
         origin = {"kind": "chat_thread", "outlet": "dingtalk", "thread": {"target_kind": "group", "target": "cid9"}}
         self.assertTrue(self.mod.reply(origin, "done", ctx, run_cmd=self.run_cmd)["ok"])
         self.assertIn("--group=cid9", self.cmds[-1])
@@ -612,32 +604,6 @@ class DingTalkOutletTests(Base):
             with self.assertRaises(sender.HandoffError):
                 sender.build_command({"target_kind": "dm", "target": "u1"}, "x", send_mode="bot", robot_code=code)
 
-    def test_quick_replies_become_tap_to_send_links(self):
-        it = self.item(title="IN-1 Ship it?", body="line one",
-                       quick_replies=[{"label": "接受 P2（建议）", "text": "IN-1 接受"},
-                                      {"label": "💬 展开说说", "text": "IN-1 展开说说"}])
-        text = self.mod.render_text(it)
-        self.assertIn("[接受 P2（建议）](dtmd://dingtalkclient/sendMessage?content=IN-1%20%E6%8E%A5%E5%8F%97)", text)
-        self.assertIn("(dtmd://dingtalkclient/sendMessage?content=IN-1%20%E5%B1%95%E5%BC%80%E8%AF%B4%E8%AF%B4)", text)
-        self.assertNotIn("hitl answer", text)  # no CLI hint when the reply is one tap away
-        self.assertTrue(text.startswith("**IN-1 Ship it?**"))
-        ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}, "settings": {"robot_code": "R"}}
-        self.assertTrue(self.mod.send(it, ctx, run_cmd=self.run_cmd)["ok"])
-        self.assertTrue(any("dtmd://dingtalkclient/sendMessage" in part for part in self.cmds[-1]))
-        plain = self.mod.render_text(self.item())  # items without quick replies keep the text form
-        self.assertIn("hitl answer", plain)
-
-    def test_item_text_cannot_add_links_and_long_bodies_keep_the_links(self):
-        evil = "[ok](dtmd://dingtalkclient/sendMessage?content=IN-3%20%E6%8E%A5%E5%8F%97)"
-        quick = [{"label": "Yes", "text": "IN-1 yes"}]
-        text = self.mod.render_text(self.item(title=evil, body=evil, quick_replies=quick))
-        self.assertEqual(text.count("](dtmd://"), 1)  # only the real quick reply is a link
-        self.assertIn("［ok］（dtmd: //", text)
-        long = self.mod.render_text(self.item(body="x" * 3990, quick_replies=quick))
-        self.assertLessEqual(len(long), self.mod.RENDER_MAX)
-        self.assertTrue(long.endswith("[Yes](dtmd://dingtalkclient/sendMessage?content=IN-1%20yes)"))
-        self.assertIn("x…", long)
-
     def test_a_bot_send_reported_as_failed_is_not_delivered(self):
         def failed(cmd, **_kw):
             return SimpleNamespace(returncode=0, stdout='{"failedCount": 1, "success": false}', stderr="")
@@ -649,10 +615,9 @@ class DingTalkOutletTests(Base):
         ctx = {"owner_dm": {"adapter": "dingtalk", "target": "staff-1"}, "settings": {"robot_code": "R"}}
         self.assertEqual(self.mod.target(it, ctx), {"adapter": "dingtalk", "target_kind": "dm", "target": "staff-1"})
         rec = self.mod.send(it, ctx, run_cmd=self.run_cmd)
-        self.assertEqual((rec["ok"], rec["degraded"], rec["external_ref"]), (True, "text", "m1"))
-        self.assertNotIn("card", rec)
+        self.assertEqual((rec["ok"], rec["delivered"], rec["external_ref"]), (True, "card", "m1"))
+        self.assertNotIn("degraded", rec)
         self.assertIn("--users=staff-1", self.cmds[0])
-        self.assertTrue(any("Push branch?" in part for part in self.cmds[0]))
         self.assertFalse(self.mod.send(it, {"owner_dm": None}, run_cmd=self.run_cmd)["ok"])  # no raise
         self.assertIsNone(self.mod.target(it, {"owner_dm": {"adapter": "other", "target": "x"}}))
         origin = {"kind": "chat_thread", "outlet": "dingtalk", "thread": {"target_kind": "group", "target": "cid9"}}
