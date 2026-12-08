@@ -333,6 +333,11 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
     def _scan_file(file_path: Path, *, include_prompts: bool) -> None:
         for rec in read_jsonl(file_path):
             ts = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else ""
+            # A forked or resumed session copies earlier records, sessionId included, into a new
+            # file (often in another project folder); keep the session the record happened in so
+            # every copy shares one event key and is counted once.
+            rec_sid = rec.get("sessionId")
+            sid = rec_sid if isinstance(rec_sid, str) and SESSION_ID.match(rec_sid) else session_id
             t = rec.get("type")
             content = (rec.get("message") or {}).get("content")
             if t == "assistant" and isinstance(content, list):
@@ -357,7 +362,7 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                     if chead:
                         feats["command_head"] = chead
                     events.append({
-                        "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                        "at": ts, "host": "claude-code", "session": sid, "repo": derived_repo,
                         "kind": "permission", "features": feats, "subject_version": subject_version,
                         "detail": _redact_text(f"permission prompt for {tname}" + (f" ({chead})" if chead else "")),
                     })
@@ -370,7 +375,7 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                         if chead:
                             feats["command_head"] = chead
                         events.append({
-                            "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                            "at": ts, "host": "claude-code", "session": sid, "repo": derived_repo,
                             "kind": "permission", "features": feats, "subject_version": subject_version,
                             "detail": _redact_text(f"unattended permission denial for {tname}"),
                         })
@@ -379,7 +384,7 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                         if chead:
                             feats["command_head"] = chead
                         events.append({
-                            "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                            "at": ts, "host": "claude-code", "session": sid, "repo": derived_repo,
                             "kind": "tool_error", "features": feats, "subject_version": subject_version,
                             "detail": _redact_text(f"{tname}: {rtext}"),
                         })
@@ -389,7 +394,7 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
             raw_text = _text(content).lstrip()
             if raw_text.startswith(INTERRUPT_PREFIX):
                 events.append({
-                    "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                    "at": ts, "host": "claude-code", "session": sid, "repo": derived_repo,
                     "kind": "correction", "features": {"mech": "user_interrupt"},
                     "subject_version": subject_version,
                     "detail": "user interrupted agent turn",
@@ -398,14 +403,14 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                 stripped = raw_text.strip()
                 if _NUDGE_RE.match(stripped):
                     events.append({
-                        "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                        "at": ts, "host": "claude-code", "session": sid, "repo": derived_repo,
                         "kind": "nudge", "features": {"mech": "continue_nudge"},
                         "subject_version": subject_version,
                         "detail": "user sent a continue nudge",
                     })
                 elif _CORRECTION_RE.match(stripped):
                     events.append({
-                        "at": ts, "host": "claude-code", "session": session_id, "repo": derived_repo,
+                        "at": ts, "host": "claude-code", "session": sid, "repo": derived_repo,
                         "kind": "correction", "features": {"mech": "user_correction"},
                         "subject_version": subject_version,
                         "detail": "user corrected previous agent action",

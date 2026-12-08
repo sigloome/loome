@@ -293,6 +293,72 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
         for secret in ("ghp_abcdefghijklmnopqrstuvwxyz", "leakenv1", "hide1", "topsecret", "secret_file"):
             self.assertNotIn(secret, dumped)
 
+    def test_claude_forked_sessions_and_subagent_copies_count_once(self):
+        """A forked/resumed Claude Code session copies the parent's records (same uuid, timestamp
+        and sessionId) into a new file, often under another project folder, together with copies
+        of its subagent transcripts. Each original event must be counted once, re-collecting must
+        append nothing, and fingerprints must stay as already filed."""
+        def tool_use(ts, tid, cmd, sid):
+            return {"type": "assistant", "timestamp": ts, "sessionId": sid, "cwd": "/tmp/demo",
+                    "message": {"content": [{"type": "tool_use", "id": tid, "name": "Bash",
+                                             "input": {"command": cmd}}]}}
+
+        def tool_err(ts, tid, text, sid, uuid):
+            return {"type": "user", "timestamp": ts, "sessionId": sid, "uuid": uuid,
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": tid,
+                                             "is_error": True, "content": text}]}}
+
+        def human(ts, text, sid, uuid):
+            return {"type": "user", "timestamp": ts, "sessionId": sid, "uuid": uuid,
+                    "origin": {"kind": "human"}, "message": {"content": text}}
+
+        parent = [
+            tool_use("2026-11-30T10:00:00Z", "tu1", "git push origin main", "orig-1"),
+            {"type": "user", "timestamp": "2026-11-30T10:00:01Z", "sessionId": "orig-1", "uuid": "u1",
+             "permissionDecision": {"source": "user", "decision": "accept"},
+             "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}},
+            human("2026-11-30T10:00:02Z", "继续", "orig-1", "u2"),
+        ]
+        sub = [
+            tool_use("2026-11-30T10:00:03Z", "tu9", "npm test", "orig-1"),
+            tool_err("2026-11-30T10:00:04Z", "tu9", "PreToolUse hook did not respond in time", "orig-1", "u9"),
+        ]
+        fork_own = [human("2026-11-30T12:00:00Z", "continue", "fork-2", "u20")]
+
+        def write(path: Path, lines: list[dict]) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+        projects = self.home / ".claude" / "projects"
+        write(projects / "demo" / "orig-1.jsonl", parent)
+        write(projects / "demo" / "orig-1" / "subagents" / "agent-a.jsonl", sub)
+        # Two forks in other project folders, each with a copy of the history and of the subagent.
+        for fork in ("fork-2", "fork-3"):
+            own = fork_own if fork == "fork-2" else []
+            write(projects / f"wt-{fork}" / f"{fork}.jsonl", parent + own)
+            write(projects / f"wt-{fork}" / fork / "subagents" / "agent-a.jsonl", sub)
+
+        self._set_env("local", {"sessions": True})
+        evs = signals.collect_transcript_events(ROOT, env=self.env, since_days=30000, hosts=["claude-code"])
+        res = signals.append_events(self.state, evs, retention_days=0)
+        logged = signals.load_events(self.state)
+        by_kind: dict[str, list[dict]] = {}
+        for e in logged:
+            by_kind.setdefault(e["kind"], []).append(e)
+        self.assertEqual({k: len(v) for k, v in by_kind.items()},
+                         {"permission": 1, "tool_error": 1, "nudge": 2}, logged)
+        self.assertEqual(res["appended"], 4)
+        # Copied events keep the session they happened in; the fork's own nudge keeps the fork's.
+        self.assertEqual(by_kind["permission"][0]["session"], "orig-1")
+        self.assertEqual(sorted(e["session"] for e in by_kind["nudge"]), ["fork-2", "orig-1"])
+        # Re-collecting the same forked transcripts appends nothing.
+        again = signals.collect_transcript_events(ROOT, env=self.env, since_days=30000, hosts=["claude-code"])
+        self.assertEqual(signals.append_events(self.state, again, retention_days=0)["appended"], 0)
+        # Fingerprints of filed groups do not change.
+        self.assertEqual(by_kind["nudge"][0]["fingerprint"], "138e3b2d8afe")
+        self.assertEqual(by_kind["permission"][0]["fingerprint"], "c1c59719b7c9")
+        self.assertEqual(by_kind["tool_error"][0]["fingerprint"], "c46cd0e94965")
+
     def test_signals_cli_import_group_prune_and_intake_telemetry_regression(self):
         now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         src_jsonl = self.tmp / "ext-signals.jsonl"
