@@ -567,13 +567,15 @@ class StartTests(Base):
         def boom(item_id, key):
             calls.append(item_id)
             raise RuntimeError("down")
-        kw = dict(intake_ready=lambda: self.items(1), intake_start=boom, resolve_repo=lambda n: repo)
+        kw = dict(intake_ready=lambda: self.items(1), intake_start=boom, resolve_repo=lambda n: repo,
+                  intake_label=lambda item_id: "IN-7cd05fe4")
         for _ in range(5):
             self.tick(**kw)
         self.assertEqual(len(calls), 3)
         items = self.open_items("H6")
         self.assertEqual(len(items), 1)
-        self.assertIn("i1", items[0]["title"])
+        self.assertIn("IN-7cd05fe4", items[0]["title"])
+        self.assertIn("IN-7cd05fe4", items[0]["body"])
         hitl.answer(self.sr, items[0]["id"], "keep waiting", by="owner")
         self.tick(**kw)
         self.assertEqual(len(calls), 4)
@@ -647,7 +649,7 @@ class FinishedTests(Base):
             self.assertNotIn("<id>", title)
 
     def test_ap_tick_h4_title_falls_back_to_the_run_id_never_the_internal_id(self):
-        """[AP-TICK.AC15] a failed or missing number lookup names the run by its run id."""
+        """[AP-TICK.AC15] a failed or missing number lookup names the run by its run id (not "<id>")."""
         def boom(_item_id):
             raise RuntimeError("store down")
         self.item_row("r1", "ready", item=self.LONG_ID, branch="autopilot/a")
@@ -655,6 +657,38 @@ class FinishedTests(Base):
         self.tick(intake_label=boom)
         self.assertEqual(sorted(i["title"] for i in self.open_items("H4")),
                          ["Branch ready for r1", "Branch ready for r2"])
+
+    def test_ap_tick_titles_without_a_label_hook_never_show_the_masked_id(self):
+        """[AP-TICK.AC15] no hook at all: H4, H6 and the denial gate name the run id, not "<id>"."""
+        self.item_row("r1", "ready", item=self.LONG_ID, branch="autopilot/a")
+        self.item_row("r2", "ready", commits=0, item=self.LONG_ID, branch="autopilot/b")
+        self.mk("r3", "ready", intake_ref=self.LONG_ID,
+                start_args={"denials": [{"tool": "Bash", "source": "user", "command_prefix": "rm"}]})
+        self.tick()
+        self.assertEqual([i["title"] for i in self.open_items("H4")], ["Branch ready for r1"])
+        self.assertEqual([i["title"] for i in self.open_items("H6")], ["Run r2 needs a person (no_commits)"])
+        self.assertEqual([i["title"] for i in self.open_items("GATE")], ["Run r3: 1 denied request(s)"])
+
+    def test_ap_tick_denial_gate_title_names_the_intake_number(self):
+        """[AP-TICK.AC16] the denial gate title shows the intake number when the lookup works."""
+        self.mk("r1", "ready", intake_ref=self.LONG_ID,
+                start_args={"denials": [{"tool": "Bash", "source": "user", "command_prefix": "rm"}]})
+        self.tick(intake_label=lambda _i: "IN-7cd05fe4")
+        self.assertEqual([i["title"] for i in self.open_items("GATE")], ["Run IN-7cd05fe4: 1 denied request(s)"])
+
+    def test_ap_tick_prepare_failure_title_never_shows_the_masked_id(self):
+        """[AP-TICK.AC32] without a label the stop item names the run id, not "<id>"."""
+        repo = self.make_repo()
+
+        def boom(item_id, key):
+            raise RuntimeError("down")
+        long_item = [{"id": self.LONG_ID, "alias": "x", "title": "t", "kind": "feature", "summary": "s", "repos": ["repo"]}]
+        for _ in range(4):
+            self.tick(intake_ready=lambda: long_item, intake_start=boom, resolve_repo=lambda n: repo)
+        titles = [i["title"] for i in self.open_items("H6")]
+        self.assertEqual(len(titles), 1)
+        self.assertNotIn("<id>", titles[0])
+        self.assertRegex(titles[0], r"^Item .+ cannot be prepared")
 
     def test_ap_tick_ac15_branch_check_failures_go_manual_with_h6(self):
         """[AP-TICK.AC15] no commits, a pushed branch or a moved HEAD never reach H4: manual and H6."""
@@ -1055,7 +1089,9 @@ class HooksTests(DeliveryTestCase):
         item = self.add("m11", "label me", "chat", "--requester", "alice", "--repo", "svc")
         label = self.hooks()["intake_label"]
         shown = self.ok("intake", "show", item["alias"])
-        self.assertEqual(label(shown["id"]), shown.get("full_number") or shown.get("number") or shown["alias"])
+        self.assertEqual(label(shown["id"]), item["alias"])  # no number yet: the alias
+        self.data_cli("update", shown["id"], "--set", 'legacy=["IN-7cd05fe4"]')
+        self.assertEqual(label(shown["id"]), "IN-7cd05fe4")  # a numbered item: its known number
         self.assertIsNone(label("in-00000000-0000-0000-0000-000000000000"))
 
     def test_ap_tick_ac34_repro_pending_and_record_closures(self):

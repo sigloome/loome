@@ -830,9 +830,10 @@ def _prepare_failed(c: _Ctx, row: dict, item_id: str, code: str) -> None:
     rec["count"] += 1
     rec["last"] = code
     if rec["count"] >= MAX_PREPARE_FAILURES and not rec.get("hitl"):
+        ref = c.items.ref(row)  # never the internal record id: redact() would mask it as <id>
         item = c.items.open(
-            hitl_type="permission_admin", title=f"Item {item_id} cannot be prepared ({code})",
-            body=(f"Preparing a run directory for item {item_id} failed {rec['count']} times in a row "
+            hitl_type="permission_admin", title=f"Item {ref} cannot be prepared ({code})",
+            body=(f"Preparing a run directory for item {ref} failed {rec['count']} times in a row "
                   f"(last: {code}). The autopilot stops retrying it until this item is closed."),
             choices=["keep waiting"], recommended="keep waiting", urgency="normal",
             origin=_item_origin(row["run_id"]), gate="H6")
