@@ -94,5 +94,6 @@ First step:
 Open questions for the user:
 - Q1: Accept A plus the permission-rule lever as step one?
 - Q2: In B, is one bounce per turn plus an end-of-turn "decided under rule X" list enough visibility?
-- Q3: Which completion evidence counts as DONE for an attended issue (delivery status, passing checks, user acceptance)?
+- Q3 (answered 2026-12-08): acceptance criteria are defined before an issue is executed ("在执行 issue 前的时候需要定义好完成的验收标准，一般要包括测试用例、或者其他的内容"); DONE is checked against them. Where the user must accept the result, the acceptance itself is a HITL item ("是的").
+- Q5: Automatic start and resume after a crash or reboot reuse the autopilot run store and tick ([autopilot-and-hitl-loop.md](autopilot-and-hitl-loop.md) §5); should Desktop sessions get a hand-off item only (as designed), or should issue work move to CLI background runs so it can resume by itself?
 - Q4: Relayed questions: check at the dev session, the progress session, or both?
