@@ -216,9 +216,26 @@ def _item_origin(run_id: str, mode: str = "question") -> dict:
 class _Items:
     """Opens HITL items and hands them to `hitl.notify` (queued; `hitl.flush` sends them together)."""
 
-    def __init__(self, sr: Path, ctx: dict, now: dt.datetime):
+    def __init__(self, sr: Path, ctx: dict, now: dt.datetime, intake_label: Callable[[str], str | None] | None = None):
         self.sr, self.ctx, self.now = sr, ctx, now
+        self.intake_label = intake_label
         self.opened: list[dict] = []
+
+    def ref(self, row: dict) -> str:
+        """How a run is named in a title: its intake item's number (else alias), else the run id.
+
+        `intake_ref` is the internal record id, which `hitl.redact` masks as a long secret, so it is
+        never shown; a failed lookup falls back to the run id."""
+        item_id = row.get("intake_ref")
+        if item_id and self.intake_label is not None:
+            try:
+                label = self.intake_label(item_id)
+            except Exception as exc:  # noqa: BLE001 - a naming problem never stops the tick
+                _log(self.sr, "label_failed", item=item_id, error=f"{type(exc).__name__}: {exc}")
+                label = None
+            if label:
+                return label
+        return row["run_id"]
 
     def open(self, **kw: Any) -> dict:
         item = hitl.open_item(self.sr, now=self.now, **kw)
@@ -230,7 +247,7 @@ class _Items:
         return item
 
     def h6(self, row: dict, code: str) -> dict:
-        ref = row.get("intake_ref") or row["run_id"]
+        ref = self.ref(row)
         return self.open(
             hitl_type="permission_admin", title=f"Run {ref} needs a person ({code})",
             body=(f"Run {row['run_id']} is `manual`: {code}. It will not be resumed automatically. "
@@ -239,7 +256,7 @@ class _Items:
             origin=_item_origin(row["run_id"]), gate="H6")
 
     def h4(self, row: dict, repo: str, base: str) -> dict:
-        ref = row.get("intake_ref") or row["run_id"]
+        ref = self.ref(row)
         return self.open(
             hitl_type="acceptance_release", title=f"Branch ready for {ref}",
             body=(f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, base {base}. "
@@ -254,7 +271,7 @@ class _Items:
             parts = [f"{k.replace('_', ' ')} {d[k]}" for k in ("command_prefix", "path_class") if d.get(k)]
             lines.append(f"- {d.get('tool', '?')} (class {d['_class']}, source {d.get('source', '?')})"
                          + (f": {', '.join(parts)}" if parts else ""))
-        ref = row.get("intake_ref") or row["run_id"]
+        ref = self.ref(row)
         body = ("The host denied these requests and the run must not route around them:\n" if hard
                 else "The host denied these requests; none could be classified, so the owner is told:\n")
         return self.open(
@@ -1169,7 +1186,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          sched_cfg: dict | None = None,
          intake_repro_pending: Callable[[], list[dict]] | None = None,
          intake_repro: Callable[[str, str], Any] | None = None,
-         intake_only: str | None = None) -> dict:
+         intake_only: str | None = None,
+         intake_label: Callable[[str], str | None] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -1183,7 +1201,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
         except BlockingIOError:
             return {"busy": True, "message": "another tick running"}
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
-                     resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only)
+                     resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -1199,7 +1217,7 @@ def _phase(out: dict, sr: Path, name: str, fn: Callable[..., Any], *args: Any) -
 
 
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
-          intake_repro_pending=None, intake_repro=None, intake_only=None) -> dict:
+          intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
@@ -1218,7 +1236,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
     if out["enabled"]:
         try:
             store = RunStore(default_db_path(sr))
-            items = _Items(sr, ctx, now)
+            items = _Items(sr, ctx, now, intake_label)
         except Exception as exc:  # noqa: BLE001
             out["errors"].append({"phase": "run_store", "error": f"{type(exc).__name__}: {exc}"})
             out["enabled"] = False

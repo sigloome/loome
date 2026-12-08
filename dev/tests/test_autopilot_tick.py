@@ -633,6 +633,29 @@ class FinishedTests(Base):
         self.assertEqual(self.row("r1")["status"], "ready")
         self.assertEqual(len(hitl.list_items(self.sr)), 1)
 
+    LONG_ID = "in-5d5a3ca0-2951-515e-afa8-bbd07cd05fe4"  # the internal record id: redact() masks it as "<id>"
+
+    def test_ap_tick_h4_and_h6_titles_name_the_intake_number_not_the_internal_id(self):
+        """[AP-TICK.AC15] H4 and H6 titles show the intake number; the raw record id would be masked as <id>."""
+        self.item_row("r1", "ready", item=self.LONG_ID, branch="autopilot/a")
+        self.item_row("r2", "ready", commits=0, item=self.LONG_ID, branch="autopilot/b")
+        self.tick(intake_label=lambda item_id: "IN-7cd05fe4" if item_id == self.LONG_ID else None)
+        titles = [i["title"] for i in self.open_items()]
+        self.assertEqual(len(titles), 2)
+        for title in titles:
+            self.assertIn("IN-7cd05fe4", title)
+            self.assertNotIn("<id>", title)
+
+    def test_ap_tick_h4_title_falls_back_to_the_run_id_never_the_internal_id(self):
+        """[AP-TICK.AC15] a failed or missing number lookup names the run by its run id."""
+        def boom(_item_id):
+            raise RuntimeError("store down")
+        self.item_row("r1", "ready", item=self.LONG_ID, branch="autopilot/a")
+        self.item_row("r2", "ready", item=self.LONG_ID, branch="autopilot/b")
+        self.tick(intake_label=boom)
+        self.assertEqual(sorted(i["title"] for i in self.open_items("H4")),
+                         ["Branch ready for r1", "Branch ready for r2"])
+
     def test_ap_tick_ac15_branch_check_failures_go_manual_with_h6(self):
         """[AP-TICK.AC15] no commits, a pushed branch or a moved HEAD never reach H4: manual and H6."""
         self.item_row("nocommit", "ready", commits=0, branch="autopilot/a")
@@ -1026,6 +1049,14 @@ class HooksTests(DeliveryTestCase):
         self.assertEqual(hooks["resolve_repo"]("svc"), sibling.resolve())
         hooks["intake_start"](ready[0]["id"], "k1")
         self.assertEqual(self.ok("intake", "show", ok["alias"])["status"], "linked")
+
+    def test_ap_tick_intake_label_closure_gives_the_number_else_alias_else_none(self):
+        """[AP-TICK.AC29] the label hook names an item by its number (alias when it has none); unknown ids give None."""
+        item = self.add("m11", "label me", "chat", "--requester", "alice", "--repo", "svc")
+        label = self.hooks()["intake_label"]
+        shown = self.ok("intake", "show", item["alias"])
+        self.assertEqual(label(shown["id"]), shown.get("full_number") or shown.get("number") or shown["alias"])
+        self.assertIsNone(label("in-00000000-0000-0000-0000-000000000000"))
 
     def test_ap_tick_ac34_repro_pending_and_record_closures(self):
         """[AP-TICK.AC34] only new bugs a rule will auto-start once reproduced are pending; recording one starts the rule."""

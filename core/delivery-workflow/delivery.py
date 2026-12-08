@@ -1936,8 +1936,16 @@ def autopilot_hooks(a) -> dict:
         with _deadline(60, "intake repro"):
             return run(a2)[0]
 
+    def label(item_id: str) -> str | None:
+        """The intake item's own number (else its alias), for naming a run in HITL titles."""
+        try:
+            item, _ = project()["q"].load(item_id)
+        except Exception:  # noqa: BLE001 - the caller falls back to the run id
+            return None
+        return data_mod.label(intake.ident(item))
+
     return {"intake_ready": ready, "intake_start": start, "resolve_repo": resolve_repo,
-            "intake_repro_pending": repro_pending, "intake_repro": record_repro}
+            "intake_repro_pending": repro_pending, "intake_repro": record_repro, "intake_label": label}
 
 
 def run_control(a):
