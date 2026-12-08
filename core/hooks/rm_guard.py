@@ -367,4 +367,6 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    import hook_timing
+
+    sys.exit(hook_timing.run("rm_guard", main))

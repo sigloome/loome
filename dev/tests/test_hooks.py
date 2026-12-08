@@ -433,7 +433,7 @@ class HookTimingTests(TempDirCase):
 
     def test_installed_hook_scripts_run_through_the_timer(self):
         for name in ("commit_gate", "secret_guard", "doc_size", "capture_ledger", "feedback_trigger",
-                     "session_rules", "signal_hook"):
+                     "session_rules", "signal_hook", "rm_guard"):
             self.assertIn(f'hook_timing.run("{name}"', (REPO / "core/hooks" / f"{name}.py").read_text(), name)
 
 
