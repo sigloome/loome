@@ -925,6 +925,34 @@ class SecretGuardTests(LoomeTestCase):
                 r = self.run_guard("Bash", {"command": good})
                 self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_bash_quoted_globs_are_not_globs(self):
+        for good in (
+            'python3 -B ~/.loome/core/delivery-workflow/delivery.py checks add --kind guard '
+            '--guard-target permissions --title "Edits to harness config ask (expected)" '
+            '--statement "passes when edits to .loome/**, .claude/** and similar harness config '
+            "paths ask, as the local profile's files ask list intends\" "
+            '--derived-from fp:9387e96b93f0 --level suggestion',
+            "echo '.loome/**'",
+            'echo "see ~/.loome/*.env for details"',
+            "echo '~/.loome/{a,b}' \"~/.loome/x?\"",
+        ):
+            with self.subTest(good=good):
+                r = self.run_guard("Bash", {"command": good})
+                self.assertEqual(r.returncode, 0, r.stderr)
+        for bad in (
+            "ls ~/.loome/*",
+            "cat $HOME/.loome/*",
+            "cat ~/.loome/**/*.env",
+            "ls .loome/**",
+            'cat "$HOME/.loome/"*',
+            "echo 'x' && cat ~/.loome/*.env",
+            "cd ~/.loome && cat s*",
+        ):
+            with self.subTest(bad=bad):
+                r = self.run_guard("Bash", {"command": bad})
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("secret-guard:", r.stderr)
+
     def test_custom_dotenv_resolver_and_malformed_input(self):
         custom = self.home / ".loome/custom.env"
         custom.write_text("ALT=1\n")
