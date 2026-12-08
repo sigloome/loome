@@ -50,12 +50,15 @@ class AgyRunnerTest(unittest.TestCase):
         r = agy_runner.AgyRunner()
         req = RunnerRequest(prompt="hi", cwd=Path("/w"), model="gemini-x", add_dirs=(Path("/a"),), timeout=90)
         argv = r.build_argv(req, binary="/bin/agy")
-        self.assertEqual(argv[:4], ["/bin/agy", "-p", "--output-format", "json"])
+        # agy 1.5.26: -p takes the prompt as its own value, and --print-timeout is a Go duration.
+        self.assertEqual(argv[:4], ["/bin/agy", "-p=hi", "--output-format", "json"])
         self.assertIn("--model", argv)
         self.assertNotIn("--conversation", argv)
+        self.assertNotIn("hi", argv)
         self.assertEqual(argv[argv.index("--add-dir") + 1], "/a")
-        self.assertEqual(argv[argv.index("--print-timeout") + 1], "90")
-        self.assertEqual(argv[-1], "hi")
+        self.assertEqual(argv[argv.index("--print-timeout") + 1], "90s")
+        dashed = r.build_argv(RunnerRequest(prompt="--not a flag\nsecond line", cwd=Path("/w")), binary="agy")
+        self.assertEqual(dashed[1], "-p=--not a flag\nsecond line")
         resumed = r.build_argv(RunnerRequest(prompt="go on", cwd=Path("/w"), model="gemini-x",
                                              add_dirs=(Path("/a"),), timeout=90, resume_session_id="c-1"))
         self.assertEqual(resumed[resumed.index("--conversation") + 1], "c-1")

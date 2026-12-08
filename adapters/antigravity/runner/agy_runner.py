@@ -31,7 +31,14 @@ class AgyRunner:
 
     def build_argv(self, request: RunnerRequest, binary: Path | str | None = None) -> list[str]:
         exe = str(binary) if binary is not None else "agy"
-        argv = [exe, "-p", "--output-format", "json"]
+        prompt = request.prompt
+        if request.slash_command:
+            prompt = f"{request.slash_command} {prompt}".strip()
+        if request.system_prompt:
+            prompt = f"{request.system_prompt}\n\n{prompt}"
+        # `-p` takes the prompt as its own value; the `=` form keeps a prompt that starts with
+        # `-` from being read as a flag. A bare trailing prompt is ignored by agy 1.5.26.
+        argv = [exe, f"-p={prompt}", "--output-format", "json"]
         if request.model:
             argv.extend(["--model", request.model])
         if request.resume_session_id:
@@ -40,13 +47,8 @@ class AgyRunner:
             argv.extend(["--add-dir", str(directory)])
         if request.settings:
             argv.extend(["--settings", json.dumps(request.settings)])
-        argv.extend(["--print-timeout", str(request.timeout)])
-        prompt = request.prompt
-        if request.slash_command:
-            prompt = f"{request.slash_command} {prompt}".strip()
-        if request.system_prompt:
-            prompt = f"{request.system_prompt}\n\n{prompt}"
-        argv.append(prompt)
+        # A Go duration: a bare number is rejected ("missing unit in duration").
+        argv.extend(["--print-timeout", f"{int(request.timeout)}s"])
         return argv
 
     def build_resume_argv(
