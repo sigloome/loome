@@ -139,6 +139,28 @@ def _strip_obfuscation(cmd: str) -> str:
     return re.sub(r"[\\'\"]", "", cmd)
 
 
+def _mask_quoted_globs(cmd: str) -> str:
+    """Replace glob characters inside quotes with `_`: the shell never expands them."""
+    out: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and quote != "'" and i + 1 < n:
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if quote is None and c in ("'", '"'):
+            quote = c
+        elif c == quote:
+            quote = None
+        elif quote and c in "*?[{":
+            c = "_"
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _strip_comments(cmd: str) -> str:
     """Drop shell `#` comments outside quotes so an apostrophe in a comment never breaks shlex."""
     out: list[str] = []
@@ -284,7 +306,7 @@ def _bash_reason(cmd: str, targets: list[Path]) -> str | None:
     for name in names:
         if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(name)}(?![A-Za-z0-9_.-])", stripped):
             return f"Bash command references {name}"
-    if _globs_secret_dir(stripped, targets):
+    if _globs_secret_dir(_strip_obfuscation(_mask_quoted_globs(cmd)), targets):
         return "Bash command globs files directly inside the secrets directory"
 
     mentions_helper = bool(re.search(r"(?<![A-Za-z0-9_-])secret-(headers|exec)(?![A-Za-z0-9_-])", stripped))
