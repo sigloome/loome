@@ -932,9 +932,7 @@ class SecretGuardTests(LoomeTestCase):
             '--statement "passes when edits to .loome/**, .claude/** and similar harness config '
             "paths ask, as the local profile's files ask list intends\" "
             '--derived-from fp:9387e96b93f0 --level suggestion',
-            "echo '.loome/**'",
-            'echo "see ~/.loome/*.env for details"',
-            "echo '~/.loome/{a,b}' \"~/.loome/x?\"",
+            "python3 $HOME/.loome/install/loome.py doctor '~/.loome/*'",
         ):
             with self.subTest(good=good):
                 r = self.run_guard("Bash", {"command": good})
