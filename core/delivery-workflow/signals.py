@@ -151,10 +151,38 @@ def normalize_features(features: dict | None) -> dict[str, str]:
         val = features.get(key)
         if isinstance(val, str) and val.strip():
             # Redact BEFORE lowercasing so case-sensitive path/token patterns match.
-            cleaned = redact(val, 80).strip().lower()
+            # command_head keeps its case: `git -C` and `git -c` are different commands.
+            cleaned = redact(val, 80).strip()
+            if key != "command_head":
+                cleaned = cleaned.lower()
             if cleaned:
                 out[key] = cleaned
     return out
+
+
+_ERROR_CLASS_RULES = (
+    ("guard_rm", re.compile(r"rm[-_]guard", re.I)),
+    ("guard_secret", re.compile(r"secret[-_]guard", re.I)),
+    ("guard_worktree", re.compile(r"isolated git worktree", re.I)),
+    ("not_read_yet", re.compile(r"has not been read yet", re.I)),
+    ("modified_since_read", re.compile(r"modified since read", re.I)),
+    ("hook_timeout", re.compile(r"hook did not respond", re.I)),
+    ("operation_not_permitted", re.compile(r"operation not permitted", re.I)),
+    ("no_such_file", re.compile(r"no such file|does not exist", re.I)),
+)
+_EXIT_CODE_RE = re.compile(r"\bexit(?: code)?[ :]+(\d+)", re.I)
+
+
+def classify_tool_error(text: str) -> str:
+    """Coarse, redaction-safe class of a tool error; the text itself is never kept."""
+    text = str(text or "")
+    for name, rx in _ERROR_CLASS_RULES:
+        if rx.search(text):
+            return name
+    m = _EXIT_CODE_RE.search(text[:80])
+    if m:
+        return f"exit_{m.group(1)}" if m.group(1) in ("1", "2", "126", "127") else "exit_other"
+    return "generic"
 
 
 def fingerprint(kind: str, features: dict | None = None) -> str:
@@ -190,7 +218,11 @@ def validate_event(event: dict) -> dict:
     session = _str("session", "unknown") or "unknown"
     repo = _str("repo", "")
     subject_version = _str("subject_version", "")
-    features = normalize_features(event.get("features"))
+    raw_features = event.get("features")
+    if kind == "tool_error" and isinstance(raw_features, dict) and raw_features.get("error_class") in (None, "", "tool_error"):
+        # Hosts emit the literal "tool_error"; derive the real class here so every host shares one rule.
+        raw_features = {**raw_features, "error_class": classify_tool_error(event.get("detail"))}
+    features = normalize_features(raw_features)
     fp = _str("fingerprint", "")
     if not fp:
         fp = fingerprint(kind, features)
