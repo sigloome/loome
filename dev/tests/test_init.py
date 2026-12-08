@@ -546,7 +546,8 @@ class ReposSyncTests(InitTestCase):
         self.assertIn("modules/mixed/skills/team-chat/SKILL.md", files)
         self.assertIn("modules/notes/README.md", files)
 
-    def test_interactive_init_accepts_recommended_defaults_on_enter(self):
+    def _run_interactive_init(self, payload: bytes) -> tuple[int, str]:
+        """Run `loome init --to <target> --from <ws>` attached to a PTY and return (rc, output)."""
         import pty
         import select
         import time
@@ -561,8 +562,7 @@ class ReposSyncTests(InitTestCase):
                                     cwd=self.outside, env=self.env, close_fds=True)
             os.close(slave)
             slave = -1
-            # Send enough newlines to accept every default prompt (env repo, 2 REVIEWs, scan skip, clone N).
-            os.write(master, b"\n\n\n\n\n\n")
+            os.write(master, payload)
             deadline = time.time() + 30
             while time.time() < deadline:
                 r, _, _ = select.select([master], [], [], 0.2)
@@ -584,8 +584,12 @@ class ReposSyncTests(InitTestCase):
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait(timeout=10)
-        text = b"".join(out_chunks).decode("utf-8", "replace")
-        self.assertEqual(proc.returncode, 3, text)
+        return proc.returncode, b"".join(out_chunks).decode("utf-8", "replace")
+
+    def test_interactive_init_accepts_recommended_defaults_on_enter(self):
+        # Send enough newlines to accept every default prompt (env repo, 2 REVIEWs, scan skip, clone N).
+        rc, text = self._run_interactive_init(b"\n\n\n\n\n\n")
+        self.assertEqual(rc, 3, text)
         self.assertIn("Choice [1]:", text)
         files = self.tracked()
         self.assertNotIn("modules/mixed/README.md", files)
@@ -681,6 +685,66 @@ class ReposSyncTests(InitTestCase):
         self.assertTrue((fresh / ".loome/config/project.json").is_file())
         mapped = json.loads((self.home / ".loome/local/repos.json").read_text())["projects"]
         self.assertIn(str(svc.resolve()), mapped[str(fresh.resolve())])
+        self.ok(self.loome("doctor", "--user"))
+
+    def test_scan_dry_run_and_register_repo_errors(self):
+        """[IT-aac37a56] (IN-28d1076d): --dry-run --scan is read-only; --scan/--register-repo validate inputs and unmatched names."""
+        repo = self.git_init(self.code / "app-dry")
+        (repo / "README.md").write_text("# dry\n")
+        sh(repo, "git", "add", "-A", env=self.env)
+        sh(repo, "git", "commit", "-qm", "init", env=self.env)
+
+        p_dry = self.init("--dry-run", "--scan", str(self.code))
+        self.ok(p_dry)
+        self.assertIn("DISCOVERED app-dry", p_dry.stdout)
+        self.assertFalse(self.target.exists())
+
+        p_missing_dir = self.init("--scan", str(self.tmp / "no-such-dir"))
+        self.assertEqual(p_missing_dir.returncode, 2, p_missing_dir.stdout + p_missing_dir.stderr)
+        self.assertIn("not a directory", p_missing_dir.stdout + p_missing_dir.stderr)
+
+        p_no_scan = self.init("--register-repo", "app-dry")
+        self.assertEqual(p_no_scan.returncode, 2, p_no_scan.stdout + p_no_scan.stderr)
+        self.assertIn("--register-repo needs --scan DIR", p_no_scan.stdout + p_no_scan.stderr)
+
+        p_unmatched = self.init("--drop", "modules/mixed", "--drop", "modules/notes",
+                                "--scan", str(self.code), "--register-repo", "no-such-repo")
+        self.assertEqual(p_unmatched.returncode, 3, p_unmatched.stdout + p_unmatched.stderr)
+        self.assertIn("--register-repo matched no unregistered repo: no-such-repo", p_unmatched.stdout)
+        self.assertNotIn("app-dry", (self.target / "project/repositories.md").read_text())
+        repos_map = self.home / ".loome/local/repos.json"
+        if repos_map.is_file():
+            mapped = json.loads(repos_map.read_text()).get("projects", {}).get(str(self.target.resolve()), [])
+            self.assertNotIn(str(repo.resolve()), mapped)
+
+    def test_interactive_scan_choose_registers_restores_and_flags_trust(self):
+        """[IT-aac37a56] (IN-28d1076d): interactive init prompts for a scan folder, lets the user pick per repo,
+        registers and syncs selected repos, renders connectors clone-locally, and flags trust."""
+        # Baseline init settles REVIEW items and creates the env repo so the interactive run
+        # only asks the scan prompt, per-repo choices, and the missing business-repo clone prompt.
+        self.init("--drop", "modules/mixed", "--drop", "modules/notes")
+        for name in ("pick-one", "skip-two"):
+            repo = self.git_init(self.code / name)
+            (repo / "README.md").write_text(f"# {name}\n")
+            sh(repo, "git", "add", "-A", env=self.env)
+            sh(repo, "git", "commit", "-qm", "init", env=self.env)
+
+        # 1: scan folder path, 2: [c]hoose per repo, 3: y (pick-one), 4: n (skip-two), 5: n (clone svc_a)
+        rc, text = self._run_interactive_init(f"{self.code}\nc\ny\nn\nn\n".encode("utf-8"))
+        self.assertEqual(rc, 3, text)
+        self.assertIn("Scan a folder for git repos to register?", text)
+        self.assertIn("Register pick-one", text)
+        reg = (self.target / "project/repositories.md").read_text()
+        self.assertIn("pick-one", reg)
+        self.assertNotIn("skip-two", reg)
+        picked = self.code / "pick-one"
+        mapped = json.loads((self.home / ".loome/local/repos.json").read_text())["projects"]
+        self.assertIn(str(picked.resolve()), mapped[str(self.target.resolve())])
+        self.assertNotIn(str((self.code / "skip-two").resolve()), mapped[str(self.target.resolve())])
+        # Restored clone-locally: project connector rendered, repo stays clean, trust dialog flagged.
+        self.assertIn("svc", json.loads((picked / ".mcp.json").read_text())["mcpServers"])
+        self.assertEqual(sh(picked, "git", "status", "--porcelain", env=self.env).stdout, "")
+        self.assertIn("accept the trust dialog", text)
         self.ok(self.loome("doctor", "--user"))
 
     def test_docker_feedback_reruns_idempotency_and_registry_filters(self):
