@@ -155,10 +155,10 @@ class UserRulesTests(PermissionTestCase):
         self.ok(self.restore("--env", "local", "--person", str(person)))
         perms = self.claude_permissions()
         for decision in ("allow", "ask"):
-            keys = [parse(r) for r in perms[decision] if r.startswith("Bash(")]
+            keys = [spelling_key(r) for r in perms[decision] if r.startswith("Bash(")]
             # The fixture itself spells two rules twice (`git ls-tree *`, `git ls-tree*`): only
             # those repeat, and the env repo holds each once (above).
-            theirs = [parse(r) for r in settings["permissions"][decision] if r.startswith("Bash(")]
+            theirs = [spelling_key(r) for r in settings["permissions"][decision] if r.startswith("Bash(")]
             self.assertEqual(len(keys) - len(set(keys)), len(theirs) - len(set(theirs)), decision)
         for r in settings["permissions"]["allow"]:
             self.assertIn(r, perms["allow"])  # the user's own spelling stays
@@ -196,15 +196,24 @@ class UserRulesTests(PermissionTestCase):
         self.assertIn("hosts", proc.stderr)
 
 
+def spelling_key(rule: str):
+    """One key for the spellings of one Bash rule, as the adapter's rule_key() keeps them: an exact
+    rule and a prefix rule of the same words are two rules (loome renders both `git -* push` and
+    `git -* push:*`)."""
+    return parse(rule), rule.endswith("*)")
+
+
 def claude_matches(rules: list[str], command: str) -> bool:
-    """Whether a Bash rule matches the command, as Claude Code's wildcards do: `*` matches any
-    characters (spaces too), and a trailing `:*` matches the bare prefix or the prefix and arguments."""
+    """Whether a Bash rule matches the command, as Claude Code's wildcards do (docs, "Wildcard
+    patterns"): `*` matches any characters (spaces too); a trailing `:*` (or ` *`) also matches the
+    bare prefix only when it is the rule's only wildcard, so `Bash(* --help *)` misses `npm --help`."""
     for rule in rules:
         if not (rule.startswith("Bash(") and rule.endswith(")")):
             continue
         body, tail = rule[5:-1], ""
-        if body.endswith(":*"):
-            body, tail = body[:-2], "( .*)?"
+        if body.endswith(":*") or body.endswith(" *"):
+            body = body[:-2]
+            tail = " .*" if "*" in body else "( .*)?"
         if re.fullmatch(".*".join(map(re.escape, body.split("*"))) + tail, command):
             return True
     return False
@@ -218,10 +227,12 @@ class LayerTests(PermissionTestCase):
         perms = self.claude_permissions()
         denied = ["git --git-dir=x push --force", "git --git-dir x push -f",
                   "git --work-tree=w --git-dir=x push --force-with-lease", "git --no-pager push --force",
-                  "git -C p push --force", "git -c k=v push -f", "git -C p --no-pager push --force"]
+                  "git -C p push --force", "git -c k=v push -f", "git -C p --no-pager push --force",
+                  "git --git-dir=x push --force origin main"]
         asked = ["git --no-pager branch -D x", "git --work-tree=w branch -D x", "git --work-tree w branch -D x",
                  "git --git-dir=x reset --hard", "git -C p push", "git -c k=v reset --hard",
-                 "git --no-pager -C p worktree remove w"]
+                 "git --no-pager -C p worktree remove w", "git -C p reset --hard", "git --no-pager push",
+                 "git -C p checkout ."]
         for command in denied:
             self.assertTrue(claude_matches(perms["deny"], command), command)
         for command in asked:

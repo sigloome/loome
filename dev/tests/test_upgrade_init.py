@@ -18,7 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_init import InitTestCase  # noqa: E402
 from test_install import REPO, sh  # noqa: E402
-from test_permissions import FIXTURE, parse  # noqa: E402
+from test_permissions import FIXTURE, parse, spelling_key  # noqa: E402
 
 OLD = "b544696"
 
@@ -48,7 +48,7 @@ class UpgradeFromOldInitTests(InitTestCase):
 
     def keys(self, decision: str) -> list:
         perms = json.loads(self.settings.read_text())["permissions"]
-        return [parse(r) for r in perms.get(decision, []) if r.startswith("Bash(")]
+        return [spelling_key(r) for r in perms.get(decision, []) if r.startswith("Bash(")]
 
     def test_rerun_moves_rules_and_leaves_no_duplicates_or_orphans(self):
         p = self.loome(*self.args, script=self.old / "install/loome.py")
@@ -77,7 +77,7 @@ class UpgradeFromOldInitTests(InitTestCase):
         # The host settings: no rule in two spellings beyond the user's own repeats.
         for decision in ("allow", "ask"):
             k = self.keys(decision)
-            theirs = [parse(r) for r in self.user["permissions"][decision]]
+            theirs = [spelling_key(r) for r in self.user["permissions"][decision]]
             self.assertEqual(len(k) - len(set(k)), len(theirs) - len(set(theirs)), decision)
         allow = json.loads(self.settings.read_text())["permissions"]["allow"]
         self.assertNotIn("Bash(python3:*)", allow)
