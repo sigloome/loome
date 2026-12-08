@@ -1,0 +1,381 @@
+"""Workbench: the read-only `delivery.py status` snapshot and `workbench render` (adapters/mermaid).
+
+Ids [WB.ACn] name the checks. Fake HOME and state root, a stub admission reader, temporary data stores;
+nothing real is read or written.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+sys.path.insert(0, str(REPO))
+
+import data as data_mod  # noqa: E402
+import intake_sync  # noqa: E402
+import landscape  # noqa: E402
+from core.handoff import hitl  # noqa: E402
+from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
+from dev.tests.test_delivery import DeliveryTestCase  # noqa: E402
+
+ADAPTERS = REPO / "adapters"
+RENDERER = ADAPTERS / "mermaid" / "workbench" / "renderer.py"
+LINKS = ADAPTERS / "claude-code" / "workbench" / "links.py"
+GIB = 1024 ** 3
+STUB_READER = f'''
+def read():
+    return {{"disk_free": 500 * {GIB}, "disk_total": 1000 * {GIB}, "compressed": 0, "ram": 32 * {GIB},
+            "swap_used": 0, "pressure": "normal"}}
+def boot_time():
+    return "boot-1"
+'''
+
+
+def load(path: Path):
+    spec = importlib.util.spec_from_file_location("wb_" + path.parent.parent.name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def tree(*roots: Path) -> dict:
+    out = {}
+    for root in roots:
+        paths = [root] if root.is_file() else sorted(root.rglob("*")) if root.exists() else []
+        for p in paths:
+            out[str(p)] = (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns) if p.is_file() else None
+    return out
+
+
+class WorkbenchCase(DeliveryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sr = self.tmp / "state"
+        self.sr.mkdir()
+        reader = self.tmp / "reader.py"
+        reader.write_text(STUB_READER, encoding="utf-8")
+        self.env.update(LOOME_STATE_ROOT=str(self.sr), LOOME_ADMISSION_READER=str(reader),
+                        PYTHONDONTWRITEBYTECODE="1")
+        (self.sr / "config").mkdir()
+        (self.sr / "config" / "autopilot.json").write_text('{"enabled": true}', encoding="utf-8")
+        self.lease_dir = self.sr / "runtime" / "leases"
+
+    def seed(self):
+        """One intake item with a run and a decision, an iteration, a manual run and an expired lease."""
+        item = self.add("m1", "export fails")
+        store = RunStore(default_db_path(self.sr))
+        store.create_run("run-20261208000000-aaaaaa", kind="background", status="ready", intake_ref=item["id"],
+                         branch="autopilot/IN-1", host="claude-code", session_id="sess-1",
+                         worktree=str(self.tmp / "wt dir"), start_args={})
+        store.create_run("run-20261208000001-bbbbbb", kind="background", status="manual", error_code="runner",
+                         host="codex", start_args={})
+        store.create_run("run-20261208000002-cccccc", kind="chat", status="done", start_args={})
+        hitl.open_item(self.sr, hitl_type="acceptance_release", title="Branch ready", choices=["accept", "rework"],
+                       recommended="accept", urgency="blocking",
+                       origin={"kind": "run", "mode": "question", "run_id": "run-20261208000000-aaaaaa"})
+        self.lease_dir.mkdir(parents=True)
+        (self.lease_dir / "port-web.json").write_text(json.dumps({
+            "resource": "port-web", "holder": "someone", "task": "t", "priority": "normal", "reason": "",
+            "acquired_at": "2026-01-01T00:00:00+00:00", "renewed_at": "2026-01-01T00:00:00+00:00",
+            "ttl_min": 30, "max_hold_min": 60, "restore": ""}), encoding="utf-8")
+        self.data_cli("add", "iteration", "--data", "-", "--key", "it-one",
+                      stdin=json.dumps({"title": "Iteration one", "status": "ready", "phase": "selected"}))
+        self.data_cli("add", "iteration", "--data", "-", "--key", "it-done",
+                      stdin=json.dumps({"title": "Old", "status": "done"}))
+        return item
+
+
+class StatusTests(WorkbenchCase):
+    def test_wb_ac1_status_has_the_expected_shape(self):
+        """[WB.AC1] one envelope: admission, slots, runs by status, open HITL, intake, iterations, leases, quota."""
+        item = self.seed()
+        data = self.ok("status")
+        self.assertTrue(data["admission"]["admit"])
+        self.assertEqual(data["slots"]["background"], {"used": 0, "limit": 1})
+        self.assertEqual({k: len(v) for k, v in data["runs"].items()}, {"ready": 1, "manual": 1, "done": 1})
+        ready = data["runs"]["ready"][0]
+        self.assertEqual({k: ready[k] for k in ("intake_ref", "host", "branch", "session_id")},
+                         {"intake_ref": item["id"], "host": "claude-code", "branch": "autopilot/IN-1",
+                          "session_id": "sess-1"})
+        self.assertEqual(ready["worktree"], str(self.tmp / "wt dir"))
+        self.assertIn("wait_reason", ready)
+        [h] = data["hitl"]
+        self.assertEqual({k: h[k] for k in ("hitl_type", "urgency", "recommended")},
+                         {"hitl_type": "acceptance_release", "urgency": "blocking", "recommended": "accept"})
+        self.assertEqual(h["origin"]["run_id"], "run-20261208000000-aaaaaa")
+        self.assertIn("deadline", h)
+        self.assertEqual(data["intake"]["counts"], {"new": 1})
+        self.assertEqual([i["id"] for i in data["intake"]["open"]], [item["id"]])
+        self.assertEqual([i["title"] for i in data["iterations"]], ["Iteration one"])  # done ones are left out
+        [lease] = data["leases"]
+        self.assertEqual((lease["resource"], lease["holder"], lease["expired"]), ("port-web", "someone", True))
+        self.assertTrue(data["quota"]["stale"])
+        self.assertEqual(data["warnings"], [])
+
+    def test_wb_ac2_status_writes_nothing(self):
+        """[WB.AC2] state root, lease directory and data store are byte-identical after status."""
+        self.seed()
+        data_files = [p for p in self.tmp.glob("data.db*")]
+        before = tree(self.sr, *data_files)
+        self.ok("status")
+        self.assertEqual(tree(self.sr, *data_files), before)
+        self.assertEqual(sorted(p.name for p in self.tmp.glob("data.db*")), sorted(p.name for p in data_files))
+
+    def test_wb_ac3_status_neither_flushes_hitl_nor_syncs_intake(self):
+        """[WB.AC3] no exit flush and none of the intake cross-machine sync entry points."""
+        self.seed()
+        boom = AssertionError("status must not sync or flush")
+        with mock.patch.object(intake_sync, "pull_if_stale", side_effect=boom), \
+                mock.patch.object(intake_sync, "after_write", side_effect=boom), \
+                mock.patch.object(intake_sync, "claim_start", side_effect=boom), \
+                mock.patch.object(hitl, "flush", side_effect=boom), \
+                mock.patch.dict(os.environ, {k: self.env[k] for k in (
+                    "HOME", "LOOME_DATA_CLI", "LOOME_DATA_DB", "LOOME_ADMISSION_READER")}):
+            snap = landscape.snapshot(self.sr, db=data_mod.Data(self.env["LOOME_DATA_DB"]), project="demo",
+                                      lease_dir=self.lease_dir)
+        self.assertEqual(snap["warnings"], [])
+        self.assertEqual(snap["intake"]["counts"], {"new": 1})
+
+    def test_wb_ac4_an_unreadable_section_is_a_warning_not_a_failure(self):
+        """[WB.AC4] a broken run database loses its own section only."""
+        self.seed()
+        default_db_path(self.sr).write_bytes(b"not a database")
+        data = self.ok("status")
+        self.assertEqual(data["runs"], {})
+        self.assertTrue(any(w.startswith("runs:") for w in data["warnings"]), data["warnings"])
+        self.assertEqual(len(data["hitl"]), 1)
+
+    def test_wb_ac5_status_without_a_state_root_is_a_usage_error(self):
+        """[WB.AC5] no state root: usage error, nothing created."""
+        env = {k: v for k, v in self.env.items() if k != "LOOME_STATE_ROOT"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.env = env
+            self.fails("status", code=2, error="usage")
+
+
+def snapshot_fixture() -> dict:
+    nasty = '#tag "hi" | <script>x</script> `code` [x] (y) {z} @w: ; a,b\nsecond line'
+    runs = {
+        "running": [{"run_id": "run-1-aaaaaa", "kind": "background", "status": "running", "intake_ref": "in-1",
+                     "host": "claude-code", "branch": "autopilot/IN-1", "created_at": "2026-12-08T06:00:00Z",
+                     "updated_at": "2026-12-08T06:30:00Z", "open": [], "session_id": "s", "worktree": "/w"}],
+        "manual": [{"run_id": "run-2-bbbbbb", "kind": "background", "status": "manual", "intake_ref": "in-1",
+                    "host": "claude-code", "branch": nasty, "error_code": "runner",
+                    "created_at": "2026-12-08T05:00:00Z", "updated_at": "2026-12-08T05:10:00Z",
+                    "open": [{"label": "resume", "command": "cd /w && claude --resume s"}]}],
+        "ready": [{"run_id": f"run-3-{n:06d}", "kind": "background", "status": "ready", "intake_ref": None,
+                   "host": "codex", "branch": f"b{n}", "created_at": "2026-12-08T04:00:00Z",
+                   "updated_at": "2026-12-08T04:30:00Z", "open": []} for n in range(15)],
+        "done": [{"run_id": f"run-4-{n:06d}", "kind": "chat", "status": "done", "created_at": "2026-12-01T00:00:00Z",
+                  "updated_at": "2026-12-01T00:10:00Z"} for n in range(5)],
+    }
+    return {
+        "generated_at": "2026-12-08T08:00:00Z", "enabled": True,
+        "admission": {"admit": False, "reasons": ["swap | high"]},
+        "slots": {"background": {"used": 1, "limit": 1}}, "last_tick": {"at": "2026-12-08T07:55:00Z"},
+        "runs": runs,
+        "hitl": [{"id": "H-aaaa0001", "hitl_type": "acceptance_release", "title": nasty, "urgency": "blocking",
+                  "deadline": "2026-12-09T00:00:00Z", "recommended": "accept", "choices": ["accept"],
+                  "created_at": "2026-12-08T01:00:00Z", "origin": {"kind": "run", "run_id": "run-1-aaaaaa"}},
+                 {"id": "H-aaaa0002", "hitl_type": "triage_decision", "title": "triage", "urgency": "normal",
+                  "created_at": "2026-12-08T02:00:00Z",
+                  "origin": {"kind": "record", "record_kind": "intake", "ref": "in-2"}}]
+        + [{"id": f"H-bbbb{n:04d}", "hitl_type": "triage_decision", "title": f"t{n}", "urgency": "normal",
+            "created_at": "2026-12-08T03:00:00Z", "origin": {}} for n in range(20)],
+        "intake": {"counts": {"new": 30, "accepted": 1, "linked": 1, "done": 40},
+                   "open": [{"id": "in-1", "alias": "IN-1", "title": nasty, "status": "linked", "priority": "P1",
+                             "work_items": ["it-1"]},
+                            {"id": "in-2", "alias": "IN-2", "title": "second", "status": "new"}]
+                   + [{"id": f"in-x{n}", "alias": f"IN-x{n}", "title": f"item {n}", "status": "new"}
+                      for n in range(20)]},
+        "iterations": [{"id": "it-1", "alias": "IT-1", "number": "one", "title": nasty, "status": "ready",
+                        "phase": "selected"}],
+        "leases": [{"resource": "port-web", "holder": "someone", "expired": True, "task": "t",
+                    "acquired_at": "2026-12-07T08:00:00Z", "expires_at": "2026-12-07T08:30:00Z", "queue": 0},
+                   {"resource": "slot-0", "holder": None, "queue": 0}],
+        "quota": {"snapshot_at": "2026-12-08T07:00:00Z", "stale": True, "errors": {}, "pools": {
+            "claude": {"host": "claude-code", "enabled": True, "stale": True,
+                       "buckets": [{"window": "weekly", "remaining_fraction": 0.5, "stale": True}]}}},
+        "warnings": ["intake: boom | <b>"],
+    }
+
+
+class RendererTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load(RENDERER)
+        cls.page = cls.mod.render(snapshot_fixture())
+        cls.blocks = re.findall(r"```mermaid\n(.*?)```", cls.page, re.S)
+
+    def section(self, title: str) -> str:
+        return self.page.split(f"## {title}\n", 1)[1].split("\n## ", 1)[0]
+
+    def test_wb_ac6_waiting_on_me_comes_first_and_names_how_to_open_each_row(self):
+        """[WB.AC6] decisions, manual runs, ready branches, expired leases, stale quota, each with a way in."""
+        self.assertLess(self.page.index("## Waiting on me"), self.page.index("## Hierarchy"))
+        first_view = min(self.page.index("```mermaid"), len(self.page))
+        self.assertLess(self.page.index("## Waiting on me"), first_view)
+        waiting = self.section("Waiting on me")
+        self.assertIn("`delivery.py hitl show H-aaaa0001`", waiting)
+        self.assertIn("`cd /w && claude --resume s`", waiting)  # the run's link, on its decision and its row
+        self.assertIn("Run manual", waiting)
+        self.assertIn("Branch ready", waiting)
+        self.assertIn("`delivery.py lease release port-web --holder someone --force`", waiting)
+        self.assertIn("`delivery.py quota refresh`", waiting)
+        self.assertIn("Autopilot paused", waiting)
+        self.assertNotIn("slot-0", waiting)  # a free resource is not waiting on anyone
+        self.assertLess(waiting.index("H-aaaa0001"), waiting.index("H-aaaa0002"))  # blocking first
+
+    def test_wb_ac7_labels_are_escaped_for_markdown_and_mermaid(self):
+        """[WB.AC7] quotes, pipes, tags, hashes, backticks and newlines cannot break a table or a diagram."""
+        self.assertNotIn("<script>", self.page)
+        self.assertNotIn("<b>", self.page)
+        for line in self.section("Waiting on me").splitlines():
+            if line.startswith("| Decision"):
+                self.assertEqual(len(re.findall(r"(?<!\\)\|", line)), 5, line)  # four cells, no stray pipe
+        flow = next(b for b in self.blocks if b.startswith("flowchart"))
+        for label in re.findall(r'\["(.*?)"\]|\{\{"(.*?)"\}\}|\(\["(.*?)"\]\)', flow):
+            for text in label:
+                self.assertNotRegex(text, r'["<>`]')
+                self.assertNotRegex(text, r"#(?!(amp|quot|lt|gt|96|35);)")
+        self.assertIn("#quot;", flow)
+        self.assertIn("#lt;", flow)
+        self.assertIn("#35;tag", flow)
+        for b in self.blocks:
+            self.assertNotIn("<script", b)
+        kanban = next(b for b in self.blocks if b.startswith("kanban"))
+        self.assertFalse(re.search(r"[(){}@\"`<>]", "".join(re.findall(r"\[(.*?)\]", kanban))))
+        gantt = next(b for b in self.blocks if "gantt" in b)
+        for line in gantt.splitlines():
+            if line.startswith("    ") and " :" in line:
+                name = line.strip().split(" :", 1)[0]
+                self.assertNotRegex(name, r"[:;#,]")
+
+    def test_wb_ac8_hierarchy_hangs_decisions_on_their_node_and_leaves_done_runs_out(self):
+        """[WB.AC8] iteration to intake to run (host) to branch; HITL on its run or intake; capped."""
+        flow = next(b for b in self.blocks if b.startswith("flowchart"))
+        self.assertRegex(flow, r't1\[".*"\]:::iter\n    t1 --> i1')
+        self.assertRegex(flow, r'i1 --> r\d+\["run aaaaaa · claude-code · running"\]')
+        self.assertRegex(flow, r'r\d+ --> b\d+\(\["autopilot/IN-1"\]\)')
+        self.assertRegex(flow, r'h\d+\{\{"H-aaaa0001 acceptance_release"\}\}:::hitl -\.- r1')
+        self.assertRegex(flow, r'h\d+\{\{"H-aaaa0002 triage_decision"\}\}:::hitl -\.- i\d+')
+        self.assertNotIn("run-4", flow)
+        self.assertNotIn("in-x0", flow)  # items with no run, decision or iteration are not drawn
+
+    def test_wb_ac9_the_boards_count_what_they_collapse(self):
+        """[WB.AC9] kanban per state with a card cap; done and closed items are only counted."""
+        runs, intake = [b for b in self.blocks if b.startswith("kanban")]
+        self.assertIn("c_ready[ready 15]", runs)
+        self.assertIn("+7 more", runs)  # 15 ready, 8 shown
+        self.assertIn("c_done[done 5]", runs)
+        self.assertNotIn("run-4", runs)
+        self.assertIn("c_new[new 30]", intake)
+        self.assertIn("c_closed[closed 40]", intake)
+
+    def test_wb_ac10_the_timeline_has_runs_per_host_and_the_leases(self):
+        """[WB.AC10] gantt sections per host and slot kind, and one for leases, within the window."""
+        gantt = next(b for b in self.blocks if "gantt" in b)
+        self.assertIn("section claude-code background", gantt)
+        self.assertIn("section leases", gantt)
+        self.assertIn("aaaaaa running :active, g", gantt)
+        self.assertIn("bbbbbb manual :crit, g", gantt)
+        self.assertIn("port-web expired :crit, g", gantt)
+        self.assertNotIn("run-4", gantt)  # done a week ago: outside the window
+        for line in gantt.splitlines():
+            m = re.search(r", (\d{4}-\d\d-\d\d \d\d:\d\d), (\d{4}-\d\d-\d\d \d\d:\d\d)$", line)
+            if m:
+                self.assertLess(m.group(1), m.group(2), line)
+
+    def test_wb_ac11_large_lists_are_capped_and_an_empty_landscape_reads_cleanly(self):
+        """[WB.AC11] "+N more" instead of hundreds of rows; nothing waiting says so."""
+        waiting = self.section("Waiting on me")
+        self.assertIn("more items not shown", waiting)
+        self.assertLessEqual(len([ln for ln in waiting.splitlines() if ln.startswith("| Decision")]), 12)
+        empty = self.mod.render({"generated_at": "2026-12-08T08:00:00Z"})
+        self.assertIn("Nothing is waiting on you.", empty)
+        self.assertNotIn("```mermaid", empty)
+        self.assertEqual(empty.count("Nothing to show."), 4)
+
+
+class CliTests(WorkbenchCase):
+    def test_wb_ac12_render_writes_one_page_under_the_state_root_by_default(self):
+        """[WB.AC12] `workbench render` writes <state-root>/workbench/workbench.md and changes nothing else."""
+        self.seed()
+        before = tree(self.sr)
+        out = self.ok("workbench", "render")
+        page = self.sr / "workbench" / "workbench.md"
+        self.assertEqual(out["path"], str(page))
+        text = page.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# Workbench"))
+        self.assertIn("Run manual", text)
+        self.assertIn(f"cd '{self.tmp / 'wt dir'}' && claude --resume sess-1", text)  # host link, quoted
+        self.assertEqual(oct(page.stat().st_mode & 0o777), "0o600")
+        after = tree(self.sr)
+        self.assertEqual({k for k in after if k not in before}, {str(self.sr / "workbench"), str(page)})
+        self.assertEqual({k: v for k, v in before.items() if after.get(k) != v}, {})
+
+    def test_wb_ac13_out_and_the_renderer_override(self):
+        """[WB.AC13] --out picks the path; LOOME_WORKBENCH_RENDERER replaces the installed renderer."""
+        self.seed()
+        stub = self.tmp / "stub_renderer.py"
+        stub.write_text("def render(snap):\n    return 'stub ' + str(len(snap['hitl'])) + '\\n'\n", encoding="utf-8")
+        self.env["LOOME_WORKBENCH_RENDERER"] = str(stub)
+        target = self.tmp / "out" / "page.md"
+        self.ok("workbench", "render", "--out", str(target))
+        self.assertEqual(target.read_text(encoding="utf-8"), "stub 1\n")
+        self.assertFalse((self.sr / "workbench").exists())
+
+    def test_wb_ac14_no_or_several_renderers_is_a_usage_error(self):
+        """[WB.AC14] exactly one installed renderer, else a usage error that names the override."""
+        empty = self.tmp / "no-adapters"
+        empty.mkdir()
+        self.env["LOOME_ADAPTERS_ROOT"] = str(empty)
+        err = self.fails("workbench", "render", code=2, error="usage")
+        self.assertIn("LOOME_WORKBENCH_RENDERER", err["message"])
+        for name in ("a", "b"):
+            d = empty / name / "workbench"
+            d.mkdir(parents=True)
+            (d / "renderer.py").write_text("def render(s):\n    return ''\n", encoding="utf-8")
+        self.fails("workbench", "render", code=2, error="usage")
+
+
+class LinksTests(unittest.TestCase):
+    def test_wb_ac15_host_links_live_in_the_host_adapter(self):
+        """[WB.AC15] claude-code answers only for its own runs; the renderer names no host."""
+        links = load(LINKS)
+        run = {"host": "claude-code", "session_id": "abc-1", "worktree": "/tmp/my wt"}
+        [terminal, desktop] = links.open_with(run)
+        self.assertEqual(terminal["command"], "cd '/tmp/my wt' && claude --resume abc-1")
+        self.assertTrue(desktop["command"].endswith("--desktop"))
+        self.assertEqual(links.open_with({**run, "host": "codex"}), [])
+        self.assertEqual(links.open_with({**run, "session_id": None}), [])
+        self.assertIn("--resume 'x; rm -rf /'", links.open_with({**run, "session_id": "x; rm -rf /"})[0]["command"])
+        source = RENDERER.read_text(encoding="utf-8").lower()
+        self.assertNotIn("claude", source)
+        self.assertNotIn("codex", source)
+
+    def test_wb_ac16_a_broken_links_plugin_only_loses_its_links(self):
+        """[WB.AC16] a links module that raises becomes a warning; rows are still rendered."""
+        root = Path(tempfile.mkdtemp(prefix="wb-links-"))
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        d = root / "bad" / "workbench"
+        d.mkdir(parents=True)
+        (d / "links.py").write_text("def open_with(run):\n    raise RuntimeError('nope')\n", encoding="utf-8")
+        warnings: list[str] = []
+        out = landscape.with_open_links({"runs": {"ready": [{"run_id": "r"}]}}, warnings, root)
+        self.assertEqual(out["runs"]["ready"][0]["open"], [])
+        self.assertTrue(any("nope" in w for w in warnings))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -36,6 +36,7 @@ import gates  # noqa: E402
 import inputs as inputs_mod  # noqa: E402
 import intake  # noqa: E402
 import intake_sync  # noqa: E402
+import landscape  # noqa: E402
 import leases  # noqa: E402
 import observations as observations_mod  # noqa: E402
 import personal_main  # noqa: E402
@@ -488,6 +489,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
     s = apsub.add_parser("trigger", help="print the platform job that runs the tick (never installs it)")
     s.add_argument("--print", dest="print_job", action="store_true", help="required: print the job text")
+
+    sub.add_parser("status", help="one read-only snapshot of admission, slots, runs, HITL, intake, "
+                                  "iterations, leases and quota; writes nothing, no sync")
+    wp = sub.add_parser("workbench", help="the read-only workbench page (a Markdown page with Mermaid views)")
+    wsub = wp.add_subparsers(dest="wbcmd", required=True)
+    s = wsub.add_parser("render", help="render the `status` snapshot through the installed workbench renderer")
+    s.add_argument("--out", help="page path (default: <state-root>/workbench/workbench.md)")
 
     tp = sub.add_parser("test", help="a work item's tests: select, run, record, status (docs/tests.md)")
     tsub = tp.add_subparsers(dest="tcmd", required=True)
@@ -1179,6 +1187,8 @@ def run(a):
         return run_autopilot(a)
     if a.cmd == "run" and a.rcmd in ("send", "stop", "retry"):
         return run_control(a)
+    if a.cmd in ("status", "workbench"):
+        return run_landscape(a)
     if a.cmd in ("quota", "run"):
         return quota_runs.dispatch(a, cfg.state_root())
     if a.cmd == "lease":
@@ -1969,6 +1979,25 @@ def run_autopilot(a):
                 "note": "printed only; install it yourself (launchctl bootstrap)"}, warnings
     out = autopilot_mod.tick(sr, hitl_ctx=_hitl_ctx(a), intake_only=a.intake_ref, **autopilot_hooks(a))
     return out, warnings
+
+
+def run_landscape(a):
+    """`status` and `workbench render`: read-only. Intake is read without its cross-machine sync."""
+    sr = cfg.state_root()
+    if sr is None:
+        raise autopilot_mod.AutopilotError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    warnings: list[str] = []
+    try:
+        project = cfg.load(a.config).project
+    except cfg.ConfigError as exc:
+        project = None
+        warnings.append(f"no project config, intake is not project-filtered: {exc}")
+    snap = landscape.snapshot(sr, db=data_mod.Data(a.db), project=project, lease_dir=lease_dir(a, required=False))
+    warnings.extend(snap["warnings"])
+    if a.cmd == "status":
+        return snap, warnings
+    out = Path(a.out).expanduser() if a.out else landscape.default_page_path(sr)
+    return landscape.render_page(snap, out, warnings), warnings
 
 
 def passthrough(args) -> int:

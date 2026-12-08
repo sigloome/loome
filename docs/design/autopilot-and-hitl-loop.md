@@ -165,7 +165,7 @@ The loome and project-local copies are near-identical; they differ in output for
 
 **Presence.** The harness does no presence or idle detection (decided). A `notify_policy` extension point (a command the user configures, given the item and returning `send`, `hold` or `drop`) lets a user plug in their own; the default is `send`. A held item is not re-sent by the harness (no re-reminders); a plugin that holds is responsible for any later send. There is no backup phone outlet (decided).
 
-**Progress view.** `autopilot status` is the one-screen view (admission and reasons, slots, runs by status with their open items), with `--json`; the bot answers `/status` from the same data.
+**Progress view.** `autopilot status` is the one-screen view (admission and reasons, slots, runs by status with their open items), with `--json`; the bot answers `/status` from the same data. `delivery.py status` is the wider read-only snapshot (adds run hosts, worktrees and sessions, all open HITL items, intake counts and open items, current iterations, leases and quota; no flush, no sync), and `delivery.py workbench render [--out <path>]` turns it into one Markdown page with Mermaid views through the installed `workbench/renderer.py` port ([adapters/mermaid](../../adapters/mermaid/README.md)). The tick does not regenerate the page: it has no post-tick hook point, and adding one would be a new registration mechanism.
 
 **Answering.** Every outlet calls `hitl answer`, which closes the item and dispatches by origin:
 - **Deferred tool call:** the run stopped on a deferred permission (one tool call per turn); resume, and the run's hook returns allow or deny (with any edited input) for that call.
