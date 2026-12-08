@@ -943,5 +943,31 @@ class SecretGuardTests(LoomeTestCase):
         self.assertEqual(r_cwd.returncode, 2, r_cwd.stderr)
 
 
+# --- signal 6e369cc8f0b0: `rm -rf` prompted although the rm guard allows it -----------
+
+class RmPolicyMatchesGuardTests(unittest.TestCase):
+    """The ask rules for `rm -rf` (core/permissions.json) and the rm guard must agree on temp dirs."""
+
+    @staticmethod
+    def ask_rules():
+        policy = json.loads((REPO / "core/permissions.json").read_text())
+        return [e for e in policy["commands"]["ask"] if e[0] == "rm"]
+
+    def test_no_ask_rule_for_a_delete_the_guard_allows(self):
+        # Shapes of the prompted commands: the session scratchpad and temp folders (synthetic paths).
+        for cmd in (f"rm -rf {SCRATCH}/work", "rm -rf /tmp/agent-x/out", "rm -fr /tmp/agent-x/out"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_rm(cmd), 0)  # the guard allows it ...
+                words = cmd.split()
+                prompted = [e for e in self.ask_rules() if words[:len(e)] == e]
+                self.assertEqual(prompted, [], "... so the host must not ask either")
+
+    def test_guard_allows_a_relative_delete_inside_the_agent_temp_folder(self):
+        payload = json.dumps({'tool_name': 'Bash', 'cwd': '/work/repo/local/tmp/agent-20261126-demo',
+                              'tool_input': {'command': 'rm -rf rt/runs rt/reply.txt'}})
+        with mock.patch('sys.stdin', io.StringIO(payload)), mock.patch('sys.stderr', io.StringIO()):
+            self.assertEqual(rm_guard.main(), 0)  # only <cwd>/local/tmp is exempt today
+
+
 if __name__ == "__main__":
     unittest.main()
