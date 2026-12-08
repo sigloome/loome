@@ -324,6 +324,10 @@ def _group_latest_version(group: dict) -> str | None:
     return None
 
 
+# Signal kinds that mark a rule which should have held but did not (a prompt or a "continue" nudge).
+RULE_VIOLATION_KINDS = ("permission", "nudge")
+
+
 def is_harness_group(group: dict) -> bool:
     """True when a signal group points at the harness (loome) rather than business code (§7)."""
     if group.get("kind") in ("permission", "nudge"):
@@ -731,6 +735,14 @@ def reconcile(
     # Filter out reusable findings that already have a non-retired check derived from their fingerprint.
     pending_reusable_findings = [f for f in reusable_findings if f.get("fingerprint") not in derived_fps]
 
+    pending_rule_signals = [
+        {"fingerprint": g["fingerprint"], "kind": g["kind"], "title": _group_sample_detail(g) or g["fingerprint"],
+         "count": g["count"], "window_count": g["window_count"], "sessions": _group_session_count(g),
+         "hosts": g.get("hosts") or []}
+        for g in groups_data.get("crossing") or []
+        if g["kind"] in RULE_VIOLATION_KINDS and g["fingerprint"] not in derived_fps
+    ]
+
     # 6. Stalled chains (§6, §8.3).
     stalled = _stalled_chains(conf, db, pipe, intake_items=existing_intake)
     # Backstop (§8.3): merged iteration without merge_check -> open telemetry intake once.
@@ -816,6 +828,9 @@ def reconcile(
         if not checks_external and pending_reusable_findings:
             next_actions.append({"action": "derive_checks_from_findings", "stage": "checks",
                                  "count": len(pending_reusable_findings), "items": pending_reusable_findings})
+        if not checks_external and pending_rule_signals:
+            next_actions.append({"action": "derive_checks_from_signals", "stage": "checks",
+                                 "count": len(pending_rule_signals), "items": pending_rule_signals})
     if stages["intake"]["mode"] == "suggest" and stages["intake"]["provider"] != "external":
         new_telemetry = [
             {**i.get("_numbers", {}), "id": i["_id"], "alias": i["_alias"], "ref": i.get("ref"), "title": i.get("title")}

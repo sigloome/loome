@@ -224,6 +224,37 @@ class ReconcileTests(TestsTestCase):
         write_json(other / ".loome" / "config" / "project.json", {"delivery": {"pipeline": {"preset": "full@1"}}})
         self.assertNotIn("Feedback review:", run_session(other))
 
+    def test_derive_checks_from_signals_for_rule_kinds_without_a_check(self):
+        self.set_pipeline({
+            "preset": "full@1",
+            "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14},
+        })
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        src = self.tmp / "events.jsonl"
+        lines = []
+        for kind, fp in (("permission", "permfp01"), ("tool_error", "toolfp01")):
+            for sess in ("s1", "s2"):
+                lines.append(json.dumps({"at": now, "host": "claude", "session": sess, "kind": kind,
+                                         "fingerprint": fp, "detail": f"{kind} sample"}))
+        src.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.ok("signals", "import", "--from", str(src))
+
+        def action(res):
+            return next((a for a in res["next_actions"] if a["action"] == "derive_checks_from_signals"), None)
+
+        r1 = self.ok("feedback", "reconcile")
+        act = action(r1)
+        self.assertIsNotNone(act)
+        # Only the rule-violation kind is listed; tool_error is not.
+        self.assertEqual([i["fingerprint"] for i in act["items"]], ["permfp01"])
+        item = act["items"][0]
+        self.assertEqual((item["kind"], item["window_count"], item["sessions"], item["hosts"]),
+                         ("permission", 2, 2, ["claude"]))
+
+        self.ok("checks", "add", "--kind", "rubric", "--title", "No prompt", "--statement", "passes when no prompt",
+                "--derived-from", "fp:permfp01", "--oracle-evidence", "examples")
+        self.assertIsNone(action(self.ok("feedback", "reconcile")))
+
     def test_observe_intake_does_not_surface_in_next_actions_ps2(self):
         # standard@1 has intake=observe, checks=suggest, report=suggest.
         self.set_pipeline({
