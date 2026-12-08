@@ -504,7 +504,7 @@ def stale_auto(found: dict | None, cwd: str | None) -> bool:
     b = (found or {}).get("binding") or {}
     if not b.get("auto") or not b.get("branch"):
         return False
-    now_on = git_place(cwd)["branch"]
+    now_on = git_place(b.get("cwd") or cwd)["branch"]  # the bound directory's own branch, not a nested checkout's
     return now_on is not None and now_on != b["branch"]
 
 
@@ -540,7 +540,8 @@ def sync_from_index(sr: Path | str) -> dict:
                 issues[ref]["sessions"] = [b for b in issues[ref].get("sessions", []) if not b.get("auto")]
                 _save_issues(sr, issues)
             out["unbound_closed"].append(ref)
-        elif not issue.get("criteria") and entry.get("status") not in CLOSED_STATUSES:
+        elif (not issue.get("criteria") and entry.get("status") not in CLOSED_STATUSES
+              and any(b.get("auto") for b in issue.get("sessions", []))):  # a hand-bound issue is made ready by hand
             criteria = normalize_criteria(entry.get("acceptance"))
             if criteria:
                 mark_ready(sr, ref, criteria)

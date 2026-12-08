@@ -132,7 +132,8 @@ def _bound(stops, sr: Path, session: str, cwd: str, payload: dict, *, force: boo
     found = stops.lookup(sr, session, cwd)
     try:
         if found and stops.stale_auto(found, cwd):
-            stops.drop_auto(sr, found["issue"]["ref"], session=session, cwd=found["binding"].get("cwd"))
+            stale, found = found, None  # never judged on the old issue, even if the cleanup below fails
+            stops.drop_auto(sr, stale["issue"]["ref"], session=session, cwd=stale["binding"].get("cwd"))
             found = stops.lookup(sr, session, cwd)
         if not found and (auto_bind(stops, sr, session, cwd, payload, force=force) or {}).get("bound"):
             found = stops.lookup(sr, session, cwd)

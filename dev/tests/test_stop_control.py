@@ -987,6 +987,11 @@ class AutoBindTests(AutoBindCase):
         wt = self.checkout("wt-switch", "feat/alpha-export")
         self.start("s-1", wt)
         self.assertEqual(self.bound("s-1"), ("alpha-export", "branch"))
+        # A nested checkout on another branch (a submodule) does not unbind the worktree around it.
+        (wt / "vendor" / ".git").mkdir(parents=True)
+        (wt / "vendor" / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        self.judge("stop", self.stop(session="s-sub", cwd=str(wt / "vendor")))
+        self.assertEqual(self.bound("s-1"), ("alpha-export", "branch"))
         self.switch(wt, "feat/gamma-export")
         out = self.judge("stop", self.stop(session="s-2", cwd=str(wt)))
         self.assertIn("gamma-export", out["reason"])
