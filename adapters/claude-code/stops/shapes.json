@@ -1,0 +1,5 @@
+{
+  "recommended_mark": "(recommended)",
+  "action_gates": {"create_pr": "outbound", "merge": "shared_branch"},
+  "local_actions": ["commit", "verify", "archive", "new_session"]
+}

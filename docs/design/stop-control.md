@@ -1,6 +1,6 @@
 # Stop control: an issue stops only at a real HITL gate or when done
 
-Status: proposal (2026-12-08, revised the same day after the user widened the goal), awaiting the user's decision. Nothing here is built; no code or settings changed.
+Status: phase 1 built in observe mode (2026-12-08, iteration `stop-control-phase1`), awaiting the user's acceptance; see §8. Sections 1–7 are the proposal as the user approved it ("按推荐开始").
 
 Goal (user's words, 2026-12-08): "用 loome 管理整个流程，来保证每个 issue 都只在确实需要 hitl 或者完成时停下，而不要被不必要的权限请求或者没意义地停下".
 
@@ -108,3 +108,26 @@ Open questions for the user:
 - Q3 (answered 2026-12-08): acceptance criteria are defined before an issue is executed ("在执行 issue 前的时候需要定义好完成的验收标准，一般要包括测试用例、或者其他的内容"); DONE is checked against them. Where the user must accept the result, the acceptance itself is a HITL item ("是的").
 - Q5: Automatic start and resume after a crash or reboot reuse the autopilot run store and tick ([autopilot-and-hitl-loop.md](autopilot-and-hitl-loop.md) §5); should Desktop sessions get a hand-off item only (as designed), or should issue work move to CLI background runs so it can resume by itself?
 - Q4: Relayed questions: check at the dev session, the progress session, or both?
+
+## 8. Phase 1 as built (2026-12-08)
+
+The user approved the four blocks together, hooks in observe mode, the hard-gate rule active from day one, enforce per category later. Reference: [core/hooks/README.md](../../core/hooks/README.md) (Stop control), `delivery.py stops --help`.
+
+| Block | Built | Where |
+| --- | --- | --- |
+| Binding and acceptance criteria | `stops bind / lookup / ready / criteria / done / pause`; `ready` refuses an issue without criteria (default source: the item record's `acceptance`); autopilot runs resolve through the run store | `core/workflow/stops.py`, `<state-root>/stops/issues.json` |
+| Stop-judgement hooks | `stop-judge` (Stop) and `stop-judge-ask` (PreToolUse on the question, next-step and cross-session send tools); per-cause mode `observe` (default) or `enforce`; one bounce per turn; `stops report` | `core/hooks/stop_judge.py`, `<state-root>/stops/records.jsonl` |
+| Permission-rule proposals | `stops proposals --audit <dir>`: one proposal per fixable (A/B) kind and host, spelling or narrowest rule, count; prints only | `core/delivery-workflow/stops.py` |
+| Desktop watchdog | `stops watchdog --session ID=STATE … [--mark]` and the scheduled-task prompts (`stops task --print watchdog\|audit`) | `adapters/claude-code/stops/` |
+
+Differences from the proposal, and why:
+
+- **No wording is matched.** §4 named "explicit pause words" and §5 a keyword-style question check. The recorded decision "harness forbids enumerating natural-language copy" (2026-12-01) rules that out for hook code, so the classifier reads structure only: a gate the agent declares as `[hitl:<gate>]` (new rule `HITL-8`), the command class of a command named in the ask (the list cannot be complete, so a bounce never claims the step is safe), an app action, the issue's pause flag (`stops pause`, set when the user pauses), open HITL items, the shape of the ask (one go-ahead button; an option marked recommended). A free-text question with none of these is `uncertain:question`: recorded, never bounced. Judging those needs the small-model step that phase 1 leaves out.
+- **Bounce is a second look, not an answer.** The bounce reason tells the agent to proceed under the named rule or to ask again with the gate declared; the second ask in the turn always passes. Nothing answers a question for the user.
+- **Session ids.** Hooks see the host's session id, the watchdog needs the Desktop id: a binding keeps both (`--session` or `--cwd`, plus `--desktop-session`).
+- **One stop per turn.** An ask that reaches the user (always in observe mode) marks the turn, so the turn's own Stop is not counted or bounced as idle and the watchdog does not resume a session that is waiting for an answer.
+- **Watchdog cap.** Three resume messages to one session without a newly met criterion stop the resumes (`resume_cap`) and the task reports it. A session whose last recorded stop is a gate, an unclassified stop or an ask that reached the user is not resumed.
+- **Core names no host tool** except the matcher of `stop-judge-ask` in `core/hooks/pointers.json` (the one place hooks are declared); the hook recognises the tools by input shape, and the ask protocol (`shapes.json`), session states and task prompts live in the adapter.
+
+Not built: enforce by default, model judging, the computer-use fallback, Codex and Antigravity turn-end blocking, creating the scheduled tasks or installing the hooks into a host (the user's steps), a precision figure in the report (it needs the user's replies joined in; the capture ledger has them).
+

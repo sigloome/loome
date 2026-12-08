@@ -79,8 +79,11 @@ class RegistrationTests(LoomeTestCase):
         # No matcher: Claude runs it for every source, including "compact".
         self.assertEqual(claude["SessionStart"], [{"hooks": [{"type": "command", "command": rules_cmd}]}])
         self.assertEqual([e["matcher"] for e in claude["PreToolUse"]],
-                         ["Bash", "Bash", "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash"])
-        self.assertEqual(self.commands(claude["PreToolUse"]), [
+                         ["Bash", "Bash", "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash",
+                          "AskUserQuestion|mcp__ccd_turn__wrap_up|SendMessage|mcp__ccd_session_mgmt__send_message"])
+        self.assertIn('stop_judge.py"; [ -f "$f" ] || exit 0; exec python3 "$f" ask',
+                      self.commands(claude["PreToolUse"])[3])
+        self.assertEqual(self.commands(claude["PreToolUse"])[:3], [
             'f="$HOME/.loome/core/hooks/commit_gate.py"; [ -f "$f" ] || exit 0; exec python3 "$f"',
             'f="$HOME/.loome/core/hooks/rm_guard.py"; [ -f "$f" ] || exit 0; exec python3 "$f"',
             'f="$HOME/.loome/core/hooks/secret_guard.py"; [ -f "$f" ] || exit 0; exec python3 "$f"'])
@@ -103,7 +106,10 @@ class RegistrationTests(LoomeTestCase):
         codex_rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f" --host codex'
         self.assertEqual(self.commands(codex["SessionStart"]), [codex_rules_cmd])
         self.assertEqual(self.commands(codex["UserPromptSubmit"]), self.commands(claude["UserPromptSubmit"]))
-        self.assertEqual(self.commands(codex["Stop"]), self.commands(claude["Stop"]))
+        # Codex skips the stop-control hooks (stop-judge, stop-judge-ask).
+        self.assertIn('exec python3 "$f" stop', self.commands(claude["Stop"])[-1])
+        self.assertIn("stop_judge.py", self.commands(claude["Stop"])[-1])
+        self.assertEqual(self.commands(codex["Stop"]), self.commands(claude["Stop"])[:-1])
         self.assertIn('signal_hook.py', self.commands(codex["PostToolUse"])[0])
         self.assertIn('signal_hook.py', self.commands(codex["PermissionRequest"])[0])
         # Codex runs only trusted hooks: install trusts commit gate, secret guard, rules, capture and signal hooks.
@@ -136,7 +142,7 @@ class RegistrationTests(LoomeTestCase):
         path = self.source / "adapters/codex/pointers.json"
         data = json.loads(path.read_text())
         next(p for p in data["pointers"] if p["kind"] == "hook-host")["skip_hooks"] = [
-            "commit-gate", "secret-guard", "doc-size", "nope"]
+            "commit-gate", "secret-guard", "doc-size", "stop-judge-ask", "nope"]
         path.write_text(json.dumps(data))
         self.ok(self.install_user())
         codex = json.loads((self.codex_home / "hooks.json").read_text())["hooks"]
@@ -433,7 +439,7 @@ class HookTimingTests(TempDirCase):
 
     def test_installed_hook_scripts_run_through_the_timer(self):
         for name in ("commit_gate", "secret_guard", "doc_size", "capture_ledger", "feedback_trigger",
-                     "session_rules", "signal_hook", "rm_guard"):
+                     "session_rules", "signal_hook", "rm_guard", "stop_judge"):
             self.assertIn(f'hook_timing.run("{name}"', (REPO / "core/hooks" / f"{name}.py").read_text(), name)
 
 

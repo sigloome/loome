@@ -45,6 +45,7 @@ import ports  # noqa: E402
 import pure  # noqa: E402
 import quota_runs  # noqa: E402
 import signals as signals_mod  # noqa: E402
+import stops as stops_mod  # noqa: E402
 import testing  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import hitl as hitl_items  # noqa: E402
@@ -497,6 +498,54 @@ def build_parser() -> argparse.ArgumentParser:
     wsub = wp.add_subparsers(dest="wbcmd", required=True)
     s = wsub.add_parser("render", help="render the `status` snapshot through the installed workbench renderer")
     s.add_argument("--out", help="page path (default: <state-root>/workbench/workbench.md)")
+
+    stp = sub.add_parser("stops", help="stop control: an issue stops only at a hard HITL gate or when done "
+                                       "(docs/design/stop-control.md)")
+    stsub = stp.add_subparsers(dest="stcmd", required=True)
+    s = stsub.add_parser("bind", help="bind a session (by id and/or working directory) to an issue")
+    s.add_argument("issue")
+    s.add_argument("--session", help="the host's session id, as its hooks report it")
+    s.add_argument("--cwd", help="the session's working directory (a worktree); its sessions are bound on first sight")
+    s.add_argument("--desktop-session", help="the id the host's session list and send tool use, for the watchdog")
+    s = stsub.add_parser("unbind", help="remove an issue's session bindings")
+    s.add_argument("issue")
+    s = stsub.add_parser("lookup", help="the issue a session is bound to; writes nothing")
+    s.add_argument("--session")
+    s.add_argument("--cwd")
+    s = stsub.add_parser("ready", help="mark an issue ready to run; refused without acceptance criteria")
+    s.add_argument("issue")
+    s.add_argument("--criterion", action="append", default=[], help="one acceptance criterion (repeatable); "
+                   "default: the `acceptance` list of the item's record")
+    s = stsub.add_parser("criteria", help="record which acceptance criteria are met")
+    s.add_argument("issue")
+    s.add_argument("--met", action="append", default=[], help="criterion id, e.g. AC1 (repeatable)")
+    s.add_argument("--unmet", action="append", default=[], help="criterion id (repeatable)")
+    s = stsub.add_parser("done", help="mark an issue done; refused while a criterion is unmet")
+    s.add_argument("issue")
+    s = stsub.add_parser("pause", help="the user paused the issue: every stop is a hard gate until --off")
+    s.add_argument("issue")
+    s.add_argument("--off", action="store_true", help="clear the pause")
+    s = stsub.add_parser("mode", help="show the mode per avoidable cause, or set one (observe records, enforce bounces)")
+    s.add_argument("cause", nargs="?", choices=stops_mod.store.CAUSES)
+    s.add_argument("mode", nargs="?", choices=stops_mod.store.MODES)
+    s = stsub.add_parser("ask", help="open a hard-gate HITL item for an issue (the legal way to stop for a person)")
+    s.add_argument("issue")
+    s.add_argument("--gate", required=True)
+    s.add_argument("--title", required=True)
+    s.add_argument("--body", default="")
+    s.add_argument("--choice", action="append", default=[])
+    s.add_argument("--recommended")
+    s = stsub.add_parser("report", help="stops per issue and per cause: done, hitl, avoidable, would-bounce")
+    s.add_argument("--days", type=int, help="only the last N days")
+    s.add_argument("--issue", help="only this issue")
+    s = stsub.add_parser("proposals", help="permission-rule proposals from an audit result; applies nothing")
+    s.add_argument("--audit", required=True, help="the audit output directory, or its permissions.json")
+    s = stsub.add_parser("watchdog", help="bound sessions that should run but are stopped, with resume messages")
+    s.add_argument("--session", action="append", default=[], metavar="ID=STATE",
+                   help="a session and its state from the host's session list (repeatable)")
+    s.add_argument("--mark", action="store_true", help="record the listed resumes (counts toward the resume cap)")
+    s = stsub.add_parser("task", help="print the prompt of a host scheduled task (never creates it)")
+    s.add_argument("--print", dest="task_name", required=True, choices=stops_mod.TASKS)
 
     tp = sub.add_parser("test", help="a work item's tests: select, run, record, status (docs/tests.md)")
     tsub = tp.add_subparsers(dest="tcmd", required=True)
@@ -1190,6 +1239,8 @@ def run(a):
         return run_control(a)
     if a.cmd in ("status", "workbench"):
         return run_landscape(a)
+    if a.cmd == "stops":
+        return run_stops(a), warnings
     if a.cmd in ("quota", "run"):
         return quota_runs.dispatch(a, cfg.state_root())
     if a.cmd == "lease":
@@ -2010,6 +2061,50 @@ def run_landscape(a):
     return landscape.render_page(snap, out, warnings), warnings
 
 
+def run_stops(a):
+    """`stops …`: bindings, the acceptance-criteria gate, modes, report, proposals, watchdog."""
+    sr = cfg.state_root()
+    if sr is None:
+        raise stops_mod.StopsError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    st = stops_mod.store
+    if a.stcmd == "bind":
+        return st.bind(sr, a.issue, session=a.session, cwd=a.cwd, desktop_session=a.desktop_session)
+    if a.stcmd == "unbind":
+        return st.unbind(sr, a.issue)
+    if a.stcmd == "lookup":
+        found = st.lookup(sr, a.session, a.cwd, learn=False)
+        return {"bound": bool(found), "issue": found["issue"]["ref"] if found else None,
+                "via": found["via"] if found else None}
+    if a.stcmd == "ready":
+        criteria = st.normalize_criteria(a.criterion)
+        if not criteria:  # the item's own record is the source of truth when it lists acceptance criteria
+            try:
+                criteria = st.normalize_criteria(data_mod.Data(a.db).get(a.issue)["data"].get("acceptance"))
+            except Exception:  # noqa: BLE001 - no store or no such record: the gate decides on what is local
+                criteria = []
+        return st.mark_ready(sr, a.issue, criteria or None)
+    if a.stcmd == "criteria":
+        return st.mark_criteria(sr, a.issue, met=a.met, unmet=a.unmet)
+    if a.stcmd == "done":
+        return st.mark_done(sr, a.issue)
+    if a.stcmd == "pause":
+        return st.set_paused(sr, a.issue, not a.off)
+    if a.stcmd == "mode":
+        if bool(a.cause) != bool(a.mode):
+            raise stops_mod.StopsError("mode takes a cause and a mode, or neither", "usage")
+        return {"modes": st.set_mode(sr, a.cause, a.mode) if a.cause else st.load_modes(sr)}
+    if a.stcmd == "ask":
+        return stops_mod.ask(sr, a.issue, gate=a.gate, title=a.title, body=a.body, choices=a.choice,
+                             recommended=a.recommended, notify_ctx=_hitl_ctx(a))
+    if a.stcmd == "report":
+        return stops_mod.report(sr, days=a.days, issue=a.issue)
+    if a.stcmd == "proposals":
+        return stops_mod.proposals(Path(a.audit))
+    if a.stcmd == "watchdog":
+        return stops_mod.watchdog(sr, a.session, mark=a.mark)
+    return stops_mod.task_prompt(a.task_name)
+
+
 def passthrough(args) -> int:
     """`delivery.py data …`: the same command line, envelope and exit code as `loome data`."""
     import subprocess
@@ -2053,7 +2148,7 @@ def main(argv=None) -> int:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return {"usage": EXIT_USAGE, "busy": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
     except (ports.PortsError, handoff_drafts.HandoffError, quota_runs.QuotaRunsError,
-            autopilot_mod.AutopilotError) as exc:
+            autopilot_mod.AutopilotError, stops_mod.StopsError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         if exc.code in ("lease_held", "lease_needed"):
             return EXIT_CONFLICT

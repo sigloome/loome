@@ -1,0 +1,5 @@
+{
+  "resumable_states": ["idle", "unread", "failed"],
+  "list_tool": "mcp__ccd_session_mgmt__list_sessions",
+  "send_tool": "mcp__ccd_session_mgmt__send_message"
+}

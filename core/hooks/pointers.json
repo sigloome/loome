@@ -88,6 +88,19 @@
       "id": "signal-permission",
       "event": "permission_request",
       "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" permission"
+    },
+    {
+      "kind": "hook",
+      "id": "stop-judge",
+      "event": "stop",
+      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" stop"
+    },
+    {
+      "kind": "hook",
+      "id": "stop-judge-ask",
+      "event": "pre_tool_use",
+      "matcher": "AskUserQuestion|mcp__ccd_turn__wrap_up|SendMessage|mcp__ccd_session_mgmt__send_message",
+      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" ask"
     }
   ]
 }

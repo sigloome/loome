@@ -1,0 +1,336 @@
+"""Stop control commands (docs/design/stop-control.md): report, rule proposals, watchdog, asks.
+
+Standard library only. The stores and the classifier are `core/workflow/stops.py`; HITL items
+are `core/handoff/hitl.py`. Nothing here applies a permission rule, edits a host settings file,
+creates a scheduled task or sends a message: the commands print, and a person or the host's own
+scheduled task acts.
+
+Host-specific parts come from the single installed adapter that provides the port directory
+`adapters/<host>/stops/` (core loads the files by path): `watchdog.json` names the session
+states that mean "stopped but resumable", `*-task.md` are the prompt texts of scheduled tasks.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+LOOME_ROOT = HERE.parents[1]
+if str(LOOME_ROOT) not in sys.path:
+    sys.path.insert(0, str(LOOME_ROOT))
+
+from core.handoff import hitl  # noqa: E402
+from core.workflow import stops as store  # noqa: E402
+
+StopsError = store.StopsError
+RESUME_CAP = 3           # consecutive resume messages for one session without a criterion newly met
+ADAPTERS_ENV = "LOOME_ADAPTERS_ROOT"
+TASKS = ("watchdog", "audit")
+# HITL item type per gate (core/handoff/routing.py HITL_TYPES).
+GATE_HITL_TYPE = {"acceptance": "acceptance_release", "outbound": "outbound_confirm", "decision": "clarification",
+                  "decision_conflict": "clarification"}
+
+# Approval-free spellings per audited prompt kind (core/skills/auditing-permission-prompts/references/rubric.md).
+SPELLINGS = {
+    "cd && git": "Use `git -C <dir> ...` instead of `cd <dir> && git ...`.",
+    "cd ... git (compound)": "Use `git -C <dir> ...` as separate plain commands instead of a chain with `cd`.",
+    "cd + compound": "Use absolute paths and separate simple commands instead of `cd <dir> && ...`.",
+    "cd to variable path": "Use a literal absolute path instead of `cd $VAR`.",
+    "path outside project": "Run one plain command per call with absolute paths; put multi-step shell work in a "
+                            "scratchpad script run with `sh <script>`; for a loome state directory add it to the "
+                            "host's sandbox writable roots.",
+    "heredoc / inline script": "Write the script to a scratchpad file with the file-write tool and run `sh <file>` "
+                               "or `python3 -I <file>`.",
+    "brace/quote expansion": "Write the script to a scratchpad file and run it; pass literal arguments.",
+    "command substitution": "Split into separate commands, or pass the value through a scratchpad file.",
+    "multi-line command": "Put the lines in a scratchpad script and run `sh <script>`.",
+    "shell loop": "Put the loop in a scratchpad script and run `sh <script>`.",
+    "compound chain outside sandbox": "Split the chain: run preparation, build and tests sandboxed and escalate "
+                                      "only the single step that needs it.",
+    "wrapper binary (blocks prefix match)": "Invoke the target binary directly with literal arguments (no `env`, "
+                                            "`timeout`, `xargs` wrapper).",
+    "rm -rf (temp/rebuildable)": "Create fresh temp dirs with `mktemp -d`, use `trash`, or `rm -r` without `-f` "
+                                 "inside exempt temp dirs; an install from before the rm guard needs a reinstall.",
+}
+
+
+# -- stops report -----------------------------------------------------------------------------------
+
+
+def _family(cls: str) -> str:
+    return cls.split(":", 1)[0] if cls else "uncertain"
+
+
+def report(sr: Path, *, days: int | None = None, issue: str | None = None, now: dt.datetime | None = None) -> dict:
+    """Counts per issue and per cause from the stop records. Never prints message text (none is stored)."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    per_issue: dict[str, dict[str, Any]] = {}
+    per_cause: Counter = Counter()
+    total = 0
+    for rec in store.read_records(sr):
+        cls = rec.get("class")
+        if not isinstance(cls, str) or rec.get("channel") == "resume":
+            continue
+        if rec.get("rule") == "asked_this_turn":
+            continue  # the turn end after an ask that was already counted
+        if days is not None:
+            age = store._age_s(rec.get("ts"), now)
+            if age is None or age > days * 86400:
+                continue
+        ref = rec.get("issue") or "(unbound)"
+        if issue and ref != issue:
+            continue
+        total += 1
+        row = per_issue.setdefault(ref, {"done": 0, "hitl": 0, "avoidable": 0, "uncertain": 0,
+                                         "would_bounce": 0, "bounced": 0, "by_cause": Counter()})
+        fam = _family(cls)
+        row[fam if fam in ("done", "hitl", "avoidable") else "uncertain"] += 1
+        row["by_cause"][cls] += 1
+        per_cause[cls] += 1
+        if rec.get("would") == "bounce":
+            row["would_bounce"] += 1
+        if rec.get("decision") == "bounce":
+            row["bounced"] += 1
+    issues = {ref: {**row, "by_cause": dict(sorted(row["by_cause"].items()))} for ref, row in sorted(per_issue.items())}
+    out = {"stops": total, "days": days, "modes": store.load_modes(sr), "issues": issues,
+           "by_cause": dict(sorted(per_cause.items()))}
+    out["text"] = render_report(out)
+    return out
+
+
+def render_report(r: dict) -> str:
+    lines = [f"stops: {r['stops']}" + (f" (last {r['days']} days)" if r["days"] is not None else ""),
+             "modes: " + ", ".join(f"{c}={m}" for c, m in r["modes"].items()),
+             "issue\tdone\thitl\tavoidable\tuncertain\twould-bounce\tbounced"]
+    for ref, row in r["issues"].items():
+        lines.append(f"{ref}\t{row['done']}\t{row['hitl']}\t{row['avoidable']}\t{row['uncertain']}"
+                     f"\t{row['would_bounce']}\t{row['bounced']}")
+        lines += [f"  {cls}\t{n}" for cls, n in row["by_cause"].items()]
+    lines.append("by cause:")
+    lines += [f"  {cls}\t{n}" for cls, n in r["by_cause"].items()]
+    return "\n".join(lines)
+
+
+# -- permission-rule proposals ----------------------------------------------------------------------
+
+
+def _audit_records(path: Path) -> list[dict]:
+    p = Path(path).expanduser()
+    if p.is_dir():
+        p = p / "permissions.json"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise StopsError(f"audit result not readable: {p} ({exc.strerror})", "usage") from exc
+    except ValueError as exc:
+        raise StopsError(f"audit result is not JSON: {p}", "usage") from exc
+    records = data.get("records") if isinstance(data, dict) else None
+    if not isinstance(records, list):
+        raise StopsError(f"audit result has no `records` list: {p}", "usage")
+    return [r for r in records if isinstance(r, dict)]
+
+
+def _prefix(cmd: str) -> str:
+    """A two-word literal prefix (binary and subcommand) a rule could match, else "".
+
+    One word (an interpreter or a shell), a flag, a path or shell syntax in second place, or a
+    prefix of a gated command class is no basis for a rule: the caller proposes the exact command.
+    """
+    toks = (cmd or "").split()
+    if len(toks) < 2 or any(ch in t for t in toks[:2] for ch in "$`|;&<>(){}\"'=") \
+            or toks[1].startswith(("/", "~", "-", ".")):
+        return ""
+    prefix = " ".join(toks[:2])
+    return "" if store.gate_of_text(prefix + " ") else prefix
+
+
+def proposals(audit: Path) -> dict:
+    """One proposal per fixable prompt kind and host from an audit result. Applies nothing.
+
+    Fixable is rubric level A or B; level C (human by design) produces none. A kind with a known
+    approval-free spelling proposes that spelling; any other proposes the narrowest allow rule the
+    records support: the exact tools, or the most frequent literal command prefix.
+    """
+    groups: dict[tuple[str, str], list[dict]] = {}
+    kept = Counter()
+    for r in _audit_records(audit):
+        risk = r.get("risk")
+        if risk in ("A", "B") and r.get("kind"):
+            groups.setdefault((str(r.get("host") or "unknown"), str(r["kind"])), []).append(r)
+        elif risk == "C":
+            kept[str(r.get("host") or "unknown")] += 1
+    out = []
+    for (host, kind), recs in groups.items():
+        item: dict[str, Any] = {"host": host, "kind": kind, "risk": sorted({r["risk"] for r in recs})[-1],
+                                "count": len(recs), "status": "proposed"}
+        if kind in SPELLINGS:
+            item["fix"] = "spelling"
+            item["spelling"] = SPELLINGS[kind]
+        else:
+            item["fix"] = "rule"
+            tools = Counter(str(r.get("tool")) for r in recs if r.get("tool"))
+            prefixes = Counter(p for p in (_prefix(str(r.get("cmd") or "")) for r in recs
+                                           if r.get("tool_kind") == "shell") if p)
+            commands = Counter(str(r["cmd"]) for r in recs if r.get("tool_kind") == "shell" and r.get("cmd")
+                               and not store.gate_of_text(str(r["cmd"])))
+            if prefixes:
+                prefix, n = prefixes.most_common(1)[0]
+                item["rule"] = {"allow": "command_prefix", "value": prefix, "covers": n}
+            elif commands:
+                command, n = commands.most_common(1)[0]
+                item["rule"] = {"allow": "exact_command", "value": command, "covers": n}
+            elif tools and not any(r.get("tool_kind") == "shell" for r in recs):
+                item["rule"] = {"allow": "tool", "value": sorted(tools), "covers": len(recs)}
+            else:  # only gated command classes were seen: nothing safe to allow
+                item["fix"] = "none"
+                item["rule"] = {"allow": None, "value": None, "covers": 0}
+            item["rule"]["syntax"] = f"see adapters/{host}/permission_audit/guide.md for this host's rule syntax and file"
+        out.append(item)
+    out.sort(key=lambda p: (-p["count"], p["host"], p["kind"]))
+    return {"proposals": out, "kept_human": dict(sorted(kept.items())),
+            "note": "proposals only: nothing was written to any settings file; the user approves each one"}
+
+
+# -- watchdog ---------------------------------------------------------------------------------------
+
+
+def _adapter_file(name: str, adapters_root: Path | None = None) -> Path:
+    root = Path(adapters_root) if adapters_root else Path(os.environ.get(ADAPTERS_ENV) or LOOME_ROOT / "adapters")
+    found = sorted(p for p in root.glob(f"*/stops/{name}") if p.is_file())
+    if len(found) != 1:
+        names = ", ".join(str(p) for p in found) or "(none installed)"
+        raise StopsError(f"expected exactly one adapter file stops/{name}, found: {names}; set {ADAPTERS_ENV}", "invalid")
+    return found[0]
+
+
+def resumable_states(adapters_root: Path | None = None) -> set[str]:
+    data = json.loads(_adapter_file("watchdog.json", adapters_root).read_text(encoding="utf-8"))
+    states = data.get("resumable_states") if isinstance(data, dict) else None
+    if not isinstance(states, list) or not all(isinstance(s, str) for s in states):
+        raise StopsError("stops/watchdog.json needs a `resumable_states` list", "invalid")
+    return set(states)
+
+
+def task_prompt(name: str, adapters_root: Path | None = None) -> dict:
+    """The prompt text of a host scheduled task. Printed only; the user creates the task."""
+    if name not in TASKS:
+        raise StopsError(f"unknown task {name!r}; expected: {', '.join(TASKS)}", "usage")
+    text = _adapter_file(f"{name}-task.md", adapters_root).read_text(encoding="utf-8")
+    text = text.replace("@DELIVERY@", str(HERE / "delivery.py")).replace(
+        "@AUDIT@", str(LOOME_ROOT / "core/skills/auditing-permission-prompts/scripts/audit.py"))
+    return {"task": name, "prompt": text,
+            "note": "printed only: create the scheduled task and set its permission mode yourself"}
+
+
+def resume_message(issue: dict) -> str:
+    left = store.unmet(issue)
+    lines = [f"Resume issue {issue['ref']}: this session stopped before the issue was done and no HITL item is open."]
+    if left:
+        lines.append("Unmet acceptance criteria:")
+        lines += [f"- {c['id']}: {c['text']}" for c in left]
+    lines.append("Read `git status`, then continue from the next ready step. Stop only when every criterion is met, "
+                 "or at a hard HITL gate with the question declared as `[hitl:<gate>]`.")
+    return "\n".join(lines)
+
+
+def _parse_states(pairs: list[str]) -> dict[str, str]:
+    out = {}
+    for p in pairs or []:
+        sid, sep, state = p.partition("=")
+        if not sep or not sid.strip() or not state.strip():
+            raise StopsError(f"--session expects ID=STATE, got {p!r}", "usage")
+        out[sid.strip()] = state.strip()
+    return out
+
+
+def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root: Path | None = None,
+             now: dt.datetime | None = None) -> dict:
+    """Bound sessions that should be running but are stopped, each with its resume message.
+
+    `sessions` are `ID=STATE` pairs from the host's session list. A session is listed when its
+    issue is ready, not done, not paused and has no open HITL item, its state is one the adapter
+    calls resumable, its last recorded stop is not a gate, an unclassified stop or an ask that reached the user, and fewer than
+    RESUME_CAP resume messages went out since a criterion was last met. Everything else is in
+    `skipped` with the reason. `mark` records the listed resumes (for the cap).
+    """
+    states = _parse_states(sessions)
+    resumable = resumable_states(adapters_root)
+    records = store.read_records(sr)
+    out: dict[str, Any] = {"resume": [], "skipped": []}
+    for ref, issue in sorted(store.load_issues(sr).items()):
+        met = sum(1 for c in issue.get("criteria", []) if c.get("met"))
+        open_items = None
+        for b in issue.get("sessions", []):
+            ids = [x for x in ([b.get("desktop_session")] + list(b.get("ids") or [])) if x]
+            target = next((i for i in ids if i in states), ids[0] if ids else None)
+            if target is None:
+                continue  # bound by directory only and never seen: nothing to send to
+
+            def skip(reason: str, _target=target) -> None:
+                out["skipped"].append({"issue": ref, "session": _target, "reason": reason})
+
+            if store.is_done(issue):
+                skip("done")
+            elif issue.get("paused"):
+                skip("paused")
+            elif issue.get("status") != "ready":
+                skip("not_ready")
+            elif target not in states:
+                skip("state_unknown")
+            elif states[target] not in resumable:
+                skip(f"state_{states[target]}")
+            else:
+                if open_items is None:
+                    open_items = store.open_items_for(sr, ref)
+                mine = [r for r in records if r.get("issue") == ref and r.get("session") in ids]
+                last_stop = next((r for r in reversed(mine) if r.get("channel") != "resume"), None)
+                last_cls = str((last_stop or {}).get("class") or "")
+                streak = 0
+                for r in reversed([r for r in mine if r.get("channel") == "resume"]):
+                    if r.get("met") != met:
+                        break
+                    streak += 1
+                if open_items:
+                    skip("open_hitl_item")
+                elif last_cls.startswith(("hitl:", "uncertain:")) or (last_stop or {}).get("rule") == "asked_this_turn":
+                    skip("waiting_on_user")
+                elif streak >= RESUME_CAP:
+                    skip("resume_cap")
+                else:
+                    out["resume"].append({"issue": ref, "session": target, "state": states[target],
+                                          "unmet": [c["id"] for c in store.unmet(issue)],
+                                          "message": resume_message(issue)})
+                    if mark:
+                        store.append_record(sr, {"ts": store.now_iso(now), "channel": "resume", "class": "resume",
+                                                 "issue": ref, "session": target, "met": met})
+    out["note"] = "listed only: the scheduled task sends each message to its session"
+    return out
+
+
+# -- HITL items for an issue --------------------------------------------------------------------------
+
+
+def ask(sr: Path, ref: str, *, gate: str, title: str, body: str = "", choices: list[str] | None = None,
+        recommended: str | None = None, notify_ctx: dict | None = None) -> dict:
+    """Open a hard-gate HITL item for an issue, so its stop is a legal `hitl` stop that does not
+    block the issue's independent work. A hard gate's default at any deadline is "do not"."""
+    if gate not in store.GATES or gate in ("open_item", "other"):
+        raise StopsError(f"unknown gate {gate!r}; expected one of: "
+                         f"{', '.join(g for g in store.GATES if g not in ('open_item', 'other'))}", "usage")
+    store._issue(store.load_issues(sr), ref)  # the issue must be known
+    item = hitl.open_item(
+        sr, hitl_type=GATE_HITL_TYPE.get(gate, "permission_admin"), title=title, body=body, choices=choices or [],
+        recommended=recommended, urgency="normal", gate=gate, hard_gate=True,
+        origin={"kind": hitl.ORIGIN_RECORD, "record_kind": "issue", "ref": ref})
+    if notify_ctx is not None:
+        try:
+            hitl.notify(sr, item["id"], **notify_ctx)
+        except Exception:  # noqa: BLE001 - an outlet problem never loses the item
+            pass
+    return {"item": item["id"], "issue": ref, "gate": gate, "title": item["title"]}

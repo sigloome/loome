@@ -84,6 +84,14 @@
           {"from": "core/hooks/.*", "to": "dev/tests/test_antigravity_feedback.py"},
           {"from": "core/hooks/.*", "to": "dev/tests/test_antigravity_capture.py"},
 
+          {"from": "core/hooks/stop_judge\\.py", "to": "dev/tests/test_stop_control.py"},
+          {"from": "core/hooks/pointers\\.json", "to": "dev/tests/test_stop_control.py"},
+          {"from": "core/hooks/README\\.md", "to": "dev/tests/test_stop_control.py"},
+          {"from": "core/workflow/stops\\.py", "to": "dev/tests/test_stop_control.py"},
+          {"from": "core/delivery-workflow/(stops|delivery)\\.py", "to": "dev/tests/test_stop_control.py"},
+          {"from": "adapters/(claude-code/stops|codex|antigravity)/.*", "to": "dev/tests/test_stop_control.py"},
+          {"from": "dev/tests/test_stop_control\\.py", "to": "dev/tests/test_stop_control.py"},
+
           {"from": "core/rules/.*", "to": "dev/tests/test_skills.py"},
           {"from": "core/rules/.*", "to": "dev/tests/test_always_on_rules.py"},
           {"from": "core/rules/.*", "to": "dev/tests/test_project_rules.py"},

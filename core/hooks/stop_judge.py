@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Stop-judgement hooks (docs/design/stop-control.md): classify why a turn stops or asks.
+
+Modes (argv[1]):
+  stop  - stop hook: the turn is ending. Judges the reply's closing question, or a stop with
+          no question against the bound issue (done / open HITL item / idle).
+  ask   - pre_tool_use hook on the host's ask, next-step and cross-session send tools. The
+          tool is recognised by the shape of its input, not by its name.
+
+Every stop becomes one line in `<state-root>/stops/records.jsonl` (private, no message text)
+with the class and what enforce mode would do. Each avoidable cause has a mode in
+`<state-root>/config/stop-control.json`: `observe` (default) only records; `enforce` bounces
+the stop once per turn (Stop: `decision: block`; PreToolUse: `permissionDecision: deny`).
+A hard gate, an unbound session and anything the rules cannot classify always pass.
+
+No network, no model call, standard library only (one local `git rev-parse` through
+`session_rules`, to leave a repo install's sessions to that install's own hook). Fails open: malformed input, a missing
+store or any exception exits 0 with no output.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CORE = HERE.parent
+INSTALL_ROOT = CORE.parent
+
+
+def _state_root() -> Path:
+    env = os.environ.get("LOOME_STATE_ROOT")
+    if env and Path(env).expanduser().is_absolute():
+        return Path(env).expanduser()
+    sys.path.insert(0, str(CORE / "decisions"))
+    import ledger as ledger_mod  # noqa: PLC0415 - the one shared state-root resolver for hooks
+    return ledger_mod.resolve_state_root(INSTALL_ROOT)
+
+
+def _stops():
+    if str(INSTALL_ROOT) not in sys.path:
+        sys.path.insert(0, str(INSTALL_ROOT))
+    from core.workflow import stops  # noqa: PLC0415
+    return stops
+
+
+def _str(payload: dict, *keys: str) -> str:
+    for k in keys:
+        v = payload.get(k)
+        if isinstance(v, str) and v.strip():
+            return v
+    return ""
+
+
+def event_of(mode: str, payload: dict) -> dict | None:
+    """The neutral stop event of a hook payload, or None when the payload is not one."""
+    if mode == "stop":
+        return {"channel": "stop", "text": _str(payload, "last_assistant_message", "assistant_message", "response"),
+                "stop_hook_active": bool(payload.get("stop_hook_active"))}
+    if mode != "ask":
+        return None
+    ti = payload.get("tool_input")
+    if not isinstance(ti, dict):
+        return None
+    if isinstance(ti.get("questions"), list):  # structured question tool
+        texts, options = [], []
+        for q in ti["questions"]:
+            if not isinstance(q, dict):
+                continue
+            texts.append(str(q.get("question") or ""))
+            labels = []
+            for o in q.get("options") or []:
+                if isinstance(o, dict):
+                    labels.append(str(o.get("label") or ""))
+                    texts += [labels[-1], str(o.get("description") or "")]
+            options.append(labels)
+        return {"channel": "ask", "text": "\n".join(texts), "questions": options}
+    if "recap" in ti or "ask" in ti or "actions" in ti:  # next-step box
+        actions = [a for a in ti.get("actions") or [] if isinstance(a, dict)] if isinstance(ti.get("actions"), list) else []
+        return {"channel": "wrap_up", "text": ti.get("ask") if isinstance(ti.get("ask"), str) else "", "actions": actions}
+    if isinstance(ti.get("message"), str):  # message to another session
+        return {"channel": "relay", "text": ti["message"]}
+    return None
+
+
+def load_shapes(adapters_root: Path | None = None) -> dict:
+    """The host protocol of asks (`adapters/<host>/stops/shapes.json`), merged over the installed
+    adapters; {} when none is readable (then nothing host-shaped is called avoidable)."""
+    out: dict = {}
+    root = adapters_root or Path(os.environ.get("LOOME_ADAPTERS_ROOT") or INSTALL_ROOT / "adapters")
+    for path in sorted(root.glob("*/stops/shapes.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            out.update(data)
+    return out
+
+
+def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict | None:
+    """Judge one hook payload. Returns the hook output to print (a bounce) or None (pass)."""
+    if not isinstance(payload, dict):
+        return None
+    event = event_of(mode, payload)
+    if event is None:
+        return None
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
+    if state_root is None:
+        import session_rules  # noqa: PLC0415
+        if session_rules.repo_install_elsewhere(cwd, CORE):  # the repo install's own hook judges this session
+            return None
+    stops = _stops()
+    sr = Path(state_root) if state_root is not None else _state_root()
+    session = _str(payload, "session_id", "sessionId") or "unknown"
+    found = stops.lookup(sr, session, cwd)
+    issue = found["issue"] if found else None
+    is_stop = event["channel"] == "stop"
+    items = stops.open_items_for(sr, issue["ref"]) if issue and is_stop else []
+    asked = stops.asked_this_turn(sr, session) if is_stop else None
+    verdict = stops.classify(event, issue=issue, open_items=items, shapes=load_shapes(), asked=asked)
+    if verdict is None:
+        return None
+    cls = verdict["class"]
+    bound = bool(found) and found["via"] != "run_store"
+    d = stops.decide(sr, cls, session=session, bound=bound, stop_hook_active=bool(event.get("stop_hook_active")),
+                     asked=verdict["rule"] == "asked_this_turn")
+    stops.append_record(sr, {
+        "ts": stops.now_iso(), "host": _str(payload, "host") or os.environ.get("LOOME_HOST") or "unknown",
+        "session": session, "issue": issue["ref"] if issue else None, "bound_via": found["via"] if found else None,
+        "channel": event["channel"], "class": cls, "rule": verdict["rule"], "would": d["would"],
+        "decision": d["decision"], "mode": d["mode"], "guard": d["guard"]})
+    if d["decision"] != "bounce":
+        if is_stop:
+            stops.end_turn(sr, session)
+        elif event["channel"] != "relay":
+            stops.mark_asked(sr, session, cls)  # this ask reaches the user: the turn's Stop is this stop
+        return None
+    stops.mark_bounce(sr, session)
+    reason = stops.reason_for(cls, issue)
+    if event["channel"] == "stop":
+        return {"decision": "block", "reason": reason}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    mode = argv[0] if argv else ""
+    if mode not in ("stop", "ask"):
+        return 0
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+        out = handle(mode, payload)
+        if out:
+            sys.stdout.write(json.dumps(out, ensure_ascii=False))
+    except Exception:  # noqa: BLE001 - a judgement hook must never break or block a session by failing
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        import hook_timing
+    except Exception:  # noqa: BLE001 - without the timer the hook still fails open
+        sys.exit(main())
+    sys.exit(hook_timing.run("stop_judge", main))

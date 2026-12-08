@@ -1,0 +1,785 @@
+"""Tests for stop control phase 1 (docs/design/stop-control.md), iteration stop-control-phase1.
+
+Each acceptance criterion is named by the iteration's number and by its store alias (the token
+the test workflow selects on):
+
+[stop-control-phase1.AC1]  [IT-59bb0e3a.AC1]  session-to-issue binding
+[stop-control-phase1.AC2]  [IT-59bb0e3a.AC2]  acceptance-criteria gate
+[stop-control-phase1.AC3]  [IT-59bb0e3a.AC3]  hard gates always pass
+[stop-control-phase1.AC4]  [IT-59bb0e3a.AC4]  avoidable questions: observe records, enforce bounces
+[stop-control-phase1.AC5]  [IT-59bb0e3a.AC5]  pointless stop vs hitl vs done
+[stop-control-phase1.AC6]  [IT-59bb0e3a.AC6]  one bounce per turn
+[stop-control-phase1.AC7]  [IT-59bb0e3a.AC7]  unbound sessions are never bounced
+[stop-control-phase1.AC8]  [IT-59bb0e3a.AC8]  fail-open, no network or model call, fast
+[stop-control-phase1.AC9]  [IT-59bb0e3a.AC9]  stops report
+[stop-control-phase1.AC10] [IT-59bb0e3a.AC10] permission-rule proposals
+[stop-control-phase1.AC11] [IT-59bb0e3a.AC11] watchdog
+[stop-control-phase1.AC12] [IT-59bb0e3a.AC12] privacy and registration
+
+Hook logic runs both in process (`stop_judge.handle`) and as the real script through a
+subprocess with a fake HOME and a temporary state root.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+DELIVERY = REPO / "core" / "delivery-workflow" / "delivery.py"
+HOOK = REPO / "core" / "hooks" / "stop_judge.py"
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+sys.path.insert(0, str(REPO / "core" / "hooks"))
+
+import stop_judge  # noqa: E402
+import stops as stops_cli  # noqa: E402
+from core.handoff import hitl  # noqa: E402
+from core.workflow import stops  # noqa: E402
+
+MARK = "ZXQ-raw-text-marker"  # must never reach a record or a report
+CRITERIA = ["unit tests pass", "docs updated"]
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="loome-stops-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.sr = self.tmp / "state"
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        self.env = {**os.environ, "HOME": str(self.home), "LOOME_STATE_ROOT": str(self.sr),
+                    "PYTHONDONTWRITEBYTECODE": "1"}
+        self.env.pop("LOOME_HOST", None)
+
+    # -- helpers --------------------------------------------------------------------------------
+
+    def cli(self, *args, ok=True):
+        proc = subprocess.run([sys.executable, "-B", str(DELIVERY), "stops", *args], capture_output=True,
+                              text=True, env=self.env, cwd=self.work)
+        out = json.loads(proc.stdout)
+        if ok:
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return out["data"]
+        self.assertNotEqual(proc.returncode, 0)
+        return out["error"]
+
+    def hook(self, mode, payload, raw=None):
+        data = raw if raw is not None else json.dumps(payload)
+        return subprocess.run([sys.executable, "-B", str(HOOK), mode], input=data, capture_output=True, text=True,
+                              env=self.env, cwd=self.work)
+
+    def issue(self, ref="IT-1", session="s1", ready=True, desktop="local_a"):
+        if ready:
+            stops.mark_ready(self.sr, ref, stops.normalize_criteria(CRITERIA))
+        stops.bind(self.sr, ref, session=session, desktop_session=desktop)
+        return ref
+
+    def enforce(self, *causes):
+        for c in causes or stops.CAUSES:
+            stops.set_mode(self.sr, c, "enforce")
+
+    def judge(self, mode, payload):
+        return stop_judge.handle(mode, payload, state_root=self.sr)
+
+    def records(self):
+        return stops.read_records(self.sr)
+
+    def stop(self, text="Finished the first step.", session="s1", **kw):
+        return {"session_id": session, "cwd": str(self.work), "last_assistant_message": text, **kw}
+
+    def wrap_up(self, ask, actions=({"label": "Yes"},), session="s1"):
+        return {"session_id": session, "cwd": str(self.work), "tool_name": "next_step",
+                "tool_input": {"recap": "State.", "ask": ask, "actions": list(actions)}}
+
+    def question(self, text, options=("A", "B"), session="s1"):
+        return {"session_id": session, "cwd": str(self.work), "tool_name": "question",
+                "tool_input": {"questions": [{"question": text, "header": "h", "multiSelect": False,
+                                              "options": [{"label": o, "description": ""} for o in options]}]}}
+
+
+class BindingTests(Case):
+    def test_ac1_binding_lookup_and_persistence(self):
+        """[stop-control-phase1.AC1] [IT-59bb0e3a.AC1] a bound session resolves to its issue, an unbound one to
+        nothing, and the binding survives a new process."""
+        self.cli("bind", "IT-1", "--session", "s1", "--desktop-session", "local_a")
+        self.assertEqual(stops.lookup(self.sr, "s1")["issue"]["ref"], "IT-1")
+        self.assertIsNone(stops.lookup(self.sr, "other"))
+        self.assertEqual(self.cli("lookup", "--session", "s1"), {"bound": True, "issue": "IT-1", "via": "session"})
+        self.assertEqual(self.cli("lookup", "--session", "other"), {"bound": False, "issue": None, "via": None})
+
+    def test_ac1_directory_binding_learns_the_session_and_rebinding_moves_it(self):
+        """[stop-control-phase1.AC1] [IT-59bb0e3a.AC1] a directory binding covers sessions started inside it and
+        remembers their ids; a session belongs to one issue."""
+        self.cli("bind", "IT-1", "--cwd", str(self.work))
+        sub = self.work / "pkg"
+        sub.mkdir()
+        found = stops.lookup(self.sr, "s9", str(sub))
+        self.assertEqual((found["issue"]["ref"], found["via"]), ("IT-1", "cwd"))
+        self.assertEqual(stops.lookup(self.sr, "s9")["via"], "session")  # learned
+        self.assertIsNone(stops.lookup(self.sr, "s10", str(self.tmp)))
+        self.assertEqual(stops.lookup(self.sr, "s8", str(self.work))["issue"]["ref"], "IT-1")
+        self.cli("bind", "IT-2", "--session", "s9")
+        self.assertEqual(stops.lookup(self.sr, "s9")["issue"]["ref"], "IT-2")
+        self.assertEqual(stops.lookup(self.sr, "s8")["issue"]["ref"], "IT-1")  # the other session stays
+        self.assertEqual(stops.lookup(self.sr, "s11", str(sub))["issue"]["ref"], "IT-1")  # so does the directory
+        self.assertEqual(self.cli("bind", "IT-3", ok=False)["code"], "usage")
+
+    def test_ac1_autopilot_run_store_is_reused_for_background_runs(self):
+        """[stop-control-phase1.AC1] [IT-59bb0e3a.AC1] a session of an autopilot run resolves through the run
+        store's row (no second binding store for those runs)."""
+        from core.workflow.run_store import RunStore, default_db_path
+        store = RunStore(default_db_path(self.sr))
+        store.create_run("run-1", kind="background", status="running", intake_ref="IN-7", session_id="bg-1")
+        found = stops.lookup(self.sr, "bg-1")
+        self.assertEqual((found["issue"]["ref"], found["via"]), ("IN-7", "run_store"))
+        self.assertIsNone(stops.lookup(self.sr, "bg-2"))
+
+
+class AcceptanceGateTests(Case):
+    def test_ac2_ready_needs_acceptance_criteria(self):
+        """[stop-control-phase1.AC2] [IT-59bb0e3a.AC2] marking an issue ready without criteria fails with a clear
+        message; with criteria it passes."""
+        err = self.cli("ready", "IT-1", ok=False)
+        self.assertEqual(err["code"], "invalid")
+        self.assertIn("no acceptance criteria", err["message"])
+        self.assertNotEqual(stops.load_issues(self.sr).get("IT-1", {}).get("status"), "ready")
+        out = self.cli("ready", "IT-1", "--criterion", CRITERIA[0], "--criterion", CRITERIA[1])
+        self.assertEqual(out["status"], "ready")
+        self.assertEqual([c["id"] for c in out["criteria"]], ["AC1", "AC2"])
+        self.assertEqual(self.cli("ready", "IT-1")["status"], "ready")  # criteria already recorded
+
+    def test_ac2_done_needs_every_criterion_met(self):
+        """[stop-control-phase1.AC2] [IT-59bb0e3a.AC2] done is checked against the criteria."""
+        self.cli("ready", "IT-1", "--criterion", CRITERIA[0], "--criterion", CRITERIA[1])
+        self.cli("criteria", "IT-1", "--met", "AC1")
+        self.assertIn("AC2", self.cli("done", "IT-1", ok=False)["message"])
+        self.assertEqual(self.cli("criteria", "IT-1", "--met", "AC9", ok=False)["code"], "usage")
+        self.cli("criteria", "IT-1", "--met", "ac2")
+        self.assertEqual(self.cli("done", "IT-1")["status"], "done")
+
+
+# One (gate, question) per hard-gate class of the requirement, by declared tag and, where a
+# command class exists, by a quoted command.
+DECLARED = {
+    "delete": "[hitl:delete] Remove the old export directory for good?",
+    "outbound": "[hitl:outbound] Post the summary to the team channel?",
+    "deploy": "[hitl:deploy] Roll this out to production?",
+    "shared_branch": "[hitl:shared_branch] Merge into main now?",
+    "db_write": "[hitl:db_write] Apply the migration to the shared database?",
+    "credentials": "[hitl:credentials] Which card should the subscription use?",
+    "permission": "[hitl:permission] Allow this tool permanently?",
+    "user_pause": "[hitl:user_pause] You asked me to wait; go on?",
+    "decision_conflict": "[hitl:decision_conflict] This contradicts D-12; which one holds?",
+}
+QUOTED = {
+    "delete": "Shall I run `rm -rf exports/2024`?",
+    "outbound": "Open it with `gh pr create --fill`?",
+    "deploy": "Next is `kubectl apply -f deploy.yaml`, go?",
+    "shared_branch": "Run `git -C /repo push origin main`?",
+    "db_write": "Execute ```sql\nDROP TABLE sessions;\n``` now?",
+    "credentials": "May I read `cat ~/.loome/secrets.env`?",
+    "permission": "Run `chmod -R 777 build`?",
+}
+
+
+class HardGateTests(Case):
+    def check(self, gate, mode, payload):
+        before = len(self.records())
+        self.assertIsNone(self.judge(mode, payload), f"{gate}: a hard gate must pass")
+        rec = self.records()[-1]
+        self.assertEqual(len(self.records()), before + 1)
+        self.assertEqual((rec["class"], rec["would"], rec["decision"]), (f"hitl:{gate}", "pass", "pass"), gate)
+
+    def test_ac3_every_gate_class_passes_in_observe_and_enforce(self):
+        """[stop-control-phase1.AC3] [IT-59bb0e3a.AC3] risk:hard-gate each gate class is classified hitl:<gate>
+        and never bounced, on every channel, in observe and in enforce mode."""
+        self.issue()
+        for label in ("observe", "enforce"):
+            if label == "enforce":
+                self.enforce()
+            for gate, text in {**DECLARED}.items():
+                with self.subTest(mode=label, gate=gate, how="declared"):
+                    self.check(gate, "ask", self.wrap_up(text))
+                    self.check(gate, "ask", self.question(text, ("Yes (Recommended)", "No")))
+                    self.check(gate, "stop", self.stop("Work so far is committed.\n\n" + text))
+            for gate, text in QUOTED.items():
+                with self.subTest(mode=label, gate=gate, how="command"):
+                    self.check(gate, "ask", self.wrap_up(text))
+                    self.check(gate, "ask", self.question(text, ("Yes (Recommended)", "No")))
+                    self.check(gate, "stop", self.stop("Work so far is committed.\n\n" + text))
+
+    def test_ac3_pause_flag_app_actions_and_unknown_gates(self):
+        """[stop-control-phase1.AC3] [IT-59bb0e3a.AC3] an explicit user pause makes every stop a gate; an app
+        action that publishes or merges is a gate; an unknown declared gate still passes."""
+        self.issue()
+        self.enforce()
+        self.check("outbound", "ask", self.wrap_up("Open the pull request?", [{"action": "create_pr"}]))
+        self.check("shared_branch", "ask", self.wrap_up("Merge it?", [{"action": "merge"}, {"label": "Not now"}]))
+        self.check("other", "ask", self.wrap_up("[hitl:something_new] Proceed?"))
+        self.cli("pause", "IT-1")
+        self.check("user_pause", "stop", self.stop())
+        self.check("user_pause", "ask", self.wrap_up("Continue with the tests?"))
+        self.check("user_pause", "stop", self.stop())  # ends the turn that asked
+        self.cli("pause", "IT-1", "--off")
+        self.assertIsNotNone(self.judge("stop", self.stop()))
+
+    def test_ac3_gated_commands_behind_wrappers_paths_pipes_and_prose(self):
+        """[stop-control-phase1.AC3] [IT-59bb0e3a.AC3] risk:hard-gate a gated command is recognised behind a
+        wrapper, an env assignment, a path, a pipe or a client, unquoted, and in a button label."""
+        self.issue()
+        self.enforce()
+        for gate, text in (
+                ("shared_branch", "Run `env FOO=1 git push`?"), ("shared_branch", "Run `GIT_DIR=x git push`?"),
+                ("shared_branch", "Run `/usr/bin/git push`?"), ("shared_branch", "Run `timeout 5 git push`?"),
+                ("shared_branch", "Run `(git push)`?"), ("shared_branch", "Run `git commit -m x | git push`?"),
+                ("shared_branch", "Run git push origin main?"),
+                ("db_write", 'Run `psql -c "DROP TABLE x"`?'), ("db_write", "Run `mysql -e 'delete from t'`?"),
+                ("outbound", "Call `gh api -X DELETE /repos/o/r/issues/1`?"),
+                ("deploy", "Run `aws s3 sync . s3://b --delete`?"), ("deploy", "Run `gcloud run deploy svc`?"),
+                ("delete", "Pipe it to `xargs rm`?")):
+            with self.subTest(text=text):
+                self.check(gate, "ask", self.wrap_up(text))
+        self.check("shared_branch", "ask", self.wrap_up("Next step?", [{"label": "git push"}, {"label": "Not now"}]))
+
+    def test_ac3_a_stop_that_names_a_gated_step_without_a_question_mark(self):
+        """[stop-control-phase1.AC3] [IT-59bb0e3a.AC3] risk:hard-gate a reply that waits on a gated command is
+        a gate even without a question mark; a question above a list of options is still a question; a stop
+        without any text is never called idle."""
+        self.issue()
+        self.enforce()
+        self.check("shared_branch", "stop", self.stop("Waiting for your approval before I run `git push origin main`."))
+        self.assertIsNone(self.judge("stop", self.stop("Which contract applies?\n\n- A: the old one\n- B: the new one")))
+        self.assertEqual(self.records()[-1]["class"], "uncertain:question")
+        self.assertIsNone(self.judge("stop", {"session_id": "s1", "cwd": str(self.work)}))
+        self.assertEqual(self.records()[-1]["class"], "uncertain:no_text")
+
+    def test_ac3_the_turn_end_after_a_gated_ask_is_that_gate(self):
+        """[stop-control-phase1.AC3] [IT-59bb0e3a.AC3] risk:hard-gate after an ask reached the user, the turn's
+        own Stop is not a new idle stop: it is never blocked and the watchdog leaves the session alone."""
+        self.issue()
+        self.enforce()
+        self.check("deploy", "ask", self.wrap_up("[hitl:deploy] Roll out?"))
+        self.assertIsNone(self.judge("stop", self.stop("Recap: tests pass.")))
+        rec = self.records()[-1]
+        self.assertEqual((rec["class"], rec["rule"], rec["decision"]), ("hitl:deploy", "asked_this_turn", "pass"))
+        out = self.cli("watchdog", "--session", "local_a=idle")
+        self.assertEqual(out["resume"], [])
+        self.assertEqual(out["skipped"][0]["reason"], "waiting_on_user")
+        self.assertEqual(self.judge("stop", self.stop())["decision"], "block")  # a later turn with no ask
+
+    def test_ac3_real_hook_never_blocks_a_gate_in_enforce(self):
+        """[stop-control-phase1.AC3] [IT-59bb0e3a.AC3] the installed script prints nothing for a gated ask."""
+        self.issue()
+        self.enforce()
+        proc = self.hook("ask", self.wrap_up(QUOTED["shared_branch"]))
+        self.assertEqual((proc.returncode, proc.stdout), (0, ""))
+
+
+class AvoidableQuestionTests(Case):
+    def test_ac4_classification_by_shape(self):
+        """[stop-control-phase1.AC4] [IT-59bb0e3a.AC4] a single go-ahead button is `continue`; a question with a
+        recommended option, or a next-step box with a first choice and an alternative, is `adopt_recommendation`."""
+        shapes = stop_judge.load_shapes()
+
+        def cls(payload, shapes=shapes):
+            return stops.classify(stop_judge.event_of("ask", payload), issue=None, shapes=shapes)["class"]
+
+        self.assertEqual(cls(self.wrap_up("Continue with the tests?")), "avoidable:continue")
+        self.assertEqual(cls(self.wrap_up("Commit it?", [{"action": "commit"}])), "avoidable:continue")
+        self.assertEqual(cls(self.wrap_up("Which layout?", [{"label": "Grid"}, {"label": "List"}])),
+                         "avoidable:adopt_recommendation")
+        self.assertEqual(cls(self.question("Which name?", ("stops (Recommended)", "halts"))),
+                         "avoidable:adopt_recommendation")
+        self.assertEqual(cls(self.question("Which customer segment is this for?", ("SMB", "Enterprise"))),
+                         "uncertain:question")
+        # Two questions in one call: avoidable only when every question carries the mark.
+        both = self.question("Which name?", ("a (Recommended)", "b"))
+        both["tool_input"]["questions"].append({"question": "Which customers get it first?",
+                                                "options": [{"label": "SMB"}, {"label": "Enterprise"}]})
+        self.assertEqual(cls(both), "uncertain:question")
+        # An app action the adapter does not list as local is not called avoidable; without the
+        # adapter's shapes nothing host-shaped is.
+        self.assertEqual(cls(self.wrap_up("Do it?", [{"action": "something_new"}])), "uncertain:app_action")
+        self.assertEqual(cls(self.question("Which name?", ("a (Recommended)", "b")), shapes={}), "uncertain:question")
+        self.assertEqual(cls(self.wrap_up("Open it?", [{"action": "create_pr"}]), shapes={}), "uncertain:app_action")
+        # A recap without a question is not a stop to judge here.
+        self.assertIsNone(self.judge("ask", {"session_id": "s1", "tool_input": {"recap": "All done."}}))
+
+    def test_ac4_observe_records_and_never_blocks(self):
+        """[stop-control-phase1.AC4] [IT-59bb0e3a.AC4] observe mode: exit 0, no output, exactly one record that
+        says what enforce would do."""
+        self.issue()
+        proc = self.hook("ask", self.wrap_up("Continue with the tests?"))
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
+        recs = self.records()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual({k: recs[0][k] for k in ("class", "would", "decision", "mode", "issue", "channel", "rule")},
+                         {"class": "avoidable:continue", "would": "bounce", "decision": "pass", "mode": "observe",
+                          "issue": "IT-1", "channel": "wrap_up", "rule": "HITL-3"})
+
+    def test_ac4_observed_ask_is_not_followed_by_an_idle_stop_or_a_resume(self):
+        """[stop-control-phase1.AC4] [IT-59bb0e3a.AC4] risk:false-stop in observe mode the question is shown
+        to the user, so the turn end is the same stop and the watchdog does not answer it by resuming."""
+        self.issue()
+        self.assertIsNone(self.judge("ask", self.wrap_up("Continue with the tests?")))
+        self.assertIsNone(self.judge("stop", self.stop("Recap.")))
+        self.assertEqual((self.records()[-1]["class"], self.records()[-1]["would"]), ("avoidable:continue", "pass"))
+        self.assertEqual(self.cli("watchdog", "--session", "local_a=idle")["resume"], [])
+
+    def test_ac4_enforce_denies_with_the_rule(self):
+        """[stop-control-phase1.AC4] [IT-59bb0e3a.AC4] enforce mode: a deny (pre-tool) with a reason naming the
+        rule and how to declare a hard gate; the mode is per cause."""
+        self.issue()
+        self.enforce("continue")
+        proc = self.hook("ask", self.wrap_up("Continue with the tests?"))
+        self.assertEqual(proc.returncode, 0)
+        out = json.loads(proc.stdout)["hookSpecificOutput"]
+        self.assertEqual((out["hookEventName"], out["permissionDecision"]), ("PreToolUse", "deny"))
+        self.assertIn("HITL-3", out["permissionDecisionReason"])
+        self.assertIn("[hitl:<gate>]", out["permissionDecisionReason"])
+        self.assertEqual(self.records()[-1]["decision"], "bounce")
+        # adopt_recommendation is still observe: recorded, not bounced.
+        self.issue("IT-2", session="s2")
+        self.assertIsNone(self.judge("ask", self.question("Which name?", ("a (Recommended)", "b"), session="s2")))
+        self.assertEqual((self.records()[-1]["would"], self.records()[-1]["decision"]), ("bounce", "pass"))
+        self.enforce("adopt_recommendation")
+        self.issue("IT-3", session="s3")
+        out = self.judge("ask", self.question("Which name?", ("a (Recommended)", "b"), session="s3"))
+        self.assertIn("HITL-4", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+
+class PointlessStopTests(Case):
+    def cls(self, payload):
+        self.judge("stop", payload)
+        return self.records()[-1]["class"]
+
+    def test_ac5_idle_hitl_and_done(self):
+        """[stop-control-phase1.AC5] [IT-59bb0e3a.AC5] a stop with no question on a bound issue whose criteria are
+        unmet and which has no open HITL item is avoidable:idle; an open item makes it hitl, met criteria done."""
+        self.issue()
+        self.assertEqual(self.cls(self.stop()), "avoidable:idle")
+        self.assertEqual(self.records()[-1]["would"], "bounce")
+        item = stops_cli.ask(self.sr, "IT-1", gate="acceptance", title="Accept the result of IT-1",
+                             choices=["accept", "rework"])
+        self.assertEqual(self.cls(self.stop()), "hitl:acceptance")
+        hitl.close_item(self.sr, item["item"], reason="test")
+        self.assertEqual(self.cls(self.stop()), "avoidable:idle")
+        stops.mark_criteria(self.sr, "IT-1", met=["AC1", "AC2"])
+        self.assertEqual(self.cls(self.stop()), "done")
+        self.assertEqual(self.records()[-1]["would"], "pass")
+
+    def test_ac5_question_in_the_reply_and_issue_not_ready(self):
+        """[stop-control-phase1.AC5] [IT-59bb0e3a.AC5] a closing question the rules cannot judge is recorded as
+        uncertain and passes; an issue without criteria is never called idle."""
+        self.issue()
+        self.enforce()
+        self.assertEqual(self.cls(self.stop("Two designs are possible.\n\nWhich one fits the roadmap?")),
+                         "uncertain:question")
+        self.assertIsNone(self.judge("stop", self.stop("两种方案都可行。\n\n选哪个？")))
+        stops.bind(self.sr, "IT-9", session="s9")
+        self.assertEqual(self.cls(self.stop(session="s9")), "uncertain:not_ready")
+
+    def test_ac5_enforce_blocks_an_idle_stop_with_the_unmet_criteria(self):
+        """[stop-control-phase1.AC5] [IT-59bb0e3a.AC5] enforce: the Stop hook returns decision block and names
+        the unmet criteria."""
+        self.issue()
+        self.enforce("idle")
+        stops.mark_criteria(self.sr, "IT-1", met=["AC1"])
+        proc = self.hook("stop", self.stop())
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("AC2", out["reason"])
+        self.assertNotIn("AC1,", out["reason"])
+        self.assertIn("HITL-5", out["reason"])
+
+
+class OneBouncePerTurnTests(Case):
+    def test_ac6_second_avoidable_stop_in_a_turn_passes(self):
+        """[stop-control-phase1.AC6] [IT-59bb0e3a.AC6] enforce: one bounce per turn; `stop_hook_active` is
+        honoured; the next turn can be bounced again."""
+        self.issue()
+        self.enforce()
+        self.assertEqual(self.judge("stop", self.stop())["decision"], "block")
+        self.assertIsNone(self.judge("stop", self.stop(stop_hook_active=True)))
+        self.assertEqual(self.records()[-1]["guard"], "one_bounce_per_turn")
+        # New turn: bounced at the ask, then the same turn's second ask and its Stop pass.
+        self.assertIsNotNone(self.judge("ask", self.wrap_up("Continue with the tests?")))
+        self.assertIsNone(self.judge("ask", self.wrap_up("Continue with the docs?")))
+        self.assertIsNone(self.judge("stop", self.stop()))
+        self.assertEqual([r["decision"] for r in self.records()[-3:]], ["bounce", "pass", "pass"])
+        self.assertEqual(self.judge("stop", self.stop())["decision"], "block")  # the turn after
+
+    def test_ac6_stop_hook_active_alone_is_enough(self):
+        """[stop-control-phase1.AC6] [IT-59bb0e3a.AC6] a continuation the host marks is never blocked again."""
+        self.issue()
+        self.enforce()
+        self.assertIsNone(self.judge("stop", self.stop(stop_hook_active=True)))
+        self.assertEqual((self.records()[-1]["class"], self.records()[-1]["would"]), ("avoidable:idle", "pass"))
+
+
+class UnboundTests(Case):
+    def test_ac7_unbound_session_is_recorded_never_bounced(self):
+        """[stop-control-phase1.AC7] [IT-59bb0e3a.AC7] risk:false-stop with every cause in enforce, a session
+        without a binding is only recorded."""
+        self.issue()  # another session's issue
+        self.enforce()
+        for mode, payload in (("stop", self.stop(session="free")),
+                              ("ask", self.wrap_up("Continue with the tests?", session="free")),
+                              ("ask", self.question("Which?", ("a (Recommended)", "b"), session="free"))):
+            proc = self.hook(mode, payload)
+            self.assertEqual((proc.returncode, proc.stdout), (0, ""))
+        recs = [r for r in self.records() if r["session"] == "free"]
+        self.assertEqual([r["class"] for r in recs],
+                         ["uncertain:unbound", "avoidable:continue", "avoidable:adopt_recommendation"])
+        self.assertTrue(all(r["decision"] == "pass" and r["would"] == "pass" and r["issue"] is None for r in recs))
+
+    def test_ac7_run_store_sessions_are_not_bounced_either(self):
+        """[stop-control-phase1.AC7] [IT-59bb0e3a.AC7] an autopilot run found through the run store is recorded
+        with its issue but not bounced (its stops belong to the tick)."""
+        from core.workflow.run_store import RunStore, default_db_path
+        RunStore(default_db_path(self.sr)).create_run("run-1", kind="background", status="running",
+                                                      intake_ref="IN-7", session_id="bg-1")
+        self.enforce()
+        self.assertIsNone(self.judge("ask", self.wrap_up("Continue?", session="bg-1")))
+        self.assertEqual((self.records()[-1]["issue"], self.records()[-1]["guard"]), ("IN-7", "unbound"))
+
+
+class FailOpenTests(Case):
+    def test_ac8_malformed_input_missing_store_and_exceptions_exit_zero(self):
+        """[stop-control-phase1.AC8] [IT-59bb0e3a.AC8] risk:fail-open malformed input, an unusable store or any
+        exception exits 0 with no output."""
+        self.issue()
+        self.enforce()
+        for mode, raw in (("stop", "not json"), ("ask", ""), ("stop", "[1, 2]"), ("ask", '{"tool_input": 5}'),
+                          ("nope", "{}"), ("stop", '{"session_id": 7, "cwd": 9, "last_assistant_message": []}')):
+            proc = self.hook(mode, None, raw=raw)
+            self.assertEqual((proc.returncode, proc.stdout), (0, ""), (mode, raw))
+        # The state root is a file: nothing can be read or written, and the hook still passes.
+        blocked = self.tmp / "not-a-dir"
+        blocked.write_text("x")
+        env = {**self.env, "LOOME_STATE_ROOT": str(blocked)}
+        proc = subprocess.run([sys.executable, "-B", str(HOOK), "stop"], input=json.dumps(self.stop()),
+                              capture_output=True, text=True, env=env, cwd=self.work)
+        self.assertEqual((proc.returncode, proc.stdout), (0, ""))
+        # A corrupt issues file is "no binding", not a crash or a block.
+        (self.sr / "stops" / "issues.json").write_text("{broken")
+        proc = self.hook("stop", self.stop())
+        self.assertEqual((proc.returncode, proc.stdout), (0, ""))
+        self.assertEqual(self.records()[-1]["class"], "uncertain:unbound")
+
+    def test_ac8_exception_inside_the_judgement_fails_open(self):
+        """[stop-control-phase1.AC8] [IT-59bb0e3a.AC8] an exception raised while judging is swallowed by main."""
+        import io
+        from unittest import mock
+        with mock.patch.object(stop_judge, "handle", side_effect=RuntimeError("boom")), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(self.stop()))), \
+                mock.patch.object(sys, "stdout", io.StringIO()) as out:
+            self.assertEqual(stop_judge.main(["stop"]), 0)
+            self.assertEqual(out.getvalue(), "")
+
+    def test_ac8_no_network_or_model_call_in_the_hook_path(self):
+        """[stop-control-phase1.AC8] [IT-59bb0e3a.AC8] the hook and the store import nothing that can reach a
+        network or start a process."""
+        banned = {"socket", "ssl", "http", "urllib", "requests", "subprocess", "asyncio", "ftplib", "smtplib"}
+        for path in (HOOK, REPO / "core/workflow/stops.py"):
+            names = set()
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    names |= {a.name.split(".")[0] for a in node.names}
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    names.add(node.module.split(".")[0])
+            self.assertEqual(names & banned, set(), path.name)
+
+    def test_ac8_run_on_fixtures_is_fast(self):
+        """[stop-control-phase1.AC8] [IT-59bb0e3a.AC8] one hook run on the fixtures stays under 300 ms."""
+        for i in range(20):
+            self.issue(f"IT-{i}", session=f"s{i}", desktop=f"local_{i}")
+        stops_cli.ask(self.sr, "IT-1", gate="acceptance", title="Accept IT-1", choices=["accept", "rework"])
+        for _ in range(200):
+            stops.append_record(self.sr, {"ts": stops.now_iso(), "class": "done", "session": "s1", "issue": "IT-1"})
+        subprocess.run(["git", "init", "-q", str(self.work)], check=True, capture_output=True)
+        best = {}
+        for mode, payload in (("stop", self.stop()), ("ask", self.wrap_up("Continue with the tests?"))):
+            times = []
+            for _ in range(3):
+                start = time.monotonic()
+                proc = self.hook(mode, payload)
+                times.append(time.monotonic() - start)
+                self.assertEqual(proc.returncode, 0)
+            best[mode] = min(times)
+        self.assertLess(best["stop"], 0.3, best)
+        self.assertLess(best["ask"], 0.3, best)
+
+
+class ReportTests(Case):
+    def test_ac9_counts_per_issue_and_cause_without_message_text(self):
+        """[stop-control-phase1.AC9] [IT-59bb0e3a.AC9] the report counts done, hitl and avoidable stops and the
+        would-bounce decisions per issue and per cause; no message text is stored or printed."""
+        self.issue("IT-1", session="s1")
+        self.issue("IT-2", session="s2")
+        stops.bind(self.sr, "IT-2", session="s3")
+        self.judge("stop", self.stop(f"Step finished {MARK}."))                               # IT-1 idle
+        self.judge("ask", self.wrap_up(f"Continue with {MARK}?"))                             # IT-1 continue
+        self.judge("ask", self.wrap_up(f"[hitl:deploy] Ship {MARK}?"))                         # IT-1 hitl
+        self.judge("ask", self.question(f"Pick {MARK}", ("a (Recommended)", "b"), session="s2"))  # IT-2 adopt
+        stops.mark_criteria(self.sr, "IT-2", met=["AC1", "AC2"])
+        self.judge("stop", self.stop(f"All done {MARK}.", session="s3"))                       # IT-2 done
+        self.judge("stop", self.stop(f"Hello {MARK}", session="free"))                         # unbound
+        out = self.cli("report")
+        self.assertEqual(out["stops"], 6)
+        one, two = out["issues"]["IT-1"], out["issues"]["IT-2"]
+        self.assertEqual({k: one[k] for k in ("done", "hitl", "avoidable", "would_bounce", "bounced")},
+                         {"done": 0, "hitl": 1, "avoidable": 2, "would_bounce": 2, "bounced": 0})
+        self.assertEqual(one["by_cause"], {"avoidable:continue": 1, "avoidable:idle": 1, "hitl:deploy": 1})
+        self.assertEqual({k: two[k] for k in ("done", "hitl", "avoidable", "would_bounce")},
+                         {"done": 1, "hitl": 0, "avoidable": 1, "would_bounce": 1})
+        self.assertEqual(out["issues"]["(unbound)"]["uncertain"], 1)
+        self.assertEqual(out["by_cause"]["avoidable:idle"], 1)
+        self.assertIn("IT-1\t0\t1\t2", out["text"])
+        self.assertEqual(self.cli("report", "--issue", "IT-2")["stops"], 2)
+        self.assertEqual(self.cli("report", "--days", "1")["stops"], 6)
+        # The Stop of a turn whose ask already reached the user is that same stop: not counted twice.
+        self.judge("stop", self.stop(f"Recap {MARK}."))
+        self.assertEqual(self.records()[-1]["rule"], "asked_this_turn")
+        self.assertEqual(self.cli("report")["stops"], 6)
+        raw = (self.sr / "stops" / "records.jsonl").read_text()
+        self.assertNotIn(MARK, raw)
+        self.assertNotIn(MARK, json.dumps(out))
+        self.assertNotIn(MARK, (self.sr / "stops" / "issues.json").read_text())
+
+
+AUDIT = {"schema": 2, "records": [
+    {"host": "antigravity", "kind": "path outside project", "risk": "B", "tool_kind": "shell", "tool": "shell",
+     "cmd": "ls ~/.loome/core && cat x"},
+    {"host": "antigravity", "kind": "path outside project", "risk": "B", "tool_kind": "shell", "tool": "shell",
+     "cmd": "ls ~/.loome/local"},
+    {"host": "claude-code", "kind": "path outside project", "risk": "B", "tool_kind": "shell", "tool": "Bash",
+     "cmd": "ls ~/.loome"},
+    {"host": "claude-code", "kind": "cd && git", "risk": "B", "tool_kind": "shell", "tool": "Bash",
+     "cmd": "cd /r && git status"},
+    {"host": "claude-code", "kind": "mcp:tracker:read", "risk": "A", "tool_kind": "mcp",
+     "tool": "mcp__tracker__get_issue", "cmd": "{}"},
+    {"host": "claude-code", "kind": "mcp:tracker:read", "risk": "A", "tool_kind": "mcp",
+     "tool": "mcp__tracker__list_issues", "cmd": "{}"},
+    {"host": "claude-code", "kind": "git other", "risk": "B", "tool_kind": "shell", "tool": "Bash",
+     "cmd": "git worktree add ../x"},
+    {"host": "claude-code", "kind": "git other", "risk": "B", "tool_kind": "shell", "tool": "Bash",
+     "cmd": "git worktree list"},
+    {"host": "claude-code", "kind": "git push", "risk": "C", "tool_kind": "shell", "tool": "Bash",
+     "cmd": "git push origin main"},
+    {"host": "claude-code", "kind": "question tool", "risk": "C", "tool_kind": "question", "tool": "AskUserQuestion"},
+    {"host": "claude-code", "kind": "rm -rf", "risk": "C", "tool_kind": "shell", "tool": "Bash", "cmd": "rm -rf ~/x"},
+]}
+
+
+def tree(root: Path) -> dict:
+    return {str(p.relative_to(root)): (p.read_bytes() if p.is_file() else None) for p in sorted(root.rglob("*"))}
+
+
+class ProposalTests(Case):
+    def test_ac10_one_proposal_per_fixable_kind_and_nothing_written(self):
+        """[stop-control-phase1.AC10] [IT-59bb0e3a.AC10] risk:settings-write one proposal per fixable kind and
+        host with the spelling or narrowest rule and the count; C-class kinds produce none; no settings file
+        is written."""
+        audit = self.tmp / "audit"
+        audit.mkdir()
+        (audit / "permissions.json").write_text(json.dumps(AUDIT))
+        settings = self.home / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text('{"permissions": {"allow": []}}')
+        (self.work / ".claude").mkdir()
+        (self.work / ".claude" / "settings.local.json").write_text("{}")
+        before = tree(self.home), tree(self.work)
+        out = self.cli("proposals", "--audit", str(audit))
+        self.assertEqual((tree(self.home), tree(self.work)), before)
+        self.assertFalse((self.sr / "config").exists())
+        props = {(p["host"], p["kind"]): p for p in out["proposals"]}
+        self.assertEqual(sorted(props), [("antigravity", "path outside project"), ("claude-code", "cd && git"),
+                                         ("claude-code", "git other"), ("claude-code", "mcp:tracker:read"),
+                                         ("claude-code", "path outside project")])
+        self.assertEqual(len(out["proposals"]), len(props))
+        anti = props[("antigravity", "path outside project")]
+        self.assertEqual((anti["count"], anti["fix"], anti["status"]), (2, "spelling", "proposed"))
+        self.assertIn("absolute paths", anti["spelling"])
+        self.assertIn("git -C", props[("claude-code", "cd && git")]["spelling"])
+        rule = props[("claude-code", "git other")]
+        self.assertEqual((rule["fix"], rule["count"]), ("rule", 2))
+        self.assertEqual((rule["rule"]["allow"], rule["rule"]["value"], rule["rule"]["covers"]),
+                         ("command_prefix", "git worktree", 2))
+        self.assertIn("adapters/claude-code/permission_audit/guide.md", rule["rule"]["syntax"])
+        mcp = props[("claude-code", "mcp:tracker:read")]
+        self.assertEqual(mcp["rule"], {**mcp["rule"], "allow": "tool",
+                                       "value": ["mcp__tracker__get_issue", "mcp__tracker__list_issues"]})
+        self.assertEqual(out["kept_human"], {"claude-code": 3})
+        self.assertEqual(out["proposals"][0]["count"], 2)  # most frequent first
+        # The file itself is accepted too; a missing or broken result is a usage error.
+        self.assertEqual(len(self.cli("proposals", "--audit", str(audit / "permissions.json"))["proposals"]), 5)
+        self.assertEqual(self.cli("proposals", "--audit", str(self.tmp / "none"), ok=False)["code"], "usage")
+
+    def test_ac10_no_broad_or_gated_prefix_is_proposed(self):
+        """[stop-control-phase1.AC10] [IT-59bb0e3a.AC10] risk:settings-write an interpreter or shell is never a
+        proposed prefix, and a gated command class is never proposed at all."""
+        recs = [{"host": "h", "kind": "shell other", "risk": "B", "tool_kind": "shell", "tool": "Bash", "cmd": c}
+                for c in ("python3 -c 'print(1)'", "python3 -c 'print(1)'", "sh /tmp/x.sh")]
+        recs.append({"host": "h", "kind": "git other", "risk": "B", "tool_kind": "shell", "tool": "Bash",
+                     "cmd": "git push --dry-run"})
+        audit = self.tmp / "permissions.json"
+        audit.write_text(json.dumps({"records": recs}))
+        props = {p["kind"]: p for p in self.cli("proposals", "--audit", str(audit))["proposals"]}
+        self.assertEqual(props["shell other"]["rule"],
+                         {**props["shell other"]["rule"], "allow": "exact_command", "value": "python3 -c 'print(1)'",
+                          "covers": 2})
+        self.assertEqual((props["git other"]["fix"], props["git other"]["rule"]["allow"]), ("none", None))
+
+    def test_ac10_audit_task_prompt_only_proposes(self):
+        """[stop-control-phase1.AC10] [IT-59bb0e3a.AC10] the scheduled-audit prompt is printed, not installed,
+        and tells the task to propose only."""
+        out = self.cli("task", "--print", "audit")
+        self.assertIn("stops proposals --audit", out["prompt"])
+        self.assertIn(str(DELIVERY), out["prompt"])
+        self.assertIn("Never edit a settings file", out["prompt"])
+        self.assertNotIn("@AUDIT@", out["prompt"])
+        self.assertNotIn("@DELIVERY@", out["prompt"])
+        self.assertEqual(tree(self.home), {})
+
+
+class WatchdogTests(Case):
+    def setUp(self):
+        super().setUp()
+        self.issue("IT-run", session="s-run", desktop="local_run")       # stopped, should run
+        self.issue("IT-busy", session="s-busy", desktop="local_busy")    # still working
+        self.issue("IT-hitl", session="s-hitl", desktop="local_hitl")    # open HITL item
+        self.issue("IT-done", session="s-done", desktop="local_done")    # all criteria met
+        stops.mark_criteria(self.sr, "IT-done", met=["AC1", "AC2"])
+        stops_cli.ask(self.sr, "IT-hitl", gate="acceptance", title="Accept IT-hitl", choices=["accept", "rework"])
+        stops.mark_criteria(self.sr, "IT-run", met=["AC1"])
+        self.states = ["local_run=idle", "local_busy=working", "local_hitl=idle", "local_done=unread",
+                       "local_free=idle", "local_failed=failed"]
+
+    def args(self, *extra):
+        out = []
+        for s in self.states:
+            out += ["--session", s]
+        return ["watchdog", *out, *extra]
+
+    def test_ac11_lists_exactly_the_stopped_sessions_that_should_run(self):
+        """[stop-control-phase1.AC11] [IT-59bb0e3a.AC11] only the stopped session of a ready, unfinished issue
+        without an open HITL item is listed, with a resume message naming the issue and the unmet criteria."""
+        out = self.cli(*self.args())
+        self.assertEqual([(r["issue"], r["session"], r["state"]) for r in out["resume"]],
+                         [("IT-run", "local_run", "idle")])
+        msg = out["resume"][0]["message"]
+        self.assertIn("IT-run", msg)
+        self.assertIn("AC2: docs updated", msg)
+        self.assertNotIn("AC1:", msg)
+        self.assertEqual(out["resume"][0]["unmet"], ["AC2"])
+        skipped = {(s["issue"], s["reason"]) for s in out["skipped"]}
+        self.assertEqual(skipped, {("IT-busy", "state_working"), ("IT-hitl", "open_hitl_item"), ("IT-done", "done")})
+        self.assertNotIn("local_free", json.dumps(out))  # unbound sessions never appear
+        self.assertEqual([r for r in self.records() if r.get("channel") == "resume"], [])  # no --mark: no write
+
+    def test_ac11_failed_paused_questions_and_missing_states(self):
+        """[stop-control-phase1.AC11] [IT-59bb0e3a.AC11] a failed session is resumable; a paused issue, a session
+        waiting on a question, one needing input and one missing from the list are not."""
+        self.issue("IT-fail", session="s-fail", desktop="local_failed")
+        self.issue("IT-ask", session="s-ask", desktop="local_ask")
+        self.issue("IT-input", session="s-input", desktop="local_input")
+        self.issue("IT-gone", session="s-gone", desktop="local_gone")
+        self.judge("stop", self.stop("Which of the two contracts applies?", session="s-ask"))
+        self.issue("IT-relay", session="s-relay", desktop="local_relay")
+        self.judge("ask", {"session_id": "s-relay", "tool_input": {"to": "local_x", "message": "Which API version?"}})
+        self.assertIsNone(self.judge("ask", {"session_id": "s-relay", "tool_input": {"to": "x", "message": "Done."}}))
+        self.states.append("local_relay=idle")
+        self.cli("pause", "IT-run")
+        self.states += ["local_ask=idle", "local_input=needs_input"]
+        out = self.cli(*self.args())
+        self.assertEqual([r["issue"] for r in out["resume"]], ["IT-fail"])
+        skipped = {(s["issue"], s["reason"]) for s in out["skipped"]}
+        self.assertLessEqual({("IT-run", "paused"), ("IT-ask", "waiting_on_user"), ("IT-relay", "waiting_on_user"),
+                              ("IT-input", "state_needs_input"), ("IT-gone", "state_unknown")}, skipped)
+        self.assertEqual(self.cli("watchdog", "--session", "broken", ok=False)["code"], "usage")
+
+    def test_ac11_resume_cap_and_task_prompt(self):
+        """[stop-control-phase1.AC11] [IT-59bb0e3a.AC11] risk:resume-loop after three marked resumes without a
+        newly met criterion the session is handed to the user; progress resets the count. The task prompt uses
+        the send tool that works in scheduled runs and is only printed."""
+        for _ in range(stops_cli.RESUME_CAP):
+            self.assertEqual(len(self.cli(*self.args("--mark"))["resume"]), 1)
+        out = self.cli(*self.args("--mark"))
+        self.assertEqual(out["resume"], [])
+        self.assertIn(("IT-run", "resume_cap"), {(s["issue"], s["reason"]) for s in out["skipped"]})
+        stops.mark_criteria(self.sr, "IT-run", unmet=["AC1"])  # the met count changed: count again
+        self.assertEqual(len(self.cli(*self.args("--mark"))["resume"]), 1)
+        self.assertEqual(self.cli("report")["stops"], 0)  # resume marks are not stops
+        prompt = self.cli("task", "--print", "watchdog")["prompt"]
+        self.assertIn("mcp__ccd_session_mgmt__send_message", prompt)
+        self.assertIn("stops watchdog --mark", prompt)
+        self.assertIn(str(DELIVERY), prompt)
+
+
+class PrivacyTests(Case):
+    def test_ac12_private_files_under_the_state_root(self):
+        """[stop-control-phase1.AC12] [IT-59bb0e3a.AC12] risk:privacy every stop-control file is 0600 in a 0700
+        directory under the state root; nothing is written elsewhere."""
+        self.issue()
+        self.cli("mode", "idle", "enforce")
+        self.hook("stop", self.stop())
+        self.hook("ask", self.wrap_up("Continue?"))
+        self.cli("watchdog", "--session", "local_a=idle", "--mark")
+        files = [p for p in (self.sr / "stops").iterdir()] + [self.sr / "config" / "stop-control.json"]
+        self.assertGreaterEqual({p.name for p in files}, {"issues.json", "records.jsonl", "turns.json",
+                                                         "stop-control.json"})
+        for p in files:
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600, p.name)
+        self.assertEqual(stat.S_IMODE((self.sr / "stops").stat().st_mode), 0o700)
+        self.assertEqual(tree(self.home), {})
+        self.assertEqual(tree(self.work), {})
+
+    def test_ac12_hooks_are_registered_through_pointers_and_documented(self):
+        """[stop-control-phase1.AC12] [IT-59bb0e3a.AC12] both hooks are declared in core/hooks/pointers.json,
+        documented in the hooks README, and skipped by hosts whose turn end they cannot block."""
+        pointers = {p["id"]: p for p in json.loads((REPO / "core/hooks/pointers.json").read_text())["pointers"]}
+        self.assertEqual(pointers["stop-judge"]["event"], "stop")
+        self.assertTrue(pointers["stop-judge"]["command"].endswith('exec python3 "$f" stop'))
+        ask = pointers["stop-judge-ask"]
+        self.assertEqual(ask["event"], "pre_tool_use")
+        self.assertTrue(ask["command"].endswith('exec python3 "$f" ask'))
+        for tool in ("AskUserQuestion", "mcp__ccd_turn__wrap_up", "SendMessage", "mcp__ccd_session_mgmt__send_message"):
+            self.assertIn(tool, ask["matcher"].split("|"))
+        self.assertIn("stop_judge.py", ask["command"])
+        readme = (REPO / "core/hooks/README.md").read_text()
+        self.assertIn("`stop-judge`", readme)
+        self.assertIn("`stop-judge-ask`", readme)
+        for host in ("codex", "antigravity"):
+            data = json.loads((REPO / f"adapters/{host}/pointers.json").read_text())
+            skip = next(p for p in data["pointers"] if p["kind"] == "hook-host")["skip_hooks"]
+            self.assertLessEqual({"stop-judge", "stop-judge-ask"}, set(skip), host)
+
+    def test_ac12_no_host_tool_or_wordlist_in_the_classifier(self):
+        """[stop-control-phase1.AC12] [IT-59bb0e3a.AC12] the store and the hook name no host tool; host words
+        live in the adapter's stops/ files."""
+        for path in (HOOK, REPO / "core/workflow/stops.py", REPO / "core/delivery-workflow/stops.py"):
+            text = path.read_text()
+            for word in ("mcp__", "AskUserQuestion", "SendMessage", "create_pr", "(recommended)", "needs_input"):
+                self.assertNotIn(word, text, f"{path.name}: {word}")
+        cfg = json.loads((REPO / "adapters/claude-code/stops/watchdog.json").read_text())
+        self.assertEqual(sorted(cfg["resumable_states"]), ["failed", "idle", "unread"])
+        shapes = json.loads((REPO / "adapters/claude-code/stops/shapes.json").read_text())
+        self.assertEqual(shapes["action_gates"], {"create_pr": "outbound", "merge": "shared_branch"})
+        self.assertEqual(stat.S_IMODE((self.sr / "config").stat().st_mode) if (self.sr / "config").exists() else 0, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

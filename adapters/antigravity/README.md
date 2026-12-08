@@ -35,7 +35,7 @@ Adapter for Google Antigravity (Antigravity App and the `agy` CLI). Tested again
 | `stop` | `Stop` | Flat handler list under `loome.Stop` (forwards assistant tail text or reads `transcriptPath`) |
 | `session_end` | *(not mapped)* | Antigravity has no `SessionEnd` event |
 
-Of `core/hooks/`, Antigravity registers `session-rules` (`SessionStart`), `commit-gate` / `rm-guard` / `secret-guard` (`PreToolUse`), `capture-ask` (`PostToolUse`, `ask_question` -> `AskUserQuestion`), `signal-post-tool` (`PostToolUse`, `*`), `capture-prompt` / `signal-prompt` (`PreInvocation`, deduplicated to the first model invocation per turn), and `capture-stop` (`Stop`). It skips `doc-size` (`PostToolUse` expects `{}` and cannot surface warnings back to the agent; `commit-gate` still enforces doc-size BLOCK budgets at commit time). Unmapped events (`signal-tool-failure`, `signal-permission`) fall back to the transcript reader at reconcile.
+Of `core/hooks/`, Antigravity registers `session-rules` (`SessionStart`), `commit-gate` / `rm-guard` / `secret-guard` (`PreToolUse`), `capture-ask` (`PostToolUse`, `ask_question` -> `AskUserQuestion`), `signal-post-tool` (`PostToolUse`, `*`), `capture-prompt` / `signal-prompt` (`PreInvocation`, deduplicated to the first model invocation per turn), and `capture-stop` (`Stop`). It skips the stop-control hooks `stop-judge` and `stop-judge-ask` (no turn-end block is known on Antigravity). It skips `doc-size` (`PostToolUse` expects `{}` and cannot surface warnings back to the agent; `commit-gate` still enforces doc-size BLOCK budgets at commit time). Unmapped events (`signal-tool-failure`, `signal-permission`) fall back to the transcript reader at reconcile.
 
 ## Transcripts
 
