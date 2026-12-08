@@ -330,7 +330,7 @@ RULE_VIOLATION_KINDS = ("permission", "nudge")
 
 def is_harness_group(group: dict) -> bool:
     """True when a signal group points at the harness (loome) rather than business code (§7)."""
-    if group.get("kind") in ("permission", "nudge"):
+    if group.get("kind") in RULE_VIOLATION_KINDS:
         return True
     if "loome" in (group.get("repos") or []):
         return True
@@ -718,7 +718,11 @@ def reconcile(
         checks_sync_res = checks_mod.sync(conf, db, now_dt=now_dt)
         try:
             for ck in db.q(kind="check"):
-                if ck["data"].get("status") != "retired":
+                # A retired check derived from fp:<fp> whose `retired_reason` starts with "expected:"
+                # dismisses the signal (the behaviour is intended, so no check can hold it).
+                reason = ck["data"].get("retired_reason")
+                dismissed = isinstance(reason, str) and reason.strip().lower().startswith("expected:")
+                if ck["data"].get("status") != "retired" or dismissed:
                     for raw_ref in ck["data"].get("derived_from") or []:
                         if isinstance(raw_ref, str) and raw_ref.startswith("fp:"):
                             derived_fps.add(raw_ref[3:])

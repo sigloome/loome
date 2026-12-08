@@ -255,6 +255,43 @@ class ReconcileTests(TestsTestCase):
                 "--derived-from", "fp:permfp01", "--oracle-evidence", "examples")
         self.assertIsNone(action(self.ok("feedback", "reconcile")))
 
+    def _signal_events(self, rows):
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        src = self.tmp / "events.jsonl"
+        src.write_text("\n".join(json.dumps({"at": now, "host": "claude", "session": sess, "kind": kind,
+                                             "fingerprint": fp, "detail": f"{kind} sample"})
+                                 for kind, fp in rows for sess in ("s1", "s2")) + "\n", encoding="utf-8")
+        self.ok("signals", "import", "--from", str(src))
+
+    def _signal_fps(self, res):
+        act = next((a for a in res["next_actions"] if a["action"] == "derive_checks_from_signals"), None)
+        return [i["fingerprint"] for i in act["items"]] if act else []
+
+    def test_derive_checks_from_signals_lists_nudge_kind(self):
+        self.set_pipeline({"preset": "full@1",
+                           "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14}})
+        self._signal_events([("nudge", "nudgefp1")])
+        res = self.ok("feedback", "reconcile")
+        self.assertEqual(self._signal_fps(res), ["nudgefp1"])
+
+    def test_signal_dismissed_by_expected_retirement_but_not_by_other_retirement(self):
+        self.set_pipeline({"preset": "full@1",
+                           "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14}})
+        self._signal_events([("permission", "expfp01"), ("permission", "otherfp1")])
+        self.assertEqual(sorted(self._signal_fps(self.ok("feedback", "reconcile"))), ["expfp01", "otherfp1"])
+        for fp, reason in (("expfp01", "expected: the ask rule is intentional"), ("otherfp1", "superseded by a newer check")):
+            ck = self.ok("checks", "add", "--kind", "rubric", "--title", f"c {fp}", "--statement", "passes when ok",
+                         "--derived-from", f"fp:{fp}", "--oracle-evidence", "examples")
+            self.ok("checks", "transition", ck["alias"], "--status", "retired", "--reason", reason)
+        self.assertEqual(self._signal_fps(self.ok("feedback", "reconcile")), ["otherfp1"])
+
+    def test_derive_checks_from_signals_silent_when_checks_off_or_external(self):
+        for stage in ({"mode": "off"}, {"mode": "suggest", "provider": "external"}):
+            self.set_pipeline({"preset": "full@1", "stages": {"checks": stage},
+                               "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14}})
+            self._signal_events([("permission", "silentfp")])
+            self.assertEqual(self._signal_fps(self.ok("feedback", "reconcile")), [], stage)
+
     def test_observe_intake_does_not_surface_in_next_actions_ps2(self):
         # standard@1 has intake=observe, checks=suggest, report=suggest.
         self.set_pipeline({
