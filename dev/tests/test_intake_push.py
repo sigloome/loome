@@ -42,6 +42,8 @@ def _log(kind, payload):
     with open(os.environ["STUB_LOG"], "a") as fh:
         fh.write(json.dumps({"kind": kind, **payload}) + "\\n")
 def send(item, ctx):
+    if os.path.exists(os.environ.get("STUB_FAIL", "")):
+        return {"ok": False, "error": "open ~/.dws/.data.lock: operation not permitted"}
     _log("send", {"id": item["id"], "title": item["title"], "body": item["body"], "choices": item["choices"]})
     return {"ok": True}
 def target(item, ctx):
@@ -148,12 +150,12 @@ class PushBase(unittest.TestCase):
         return hitl.list_items(self.state, status=None)
 
     # -- in-process helpers (a stub outlet, an injected clock)
-    def stub_root(self):
+    def stub_root(self, outlets=("stubchat",)):
         root = self.tmp / "loome"
         d = root / "adapters" / "stubchat" / "handoff"
-        d.mkdir(parents=True)
+        d.mkdir(parents=True, exist_ok=True)
         (d / "outlet.py").write_text(STUB_OUTLET, encoding="utf-8")
-        write_json(self.state / "config" / "autopilot.json", {"outlets": ["stubchat"]})
+        write_json(self.state / "config" / "autopilot.json", {"outlets": list(outlets)})
         return root
 
     def inproc(self):
@@ -508,6 +510,66 @@ class PushTests(PushBase):
         self.assertEqual(titles.count("待决定 intake：2 条"), 2)
         self.assertEqual(len(titles), 4)
         self.assertIsNotNone(a)
+
+    def test_failed_overview_stays_open_for_later_flush_and_closes_once_delivered(self):
+        """[IN-a3bdcc86] When a non-local outlet fails (e.g. sandbox), overview stays queued and closes on retry."""
+        root = self.stub_root(outlets=("local", "stubchat"))
+        fail_flag = self.tmp / "stub.fail"
+        fail_flag.write_text("1", encoding="utf-8")
+        self.env["STUB_FAIL"] = str(fail_flag)
+        conf, q = self.inproc()
+        self.processed("f1", "sandboxed item", SUGGEST)
+        args = SimpleNamespace(by="agent:intake-processor", dry_run=False)
+        out = delivery_mod.intake_push(conf, q, self.state, args, now_dt=T0, loome_root=root)
+        self.assertEqual(self.calls(), [])
+        ov = hitl.get(self.state, out["overview"])
+        self.assertEqual((ov["status"], ov["queued"], sorted(ov["sent"])), ("open", True, ["local"]))
+        self.assertIn("stubchat", ov["send_errors"])
+        # Unsandboxed tick flushes later: both the item and the overview deliver, and only the overview closes.
+        fail_flag.unlink()
+        ctx = {"loome_root": root, "handoff_cfg": conf.delivery["handoff"], "delivery_cfg": conf.delivery}
+        retried = hitl.flush(self.state, **ctx)
+        self.assertEqual(len(retried), 2)
+        titles = [c["title"] for c in self.calls() if c["kind"] == "send"]
+        self.assertIn("待决定 intake：1 条", titles)
+        ov_after = hitl.get(self.state, out["overview"])
+        self.assertEqual((ov_after["status"], ov_after["close_reason"], ov_after["queued"]),
+                         ("closed", "notice", False))
+        self.assertEqual(sorted(ov_after["sent"]), ["local", "stubchat"])
+        item_after = hitl.get(self.state, out["opened"][0])
+        self.assertEqual((item_after["status"], item_after["queued"]), ("open", False))
+
+    def test_next_push_supersedes_an_undelivered_overview(self):
+        """[IN-a3bdcc86] A subsequent push closes a still-undelivered overview before sending the fresh one."""
+        root = self.stub_root(outlets=("local", "stubchat"))
+        fail_flag = self.tmp / "stub.fail"
+        fail_flag.write_text("1", encoding="utf-8")
+        self.env["STUB_FAIL"] = str(fail_flag)
+        conf, q = self.inproc()
+        self.processed("u1", "first item", SUGGEST)
+        args = SimpleNamespace(by="agent:intake-processor", dry_run=False)
+        first = delivery_mod.intake_push(conf, q, self.state, args, now_dt=T0, loome_root=root)
+        self.assertEqual(hitl.get(self.state, first["overview"])["status"], "open")
+        fail_flag.unlink()
+        self.processed("u2", "second item", SUGGEST)
+        second = delivery_mod.intake_push(conf, q, self.state, args, now_dt=T0, loome_root=root)
+        self.assertEqual(hitl.get(self.state, first["overview"])["status"], "closed")
+        self.assertEqual(hitl.get(self.state, second["overview"])["status"], "closed")
+        sent_overviews = [c["title"] for c in self.calls() if "待决定 intake" in c["title"]]
+        self.assertEqual(sent_overviews, ["待决定 intake：2 条"])
+
+    def test_an_overview_the_policy_holds_or_drops_closes_at_once(self):
+        """[IN-a3bdcc86] only an overview waiting for an outlet stays open; no flush ever sends a held one."""
+        root = self.stub_root()
+        conf, q = self.inproc()
+        self.processed("h1", "an item", SUGGEST)
+        for verdict in ("hold", "drop"):
+            write_json(self.state / "config" / "autopilot.json",
+                       {"outlets": ["stubchat"], "notify_policy": ["echo", verdict]})
+            out = delivery_mod.intake_push(conf, q, self.state, SimpleNamespace(by="a", dry_run=False),
+                                           now_dt=T0, loome_root=root)
+            ov = hitl.get(self.state, out["overview"])
+            self.assertEqual((ov["status"], ov["close_reason"]), ("closed", "notice"), verdict)
 
     def test_bad_config_is_a_usage_error(self):
         self.processed("b1", "item", SUGGEST)

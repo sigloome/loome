@@ -445,6 +445,47 @@ class NotifyTests(Base):
         self.assertIn("stubchat", res["errors"])
         self.assertFalse(self.calls("send"))
 
+    def test_notice_stays_open_on_failure_and_closes_when_flushed(self):
+        """[IN-a3bdcc86] A notice stays open while an outlet fails and closes once a later flush delivers it."""
+        fail_flag = self.tmp / "notice.fail"
+        fail_flag.write_text("1", encoding="utf-8")
+        flaky = TARGETS + (
+            '\ndef send(item, ctx):\n'
+            f'    if os.path.exists({str(fail_flag)!r}):\n'
+            '        return {"ok": False, "error": "sandbox lock denied"}\n'
+            '    _log("send", {"id": item["id"]})\n'
+            '    return {"ok": True}\n'
+        )
+        self.add_outlet("stubflaky", extra=flaky)
+        self.config(outlets=["local", "stubflaky"])
+        notice = self.item(
+            hitl_type="triage_decision", choices=[], recommended=None, urgency="normal",
+            origin={"kind": "notice", "record_kind": "intake"},
+        )
+        hitl.notify(self.sr, notice, **self.ctx())
+        first = hitl.flush(self.sr, **self.ctx())
+        self.assertEqual(len(first), 1)
+        cur = hitl.get(self.sr, notice["id"])
+        self.assertEqual((cur["status"], cur["queued"], sorted(cur["sent"])), ("open", True, ["local"]))
+        self.assertIn("stubflaky", cur["send_errors"])
+        fail_flag.unlink()
+        second = hitl.flush(self.sr, **self.ctx())
+        self.assertEqual(len(second), 1)
+        cur = hitl.get(self.sr, notice["id"])
+        self.assertEqual((cur["status"], cur["close_reason"], cur["queued"]), ("closed", "notice", False))
+        self.assertEqual(sorted(cur["sent"]), ["local", "stubflaky"])
+        self.assertEqual(len(self.calls("send")), 1)
+
+    def test_other_notices_are_left_to_their_opener(self):
+        """[IN-a3bdcc86] only the intake overview closes by itself once delivered."""
+        self.config(outlets=["stubchat"])
+        for origin in ({"kind": "notice", "record_kind": "feedback"}, {"kind": "notice"}):
+            it = self.item(hitl_type="triage_decision", choices=[], recommended=None, urgency="normal", origin=origin)
+            hitl.notify(self.sr, it, **self.ctx())
+            hitl.flush(self.sr, **self.ctx())
+            cur = hitl.get(self.sr, it["id"])
+            self.assertEqual((cur["status"], cur["queued"]), ("open", False), origin)
+
     def test_outlets_see_only_needed_fields(self):  # [HITL1.AC7]
         self.config(outlets=["stubchat"])
         hitl.notify(self.sr, self.item(origin={"kind": "run", "mode": "question", "run_id": "r"}), **self.ctx())

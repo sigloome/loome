@@ -644,7 +644,16 @@ def _deliver(state_root: Path, item_id: str, loome_root: Path, ac: dict[str, Any
         else:
             errors[name] = str(receipt.get("error") or "send failed")
     pending = [n for n in configured_outlets(ac) if n not in sent]
-    return _update(state_root, item_id, {"sent": sent, "send_errors": errors, "queued": bool(pending)})
+    done = _update(state_root, item_id, {"sent": sent, "send_errors": errors, "queued": bool(pending)})
+    origin = done.get("origin") or {}
+    if not pending and (origin.get("kind"), origin.get("record_kind")) == INTAKE_OVERVIEW:
+        try:
+            done = _close(state_root, item_id, reason="notice", answer=None, answer_text=None, by="notice")[0]
+        except HitlError as exc:
+            if exc.code != "conflict":
+                raise
+            done = get(state_root, item_id)
+    return done
 
 
 def run_policy(ac: dict[str, Any], item: dict[str, Any]) -> tuple[str, str | None]:
@@ -736,6 +745,9 @@ ORIGIN_CHAT = "chat_thread"
 # A record owned by another CLI (for example an intake item): answering only closes the item
 # and hands the answer back; the owning CLI applies it.
 ORIGIN_RECORD = "record"
+# The intake overview (`origin` kind and record_kind): nothing to answer, so it closes once every configured
+# outlet took it. Other notices are closed by whoever opened them.
+INTAKE_OVERVIEW = ("notice", "intake")
 RUN_MODES = ("deferred_tool", "question")
 
 

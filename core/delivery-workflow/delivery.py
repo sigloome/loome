@@ -1117,9 +1117,10 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
     prep basis): kept while it still matches (`intake.question_key`), otherwise the old one is closed
     (superseded) and a new one opened. A bug the autopilot still has to reproduce is held back, and its
     open question is superseded (D-52037868). Every run also opens one overview item that lists all
-    pending items and names the bugs declined as not reproducible since the last one, flushes the
-    queue so everything goes out together, and closes the overview. Outlets, G1 to G4 and the owner
-    route are the HITL loop's (core/handoff/hitl.py); `now_dt` is injectable for tests.
+    pending items and names the bugs declined as not reproducible since the last one, and flushes
+    the queue so everything goes out together. The overview closes once every configured outlet took it,
+    at once when the policy holds or drops it; otherwise a later flush retries it. Outlets, G1 to G4 and the owner route
+    are the HITL loop's (core/handoff/hitl.py); `now_dt` is injectable for tests.
     """
     intake.processor_config(conf.delivery.get("intake_processor"))  # a bad config is a usage error
     now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
@@ -1205,21 +1206,22 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
         if q.mark_pushed(row["id"], by=a.by, hitl_id=hid, now_dt=now_dt):
             out["pushed"] += 1
     # One overview of everything pending, whether or not it was pushed before; it goes out in the
-    # same flush as the new items and is closed at once (a notice, nothing to answer).
+    # same flush as the new items and closes once every configured outlet takes it, at once when the policy holds or drops it.
+    # When a non-local outlet fails (e.g. inside a sandbox), it stays open and queued so a later flush
+    # retries it and closes it once delivered; the next push closes any still-undelivered overview first.
     overview = hitl_items.open_item(
         sr, hitl_type="triage_decision", body=out["message"],
         title=intake.overview_title(len(rows)) if rows else intake.declined_title(len(unannounced)),
         quick_replies=intake.overview_quick_replies(rows), origin={"kind": "notice", "record_kind": "intake"},
         now=now_dt)
     out["overview"] = overview["id"]
-    try:
-        action = hitl_items.notify(sr, overview, **ctx).get("action")
-        out["flushed"] = hitl_items.flush(sr, **ctx)
-        # `drop` is the owner's own policy: nothing to repeat.
-        if unannounced and (action == "drop" or _outlet_took(sr, overview["id"])):  # otherwise the next push names them again
-            for item in unannounced:
-                q.mark_announced(item["id"], now_dt.astimezone(dt.timezone.utc).isoformat(timespec="seconds"))
-    finally:
+    action = hitl_items.notify(sr, overview, **ctx).get("action")
+    out["flushed"] = hitl_items.flush(sr, **ctx)
+    # `drop` is the owner's own policy: nothing to repeat.
+    if unannounced and (action == "drop" or _outlet_took(sr, overview["id"])):  # otherwise the next push names them again
+        for item in unannounced:
+            q.mark_announced(item["id"], now_dt.astimezone(dt.timezone.utc).isoformat(timespec="seconds"))
+    if action in ("hold", "drop"):  # never queued, so no flush would close it
         hitl_items.close_item(sr, overview["id"], reason="notice", by=a.by)
     return out
 
