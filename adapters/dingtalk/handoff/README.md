@@ -17,6 +17,8 @@ the robot code comes from `outlet_settings.dingtalk.robot_code` in `autopilot.js
 (`{"outlet_settings": {"dingtalk": {"robot_code": "…", "unified_app_id": "…"}}}`), and without one
 nothing is sent (there is no fallback to the owner's own account). `unified_app_id` is optional: with it,
 `dws` looks up the app's credentials and sends a real card; without it `dws` can only send the text form.
+Optional `dws_bin` names the dws build to run when the `dws` on PATH has no `dev connect notify`
+(for example the bot's `dws-with-router`).
 The owner DM is the routing owner's address (`ctx["owner_dm"]`); `target` and `reply_target` declare the
 recipient so core applies G2 and decides G3.
 

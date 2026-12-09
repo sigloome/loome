@@ -97,11 +97,19 @@ def _bot_kwargs(ctx: dict[str, Any] | None) -> dict[str, Any]:
     return {"send_mode": "bot", "robot_code": code.strip()}
 
 
-def _send_text(item: dict[str, Any], owner: str, robot_code: str, run_cmd: Callable[..., Any] | None) -> dict[str, Any]:
+def _dws_bin(ctx: dict[str, Any] | None) -> str | None:
+    """`outlet_settings.dingtalk.dws_bin`: the dws build to run (the `dws` on PATH may lack `notify`)."""
+    value = ((ctx or {}).get("settings") or {}).get("dws_bin")
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _send_text(item: dict[str, Any], owner: str, robot_code: str, run_cmd: Callable[..., Any] | None,
+               dws_bin: str | None = None) -> dict[str, Any]:
     """Plain-text form of the item through the handoff sender, for when dws rejects the card spec."""
     draft = {"target_kind": "dm", "target": owner, "body": card.item_text(item),
              "title": _one_line_title(item)}
-    return sender.send(draft, send_mode="bot", robot_code=robot_code, **({"run_cmd": run_cmd} if run_cmd else {}))
+    return sender.send(draft, send_mode="bot", robot_code=robot_code, dws_bin=dws_bin,
+                       **({"run_cmd": run_cmd} if run_cmd else {}))
 
 
 def _one_line_title(item: dict[str, Any]) -> str:
@@ -123,11 +131,11 @@ def send(item: dict[str, Any], ctx: dict[str, Any], *, run_cmd: Callable[..., An
         try:
             res = sender.send_card(card.item_card(item), owner, robot_code,
                                    app_id.strip() if isinstance(app_id, str) and app_id.strip() else None,
-                                   **({"run_cmd": run_cmd} if run_cmd else {}))
+                                   dws_bin=_dws_bin(ctx), **({"run_cmd": run_cmd} if run_cmd else {}))
         except sender.HandoffError as exc:
             if getattr(exc, "code", None) != "spec_rejected":
                 raise
-            res = {**_send_text(item, owner, robot_code, run_cmd), "delivered": "text"}
+            res = {**_send_text(item, owner, robot_code, run_cmd, _dws_bin(ctx)), "delivered": "text"}
     except Exception as exc:  # noqa: BLE001 - failures are receipts, not crashes
         return {"ok": False, "error": str(exc)}
     receipt = {"ok": True, "external_ref": res.get("external_ref"), "delivered": res.get("delivered")}

@@ -225,6 +225,18 @@ class OutletCardTests(unittest.TestCase):
         self.assertEqual((rec["ok"], rec["degraded"], rec["delivered"]), (True, "text", "text"))
         self.assertIsNone(rec["external_ref"])
 
+    def test_dws_bin_setting_picks_the_binary(self):
+        # Deploy 2026-12-09: the `dws` on PATH can be an upstream build without `dev connect notify`;
+        # `outlet_settings.dingtalk.dws_bin` names the bot's build.
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=0, stdout=OK_OUT, stderr="")
+        ctx = {"owner_dm": CTX["owner_dm"], "settings": {**CTX["settings"], "dws_bin": "/opt/bot/dws-with-router"}}
+        self.assertTrue(outlet.send(self.ITEM, ctx, run_cmd=run)["ok"])
+        self.assertEqual(calls[0][0], "/opt/bot/dws-with-router")
+
     def test_send_without_app_id_still_sends_and_failures_are_receipts(self):  # [DC.AC4]
         calls = []
 
