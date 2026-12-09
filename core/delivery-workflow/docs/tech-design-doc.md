@@ -64,7 +64,7 @@ Each key item (design item) gets its own document. Open with a few lines: its pl
 |---|---|
 | Problem and scope | what this item solves and what not |
 | Conclusion | conclusion and status first (proposed / decided, with decision ID) |
-| Current state | related existing logic, with code locations |
+| Current state | related existing logic, with code locations; behaviour the PRD and decisions leave unspecified keeps this (`EB-1`..`EB-3` in `<loome>/core/rules/change-scope.md`) |
 | UI | required for items with pages; see "UI chapter"; for items without pages, write "none" and why |
 | Design | structure, flow, data model, interfaces, failure handling; diagrams per "Diagrams"; data and interfaces follow the UI chapter |
 | Data changes | change table, migration and rollback, handling of existing data |

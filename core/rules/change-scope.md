@@ -2,7 +2,7 @@
 
 Source: workspace `modules/dev-handbook/docs/change-scope.md` (updated 2026-11-25) and the root `AGENTS.md` "改动范围" rule. Applies to code, docs and configuration changes made with an agent: make only the changes the requirement needs, and avoid sprawl and over-design. When a business repo has more specific conventions, follow those as well.
 
-Short form: make only the changes the requirement needs and their direct knock-on changes. Do not modify third-party dependency source or its patches on your own; when it seems needed, explain first and get the user's consent. Do not refactor, reformat or "improve" unrelated code along the way, and do not add abstractions, configuration, fallbacks or new files for hypothetical needs. Record out-of-scope findings; do not fix them. Declare the scope before cross-file changes.
+Short form: make only the changes the requirement needs and their direct knock-on changes. Do not modify third-party dependency source or its patches on your own; when it seems needed, explain first and get the user's consent. Do not refactor, reformat or "improve" unrelated code along the way, and do not add abstractions, configuration, fallbacks or new files for hypothetical needs. Record out-of-scope findings; do not fix them. Declare the scope before cross-file changes. Behaviour the requirement and recorded decisions do not address keeps its existing behaviour (`EB-1`..`EB-3`).
 
 ## Sources
 
@@ -12,6 +12,7 @@ Short form: make only the changes the requirement needs and their direct knock-o
 | [Karpathy-inspired CLAUDE.md](https://github.com/forrestchang/andrej-karpathy-skills/blob/main/CLAUDE.md) | Coding rules 5–7 (surgical changes, think first, verifiable goals) |
 | Claude Code community practice ([codersera](https://codersera.com/blog/how-to-stop-claude-code-over-engineering-2026/), [proxify](https://agentic.proxify.io/reference/common-pitfalls)) | Catch scope problems in the planning stage before implementing; one task does one bounded thing |
 | Local additions | Coding rule 8 (third-party dependency source), what counts as a necessary knock-on change, the format and exemptions of the scope declaration, handling out-of-scope findings |
+| User rule, 2026-12-09 | `EB-1`..`EB-3`: behaviour the requirement and recorded decisions leave unspecified keeps its existing behaviour |
 
 ## Coding rules
 
@@ -23,6 +24,18 @@ Short form: make only the changes the requirement needs and their direct knock-o
 6. **Think first:** state the key assumptions before you start. When the requirement can be read several ways, list them instead of silently picking one; propose a simpler approach when there is one. Stating assumptions settled by recorded decisions or your recommendation is not a pause point — proceed straight to execution unless an unresolved hard HITL gate in `<loome>/core/rules/asking-the-user.md` holds.
 7. **Verifiable goals:** turn the task into checkable results, for example write a reproducing test before fixing (required for user feedback: `FB-1`..`FB-3` in [following-development-process](../skills/following-development-process/references/feedback-test-first.md)). For multi-step tasks, state how each step is checked.
 8. **Third-party dependency source:** do not modify third-party dependency source on your own. That includes upstream CLI and SDK source, local build directories, `node_modules`, vendor directories, and patches and local forks maintained for upstream. When the requirement seems to need such a change, first explain the reason, the change, and an alternative that leaves upstream alone, and change it only after the user explicitly agrees.
+
+## Unspecified behaviour keeps existing behaviour
+
+Applies to design and implementation alike: technical designs, plans, code, docs and configuration. The requirement (PRD, design) and recorded decisions say what changes; anything they do not explicitly address keeps the behaviour it had before the change. An explicit requirement or recorded decision always wins over existing behaviour.
+
+When: `D` designing or planning a change, `I` implementing it.
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| `EB-1` | **Keep existing behaviour:** every behaviour the change touches that neither the requirement nor a recorded decision explicitly addresses (defaults, edge cases, error handling, display, ordering, permissions and the like) works as it did before the change; no new behaviour is invented for unspecified cases. | D, I | Must-fix |
+| `EB-2` | **Cite it:** when a needed behaviour is unspecified, the existing behaviour is found in the code or commit before the change and cited (file:line or commit) in the design, plan or requirement record. | D, I | Must-fix |
+| `EB-3` | **Ask only when history cannot decide:** when keeping the existing behaviour would conflict with the requirement or a recorded decision, or there is no existing behaviour (the feature is new), the behaviour is an unresolved product decision, a hard HITL gate (`HITL-2` in [asking-the-user.md](asking-the-user.md)): ask with a recommendation and never pick silently. In every other case keep the existing behaviour without asking. | D, I | Must-fix |
 
 ## Necessary knock-on changes
 
