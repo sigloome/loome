@@ -469,7 +469,10 @@ class AutopilotTranslationTests(unittest.TestCase):
     def test_reason_codes_read_in_chinese(self):
         # Codes autopilot.py hands to the manual-run notice (IN-cc00a1a1): the owner reads a phrase, the code stays in the body.
         codes = ("no_commits", "head_moved", "head_unreadable", "branch_pushed", "branch_exists", "fetch_back_failed",
-                 "resume_attempts", "manual", "interrupted", "quota", "runner", "runner_waiting", "stopped")
+                 "resume_attempts", "manual", "interrupted", "quota", "runner", "runner_waiting", "stopped",
+                 # quota_runs.py marks these runs manual; the autopilot then opens the same notice.
+                 "no_start_args", "spawn_failed", "timeout", "quota_attempts", "quota_auto_continue_off",
+                 "start_failed", "resume_failed", "resume_usage", "no_runner", "no_session")
         ap, opened = self.ap, []
 
         class Items(ap._Items):

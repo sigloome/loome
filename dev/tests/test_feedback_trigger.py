@@ -491,10 +491,6 @@ class HookRegistrationTests(unittest.TestCase):
             self.assertIn(needle, skill)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NoticeLabelTests(unittest.TestCase):
     """The owner reads the notice in Chinese: every feedback action has a label (IN-cc00a1a1)."""
 
@@ -514,3 +510,7 @@ class NoticeLabelTests(unittest.TestCase):
         self.assertIn("起草 harness 问题：2 条", body)
         self.assertIn("Flaky retry", body)
         self.assertNotIn("draft_harness_issues", body)
+
+
+if __name__ == "__main__":
+    unittest.main()

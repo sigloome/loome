@@ -44,6 +44,10 @@ REASON_LABEL = {
     "branch_pushed": "分支已经推送过", "branch_exists": "同名分支已有别的提交", "fetch_back_failed": "没能把分支取回仓库",
     "resume_attempts": "多次续跑仍未完成", "manual": "", "interrupted": "任务被中断", "quota": "额度不足",
     "runner": "执行器出错", "runner_waiting": "执行器仍在等待", "stopped": "任务已停止",
+    "no_start_args": "缺少启动参数", "spawn_failed": "没能启动执行器", "timeout": "执行超时",
+    "quota_attempts": "额度重试次数用完", "quota_auto_continue_off": "额度恢复后不自动继续",
+    "start_failed": "启动失败", "resume_failed": "续跑失败", "resume_usage": "续跑参数有误",
+    "no_runner": "没有可用的执行器", "no_session": "找不到原会话",
 }
 
 # Fixed English titles the autopilot opens, per hitl_type: (pattern, Chinese template). `{why}` is the
