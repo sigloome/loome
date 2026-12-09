@@ -86,7 +86,8 @@ class NotifyTests(FeedbackBase):
         notes = self.notices()
         self.assertEqual(len(notes), 1)
         self.assertEqual(notes[0]["status"], "closed")
-        self.assertIn("derive_checks_from_findings: 1", notes[0]["body"])
+        self.assertIn("从审查发现补检查：1 条", notes[0]["body"])
+        self.assertNotIn("derive_checks_from_findings", notes[0]["body"])
         self.assertIn("reconciling-feedback", notes[0]["body"])
         path = self.state_root / "feedback" / "last-notified.json"
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
@@ -219,7 +220,7 @@ class DeliveryTests(FeedbackBase):
         self.assertEqual((first["notified"], first["delivered"], second["notified"]), (1, True, 0))
         sent = self.sent()
         self.assertEqual(len(sent), 1)
-        self.assertIn("derive_checks_from_findings: 1", sent[0]["body"])
+        self.assertIn("从审查发现补检查：1 条", sent[0]["body"])
         self.assertEqual(self.saved_keys(), ["derive_checks_from_findings:abcd1234"])
 
     def test_failed_send_is_not_saved_stays_open_and_is_retried(self):
@@ -492,3 +493,24 @@ class HookRegistrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoticeLabelTests(unittest.TestCase):
+    """The owner reads the notice in Chinese: every feedback action has a label (IN-cc00a1a1)."""
+
+    def test_every_action_has_a_chinese_label(self):
+        import importlib.util
+        import re
+        path = Path(__file__).resolve().parents[2] / "core" / "delivery-workflow" / "feedback.py"
+        actions = set(re.findall(r'next_actions\.append\(\{"action": "([a-z_]+)"', path.read_text(encoding="utf-8")))
+        self.assertGreaterEqual(len(actions), 10)
+        spec = importlib.util.spec_from_file_location("feedback_for_labels", path)
+        sys.path.insert(0, str(path.parent))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for action in sorted(actions):
+            self.assertRegex(mod.ACTION_LABEL.get(action, ""), r"[一-鿿]", action)
+        body = mod.notice_body({"counts": {"draft_harness_issues": 2}, "new": [{"title": "Flaky retry"}]})
+        self.assertIn("起草 harness 问题：2 条", body)
+        self.assertIn("Flaky retry", body)
+        self.assertNotIn("draft_harness_issues", body)

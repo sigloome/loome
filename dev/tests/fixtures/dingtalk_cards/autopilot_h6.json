@@ -2,8 +2,8 @@
   "item": {
     "id": "H-0a1b2c3d",
     "hitl_type": "permission_admin",
-    "title": "Run IN-7 needs a person (manual)",
-    "body": "Run r-1 is `manual`: manual. It will not be resumed automatically. Worktree: /w; branch: b.",
+    "title": "Run IN-7 needs a person (no_commits)",
+    "body": "Run r-1 is `manual`: no_commits. It will not be resumed automatically. Worktree: /w; branch: b.",
     "choices": [
       "keep waiting"
     ],
@@ -15,8 +15,8 @@
   "spec": {
     "v": 1,
     "category": "需要你处理",
-    "summary": "任务 IN-7 需要人工处理（manual）",
-    "body": "任务 r-1 已转人工（manual），不会自动继续。工作目录：/w；分支：b。",
+    "summary": "任务 IN-7 需要人工处理：分支上没有新提交",
+    "body": "任务 r-1 已转人工（分支上没有新提交，no_commits），不会自动继续。工作目录：/w；分支：b。",
     "actions": [
       {
         "label": "继续等待（建议）",

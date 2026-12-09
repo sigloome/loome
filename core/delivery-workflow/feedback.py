@@ -1051,11 +1051,24 @@ def notice_title(conf, count: int) -> str:
     return f"反馈待处理（{getattr(conf, 'project', None) or 'project'}）：新增 {count} 条"
 
 
+# The notice is read by the owner in Chinese (IN-cc00a1a1); an action not listed shows its own name.
+ACTION_LABEL = {
+    "add_decision_scopes": "补充决定的适用范围", "derive_checks_for_decisions": "为决定补检查",
+    "derive_checks_from_findings": "从审查发现补检查", "derive_checks_from_signals": "从反馈信号补检查",
+    "draft_harness_issues": "起草 harness 问题", "record_fixed_in": "记录修复版本",
+    "resolve_suspect_checks": "处理可疑检查", "review_draft_checks": "评审草稿检查",
+    "review_probation_proposals": "评审试用期提案", "review_regressions": "评审回归",
+    "review_stale_intake": "清理过期 intake", "review_unverified_merges": "核对未验证的合并",
+    "triage_telemetry_intake": "分诊遥测 intake",
+}
+
+
 def notice_body(delta: dict) -> str:
-    """Counts per action, the newest few titles, and how to act. Structural fields only."""
-    lines = [f"{act}: {n}" for act, n in sorted(delta["counts"].items())]
+    """Counts per action, the newest few titles (as written), and how to act. Structural fields only."""
+    lines = [f"{ACTION_LABEL.get(act, act)}：{n} 条" for act, n in sorted(delta["counts"].items())]
     shown = delta["new"][-NOTICE_TITLE_ITEMS:]
     lines.append("")
+    lines.append("最新几条（原文）：")
     lines.extend(f"- {n['title']}" for n in reversed(shown))
     lines.append("")
     lines.append("在项目里运行 skill `reconciling-feedback` 处理；否则每日定时运行会继续汇总。")

@@ -6,8 +6,8 @@ data; the card and its text form are rendered by `dws`, so no user-visible layou
 
 Owner-visible text is Chinese. loome core stays generic and English, so this adapter maps, by
 `hitl_type`: the category, the labels of loome's fixed autopilot choices, the fixed titles the
-autopilot opens (`autopilot.py`), and the fixed lines (deadline, how to answer by text). Free-text
-bodies are passed through as written.
+autopilot opens (`autopilot.py`) with the reason codes it puts in them, and the fixed lines (deadline,
+how to answer by text). Free-text bodies are passed through as written.
 
 Python standard library only.
 """
@@ -37,10 +37,20 @@ CHOICE_LABEL = {
     "decline": "拒绝", "defer": "推迟", "duplicate": "重复", "needs_info": "待补充",
 }
 
-# Fixed English titles the autopilot opens, per hitl_type: (pattern, Chinese template).
+# Reason codes autopilot.py puts in a manual-run title or body: the owner reads the phrase; the body keeps
+# the code too. A code not listed here shows as is; "manual" adds nothing to 需要人工处理.
+REASON_LABEL = {
+    "no_commits": "分支上没有新提交", "head_moved": "工作目录已切到别的分支", "head_unreadable": "读不到工作目录的分支",
+    "branch_pushed": "分支已经推送过", "branch_exists": "同名分支已有别的提交", "fetch_back_failed": "没能把分支取回仓库",
+    "resume_attempts": "多次续跑仍未完成", "manual": "", "interrupted": "任务被中断", "quota": "额度不足",
+    "runner": "执行器出错", "runner_waiting": "执行器仍在等待", "stopped": "任务已停止",
+}
+
+# Fixed English titles the autopilot opens, per hitl_type: (pattern, Chinese template). `{why}` is the
+# reason: "：<phrase>" for a known code, "（<code>）" otherwise; `{because}` is the body's "（<phrase>，<code>）".
 TITLE_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "permission_admin": (
-        (re.compile(r"^Run (?P<ref>.+) needs a person \((?P<code>.+)\)$"), "任务 {ref} 需要人工处理（{code}）"),
+        (re.compile(r"^Run (?P<ref>.+) needs a person \((?P<code>.+)\)$"), "任务 {ref} 需要人工处理{why}"),
         (re.compile(r"^Run (?P<ref>.+): (?P<n>\d+) denied request\(s\)$"), "任务 {ref}：{n} 项请求被拒绝"),
         (re.compile(r"^Item (?P<ref>.+) cannot be prepared \((?P<code>.+)\)$"), "条目 {ref} 无法准备（{code}）"),
     ),
@@ -70,7 +80,7 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "permission_admin": (
         (re.compile(r"^Run (?P<run>.+) is `manual`: (?P<code>.+?)\. It will not be resumed automatically\. "
                     r"Worktree: (?P<wt>.*?); branch: (?P<br>.*)\.$", re.S),
-         "任务 {run} 已转人工（{code}），不会自动继续。工作目录：{wt}；分支：{br}。"),
+         "任务 {run} 已转人工{because}，不会自动继续。工作目录：{wt}；分支：{br}。"),
         (re.compile(r"^Preparing a run directory for item (?P<ref>.+) failed (?P<n>\d+) times in a row "
                     r"\(last: (?P<code>.+)\)\. The autopilot stops retrying it until this item is closed\.$", re.S),
          "为条目 {ref} 准备运行目录已连续失败 {n} 次（最近：{code}）。在你处理本事项之前，自动流程不再重试。"),
@@ -92,6 +102,18 @@ _GATE_HEADERS = {
     "The host denied these requests; none could be classified, so the owner is told:": "宿主拒绝了这些请求，无法归类，所以告知你：",
 }
 _GATE_LINE = re.compile(r"^- (?P<tool>.+?) \(class (?P<cls>[^,]+), source (?P<src>[^)]*)\)(?:: (?P<parts>.*))?$")
+
+
+def _reason_groups(groups: dict[str, Any]) -> dict[str, Any]:
+    """Adds `why` (title) and `because` (body) for a captured reason code."""
+    code = groups.get("code")
+    if code is None:
+        return groups
+    label = REASON_LABEL.get(code)
+    if label == "":
+        return {**groups, "why": "", "because": ""}
+    return {**groups, "why": f"：{label}" if label else f"（{code}）",
+            "because": f"（{label}，{code}）" if label else f"（{code}）"}
 
 
 def _translate_gate_body(body: str) -> str | None:
@@ -133,7 +155,7 @@ def _body_text(item: dict[str, Any]) -> str:
             groups = m.groupdict()
             if "reason" in groups:
                 groups["reason"] = _translate_reason(groups["reason"])
-            return template.format(**groups)
+            return template.format(**_reason_groups(groups))
     return body
 
 
@@ -164,7 +186,7 @@ def _title(item: dict[str, Any]) -> str:
     for pattern, template in TITLE_TEMPLATES.get(item.get("hitl_type") or "", ()):
         m = pattern.match(title)
         if m:
-            title = template.format(**m.groupdict())
+            title = template.format(**_reason_groups(m.groupdict()))
             break
     title = title.rstrip("。").strip()
     return _clamp(title or "待处理事项", SUMMARY_MAX)

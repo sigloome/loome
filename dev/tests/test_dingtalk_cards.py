@@ -433,7 +433,7 @@ class AutopilotTranslationTests(unittest.TestCase):
 
         its = Items(self.sr, {}, __import__("datetime").datetime(2026, 12, 8))
         row = {"run_id": "r-1", "worktree": "/w", "branch": "feat/x"}
-        its.h6(row, "manual")
+        its.h6(row, "no_commits")
         its.h4(row, "loome", "main")
         its.gate(row, [{"tool": "Bash", "_class": "GATE", "source": "host", "command_prefix": "git push", "path_class": "outside"}], True)
         its.gate(row, [{"tool": "Edit", "_class": "UNKNOWN", "source": "host"}], False)
@@ -463,8 +463,33 @@ class AutopilotTranslationTests(unittest.TestCase):
         self.assertIn("git push", gate["body"])
         self.assertIn("GATE", gate["body"])
         h6 = next(s for t, s in spec.items() if "needs a person" in t)
-        self.assertIn("manual", h6["body"])
+        self.assertIn("no_commits", h6["body"])
         self.assertIn("feat/x", h6["body"])
+
+    def test_reason_codes_read_in_chinese(self):
+        # Codes autopilot.py hands to the manual-run notice (IN-cc00a1a1): the owner reads a phrase, the code stays in the body.
+        codes = ("no_commits", "head_moved", "head_unreadable", "branch_pushed", "branch_exists", "fetch_back_failed",
+                 "resume_attempts", "manual", "interrupted", "quota", "runner", "runner_waiting", "stopped")
+        ap, opened = self.ap, []
+
+        class Items(ap._Items):
+            def open(self, **kw):
+                opened.append({"id": "H-0a1b2c3d", "urgency": "normal", "deadline": None, "recommended": None,
+                               "quick_replies": [], **kw})
+                return opened[-1]
+
+        items = Items(self.sr, {}, __import__("datetime").datetime(2026, 12, 8))
+        for code in codes:
+            spec = card.item_card(items.h6({"run_id": "r-1", "worktree": "/w", "branch": "feat/x"}, code))
+            self.assertNotIn(code, spec["summary"], code)
+            if code == "manual":
+                self.assertEqual(spec["summary"], "任务 r-1 需要人工处理")
+                self.assertIn("任务 r-1 已转人工，不会自动继续", spec["body"])
+                continue
+            self.assertRegex(spec["summary"], r"需要人工处理：[\u4e00-\u9fff]", code)
+            self.assertIn(f"（{card.REASON_LABEL[code]}，{code}）", spec["body"], code)
+        unknown = card.item_card(items.h6({"run_id": "r-1"}, "something_new"))
+        self.assertIn("something_new", unknown["summary"])
 
 
 @unittest.skipUnless(os.environ.get("DWS_BIN"), "DWS_BIN not set: the dws dry-run checks are skipped")
