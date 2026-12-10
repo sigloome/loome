@@ -1073,13 +1073,13 @@ def repro_cannot(conf, sr):
     off = None
     try:
         settings = autopilot_config.load(sr) if sr is not None else {}
-        if not settings.get("enabled") or settings["slots"]["background"] <= 0:
+        if not settings.get("enabled") or int(settings["slots"]["background"]) <= 0:
             off = "autopilot_off"
         elif not autopilot_mod.ticked_within(sr, TICK_STALE_S):
             off = "autopilot_stopped"
         elif not autopilot_mod.attempts_readable(sr):
             off = "attempts_unreadable"
-    except autopilot_config.AutopilotConfigError:
+    except (autopilot_config.AutopilotConfigError, KeyError, TypeError, ValueError):  # the tick cannot run on it either
         off = "autopilot_off"
 
     def why(item: dict) -> str | None:

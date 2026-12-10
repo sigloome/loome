@@ -80,6 +80,9 @@ _REPRO_REASONS = (
      "复现任务做不了，缺少：{needs}。"),
     (re.compile(r"^The repro run gave no answer \((?P<code>.*?)\)\.(?: It reported: (?P<ev>.*))?$", re.S),
      "复现任务没有得出结论（{code}）。"),
+    (re.compile(r"^The repro run could not reproduce it, but the item changed since the run started \(or its start state is "
+                r"unknown\), so it was not declined\.(?: It reported: (?P<ev>.*))?$", re.S),
+     "复现任务没有复现出来，但运行期间条目有变化（或不清楚开始时的内容），所以没有自动拒绝。"),
     (re.compile(r"^The result of the repro run could not be recorded \(no intake hook\)\.$"), "复现结果无法记录（没有 intake 钩子）。"),
     (re.compile(r"^Recording the result of the repro run failed \((?P<code>.*)\)\.$", re.S), "记录复现结果失败（{code}）。"),
 )

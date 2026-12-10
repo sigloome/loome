@@ -497,7 +497,7 @@ def _one_line(text) -> str:
     return " ".join(str(text or "").split())
 
 
-def _run_text(text) -> str:
+def run_text(text) -> str:
     """Text a repro run wrote, as one line that makes no link, image or code span in a card."""
     return _one_line(text).replace("`", "'").replace("](", "] (").replace("<", "‹")
 
@@ -517,7 +517,7 @@ def _repro_lines(row: dict) -> list[str]:
     repro = row.get("repro")
     if not repro:
         return []
-    code, evidence = repro.get("code"), _run_text(repro.get("evidence"))
+    code, evidence = repro.get("code"), run_text(repro.get("evidence"))
     why = REPRO_CODE_LABELS.get(code, code)
     if repro["state"] == "recorded":
         return [f"复现：已复现。{evidence}"]
@@ -525,8 +525,8 @@ def _repro_lines(row: dict) -> list[str]:
         return [f"复现：没有自动复现（{why}）"]
     if repro["state"] == "waiting":
         return ["复现：等待自动复现"]
-    text = {"blocked": f"自动复现做不了，缺少：{_run_text(repro.get('needs'))}",
-            "not_reproduced": "自动复现没有复现出来；运行期间条目有了新的信息或决定，所以没有自动拒绝",
+    text = {"blocked": f"自动复现做不了，缺少：{run_text(repro.get('needs'))}",
+            "not_reproduced": "自动复现没有复现出来；运行期间条目有变化（或不清楚开始时的内容），所以没有自动拒绝",
             "failed": f"自动复现没有得出结论（{why}）"}[repro["state"]]
     return [f"复现：{text}" + (f"。运行记录：{evidence}" if evidence else ""),
             f"补充信息后可再自动复现一次：`{reopen_command(row)}`"]

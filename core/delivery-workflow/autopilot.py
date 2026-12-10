@@ -1654,7 +1654,7 @@ def _repro_finished(sr: Path, store: RunStore, items: _Items, row: dict, status:
         try:
             res = intake_repro(item["id"], result) or {}
             _repro_out(out, row["run_id"], item["id"], result, res)
-            if result["outcome"] in ("blocked", "failed") and not res.get("asks_owner"):
+            if _nobody_asked(result, res):
                 reason = _repro_reason(result)
         except Exception as exc:  # noqa: BLE001 - e.g. the store is locked
             out["warnings"].append(f"{row['run_id']}: recording the repro result of {ref} failed: "
@@ -1662,15 +1662,22 @@ def _repro_finished(sr: Path, store: RunStore, items: _Items, row: dict, status:
             reason = f"Recording the result of the repro run failed ({type(exc).__name__})."
     if _inside(sr, row.get("worktree")):
         shutil.rmtree(row["worktree"], ignore_errors=True)
-    if reason is None:
-        return []
+    return [_repro_notice(items, row["run_id"], ref, reason)] if reason else []
+
+
+def _nobody_asked(result: dict, res: dict) -> bool:
+    """Whether a recorded result leaves the item open while its question does not go to the owner."""
+    return result["outcome"] != "reproduced" and res.get("status") != "declined" and not res.get("asks_owner")
+
+
+def _repro_notice(items: _Items, run_id: str, ref: str, reason: str) -> str:
     notice = items.open(
         hitl_type="triage_decision", title=f"Bug {ref} was not reproduced automatically",
-        body=(f"{reason} Run {row['run_id']}; the autopilot does not try again by itself. Add what is missing with "
+        body=(f"{reason} Run {run_id}; the autopilot does not try again by itself. Add what is missing with "
               f"`delivery.py intake edit {ref} --review --note … --by <who>` to allow one more attempt, "
               f"or record a reproduction yourself with `intake repro`."),
-        choices=["noted"], recommended="noted", urgency="normal", origin=_item_origin(row["run_id"]), gate="H1")
-    return [notice["id"]]
+        choices=["noted"], recommended="noted", urgency="normal", origin=_item_origin(run_id), gate="H1")
+    return notice["id"]
 
 
 def _repro_out(out: dict, run_id: str, item_id: str, result: dict, res: dict) -> None:
@@ -1687,13 +1694,18 @@ def _repro_out(out: dict, run_id: str, item_id: str, result: dict, res: dict) ->
 
 
 def _repro_reason(result: dict) -> str:
-    said = f" It reported: {result['evidence'][:500]}" if result.get("evidence") else ""
+    import intake
+
+    said = f" It reported: {intake.run_text(result['evidence'][:500])}" if result.get("evidence") else ""
     if result["outcome"] == "blocked":
-        return f"The repro run was blocked; it needs: {result['needs']}.{said}"
+        return f"The repro run was blocked; it needs: {intake.run_text(result['needs'])}.{said}"
+    if result["outcome"] == "not_reproduced":
+        return ("The repro run could not reproduce it, but the item changed since the run started (or its start "
+                f"state is unknown), so it was not declined.{said}")
     return f"The repro run gave no answer ({result['code']}).{said}"
 
 
-def _settle_repro(sr: Path, store: RunStore, out: dict, pending: Callable[[], list[dict]] | None,
+def _settle_repro(sr: Path, store: RunStore, items: _Items, out: dict, pending: Callable[[], list[dict]] | None,
                   intake_repro: Callable[[str, dict], Any] | None) -> None:
     """Record the result of a repro attempt whose item still waits for it: recording it failed, the run
     row is gone, or the attempt is older than results on the item. Without this the item would wait forever."""
@@ -1711,7 +1723,11 @@ def _settle_repro(sr: Path, store: RunStore, out: dict, pending: Callable[[], li
         result = _ap(_sa(row)).get("repro_outcome") or _repro_outcome(
             row, row["status"], None)
         try:
-            _repro_out(out, row["run_id"], item["id"], result, intake_repro(item["id"], result) or {})
+            res = intake_repro(item["id"], result) or {}
+            _repro_out(out, row["run_id"], item["id"], result, res)
+            # A row `_repro_finished` handled has its notice; only a vanished run's result has none yet.
+            if _nobody_asked(result, res) and not _ap(_sa(row)).get("repro_done"):
+                _repro_notice(items, row["run_id"], item.get("alias") or item["id"], _repro_reason(result))
         except Exception as exc:  # noqa: BLE001 - the next tick tries again
             out["warnings"].append(f"{row['run_id']}: recording the repro result of {item['id']} failed: "
                                    f"{type(exc).__name__}: {exc}")
@@ -1997,7 +2013,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
         _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept)
-        _phase(out, sr, "settle_repro", _settle_repro, sr, store, out, intake_repro_pending, intake_repro)
+        _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "prune", _prune, sr, store, now, out)

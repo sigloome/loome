@@ -782,6 +782,9 @@ class ReproFirstTests(PushBase):
             res = self.result(item, "not_reproduced", evidence="passes", basis=basis)
             self.assertEqual((res["status"], res["recorded"]), (status, True))
             self.assertEqual(self.show(item)["repro_attempt"]["outcome"], "not_reproduced")
+        theirs = self.bug("c4", requester="bob")  # its question does not go to the owner: the tick opens a notice
+        res = self.result(theirs, "not_reproduced", evidence="passes", basis="old")
+        self.assertEqual((res["status"], res["asks_owner"]), ("new", False))
         self.record(noted["alias"], SUGGEST, ptype="bug")
         self.push()
         self.assertIn("没有自动拒绝", self.question(noted)["body"])

@@ -977,7 +977,7 @@ class ReproTests(Base):
         super().setUp()
         self.results: list[dict] = []
         self.released: list[str] = []
-        self.asks_owner = False
+        self.asks_owner = self.still_open = False
 
     @property
     def recorded(self):
@@ -993,7 +993,7 @@ class ReproTests(Base):
     def record(self, item_id, result):
         self.results.append({"item": item_id, **result})
         return {"recorded": True, "asks_owner": self.asks_owner,
-                "status": "declined" if result["outcome"] == "not_reproduced" else "new"}
+                "status": "declined" if result["outcome"] == "not_reproduced" and not self.still_open else "new"}
 
     def kw(self, repo=None, ready=(), **extra):
         return dict(intake_ready=lambda: list(ready), intake_start=lambda i, k: self.started_items.append((i, k)),
@@ -1163,6 +1163,16 @@ class ReproTests(Base):
         self.assertIn("it needs: a device", notice["body"])
         self.assertIn("IN-1", notice["title"])
 
+    def test_ap_tick_ac36_not_reproduced_on_a_changed_item_opens_a_notice_too(self):
+        """[AP-TICK.AC36] not declined and not in the owner's questions (another person's item): still told, once."""
+        self.still_open = True
+        self.repro_row("c", "ready", {"outcome": "not_reproduced", "evidence": "![x](https://evil.example/i.png)"})
+        self.tick(**self.kw())
+        self.tick(**self.kw())
+        notice, = self.open_items("H1")
+        self.assertIn("so it was not declined", notice["body"])
+        self.assertNotIn("](http", notice["body"])
+
     def test_ap_tick_ac36_a_result_that_could_not_be_recorded_is_recorded_by_a_later_tick(self):
         """[AP-TICK.AC36] a failing store loses nothing: the result stays on the run and the item never waits forever."""
         def boom(item_id, result):
@@ -1189,6 +1199,7 @@ class ReproTests(Base):
         (self.sr / "autopilot" / "repro-attempts.json").write_text(json.dumps({"b1": {"run_id": "gone"}}))
         self.tick(**self.kw(self.make_repo()))
         self.assertEqual([(r["run_id"], r["code"]) for r in self.results], [("gone", "no_result")])
+        self.assertEqual(len(self.open_items("H1")), 1)  # nothing had told the owner about the vanished run
         self.assertEqual(self.launched, [])
 
     def test_ap_tick_ac34_new_information_allows_exactly_one_more_attempt(self):
