@@ -937,6 +937,14 @@ class FinishedTests(Base):
         self.assertLess(len(item["body"]), 4000)
         self.assertEqual(autopilot._summary_entries(self.sr), [])
 
+    def test_ap_tick_denial_summary_keeps_an_identical_denial_of_a_later_segment(self):
+        row = {"run_id": "r1"}
+        d = {"tool": "Bash", "command_prefix": "node", "_idx": 0}
+        autopilot._summary_add(self.sr, row, "r1", "2026-12-09", [d])
+        autopilot._summary_add(self.sr, row, "r1", "2026-12-09", [{**d, "_idx": 1}])
+        autopilot._summary_add(self.sr, row, "r1", "2026-12-09", [{**d, "_idx": 1}])
+        self.assertEqual(len(autopilot._summary_entries(self.sr)), 2)
+
     def test_ap_tick_corrupt_denial_summary_file_does_not_stop_the_tick(self):
         (self.sr / "autopilot").mkdir(exist_ok=True)
         (self.sr / "autopilot" / autopilot.DENIAL_SUMMARY).write_text("[" * 100000)
@@ -1358,6 +1366,19 @@ class RunnerPortTests(unittest.TestCase):
         }
         self.assertEqual(self.denial_kinds(list(cases)), list(cases.values()))
 
+    def test_ap_tick_denial_kind_run_under_a_hidden_state_directory(self):
+        """A real run directory lives under `.loome`: its own prefix is no evidence of a protected or secret path."""
+        run = "/Users/x/.loome/local/autopilot/worktrees/loome-in-1"
+        lines = [json.dumps({"type": "system", "subtype": "init", "cwd": run}),
+                 json.dumps({"type": "result", "result": "ok", "permission_denials": [
+                     {"tool_name": "Bash", "tool_input": {"command": f"cat {run}/a.py && ls"}},
+                     {"tool_name": "Bash", "tool_input": {"command": f"git -C {run} status; ls"}},
+                     {"tool_name": "Edit", "tool_input": {"file_path": f"{run}/src/a.py"}},
+                     {"tool_name": "Bash", "tool_input": {"command": f"cat {run}/.env && ls"}}]})]
+        mod, _ = self.runner()
+        self.assertEqual([d["kind"] for d in mod.parse_stream(lines).denials],
+                         ["multi", "multi", "unknown", "credential"])
+
     def test_ap_tick_denial_kind_doubt_is_unknown_never_a_shape(self):
         """No proof the command is only a shape problem: unknown (a daily summary), never harmless."""
         cases = ["rm -rf build", "npm test", "python3 - <<EOF\nimport subprocess\nsubprocess.run(['x'])\nEOF",
@@ -1395,13 +1416,22 @@ class RunnerPortTests(unittest.TestCase):
             "ls; cat .{e,x}nv", "ls; cat .e''nv", "ls; cat conf/cr*ds.json", "ls; find . -fls src.py",
             "ls; sort -o src.py in", "ls; uniq a src/main.py", "ls; git diff --output out", "ls; git show HEAD --output=x",
             "ls; rg --pre ./evil x", "ls; date -s 2000", "ls; cat .git/config", "ls; tee f",
-        ]
+            'cd "--" && ls -la', '"cd" -- && cat notes.txt', 'cd "-P" && cat notes.txt', "cd +1; ls",
+            "cat a > 1; ls", "cat a >> 2 ; ls", "git branch 1 > /dev/null; ls",
+            "python3 -m pytest --basetemp=src && ls", "python3 -m pytest --junitxml=README.md; ls",
+            "git commit --no-verify -m x; ls", "git commit -nm x && ls", "git add -e; ls",
+            "cat certs/server.key && ls", "cat .pgpass; ls", "cat keystore.p12; ls",
+            "grep -rh = . | head", "grep -rn PRIVATE . ; ls",
+            "git branch \";\"; ls", "cat =python3; ls", "cat a\rb; ls",
+        ] + [f"cat > {t} <<'E'\nx\nE" for t in (".mcp.json", ".codex/config.toml", ".husky/pre-commit",
+                                                 ".github/workflows/a.yml", ".gitattributes", ".zshrc", "CLAUDE.md",
+                                                 "AGENTS.md", "server.key")]
         for command, kind in zip(cases, self.denial_kinds(cases)):
             self.assertNotIn(kind, ("heredoc", "multi"), command)
 
     def test_ap_tick_denial_kind_paths_inside_the_run_are_not_outside(self):
         """Paths inside the run directory and the temp dirs are inside; /dev/null is not a path."""
-        cases = ["cat /work/run/a.py; ls /tmp/x", "git -C /work/run status; ls $TMPDIR 2>/dev/null"]
+        cases = ["cat /work/run/a.py; ls /tmp/x", "git -C /work/run status; ls 2>/dev/null"]
         self.assertEqual(self.denial_kinds(cases), ["multi", "multi"])
         self.assertEqual(self.denial_kinds(["ls /work/run-other; ls"]), ["outside-path"])
 

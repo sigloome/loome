@@ -365,12 +365,12 @@ def _final(store: RunStore, run_id: str, nonce: str | None, status: str, **field
     return store.transition(run_id, ["running"], status, nonce=nonce, **fields)
 
 
-def _manual(store: RunStore, run_id: str, code: str, nonce: str | None = None) -> dict:
+def _manual(store: RunStore, run_id: str, code: str, nonce: str | None = None, **extra: Any) -> dict:
     """A person takes over (autopilot status `manual`); autopilot raises the HITL item (H6)."""
     row = store.get_run(run_id)
     fields = dict(wait_reason=None, resume_after=None, error_code=code, error_detail=code)
     if row is not None and row["status"] == "running":
-        _final(store, run_id, nonce, "manual", **fields)
+        _final(store, run_id, nonce, "manual", **fields, **extra)
     elif row is not None:  # a waiting or queued row (attempt cap, start errors): not an execution
         store.mark_manual(run_id, row["status"], **fields)
     return _summary(store.get_run(run_id))
@@ -403,9 +403,9 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
                 or now + datetime.timedelta(minutes=float(cfg.get("stale_after_min", 30))))
         after = iso(base + _jitter(cfg, rng))
         if not ac.get("enabled", True):
-            return _manual(store, run_id, "quota_auto_continue_off", nonce)
+            return _manual(store, run_id, "quota_auto_continue_off", nonce, **extra)
         if row["attempts"] >= int(ac.get("max_attempts", 3)):
-            return _manual(store, run_id, "quota_attempts", nonce)
+            return _manual(store, run_id, "quota_attempts", nonce, **extra)
         _final(store, run_id, nonce, "waiting", wait_reason="quota", resume_after=after,
                error_code="quota", error_detail=f"quota_{res.quota_window or 'unknown'}", **extra)
     elif res.status == "waiting":

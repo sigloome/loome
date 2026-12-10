@@ -355,12 +355,9 @@ def _summary_add(sr: Path, row: dict, ref: str, day: str, denials: list[dict]) -
     """Remember a run's unclassified denials once: a repeated call for the same run adds nothing."""
     have = _summary_entries(sr)
     keys = {e.get("key") for e in have}
-    seen: dict[str, int] = {}
     new = []
-    for d in denials:
-        base = "|".join([row["run_id"], *(str(d.get(k, "")) for k in SUMMARY_FIELDS)])
-        seen[base] = seen.get(base, 0) + 1
-        key = f"{base}|{seen[base]}"
+    for n, d in enumerate(denials):
+        key = f"{row['run_id']}|{d.get('_idx', n)}"
         if key not in keys:
             new.append({"key": key, "day": day, "run": ref, **{k: d[k] for k in SUMMARY_FIELDS if d.get(k)}})
     if not new:
@@ -1186,7 +1183,7 @@ def _raise_denials(row: dict, sa: dict, items: _Items, out: dict) -> list[str]:
     # A resumed run keeps its earlier denials on the record; only the ones not raised yet are processed.
     seen = min(int(ap.get("denials_seen") or 0), len(every))
     ap["denials_seen"] = len(every)
-    denials = [{**d, "_class": classify_denial(d)} for d in every[seen:]]
+    denials = [{**d, "_class": classify_denial(d), "_idx": seen + i} for i, d in enumerate(every[seen:])]
     out["denials"].extend({"run_id": row["run_id"], "tool": d.get("tool"), "class": d["_class"],
                            **({"kind": d["kind"]} if d.get("kind") else {})} for d in denials)
     unknown = [d for d in denials if d["_class"] == "UNKNOWN"]

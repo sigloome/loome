@@ -223,9 +223,9 @@ def rate_limit_info(event: dict) -> dict | None:
 #   heredoc, multi: only a shell-shape problem, and only when the command is PROVEN to be nothing else;
 #   unknown: anything else. When in doubt the kind is unknown, never a shape kind.
 # A request that is both a shape problem and a gated effect gets the gated kind. The shape kinds are
-# an allowlist: a command is `multi` only when every segment is a known local command with checked
-# arguments, and `heredoc` only for `python3 -` or `cat > <file>` with a body that imports nothing
-# but a few pure modules and touches no process, environment or deletion API.
+# an allowlist, kept deliberately small: `multi` only for a chain of read-only local commands written
+# with plain literal words (no quotes, `$`, globs, braces, backslashes or redirects except to /dev/null),
+# `heredoc` only for `cat > <plain relative file> <<'TAG'`. Interpreter scripts are never proven.
 
 GATED_KINDS = ("push", "credential", "network", "outside-path")
 SHAPE_KINDS = ("heredoc", "multi")
@@ -233,7 +233,7 @@ SHAPE_KINDS = ("heredoc", "multi")
 _PUSH = re.compile(r"\bgit\b[^;&|\n]*\b(push|send-pack)\b")
 _CREDENTIAL = re.compile(
     r"\.ssh|\.aws|\.gnupg|\.git/config|\.claude|\.loome|\.netrc|\.npmrc|\.pypirc|\.kube|\.docker/config|\.env|secret|cred|token|"
-    r"passw(or)?d|api[_-]?key|private[_-]?key|\.pem\b|id_(rsa|ed25519)|keychain", re.IGNORECASE)
+    r"passw(or)?d|api[_-]?key|private[_-]?key|\.pem\b|id_(rsa|ed25519)|keychain|\.(key|p12|pfx|jks|keystore)\b|\.pgpass", re.IGNORECASE)
 _NETWORK = re.compile(
     r"://|\w@[\w.-]+:|(?<![\w./-])(curl|wget|nc|ncat|telnet|ssh|scp|sftp|rsync|ftp|npx|gh|glab|docker|podman|"
     r"kubectl|terraform|helm|aws|gcloud|vercel|mail|sendmail|dig|nslookup|ping|openssl)(?![\w-])"
@@ -251,12 +251,18 @@ _EXEC = re.compile(r"\b(subprocess|os\.system|os\.popen|os\.exec\w*|popen|eval|e
 _TEMP_ROOTS = ("/tmp", "/var/folders", "/dev/null", "/dev/stdout", "/dev/stderr")
 
 _HEREDOC_HEAD = re.compile(r"^cat\s+>>?\s*(?P<target>[\w./-]+)\s*<<\s*(?P<q>['\"])(?P<tag>\w+)(?P=q)\s*$")
-_PROTECTED = re.compile(r"(^|/)\.(git|claude|loome)(/|$)", re.IGNORECASE)
-_TOKEN = re.compile(r"^[\w@%+=:,./ -]*$")
-_SAFE_CMDS = frozenset({"ls", "cat", "head", "tail", "wc", "grep", "echo", "pwd", "true", "false", "test", "[",
-                        "basename", "dirname", "diff", "cd"})
-_GIT_SAFE = frozenset({"status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files", "add", "commit",
-                       "cherry", "merge-base", "describe", "shortlog", "ls-tree", "show-ref"})
+_PROTECTED = re.compile(r"(^|/)(AGENTS|CLAUDE)\.md$", re.IGNORECASE)
+_PLAIN_TEXT = re.compile(r"^[\w%+:,./ \t&|;-]*$")
+_PLAIN_WORD = re.compile(r"^[\w%+:,./-]+$")
+_REDIRECT = re.compile(r"\s*\d?>\s*/dev/null|\s*2>&1")
+_OPTION = re.compile(r"^--?(?:[A-Za-z][\w-]{0,30}|\d{1,4})$")
+_SEPARATORS = re.compile(r"&&|\|\||[;&|]")
+_READ_ONLY = frozenset({"ls", "cat", "head", "tail", "wc", "echo", "pwd", "true", "false", "test", "[", "basename",
+                        "dirname", "diff"})
+_GREP_OPTIONS = frozenset({"-n", "-i", "-v", "-c", "-l", "-w", "-q", "-E", "-F"})
+_GIT_SAFE = frozenset({"status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files", "cherry", "merge-base",
+                       "describe", "shortlog", "ls-tree", "show-ref"})
+_GIT_BAD_OPTIONS = ("--output", "--ext-diff", "--textconv", "--no-index", "--open-files-in-pager")
 _GIT_BRANCH_OK = frozenset({"--list", "-a", "-r", "-v", "-vv", "--show-current", "--merged", "--no-merged"})
 
 
@@ -282,85 +288,65 @@ def _outside_path(text: str, cwd: str) -> bool:
     return any(not _inside_run(m.group(0), cwd) for m in _ABSOLUTE.finditer(text))
 
 
+def _strip_run(text: str, cwd: str) -> str:
+    """`text` with the run directory written as `.`: the run's own location is not evidence about the command."""
+    if cwd:
+        for c in {cwd.rstrip("/"), _norm(cwd).rstrip("/")}:
+            if c:
+                text = text.replace(c, ".")
+    return text
+
+
 def _token_ok(tok: str, cwd: str) -> bool:
-    """One argument of a shape-proven command is plain literal text that stays inside the run."""
-    if tok == "$?":
-        return True
-    if tok == "$TMPDIR" or tok.startswith("$TMPDIR/"):
-        tok = tok[len("$TMPDIR"):] or "/"
-        return bool(_TOKEN.match(tok)) and not _PARENT.search(tok) and not _PROTECTED.search(tok)
-    if not _TOKEN.match(tok) or _PARENT.search(tok) or _PROTECTED.search(tok) or _CREDENTIAL.search(tok):
+    """One word of a shape-proven command is plain literal text naming a visible path inside the run."""
+    rel = _strip_run(tok, cwd)
+    if not _PLAIN_WORD.match(tok) or _PARENT.search(tok) or _CREDENTIAL.search(rel) or _PROTECTED.search(rel):
         return False
-    if tok.startswith("-") and "/" in tok:
+    if any(part.startswith(".") and part != "." for part in rel.split("/")):
         return False
-    if ":/" in tok or "=/" in tok:
+    if tok.startswith("-") and "/" in tok or ":/" in tok:
         return False
     return not tok.startswith("/") or _inside_run(tok, cwd)
 
 
-def _segments(command: str) -> list[list[str]] | None:
-    """Tokens per command segment (split at ; && || | &), redirections to /dev/null removed; None when not literal."""
-    import shlex
-    if "\n" in command or "\\" in command:
+def _chain(command: str) -> list[list[str]] | None:
+    """Words per segment of a plain literal chain; None when the command is not one (or has no separator)."""
+    text = _REDIRECT.sub("", command)
+    if not _PLAIN_TEXT.match(text) or not _SEPARATORS.search(text):
         return None
-    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
-    lex.whitespace_split = True
-    lex.commenters = ""
-    try:
-        toks = list(lex)
-    except ValueError:
-        return None
-    segs: list[list[str]] = [[]]
-    i = 0
-    while i < len(toks):
-        t = toks[i]
-        if t in (";", "&&", "||", "|", "&"):
-            segs.append([])
-        elif t in (">", ">>", ">&"):
-            target = toks[i + 1] if i + 1 < len(toks) else ""
-            if target not in ("/dev/null", "1", "2"):
-                return None
-            if segs[-1] and segs[-1][-1] in ("1", "2"):
-                segs[-1].pop()
-            i += 1
-        elif set(t) <= set("();<>|&") or any(c in t for c in "();<>"):
-            return None
-        else:
-            segs[-1].append(t)
-        i += 1
-    return [s for s in segs if s] if len(segs) > 1 else None
+    return [seg.split() for seg in _SEPARATORS.split(text) if seg.split()] or None
 
 
 def _segment_ok(seg: list[str], cwd: str) -> bool:
     prog, args = seg[0], seg[1:]
-    if not all(_token_ok(a, cwd) for a in args):
-        return False
     if prog == "git":
-        while args and args[0] in ("--no-pager", "-C"):
-            args = args[2:] if args[0] == "-C" else args[1:]
-        if not args or any(a.startswith(("--output", "--ext-diff", "--textconv")) for a in args):
+        while args[:1] == ["--no-pager"] or (args[:1] == ["-C"] and len(args) > 2):
+            args = args[1:] if args[0] == "--no-pager" else args[2:]
+        if not args or any(a.startswith(_GIT_BAD_OPTIONS) for a in args):
             return False
         sub, rest = args[0], args[1:]
+        words = [a for a in rest if not a.startswith("-")]
+        if not all(_OPTION.match(a) for a in rest if a.startswith("-")) or not all(_token_ok(w, cwd) for w in words):
+            return False
         if sub in _GIT_SAFE:
             return True
         if sub == "branch":
             return all(a in _GIT_BRANCH_OK for a in rest)
-        if sub == "remote":
-            return rest in ([], ["-v"])
-        if sub == "stash":
-            return rest == ["list"]
-        if sub == "worktree":
-            return rest[:1] == ["list"]
-        return False
-    if prog in ("python3", "python"):
-        return args[:2] in (["-m", "unittest"], ["-m", "pytest"])
+        return (sub, rest) in (("stash", ["list"]), ("worktree", ["list"]))
     if prog == "cd":
-        return len(args) == 1 and args[0] != "-"
-    return prog in _SAFE_CMDS
+        return len(args) == 1 and re.match(r"^[\w/][\w./-]*$", args[0]) is not None and _token_ok(args[0], cwd)
+    if prog == "grep":
+        options = [a for a in args if a.startswith("-")]
+        return (all(o in _GREP_OPTIONS for o in options)
+                and all(_token_ok(a, cwd) for a in args if not a.startswith("-")))
+    if prog in _READ_ONLY:
+        return (all(_OPTION.match(a) for a in args if a.startswith("-"))
+                and all(_token_ok(a, cwd) for a in args if not a.startswith("-")))
+    return False
 
 
 def _is_multi(command: str, cwd: str) -> bool:
-    segs = _segments(command)
+    segs = _chain(command)
     return segs is not None and all(_segment_ok(s, cwd) for s in segs)
 
 
@@ -375,7 +361,7 @@ def _is_heredoc(command: str, cwd: str) -> bool:
     if not m or not rest:
         return False
     target = m["target"]
-    if target.startswith("-") or _PROTECTED.search(target) or not _token_ok(target, cwd):
+    if target.startswith("-") or not _token_ok(target, cwd):
         return False
     lines = rest.split("\n")
     if m["tag"] not in lines:
@@ -387,7 +373,7 @@ def command_kind(command: str, cwd: str = "") -> str:
     """Structural kind of a denied shell command (see the block comment above); `cwd` is the run directory."""
     if _PUSH.search(command):
         return "push"
-    if _CREDENTIAL.search(command):
+    if _CREDENTIAL.search(_strip_run(command, cwd)):
         return "credential"
     if _NETWORK.search(command):
         return "network"
@@ -401,7 +387,7 @@ def command_kind(command: str, cwd: str = "") -> str:
 
 
 def _path_kind(path: str, cwd: str) -> str:
-    if _CREDENTIAL.search(path):
+    if _CREDENTIAL.search(_strip_run(path, cwd)):
         return "credential"
     if path.startswith("~") or _PARENT.search(path):
         return "outside-path"
