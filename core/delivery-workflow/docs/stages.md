@@ -50,10 +50,10 @@ Bugs add `root_cause` and `fix_decision` (planned on), `regression_test` (verifi
 
 - Order: the iteration's own `review_gate` field, else the first rule with a glob in `when.iteration` that matches its number, alias or requirement ids, else `default`.
 - A large business iteration that no rule matches gets the field when it is created: `delivery.py data update <iteration> --set review_gate=required`. The same field set to `auto` exempts one requirement; only the user decides that.
-- An intake item linked to several iterations needs a person when any of them does.
+- An intake item linked to several iterations needs a person when any of them does, also for the iteration started from it. A `review_gate` field on that own iteration decides alone.
 - Without a policy, or when the requirement is not in the store, a person accepts. A malformed policy blocks. The older `human_acceptance_before_merge` is read only when `review_gate` is absent (`true`: `required`; `false`: `auto`).
 - **`agent_acceptance`** is the verdict of an agent that did not implement the work: it goes through every acceptance criterion on the matching test version (runs the app, browser or device, or compares screenshots, as the criterion needs) and keeps the evidence. A criterion it cannot verify, or a failed one, is not a pass: fix it, or ask the person for that criterion. `human_acceptance` is also enough under `auto`.
-- A ready autopilot branch under `auto` is accepted by an independent read-only review against the intake item (`acceptance.py`). It runs no tests, records the verdict on the run and merges nothing; a verdict that is not clean opens the branch-ready question (H4).
+- A ready autopilot branch under `auto` is accepted by an independent read-only review against the intake item (`acceptance.py`). This replaces only the branch-ready question (H4): it reads the code and runs nothing, so it is not `agent_acceptance` evidence for the `accepted` phase, which still needs the verification above on the test version. The verdict stays on the run, with what could not be judged listed in its record, and nothing is merged; a verdict that is not clean opens H4.
 
 ## Checking and advancing
 

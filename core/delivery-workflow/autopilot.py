@@ -2116,7 +2116,7 @@ def render_status(s: dict) -> str:
     for st, rs in s["runs"].items():
         lines.append(f"{st}: {len(rs)}")
         lines += [f"  {r['run_id']} {r['intake_ref'] or '-'} {r['branch'] or '-'} {r['wait_reason'] or ''}".rstrip()
-                  + (" accepted by loome, not merged" if r.get("accepted") else "")
+                  + (" accepted by loome on review, not run or merged" if r.get("accepted") else "")
                   + (f" [{r['save']}]" if r.get("save") else "") for r in rs]
     lines.append(f"HITL open: {s['hitl']['open']}")
     lines += [f"  {i['id']} {i['title']} [{' / '.join(i['choices'])}]" for i in s["hitl"]["first"]]

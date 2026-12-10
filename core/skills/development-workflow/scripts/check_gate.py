@@ -23,6 +23,8 @@ def main(argv=None):
         ok, message, _ = gates.check(args.evidence, args.phase, resolve=acceptance.resolver())
     except gates.GateError as exc:
         ok, message = False, f"BLOCK: {exc}"
+    except Exception as exc:  # noqa: BLE001 - the hook lets a crashed checker pass, so say BLOCK instead
+        ok, message = False, f"BLOCK: the gate could not be judged ({type(exc).__name__}: {exc})"
     print(message)
     return 0 if ok else 1
 

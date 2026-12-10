@@ -858,7 +858,7 @@ def advance(conf, db, a):
             raise intake.IntakeError(f"{a.evidence} is for requirement {rid!r}, not {data_mod.label(store)} "
                                      f"(legacy {d.get('legacy', [])})", "invalid")
         ok, message, _ = gates.check(a.evidence, a.phase, d.get("work_type"),
-                                     lambda _rid: gates.review_gate(conf.delivery.get("policies") or {}, [store]))
+                                     lambda _rid: acceptance.of_iteration(conf.delivery.get("policies") or {}, db, store))
         if not ok:
             raise gates.GateError("gate", message)
         if a.phase == "selected":  # the prototype handoff (docs/prototype-flow.md)

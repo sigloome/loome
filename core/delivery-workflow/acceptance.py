@@ -24,12 +24,27 @@ def resolver(explicit: str | None = None, db: str | None = None):
             policies = cfg.load(explicit).delivery.get("policies") or {}
         except cfg.ConfigError as exc:
             raise gates.GateError("invalid", str(exc)) from exc
+        store = data_mod.Data(db)
         try:
-            rec = data_mod.Data(db).get(requirement_id) if requirement_id else None
+            rec = store.get(requirement_id) if requirement_id else None
         except data_mod.DataError:
             rec = None  # unknown here: nothing says it is small, so a person accepts
-        return gates.review_gate(policies, [rec] if rec and rec.get("kind") == "iteration" else [])
+        return of_iteration(policies, store, rec) if rec and rec.get("kind") == "iteration" else "required"
     return resolve
+
+
+def of_iteration(policies: dict, db, rec: dict) -> str:
+    """The gate of an iteration record. The intake items it was started from count with every iteration
+    they are linked to: an item of a large iteration keeps the person although it has its own one."""
+    linked = {r["id"]: r for src in rec["data"].get("sources") or [] for r in db.q(kind="iteration", linked=src)}
+    return _judge(policies, [rec], [r for i, r in linked.items() if i != rec["id"]])
+
+
+def _judge(policies: dict, own: list[dict], others: list[dict]) -> str:
+    """A `review_gate` field on the item's own iteration was set for this requirement, so it decides alone."""
+    if any(r["data"].get("review_gate") for r in own):
+        others = []
+    return gates.review_gate(policies, [*own, *others])
 
 
 def for_tick(conf, db, item_id: str, repo: str, branch: str, base: str) -> dict | None:
@@ -38,13 +53,14 @@ def for_tick(conf, db, item_id: str, repo: str, branch: str, base: str) -> dict 
     Every iteration the intake item is linked to counts, not only the one autopilot started for it.
     """
     iterations = db.q(kind="iteration", linked=item_id)
-    if gates.review_gate(conf.delivery.get("policies") or {}, iterations) == "required":
+    own = [r for r in iterations if r["data"].get("sources") == [item_id]]
+    if _judge(conf.delivery.get("policies") or {}, own, [r for r in iterations if r not in own]) == "required":
         return None
     rec = db.get(item_id)
     item = rec["data"]
     lines = [f"Item: {data_mod.label(rec)}", f"Title: {item.get('title') or '-'}", "", item.get("summary") or ""]
     # Only from the iteration that is this item alone; a related or shared one lists other work too.
-    criteria = [c for r in iterations if r["data"].get("sources") == [rec["id"]] for c in r["data"].get("acceptance") or []]
+    criteria = [c for r in own for c in r["data"].get("acceptance") or []]
     if criteria:
         lines += ["", "Acceptance criteria:", *(f"- {c.get('text') or c if isinstance(c, dict) else c}" for c in criteria)]
     return review_branch(repo, branch, base, "\n".join(lines) + "\n")

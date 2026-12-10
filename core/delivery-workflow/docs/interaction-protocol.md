@@ -85,8 +85,8 @@ Data stays on the machine for private kinds (`note`, `intake`); export and merge
 - At real progress, spec/MR checks and wrap-up, update the evidenced status and notes, dedupe the planned write, then read back links, owner, fields and status. Updating only loome records is not enough.
 - Permission errors, critical business gaps or unknown results block the affected operation only. Do not impose extra design approval rounds.
 - Each task is done by its own acceptance. It waits for merge, deploy or human confirmation only when its acceptance says so. Task done is not requirement closed.
-- Engineering order stays: test deploy → human confirmation → main → production. Formal specs and requirement docs are checked after implementation and before the MR is ready, by each repo's rules; confirm versions and linked records before delivery.
-- After human acceptance, sync who accepted, the date, the version and the scope the user explicitly confirmed. Check task coverage, remaining merge/release items and timesheets.
+- Engineering order stays: test deploy → acceptance (a person or loome, per the review gate in [stages.md](stages.md#review-gate-who-accepts)) → authorized merge to main → production. Formal specs and requirement docs are checked after implementation and before the MR is ready, by each repo's rules; confirm versions and linked records before delivery.
+- After acceptance, sync who accepted (a person or the verifying agent), the date, the version and the scope the user explicitly confirmed. Check task coverage, remaining merge/release items and timesheets.
 - A bare "verified OK" does not let you fill in per-scenario results that weren't stated. Test or staging passing never implies production is done and never triggers a release.
 - Timesheet gaps are collected and filled later (below). Progress and acceptance write-back that is ready still goes ahead; report what was synced and what is pending separately.
 

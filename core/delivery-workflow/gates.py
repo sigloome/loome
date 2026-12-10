@@ -74,6 +74,7 @@ def review_gate(policies: dict, iterations) -> str:
     its number, alias or requirement ids, else `default`. One `required` is enough. No iteration, or no
     policy: `required`. `human_acceptance_before_merge` is the older key, read when `review_gate` is absent.
     """
+    require(isinstance(policies, dict), "delivery.policies must be an object", "invalid")
     policy = policies.get("review_gate")
     if policy is None:
         policy = {"default": "auto" if policies.get("human_acceptance_before_merge") is False else "required"}

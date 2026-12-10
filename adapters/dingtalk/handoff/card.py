@@ -115,6 +115,11 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
                     r"\((?P<code>.+)\)\.$", re.S),
          "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。分支上有提交，尚未推送、合并或部署；"
          "运行目录已保留（{code}，详见 autopilot status）。"),
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"loome did not accept it: (?P<code>\w+) \((?P<detail>.*)\); nothing was pushed, merged or deployed; "
+                    r"(?:the run directory was|its uncommitted work was) .+\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。loome 自动验收未通过（{code}）：{detail}。"
+         "尚未推送、合并或部署，请你决定。"),
     ),
     "triage_decision": (
         (re.compile(r"^(?P<reason>.+?) Run (?P<run>\S+); the autopilot does not try again\. Suggested decision: "

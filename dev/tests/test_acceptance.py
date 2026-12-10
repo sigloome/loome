@@ -132,6 +132,20 @@ class GateCliTests(DeliveryTestCase):
         f = self.evidence("1199999001000012345", agent_acceptance=self.AGENT)
         self.assertIn("human_acceptance", self.fails("gate", "check", "--evidence", f, error="gate")["message"])
 
+    def test_review_gate_ac3_the_stage_gate_also_looks_at_the_item_behind_the_iteration(self):
+        """[REVIEW-GATE.AC3] an item of 1.1.2 started as its own iteration needs a person at `accepted` too."""
+        item = self.add("m1", "shelf switch", "chat", "--kind", "feature", "--repo", "svc")
+        self.ok("intake", "decide", item["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("intake", "start", item["alias"], "--key", "IN-9", "--by", "alice")
+        self.data_cli("update", "IN-9", "--data", json.dumps({"phase": "test_deployed"}))
+        self.data_cli("link", item["alias"], "derived_from", "1.1.2")
+        f = self.evidence("IN-9", agent_acceptance=self.AGENT)
+        self.assertIn("human_acceptance", self.fails("gate", "check", "--evidence", f, error="gate")["message"])
+        self.fails("gate", "advance", "IN-9", "--phase", "accepted", "--evidence", f, "--by", "agent", error="gate")
+        self.data_cli("update", "IN-9", "--set", "review_gate=auto")  # this requirement alone is exempted
+        self.ok("gate", "check", "--evidence", f)
+        self.ok("gate", "advance", "IN-9", "--phase", "accepted", "--evidence", f, "--by", "agent")
+
     def test_review_gate_ac8_the_commit_gate_script_uses_the_same_rule(self):
         """[REVIEW-GATE.AC8] check_gate.py (the hook's entry) agrees with `gate check`; a bad config keeps the person."""
         def check(rid):
@@ -142,6 +156,12 @@ class GateCliTests(DeliveryTestCase):
         self.assertIn("human_acceptance", check("1.1.2").stdout)
         self.policies(review_gate={"default": "off"})
         self.assertEqual(check("IN-1").returncode, 1)
+        for broken in ("auto", ["auto"]):
+            cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+            cfg["delivery"]["policies"] = broken
+            write_json(self.cfg_path, cfg)
+            out = check("IN-1")
+            self.assertEqual((out.returncode, out.stdout[:5]), (1, "BLOCK"), out.stderr)
 
 
 class TickTests(TickBase):
@@ -164,7 +184,7 @@ class TickTests(TickBase):
         import autopilot
         status = autopilot.status(self.sr, reader=self.reader)
         self.assertEqual(status["runs"]["ready"][0]["accepted"], "agent")
-        self.assertIn("accepted by loome, not merged", status["text"])
+        self.assertIn("accepted by loome on review, not run or merged", status["text"])
 
     def test_review_gate_ac10_the_owner_is_asked_when_required_refused_or_broken(self):
         """[REVIEW-GATE.AC10] None (a person accepts), a failed verdict and a crash all open H4; the last two say why."""
@@ -220,6 +240,9 @@ class HookTests(DeliveryTestCase):
             self.assertIsNone(hook(mall["id"], "/r", "autopilot/b", "c0"))
             self.assertEqual(seen, [])
             self.assertEqual(hook(small["id"], "/r", "autopilot/a", "c0"), {"ok": True, "review": "v"})
+            self.data_cli("update", "IN-1", "--set", "review_gate=auto")
+            self.assertIsNotNone(hook(mall["id"], "/r", "autopilot/b", "c0"))
+            seen.pop()
         (repo, branch, base, task), = seen
         self.assertEqual((repo, branch, base), ("/r", "autopilot/a", "c0"))
         self.assertIn("small", task)
