@@ -910,19 +910,22 @@ def _snapshot(c: _Clone, write: bool) -> dict:
     return out
 
 
-def _secret_reason(c: _Clone, commit: str, excl: list[str], first: str | None) -> str | None:
+def _secret_reason(c: _Clone, commit: str, excl: list[str], first: str | None, new: list[str]) -> str | None:
     """A code when what the save copies into the repository looks like a secret: a path loome already
     treats as a credential (the `stops` command gates) or a private-key block (`signals`). Looks at
     every object the repository lacks (`commit` and what it reaches, minus `excl`: `rev-list --objects`),
     so a key committed and deleted again in between is found too, and content the repository already
-    has is not looked at. The uncommitted part is also checked by its paths against HEAD (`first`)."""
+    has is not looked at. Paths come from the diffs of the `new` commits (so a duplicate blob cannot
+    hide a name) and of the uncommitted part against HEAD (`first`); a merge commit is not diffed."""
     from core.workflow import stops
     import signals
     creds = dict(stops.COMMAND_GATES)["credentials"]
     objs = [line.split(" ", 1) for line in c.git("rev-list", "--objects", "--stdin",
                                                  input=_revs([commit], excl)).decode().splitlines()]
     diff = c.git("diff-tree", "-r", "-z", "--no-renames", "--name-only", "--diff-filter=ACMRT", first or EMPTY_TREE, commit)
-    names = [o[1] for o in objs if len(o) > 1] + _names(diff)
+    history = c.git("diff-tree", "--stdin", "--no-commit-id", "-r", "-z", "--root", "--no-renames", "--name-only",
+                    "--diff-filter=ACMRT", input="".join(f"{n}\n" for n in new).encode()) if new else b""
+    names = [o[1] for o in objs if len(o) > 1] + _names(diff) + _names(history)
     if any(creds.search(n) for n in names):
         return "secret_path"
     if objs:  # a blob above the scan size is skipped; the rest is read by one process
@@ -944,10 +947,10 @@ def _secret_reason(c: _Clone, commit: str, excl: list[str], first: str | None) -
     return None
 
 
-def _real_git(repo: str, *args: str, ok: tuple[int, ...] = (0,)) -> str:
+def _real_git(repo: str, *args: str, input: str | None = None, ok: tuple[int, ...] = (0,)) -> str:
     try:
-        p = subprocess.run(["git", "-C", repo, *_neutral(), *args], capture_output=True, text=True, timeout=900,
-                           env=_save_env())
+        p = subprocess.run(["git", "-C", repo, *_neutral(), *args], input=input, capture_output=True, text=True,
+                           timeout=900, env=_save_env())
     except (OSError, subprocess.SubprocessError) as exc:
         raise _SaveError("git_failed", f"{args[0]}: {type(exc).__name__}") from exc
     if p.returncode not in ok:
@@ -960,34 +963,50 @@ def _revs(include: list[str], exclude: list[str]) -> bytes:
 
 
 def _unsaved(c: _Clone, repo: str, handled_head: bool) -> dict:
-    """The commits the clone has and the repository lacks: {"tips", "excl", "count"}. `tips` are the
-    clone's HEAD, local branches, tags and stash whose commit is not reachable from any ref of the
-    repository (`excl`: the repository's ref tips that the clone also holds); `count` is the number of
-    such commits. With `handled_head` the branch was already brought back, so HEAD counts as present
-    (a rebased and deleted branch must not look unsaved) while the other refs still count."""
-    real = set(_real_git(repo, "for-each-ref", "--format=%(objectname)").split())
-    have = c.git("cat-file", "--batch-check", input="".join(f"{s}\n" for s in sorted(real)).encode())
-    excl = [f[0] for f in (line.split() for line in have.decode().splitlines()) if len(f) > 1 and f[1] in ("commit", "tag")]
+    """The commits the clone has and the repository lacks: {"tips", "new", "excl", "count"}. `new` are
+    those commits (reachable from the clone's HEAD, local branches, tags and stashes, but from no ref
+    of the repository), `tips` the clone refs among them, `excl` the commits the repository does hold
+    (for `rev-list --not`), `count` the number of new commits. A commit counts as held when the
+    repository has the object and reaches it from a ref, so a repository whose main moved on since the
+    clone was made does not make the clone's old history look unsaved. With `handled_head` the branch
+    was already brought back, so HEAD counts as held (a rebased and deleted branch must not look
+    unsaved) while the other refs still count."""
+    real = [f for f in (line.split() for line in _real_git(
+        repo, "for-each-ref", "--format=%(objectname) %(objecttype)").splitlines()) if len(f) == 2]
+    real_tips = [s for s, kind in real if kind in ("commit", "tag")]
+    known = c.git("cat-file", "--batch-check", input="".join(f"{s}\n" for s in real_tips).encode()).decode()
+    excl = [f[0] for f in (line.split() for line in known.splitlines()) if len(f) == 3]  # tips the clone holds
     head = c.head()
     if handled_head and head:
         excl.append(head)
     cands: dict[str, str] = {}
-    if head and not handled_head and head not in real:
+    if head and not handled_head:
         cands["HEAD"] = head
-    for line in c.git("for-each-ref", "--format=%(objectname) %(objecttype) %(refname)", "refs/heads", "refs/tags",
-                      "refs/stash").decode().splitlines():
+    refs = c.git("for-each-ref", "--format=%(objectname) %(objecttype) %(refname)", "refs/heads", "refs/tags",
+                 "refs/stash").decode().splitlines()
+    refs += [f"{s} commit refs/stash@{{{i}}}" for i, s in enumerate(  # older stashes are only in the stash's reflog
+        c.git("reflog", "show", "--format=%H", "refs/stash", ok=(0, 128)).decode().split())]
+    for line in refs:
         sha, kind, name = line.split(" ", 2)
-        if sha in real:
-            continue
         if kind not in ("commit", "tag"):
             raise _SaveError("unsupported_ref", f"{name} points at a {kind}")
         peeled = c.git("rev-parse", "--verify", "-q", f"{sha}^{{commit}}", ok=(0, 1)).decode().strip()
         if not peeled:
             raise _SaveError("unsupported_ref", f"{name} does not lead to a commit")
         cands[name] = peeled
-    tips = sorted({t for t in cands.values() if c.git("rev-list", "-1", "--stdin", input=_revs([t], excl)).strip()})
-    count = len(c.git("rev-list", "--stdin", input=_revs(tips, excl)).split()) if tips else 0
-    return {"tips": tips, "excl": excl, "count": count}
+    roots = sorted(set(cands.values()))
+    listed = c.git("rev-list", "--stdin", input=_revs(roots, excl)).decode().split() if roots else []
+    have = _real_git(repo, "cat-file", "--batch-check", input="".join(f"{s}\n" for s in listed)) if listed else ""
+    present = [f[0] for f in (line.split() for line in have.splitlines()) if len(f) == 3 and f[1] == "commit"]
+    unreachable = _real_git(repo, "rev-list", "--stdin", input="".join(
+        [f"{s}\n" for s in present] + [f"^{s}\n" for s in real_tips])).split() if present else []
+    new = sorted((set(listed) - set(present)) | set(unreachable))
+    held = set(listed) - set(new)
+    names: dict[str, list[str]] = {}
+    for name, sha in sorted(cands.items()):
+        names.setdefault(sha, []).append(name)
+    return {"tips": [t for t in roots if t in set(new)], "new": new, "excl": excl + sorted(held), "count": len(new),
+            "names": names}
 
 
 def _save_work(row: dict, ap: dict, brought_back: bool = False) -> dict:
@@ -1016,19 +1035,27 @@ def _save_work(row: dict, ap: dict, brought_back: bool = False) -> dict:
             raise _SaveError("too_large", f"{snap['bytes']} bytes of new or changed files")
         snap = _snapshot(c, write=True)
         parents = [p for p in ([head] if head else []) + [t for t in lost["tips"] if t != head]]
-        msg = f"loome autopilot: saved work of run {row['run_id']}"
+        msg = f"loome autopilot: saved work of run {row['run_id']}\n\nparents:\n" + "".join(
+            f"{p} {', '.join(lost['names'].get(p, ['HEAD'] if p == head else []))}\n" for p in parents)
         commit = c.git("commit-tree", snap["tree"], *[a for p in parents for a in ("-p", p)], "-m", msg).decode().strip()
-        why = _secret_reason(c, commit, lost["excl"], head)
+        why = _secret_reason(c, commit, lost["excl"], head, lost["new"])
         if why:
             raise _SaveError(why, "the saved copy would contain a credential-looking file")
-        ref = SAVED_PREFIX + _slug(str(row["run_id"]))
-        have = _real_git(repo, "rev-parse", "--verify", "-q", ref, ok=(0, 1))
-        if have and have != commit:
-            raise _SaveError("saved_ref_differs", f"{ref} already points elsewhere")
-        if not have:
-            c.git("update-ref", SNAPSHOT_REF, commit)
-            _real_git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                      str(c.gd), f"{SNAPSHOT_REF}:{ref}")
+        base_ref = SAVED_PREFIX + _slug(str(row["run_id"]))
+        for n in range(1, 10):  # an existing ref with other work is never overwritten: the next free name is used
+            ref = base_ref if n == 1 else f"{base_ref}-{n}"
+            have = _real_git(repo, "rev-parse", "--verify", "-q", ref, ok=(0, 1))
+            if not have:
+                c.git("update-ref", SNAPSHOT_REF, commit)
+                _real_git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                          str(c.gd), f"{SNAPSHOT_REF}:{ref}")
+                break
+            if have == commit or (not lost["tips"] and
+                                  _real_git(repo, "rev-parse", "--verify", f"{ref}^{{tree}}") == snap["tree"]):
+                commit = have  # this very state was saved before (a crash between saving and recording)
+                break
+        else:
+            raise _SaveError("saved_ref_differs", f"{base_ref} and its numbered names already hold other work")
         if _real_git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}") != commit or \
                 _real_git(repo, "rev-parse", "--verify", f"{ref}^{{tree}}") != snap["tree"]:
             raise _SaveError("verify_failed", "the saved ref does not point to the expected commit")
@@ -1058,21 +1085,25 @@ def _work_report(row: dict, ap: dict) -> dict | None:
 
 
 def _remove_clone(sr: Path, row: dict, ap: dict, out: dict, persist: Callable[[], None],
-                  brought_back: bool = False) -> bool:
+                  episode: str | None = None, brought_back: bool = False) -> bool:
     """Save the run folder's work, then delete the folder. True when it is gone. A failed save keeps
     the folder and records the reason on the run; the tick does not try it again. `persist` writes `ap`
     to the run row; it runs once the save is recorded and before anything is deleted, so a crash
-    in between never loses where the work went. A folder that is already gone has nothing to save."""
+    in between never loses where the work went. A folder that is already gone has nothing to save.
+    `episode` names the question this answers; a record made for another one is never trusted."""
     save = ap.get("save") or {}
-    if not Path(row["worktree"]).exists():
-        ap["save"] = save = {"state": "nothing", "at": _iso(_utcnow())}
+    if save.get("episode") != episode:
+        save = {}
+    if not Path(row["worktree"]).exists() and save.get("state") != "saved":
+        ap["save"] = save = {"state": "nothing", "episode": episode, "at": _iso(_utcnow())}
     if save.get("state") not in ("saved", "nothing"):
         try:
-            save = {**_save_work(row, ap, brought_back), "at": _iso(_utcnow())}
+            save = {**_save_work(row, ap, brought_back), "episode": episode, "at": _iso(_utcnow())}
         except Exception as exc:  # noqa: BLE001 - whatever went wrong, the folder stays
             code = exc.code if isinstance(exc, _SaveError) else "save_failed"
             detail = exc.detail if isinstance(exc, _SaveError) else type(exc).__name__
-            ap["save"] = {"state": "kept", "reason": code, "detail": detail[:200], "at": _iso(_utcnow())}
+            ap["save"] = {"state": "kept", "reason": code, "detail": detail[:200], "episode": episode,
+                          "at": _iso(_utcnow())}
             _log(sr, "save_failed", run_id=row["run_id"], code=code, detail=detail[:200])
             out["warnings"].append(f"{row['run_id']}: the run folder was kept, its work could not be saved ({code})")
             return False
@@ -1613,8 +1644,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                 folder = (f"its uncommitted work was saved as {ap['save']['ref']} "
                                           "and the run directory was removed.")
                         else:
-                            folder = ("the run directory was kept because its uncommitted work could not be saved "
-                                      f"({ap['save']['reason']}).")
+                            folder = f"the run directory was kept ({ap['save']['reason']})."
                     if applied is not None and applied.get("ok"):
                         ap["applied"] = applied["sha"]
                         out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"]})
@@ -1638,8 +1668,6 @@ def _cleanup(sr: Path, store: RunStore, out: dict) -> None:
         ids = ap.get("items") or []
         if ap.get("cleaned") or not ids or not _inside(sr, row.get("worktree")):
             continue
-        if (ap.get("save") or {}).get("state") == "kept":
-            continue
         try:
             items = [hitl.get(sr, i) for i in ids]
         except Exception:  # noqa: BLE001 - an unreadable item keeps the clone
@@ -1647,11 +1675,17 @@ def _cleanup(sr: Path, store: RunStore, out: dict) -> None:
         if any(i["status"] == "open" for i in items):
             continue
         asked = [i for i in items if i.get("gate") == "H6"]
+        episode = asked[-1]["id"] if asked else None  # a record of an earlier question says nothing about this one
+        record = ap.get("save") or {}
+        if record.get("episode") != episode:
+            ap.pop("save", None)
+        elif record.get("state") == "kept":
+            continue
         if not asked or asked[-1].get("answer") != SAVE_AND_REMOVE:
-            ap["save"] = {"state": "kept", "reason": "keep_chosen", "at": _iso(_utcnow())}
+            ap["save"] = {"state": "kept", "reason": "keep_chosen", "episode": episode, "at": _iso(_utcnow())}
             store.set_fields(row["run_id"], start_args=sa)
             continue
-        gone = _remove_clone(sr, row, ap, out, lambda: store.set_fields(row["run_id"], start_args=sa))
+        gone = _remove_clone(sr, row, ap, out, lambda: store.set_fields(row["run_id"], start_args=sa), episode)
         if gone:
             ap["cleaned"] = True
             out["cleaned"].append(row["run_id"])

@@ -261,22 +261,50 @@ class SaveContentTests(SaveBase):
         second = autopilot._save_work(row, ap)
         self.assertEqual(first["commit"], second["commit"])
         (path / "u.txt").write_text("changed again")
-        with self.assertRaises(autopilot._SaveError) as caught:
-            autopilot._save_work(row, ap)
-        self.assertEqual(caught.exception.code, "saved_ref_differs")
+        third = autopilot._save_work(row, ap)  # other work: the next free name, the first ref untouched
+        self.assertEqual(third["ref"], first["ref"] + "-2")
         self.assertEqual(out("rev-parse", first["ref"], cwd=self.real()).strip(), first["commit"])
+        self.assertEqual(show_bytes(self.real(), third["ref"], "u.txt"), b"changed again")
 
-    def test_ap_save_ac3_an_existing_differing_ref_keeps_the_folder(self):
-        """[AP-SAVE.AC3] a ref of that name pointing elsewhere is left alone; the folder stays."""
+    def test_ap_save_ac3_saving_twice_with_other_branches_reuses_the_ref(self):
+        """[AP-SAVE.AC3] a crash between saving and recording: the same state is found, not saved again."""
+        path = self.manual(commits=1)
+        git("branch", "side", cwd=path)
+        git("checkout", "-q", "side", cwd=path)
+        (path / "s.txt").write_text("s")
+        git("add", ".", cwd=path)
+        git("commit", "-q", "-m", "s", cwd=path)
+        git("checkout", "-q", "autopilot/x", cwd=path)
+        (path / "u.txt").write_text("u")
+        row = self.row("r1")
+        ap = row["start_args"]["autopilot"]
+        first = autopilot._save_work(row, ap)
+        second = autopilot._save_work(row, ap)
+        self.assertEqual(second["ref"], first["ref"])
+        self.assertEqual(out("for-each-ref", "refs/loome", cwd=self.real()).count("\n"), 1)
+
+    def test_ap_save_ac3_an_existing_differing_ref_is_not_overwritten(self):
+        """[AP-SAVE.AC3] a ref of that name pointing elsewhere is left alone; the work goes to the next free name."""
         path = self.manual(commits=1)
         repo = self.real()
         other = out("rev-parse", "HEAD", cwd=repo).strip()
         out("update-ref", self.ref(), other, cwd=repo)
         self.answer(SAVE)
         self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(out("rev-parse", self.ref(), cwd=repo).strip(), other)
+        self.assertEqual(self.save_of()["ref"], self.ref() + "-2")
+
+    def test_ap_save_ac3_every_name_taken_keeps_the_folder(self):
+        """[AP-SAVE.AC3] with no free name the folder stays and the reason says so."""
+        path = self.manual(commits=1)
+        repo = self.real()
+        other = out("rev-parse", "HEAD", cwd=repo).strip()
+        for n in range(1, 10):
+            out("update-ref", self.ref() + ("" if n == 1 else f"-{n}"), other, cwd=repo)
+        self.answer(SAVE)
         self.tick()
         self.assertTrue(path.exists())
-        self.assertEqual(out("rev-parse", self.ref(), cwd=repo).strip(), other)
         self.assertEqual(self.save_of()["reason"], "saved_ref_differs")
 
 
@@ -439,6 +467,95 @@ class OtherRefsTests(SaveBase):
         self.assertEqual(os.listdir(elsewhere), ["heads"])
 
 
+class MovedOnTests(SaveBase):
+    def advance_real(self):
+        """The repository's main moves on after the clone was made, and the remote ref that named the base goes."""
+        repo = self.real()
+        (repo / "later.txt").write_text("later")
+        git("add", ".", cwd=repo)
+        git("commit", "-q", "-m", "later", cwd=repo)
+        out("update-ref", "-d", "refs/remotes/origin/main", cwd=repo)
+
+    def test_ap_save_ac3_a_repository_that_moved_on_does_not_make_the_clone_look_unsaved(self):
+        """[AP-SAVE.AC3] the clone's old history is still held by the repository: nothing to save, nothing scanned."""
+        path = self.manual()
+        self.advance_real()
+        row = self.row("r1")
+        item = autopilot._Items(self.sr, {}, autopilot._utcnow()).h6(row, "manual")
+        self.assertIn("0 commit(s) not in the repository", item["body"])
+        self.answer(SAVE)
+        self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(self.save_of()["state"], "nothing")
+
+    def test_ap_save_ac3_content_the_repository_holds_does_not_trip_the_secret_check(self):
+        """[AP-SAVE.AC3] a credential-looking file that is already in the repository's history is not copied again."""
+        path = self.manual()
+        repo = self.real()
+        (repo / "certs").mkdir()
+        (repo / "certs" / "id_rsa").write_text("x")
+        git("add", ".", cwd=repo)
+        git("commit", "-q", "-m", "keys", cwd=repo)
+        git("pull", "-q", "--no-rebase", str(repo), "main", cwd=path)
+        self.advance_real()
+        (path / "left.txt").write_text("left")
+        self.answer(SAVE)
+        self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(show_bytes(repo, self.save_of()["ref"], "left.txt"), b"left")
+
+
+class SecretNameTests(SaveBase):
+    def test_ap_save_ac3_a_secret_name_cannot_hide_behind_identical_content(self):
+        """[AP-SAVE.AC3] `.env` with the same bytes as an earlier file is still caught by its path."""
+        path = self.manual()
+        (path / "b.cfg").write_text("TOKEN=1")
+        (path / "zz").mkdir()
+        (path / "zz" / ".env").write_text("TOKEN=1")
+        git("add", ".", cwd=path)
+        git("commit", "-q", "-m", "c", cwd=path)
+        self.answer(SAVE)
+        self.tick()
+        self.assertTrue(path.exists())
+        self.assertEqual(self.save_of()["reason"], "secret_path")
+
+
+class StashAndEpisodeTests(SaveBase):
+    def test_ap_save_ac3_older_stashes_are_saved_too(self):
+        """[AP-SAVE.AC3] the stash reflog, not only the newest stash."""
+        path = self.manual()
+        tips = []
+        for text in ("one", "two"):
+            (path / "a.txt").write_text(text)
+            git("stash", cwd=path)
+            tips.append(out("rev-parse", "refs/stash", cwd=path).strip())
+        self.answer(SAVE)
+        self.tick()
+        for tip in tips:
+            self.assertEqual(subprocess.run(["git", "-C", str(self.real()), "merge-base", "--is-ancestor", tip,
+                                             self.ref()]).returncode, 0)
+
+    def test_ap_save_ac2_a_record_of_an_earlier_question_is_not_trusted(self):
+        """[AP-SAVE.AC2] keep, then run again and end manual: the new `save and remove` is honoured."""
+        path = self.manual(commits=1)
+        self.answer(KEEP)
+        self.tick()
+        self.assertEqual(self.save_of()["reason"], "keep_chosen")
+        store = self.store()
+        store.transition("r1", ["manual"], "queued")  # as `run send` or an answered question would
+        store.transition("r1", ["queued"], "running")
+        sa = store.get_run("r1")["start_args"]
+        sa["autopilot"].pop("processed", None)
+        store.set_fields("r1", start_args=sa)
+        store.transition("r1", ["running"], "manual", error_code="stopped")
+        self.tick()  # a new question for the new episode
+        newest = [i for i in self.open_items("H6")][-1]
+        hitl.answer(self.sr, newest["id"], SAVE, by="owner")
+        self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(self.save_of()["state"], "saved")
+
+
 class FailureTests(SaveBase):
     def test_ap_save_ac4_a_folder_that_will_not_go_is_not_reported_removed(self):
         """[AP-SAVE.AC4] the work is saved, the folder stays: not marked cleaned, tried again, no new question."""
@@ -561,8 +678,7 @@ class ReadyPathTests(SaveBase):
         (path / ".env").write_text("TOKEN=x")
         self.tick()
         self.assertTrue(path.exists())
-        self.assertIn("kept because its uncommitted work could not be saved (secret_path)",
-                      self.open_items("H4")[0]["body"])
+        self.assertIn("the run directory was kept (secret_path).", self.open_items("H4")[0]["body"])
         self.assertEqual(self.save_of()["state"], "kept")
 
 

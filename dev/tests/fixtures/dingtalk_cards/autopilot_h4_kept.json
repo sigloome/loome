@@ -3,7 +3,7 @@
     "id": "H-0a1b2c3d",
     "hitl_type": "acceptance_release",
     "title": "Branch ready for IN-7",
-    "body": "Run r-1 finished: branch feat/x in loome, base main. It has commits and nothing was pushed, merged or deployed; the run directory was kept because its uncommitted work could not be saved (secret_path).",
+    "body": "Run r-1 finished: branch feat/x in loome, base main. It has commits and nothing was pushed, merged or deployed; the run directory was kept (secret_path).",
     "choices": [
       "accept",
       "rework"
@@ -17,7 +17,7 @@
     "v": 1,
     "category": "待你验收",
     "summary": "IN-7 的分支已就绪，待验收",
-    "body": "任务 r-1 已完成：仓库 loome 的分支 feat/x，基线 main。分支上有提交，尚未推送、合并或部署；未提交的改动没能保存（secret_path），所以运行目录已保留。",
+    "body": "任务 r-1 已完成：仓库 loome 的分支 feat/x，基线 main。分支上有提交，尚未推送、合并或部署；运行目录已保留（secret_path，详见 autopilot status）。",
     "actions": [
       {
         "label": "接受",

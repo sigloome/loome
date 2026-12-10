@@ -110,10 +110,10 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
          "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。分支上有提交，尚未推送、合并或部署；"
          "未提交的改动已先保存为 {ref}，运行目录已清理。"),
         (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
-                    r"It has commits and nothing was pushed, merged or deployed; the run directory was kept because "
-                    r"its uncommitted work could not be saved \((?P<code>.+)\)\.$", re.S),
+                    r"It has commits and nothing was pushed, merged or deployed; the run directory was kept "
+                    r"\((?P<code>.+)\)\.$", re.S),
          "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。分支上有提交，尚未推送、合并或部署；"
-         "未提交的改动没能保存（{code}），所以运行目录已保留。"),
+         "运行目录已保留（{code}，详见 autopilot status）。"),
     ),
     "triage_decision": (
         (re.compile(r"^(?P<reason>.+?) Run (?P<run>\S+); the autopilot does not try again\. Suggested decision: "
