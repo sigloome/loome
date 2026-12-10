@@ -151,19 +151,21 @@ def _read_tail_records(transcript_path: str) -> list[dict]:
 
 def _stopped_without_structured_question(transcript_path: str, prompt: str) -> bool:
     """True when the agent acted since the previous human turn and its last step was not a
-    structured question; a later tool call or text-only stop clears an earlier question."""
+    structured question. A wrap_up ask stays pending through closing text and is cleared only by a
+    later tool call; a question tool answered in-turn is cleared by later text or any later tool."""
     steps = [st for rec in _read_tail_records(transcript_path) for st in _transcript_steps(rec)]
     if steps and steps[-1][0] == "human" and steps[-1][1] == prompt:
         steps.pop()  # the host may already have written the prompt being submitted
-    acted = asked = False
+    acted = asked = wrap_pending = False
     for st in steps:
         if st[0] == "human":
-            acted = asked = False
+            acted = asked = wrap_pending = False
         elif st[0] == "agent_text":
             acted, asked = True, False
         else:
-            acted, asked = True, _is_structured_question_tool(st[1], st[2])
-    return acted and not asked
+            wrap_pending = st[1].endswith("wrap_up") and bool(st[2].get("ask"))
+            acted, asked = True, _is_structured_question_tool(st[1], st[2]) and not wrap_pending
+    return acted and not asked and not wrap_pending
 
 
 def _load_json(path: Path) -> dict:

@@ -401,7 +401,6 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
             if isinstance(content, str) and content.strip():
                 after_agent_turn = True
                 last_tool_kind = None
-                has_wrap_ask = False
             for tc in step.get("tool_calls") or []:
                 if not isinstance(tc, dict):
                     continue

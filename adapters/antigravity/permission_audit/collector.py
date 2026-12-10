@@ -173,7 +173,6 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                         last_asst = content
                         after_agent_turn = True
                         last_tool_kind = None
-                        last_wrap = None
                     for ci, tc in enumerate(tcs):
                         if not isinstance(tc, dict):
                             continue

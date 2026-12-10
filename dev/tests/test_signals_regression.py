@@ -333,9 +333,10 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
         for secret in ("ghp_abcdefghijklmnopqrstuvwxyz", "leakenv1", "hide1", "topsecret", "secret_file"):
             self.assertNotIn(secret, dumped)
 
-    def test_emitters_clear_wrap_ask_on_later_activity_or_text_stop(self):
-        """A wrap_up ask suppresses the nudge only while it is the agent's last step: a later tool
-        call or a later text-only stop clears it, on every host."""
+    def test_emitters_wrap_ask_survives_closing_text_but_not_later_tools(self):
+        """A wrap_up ask stays pending through the agent's closing text; only a later non-question
+        tool call or a new human turn clears it. Question tools answered inside the turn are
+        cleared by later text or tools."""
         def jl(path, rows):
             path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
@@ -343,42 +344,61 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
             return [e for e in evs if e["kind"] == "nudge"]
 
         ask = {"ask": "Proceed?"}
-        human = {"origin": {"kind": "human"}, "message": {"content": "ok"}}
-        cc = lambda blocks, t: {"type": "assistant", "timestamp": t, "message": {"content": blocks}}  # noqa: E731
+        t = lambda n: f"2026-11-30T10:00:0{n}Z"  # noqa: E731
+        cc = lambda blocks, n: {"type": "assistant", "timestamp": t(n), "message": {"content": blocks}}  # noqa: E731
         wrap = {"type": "tool_use", "id": "w", "name": "mcp__loome__wrap_up", "input": ask}
+        quest = {"type": "tool_use", "id": "q", "name": "AskUserQuestion", "input": {}}
         read = {"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "a"}}
         text = {"type": "text", "text": "Done."}
-        for label, middle, expect in (("kept", [], 0), ("tool", [cc([read], "2026-11-30T10:00:02Z")], 1),
-                                      ("text", [cc([text], "2026-11-30T10:00:02Z")], 1)):
+        cc_user = {"type": "user", "timestamp": t(8), "origin": {"kind": "human"}, "message": {"content": "ok"}}
+        cc_cases = (
+            ("wrap-text", [cc([wrap], 1), cc([text], 2)], 0),
+            ("wrap-tool-text", [cc([wrap], 1), cc([read], 2), cc([text], 3)], 1),
+            ("question-text", [cc([quest], 1), cc([text], 2)], 1),
+            ("wrap-only", [cc([wrap], 1)], 0),
+        )
+        for label, rows, expect in cc_cases:
             p = self.tmp / f"cc-{label}.jsonl"
-            jl(p, [cc([wrap], "2026-11-30T10:00:01Z"), *middle,
-                   {"type": "user", "timestamp": "2026-11-30T10:00:03Z", **human}])
+            jl(p, [*rows, cc_user])
             self.assertEqual(len(nudges(claude_transcripts.emit_events(p, repo="r"))), expect, label)
 
-        def cx(payload, t):
-            return {"type": "response_item", "timestamp": t, "payload": payload}
+        def cx(payload, n):
+            return {"type": "response_item", "timestamp": t(n), "payload": payload}
         cx_wrap = {"type": "function_call", "call_id": "w", "name": "mcp__loome__wrap_up",
                    "arguments": json.dumps(ask)}
+        cx_quest = {"type": "function_call", "call_id": "q", "name": "request_user_input", "arguments": "{}"}
         cx_read = {"type": "function_call", "call_id": "r", "name": "read_file", "arguments": "{}"}
         cx_text = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]}
-        cx_user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "ok"}]}
-        meta = {"type": "session_meta", "timestamp": "2026-11-30T10:00:00Z", "payload": {"id": "s"}}
-        for label, middle, expect in (("kept", [], 0), ("tool", [cx(cx_read, "2026-11-30T10:00:02Z")], 1),
-                                      ("text", [cx(cx_text, "2026-11-30T10:00:02Z")], 1)):
+        cx_user = cx({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "ok"}]}, 8)
+        meta = {"type": "session_meta", "timestamp": t(0), "payload": {"id": "s"}}
+        cx_cases = (
+            ("wrap-text", [cx(cx_wrap, 1), cx(cx_text, 2)], 0),
+            ("wrap-tool-text", [cx(cx_wrap, 1), cx(cx_read, 2), cx(cx_text, 3)], 1),
+            ("question-text", [cx(cx_quest, 1), cx(cx_text, 2)], 1),
+            ("wrap-only", [cx(cx_wrap, 1)], 0),
+        )
+        for label, rows, expect in cx_cases:
             p = self.tmp / f"cx-{label}.jsonl"
-            jl(p, [meta, cx(cx_wrap, "2026-11-30T10:00:01Z"), *middle, cx(cx_user, "2026-11-30T10:00:03Z")])
+            jl(p, [meta, *rows, cx_user])
             self.assertEqual(len(nudges(codex_transcripts.emit_events(p, repo="r"))), expect, label)
 
         def ag(step, content="", calls=()):
             return {"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE",
-                    "created_at": f"2026-11-30T10:00:0{step}Z", "content": content, "tool_calls": list(calls)}
+                    "created_at": t(step), "content": content, "tool_calls": list(calls)}
         ag_wrap = {"name": "mcp__loome__wrap_up", "args": ask}
+        ag_quest = {"name": "ask_question", "args": {}}
+        ag_read = {"name": "view_file", "args": {}}
         ag_user = {"step_index": 9, "source": "USER_EXPLICIT", "type": "USER_INPUT",
-                   "created_at": "2026-11-30T10:00:09Z", "content": "<USER_REQUEST>ok</USER_REQUEST>"}
-        for label, middle, expect in (("kept", [], 0), ("tool", [ag(2, calls=[{"name": "view_file", "args": {}}])], 1),
-                                      ("text", [ag(2, content="Done.")], 1)):
+                   "created_at": t(9), "content": "<USER_REQUEST>ok</USER_REQUEST>"}
+        ag_cases = (
+            ("wrap-text", [ag(1, calls=[ag_wrap]), ag(2, content="Done.")], 0),
+            ("wrap-tool-text", [ag(1, calls=[ag_wrap]), ag(2, calls=[ag_read]), ag(3, content="Done.")], 1),
+            ("question-text", [ag(1, calls=[ag_quest]), ag(2, content="Done.")], 1),
+            ("wrap-only", [ag(1, calls=[ag_wrap])], 0),
+        )
+        for label, rows, expect in ag_cases:
             p = self.tmp / f"ag-{label}.jsonl"
-            jl(p, [ag(1, calls=[ag_wrap]), *middle, ag_user])
+            jl(p, [*rows, ag_user])
             self.assertEqual(len(nudges(agy_transcripts.emit_events(p, repo="r"))), expect, label)
 
     def test_claude_forked_sessions_and_subagent_copies_count_once(self):
@@ -663,27 +683,31 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
         self.assertEqual(_prompt("yes", [_asst(_tool("mcp__loome__wrap_up", ask="Deploy?"))]), before + 2)
         self.assertEqual(_prompt("yes", [{"type": "response_item", "payload": {
             "type": "function_call", "name": "request_user_input", "arguments": "{}"}}]), before + 2)
-        # Later non-question activity or a later text-only stop clears the earlier question.
+        # Later non-question activity clears an earlier question; so does later text for a question tool.
         self.assertEqual(_prompt("go", [_asst(_tool("AskUserQuestion")), _asst(_tool("Read", file_path="a"))]),
                          before + 3)
+        self.assertEqual(_prompt("go", [_asst(_tool("AskUserQuestion")), _asst(text)]), before + 4)
+        # wrap_up ask stays pending through closing text; a later non-question tool clears it.
         self.assertEqual(_prompt("go", [_asst(_tool("mcp__loome__wrap_up", ask="Deploy?")), _asst(text)]),
                          before + 4)
+        self.assertEqual(_prompt("go", [_asst(_tool("mcp__loome__wrap_up", ask="Deploy?")),
+                                        _asst(_tool("Read", file_path="a")), _asst(text)]), before + 5)
         # Slash commands, long replies, and a reply with no agent turn since the last human turn -> none.
-        self.assertEqual(_prompt("/help", [_asst(text)]), before + 4)
-        self.assertEqual(_prompt("不对，不要碰secret_pw，请重新检查这个文件", [_asst(text)]), before + 4)
+        self.assertEqual(_prompt("/help", [_asst(text)]), before + 5)
+        self.assertEqual(_prompt("不对，不要碰secret_pw，请重新检查这个文件", [_asst(text)]), before + 5)
         self.assertEqual(_prompt("ok", [_asst(text), human, {"type": "user", "origin": {"kind": "human"},
-                                                             "message": {"content": "wait"}}]), before + 4)
+                                                             "message": {"content": "wait"}}]), before + 5)
         # A symlinked transcript is refused.
         link = self.tmp / "link.jsonl"
         link.symlink_to(self.tmp / "hook-transcript.jsonl")
-        self.assertEqual(_prompt("ok", raw=str(link)), before + 4)
-        self.assertEqual(_prompt("please explain this function"), before + 4)
+        self.assertEqual(_prompt("ok", raw=str(link)), before + 5)
+        self.assertEqual(_prompt("please explain this function"), before + 5)
 
         evs = signals.load_events(self.state)
-        self.assertEqual(len(evs), 7)
+        self.assertEqual(len(evs), 8)
         self.assertEqual({e["kind"] for e in evs}, {"tool_error", "permission", "nudge"})
         nudges = [e for e in evs if e["kind"] == "nudge"]
-        self.assertEqual(len(nudges), 4)
+        self.assertEqual(len(nudges), 5)
         self.assertTrue(all(n["features"]["mech"] == "short_reply_after_stop" for n in nudges))
         dumped = json.dumps(evs)
         for leak in ("abc123secret", "sec1", "secret_pw"):

@@ -356,7 +356,6 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                     last_asst = str(b)
                     after_agent_turn = True
                     last_tool_kind = None
-                    last_wrap = None
             elif kind == "tool_use":
                 after_agent_turn = True
                 last_tool_error = False

@@ -375,7 +375,6 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                         if include_prompts and not rec.get("isSidechain"):
                             after_agent_turn = True
                             last_tool_kind = None
-                            has_wrap_ask = False
                 continue
             if t != "user":
                 continue

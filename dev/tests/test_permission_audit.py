@@ -850,6 +850,9 @@ class PermissionAuditTests(unittest.TestCase):
             "c5": [call(1, "mcp__loome__wrap_up", {"ask": "Proceed?"}, "k"),
                    call(2, "read_file", {"path": "a"}, "k2")],
             "c6": [call(1, "mcp__loome__wrap_up", {"ask": "Proceed?"}, "k"), asst(2, "Finished.")],
+            "c7": [call(1, "mcp__loome__wrap_up", {"ask": "Proceed?"}, "k"),
+                   call(2, "read_file", {"path": "a"}, "k2"), asst(3, "Finished.")],
+            "c8": [call(1, "request_user_input", {}, "k"), asst(2, "Finished.")],
         }
         for name, rows in cases.items():
             write_jsonl(codex_home / f"sessions/2026/11/30/rollout-{name}.jsonl",
@@ -882,6 +885,11 @@ class PermissionAuditTests(unittest.TestCase):
             "a4": [planner(0, 1, [{"name": "mcp__loome__wrap_up", "args": {"ask": "Go?"}}])],
             "a5": [planner(0, 1, [{"name": "mcp__loome__wrap_up", "args": {"ask": "Go?"}}]),
                    planner(1, 2, [run])],
+            "a6": [planner(0, 1, [{"name": "mcp__loome__wrap_up", "args": {"ask": "Go?"}}]),
+                   planner(1, 2, [], content="Closing.")],
+            "a7": [planner(0, 1, [{"name": "mcp__loome__wrap_up", "args": {"ask": "Go?"}}]),
+                   planner(1, 2, [run]), planner(2, 3, [], content="Closing.")],
+            "a8": [planner(0, 1, [{"name": "ask_question", "args": {}}]), planner(1, 2, [], content="Closing.")],
         }
         for name, rows in agy.items():
             write_jsonl(
@@ -904,6 +912,13 @@ class PermissionAuditTests(unittest.TestCase):
             cc_tool(9, "mcp__loome__wrap_up", {"ask": "Proceed?"}, "w3"),
             {"type": "assistant", "timestamp": at(10), "message": {"content": [{"type": "text", "text": "Done."}]}},
             cc_user(11, "k3", "u3"),
+            cc_tool(12, "mcp__loome__wrap_up", {"ask": "Proceed?"}, "w4"),
+            cc_tool(13, "Read", {"file_path": "a"}, "r2"),
+            {"type": "assistant", "timestamp": at(14), "message": {"content": [{"type": "text", "text": "Done."}]}},
+            cc_user(15, "k4", "u4"),
+            cc_tool(16, "AskUserQuestion", {}, "q1"),
+            {"type": "assistant", "timestamp": at(17), "message": {"content": [{"type": "text", "text": "Done."}]}},
+            cc_user(18, "k5", "u5"),
         ])
 
         env = dict(self.env, CODEX_HOME=str(codex_home))
@@ -911,15 +926,18 @@ class PermissionAuditTests(unittest.TestCase):
         nudges = json.loads((self.out / "nudges.json").read_text(encoding="utf-8"))
         why = {n["text"]: n["why"] for n in nudges}
         self.assertEqual(
-            {k: why.get(k) for k in ("c1", "c2", "c3", "c4", "c5", "c6")},
+            {k: why.get(k) for k in ("c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8")},
             {"c1": "tool error", "c2": "tool error", "c3": "unclassified",
-             "c4": "wrap_up ask (go-ahead)", "c5": "unclassified", "c6": "unclassified"},
+             "c4": "wrap_up ask (go-ahead)", "c5": "unclassified", "c6": "wrap_up ask (go-ahead)",
+             "c7": "unclassified", "c8": "unclassified"},
         )
-        self.assertEqual({k: why.get(k) for k in ("a1", "a2", "a3", "a4", "a5")},
+        self.assertEqual({k: why.get(k) for k in ("a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8")},
                          {"a1": "tool error", "a2": "tool error", "a3": "unclassified",
-                          "a4": "wrap_up ask (go-ahead)", "a5": "unclassified"})
-        self.assertEqual({k: why.get(k) for k in ("k1", "k2", "k3")},
-                         {"k1": "wrap_up ask (go-ahead)", "k2": "unclassified", "k3": "unclassified"})
+                          "a4": "wrap_up ask (go-ahead)", "a5": "unclassified",
+                          "a6": "wrap_up ask (go-ahead)", "a7": "unclassified", "a8": "unclassified"})
+        self.assertEqual({k: why.get(k) for k in ("k1", "k2", "k3", "k4", "k5")},
+                         {"k1": "wrap_up ask (go-ahead)", "k2": "unclassified", "k3": "wrap_up ask (go-ahead)",
+                          "k4": "unclassified", "k5": "unclassified"})
         asks = {n["text"]: n["ask"] for n in nudges}
         self.assertEqual((asks["c4"], asks["a4"], asks["k1"]), ("Proceed?", "Go?", "Proceed?"))
 

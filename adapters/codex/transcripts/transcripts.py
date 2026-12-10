@@ -370,7 +370,6 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                 if _text(p.get("content")).strip():
                     after_agent_turn = True
                     last_tool_kind = None
-                    has_wrap_ask = False
             elif pt == "message" and p.get("role") == "user":
                 text = _text(p.get("content")).lstrip()
                 if not text or text.startswith(INJECTED_PREFIXES) \
