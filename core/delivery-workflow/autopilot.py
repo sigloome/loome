@@ -997,8 +997,8 @@ def _unsaved(c: _Clone, repo: str, handled_head: bool) -> dict:
     held_tips = set(real_tips)
     for line in refs:
         sha, kind, name = line.split(" ", 2)
-        if sha in held_tips or name.startswith(("refs/remotes/", "refs/replace/", "refs/loome-save/")):
-            continue  # the repository has this very tip (the clone copied it), or it is not work
+        if sha in held_tips:
+            continue  # the repository has this very tip as a ref of its own (the clone copied it); no namespace is exempt
         if kind not in ("commit", "tag"):
             raise _SaveError("unsupported_ref", f"{name} points at a {kind}")
         peeled = c.git("rev-parse", "--verify", "-q", f"{sha}^{{commit}}", ok=(0, 1)).decode().strip()

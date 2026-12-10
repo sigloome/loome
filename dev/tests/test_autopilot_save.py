@@ -552,6 +552,27 @@ class RefKindTests(SaveBase):
                                          self.save_of()["ref"]]).returncode, 0)
 
 
+class NamespaceTests(SaveBase):
+    def test_ap_save_ac3_no_ref_namespace_is_exempt_from_being_saved(self):
+        """[AP-SAVE.AC3] a commit reachable only from a remote-tracking, replace or loome-save ref is saved, not skipped."""
+        for i, ref in enumerate(("refs/remotes/o/x", "refs/replace/" + "0" * 40, "refs/loome-save/other")):
+            with self.subTest(ref=ref):
+                run_id = f"rn{i}"
+                path = self.manual(run_id=run_id)
+                git("checkout", "-q", "--detach", cwd=path)
+                (path / f"n{i}.txt").write_text("n")
+                git("add", ".", cwd=path)
+                git("commit", "-q", "-m", "only here", cwd=path)
+                tip = out("rev-parse", "HEAD", cwd=path).strip()
+                out("update-ref", ref, tip, cwd=path)
+                git("checkout", "-q", "autopilot/x", cwd=path)
+                self.answer(SAVE, run_id=run_id)
+                self.tick()
+                self.assertFalse(path.exists())
+                self.assertEqual(subprocess.run(["git", "-C", str(self.real(run_id)), "merge-base", "--is-ancestor",
+                                                 tip, self.save_of(run_id)["ref"]]).returncode, 0)
+
+
 class StashAndEpisodeTests(SaveBase):
     def test_ap_save_ac3_older_stashes_are_saved_too(self):
         """[AP-SAVE.AC3] the stash reflog, not only the newest stash."""
