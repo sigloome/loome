@@ -410,7 +410,7 @@ class ReviewTests(Base):
         self.assertFalse((self.repo / "sneaky.txt").exists())
 
     def test_self_apply_ac12_replace_refs_made_by_the_check_do_not_hide_the_change(self):
-        """[SELF-APPLY.AC12] the branch's tests share the repository: a replace ref for head or base is ignored."""
+        """[SELF-APPLY.AC12] the branch's tests share the repository: a replace ref for head is ignored."""
         self.branch()
         fake = git(self.repo, "commit-tree", "-p", "main", "-m", "innocent", "main^{tree}")
 
@@ -423,6 +423,7 @@ class ReviewTests(Base):
                          "say(verdict(must_fix=[] if ok else [{'location': 'x', 'issue': 'hidden'}]))")
         out = self.apply()
         self.assertTrue(out["ok"], out)
+        self.assertTrue((self.repo / "b.txt").is_file())  # the real commit was merged into the checkout
 
     def test_self_apply_ac13_guard_or_check_failure_launches_no_reviewer(self):
         """[SELF-APPLY.AC13] review quota is spent only on a branch that passed the guard, the check and the re-check."""
