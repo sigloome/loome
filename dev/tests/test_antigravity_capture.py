@@ -194,7 +194,7 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
         hooks = json.loads((self.gemini_cfg / "hooks.json").read_text())["loome"]
         self.assertEqual(sorted(hooks), ["PostToolUse", "PreInvocation", "PreToolUse", "SessionStart", "Stop"])
 
-        # PreInvocation is a flat handler list containing capture-prompt and signal-prompt.
+        # PreInvocation is a flat handler list containing capture-prompt.
         self.assertTrue(all("command" in h and "hooks" not in h for h in hooks["PreInvocation"]))
         pre_inv_cmds = [h["command"] for h in hooks["PreInvocation"]]
         self.assertTrue(any("capture_ledger.py" in c and "prompt" in c for c in pre_inv_cmds))
@@ -221,7 +221,7 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
             if "capture_ledger.py" in g["hooks"][0]["command"]
         )
 
-        # Enable PV-1 session consent so signal-prompt also logs signals.
+        # Session consent (PV-1) is on: even then a prompt records no signal.
         self.write_json(self.root / "user" / "environments" / "local.json", {
             "delivery": {"pipeline": {"sessions": True}},
         })
