@@ -37,7 +37,8 @@ LINKED_STATE = "linked"  # an intake item that leads an iteration: still live wo
 RUN_KEYS = ("run_id", "kind", "status", "intake_ref", "host", "pool", "task_type", "worktree", "branch",
             "session_id", "wait_reason", "resume_after", "error_code", "error_detail", "attempts",
             "created_at", "updated_at")
-HITL_KEYS = ("id", "hitl_type", "title", "urgency", "deadline", "origin", "recommended", "choices", "created_at")
+HITL_KEYS = ("id", "hitl_type", "title", "urgency", "deadline", "origin", "recommended", "choices", "created_at",
+             "outcome")
 
 
 def _iso(t: dt.datetime) -> str:

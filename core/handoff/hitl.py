@@ -286,9 +286,13 @@ def open_item(
     gate: str | None = None,
     hard_gate: bool = False,
     quick_replies: list[dict[str, str]] | None = None,
+    outcome: dict[str, Any] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Record a new open HITL item; `title`, `body`, `choices` and `quick_replies` are G1-redacted."""
+    """Record a new open HITL item; `title`, `body`, `choices` and `quick_replies` are G1-redacted.
+
+    `outcome` is the structured form of a stopped run's question, already bounded and redacted by
+    core/delivery-workflow/run_outcome.py; outlets may render it instead of the body."""
     if hitl_type not in routing_mod.HITL_TYPES:
         raise HitlError(f"unknown hitl_type {hitl_type!r}; expected: {', '.join(routing_mod.HITL_TYPES)}", "usage")
     if not isinstance(title, str) or not title.strip():
@@ -317,6 +321,7 @@ def open_item(
             "body": redact(body),
             "choices": opts,
             "quick_replies": quick,
+            **({"outcome": outcome} if outcome is not None else {}),
             "recommended": recommended,
             "default": default,
             "deadline": deadline,
@@ -467,7 +472,8 @@ def due_defaults(state_root: Path, now: dt.datetime | None = None) -> list[dict[
 
 # -- outlets -----------------------------------------------------------------
 
-ITEM_FIELDS = ("id", "hitl_type", "title", "body", "choices", "recommended", "deadline", "urgency", "quick_replies")
+ITEM_FIELDS = ("id", "hitl_type", "title", "body", "choices", "recommended", "deadline", "urgency", "quick_replies",
+               "outcome")
 
 
 def load_outlet(loome_root: Path, name: str):
@@ -554,6 +560,13 @@ def _scan_text(text: str, ctx: dict[str, Any]) -> list[str]:
     return drafts_mod.scan_trust_zone(text, ctx["trust_zone"], handoff_cfg=ctx["handoff"])["findings"]
 
 
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    parts = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return [s for v in parts for s in _strings(v)]
+
+
 def _send_one(item: dict[str, Any], name: str, ctx: dict[str, Any], loome_root: Path, confirmed: bool) -> dict[str, Any]:
     """Load one outlet and apply G1-G3 and the send; returns a receipt (`ok` false on any failure)."""
     def fail(msg: str) -> dict[str, Any]:
@@ -562,7 +575,8 @@ def _send_one(item: dict[str, Any], name: str, ctx: dict[str, Any], loome_root: 
         mod = load_outlet(loome_root, name)
         view = {k: item.get(k) for k in ITEM_FIELDS}
         quick = [part for q in view.get("quick_replies") or [] for part in (q["label"], q["text"])]
-        findings = _scan_text("\n".join([view["title"] or "", view["body"] or "", *view["choices"], *quick]), ctx)
+        findings = _scan_text("\n".join([view["title"] or "", view["body"] or "", *view["choices"], *quick,
+                                         *_strings(view.get("outcome"))]), ctx)
         if findings:
             return fail("G1 trust-zone violation: " + ", ".join(findings))
         target_fn = getattr(mod, "target", None)

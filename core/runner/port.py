@@ -47,6 +47,7 @@ class RunnerResult:
     usage: dict[str, Any] = field(default_factory=dict)
     tool_calls: tuple[str, ...] = ()
     error_message: str = ""
+    error_code: str = ""  # the host's machine code of a failure (e.g. model_not_found), when it reports one
     status: str = "done"  # done | failed | quota | waiting
     resume_after: str | None = None  # ISO-8601 UTC; when a quota or wait stop clears
     quota_window: str | None = None  # 5h | weekly

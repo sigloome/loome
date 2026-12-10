@@ -44,6 +44,7 @@ import pipeline as pipeline_mod  # noqa: E402
 import ports  # noqa: E402
 import pure  # noqa: E402
 import quota_runs  # noqa: E402
+import run_outcome  # noqa: E402
 import self_apply as self_apply_mod  # noqa: E402
 import acceptance  # noqa: E402
 import signals as signals_mod  # noqa: E402
@@ -353,6 +354,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("item_id")
     s.add_argument("choice", help="one of the item's choices, or free text when it has none")
     s.add_argument("--text", help="extra text delivered with the answer")
+    s.add_argument("--answer", action="append", metavar="QUESTION=ANSWER",
+                   help="a stopped run's question, with the choice `answer and continue`: the answer to one of "
+                        "the item's `outcome.needs` (e.g. q1=<option or text>; repeatable)")
     s.add_argument("--priority", choices=intake.PRIORITIES, help="intake item: the priority of an accept")
     s.add_argument("--reason", help="intake item: the reason (default: --text, else the suggestion's)")
     s.add_argument("--rules", help="intake item: rules file (default: config paths.intake_rules)")
@@ -1975,11 +1979,15 @@ def run_hitl(a):
     if a.hitlcmd == "show":
         return hitl_items.get(sr, a.item_id)
     if a.hitlcmd == "answer":
-        origin = hitl_items.get(sr, a.item_id).get("origin") or {}
+        item = hitl_items.get(sr, a.item_id)
+        origin = item.get("origin") or {}
+        meta = run_outcome.check_answers(item, a.choice, a.answer, a.text)
         if origin.get("kind") == "record" and origin.get("record_kind") == "intake":
             return hitl_answer_intake(a, cfg.load(a.config), data_mod.Data(a.db), sr, ctx)
+        if meta is not None and item.get("status") == "open":
+            autopilot_mod.check_answerable(sr, item)
         return hitl_items.answer(
-            sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, **ctx)
+            sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, meta=meta, **ctx)
     if a.hitlcmd == "flush":
         return {"flushed": hitl_items.flush(sr, **ctx)}
     items = hitl_items.list_items(sr, status=None if a.all else "open")

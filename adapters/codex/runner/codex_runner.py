@@ -58,6 +58,7 @@ def parse_jsonl(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
     messages: list[str] = []
     usage: dict = {}
     errors: list[str] = []
+    error_code = ""
     quota_info: tuple[str | None, str | None] | None = None
     for line in lines:
         try:
@@ -78,8 +79,11 @@ def parse_jsonl(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
         elif kind in ("error", "turn.failed"):
             err = event.get("error")
             err_msg = err.get("message") if isinstance(err, dict) else (err if isinstance(err, str) else None)
-            msg = event.get("message") or err_msg or "codex exec failed"
-            errors.append(str(msg))
+            msg, code = _service_error(event)
+            msg = msg or event.get("message") or err_msg or "codex exec failed"
+            error_code = code or error_code
+            if str(msg) not in errors:  # `error` and `turn.failed` repeat the same failure
+                errors.append(str(msg))
             found = _quota_stop(event)
             if found is not None:
                 quota_info = found
@@ -97,6 +101,7 @@ def parse_jsonl(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
         is_error=is_error,
         usage=usage,
         error_message="; ".join(errors),
+        error_code=error_code,
         status=status,
         resume_after=resume_after,
         quota_window=quota_window,
@@ -136,6 +141,15 @@ def _error_objects(event: dict) -> list[dict]:
                 if isinstance(inner.get("error"), dict):
                     out.append(inner["error"])
     return out
+
+
+def _service_error(event: dict) -> tuple[str, str]:
+    """(sentence, machine code) of the service error Codex embeds as a JSON string; empty when there is none."""
+    for obj in _error_objects(event):
+        msg, code = obj.get("message"), obj.get("code")
+        if isinstance(code, str) and code and isinstance(msg, str) and not msg.lstrip().startswith("{"):
+            return msg, code
+    return "", ""
 
 
 def _quota_stop(event: dict, now: datetime | None = None) -> tuple[str | None, str | None] | None:

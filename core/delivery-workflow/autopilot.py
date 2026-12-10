@@ -15,8 +15,8 @@ launcher may adopt the row and write its end state), `launcher` (its process ide
 `crash_attempts` (crash resumes, separate from the quota attempts of
 `delivery.scheduling.auto_continue`), `resume` (a queued row that resumes a session), `item` (an
 intake item a queued row will start), `base` (the commit the run branched from), `processed` (the
-status whose HITL items were already opened), `items` (their ids) and `answered` (answer items
-already consumed).
+status whose HITL items were already opened), `items` (their ids), `answered` (answer items
+already consumed) and `outcome` (what the run said about itself when it last stopped, run_outcome.py).
 
 Run control (`run send|stop|retry`, thin writers; the tick does the resuming): `send` drops a
 message file under `autopilot/inbox/<run_id>/` plus a wake file, and the `messages` phase turns the
@@ -55,9 +55,11 @@ from xml.sax.saxutils import escape
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
-if str(LOOME_ROOT) not in sys.path:
-    sys.path.insert(0, str(LOOME_ROOT))
+for _path in (str(HERE), str(LOOME_ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
+import run_outcome  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 from core.workflow import admission, autopilot_config, liveness, slots, wake  # noqa: E402
 from core.runner.registry import discover_runners  # noqa: E402
@@ -96,7 +98,7 @@ Rules for this run:
   gated effect, never look for another way to the same effect: stop that step, carry on with independent
   work and say so in your final report.
 - Finish with a short report: what changed, which tests ran, what is left.
-"""
+""" + run_outcome.RULES.replace("{", "{{").replace("}", "}}")
 
 REPRO_RESULT = ".loome-repro.json"  # a repro run's result, in its clone's root; the tick reads it
 MAX_RESULT_BYTES = 16384
@@ -288,10 +290,14 @@ class _Items:
         return item
 
     def h6(self, row: dict, code: str) -> dict:
-        """The question for a manual run. An item run's folder is only removed on `save and remove`, which
-        saves its work first (D-0795a2fe). A repro run's folder is removed after the run whatever is
-        answered (`_repro_finished`), so that one keeps the single "keep waiting" choice."""
+        """The question for a manual run: what the run says is wrong and what it asks first, the mechanics
+        last (D-45bb8c5c). `answer and continue` is offered when it asks something and can be resumed. An
+        item run's folder is only removed on `save and remove`, which saves its work first (D-0795a2fe). A
+        repro run's folder is removed after the run whatever is answered (`_repro_finished`), so that one
+        keeps the single "keep waiting" choice."""
         ref = self.ref(row)
+        outcome = _outcome(self.sr, row)
+        title = f"Run {ref} needs a person ({code})"
         head = (f"Run {row['run_id']} is `manual`: {code}. It will not be resumed automatically. "
                 f"Worktree: {row.get('worktree') or '-'}; branch: {row.get('branch') or '-'}.")
         choices, recommended = ["keep waiting"], "keep waiting"
@@ -306,15 +312,21 @@ class _Items:
                      f"the folder stays. `{KEEP_FOLDER}` removes nothing. Ignored files are never saved. Also not saved: earlier staged "
                      f"versions of files changed again, commits no branch or tag points to, and submodule contents.{ignored}")
             choices, recommended = [SAVE_AND_REMOVE, KEEP_FOLDER], SAVE_AND_REMOVE
+            if outcome["needs"] and _session(row) and _head_code(row) is None:
+                choices, recommended = [run_outcome.ANSWER_AND_CONTINUE, *choices], run_outcome.ANSWER_AND_CONTINUE
+                title = f"Run {ref} waits for your answer: {len(outcome['needs'])} question(s)"
+                head += (f" `{recommended}` sends your answers to the run, which goes on in the same folder; "
+                         "nothing is removed.")
         return self.open(
-            hitl_type="permission_admin", title=f"Run {ref} needs a person ({code})", body=head,
+            hitl_type="permission_admin", title=title, body=run_outcome.body(outcome, code, head),
             choices=choices, recommended=recommended, urgency="normal",
-            origin=_item_origin(row["run_id"]), gate="H6")
+            origin=_item_origin(row["run_id"]), gate="H6", outcome=outcome)
 
     def h4(self, row: dict, repo: str, base: str, applied: dict | None = None, folder: str | None = None,
-           accepted: dict | None = None) -> dict:
-        """`applied`: the failed self-apply result of a loome branch (`self_apply.apply`), `accepted`: the
-        failed acceptance of another one (`acceptance.for_tick`); either is said in the body.
+           accepted: dict | None = None, outcome: dict | None = None) -> dict:
+        """`outcome`: what the run says it did, shown first. `applied`: the failed self-apply result of a loome
+        branch (`self_apply.apply`), `accepted`: the failed acceptance of another one (`acceptance.for_tick`);
+        either is said in the body.
         `folder`: what became of the run directory when it was not simply removed (its work saved, or kept)."""
         ref = self.ref(row)
         gone = folder or "the run directory was removed."
@@ -332,8 +344,11 @@ class _Items:
                      f"nothing was pushed, merged or deployed; {gone}")
         return self.open(
             hitl_type="acceptance_release", title=f"Branch ready for {ref}",
-            body=f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, base {base}. " + state,
-            choices=["accept", "rework"], urgency="normal", origin=_item_origin(row["run_id"]), gate="H4")
+            body=run_outcome.body(outcome or _outcome(self.sr, row), None,
+                                  f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, "
+                                  f"base {base}. " + state),
+            choices=["accept", "rework"], urgency="normal", origin=_item_origin(row["run_id"]), gate="H4",
+            outcome=outcome)
 
     def gate(self, row: dict, denials: list[dict]) -> dict:
         """One hard gate per run (default "do not", no deadline) for denials that are GATE or a leftover EQ."""
@@ -472,6 +487,11 @@ def _head_code(row: dict) -> str | None:
     return None if current == row["branch"] else "head_moved"
 
 
+def _session(row: dict) -> str | None:
+    """The host session a resume continues: the recorded one, else the id assigned before launch."""
+    return row.get("session_id") or _sa(row).get("session_id")
+
+
 def _branch_ready(row: dict, ap: dict) -> str | None:
     """None when the branch has commits ahead of its base and nothing says it was pushed."""
     wt, branch, base = row.get("worktree"), row.get("branch"), ap.get("base")
@@ -507,6 +527,7 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
         item = items.h6(row, code)
         sa = _sa(store.get_run(row["run_id"]))
         _ap(sa)["items"] = [*_ap(sa).get("items", []), item["id"]]
+        _ap(sa)["outcome"] = item["outcome"]
         store.set_fields(row["run_id"], start_args=sa)
         out["manual"].append({"run_id": row["run_id"], "code": code})
 
@@ -556,6 +577,13 @@ def _answer_prompt(a: dict) -> str:
     return text
 
 
+def _resume_text(ap: dict, *parts: str) -> str:
+    """The prompt of a resume. An item run is told again how to report: its first prompt may be older than
+    the rule, and the file of the stop before is gone (`_fresh_result`)."""
+    rules = [f"How to end this run:\n{run_outcome.RULES}"] if ap.get("item") else []
+    return "\n\n".join([*parts, *rules])
+
+
 def _answered_waits(sr: Path, store: RunStore, out: dict) -> None:
     """Answered human waits -> `queued` with the answer as the resume prompt (launched after admission)."""
     for row in _rows(store, "waiting"):
@@ -577,7 +605,7 @@ def _answered_waits(sr: Path, store: RunStore, out: dict) -> None:
                                            "text": a.get("answer_text")}))
         ap["answered"] = [*seen, *(a["id"] for a in answers)]
         ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-answer",
-                                                    "\n\n".join(_answer_prompt(a) for a in answers)),
+                                                    _resume_text(ap, *(_answer_prompt(a) for a in answers))),
                         "reason": "answer"}
         ap.pop("processed", None)
         if store.transition(row["run_id"], ["waiting"], "queued", wait_reason=None, start_args=sa):
@@ -600,7 +628,7 @@ def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict)
         msgs = _queued_messages(sr, row["run_id"])  # a hold does not apply: the attempt cap bounds this path
         ap.pop("hold_messages", None)
         ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-resume{n + 1}",
-                                                    "\n\n".join([RESUME_PREAMBLE, *(t for _p, t in msgs)])),
+                                                    _resume_text(ap, RESUME_PREAMBLE, *(t for _p, t in msgs))),
                         "reason": "crash", **({"messages": [str(p) for p, _t in msgs]} if msgs else {})}
         ap.pop("processed", None)
         if store.transition(row["run_id"], ["interrupted"], "queued", start_args=sa):
@@ -626,6 +654,61 @@ def _queued_messages(sr: Path, run_id: str) -> list[tuple[Path, str]]:
         except (OSError, UnicodeDecodeError):
             continue
     return out
+
+
+def _h6_items(sr: Path) -> dict[str, dict]:
+    return {i["id"]: i for i in hitl.list_items(sr, status=None) if i.get("gate") == "H6"}
+
+
+def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict) -> None:
+    """`answer and continue` on a manual run's question -> one inbox message with the answers, which
+    `_messages` turns into the resume. The file is named by the question, so a repeated tick writes the same
+    one. A run that can no longer be resumed gets a new question saying why; the answer stays on the old one."""
+    asked = _h6_items(sr)
+    for row in _rows(store, "manual"):
+        sa = _sa(row)
+        ap = _ap(sa)
+        item = next((asked[i] for i in reversed(ap.get("items") or []) if i in asked), None)
+        if item is None or item.get("answer") != run_outcome.ANSWER_AND_CONTINUE or item.get("consumed"):
+            continue
+        code = _head_code(row)
+        if code:
+            again = items.h6(row, code)
+            ap["items"], ap["outcome"] = [*ap["items"], again["id"]], again["outcome"]
+            store.set_fields(row["run_id"], start_args=sa, error_code=code, error_detail=code)
+            out["manual"].append({"run_id": row["run_id"], "code": code})
+        else:
+            _write_private(_inbox(sr, row["run_id"]) / f"answer-{item['id']}.msg", run_outcome.answer_message(item))
+            ap.pop("hold_messages", None)  # the owner asked for another go, like `run retry`
+            store.set_fields(row["run_id"], start_args=sa)
+            out["answered"].append({"run_id": row["run_id"], "items": [item["id"]]})
+        hitl.mark_consumed(sr, item["id"])
+
+
+def _close_obsolete(sr: Path, store: RunStore, out: dict) -> None:
+    """Close the open H6 items that no longer ask anything: every one of a run that left `manual`, and all
+    but the newest of a manual run. Closed without an answer, so `_cleanup` never reads a removal into it.
+    An item whose run row is gone ("cannot be prepared") stays: it is about the intake item."""
+    asked = _h6_items(sr)
+    for item in asked.values():
+        origin = item.get("origin") or {}
+        if item.get("status") != "open" or origin.get("purpose") != NOTICE or not origin.get("run_id"):
+            continue
+        row = store.get_run(origin["run_id"])
+        if row is None:
+            continue
+        if row["status"] != "manual":
+            reason = f"run_{row['status']}" if row["status"] in ("ready", "done", "failed") else "run_resumed"
+        else:
+            mine = [i for i in _ap(_sa(row)).get("items") or [] if i in asked]
+            if not mine or item["id"] == mine[-1]:
+                continue
+            reason = "superseded"
+        try:
+            hitl.close_item(sr, item["id"], reason=reason, by="autopilot")
+        except hitl.HitlError:  # answered in this very moment: the answer wins
+            continue
+        out["closed_questions"].append({"id": item["id"], "run_id": row["run_id"], "reason": reason})
 
 
 def _messages(sr: Path, store: RunStore, out: dict) -> None:
@@ -654,7 +737,7 @@ def _messages(sr: Path, store: RunStore, out: dict) -> None:
                 out["held_messages"].append({"run_id": row["run_id"], "code": code})
                 continue
             ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-message",
-                                                        "\n\n".join(t for _p, t in msgs)),
+                                                        _resume_text(ap, *(t for _p, t in msgs))),
                             "reason": "message", "messages": [str(p) for p, _t in msgs]}
             ap.pop("processed", None)
             if store.transition(row["run_id"], [status], "queued", wait_reason=None, start_args=sa):
@@ -1113,7 +1196,7 @@ def _work_report(row: dict, ap: dict) -> dict | None:
         c = _Clone(clone, scratch / "index", timeout=120)  # the tick holds its lock meanwhile
         snap = _snapshot(c, write=False)
         return {"commits": _unsaved(c, ap["repo"], False)["count"], "files": len(snap["changes"]),
-                "ignored": snap["ignored"][:5]}
+                "ignored": [n for n in snap["ignored"] if n != run_outcome.RESULT_FILE][:5]}
     except Exception:  # noqa: BLE001 - a question is still opened; its body says the folder was not read
         return None
     finally:
@@ -1202,6 +1285,7 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
         raise AutopilotError(f"intake start failed: {type(exc).__name__}", "intake_start_failed") from exc
     c.out["t2_exceptions"].append({"what": "intake start", "item": item["id"]})
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
+    _ignore_result(path)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], BACKGROUND_PROMPT.format(
@@ -1297,6 +1381,8 @@ def _launch_row(c: _Ctx, row: dict) -> str:
         return "no_slot"
     try:
         if resume:
+            if ap.get("item"):
+                _fresh_result(c.sr, row)
             pid = c.launcher(["run", "resume", "--run-id", row["run_id"], "--nonce", nonce,
                               "--prompt-file", resume["prompt_file"]], row["run_id"])
             _record_launcher(c, row["run_id"], nonce, pid)
@@ -1573,6 +1659,44 @@ def _new_repro(c: _Ctx) -> None:
             return
 
 
+def _ignore_result(clone: Path) -> None:
+    """Keep the result file out of `git add` and the unsaved-work count, through the clone's own exclude
+    file. The clone may be an agent's work already, so no link in it is followed."""
+    info = clone / ".git" / "info"
+    if info.parent.is_symlink() or not info.parent.is_dir() or info.is_symlink():
+        return
+    try:
+        info.mkdir(exist_ok=True)
+        fd = os.open(str(info / "exclude"), os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK
+                     | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        with os.fdopen(fd, "r+b", buffering=0) as fh:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                return
+            line = f"/{run_outcome.RESULT_FILE}".encode()
+            if line not in fh.read(1 << 20).splitlines():
+                fh.write(b"\n" + line + b"\n")
+    except OSError:
+        pass  # the file then only counts as untracked
+
+
+def _fresh_result(sr: Path, row: dict) -> None:
+    """Before a resume: what the run said at its last stop is on the record; its file must not pass for the
+    next stop's."""
+    if not _inside(sr, row.get("worktree")):
+        return
+    _ignore_result(Path(row["worktree"]))
+    try:
+        (Path(row["worktree"]) / run_outcome.RESULT_FILE).unlink()
+    except OSError:
+        pass
+
+
+def _outcome(sr: Path, row: dict) -> dict:
+    """What the run says about its stop: its result file, else the host's recorded final message."""
+    return run_outcome.build(_result_file(sr, row, run_outcome.RESULT_FILE), _sa(row).get("last_result"))
+
+
 def _result_file(sr: Path, row: dict, name: str) -> dict | None:
     """The result file a run left in its clone's root: one regular file (no link, FIFO or hard link)
     holding a JSON object of at most MAX_RESULT_BYTES."""
@@ -1615,7 +1739,9 @@ def _repro_outcome(row: dict, status: str, result: dict | None) -> dict:
     out: dict[str, Any] = {"run_id": row["run_id"], "commit": ap.get("commit"),
                            "basis": (ap.get("repro") or {}).get("basis")}
     if status != "ready":
-        return {**out, "outcome": "failed", "code": row.get("error_code") or status}
+        error = ((_sa(row).get("last_result") or {}).get("error") or {}).get("message")
+        return {**out, "outcome": "failed", "code": row.get("error_code") or status,
+                **({"evidence": error} if error else {})}
     result = result or {}
     result = {**result, "needs": _needs_text(result.get("needs"))}
     for key, limit in (("evidence", MAX_EVIDENCE), ("environment", MAX_RESULT_NOTE), ("needs", MAX_RESULT_NOTE)):
@@ -1778,7 +1904,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               self_apply: Callable[[str, str], dict | None] | None = None,
               accept: Callable[[str, str, str, str], dict | None] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
-    check), manual -> H6. A ready branch of loome's own repository is applied by `self_apply`
+    check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
+    committed. A ready branch of loome's own repository is applied by `self_apply`
     instead (D-4ba728c7, D-2d0de44c); H4 opens only when its guard, check, review or a later step
     stops it. Another repository's branch goes to `accept`; H4 opens when a person accepts it or the
     verdict is not clean. Quota-waiting
@@ -1803,8 +1930,15 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 continue
             opened = _raise_denials(row, sa, items, out)
             final = status
+            if status != "waiting":
+                ap["outcome"] = _outcome(sr, row)
             if status == "ready" and ap.get("item"):
-                code = _branch_ready(row, ap) or _bring_back(row, ap)
+                code, said = _branch_ready(row, ap), ap["outcome"]["outcome"]
+                if code in (None, "no_commits") and said in run_outcome.ASKING:
+                    code = said
+                elif code == "no_commits" and said == "nothing_to_do":
+                    code = said
+                code = code or _bring_back(row, ap)
                 if code:
                     final = "manual"
                     store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code)
@@ -1833,7 +1967,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         ap["accepted"] = "agent"
                         out["accepted"].append({"run_id": row["run_id"], "review": accepted.get("review")})
                     else:
-                        opened.append(items.h4(row, ap["repo"], ap["base"], applied, folder, accepted)["id"])
+                        opened.append(items.h4(row, ap["repo"], ap["base"], applied, folder, accepted,
+                                               ap["outcome"])["id"])
             elif status == "manual":
                 opened.append(items.h6(row, row.get("error_code") or "manual")["id"])
             ap["processed"] = final
@@ -1859,6 +1994,8 @@ def _cleanup(sr: Path, store: RunStore, out: dict) -> None:
         if any(i["status"] == "open" for i in items):
             continue
         asked = [i for i in items if i.get("gate") == "H6"]
+        if asked and asked[-1].get("answer") == run_outcome.ANSWER_AND_CONTINUE:
+            continue  # the run is about to go on in this folder
         episode = asked[-1]["id"] if asked else None  # a record of an earlier question says nothing about this one
         record = ap.get("save") or {}
         if record.get("episode") != episode:
@@ -1964,7 +2101,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "applied": [], "accepted": [],
-        "auto_declined": [], "repro_open": [],
+        "auto_declined": [], "repro_open": [], "closed_questions": [],
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -1989,6 +2126,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
     _phase(out, sr, "defaults", _apply_defaults, sr, ctx, now, out)
     if out["enabled"]:
         _phase(out, sr, "answers", _answered_waits, sr, store, out)
+        _phase(out, sr, "questions", _answered_questions, sr, store, items, out)
         _phase(out, sr, "messages", _messages, sr, store, out)
         _phase(out, sr, "interrupted", _interrupted, sr, store, items, cfg, out)
         decision = _phase(out, sr, "admission", lambda: admission.check(
@@ -2015,6 +2153,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept)
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
+        _phase(out, sr, "obsolete", _close_obsolete, sr, store, out)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         out["items_opened"] = items.opened
@@ -2112,7 +2251,7 @@ def retry(state_root: Path | str, run_id: str) -> dict:
     if row.get("session_id") or sa.get("session_id"):
         msgs = _queued_messages(sr, run_id)
         ap["resume"] = {"prompt_file": _prompt_file(sr, f"{run_id}-retry",
-                                                    "\n\n".join([RESUME_PREAMBLE, *(t for _p, t in msgs)])),
+                                                    _resume_text(ap, RESUME_PREAMBLE, *(t for _p, t in msgs))),
                         "reason": "retry", **({"messages": [str(p) for p, _t in msgs]} if msgs else {})}
     if row.get("error_code") == "resume_attempts":
         ap["crash_attempts"] = 0
@@ -2228,6 +2367,25 @@ def _save_line(row: dict) -> str | None:
     return "nothing to save, folder removed" if save.get("state") == "nothing" else None
 
 
+def _outcome_line(r: dict) -> str:
+    """One line on why a manual run stopped; the questions and the rest are in its `outcome`."""
+    o = r["outcome"]
+    text = o["summary"] or run_outcome.REASONS.get(r["error_code"] or "", r["error_code"] or "stopped")
+    if o.get("error"):
+        text += f" {o['error']['message'] or o['error']['code']}"
+    return text + (f" ({len(o['needs'])} question(s))" if o["needs"] else "")
+
+
+def check_answerable(state_root: Path | str, item: dict) -> None:
+    """Refuse `answer and continue` while the question is still open when its run cannot go on."""
+    run_id = (item.get("origin") or {}).get("run_id")
+    _store, row = _control_row(Path(state_root), run_id)
+    code = None if row["status"] == "manual" else f"it is {row['status']}"
+    code = code or _head_code(row) or (None if _session(row) else "no_session")
+    if code:
+        raise AutopilotError(f"{run_id} cannot be continued with an answer ({code})", "invalid")
+
+
 def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | None = None) -> dict:
     """One-screen view. Writes nothing: no migration, no lock file, `record=False`, read-only DB."""
     sr = Path(state_root)
@@ -2241,7 +2399,7 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
     for r in rows:
         by_status.setdefault(r["status"], []).append(
             {**{k: r.get(k) for k in ("run_id", "kind", "intake_ref", "branch", "wait_reason", "error_code")},
-             "save": _save_line(r),
+             "save": _save_line(r), "outcome": _ap(_sa(r)).get("outcome"),
              **({"accepted": ap["accepted"]} if (ap := _ap(_sa(r))).get("accepted")
                  and r["status"] == "ready" else {})})
     used = {k: sum(1 for r in rows if r["status"] == "running" and _slot_kind(r) == k) for k in ("background", "chat")}
@@ -2271,7 +2429,8 @@ def render_status(s: dict) -> str:
         lines.append(f"{st}: {len(rs)}")
         lines += [f"  {r['run_id']} {r['intake_ref'] or '-'} {r['branch'] or '-'} {r['wait_reason'] or ''}".rstrip()
                   + (" accepted by loome on review, not run or merged" if r.get("accepted") else "")
-                  + (f" [{r['save']}]" if r.get("save") else "") for r in rs]
+                  + (f" [{r['save']}]" if r.get("save") else "")
+                  + (f"\n    {_outcome_line(r)}" if st == "manual" and r.get("outcome") else "") for r in rs]
     lines.append(f"HITL open: {s['hitl']['open']}")
     lines += [f"  {i['id']} {i['title']} [{' / '.join(i['choices'])}]" for i in s["hitl"]["first"]]
     lt = s["last_tick"]

@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 
 import leases
+import run_outcome
 import scheduling
 from core.runner.port import RunnerRequest, RunnerResult
 from core.runner.quota import discover_readers_with_errors
@@ -94,7 +95,8 @@ def _with_launcher(args: dict, ident: dict) -> dict:
     while the launcher or the agent process lives)."""
     ap = dict(args.get("autopilot") or {})
     ap["launcher"] = {"pid": ident["pid"], "started_at": ident["pid_started_at"]}
-    return {**args, "autopilot": ap}
+    # An earlier execution's message or error must not pass for this one's.
+    return {**{k: v for k, v in args.items() if k != "last_result"}, "autopilot": ap}
 
 
 def _nonce_of(row: dict | None) -> str | None:
@@ -326,11 +328,12 @@ def _start_request(args: dict, prompt: str, resume_id: str | None) -> RunnerRequ
 
 
 class ExecFailure(Exception):
-    """The agent process could not be run to an outcome; `code` is a structural error code."""
+    """The agent process could not be run to an outcome; `code` is a structural error code, `detail` what
+    the system said."""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, detail: str = ""):
         super().__init__(code)
-        self.code = code
+        self.code, self.detail = code, detail
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -347,15 +350,18 @@ def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 env={**os.environ, **request.extra_env}, start_new_session=True)
     except OSError as exc:
-        raise ExecFailure("spawn_failed") from exc
+        raise ExecFailure("spawn_failed", f"{type(exc).__name__}: {exc}") from exc
     on_pid(proc.pid)
     try:
         out, err = proc.communicate(timeout=request.timeout)
     except subprocess.TimeoutExpired as exc:
         _kill_group(proc)
         proc.communicate()
-        raise ExecFailure("timeout") from exc
-    return runner.parse_output(out, proc.returncode)
+        raise ExecFailure("timeout", f"stopped after {request.timeout} seconds") from exc
+    res = runner.parse_output(out, proc.returncode)
+    if res.is_error and not res.error_message and (err or "").strip():
+        res = dataclasses.replace(res, error_message=err.strip()[-run_outcome.MAX_ERROR:])
+    return res
 
 
 def _final(store: RunStore, run_id: str, nonce: str | None, status: str, **fields) -> bool:
@@ -365,9 +371,13 @@ def _final(store: RunStore, run_id: str, nonce: str | None, status: str, **field
     return store.transition(run_id, ["running"], status, nonce=nonce, **fields)
 
 
-def _manual(store: RunStore, run_id: str, code: str, nonce: str | None = None, **extra: Any) -> dict:
-    """A person takes over (autopilot status `manual`); autopilot raises the HITL item (H6)."""
+def _manual(store: RunStore, run_id: str, code: str, nonce: str | None = None, detail: str = "", **extra: Any) -> dict:
+    """A person takes over (autopilot status `manual`); autopilot raises the HITL item (H6), which shows
+    `detail` as the recorded error."""
     row = store.get_run(run_id)
+    if detail and row is not None:
+        sa = extra.get("start_args") or dict(row.get("start_args") or {})
+        extra["start_args"] = {**sa, "last_result": run_outcome.last_result(message=detail)}
     fields = dict(wait_reason=None, resume_after=None, error_code=code, error_detail=code)
     if row is not None and row["status"] == "running":
         _final(store, run_id, nonce, "manual", **fields, **extra)
@@ -383,7 +393,9 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
 
     Statuses are the autopilot's (design section 3): a quota stop is `waiting` (reason `quota`),
     the attempt cap and runner failures are `manual`, a finished run is `ready`. `error_detail`
-    holds a structural code, never agent output. The final write is guarded by the nonce the
+    holds a structural code, never agent output; the final message and the host's error go, bounded and
+    redacted, to `start_args.last_result`. A host error code that only a configuration change can fix
+    (`run_outcome.CONFIG_ERRORS`) is the row's `error_code` instead of `runner`. The final write is guarded by the nonce the
     launcher owns (captured at launch, never re-read), so a replaced process cannot overwrite.
     """
     if res.session_id or res.cost_usd is not None:
@@ -394,7 +406,9 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
     denials = [dict(d) for d in getattr(res, "denials", ()) or ()]
     if denials or sa.get("denials"):
         sa["denials"] = [*(d for d in sa.get("denials") or [] if isinstance(d, dict)), *denials]  # structural; earlier segments stay
-        extra["start_args"] = sa
+    failed = res.status != "done" or res.is_error
+    sa["last_result"] = run_outcome.last_result(res.text, *((res.error_code, res.error_message) if failed else ()))
+    extra["start_args"] = sa
     ac = cfg.get("auto_continue") or {}
     clear = dict(wait_reason=None, resume_after=None)
     if res.status == "quota":
@@ -412,7 +426,8 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
         _final(store, run_id, nonce, "waiting", wait_reason="human", resume_after=None,
                error_code="runner_waiting", error_detail="runner_waiting", **extra)
     elif res.status == "failed" or res.is_error:
-        _final(store, run_id, nonce, "manual", **clear, error_code="runner",
+        _final(store, run_id, nonce, "manual", **clear,
+               error_code=res.error_code if res.error_code in run_outcome.CONFIG_ERRORS else "runner",
                error_detail=f"exit_{res.exit_code}", **extra)
     else:
         _final(store, run_id, nonce, "ready", **clear, error_code=None, error_detail=None, **extra)
@@ -560,10 +575,10 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
             Path(out).expanduser().write_text(res.text or "", encoding="utf-8")
         result = {"started": True, **plan, "run": _record_result(store, run_id, res, cfg, snap, now, rng, nonce)}
     except ExecFailure as exc:
-        result = {"started": False, **plan, "error": exc.code, "run": _manual(store, run_id, exc.code, nonce)}
-    except Exception:  # noqa: BLE001 - never leave a claimed row `running`
+        result = {"started": False, **plan, "error": exc.code, "run": _manual(store, run_id, exc.code, nonce, exc.detail)}
+    except Exception as exc:  # noqa: BLE001 - never leave a claimed row `running`
         result = {"started": False, **plan, "error": "start_failed",
-                  "run": _manual(store, run_id, "start_failed", nonce)}
+                  "run": _manual(store, run_id, "start_failed", nonce, f"{type(exc).__name__}: {exc}")}
     wake.drop(state_root, run_id)
     return result
 
@@ -623,10 +638,10 @@ def resume_due(state_root: Path, cfg: dict, *, dry_run: bool = False,
     try:
         out["resumed"] = _resume_claimed(store, state_root, cfg, row, now, rng, root, nonce=nonce)
     except ExecFailure as exc:
-        out["resumed"] = {"started": False, "error": exc.code, "run": _manual(store, run_id, exc.code, nonce)}
-    except Exception:  # noqa: BLE001 - never leave a claimed row `running`
+        out["resumed"] = {"started": False, "error": exc.code, "run": _manual(store, run_id, exc.code, nonce, exc.detail)}
+    except Exception as exc:  # noqa: BLE001 - never leave a claimed row `running`
         out["resumed"] = {"started": False, "error": "resume_failed",
-                          "run": _manual(store, run_id, "resume_failed", nonce)}
+                          "run": _manual(store, run_id, "resume_failed", nonce, f"{type(exc).__name__}: {exc}")}
     wake.drop(state_root, run_id)
     return out
 
@@ -656,10 +671,10 @@ def resume_run(state_root: Path, cfg: dict, run_id: str, prompt_file: str, *, no
         out = {"resumed": _resume_claimed(store, state_root, cfg, row, now, rng, root,
                                           prompt=pfile.read_text(encoding="utf-8"), nonce=nonce)}
     except ExecFailure as exc:
-        out = {"resumed": {"started": False, "error": exc.code, "run": _manual(store, run_id, exc.code, nonce)}}
-    except Exception:  # noqa: BLE001 - never leave a claimed row `running`
+        out = {"resumed": {"started": False, "error": exc.code, "run": _manual(store, run_id, exc.code, nonce, exc.detail)}}
+    except Exception as exc:  # noqa: BLE001 - never leave a claimed row `running`
         out = {"resumed": {"started": False, "error": "resume_failed",
-                           "run": _manual(store, run_id, "resume_failed", nonce)}}
+                           "run": _manual(store, run_id, "resume_failed", nonce, f"{type(exc).__name__}: {exc}")}}
     wake.drop(state_root, run_id)
     return out
 

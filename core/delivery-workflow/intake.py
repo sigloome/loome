@@ -99,7 +99,7 @@ REPRO_WAITING = "waiting"  # the autopilot still has to reproduce it: not put to
 # Labels of the codes loome sets for a repro that gave no answer; a run's other error codes show as they are.
 REPRO_CODE_LABELS = {
     "no_result": "没有留下有效结果", "unclear": "结果没有说明是没复现出来还是没法做", "denied": "运行中有请求被拒绝",
-    "timeout": "执行超时", "stopped": "任务已停止", "runner": "执行器出错", "spawn_failed": "没能启动执行器",
+    "timeout": "执行超时", "stopped": "任务已停止", "runner": "执行器出错", "model_not_found": "配置的模型不可用", "spawn_failed": "没能启动执行器",
     "quota_attempts": "额度重试次数用完", "autopilot_off": "自动流程未开启",
     "needs_one_repo": "条目需要指明唯一的仓库", "repo_not_resolvable": "本机找不到对应仓库",
     "attempts_unreadable": "复现尝试记录读不出来", "autopilot_stopped": "自动流程超过一天没有运行",

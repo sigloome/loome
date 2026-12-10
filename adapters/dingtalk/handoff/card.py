@@ -34,7 +34,7 @@ CATEGORY = {
 # always carries the original choice; only the button label is translated. Other choices show as is.
 CHOICE_LABEL = {
     "accept": "接受", "rework": "返工", "keep waiting": "继续等待", "do not": "不要", "noted": "知道了",
-    "save and remove": "保存后删除目录", "keep folder": "保留目录",
+    "save and remove": "保存后删除目录", "keep folder": "保留目录", "answer and continue": "回答并继续",
     "decline": "拒绝", "defer": "推迟", "duplicate": "重复", "needs_info": "待补充",
 }
 
@@ -48,14 +48,21 @@ REASON_LABEL = {
     "no_start_args": "缺少启动参数", "spawn_failed": "没能启动执行器", "timeout": "执行超时",
     "quota_attempts": "额度重试次数用完", "quota_auto_continue_off": "额度恢复后不自动继续",
     "start_failed": "启动失败", "resume_failed": "续跑失败", "resume_usage": "续跑参数有误",
-    "no_runner": "没有可用的执行器", "no_session": "找不到原会话",
+    "no_runner": "没有可用的执行器", "no_session": "找不到原会话", "model_not_found": "配置的模型不可用",
+    "needs_decision": "需要你做决定", "blocked": "任务受阻", "nothing_to_do": "没有需要做的事",
 }
+
+# A choice that only means something together with a typed answer: no button, the body says how to reply.
+TEXT_CHOICE = "answer and continue"
+NEED_LABEL = {"decision": "决定", "info": "信息", "access": "访问权限", "permission": "许可"}
+DETAILS = "\n\nRun details:\n"  # run_outcome.DETAILS: the mechanics after the part rendered from `outcome`
 
 # Fixed English titles the autopilot opens, per hitl_type: (pattern, Chinese template). `{why}` is the
 # reason: "：<phrase>" for a known code, "（<code>）" otherwise; `{because}` is the body's "（<phrase>，<code>）".
 TITLE_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "permission_admin": (
         (re.compile(r"^Run (?P<ref>.+) needs a person \((?P<code>.+)\)$"), "任务 {ref} 需要人工处理{why}"),
+        (re.compile(r"^Run (?P<ref>.+) waits for your answer: (?P<n>\d+) question\(s\)$"), "任务 {ref} 等你回答 {n} 个问题"),
         (re.compile(r"^Run (?P<ref>.+): (?P<n>\d+) denied request\(s\)$"), "任务 {ref}：{n} 项请求被拒绝"),
         (re.compile(r"^(?P<n>\d+) unclassified denied request\(s\) on (?P<days>.+)$"), "{n} 项未归类的被拒请求（{days}）"),
         (re.compile(r"^Item (?P<ref>.+) cannot be prepared \((?P<code>.+)\)$"), "条目 {ref} 无法准备（{code}）"),
@@ -96,10 +103,11 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
                     r"checks the copy, then removes the folder; if that fails the folder stays\. "
                     r"`keep folder` removes nothing\. Ignored files are never saved\. Also not saved: earlier staged "
                     r"versions of files changed again, commits no branch or tag points to, and submodule contents\."
-                    r"(?: Ignored top-level paths: (?P<ign>.*)\.)?$", re.S),
+                    r"(?: Ignored top-level paths: (?P<ign>.*?)\.)?(?P<cont> `answer and continue` sends your answers to the run, "
+                    r"which goes on in the same folder; nothing is removed\.)?$", re.S),
          "任务 {run} 已转人工{because}，不会自动继续。工作目录：{wt}；分支：{br}。目录里未保存的工作：{state}。"
          "选「保存后删除目录」会把它们存到仓库里的私有引用（不会推送），核对无误后再删除目录；保存失败则保留目录。"
-         "选「保留目录」什么都不删。被忽略的文件不会保存。另外不会保存：被再次修改的文件的早先暂存版本、没有分支或标签指向的提交、子模块内容。{ign}"),
+         "选「保留目录」什么都不删。被忽略的文件不会保存。另外不会保存：被再次修改的文件的早先暂存版本、没有分支或标签指向的提交、子模块内容。{ign}{cont}"),
         (re.compile(r"^Run (?P<run>.+) is `manual`: (?P<code>.+?)\. It will not be resumed automatically\. "
                     r"Worktree: (?P<wt>.*?); branch: (?P<br>.*)\.$", re.S),
          "任务 {run} 已转人工{because}，不会自动继续。工作目录：{wt}；分支：{br}。"),
@@ -225,8 +233,52 @@ def _translate_reason(reason: str) -> str:
     return reason
 
 
+_CODE = re.compile(r"^Run .+? is `manual`: (?P<code>.+?)\. It will not be resumed automatically\.")
+
+
+def _outcome_text(item: dict[str, Any], details: str) -> str:
+    """What a stopped run says about itself and asks (`outcome`, see run_outcome.py), in the run's own words
+    under Chinese labels."""
+    o = item["outcome"]
+    m = _CODE.match(details)
+    parts = []
+    if o.get("summary"):
+        parts.append(o["summary"])
+    elif m:
+        parts.append((REASON_LABEL.get(m["code"]) or f"任务停止了（{m['code']}）") + "。")
+    error = o.get("error")
+    if error and m:
+        parts.append(f"记录的错误：{error.get('message') or error.get('code')}"
+                     + ("\n这是配置问题，改好配置之前重试也会同样失败。" if error.get("configuration") else ""))
+    needs = o.get("needs") or []
+    if needs:
+        rows = []
+        for n in needs:
+            rows.append(f"{n['id']}.（{NEED_LABEL.get(n['kind'], n['kind'])}）{n['question']}"
+                        + (f"\n原因：{n['why']}" if n.get("why") else "")
+                        + (f"\n选项：{' / '.join(n['options'])}" if n.get("options") else "")
+                        + (f"\n建议：{n['recommended']}" if n.get("recommended") else ""))
+        parts.append("需要你回答：\n" + "\n".join(rows))
+        if TEXT_CHOICE in (item.get("choices") or []):
+            parts.append(f"回复「/answer {item['id']} {TEXT_CHOICE} 你对每个问题的回答」，任务就会接着做。")
+    if o.get("evidence"):
+        parts.append(f"依据：{o['evidence']}")
+    for head, lines in (("已完成：", o.get("done")), ("还没做：", o.get("left"))):
+        if lines:
+            parts.append(head + "\n" + "\n".join(f"- {x}" for x in lines))
+    if o.get("message"):
+        parts.append(f"任务没有留下结构化的结果。它的最后一条消息：\n{o['message']}")
+    return "\n\n".join(parts)
+
+
 def _body_text(item: dict[str, Any]) -> str:
     body = str(item.get("body") or "").strip()
+    if item.get("outcome"):
+        details = body.rpartition(DETAILS)[2]  # without the separator the whole body is the mechanics
+        lead = _outcome_text(item, details)
+        tail = _body_text({**item, "outcome": None, "body": details})
+        room = BODY_MAX - len(tail) - 2
+        return f"{_clamp(lead, room)}\n\n{tail}" if lead else tail
     kind = item.get("hitl_type") or ""
     if kind == "permission_admin":
         gate = _translate_gate_body(body) or _translate_summary_body(body)
@@ -241,6 +293,7 @@ def _body_text(item: dict[str, Any]) -> str:
             if "state" in groups:
                 groups["state"] = _translate_unsaved(groups["state"])
                 groups["ign"] = f"已忽略的顶层路径：{groups['ign']}。" if groups.get("ign") else ""
+                groups["cont"] = "回答问题后，任务会在原目录里继续，不删任何东西。" if groups.get("cont") else ""
             return template.format(**_reason_groups(groups))
     return body
 
@@ -300,7 +353,7 @@ def _choice_action(item: dict[str, Any], choice: str) -> dict[str, Any] | None:
 
 def _choice_actions(item: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     """Up to six buttons (the recommended choice always among them) and the choices left without one."""
-    pairs = [(c, a) for c in item.get("choices") or [] if (a := _choice_action(item, c))]
+    pairs = [(c, a) for c in item.get("choices") or [] if c != TEXT_CHOICE and (a := _choice_action(item, c))]
     keep = list(range(len(pairs)))[:ACTIONS_MAX]
     rec = next((i for i, (c, _a) in enumerate(pairs) if c == item.get("recommended")), None)
     if rec is not None and rec not in keep:
