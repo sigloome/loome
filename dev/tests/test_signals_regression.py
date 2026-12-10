@@ -405,7 +405,8 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
         """A forked/resumed Claude Code session copies the parent's records (same uuid, timestamp
         and sessionId) into a new file, often under another project folder, together with copies
         of its subagent transcripts. Each original event must be counted once, re-collecting must
-        append nothing, and fingerprints must stay as already filed."""
+        append nothing, and the fingerprints of the other kinds must stay as already filed (the nudge fingerprint changed
+        once with its mech, `short_reply_after_stop`)."""
         def tool_use(ts, tid, cmd, sid):
             return {"type": "assistant", "timestamp": ts, "sessionId": sid, "cwd": "/tmp/demo",
                     "message": {"content": [{"type": "tool_use", "id": tid, "name": "Bash",

@@ -173,7 +173,7 @@ stateDiagram-v2
 | --- | --- | --- | --- |
 | tool errors | host adapter | `post_tool_use` (and the host's tool-failure event where it has one) | transcript reader |
 | permission prompts, "continue" nudges | host adapter | the host's permission event where exposed | transcript reader (what `auditing-permission-prompts` does today) |
-| user corrections | host adapter | `user_prompt_submit` | transcript reader |
+| user corrections | host adapter | none (the prompt hook records no corrections) | transcript reader, interrupt events only (Claude Code, Codex); Antigravity records none |
 | bot failures and thumbs | bot run dirs, `feedback.jsonl` | — | reconcile reads them |
 | test regressions, flakes | `testrun` records | — | reconcile reads them |
 | review findings | the review's structured findings | — | reconcile reads them |

@@ -38,13 +38,16 @@ For host-specific rule syntax, config paths, sandbox behaviour, and log-coverage
 
 ## Reasons for a `"continue"` nudge
 
-| Reason | Reasonable? | Fix |
-| --- | --- | --- |
-| Waiting for a human physical step (login, unlock, QR scan, approval click) | Reasonable | None |
-| Real decision or authorization required | Reasonable | None |
-| Usage quota / rate limit hit | Reasonable | None |
-| Asked to proceed in text when not necessary | Not reasonable | Reinforce in rules: execute low-impact reversible recommendations without pausing |
-| Stopped mid-task after reporting progress | Not reasonable | Reinforce in rules: keep going until the task is complete or truly blocked |
-| Background task / subagent ended without waking the session | Depends | Check background-task notification wiring |
+`audit.py` records only structural facts in `why`; the model reads the `tail` and decides the rest (PP-8).
+
+| `why` | Meaning | Reasonable? | Fix |
+| --- | --- | --- | --- |
+| `tool error` | The last tool result was an error | Depends: read the tail | If the agent stopped on a recoverable error, reinforce in rules: retry or work around before stopping |
+| `wrap_up ask (go-ahead)` | The agent ended with a `wrap_up` that carries an ask | Reasonable if a real decision or authorization was needed | If it only asked to proceed with a low-impact reversible step, reinforce: execute it without pausing |
+| `decision tool` | The agent ended on a question or plan tool | Reasonable | None |
+| `background task` | A background task or subagent was pending | Depends | Check background-task notification wiring |
+| `unclassified` | No structural fact applies | Decide from the tail | See below |
+
+For `unclassified`, read the `tail` and choose the reason yourself. You may name usage quota or rate limit (reasonable), waiting for a human physical step such as login, unlock or QR scan (reasonable), asking to proceed in text when not necessary (not reasonable), or stopping mid-task after reporting progress (not reasonable). These are your judgement from the tail, not matched by code.
 
 For "not reasonable" kinds, propose a targeted wording update in the relevant rules file or skill and confirm before editing.
