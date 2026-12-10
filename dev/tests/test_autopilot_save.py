@@ -368,7 +368,102 @@ class SafetyTests(SaveBase):
         self.assertEqual(self.save_of()["reason"], "too_large")
 
 
+class OtherRefsTests(SaveBase):
+    def test_ap_save_ac3_other_branches_tags_and_stash_are_saved_too(self):
+        """[AP-SAVE.AC3] work on a side branch, a tag or a stash is reachable from the saved ref."""
+        path = self.manual()
+        git("checkout", "-q", "-b", "side", cwd=path)
+        (path / "side.txt").write_text("side")
+        git("add", ".", cwd=path)
+        git("commit", "-q", "-m", "side", cwd=path)
+        side = out("rev-parse", "HEAD", cwd=path).strip()
+        git("tag", "-a", "-m", "t", "mytag", cwd=path)
+        git("checkout", "-q", "autopilot/x", cwd=path)
+        (path / "a.txt").write_text("stashed")
+        git("stash", cwd=path)
+        stash = out("rev-parse", "refs/stash", cwd=path).strip()
+        self.answer(SAVE)
+        self.tick()
+        self.assertFalse(path.exists())
+        repo = self.real()
+        for tip in (side, stash):
+            self.assertEqual(subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", tip, self.ref()]).returncode, 0)
+
+    def test_ap_save_ac3_nothing_to_save_when_only_known_refs_exist(self):
+        """[AP-SAVE.AC3] a clone whose refs are all in the repository has nothing to save."""
+        path = self.manual()
+        git("checkout", "-q", "-b", "same-as-main", cwd=path)
+        self.answer(SAVE)
+        self.tick()
+        self.assertEqual(self.save_of()["state"], "nothing")
+
+    def test_ap_save_ac3_a_key_committed_and_deleted_again_is_found(self):
+        """[AP-SAVE.AC3] every commit the save copies is scanned, not only the net change."""
+        path = self.manual()
+        (path / "k.pem").write_text("-----BEGIN RSA PRIVATE KEY-----\nabc\n")
+        git("add", ".", cwd=path)
+        git("commit", "-q", "-m", "oops", cwd=path)
+        git("rm", "-q", "k.pem", cwd=path)
+        git("commit", "-q", "-m", "removed", cwd=path)
+        self.answer(SAVE)
+        self.tick()
+        self.assertTrue(path.exists())
+        self.assertEqual(self.save_of()["reason"], "secret_content")
+        self.assertEqual(self.refs(self.real()), [])
+
+    def test_ap_save_ac3_content_already_in_the_repository_is_not_scanned(self):
+        """[AP-SAVE.AC3] a secret-looking file that is already in the repository does not keep the folder."""
+        path = self.manual()
+        repo = self.real()
+        (repo / ".env.example").write_text("A=1")
+        git("add", ".", cwd=repo)
+        git("commit", "-q", "-m", "env", cwd=repo)
+        git("pull", "-q", str(repo), "main", cwd=path)
+        (path / "left.txt").write_text("x")
+        self.answer(SAVE)
+        self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(show_bytes(repo, self.ref(), "left.txt"), b"x")
+
+    def test_ap_save_ac3_a_symlink_inside_dot_git_keeps_the_folder(self):
+        """[AP-SAVE.AC3] nothing under .git may lead outside the clone."""
+        path = self.manual(commits=1)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        (path / ".git" / "refs" / "heads").rename(elsewhere / "heads")
+        os.symlink(elsewhere / "heads", path / ".git" / "refs" / "heads")
+        self.answer(SAVE)
+        self.tick()
+        self.assertTrue(path.exists())
+        self.assertEqual(self.save_of()["reason"], "clone_unreadable")
+        self.assertEqual(os.listdir(elsewhere), ["heads"])
+
+
 class FailureTests(SaveBase):
+    def test_ap_save_ac4_a_folder_that_will_not_go_is_not_reported_removed(self):
+        """[AP-SAVE.AC4] the work is saved, the folder stays: not marked cleaned, tried again, no new question."""
+        path = self.manual(commits=1)
+        self.answer(SAVE)
+        before = len(hitl.list_items(self.sr, status=None))
+        with mock.patch.object(autopilot.shutil, "rmtree"):
+            res = self.tick()
+        self.assertEqual(res["cleaned"], [])
+        self.assertEqual(self.save_of()["state"], "saved")
+        self.assertEqual(self.save_of()["reason"], "remove_failed")
+        self.assertFalse(self.row("r1")["start_args"]["autopilot"].get("cleaned"))
+        self.assertEqual(len(hitl.list_items(self.sr, status=None)), before)
+        self.tick()  # the next tick removes it without saving again
+        self.assertFalse(path.exists())
+
+    def test_ap_save_ac4_a_folder_that_vanished_has_nothing_to_save(self):
+        """[AP-SAVE.AC4] a folder already gone is marked cleaned, not kept as unreadable."""
+        path = self.manual(commits=1)
+        self.answer(SAVE)
+        autopilot.shutil.rmtree(path)
+        res = self.tick()
+        self.assertEqual(res["cleaned"], ["r1"])
+        self.assertEqual(self.save_of()["state"], "nothing")
+
     def test_ap_save_ac4_a_failed_save_keeps_the_folder_and_is_quiet(self):
         """[AP-SAVE.AC4] one attempt, a reason on the run, no new question, no retry on later ticks."""
         path = self.manual(commits=1)
@@ -434,6 +529,31 @@ class ReadyPathTests(SaveBase):
         self.assertFalse(path.exists())
         self.assertEqual(self.refs(self.real()), [])
         self.assertIn("the run directory was removed.", self.open_items("H4")[0]["body"])
+
+    def test_ap_save_ac6_a_rebased_and_deleted_branch_is_not_saved_again(self):
+        """[AP-SAVE.AC6] self-apply rebases and deletes the branch: the clone's HEAD is in no ref, but it was handled."""
+        path = self.item_row("r1", "ready", commits=1)
+
+        def apply(repo, branch):
+            git("branch", "-D", branch, cwd=repo)
+            return {"ok": True, "sha": "abc1234"}
+
+        res = self.tick(self_apply=apply)
+        self.assertFalse(path.exists())
+        self.assertEqual(res["applied"][0]["sha"], "abc1234")
+        self.assertEqual(self.refs(self.real()), [])
+        self.assertEqual(self.save_of()["state"], "nothing")
+
+    def test_ap_save_ac6_ready_run_with_a_stash_saves_it(self):
+        """[AP-SAVE.AC6] other refs of a ready run's clone are not covered by the brought-back branch."""
+        path = self.item_row("r1", "ready", commits=1)
+        (path / "a.txt").write_text("stashed")
+        git("stash", cwd=path)
+        stash = out("rev-parse", "refs/stash", cwd=path).strip()
+        self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(subprocess.run(["git", "-C", str(self.real()), "merge-base", "--is-ancestor", stash,
+                                         self.ref()]).returncode, 0)
 
     def test_ap_save_ac6_ready_run_keeps_its_clone_when_the_save_fails(self):
         """[AP-SAVE.AC6] a secret-looking leftover keeps the clone; the H4 item says so."""
