@@ -291,10 +291,8 @@ class _Items:
             body=f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, base {base}. " + state,
             choices=["accept", "rework"], urgency="normal", origin=_item_origin(row["run_id"]), gate="H4")
 
-    def gate(self, row: dict, denials: list[dict], hard: bool = True) -> dict:
-        """One hard gate per run (default "do not", no deadline) for denials that are GATE or a leftover EQ.
-
-        `hard` is kept for callers of the old signature; unclassified denials no longer come here (daily summary)."""
+    def gate(self, row: dict, denials: list[dict]) -> dict:
+        """One hard gate per run (default "do not", no deadline) for denials that are GATE or a leftover EQ."""
         lines = []
         for d in denials:
             parts = [f"{k.replace('_', ' ')} {d[k]}" for k in ("kind", "command_prefix", "path_class") if d.get(k)]
@@ -336,9 +334,9 @@ DENIAL_SUMMARY = "denial-summary.json"
 SUMMARY_KEEP = 2000         # pending entries kept at most (the oldest go first, and the drop is logged)
 SUMMARY_LINES = 30          # grouped lines shown in the notice; the rest is counted
 SUMMARY_FIELDS = ("tool", "command_prefix", "path_class", "kind")
-SUMMARY_HEADER = ("Unclassified denied requests (not a heredoc or chain shape, not a push, network, credential or "
-                  "outside-path request). Each stays on its run record. To see whether a pattern can be allowed "
-                  "or avoided, use the auditing-permission-prompts skill.")
+SUMMARY_HEADER = ("Denied requests that could not be classified. Each stays on its run record. To see whether "
+                  "a pattern can be allowed or avoided, use the auditing-permission-prompts skill.")
+SUMMARY_CHARS = 3200        # the notice body stays well under the HITL body limit
 
 
 def _summary_path(sr: Path) -> Path:
@@ -390,7 +388,12 @@ def _denial_summary(sr: Path, items: "_Items", out: dict) -> None:
         lines.append(f"- {day} run {run} x{n}: {tool or '?'}"
                      + "".join(f", {label} {val}" for label, val in
                                (("command prefix", prefix), ("path class", path_class), ("kind", kind)) if val))
-    shown = lines[:SUMMARY_LINES]
+    shown, size = [], 0
+    for line in lines[:SUMMARY_LINES]:
+        size += len(line) + 1
+        if size > SUMMARY_CHARS:
+            break
+        shown.append(line)
     if len(lines) > len(shown):
         shown.append(f"- ... {len(lines) - len(shown)} more group(s) not listed; each is on its run record")
     item = items.open(
@@ -1178,7 +1181,12 @@ def _raise_denials(row: dict, sa: dict, items: _Items, out: dict) -> list[str]:
 
     Every denial stays on the run record (`start_args.denials`) and in `out["denials"]`. Shape-only
     denials (SKIP) raise nothing; unclassified ones wait for the daily summary."""
-    denials = [{**d, "_class": classify_denial(d)} for d in sa.get("denials") or [] if isinstance(d, dict)]
+    ap = _ap(sa)
+    every = [d for d in sa.get("denials") or [] if isinstance(d, dict)]
+    # A resumed run keeps its earlier denials on the record; only the ones not raised yet are processed.
+    seen = min(int(ap.get("denials_seen") or 0), len(every))
+    ap["denials_seen"] = len(every)
+    denials = [{**d, "_class": classify_denial(d)} for d in every[seen:]]
     out["denials"].extend({"run_id": row["run_id"], "tool": d.get("tool"), "class": d["_class"],
                            **({"kind": d["kind"]} if d.get("kind") else {})} for d in denials)
     unknown = [d for d in denials if d["_class"] == "UNKNOWN"]

@@ -232,7 +232,7 @@ SHAPE_KINDS = ("heredoc", "multi")
 
 _PUSH = re.compile(r"\bgit\b[^;&|\n]*\b(push|send-pack)\b")
 _CREDENTIAL = re.compile(
-    r"\.ssh|\.aws|\.gnupg|\.netrc|\.npmrc|\.pypirc|\.kube|\.docker/config|\.env|secret|cred|token|"
+    r"\.ssh|\.aws|\.gnupg|\.git/config|\.claude|\.loome|\.netrc|\.npmrc|\.pypirc|\.kube|\.docker/config|\.env|secret|cred|token|"
     r"passw(or)?d|api[_-]?key|private[_-]?key|\.pem\b|id_(rsa|ed25519)|keychain", re.IGNORECASE)
 _NETWORK = re.compile(
     r"://|\w@[\w.-]+:|(?<![\w./-])(curl|wget|nc|ncat|telnet|ssh|scp|sftp|rsync|ftp|npx|gh|glab|docker|podman|"
@@ -250,21 +250,14 @@ _EXEC = re.compile(r"\b(subprocess|os\.system|os\.popen|os\.exec\w*|popen|eval|e
                    r"xargs|ftplib|smtplib|paramiko)\b|\b(ba|z)?sh\s+-c\b")
 _TEMP_ROOTS = ("/tmp", "/var/folders", "/dev/null", "/dev/stdout", "/dev/stderr")
 
-_SAFE_IMPORTS = frozenset({"pathlib", "re", "json", "sys", "textwrap", "io", "difflib", "collections", "itertools",
-                           "typing", "string", "ast"})
-_PY_DANGER = re.compile(r"\b(os|shutil|subprocess|ctypes|importlib|socket|pty|signal|builtins)\b|rmtree|unlink|rmdir|"
-                        r"\.remove\(|rename|chmod|chown|symlink|expanduser|home\(|environ|getenv|\beval\b|\bexec\b|"
-                        r"\bcompile\b|__import__|getattr|globals|sys\.modules")
-_PY_IMPORT = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.,\s]+?))\s*(?:#.*)?$", re.MULTILINE)
-_HEREDOC_HEAD = re.compile(
-    r"^(?:python3?\s+-|cat\s+>>?\s*(?P<target>\S+))\s*<<-?\s*(?P<q>['\"]?)\\?(?P<tag>\w+)(?P=q)\s*$")
-_SAFE_CMDS = frozenset({"ls", "cat", "head", "tail", "wc", "grep", "rg", "sort", "uniq", "echo", "printf", "pwd",
-                        "true", "false", "test", "[", "basename", "dirname", "diff", "stat", "date", "which", "cut",
-                        "tr", "cd", "find"})
+_HEREDOC_HEAD = re.compile(r"^cat\s+>>?\s*(?P<target>[\w./-]+)\s*<<\s*(?P<q>['\"])(?P<tag>\w+)(?P=q)\s*$")
+_PROTECTED = re.compile(r"(^|/)\.(git|claude|loome)(/|$)", re.IGNORECASE)
+_TOKEN = re.compile(r"^[\w@%+=:,./ -]*$")
+_SAFE_CMDS = frozenset({"ls", "cat", "head", "tail", "wc", "grep", "echo", "pwd", "true", "false", "test", "[",
+                        "basename", "dirname", "diff", "cd"})
 _GIT_SAFE = frozenset({"status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files", "add", "commit",
-                       "cherry", "merge-base", "blame", "describe", "shortlog", "ls-tree", "cat-file", "show-ref"})
+                       "cherry", "merge-base", "describe", "shortlog", "ls-tree", "show-ref"})
 _GIT_BRANCH_OK = frozenset({"--list", "-a", "-r", "-v", "-vv", "--show-current", "--merged", "--no-merged"})
-_FIND_BAD = frozenset({"-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprintf"})
 
 
 def _norm(path: str) -> str:
@@ -290,10 +283,13 @@ def _outside_path(text: str, cwd: str) -> bool:
 
 
 def _token_ok(tok: str, cwd: str) -> bool:
-    """One argument of a shape-proven command stays inside the run and is fully literal."""
-    if tok == "$?" or tok == "$TMPDIR" or tok.startswith("$TMPDIR/"):
+    """One argument of a shape-proven command is plain literal text that stays inside the run."""
+    if tok == "$?":
         return True
-    if any(c in tok for c in "$`\\") or tok.startswith("~") or _PARENT.search(tok):
+    if tok == "$TMPDIR" or tok.startswith("$TMPDIR/"):
+        tok = tok[len("$TMPDIR"):] or "/"
+        return bool(_TOKEN.match(tok)) and not _PARENT.search(tok) and not _PROTECTED.search(tok)
+    if not _TOKEN.match(tok) or _PARENT.search(tok) or _PROTECTED.search(tok) or _CREDENTIAL.search(tok):
         return False
     if tok.startswith("-") and "/" in tok:
         return False
@@ -342,7 +338,7 @@ def _segment_ok(seg: list[str], cwd: str) -> bool:
     if prog == "git":
         while args and args[0] in ("--no-pager", "-C"):
             args = args[2:] if args[0] == "-C" else args[1:]
-        if not args:
+        if not args or any(a.startswith(("--output", "--ext-diff", "--textconv")) for a in args):
             return False
         sub, rest = args[0], args[1:]
         if sub in _GIT_SAFE:
@@ -355,15 +351,11 @@ def _segment_ok(seg: list[str], cwd: str) -> bool:
             return rest == ["list"]
         if sub == "worktree":
             return rest[:1] == ["list"]
-        if sub == "config":
-            return rest[:1] == ["--get"]
         return False
     if prog in ("python3", "python"):
         return args[:2] in (["-m", "unittest"], ["-m", "pytest"])
     if prog == "cd":
         return len(args) == 1 and args[0] != "-"
-    if prog == "find":
-        return not _FIND_BAD.intersection(args)
     return prog in _SAFE_CMDS
 
 
@@ -373,30 +365,22 @@ def _is_multi(command: str, cwd: str) -> bool:
 
 
 def _is_heredoc(command: str, cwd: str) -> bool:
+    """`cat > <plain relative file> <<'TAG'` with an exact terminator line and nothing after it.
+
+    The tag is quoted (the shell expands nothing in the body) and the target is a literal path that is
+    neither protected configuration nor outside the run. Interpreter heredocs (`python3 - <<EOF`) are
+    never proven here: what a script does cannot be read from its text, so they stay `unknown`."""
     head, _, rest = command.partition("\n")
     m = _HEREDOC_HEAD.match(head.strip())
     if not m or not rest:
         return False
     target = m["target"]
-    if target is not None and not (
-            _token_ok(target, cwd) and "$" not in target.replace("$TMPDIR/", "", 1) and ".git" not in target):
+    if target.startswith("-") or _PROTECTED.search(target) or not _token_ok(target, cwd):
         return False
     lines = rest.split("\n")
     if m["tag"] not in lines:
         return False
-    cut = lines.index(m["tag"])
-    body, trailer = "\n".join(lines[:cut]), "\n".join(lines[cut + 1:]).strip()
-    if trailer:
-        return False
-    if target is not None:
-        return True
-    if _PY_DANGER.search(body):
-        return False
-    for frm, imp in _PY_IMPORT.findall(body):
-        mods = [frm] if frm else [x.strip().split(" ")[0] for x in imp.split(",")]
-        if not all(mod.split(".")[0] in _SAFE_IMPORTS for mod in mods if mod):
-            return False
-    return True
+    return not "\n".join(lines[lines.index(m["tag"]) + 1:]).strip()
 
 
 def command_kind(command: str, cwd: str = "") -> str:
@@ -417,6 +401,8 @@ def command_kind(command: str, cwd: str = "") -> str:
 
 
 def _path_kind(path: str, cwd: str) -> str:
+    if _CREDENTIAL.search(path):
+        return "credential"
     if path.startswith("~") or _PARENT.search(path):
         return "outside-path"
     if path.startswith("/") and not _inside_run(path, cwd):

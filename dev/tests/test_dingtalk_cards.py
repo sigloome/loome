@@ -435,8 +435,7 @@ class AutopilotTranslationTests(unittest.TestCase):
         row = {"run_id": "r-1", "worktree": "/w", "branch": "feat/x"}
         its.h6(row, "no_commits")
         its.h4(row, "loome", "main")
-        its.gate(row, [{"tool": "Bash", "_class": "GATE", "source": "host", "command_prefix": "git push", "path_class": "outside"}], True)
-        its.gate(row, [{"tool": "Edit", "_class": "UNKNOWN", "source": "host"}], False)
+        its.gate(row, [{"tool": "Bash", "_class": "GATE", "source": "host", "command_prefix": "git push", "path_class": "outside"}])
         ap._summary_add(self.sr, row, "IN-9", "2026-12-05", [
             {"tool": "Bash", "command_prefix": "npm", "kind": "unknown"}, {"tool": "Read", "path_class": "relative"}])
         ap._denial_summary(self.sr, its, {})
@@ -450,7 +449,7 @@ class AutopilotTranslationTests(unittest.TestCase):
 
     def test_every_fixed_title_and_body_translates(self):
         opened = self.items()
-        self.assertGreaterEqual(len(opened), 6)
+        self.assertGreaterEqual(len(opened), 5)
         for it in opened:
             spec = card.item_card(it)
             for field in (spec["summary"], spec.get("body", "")):

@@ -105,9 +105,8 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
 _GATE_HEADERS = {
     "The host denied these requests and the run must not route around them:": "宿主拒绝了这些请求，任务不得绕过：",
 }
-_SUMMARY_HEADER = ("Unclassified denied requests (not a heredoc or chain shape, not a push, network, credential or "
-                   "outside-path request). Each stays on its run record. To see whether a pattern can be allowed "
-                   "or avoided, use the auditing-permission-prompts skill.")
+_SUMMARY_HEADER = ("Denied requests that could not be classified. Each stays on its run record. To see whether "
+                   "a pattern can be allowed or avoided, use the auditing-permission-prompts skill.")
 _SUMMARY_LINE = re.compile(r"^- (?P<day>\S+) run (?P<run>.+?) x(?P<n>\d+): (?P<tool>.+?)(?P<parts>(?:, (?:command prefix|path class|kind) \S+)*)$")
 _SUMMARY_MORE = re.compile(r"^- \.\.\. (?P<n>\d+) more group\(s\) not listed; each is on its run record$")
 _GATE_LINE = re.compile(r"^- (?P<tool>.+?) \(class (?P<cls>[^,]+), source (?P<src>[^)]*)\)(?:: (?P<parts>.*))?$")
@@ -134,8 +133,7 @@ def _translate_summary_body(body: str) -> str | None:
     lines = body.split("\n")
     if lines[0] != _SUMMARY_HEADER:
         return None
-    out = ["未归类的被拒请求（不是 heredoc 或命令串形状，也不是 push、联网、凭据或越界路径请求）。每条仍记在对应任务上。"
-           "想知道哪些模式可以放行或避免，请用 auditing-permission-prompts 技能。"]
+    out = ["无法归类的被拒请求。每条仍记在对应任务上。想知道哪些模式可以放行或避免，请用 auditing-permission-prompts 技能。"]
     for line in lines[1:]:
         m = _SUMMARY_LINE.match(line)
         if m:
