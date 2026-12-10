@@ -59,6 +59,18 @@ class WalkthroughTaskTests(ChecksTestCase):
         check = self.ccli("add", "--kind", "test", "--title", "Total", "--statement", "passes when the total is right",
                           "--derived-from", task["alias"], "--impl", "tests/test_total.py::test_total")
         self.assertIn(task["id"], json.dumps(check))
+        steps = [(["--set", "root_cause=sign", "--set", "fix_decision=subtract"], {"root_cause": "sign"}),
+                 (["--status", "verifying"], {"status": "verifying"}),
+                 (["--status", "in_progress", "--set", "walkthrough_round=2"],
+                  {"status": "in_progress", "walkthrough_round": 2}),
+                 (["--status", "done"], {"status": "done"}),
+                 (["--status", "cancelled", "--set", "reason=not a bug"],
+                  {"status": "cancelled", "reason": "not a bug"})]
+        for args, want in steps:
+            with self.subTest(args=args):
+                data = self.data_cli("update", task["alias"], *args)["record"]["data"]
+                self.assertEqual({k: data[k] for k in want}, want)
+                self.assertEqual((data["parent"], data["user_words"]), (it["id"], words))
 
 
 class StoreCheckKindTests(ChecksTestCase):

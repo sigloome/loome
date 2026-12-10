@@ -132,6 +132,17 @@ class SkillTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(proc.stdout)["winners"], ["R2_split_by_evidence"])
 
+    def test_walkthrough_skill_trigger_bench_passes_for_the_current_description(self):
+        # TA-10: run dev/bench/skill_triggers again when the description changes.
+        import json, subprocess, sys
+        bench = REPO / "dev/bench/skill_triggers"
+        proc = subprocess.run([sys.executable, "-B", str(bench / "run_bench.py"), "--results",
+                               str(bench / "results_20261210.json")], capture_output=True, text=True)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["failures"], [])
+        self.assertTrue(report["current"], "the description changed: run the bench again")
+        self.assertEqual(proc.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

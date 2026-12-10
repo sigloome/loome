@@ -1,0 +1,21 @@
+{
+  "id": "bench-skill-triggers-v1",
+  "purpose": "TA-10: which skill an agent picks for a message, from the skills' names and descriptions alone. Cases are synthetic.",
+  "skill": "handling-walkthrough-feedback",
+  "pass": "every `apply` case picks the skill and no `skip` case does, in every sample",
+  "cases": [
+    {"id": "mixed-first-round", "side": "apply", "context": "The session built a coupon feature on a feature branch; it is not merged.", "message": "我点了一遍，几个事：1. 为什么一单只能用一张券？2. 满 100 减 20 算成 120 了 3. 按钮改成“立即使用”吧"},
+    {"id": "bugs-and-unclear", "side": "apply", "context": "An order export page is in development on a feature branch and the user has been trying it in the test environment.", "message": "试用下来：导出的文件名是乱码；筛选之后导出的还是全部数据；另外表头那块看着别扭"},
+    {"id": "next-round", "side": "apply", "context": "The agent fixed the first round of remarks on the unmerged feature branch and reported back.", "message": "第 2 条还是不对，到期当天就用不了了。第 4 条可以了。又发现一个：列表翻页之后筛选条件没了，这个是故意的吗？"},
+    {"id": "english-mixed", "side": "apply", "context": "A settings page is being built on a feature branch; the user just tried it locally.", "message": "Went through the page. Why is the save button disabled until I scroll? The avatar upload fails for PNGs, and I'd rather have the sections collapsed by default."},
+    {"id": "acceptance-list", "side": "apply", "context": "The agent said the branch is ready and asked the user to accept it.", "message": "先不通过。登录后没跳回原页面，错误提示是英文的，还有验证码为什么是 4 位不是 6 位？"},
+    {"id": "single-bug", "side": "skip", "context": "A feature is in development on a feature branch.", "message": "金额少了两位小数，修一下"},
+    {"id": "single-question", "side": "skip", "context": "A feature is in development on a feature branch.", "message": "这个接口为什么要分页？"},
+    {"id": "new-requests", "side": "skip", "context": "No work on these has started.", "message": "记几个需求：报表加个导出，首页换一下轮播图，后面再做"},
+    {"id": "production-problems", "side": "skip", "context": "The product is live; no related work is in development.", "message": "线上有用户反馈登录很慢，还有人说收不到短信，查一下原因"},
+    {"id": "design-discussion", "side": "skip", "context": "A technical design is being written; no code exists yet.", "message": "方案里有几个问题：为什么用轮询不用推送？缓存放哪一层？失败重试几次合适？"},
+    {"id": "code-review-comments", "side": "skip", "context": "A colleague reviewed the merge request.", "message": "MR 上有几条评审意见，帮我自查一遍这个改动：命名不统一、少了空值判断、有一处重复代码"},
+    {"id": "flow-status", "side": "skip", "context": "Several background runs exist.", "message": "现在有哪些 run 在跑？哪些在等我回答？"},
+    {"id": "start-work", "side": "skip", "context": "A requirement has been accepted and is ready.", "message": "开始开发这个需求吧，涉及前端和后端两个仓库"}
+  ]
+}
