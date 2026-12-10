@@ -1,5 +1,5 @@
 {
-  "description": "loome's default permission policy: loome's own read-only commands, local commands that neither run project code nor discard work, and the scoped `delivery.py personal-main sync` command (which only updates and pushes the user's own `<prefix>/<user>/master` branch) run without asking; raw pushes, commands that discard changes or branches ask; raw force-pushes are refused. Linters and test runners execute project code, so they are in the local environment profile. Format and layers: install/loome_install/permissions.py.",
+  "description": "loome's default permission policy: loome's own read-only commands, local commands that neither run project code nor discard work, and the scoped `delivery.py personal-main sync` command (which only updates and pushes the user's own `<prefix>/<user>/master` branch) and `delivery.py self-apply` (which pushes `main` of loome's own source checkout only, after its check, safety guard and independent review) run without asking; raw pushes, commands that discard changes or branches ask; raw force-pushes are refused. Linters and test runners execute project code, so they are in the local environment profile. Format and layers: install/loome_install/permissions.py.",
   "commands": {
     "allow": [
       ["python3", "{loome}/install/loome.py", "doctor"], ["python3", "{loome}/install/loome.py", "state-root"],
@@ -12,6 +12,7 @@
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "tasks"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "test", "status"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "test", "policy"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "test", "trigger"],
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "signals", "group"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "select"],
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "personal-main", "status"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "personal-main", "sync"],
+      ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "self-apply"],
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "ports", "list"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "ports", "preflight"],
       ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "lease", "status"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "lease", "check"],
       ["git", "add"], ["git", "apply"], ["git", "branch"], ["git", "bundle"],

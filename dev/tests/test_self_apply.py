@@ -7,7 +7,9 @@ through the real registry with a stub host (review_stub.py).
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import os
 import subprocess
@@ -22,6 +24,7 @@ sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import apply_review  # noqa: E402
+import delivery  # noqa: E402
 import quota_runs  # noqa: E402
 import self_apply  # noqa: E402
 from review_stub import CONFIG, ReviewStub  # noqa: E402
@@ -247,6 +250,77 @@ class ApplyTests(Base):
         subprocess.run(["git", "init", "-q", "-b", "main", str(other)], check=True)
         self.assertIsNone(self_apply.for_tick(str(other), "autopilot/x"))
         self.assertTrue(self_apply.is_loome_checkout(self.repo))
+
+    def test_self_apply_ac15_a_branch_that_gained_commits_meanwhile_is_kept(self):
+        """[SELF-APPLY.AC15] the merged branch is deleted only while it still holds just what was merged."""
+        self.branch()
+        self.branch(name="late", files=(("late.txt", "unreviewed\n"),))
+        late = git(self.repo, "rev-parse", "late")
+        self.during_check = lambda: git(self.repo, "branch", "-f", "autopilot/x", "late")
+        out = self.apply()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(git(self.repo, "rev-parse", "autopilot/x"), late)
+
+
+class CommandTests(Base):
+    """`delivery.py self-apply <branch>`: the same guarded path, started by a person's agent."""
+
+    def command(self, *argv):
+        """Run the command in-process against the recorded checkout; (exit code, envelope)."""
+        record = self.home / ".loome" / "local" / "install-source.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps({"path": str(self.repo)}), encoding="utf-8")
+        out = io.StringIO()
+        real = self_apply.apply
+        with mock.patch.object(self_apply, "apply",
+                               lambda repo, branch: real(repo, branch, run=self.run_cmd, home=self.home)), \
+                contextlib.redirect_stdout(out):
+            code = delivery.main(["self-apply", *argv])
+        return code, json.loads(out.getvalue())
+
+    def test_self_apply_ac16_command_applies_a_branch_of_the_recorded_checkout(self):
+        """[SELF-APPLY.AC16] the command checks, reviews, merges, pushes and reinstalls, whatever the directory."""
+        self.branch(name="feat/x")
+        code, env = self.command("feat/x")
+        self.assertEqual(code, 0, env)
+        self.assertEqual(self.origin_main(), env["data"]["sha"])
+        self.assertTrue(env["data"]["review"])
+        self.assertEqual(self.reinstall_calls(), [["install", "--user"], ["doctor"], ["sync"]])
+
+    def test_self_apply_ac16_command_keeps_the_guard_and_the_review(self):
+        """[SELF-APPLY.AC16] a refusal exits 1 with the gate's code and leaves main and origin alone."""
+        before = self.origin_main()
+        self.branch(name="feat/guarded", files=(("core/permissions.json", "{}\n"),))
+        code, env = self.command("feat/guarded")
+        self.assertEqual((code, env["ok"], env["error"]["code"]), (1, False, "safety_guard"))
+        self.assertEqual(env["error"]["paths"], ["core/permissions.json"])
+        self.branch(name="feat/reviewed")
+        self.stub.behave("say('no verdict')")
+        code, env = self.command("feat/reviewed")
+        self.assertEqual((code, env["error"]["code"]), (1, "review_malformed"))
+        self.assertTrue(env["error"]["review"])
+        self.assertEqual({git(self.repo, "rev-parse", "main"), self.origin_main()}, {before})
+
+    def test_self_apply_ac17_command_takes_only_a_local_branch_other_than_main(self):
+        """[SELF-APPLY.AC17] main, a commit id and an unknown name are usage errors; nothing runs."""
+        for name in ("main", git(self.repo, "rev-parse", "main"), "nope"):
+            code, env = self.command(name)
+            self.assertEqual((code, env["error"]["code"]), (2, "usage"), name)
+        self.assertEqual(self.calls, [])
+
+    def test_self_apply_ac17_command_has_no_way_to_name_another_repository(self):
+        """[SELF-APPLY.AC17] its allow rule is a prefix rule, so no option may widen what it can push."""
+        self.branch(name="feat/x")
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(io.StringIO()):
+            self.command("feat/x", "--repo", str(self.tmp))
+        self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(self.calls, [])
+
+    def test_self_apply_ac18_only_the_scoped_command_is_allowed(self):
+        """[SELF-APPLY.AC18] the policy allows the command and still asks before a raw push."""
+        commands = json.loads((REPO / "core" / "permissions.json").read_text(encoding="utf-8"))["commands"]
+        self.assertIn(["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "self-apply"], commands["allow"])
+        self.assertIn(["git", "push"], commands["ask"])
 
 
 class ReviewTests(Base):

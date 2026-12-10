@@ -808,6 +808,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-push", action="store_true", help="rebuild locally without pushing to remote")
     s.add_argument("--archive", action="store_true", help="tag previous personal main tip under archive/<user>/master/<UTC>-<sha7>")
 
+    s = sub.add_parser(
+        "self-apply",
+        help="apply a finished branch of loome's own repository: check, independent review, merge, push main, reinstall",
+        epilog="Works only on the source checkout this install was made from. Can take up to an hour: run it in the "
+               "background. Exit codes: 0 applied, 1 not applied or not finished (error.code), 2 usage.",
+    )
+    s.add_argument("branch", help="local branch with everything committed")
+
     for name in pure.COMMANDS:
         s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
         s.add_argument("--payload", help="JSON, '-' for stdin (default), or @file")
@@ -1304,6 +1312,8 @@ def run(a):
             prefix=a.prefix, user=a.user, branches=a.branch,
             dry_run=a.dry_run, no_fetch=a.no_fetch, no_push=a.no_push, archive=a.archive,
         )
+    if a.cmd == "self-apply":
+        return self_apply_mod.for_command(feedback_mod._loome_source_checkout(), a.branch), warnings
     if a.cmd == "autopilot":
         return run_autopilot(a)
     if a.cmd == "run" and a.rcmd in ("send", "stop", "retry"):
@@ -2238,7 +2248,7 @@ def main(argv=None) -> int:
         if exc.code == "usage":
             return EXIT_USAGE
         return EXIT_CONFLICT if exc.code == "conflict" else EXIT_ERROR
-    except (testing.TestsError, checks_mod.ChecksError) as exc:
+    except (testing.TestsError, checks_mod.ChecksError, self_apply_mod.SelfApplyError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except leases.LeaseError as exc:

@@ -7,7 +7,8 @@ waiting for the owner's acceptance (H4): rebase onto `main` in a temporary workt
 (`install --user` from the checkout, `doctor`, `sync`), as AGENTS.md "Apply after merge" describes.
 `main` must be checked out, clean and equal to `origin/main`, also after the check and after the
 review. A branch that changes a safety-relevant path (`SAFETY_PATHS`) is never applied. Every failure
-returns a code and detail; the tick then opens H4 with that reason.
+returns a code and detail; the tick then opens H4 with that reason. `delivery.py self-apply <branch>`
+runs the same path for a branch finished in a session (`for_command`).
 
 Standard library only. Every command goes through `run`, so tests can replace it.
 """
@@ -98,6 +99,14 @@ def _checkout_problem(git: Callable[..., subprocess.CompletedProcess]) -> dict |
     return None
 
 
+class SelfApplyError(Exception):
+    """`delivery.py self-apply` did not apply the branch; `code` and `extra` are those of `apply`."""
+
+    def __init__(self, code: str, detail: str, **extra):
+        super().__init__(detail)
+        self.code, self.extra = code, extra
+
+
 def _fail(code: str, detail: str = "", **extra) -> dict:
     return {"ok": False, "code": code, "detail": detail, **extra}
 
@@ -137,6 +146,7 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
         added = git("worktree", "add", "--detach", str(wt), branch)
         if added.returncode != 0:
             return _fail("worktree_failed", _tail(added))
+        tip = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
         rebased = git("rebase", base, cwd=wt, timeout=300)
         if rebased.returncode != 0:
             git("rebase", "--abort", cwd=wt)
@@ -171,7 +181,8 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
     finally:
         git("worktree", "remove", "--force", str(wt))
         shutil.rmtree(tmp, ignore_errors=True)
-    git("branch", "-D", branch)  # merged as rebased commits; the local ref is no longer needed
+    if git("rev-parse", f"refs/heads/{branch}").stdout.strip() == tip:  # commits added meanwhile are not merged
+        git("branch", "-D", branch)  # merged as rebased commits; the local ref is no longer needed
     pushed = git("push", "origin", "main", timeout=STEP_TIMEOUT)
     if pushed.returncode != 0:
         return _fail("push_failed", _tail(pushed), sha=sha, **kept)
@@ -188,3 +199,18 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
 def for_tick(repo: str, branch: str) -> dict | None:
     """The tick's hook: None when `repo` is not loome's own checkout (the owner accepts it, H4)."""
     return apply(repo, branch) if is_loome_checkout(repo) else None
+
+
+def for_command(repo: Path | None, branch: str) -> dict:
+    """`delivery.py self-apply <branch>`. `repo` is the checkout the install was made from, never an
+    argument: the command runs without asking, so nothing on its command line may name another repository."""
+    if repo is None or not is_loome_checkout(repo):
+        raise SelfApplyError("no_checkout", "this install records no loome source checkout on this machine")
+    known = _run(["git", "-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], 60)
+    if branch == "main" or known.returncode != 0:
+        raise SelfApplyError("usage", f"{branch!r} is not a local branch of {repo} to merge into main")
+    out = apply(repo, branch)
+    if not out["ok"]:
+        raise SelfApplyError(out["code"], out["detail"],
+                             **{k: v for k, v in out.items() if k not in ("ok", "code", "detail")})
+    return {k: v for k, v in out.items() if k != "ok"}
