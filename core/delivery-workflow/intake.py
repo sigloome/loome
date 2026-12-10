@@ -375,11 +375,17 @@ def check_decision(item: dict, decision: str, **kw) -> None:
         raise IntakeError(BLOCKED[code][1], BLOCKED[code][0], {"blocked": code})
 
 
-def missing_inputs(decision: str, priority: str | None, reason: str | None) -> list[str]:
-    """What an answer must still bring along: `accept` needs a priority, every other decision a reason."""
+def missing_inputs(decision: str, priority: str | None, reason: str | None, *, asked: bool = False) -> list[str]:
+    """What an answer must still bring along: `accept` needs a priority, every other decision a reason.
+    `asked`: the item waits for answers (`open_questions`), so an accept needs them too, as its reason."""
     if decision == "accept":
-        return [] if priority else ["priority"]
+        return ([] if priority else ["priority"]) + (["reason"] if asked and not reason else [])
     return [] if reason else ["reason"]
+
+
+def _decided_priority(item: dict) -> str | None:
+    """The priority an accepted item already has: accepting it again need not name one."""
+    return item.get("priority") if item["status"] == "accepted" else None
 
 
 def who_to_ask(item: dict) -> str | None:
@@ -493,6 +499,39 @@ def repro_basis(item: dict) -> str:
     return f"{fingerprint(item)}:{item['status']}:{decisions}"
 
 
+def _last_prep(item: dict) -> int:
+    return max((i for i, h in enumerate(item.get("history") or []) if h.get("event") == "prep_recorded"), default=-1)
+
+
+def open_questions(item: dict) -> list[str]:
+    """The questions an accepted auto-start item must have answered before work starts (D-45bb8c5c): its
+    prep asks the owner something, suggests no decision, and no person has decided the item since. A rule
+    that accepts the item answers nothing. Read from fields only, never from what a text says."""
+    prep = item.get("prep") if isinstance(item.get("prep"), dict) else {}
+    if item["status"] != "accepted" or item.get("auto_start") is not True or not prep.get("questions"):
+        return []
+    if (prep.get("digest") or {}).get("decision") or _answer_entry(item):
+        return []
+    return list(prep["questions"])
+
+
+def _answer_entry(item: dict) -> dict | None:
+    """The latest decision a person took after the latest prep."""
+    later = (item.get("history") or [])[_last_prep(item) + 1:]
+    return next((h for h in reversed(later) if h.get("state") == "accepted" and _decides(h)
+                 and not str(h.get("by")).startswith("rule:")), None)
+
+
+def owner_answers(item: dict) -> str | None:
+    """The prep's questions with what the owner said when accepting the item, for the run that does the work."""
+    questions = (item.get("prep") or {}).get("questions") or []
+    reason = (_answer_entry(item) or {}).get("reason")
+    if not questions or not reason:
+        return None
+    return "\n".join(["Asked before the start:", *(f"{i}. {_one_line(q)}" for i, q in enumerate(questions, 1)),
+                      f"The owner answered: {reason}"])
+
+
 def _one_line(text) -> str:
     return " ".join(str(text or "").split())
 
@@ -591,7 +630,9 @@ def hitl_item_fields(row: dict, summary: str | None, questions: list | None = No
     prep's open questions; each quick reply sends "<number or alias> <label>" (a decision, or a request for
     more detail) to the owner's chat with the bot."""
     sug, offer = row["prep"]["digest"], row["offer"]
-    lines = [_suggestion_text(row)]
+    waits = bool(row.get("questions_open"))
+    lines = ["已接受，但开工前需要你先回答下面的问题；选「接受」并写上你的回答，任务就会自动开始。" if waits
+             else _suggestion_text(row)]
     if sug.get("reason"):
         lines.append(f"理由：{_one_line(sug['reason'])}")
     if summary:
@@ -646,6 +687,8 @@ def brief(item: dict) -> dict:
         out["reopen"] = reopen_command(out)
     if item.get("prep"):
         out["prep_state"] = prep_state(item)
+    if open_questions(item):
+        out["questions_open"] = len(open_questions(item))
     if item.get("reports"):
         out["report_count"] = len(item["reports"])
     if item.get("channel_origin"):
@@ -726,6 +769,8 @@ def is_ready(item: dict, blockers: list[dict]) -> bool:
     if item.get("trigger"):
         return False
     if item.get("kind") == "bug" and not item.get("repro"):
+        return False
+    if open_questions(item):
         return False
     return not blockers
 
@@ -1163,7 +1208,7 @@ class Intake:
                 return []
         elif view == "decide":
             eff_bucket = bucket or DEFAULT_BUCKET
-            states = statuses or ["new", "needs_info"]
+            states = statuses or ["new", "needs_info", "accepted"]
             owner = (self.rules or {}).get("owner")
             if not owner:
                 self.notes.append("--view decide needs an owner in the rules file; returning no items")
@@ -1212,8 +1257,10 @@ class Intake:
                 if not owner_related(item, owner) or prep_state(item) == "fresh":
                     continue
             elif view == "decide":
-                if not owner_related(item, owner) or prep_state(item) != "fresh" or decided_after_prep(item):
+                if not owner_related(item, owner) or prep_state(item) != "fresh":
                     continue
+                if not open_questions(item) if item["status"] == "accepted" else decided_after_prep(item):
+                    continue  # an accepted item is here only while it waits for the owner's answers
             elif view == "snoozed":
                 is_snoozed = (
                     (item["status"] == "deferred" and not is_overdue)
@@ -1268,7 +1315,8 @@ class Intake:
         for decision in DECISIONS:
             code = blocked_code(item, decision, kind=digest.get("kind"), target=bool(target), target_closed=closed)
             suggested = decision == digest.get("decision") or (decision == "duplicate" and target)
-            missing = missing_inputs(decision, digest.get("priority"), digest.get("reason") if suggested else None)
+            missing = missing_inputs(decision, digest.get("priority") or _decided_priority(item),
+                                     digest.get("reason") if suggested else None, asked=bool(open_questions(item)))
             if code:
                 blocked[decision] = code
             elif missing:
@@ -1969,8 +2017,8 @@ class Intake:
             closed = self._kept_item(item, digest)[1] if decision == "duplicate" else False
             check_decision(item, decision, kind=kind, target=bool(target), target_closed=closed)
             if decision == "accept":
-                priority = priority or digest.get("priority")
-            for missing in missing_inputs(decision, priority, reason):
+                priority = priority or digest.get("priority") or _decided_priority(item)
+            for missing in missing_inputs(decision, priority, reason, asked=bool(open_questions(item))):
                 raise IntakeError(f"{decision} needs a {missing} (--{missing} or the suggestion's {missing})", "usage")
             if decision == "needs_info":
                 waiting_on = who_to_ask(item)

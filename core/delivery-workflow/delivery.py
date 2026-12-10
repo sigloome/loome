@@ -2043,7 +2043,8 @@ def autopilot_hooks(a) -> dict:
         for b in p["q"].list(None, None, ready=True, auto_start=True):
             item, _ = p["q"].load(b["id"])
             out.append({"id": b["id"], "alias": b.get("alias"), "title": b.get("title"), "kind": b.get("kind"),
-                        "summary": item.get("summary"), "repos": list(item.get("repos") or [])})
+                        "summary": item.get("summary"), "repos": list(item.get("repos") or []),
+                        "answers": intake.owner_answers(item)})
         return out
 
     def start(item_id: str, key: str):

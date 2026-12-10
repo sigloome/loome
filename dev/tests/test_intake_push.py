@@ -170,6 +170,67 @@ class PushBase(unittest.TestCase):
         return [json.loads(x) for x in self.log.read_text().splitlines() if x]
 
 
+class OwnerQuestionsFirstTests(PushBase):
+    """An accepted auto-start item whose prep asks the owner something is not started first (D-45bb8c5c)."""
+
+    AUTO = {**RULES, "rules": [{"id": "owner-any", "when": {"requester": ["$owner"]},
+                                "then": {"priority": "P1", "auto_start": True}}]}
+    QUESTIONS = ["Which storage should it use?", "Who may see it?"]
+
+    def setUp(self):
+        super().setUp()
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", self.AUTO)
+
+    def ready(self):
+        return [r["id"] for r in self.ok("intake", "list", "--ready", "--auto-start")]
+
+    def test_open_questions_hold_the_start_and_go_to_the_owner(self):
+        item = self.add("q1", "pick a storage", "--repo", "repo")
+        self.assertEqual(self.ready(), [item["id"]])  # nothing is known to be open yet
+        self.record(item["alias"], questions=self.QUESTIONS)
+        self.assertEqual(self.ready(), [])
+        self.assertFalse(self.ok("intake", "show", item["alias"])["ready"])
+        row = self.decide_rows()[0]
+        self.assertEqual((row["id"], row["questions_open"]), (item["id"], 2))
+        self.assertEqual(sorted(row["offer"]["choices"]), ["accept", "defer"])
+        self.assertEqual(row["offer"]["inputs"]["accept"], ["reason"])  # the priority is already decided
+        self.assertEqual(self.push()["pushed"], 1)
+        asked = self.hitl_open()[0]
+        self.assertIn("Which storage should it use?", asked["body"])
+        self.assertIn("开工前", asked["body"])
+
+        refused = self.fails("hitl", "answer", asked["id"], "accept", "--by", "alice", code=2, error="usage")
+        self.assertIn("reason", refused["message"])
+        self.assertEqual(hitl.get(self.state, asked["id"])["status"], "open")
+        self.ok("hitl", "answer", asked["id"], "accept", "--by", "alice", "--text", "SQLite; only the owner")
+        self.assertEqual(self.ready(), [item["id"]])
+        self.assertEqual(self.decide_rows(), [])
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            hooks = delivery_mod.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=None))
+            answers = hooks["intake_ready"]()[0]["answers"]
+        self.assertIn("Who may see it?", answers)
+        self.assertIn("SQLite; only the owner", answers)
+
+    def test_a_rule_accepting_after_the_prep_answers_nothing(self):
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", RULES)
+        item = self.processed("q2", "pick a storage", questions=self.QUESTIONS)
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", self.AUTO)
+        self.ok("intake", "apply-rules")
+        self.assertEqual(self.ok("intake", "show", item["alias"])["status"], "accepted")
+        self.assertEqual(self.ready(), [])
+        self.assertEqual([r["id"] for r in self.decide_rows()], [item["id"]])
+
+    def test_no_questions_start_as_before_and_new_ones_hold_again(self):
+        item = self.add("q3", "small thing", "--repo", "repo")
+        self.record(item["alias"])
+        self.assertEqual(self.ready(), [item["id"]])
+        self.assertEqual(self.decide_rows(), [])
+        self.ok("intake", "decide", item["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        self.assertEqual(self.ready(), [item["id"]])
+        self.record(item["alias"], questions=self.QUESTIONS[:1])  # processed again: a new question
+        self.assertEqual(self.ready(), [])
+
+
 class DecideViewTests(PushBase):
     def test_view_selects_owner_related_fresh_new_or_needs_info(self):
         fresh = self.processed("d1", "fresh item", SUGGEST)

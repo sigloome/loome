@@ -1287,6 +1287,7 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     _ignore_result(path)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
+    summary += f"{item['answers']}\n" if item.get("answers") else ""
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], BACKGROUND_PROMPT.format(
         ref=item.get("alias") or item["id"], kind=item.get("kind") or "work", title=item.get("title") or "",
@@ -1568,7 +1569,7 @@ def _new_background(c: _Ctx) -> None:
         run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
         c.store.create_run(run_id, kind="background", status="queued", intake_ref=picked["id"],
                            task_type="implement", start_args={"autopilot": {"item": {
-                               k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos")}}})
+                               k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos", "answers")}}})
         result = _launch_row(c, c.store.get_run(run_id))
         if result == "no_slot":  # nothing happened yet: the row is not worth keeping
             c.store.delete_run(run_id)

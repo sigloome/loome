@@ -62,7 +62,7 @@ flowchart LR
   X -- attempts over max --> M[manual]
 ```
 
-Run statuses are the autopilot's (autopilot design sections 3 and 5): `running`, `waiting` (`wait_reason` `quota` or `human`), `ready` (the runner finished), `manual`. The attempt cap (`quota_attempts`), a quota stop with `auto_continue.enabled` false (`quota_auto_continue_off`), a runner failure, a timeout, no recorded session, and any exception after a row is claimed all end in `manual` with a structural `error_code` (`error_detail` repeats a structural code such as `exit_1`, never agent output); the autopilot raises the H6/HITL item for `manual` rows. A row is never left `running`. One quota resume per tick; `max_attempts` bounds repeats.
+Run statuses are the autopilot's (autopilot design sections 3 and 5): `running`, `waiting` (`wait_reason` `quota` or `human`), `ready` (the runner finished), `manual`. The attempt cap (`quota_attempts`), a quota stop with `auto_continue.enabled` false (`quota_auto_continue_off`), a runner failure, a timeout, no recorded session, and any exception after a row is claimed all end in `manual` with a structural `error_code` (`error_detail` repeats a structural code such as `exit_1`, never agent output; the bounded, redacted final message and host error are in `start_args.last_result`, and a configuration error such as `model_not_found` is the `error_code` itself); the autopilot raises the H6/HITL item for `manual` rows. A row is never left `running`. One quota resume per tick; `max_attempts` bounds repeats.
 
 ## 7. CLI
 

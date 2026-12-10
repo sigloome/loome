@@ -1,0 +1,83 @@
+{
+  "item": {
+    "id": "H-0a1b2c3d",
+    "hitl_type": "permission_admin",
+    "title": "Run IN-7 waits for your answer: 2 question(s)",
+    "body": "导出功能做了一半，还差两个决定。\n\nQuestions:\nq1. [decision] 导出用哪种格式？\n   Why: 需求里没有写。\n   Options: CSV / XLSX\n   Recommended: CSV\nq2. [info] 要导出哪些列？\n\nDone:\n- 读完现有导出代码\n\nLeft:\n- 写文件\n\nRun details:\nRun r-1 is `manual`: needs_decision. It will not be resumed automatically. Worktree: /w; branch: b. Unsaved work in the folder: 2 commit(s) not in the repository, 3 uncommitted or untracked file(s). `save and remove` stores them under a private ref in the repository (nothing is pushed), checks the copy, then removes the folder; if that fails the folder stays. `keep folder` removes nothing. Ignored files are never saved. Also not saved: earlier staged versions of files changed again, commits no branch or tag points to, and submodule contents. Ignored top-level paths: build/, .venv/. `answer and continue` sends your answers to the run, which goes on in the same folder; nothing is removed.",
+    "choices": [
+      "answer and continue",
+      "save and remove",
+      "keep folder"
+    ],
+    "recommended": "answer and continue",
+    "deadline": null,
+    "urgency": "normal",
+    "quick_replies": [],
+    "outcome": {
+      "structured": true,
+      "outcome": "needs_decision",
+      "summary": "导出功能做了一半，还差两个决定。",
+      "done": [
+        "读完现有导出代码"
+      ],
+      "left": [
+        "写文件"
+      ],
+      "evidence": "",
+      "needs": [
+        {
+          "id": "q1",
+          "kind": "decision",
+          "question": "导出用哪种格式？",
+          "why": "需求里没有写。",
+          "options": [
+            "CSV",
+            "XLSX"
+          ],
+          "recommended": "CSV"
+        },
+        {
+          "id": "q2",
+          "kind": "info",
+          "question": "要导出哪些列？",
+          "why": "",
+          "options": [],
+          "recommended": null
+        }
+      ],
+      "message": "",
+      "error": null
+    }
+  },
+  "spec": {
+    "v": 1,
+    "category": "需要你处理",
+    "summary": "任务 IN-7 等你回答 2 个问题",
+    "body": "导出功能做了一半，还差两个决定。\n\n需要你回答：\nq1.（决定）导出用哪种格式？\n原因：需求里没有写。\n选项：CSV / XLSX\n建议：CSV\nq2.（信息）要导出哪些列？\n\n回复「/answer H-0a1b2c3d answer and continue 你对每个问题的回答」，任务就会接着做。\n\n已完成：\n- 读完现有导出代码\n\n还没做：\n- 写文件\n\n任务 r-1 已转人工（需要你做决定，needs_decision），不会自动继续。工作目录：/w；分支：b。目录里未保存的工作：2 个提交尚未进入仓库，3 个未提交或未跟踪的文件。选「保存后删除目录」会把它们存到仓库里的私有引用（不会推送），核对无误后再删除目录；保存失败则保留目录。选「保留目录」什么都不删。被忽略的文件不会保存。另外不会保存：被再次修改的文件的早先暂存版本、没有分支或标签指向的提交、子模块内容。已忽略的顶层路径：build/, .venv/。回答问题后，任务会在原目录里继续，不删任何东西。",
+    "actions": [
+      {
+        "label": "保存后删除目录",
+        "event": "hitl_answer",
+        "context": {
+          "hitl_id": "H-0a1b2c3d",
+          "choice": "save and remove"
+        },
+        "style": "default",
+        "text": "/answer H-0a1b2c3d save and remove"
+      },
+      {
+        "label": "保留目录",
+        "event": "hitl_answer",
+        "context": {
+          "hitl_id": "H-0a1b2c3d",
+          "choice": "keep folder"
+        },
+        "style": "default",
+        "text": "/answer H-0a1b2c3d keep folder"
+      }
+    ],
+    "footer": {
+      "hint": "也可以回复「H-0a1b2c3d 选项」"
+    }
+  }
+}
