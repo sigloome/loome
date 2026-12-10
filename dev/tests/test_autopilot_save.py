@@ -76,6 +76,9 @@ class ChoiceTests(SaveBase):
         self.assertIn("nothing is pushed", body)
         self.assertIn("`keep folder` removes nothing", body)
         self.assertIn("Ignored files are never saved", body)
+        self.assertIn("Also not saved: earlier staged versions of files changed again, commits no branch or tag "
+                      "points to, and submodule contents.", body)
+        self.assertLess(len(body), hitl.MAX_BODY)
 
     def test_ap_save_ac1_body_for_an_unreadable_folder_says_unknown(self):
         """[AP-SAVE.AC1] a folder that cannot be read is reported as unknown, never as clean."""

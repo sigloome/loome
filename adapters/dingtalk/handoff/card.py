@@ -88,11 +88,12 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
                     r"Worktree: (?P<wt>.*?); branch: (?P<br>.*?)\. Unsaved work in the folder: (?P<state>.+?)\. "
                     r"`save and remove` stores them under a private ref in the repository \(nothing is pushed\), "
                     r"checks the copy, then removes the folder; if that fails the folder stays\. "
-                    r"`keep folder` removes nothing\. Ignored files are never saved\."
+                    r"`keep folder` removes nothing\. Ignored files are never saved\. Also not saved: earlier staged "
+                    r"versions of files changed again, commits no branch or tag points to, and submodule contents\."
                     r"(?: Ignored top-level paths: (?P<ign>.*)\.)?$", re.S),
          "任务 {run} 已转人工{because}，不会自动继续。工作目录：{wt}；分支：{br}。目录里未保存的工作：{state}。"
          "选「保存后删除目录」会把它们存到仓库里的私有引用（不会推送），核对无误后再删除目录；保存失败则保留目录。"
-         "选「保留目录」什么都不删。被忽略的文件不会保存。{ign}"),
+         "选「保留目录」什么都不删。被忽略的文件不会保存。另外不会保存：被再次修改的文件的早先暂存版本、没有分支或标签指向的提交、子模块内容。{ign}"),
         (re.compile(r"^Run (?P<run>.+) is `manual`: (?P<code>.+?)\. It will not be resumed automatically\. "
                     r"Worktree: (?P<wt>.*?); branch: (?P<br>.*)\.$", re.S),
          "任务 {run} 已转人工{because}，不会自动继续。工作目录：{wt}；分支：{br}。"),

@@ -283,7 +283,8 @@ class _Items:
             ignored = f" Ignored top-level paths: {', '.join(report['ignored'])}." if report and report["ignored"] else ""
             head += (f" Unsaved work in the folder: {state}. `{SAVE_AND_REMOVE}` stores them under a private ref in "
                      "the repository (nothing is pushed), checks the copy, then removes the folder; if that fails "
-                     f"the folder stays. `{KEEP_FOLDER}` removes nothing. Ignored files are never saved.{ignored}")
+                     f"the folder stays. `{KEEP_FOLDER}` removes nothing. Ignored files are never saved. Also not saved: earlier staged "
+                     f"versions of files changed again, commits no branch or tag points to, and submodule contents.{ignored}")
             choices, recommended = [SAVE_AND_REMOVE, KEEP_FOLDER], SAVE_AND_REMOVE
         return self.open(
             hitl_type="permission_admin", title=f"Run {ref} needs a person ({code})", body=head,
