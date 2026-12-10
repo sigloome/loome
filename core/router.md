@@ -40,6 +40,7 @@ Read this before starting a task in an environment that uses loome. It holds the
 | Reconciling feedback signals, derived checks, regressions, probation proposals, or harness issue drafts, or setting up a reconcile trigger | `reconciling-feedback` |
 | Collecting requests, personal todos, deferred items or follow-ups into intake; triaging intake (do it or not, priority, links, triggers); starting accepted items, completing small chores, or pulling ready auto-start items when idle | `triaging-intake` |
 | Reading or controlling flows with the CLI: overview/status, runs (send, stop, retry), HITL questions (list, answer, flush), leases, quota, the workbench view, recording the verdict on a ready branch (starting accepted intake items stays with `triaging-intake`) | `controlling-flows` |
+| The user walked through work in development and sends several remarks at once (questions, bugs, changes mixed), or the next round of them | `handling-walkthrough-feedback` |
 | Querying, breaking down, linking or progressing requirements and tasks; daily person-day timesheets | `requirements-management` |
 | Starting, continuing, integrating or preparing delivery of a requirement across repos, by engineering phases and gate evidence | `development-workflow` |
 | Choosing between libraries, frameworks or services; build vs buy vs open source; comparing or benchmarking candidates; competitor studies | `surveying-technology-options` |

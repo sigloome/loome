@@ -35,6 +35,10 @@ Bugs and features share one workflow: the same intake, the same phases, the same
 5. **Implement and verify.** As for features. Also: the repro test that failed now passes and stays in the test suite as a regression test. `delivery.py test status <bug>` shows `red_then_green: true`; the bug is fixed exactly when that holds and the item's tests pass ([test-rubric.md](test-rubric.md), TD-4 and TD-5).
 6. **Release and tell the reporter.** After release, notify the reporter and keep a record of it; only then is it done.
 
+## Bugs found while walking through unfinished work
+
+A bug the user reports in a session on a requirement still in development skips intake and gets no iteration of its own: it is a task under that requirement's iteration, reproduced and fixed on its feature branch (skill `handling-walkthrough-feedback`). Root cause, fix decision and regression test apply as above and are kept on the task.
+
 ## Relation to existing parts
 
 A project's own bug-reporting and bug-handover skills (named in its config or guide) still apply for reporting and status handover; this workflow adds the reproduction, root-cause and regression-test evidence.

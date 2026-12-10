@@ -35,7 +35,7 @@ Release branches, environments and task platform details live in `paths.release_
 
 ## Feedback becomes a test first
 
-User feedback (chat, bot, the user's review comments) that reports a defect or testable behaviour gets a red-then-green regression test, registered as a check; untestable feedback is verified by an agent first. Rubric `FB-1`..`FB-3`: [references/feedback-test-first.md](references/feedback-test-first.md).
+User feedback (chat, bot, the user's review comments) that reports a defect or testable behaviour gets a red-then-green regression test, registered as a check; untestable feedback is verified by an agent first. Rubric `FB-1`..`FB-3`: [references/feedback-test-first.md](references/feedback-test-first.md). Several remarks from one walkthrough: skill `handling-walkthrough-feedback`.
 
 ## Conventions
 

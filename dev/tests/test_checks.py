@@ -41,6 +41,26 @@ class ChecksTestCase(TestsTestCase):
         return self.data_cli("add", "decision", "--data", json.dumps(data))["record"]
 
 
+class WalkthroughTaskTests(ChecksTestCase):
+    def test_walkthrough_bug_task_hangs_under_its_iteration_and_sources_a_check(self):
+        # The record shape skill `handling-walkthrough-feedback` relies on (WF-4, WF-7).
+        it = self.data_cli("add", "iteration", "--title", "Feature", "--project", "demo")["record"]
+        words = "the total is `wrong` by $5"
+        fields = self.repo / "fields.json"
+        fields.write_text(json.dumps({"work_type": "bug", "walkthrough_round": 1, "base_branch": "feat/x",
+                                      "user_words": words}), encoding="utf-8")
+        task = self.data_cli(
+            "add", "task", "--title", "Total is wrong", "--project", "demo", "--parent", it["id"],
+            "--status", "in_progress", "--repo", "app", "--data", f"@{fields}")["record"]
+        self.assertEqual(
+            [task["data"][k] for k in ("work_type", "walkthrough_round", "base_branch", "user_words")],
+            ["bug", 1, "feat/x", words])
+        self.assertEqual([t["id"] for t in self.ok("tasks", it["id"])["tasks"]], [task["id"]])
+        check = self.ccli("add", "--kind", "test", "--title", "Total", "--statement", "passes when the total is right",
+                          "--derived-from", task["alias"], "--impl", "tests/test_total.py::test_total")
+        self.assertIn(task["id"], json.dumps(check))
+
+
 class StoreCheckKindTests(ChecksTestCase):
     def test_store_check_kind_validation_alias_and_shared_export(self):
         dec = self.add_decision()
