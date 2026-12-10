@@ -18,7 +18,7 @@ Read the requirement and acceptance criteria first; when there is a scope declar
 | SC-6 | Inconsistent with the scope declaration: did what the declaration said not to do, or went beyond the declaration without explaining why | Local addition (scope declaration) | Must-fix |
 | SC-7 | Cross-file changes without a scope declaration | Local addition (scope declaration) | Suggestion |
 | SC-8 | Included pre-existing working-tree changes unrelated to this task | Local addition (working-tree convention) | Must-fix |
-| SC-9 | Invented behaviour: a behaviour the requirement and recorded decisions do not address differs from its pre-change behaviour; restore the existing behaviour, or raise it as an open product decision when there is none or keeping it conflicts (`EB-1`..`EB-3` in `<loome>/core/rules/change-scope.md`) | Local addition (user rule, 2026-12-09) | Must-fix |
+| SC-9 | Invented behaviour: a behaviour the requirement and recorded decisions do not address differs from its pre-change behaviour; restore the existing behaviour, or raise it as an open product decision when there is none or keeping it conflicts (`EB-1`..`EB-3` in `<loome>/core/rules/change-scope.md`). Also: new logic that duplicates or departs from existing logic for the same job with no requirement or decision behind it (`EB-4`) | Local addition (user rules, 2026-12-09 and 2026-12-10) | Must-fix |
 
 Do not report: related syncs the project rules require; comments, docs and tests that must be synced after changing behavior; process documents the project workflow forces to be produced (such as OpenSpec's proposal and tasks).
 
