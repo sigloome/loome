@@ -728,13 +728,14 @@ class FinishedTests(Base):
 
         def hook(r, b):
             calls.append((r, b))
-            return {"ok": True, "sha": "abc123"}
+            return {"ok": True, "sha": "abc123", "review": "autopilot/reviews/r.json"}
         out = self.tick(self_apply=hook)
         self.tick(self_apply=hook)
         self.assertEqual(calls, [(repo, "autopilot/x")])
         self.assertEqual(out["applied"], [{"run_id": "r1", "sha": "abc123"}])
         self.assertEqual(self.open_items("H4"), [])
         self.assertEqual(self.row("r1")["start_args"]["autopilot"]["applied"], "abc123")
+        self.assertEqual(self.row("r1")["start_args"]["autopilot"]["review"], "autopilot/reviews/r.json")
         self.assertFalse(path.exists())
 
     def test_ap_tick_self_apply_failure_or_guard_opens_h4_saying_why(self):
@@ -760,6 +761,17 @@ class FinishedTests(Base):
                       next(b for b in bodies if "autopilot/b" in b))
         self.assertIn("not applied automatically: apply_error (RuntimeError: boom)",
                       next(b for b in bodies if "autopilot/c" in b))
+
+    def test_ap_tick_self_apply_review_findings_reach_the_h4_body_and_the_row(self):
+        """[SELF-APPLY.AC10] D-2d0de44c: must-fix findings open H4 listing them; the row keeps the verdict's path."""
+        self.item_row("r1", "ready")
+        out = self.tick(self_apply=lambda _r, _b: {
+            "ok": False, "code": "review_must_fix", "detail": "1 must-fix: b.txt:1: wrong value",
+            "review": "autopilot/reviews/r.json"})
+        self.assertEqual(out["applied"], [])
+        self.assertIn("not applied automatically: review_must_fix (1 must-fix: b.txt:1: wrong value)",
+                      self.open_items("H4")[0]["body"])
+        self.assertEqual(self.row("r1")["start_args"]["autopilot"]["review"], "autopilot/reviews/r.json")
 
     def test_ap_tick_self_apply_none_keeps_the_plain_h4(self):
         """[SELF-APPLY.AC8] the hook returns None (not loome's repository): the usual H4, nothing said about applying."""
@@ -1139,6 +1151,19 @@ class HooksTests(DeliveryTestCase):
         hook = self.hooks()["self_apply"]
         self.assertIs(hook, self_apply.for_tick)
         self.assertIsNone(hook(str(self.repo), "autopilot/x"))
+
+    def test_ap_tick_self_apply_hook_goes_through_the_review_gate(self):
+        """[SELF-APPLY.AC8] D-2d0de44c: the wired hook applies with the review gate, which has no off switch."""
+        import apply_review
+        import inspect
+        import self_apply
+        hook, seen = self.hooks()["self_apply"], []
+        with mock.patch.object(self_apply, "is_loome_checkout", lambda _p: True), \
+                mock.patch.object(self_apply, "apply", lambda *a, **k: seen.append((a, k))):
+            hook("/x", "autopilot/x")
+        self.assertEqual(seen, [(("/x", "autopilot/x"), {})])
+        self.assertIs(self_apply.review_gate, apply_review.review)
+        self.assertEqual(list(inspect.signature(self_apply.apply).parameters), ["repo", "branch", "run", "home"])
 
     def test_ap_tick_intake_label_closure_gives_the_number_else_alias_else_none(self):
         """[AP-TICK.AC29] the label hook names an item by its number (alias when it has none); unknown ids give None."""

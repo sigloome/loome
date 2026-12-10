@@ -22,6 +22,7 @@ class ClaudeRunner:
 
     host = "claude-code"
     assigns_session_id = True  # `--session-id` lets the scheduler record the session before launch
+    read_only_tools = ("Read", "Grep", "Glob")  # tools of a restricted run that can only read files in its cwd
 
     def build_argv(self, request: RunnerRequest, binary: Path | str | None = None) -> list[str]:
         exe = str(binary) if binary is not None else self.binary()

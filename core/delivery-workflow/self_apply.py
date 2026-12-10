@@ -1,12 +1,13 @@
-"""Apply a finished autopilot branch of loome's own repository (decision D-4ba728c7).
+"""Apply a finished autopilot branch of loome's own repository (decisions D-4ba728c7, D-2d0de44c).
 
 When an autopilot run's repository is the loome source checkout, its branch is applied instead of
 waiting for the owner's acceptance (H4): rebase onto `main` in a temporary worktree, run
-`dev/check.sh --changed <main>` (must print PASS), fast-forward `main`, push `origin main`, then
-reinstall (`install --user` from the checkout, `doctor`, `sync`), as AGENTS.md "Apply after merge"
-describes. `main` must be checked out, clean and equal to `origin/main`. A branch that changes a
-safety-relevant path (`SAFETY_PATHS`) is never applied. Every failure returns a code and detail; the
-tick then opens H4 with that reason.
+`dev/check.sh --changed <main>` (must print PASS), have a fresh agent review exactly those commits
+(apply_review.py, no must-fix item), fast-forward `main`, push `origin main`, then reinstall
+(`install --user` from the checkout, `doctor`, `sync`), as AGENTS.md "Apply after merge" describes.
+`main` must be checked out, clean and equal to `origin/main`, also after the check and after the
+review. A branch that changes a safety-relevant path (`SAFETY_PATHS`) is never applied. Every failure
+returns a code and detail; the tick then opens H4 with that reason.
 
 Standard library only. Every command goes through `run`, so tests can replace it.
 """
@@ -20,6 +21,8 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Callable
+
+from apply_review import review as review_gate
 
 CHECK_TIMEOUT = 1800
 STEP_TIMEOUT = 600
@@ -50,6 +53,7 @@ SAFETY_PATHS = (
     "*credential*",
     "core/delivery-workflow/signals.py",  # sensitive-data detection (G1)
     "core/delivery-workflow/self_apply.py",  # this guard
+    "core/delivery-workflow/apply_review.py",  # the independent review gate
     "dev/bench/arms/*",                # copies the owner's permission rules and reads secrets for bench arms
     "dev/check.sh",                    # the merge check itself
     "dev/run_tests.py",
@@ -98,8 +102,8 @@ def _fail(code: str, detail: str = "", **extra) -> dict:
 
 
 def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | None = None) -> dict:
-    """Rebase, check, fast-forward, push and reinstall. `{"ok": True, "sha": ...}` or a failure
-    (`code`, `detail`; `sha` once `main` moved). Nothing is forced; a failure leaves `main` as is
+    """Rebase, check, review, fast-forward, push and reinstall. `{"ok": True, "sha": ...}` or a failure
+    (`code`, `detail`; `sha` once `main` moved; `review`, the kept verdict). Nothing is forced; a failure leaves `main` as is
     unless the code says it was merged."""
     repo = Path(repo)
     home = home or Path.home()
@@ -107,13 +111,23 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
     def git(*args: str, timeout: int = 60, cwd: Path = repo) -> subprocess.CompletedProcess:
         return run(["git", "-C", str(cwd), *args], timeout)
 
+    def moved(base: str) -> dict | None:
+        """A failure unless `main` and `origin/main` are still `base` and the checkout is clean."""
+        fetched = git("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
+        if fetched.returncode != 0:
+            return _fail("fetch_failed", _tail(fetched))
+        if {git("rev-parse", ref).stdout.strip() for ref in ("main", "FETCH_HEAD")} != {base}:
+            return _fail("main_moved", "main or origin/main moved meanwhile; the branch needs a new check and review")
+        return _checkout_problem(git)
+
     problem = _checkout_problem(git)
     if problem:
         return problem
     fetched = git("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
     if fetched.returncode != 0:
         return _fail("fetch_failed", _tail(fetched))
-    if git("rev-parse", "main").stdout.strip() != git("rev-parse", "FETCH_HEAD").stdout.strip():
+    base = git("rev-parse", "main").stdout.strip()
+    if base != git("rev-parse", "FETCH_HEAD").stdout.strip():
         return _fail("main_not_synced", "main and origin/main differ; sync them first")
     tmp = Path(tempfile.mkdtemp(prefix="loome-self-apply-"))
     wt = tmp / "wt"
@@ -121,13 +135,14 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
         added = git("worktree", "add", "--detach", str(wt), branch)
         if added.returncode != 0:
             return _fail("worktree_failed", _tail(added))
-        rebased = git("rebase", "main", cwd=wt, timeout=300)
+        rebased = git("rebase", base, cwd=wt, timeout=300)
         if rebased.returncode != 0:
             git("rebase", "--abort", cwd=wt)
             return _fail("rebase_conflict", _tail(rebased))
-        base = git("rev-parse", "main").stdout.strip()
+        # Fixed before the branch's own tests run: what is guarded, reviewed and merged is this commit.
+        sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
         # No rename detection and NUL-separated: a moved or oddly named file cannot slip past the guard.
-        changed = git("diff", "--name-only", "--no-renames", "-z", f"{base}..HEAD", cwd=wt)
+        changed = git("diff", "--name-only", "--no-renames", "-z", f"{base}..{sha}", cwd=wt)
         if changed.returncode != 0:
             return _fail("diff_failed", _tail(changed))
         hits = guard_hits([p for p in changed.stdout.split("\0") if p])
@@ -136,30 +151,36 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
         check = run(["sh", str(wt / "dev" / "check.sh"), "--changed", base], CHECK_TIMEOUT)
         if check.returncode != 0 or PASS_LINE not in (check.stdout or ""):
             return _fail("check_failed", _tail(check))
-        sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
-        problem = _checkout_problem(git)  # again: the check can take long
+        problem = moved(base)  # again: the check can take long, and a stale branch is not worth a review
         if problem:
             return problem
+        reviewed = review_gate(repo, base, sha)
+        if reviewed.get("ok") is not True:
+            return reviewed
+        kept = {"review": reviewed["review"]}
+        problem = moved(base)  # and the review too: only what was reviewed, onto what it was reviewed against
+        if problem:
+            return {**problem, **kept}
         merged = git("merge", "--ff-only", sha)
         if merged.returncode != 0:
-            return _fail("merge_failed", _tail(merged))
+            return _fail("merge_failed", _tail(merged), **kept)
         if git("rev-parse", "main").stdout.strip() != sha:
-            return _fail("merge_failed", "main did not move to the checked commit")
+            return _fail("merge_failed", "main did not move to the checked commit", **kept)
     finally:
         git("worktree", "remove", "--force", str(wt))
         shutil.rmtree(tmp, ignore_errors=True)
     git("branch", "-D", branch)  # merged as rebased commits; the local ref is no longer needed
     pushed = git("push", "origin", "main", timeout=STEP_TIMEOUT)
     if pushed.returncode != 0:
-        return _fail("push_failed", _tail(pushed), sha=sha)
+        return _fail("push_failed", _tail(pushed), sha=sha, **kept)
     py, installed = sys.executable, home / ".loome" / "install" / "loome.py"
     for step, argv in (("install", [py, str(repo / "install" / "loome.py"), "install", "--user"]),
                        ("doctor", [py, str(installed), "doctor"]),
                        ("sync", [py, str(installed), "sync"])):
         proc = run(argv, STEP_TIMEOUT)
         if proc.returncode != 0:
-            return _fail(f"{step}_failed", _tail(proc), sha=sha)
-    return {"ok": True, "sha": sha}
+            return _fail(f"{step}_failed", _tail(proc), sha=sha, **kept)
+    return {"ok": True, "sha": sha, **kept}
 
 
 def for_tick(repo: str, branch: str) -> dict | None:

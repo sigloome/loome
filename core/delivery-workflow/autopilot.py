@@ -24,7 +24,8 @@ queued messages of a stopped row into a resume prompt; `retry` re-queues a faile
 interrupted row; `stop` marks a running row `manual` (code `stopped`) before it signals the process.
 
 A ready branch of loome's own repository is applied by the `self_apply` hook (self_apply.py,
-D-4ba728c7) instead of waiting for acceptance; H4 opens only when that fails or its guard trips.
+D-4ba728c7) instead of waiting for acceptance, once its check and an independent review pass
+(D-2d0de44c); H4 opens only when one of them, the guard or a later step stops it.
 
 Only background rows are the tick's. Bot-queued chat runs are left alone for now: starting or
 resuming one needs a later step that delivers the final reply (the run table keeps no result
@@ -1133,6 +1134,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     opened.append(items.h6(row, code)["id"])
                 else:  # the branch is a local ref in the real repository now; the clone is not needed
                     applied = _self_apply(self_apply, row, ap)
+                    if applied and applied.get("review"):  # the kept verdict, relative to the state root
+                        ap["review"] = applied["review"]
                     if applied is not None and applied.get("ok"):
                         ap["applied"] = applied["sha"]
                         out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"]})
