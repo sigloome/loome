@@ -123,6 +123,7 @@
           {"from": "core/(workflow/(plugins|registry)|runner/port)\\.py", "to": "dev/tests/test_plugins.py"},
           {"from": "dev/tests/plugin_harness\\.py", "to": "dev/tests/test_plugins.py"},
           {"from": "core/delivery-workflow/(autopilot|quota_runs|delivery|self_apply|apply_review)\\.py", "to": "dev/tests/test_autopilot_tick.py"},
+          {"from": "core/delivery-workflow/autopilot\\.py", "to": "dev/tests/test_autopilot_save.py"},
           {"from": "core/delivery-workflow/(self_apply|apply_review|quota_runs|scheduling)\\.py", "to": "dev/tests/test_self_apply.py"},
           {"from": "(core/runner/.*|adapters/claude-code/runner/.*|dev/tests/review_stub\\.py)", "to": "dev/tests/test_self_apply.py"},
           {"from": "adapters/(macos|claude-code)/.*", "to": "dev/tests/test_autopilot_tick.py"},

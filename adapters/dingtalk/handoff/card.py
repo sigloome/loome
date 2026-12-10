@@ -34,6 +34,7 @@ CATEGORY = {
 # always carries the original choice; only the button label is translated. Other choices show as is.
 CHOICE_LABEL = {
     "accept": "接受", "rework": "返工", "keep waiting": "继续等待", "do not": "不要", "noted": "知道了",
+    "save and remove": "保存后删除目录", "keep folder": "保留目录",
     "decline": "拒绝", "defer": "推迟", "duplicate": "重复", "needs_info": "待补充",
 }
 
@@ -84,6 +85,15 @@ _REPRO_REASONS = (
 BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "permission_admin": (
         (re.compile(r"^Run (?P<run>.+) is `manual`: (?P<code>.+?)\. It will not be resumed automatically\. "
+                    r"Worktree: (?P<wt>.*?); branch: (?P<br>.*?)\. Unsaved work in the folder: (?P<state>.+?)\. "
+                    r"`save and remove` stores them under a private ref in the repository \(nothing is pushed\), "
+                    r"checks the copy, then removes the folder; if that fails the folder stays\. "
+                    r"`keep folder` removes nothing\. Ignored files are never saved\."
+                    r"(?: Ignored top-level paths: (?P<ign>.*)\.)?$", re.S),
+         "任务 {run} 已转人工{because}，不会自动继续。工作目录：{wt}；分支：{br}。目录里未保存的工作：{state}。"
+         "选「保存后删除目录」会把它们存到仓库里的私有引用（不会推送），核对无误后再删除目录；保存失败则保留目录。"
+         "选「保留目录」什么都不删。被忽略的文件不会保存。{ign}"),
+        (re.compile(r"^Run (?P<run>.+) is `manual`: (?P<code>.+?)\. It will not be resumed automatically\. "
                     r"Worktree: (?P<wt>.*?); branch: (?P<br>.*)\.$", re.S),
          "任务 {run} 已转人工{because}，不会自动继续。工作目录：{wt}；分支：{br}。"),
         (re.compile(r"^Preparing a run directory for item (?P<ref>.+) failed (?P<n>\d+) times in a row "
@@ -94,6 +104,16 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
         (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
                     r"It has commits and nothing was pushed, merged or deployed; the run directory was removed\.$", re.S),
          "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。分支上有提交，尚未推送、合并或部署；运行目录已清理。"),
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"It has commits and nothing was pushed, merged or deployed; its uncommitted work was saved as "
+                    r"(?P<ref>\S+) and the run directory was removed\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。分支上有提交，尚未推送、合并或部署；"
+         "未提交的改动已先保存为 {ref}，运行目录已清理。"),
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"It has commits and nothing was pushed, merged or deployed; the run directory was kept because "
+                    r"its uncommitted work could not be saved \((?P<code>.+)\)\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。分支上有提交，尚未推送、合并或部署；"
+         "未提交的改动没能保存（{code}），所以运行目录已保留。"),
     ),
     "triage_decision": (
         (re.compile(r"^(?P<reason>.+?) Run (?P<run>\S+); the autopilot does not try again\. Suggested decision: "
@@ -162,6 +182,16 @@ def _translate_gate_body(body: str) -> str | None:
     return "\n".join(out)
 
 
+_UNSAVED = re.compile(r"^(?P<c>\d+) commit\(s\) not in the repository, (?P<f>\d+) uncommitted or untracked file\(s\)$")
+
+
+def _translate_unsaved(state: str) -> str:
+    m = _UNSAVED.match(state)
+    if m:
+        return f"{m['c']} 个提交尚未进入仓库，{m['f']} 个未提交或未跟踪的文件"
+    return "无法读取目录，未知" if state.startswith("unknown") else state
+
+
 def _translate_reason(reason: str) -> str:
     for pattern, template in _REPRO_REASONS:
         m = pattern.match(reason)
@@ -185,6 +215,9 @@ def _body_text(item: dict[str, Any]) -> str:
             groups = m.groupdict()
             if "reason" in groups:
                 groups["reason"] = _translate_reason(groups["reason"])
+            if "state" in groups:
+                groups["state"] = _translate_unsaved(groups["state"])
+                groups["ign"] = f"已忽略的顶层路径：{groups['ign']}。" if groups.get("ign") else ""
             return template.format(**_reason_groups(groups))
     return body
 

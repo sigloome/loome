@@ -2,12 +2,13 @@
   "item": {
     "id": "H-0a1b2c3d",
     "hitl_type": "permission_admin",
-    "title": "Run IN-7 needs a person (no_commits)",
-    "body": "Run r-1 is `manual`: no_commits. It will not be resumed automatically. Worktree: /w; branch: b.",
+    "title": "Run IN-7 needs a person (branch_pushed)",
+    "body": "Run r-1 is `manual`: branch_pushed. It will not be resumed automatically. Worktree: /w; branch: b. Unsaved work in the folder: 2 commit(s) not in the repository, 3 uncommitted or untracked file(s). `save and remove` stores them under a private ref in the repository (nothing is pushed), checks the copy, then removes the folder; if that fails the folder stays. `keep folder` removes nothing. Ignored files are never saved. Ignored top-level paths: build/, .venv/.",
     "choices": [
-      "keep waiting"
+      "save and remove",
+      "keep folder"
     ],
-    "recommended": "keep waiting",
+    "recommended": "save and remove",
     "deadline": null,
     "urgency": "normal",
     "quick_replies": []
@@ -15,18 +16,28 @@
   "spec": {
     "v": 1,
     "category": "需要你处理",
-    "summary": "任务 IN-7 需要人工处理：分支上没有新提交",
-    "body": "任务 r-1 已转人工（分支上没有新提交，no_commits），不会自动继续。工作目录：/w；分支：b。",
+    "summary": "任务 IN-7 需要人工处理：分支已经推送过",
+    "body": "任务 r-1 已转人工（分支已经推送过，branch_pushed），不会自动继续。工作目录：/w；分支：b。目录里未保存的工作：2 个提交尚未进入仓库，3 个未提交或未跟踪的文件。选「保存后删除目录」会把它们存到仓库里的私有引用（不会推送），核对无误后再删除目录；保存失败则保留目录。选「保留目录」什么都不删。被忽略的文件不会保存。已忽略的顶层路径：build/, .venv/。",
     "actions": [
       {
-        "label": "继续等待（建议）",
+        "label": "保存后删除目录（建议）",
         "event": "hitl_answer",
         "context": {
           "hitl_id": "H-0a1b2c3d",
-          "choice": "keep waiting"
+          "choice": "save and remove"
         },
         "style": "primary",
-        "text": "/answer H-0a1b2c3d keep waiting"
+        "text": "/answer H-0a1b2c3d save and remove"
+      },
+      {
+        "label": "保留目录",
+        "event": "hitl_answer",
+        "context": {
+          "hitl_id": "H-0a1b2c3d",
+          "choice": "keep folder"
+        },
+        "style": "default",
+        "text": "/answer H-0a1b2c3d keep folder"
       }
     ],
     "footer": {

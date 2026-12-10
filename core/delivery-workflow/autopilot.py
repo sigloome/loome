@@ -44,6 +44,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -267,25 +268,42 @@ class _Items:
         return item
 
     def h6(self, row: dict, code: str) -> dict:
+        """The question for a manual run. An item run's folder is only removed on `save and remove`, which
+        saves its work first (D-0795a2fe). A repro run's folder is removed after the run whatever is
+        answered (`_repro_finished`), so that one keeps the single "keep waiting" choice."""
         ref = self.ref(row)
+        head = (f"Run {row['run_id']} is `manual`: {code}. It will not be resumed automatically. "
+                f"Worktree: {row.get('worktree') or '-'}; branch: {row.get('branch') or '-'}.")
+        choices, recommended = ["keep waiting"], "keep waiting"
+        if not _ap(_sa(row)).get("repro"):
+            report = _work_report(row, _ap(_sa(row)))
+            state = ("unknown (the folder could not be read)" if report is None else
+                     f"{report['commits']} commit(s) not in the repository, {report['files']} uncommitted or "
+                     "untracked file(s)")
+            ignored = f" Ignored top-level paths: {', '.join(report['ignored'])}." if report and report["ignored"] else ""
+            head += (f" Unsaved work in the folder: {state}. `{SAVE_AND_REMOVE}` stores them under a private ref in "
+                     "the repository (nothing is pushed), checks the copy, then removes the folder; if that fails "
+                     f"the folder stays. `{KEEP_FOLDER}` removes nothing. Ignored files are never saved.{ignored}")
+            choices, recommended = [SAVE_AND_REMOVE, KEEP_FOLDER], SAVE_AND_REMOVE
         return self.open(
-            hitl_type="permission_admin", title=f"Run {ref} needs a person ({code})",
-            body=(f"Run {row['run_id']} is `manual`: {code}. It will not be resumed automatically. "
-                  f"Worktree: {row.get('worktree') or '-'}; branch: {row.get('branch') or '-'}."),
-            choices=["keep waiting"], recommended="keep waiting", urgency="normal",
+            hitl_type="permission_admin", title=f"Run {ref} needs a person ({code})", body=head,
+            choices=choices, recommended=recommended, urgency="normal",
             origin=_item_origin(row["run_id"]), gate="H6")
 
-    def h4(self, row: dict, repo: str, base: str, applied: dict | None = None) -> dict:
-        """`applied`: the failed self-apply result of a loome branch (`self_apply.apply`), said in the body."""
+    def h4(self, row: dict, repo: str, base: str, applied: dict | None = None, folder: str | None = None) -> dict:
+        """`applied`: the failed self-apply result of a loome branch (`self_apply.apply`), said in the body.
+        `folder`: what became of the run directory when it was not simply removed (its work saved, or kept)."""
         ref = self.ref(row)
+        gone = folder or "the run directory was removed."
         if applied is None:
-            state = "It has commits and nothing was pushed, merged or deployed; the run directory was removed."
+            state = f"It has commits and nothing was pushed, merged or deployed; {gone}"
         elif applied.get("sha"):
             state = (f"It was merged to main as {applied['sha']}, but applying it stopped: {applied.get('code')}"
-                     f" ({applied.get('detail') or '-'}). Finish or undo that step by hand.")
+                     f" ({applied.get('detail') or '-'}). Finish or undo that step by hand."
+                     + (f" {folder[0].upper()}{folder[1:]}" if folder else ""))
         else:
             state = (f"It was not applied automatically: {applied.get('code')} ({applied.get('detail') or '-'}); "
-                     "nothing was pushed, merged or deployed; the run directory was removed.")
+                     f"nothing was pushed, merged or deployed; {gone}")
         return self.open(
             hitl_type="acceptance_release", title=f"Branch ready for {ref}",
             body=f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, base {base}. " + state,
@@ -722,6 +740,301 @@ def _bring_back(row: dict, ap: dict) -> str | None:
         return None if have.stdout.strip() == head.stdout.strip() else "branch_exists"
     got = _git(repo, "fetch", "--quiet", str(clone), f"{branch}:{branch}", timeout=300)
     return None if got is not None and got.returncode == 0 else "fetch_back_failed"
+
+
+# -- saving a run folder's work before it is deleted (D-0795a2fe) -----------------------------
+#
+# A run folder is a clone without a remote and may hold the only copy of the work: commits never
+# brought back, uncommitted changes, untracked files. Work from an agent run is untrusted, so the
+# clone is read through git plumbing only, with every setting that could run its code forced off
+# (hooks, fsmonitor, filters, replace refs, alternate-refs command), a throwaway index, explicit
+# `--git-dir`/`--work-tree` and a scrubbed environment. Files are hashed raw (`--no-filters`), and
+# symlinks are stored as links, never followed.
+
+SAVE_AND_REMOVE, KEEP_FOLDER = "save and remove", "keep folder"
+SAVED_PREFIX = "refs/loome/saved/"          # private: not refs/heads, so neither pushed nor a finished branch
+SNAPSHOT_REF = "refs/loome-save/snapshot"   # temporary ref inside the clone, only to fetch from
+MAX_SAVE_BYTES = 1 << 30                    # more uncommitted or new data than this is not copied
+MAX_SCAN_BYTES = 1 << 20                    # a file larger than this is not scanned for private keys
+_ZERO = "0" * 40
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+_DATE = "2000-01-01T00:00:00+0000"          # fixed, so saving the same state twice gives the same commit
+_NEUTRAL = ("core.fsmonitor=false", "core.hooksPath=/dev/null", "core.alternateRefsCommand=",
+            "core.untrackedCache=false", "core.sparseCheckout=false", "core.splitIndex=false",
+            "commit.gpgSign=false", "protocol.ext.allow=never")
+
+
+class _SaveError(Exception):
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code, self.detail = code, detail
+
+
+def _save_env(**extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1",
+               GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_AUTHOR_NAME="loome autopilot",
+               GIT_AUTHOR_EMAIL="autopilot@loome.invalid", GIT_COMMITTER_NAME="loome autopilot",
+               GIT_COMMITTER_EMAIL="autopilot@loome.invalid", GIT_AUTHOR_DATE=_DATE, GIT_COMMITTER_DATE=_DATE)
+    env.update(extra)
+    return env
+
+
+def _neutral() -> list[str]:
+    return [a for key in _NEUTRAL for a in ("-c", key)]
+
+
+class _Clone:
+    """Git access to an untrusted clone (see the block comment above)."""
+
+    def __init__(self, root: str | Path, index: Path):
+        self.root = Path(root)
+        gd = self.root / ".git"
+        if gd.is_symlink() or not gd.is_dir():
+            raise _SaveError("clone_unreadable", ".git is not a plain directory")
+        self.gd, self.index = gd, index
+
+    def git(self, *args: str, input: bytes | None = None, use_index: bool = False, ok: tuple[int, ...] = (0,),
+            cwd: bool = False) -> bytes:
+        extra = {"GIT_INDEX_FILE": str(self.index)} if use_index else {}
+        argv = ["git", f"--git-dir={self.gd}", f"--work-tree={self.root}", *_neutral(), *args]
+        try:
+            p = subprocess.run(argv, input=input, capture_output=True, timeout=900, env=_save_env(**extra),
+                               cwd=str(self.root) if cwd else None)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise _SaveError("git_failed", f"{args[0]}: {type(exc).__name__}") from exc
+        if p.returncode not in ok:
+            raise _SaveError("git_failed", f"{args[0]}: {p.stderr.decode(errors='replace').strip()[:200]}")
+        return p.stdout if p.returncode == 0 else b""
+
+    def head(self) -> str | None:
+        """HEAD's commit; None for an unborn branch; anything unreadable raises."""
+        got = self.git("rev-parse", "--verify", "-q", "HEAD^{commit}", ok=(0, 1)).decode().strip()
+        if got:
+            return got
+        self.git("symbolic-ref", "-q", "HEAD")  # raises unless HEAD names a branch (so it is unborn)
+        return None
+
+
+def _names(raw: bytes) -> list[str]:
+    return [n.decode("utf-8", "surrogateescape") for n in raw.split(b"\0") if n]
+
+
+def _lstat(root: Path, rel: str) -> os.stat_result | None:
+    """lstat of root/rel; None when it is missing or a parent is not a real directory (a symlink in the path)."""
+    cur = root
+    for part in rel.split("/")[:-1]:
+        cur = cur / part
+        try:
+            if not stat.S_ISDIR(os.lstat(cur).st_mode):
+                return None
+        except OSError:
+            return None
+    try:
+        return os.lstat(root / rel)
+    except OSError:
+        return None
+
+
+def _snapshot(c: _Clone, write: bool) -> dict:
+    """The clone's whole working state: HEAD plus changed, deleted and untracked (not ignored) files.
+    Returns head, changes {path: (mode, sha) or None for a deletion}, ignored top-level names, the bytes
+    of the changed files and, when `write`, the tree built on a throwaway index (objects are written
+    into the clone's object store only then)."""
+    head = c.head()
+    before: dict[str, tuple[str, str]] = {}
+    if head:
+        for rec in _names(c.git("ls-tree", "-r", "-z", "--full-tree", head)):
+            meta, path = rec.split("\t", 1)
+            mode, _kind, sha = meta.split(" ")
+            before[path] = (mode, sha)
+    paths = set(before) | set(_names(c.git("ls-files", "-z", "--cached"))) | set(
+        _names(c.git("ls-files", "-z", "--others", "--exclude-standard")))
+    ignored = sorted({n for n in _names(c.git("ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                                              "--directory")) if n != ".git"})
+    w = ["-w"] if write else []
+    regular: list[str] = []
+    changes: dict[str, tuple[str, str] | None] = {}
+    modes: dict[str, str] = {}
+    sizes: dict[str, int] = {}
+    for rel in sorted(paths):
+        if rel.endswith("/"):  # `ls-files` shows an untracked nested repository as a bare directory
+            raise _SaveError("nested_repository", rel)
+        if before.get(rel, ("", ""))[0] == "160000":  # a submodule keeps its recorded commit; its inside is not saved
+            if os.path.lexists(c.root / rel / ".git"):
+                raise _SaveError("nested_repository", rel)
+            continue
+        st = _lstat(c.root, rel)
+        if st is None or not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            changes[rel] = None
+        elif stat.S_ISDIR(st.st_mode):
+            if os.path.lexists(c.root / rel / ".git"):
+                raise _SaveError("nested_repository", rel)
+            changes[rel] = None
+        elif stat.S_ISLNK(st.st_mode):
+            target = os.readlink(c.root / rel).encode("utf-8", "surrogateescape")
+            changes[rel] = ("120000", c.git("hash-object", *w, "--no-filters", "--stdin", input=target).decode().strip())
+        else:
+            modes[rel] = "100755" if st.st_mode & 0o111 else "100644"
+            regular.append(rel)
+            sizes[rel] = st.st_size
+    plain = [r for r in regular if not (r.startswith('"') or any(ch in r for ch in "\n\r"))]
+    shas: dict[str, str] = {}
+    if plain:
+        got = c.git("hash-object", *w, "--no-filters", "--stdin-paths", cwd=True,
+                    input="".join(r + "\n" for r in plain).encode("utf-8", "surrogateescape")).decode().split()
+        if len(got) != len(plain):
+            raise _SaveError("git_failed", "hash-object returned the wrong number of objects")
+        shas = dict(zip(plain, got))
+    for rel in regular:
+        if rel not in shas:  # a name `--stdin-paths` cannot carry goes through its own process
+            with open(c.root / rel, "rb") as fh:
+                shas[rel] = c.git("hash-object", *w, "--no-filters", "--stdin", input=fh.read()).decode().strip()
+        changes[rel] = (modes[rel], shas[rel])
+    changes = {p: v for p, v in changes.items() if before.get(p) != v and not (v is None and p not in before)}
+    out = {"head": head, "changes": changes, "ignored": ignored, "tree": None,
+           "bytes": sum(sizes.get(p, 0) for p in changes)}
+    if write:
+        c.git("read-tree", *([head] if head else ["--empty"]), use_index=True)
+        # deletions first, so a file replaced by a directory (or the reverse) never collides in the index
+        recs = [f"0 {_ZERO}\t{p}\0" for p, v in changes.items() if v is None]
+        recs += [f"{v[0]} {v[1]}\t{p}\0" for p, v in changes.items() if v]
+        if recs:
+            c.git("update-index", "-z", "--index-info", input="".join(recs).encode("utf-8", "surrogateescape"),
+                  use_index=True)
+        out["tree"] = c.git("write-tree", use_index=True).decode().strip()
+    return out
+
+
+def _secret_reason(c: _Clone, base: str | None, snap_commit: str) -> str | None:
+    """A code when what the save copies into the repository looks like a secret: a path loome already
+    treats as a credential (the `stops` command gates) or a private-key block (`signals`). Looks at
+    what differs from the run's base, i.e. its commits and its uncommitted files."""
+    from core.workflow import stops
+    import signals
+    creds = dict(stops.COMMAND_GATES)["credentials"]
+    start = base and c.git("rev-parse", "--verify", "-q", f"{base}^{{commit}}", ok=(0, 1)).decode().strip()
+    raw = c.git("diff-tree", "-r", "-z", "--no-renames", "--raw", "--diff-filter=ACMRT", start or EMPTY_TREE, snap_commit)
+    parts = [p for p in raw.split(b"\0") if p]
+    blobs: list[str] = []
+    for meta, name in zip(parts[0::2], parts[1::2]):
+        fields = meta.decode().lstrip(":").split(" ")  # old mode, new mode, old sha, new sha, status
+        if creds.search(name.decode("utf-8", "surrogateescape")):
+            return "secret_path"
+        if fields[1] in ("100644", "100755"):
+            blobs.append(fields[3])
+    if blobs:  # a blob above the scan size is skipped; the rest is read by one process
+        sizes = c.git("cat-file", "--batch-check", input="".join(f"{s}\n" for s in blobs).encode()).decode().splitlines()
+        small = [s for s, line in zip(blobs, sizes) if int(line.split()[2]) <= MAX_SCAN_BYTES]
+        data = c.git("cat-file", "--batch", input="".join(f"{s}\n" for s in small).encode()) if small else b""
+        pos = 0
+        while pos < len(data):
+            end = data.index(b"\n", pos)
+            size = int(data[pos:end].split()[2])
+            body = data[end + 1:end + 1 + size]
+            pos = end + 1 + size + 1
+            if signals._PEM_RE.search(body.decode("utf-8", "replace")):
+                return "secret_content"
+    return None
+
+
+def _real_git(repo: str, *args: str, ok: tuple[int, ...] = (0,)) -> str:
+    try:
+        p = subprocess.run(["git", "-C", repo, *_neutral(), *args], capture_output=True, text=True, timeout=900,
+                           env=_save_env())
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _SaveError("git_failed", f"{args[0]}: {type(exc).__name__}") from exc
+    if p.returncode not in ok:
+        raise _SaveError("git_failed", f"{args[0]}: {p.stderr.strip()[:200]}")
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def _save_work(row: dict, ap: dict) -> dict:
+    """Save the clone's commits and uncommitted state in the real repository under a private ref.
+
+    Returns {"state": "nothing"} when the clone is clean and every commit of it is already in the
+    repository, else {"state": "saved", "ref", "commit", "files"} once the ref is verified. Raises
+    `_SaveError` (and creates no ref) otherwise. Nothing is pushed; the clone's index and working
+    tree are not touched."""
+    repo, clone = ap.get("repo"), row.get("worktree")
+    if not (repo and clone and Path(clone).is_dir() and Path(repo).is_dir()):
+        raise _SaveError("clone_unreadable", "no repository or folder recorded")
+    _real_git(repo, "rev-parse", "--git-dir")
+    scratch = Path(tempfile.mkdtemp(prefix="loome-save-"))
+    try:
+        c = _Clone(clone, scratch / "index")
+        snap = _snapshot(c, write=False)
+        head = snap["head"]
+        contained = bool(head) and _real_git(repo, "for-each-ref", "--count=1", "--format=%(refname)",
+                                             "--contains", head, ok=(0, 128, 129)) != ""
+        if not snap["changes"] and (head is None or contained):
+            return {"state": "nothing"}
+        if snap["bytes"] > MAX_SAVE_BYTES:
+            raise _SaveError("too_large", f"{snap['bytes']} bytes of new or changed files")
+        snap = _snapshot(c, write=True)
+        msg = f"loome autopilot: saved work of run {row['run_id']}"
+        commit = c.git("commit-tree", snap["tree"], *(["-p", head] if head else []), "-m", msg).decode().strip()
+        why = _secret_reason(c, ap.get("base"), commit)
+        if why:
+            raise _SaveError(why, "the saved copy would contain a credential-looking file")
+        ref = SAVED_PREFIX + _slug(str(row["run_id"]))
+        have = _real_git(repo, "rev-parse", "--verify", "-q", ref, ok=(0, 1))
+        if have and have != commit:
+            raise _SaveError("saved_ref_differs", f"{ref} already points elsewhere")
+        if not have:
+            c.git("update-ref", SNAPSHOT_REF, commit)
+            _real_git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                      str(c.gd), f"{SNAPSHOT_REF}:{ref}")
+        if _real_git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}") != commit or \
+                _real_git(repo, "rev-parse", "--verify", f"{ref}^{{tree}}") != snap["tree"]:
+            raise _SaveError("verify_failed", "the saved ref does not point to the expected commit")
+        _real_git(repo, "rev-list", "--objects", "--quiet", ref, "--not", "--branches", "--tags", "--remotes")
+        return {"state": "saved", "ref": ref, "commit": commit, "files": len(snap["changes"])}
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _work_report(row: dict, ap: dict) -> dict | None:
+    """What a folder holds that is not in the repository yet, for the H6 question; None if unreadable."""
+    clone = row.get("worktree")
+    if not clone or not Path(clone).is_dir():
+        return None
+    scratch = None
+    try:
+        scratch = Path(tempfile.mkdtemp(prefix="loome-save-"))
+        c = _Clone(clone, scratch / "index")
+        snap = _snapshot(c, write=False)
+        commits = 0
+        if snap["head"] and ap.get("base"):
+            got = c.git("rev-list", "--count", f"{ap['base']}..{snap['head']}", ok=(0, 128)).decode().strip()
+            commits = int(got) if got.isdigit() else 0
+        return {"commits": commits, "files": len(snap["changes"]), "ignored": snap["ignored"][:5]}
+    except Exception:  # noqa: BLE001 - a question is still opened; its body says the folder was not read
+        return None
+    finally:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _remove_clone(sr: Path, row: dict, ap: dict, out: dict) -> bool:
+    """Save the run folder's work, then delete the folder. True when it is gone. A failed save keeps
+    the folder and records the reason on the run; the tick does not try it again."""
+    save = ap.get("save") or {}
+    if save.get("state") not in ("saved", "nothing"):
+        try:
+            save = {**_save_work(row, ap), "at": _iso(_utcnow())}
+        except Exception as exc:  # noqa: BLE001 - whatever went wrong, the folder stays
+            code = exc.code if isinstance(exc, _SaveError) else "save_failed"
+            detail = exc.detail if isinstance(exc, _SaveError) else type(exc).__name__
+            ap["save"] = {"state": "kept", "reason": code, "detail": detail[:200], "at": _iso(_utcnow())}
+            _log(sr, "save_failed", run_id=row["run_id"], code=code, detail=detail[:200])
+            out["warnings"].append(f"{row['run_id']}: the run folder was kept, its work could not be saved ({code})")
+            return False
+        ap["save"] = save
+        if save["state"] == "saved":
+            _log(sr, "saved", run_id=row["run_id"], ref=save["ref"], commit=save["commit"], files=save["files"])
+    shutil.rmtree(row["worktree"], ignore_errors=True)
+    return True
 
 
 class _Ctx:
@@ -1242,14 +1555,21 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     applied = _self_apply(self_apply, row, ap)
                     if applied and applied.get("review"):  # the kept verdict, relative to the state root
                         ap["review"] = applied["review"]
+                    folder = None
+                    if _inside(sr, row.get("worktree")):  # uncommitted leftovers are saved first (D-0795a2fe)
+                        if _remove_clone(sr, row, ap, out):
+                            ap["cleaned"] = True
+                            if ap["save"].get("state") == "saved":
+                                folder = (f"its uncommitted work was saved as {ap['save']['ref']} "
+                                          "and the run directory was removed.")
+                        else:
+                            folder = ("the run directory was kept because its uncommitted work could not be saved "
+                                      f"({ap['save']['reason']}).")
                     if applied is not None and applied.get("ok"):
                         ap["applied"] = applied["sha"]
                         out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"]})
                     else:
-                        opened.append(items.h4(row, ap["repo"], ap["base"], applied)["id"])
-                    if _inside(sr, row.get("worktree")):
-                        shutil.rmtree(row["worktree"], ignore_errors=True)
-                        ap["cleaned"] = True
+                        opened.append(items.h4(row, ap["repo"], ap["base"], applied, folder)["id"])
             elif status == "manual":
                 opened.append(items.h6(row, row.get("error_code") or "manual")["id"])
             ap["processed"] = final
@@ -1258,23 +1578,34 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
 
 
 def _cleanup(sr: Path, store: RunStore, out: dict) -> None:
-    """A manual item row keeps its clone until every item opened for it is closed; then it goes."""
+    """A manual item row keeps its clone until every item opened for it is closed and the last H6 answer
+    was `save and remove`; then its work is saved and verified, and the clone goes (D-0795a2fe). Any other
+    answer ("keep folder", the old "keep waiting", none, an unreadable item) keeps it, and so does a failed
+    save; both are recorded in `start_args.autopilot.save` and not tried again until `retry`."""
     for row in _rows(store, "manual"):
         sa = _sa(row)
         ap = _ap(sa)
         ids = ap.get("items") or []
         if ap.get("cleaned") or not ids or not _inside(sr, row.get("worktree")):
             continue
+        if (ap.get("save") or {}).get("state") == "kept":
+            continue
         try:
-            still_open = any(hitl.get(sr, i)["status"] == "open" for i in ids)
+            items = [hitl.get(sr, i) for i in ids]
         except Exception:  # noqa: BLE001 - an unreadable item keeps the clone
             continue
-        if still_open:
+        if any(i["status"] == "open" for i in items):
             continue
-        shutil.rmtree(row["worktree"], ignore_errors=True)
-        ap["cleaned"] = True
+        asked = [i for i in items if i.get("gate") == "H6"]
+        if not asked or asked[-1].get("answer") != SAVE_AND_REMOVE:
+            ap["save"] = {"state": "kept", "reason": "keep_chosen", "at": _iso(_utcnow())}
+            store.set_fields(row["run_id"], start_args=sa)
+            continue
+        gone = _remove_clone(sr, row, ap, out)
+        if gone:
+            ap["cleaned"] = True
+            out["cleaned"].append(row["run_id"])
         store.set_fields(row["run_id"], start_args=sa)
-        out["cleaned"].append(row["run_id"])
 
 
 def _dirs(path: Path) -> list[Path]:
@@ -1512,6 +1843,7 @@ def retry(state_root: Path | str, run_id: str) -> dict:
         ap["crash_attempts"] = 0
     ap.pop("processed", None)
     ap.pop("hold_messages", None)
+    ap.pop("save", None)  # a kept folder may be saved when the run ends manual again
     if not store.transition(run_id, [row["status"]], "queued", wait_reason=None, resume_after=None,
                             error_code=None, error_detail=None, retryable=False, start_args=sa):
         raise AutopilotError(f"{run_id} changed while retrying; look again", "invalid")
@@ -1610,6 +1942,16 @@ def stop(state_root: Path | str, run_id: str, *, grace: float = 5.0) -> dict:
 # -- status (read-only) ---------------------------------------------------------------------------
 
 
+def _save_line(row: dict) -> str | None:
+    """Where a run folder's work was saved, or why the folder was kept (`start_args.autopilot.save`)."""
+    save = _ap(_sa(row)).get("save") or {}
+    if save.get("state") == "saved":
+        return f"saved as {save.get('ref')} (restore: git branch <name> {save.get('ref')})"
+    if save.get("state") == "kept":
+        return f"folder kept: {save.get('reason')}"
+    return "nothing to save, folder removed" if save.get("state") == "nothing" else None
+
+
 def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | None = None) -> dict:
     """One-screen view. Writes nothing: no migration, no lock file, `record=False`, read-only DB."""
     sr = Path(state_root)
@@ -1622,7 +1964,8 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
     by_status: dict[str, list[dict]] = {}
     for r in rows:
         by_status.setdefault(r["status"], []).append(
-            {k: r.get(k) for k in ("run_id", "kind", "intake_ref", "branch", "wait_reason", "error_code")})
+            {**{k: r.get(k) for k in ("run_id", "kind", "intake_ref", "branch", "wait_reason", "error_code")},
+             "save": _save_line(r)})
     used = {k: sum(1 for r in rows if r["status"] == "running" and _slot_kind(r) == k) for k in ("background", "chat")}
     open_items = hitl.list_items(sr, status="open")
     out = {
@@ -1649,7 +1992,7 @@ def render_status(s: dict) -> str:
     for st, rs in s["runs"].items():
         lines.append(f"{st}: {len(rs)}")
         lines += [f"  {r['run_id']} {r['intake_ref'] or '-'} {r['branch'] or '-'} {r['wait_reason'] or ''}".rstrip()
-                  for r in rs]
+                  + (f" [{r['save']}]" if r.get("save") else "") for r in rs]
     lines.append(f"HITL open: {s['hitl']['open']}")
     lines += [f"  {i['id']} {i['title']} [{' / '.join(i['choices'])}]" for i in s["hitl"]["first"]]
     lt = s["last_tick"]

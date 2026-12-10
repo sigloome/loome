@@ -798,7 +798,7 @@ class FinishedTests(Base):
         self.tick()
         self.assertEqual(self.row("r1")["error_code"], "no_commits")
         self.assertTrue(path.exists())
-        hitl.answer(self.sr, self.open_items("H6")[0]["id"], "keep waiting", by="owner")
+        hitl.answer(self.sr, self.open_items("H6")[0]["id"], "save and remove", by="owner")  # see test_autopilot_save
         out = self.tick()
         self.assertFalse(path.exists())
         self.assertEqual(out["cleaned"], ["r1"])

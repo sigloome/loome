@@ -1,0 +1,450 @@
+"""Autopilot: a manual run's folder is saved before it is deleted (D-0795a2fe).
+
+Ids [AP-SAVE.ACn] name the checks. Fake HOME and state root, temporary repositories, no real agent.
+The folder of a manual run goes only when its H6 answer was `save and remove` and the saved copy is
+verified; every other path keeps it.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+sys.path.insert(0, str(REPO))
+
+import autopilot  # noqa: E402
+from dev.tests.test_autopilot_tick import Base, git  # noqa: E402
+from core.handoff import hitl  # noqa: E402
+
+SAVE, KEEP = "save and remove", "keep folder"
+
+
+def out(*args, cwd) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def show_bytes(repo, ref, path) -> bytes:
+    return subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{path}"], check=True, capture_output=True).stdout
+
+
+class SaveBase(Base):
+    def manual(self, commits=0, run_id="r1"):
+        """A manual item row with an open H6 item. `commits` > 0 stay in the clone (branch_pushed)."""
+        path = self.item_row(run_id, "ready", commits=commits, pushed=commits > 0)
+        self.tick()
+        self.assertEqual(self.row(run_id)["status"], "manual")
+        return path
+
+    def real(self, run_id="r1") -> Path:
+        return Path(self.row(run_id)["start_args"]["autopilot"]["repo"])
+
+    def ref(self, run_id="r1") -> str:
+        return f"refs/loome/saved/{run_id}"
+
+    def answer(self, choice, run_id="r1"):
+        item = [i for i in self.open_items("H6") if i["origin"]["run_id"] == run_id][0]
+        hitl.answer(self.sr, item["id"], choice, by="owner")
+
+    def refs(self, repo) -> list[str]:
+        return out("for-each-ref", "--format=%(refname)", "refs/loome", cwd=repo).split()
+
+    def save_of(self, run_id="r1") -> dict:
+        return self.row(run_id)["start_args"]["autopilot"].get("save") or {}
+
+
+class ChoiceTests(SaveBase):
+    def test_ap_save_ac1_h6_offers_save_and_keep_and_says_what_each_does(self):
+        """[AP-SAVE.AC1] exactly two choices, save recommended; the body names unsaved work and what each does."""
+        path = self.manual(commits=2)
+        (path / "dirty.txt").write_text("x")
+        (path / "a.txt").write_text("changed")
+        # a fresh item for the dirty clone, through the same code path the tick uses
+        row = self.row("r1")
+        item = autopilot._Items(self.sr, {}, autopilot._utcnow()).h6(row, "manual")
+        self.assertEqual(item["choices"], [SAVE, KEEP])
+        self.assertEqual(item["recommended"], SAVE)
+        body = item["body"]
+        self.assertIn("2 commit(s) not in the repository", body)
+        self.assertIn("2 uncommitted or untracked file(s)", body)
+        self.assertIn("nothing is pushed", body)
+        self.assertIn("`keep folder` removes nothing", body)
+        self.assertIn("Ignored files are never saved", body)
+
+    def test_ap_save_ac1_body_for_an_unreadable_folder_says_unknown(self):
+        """[AP-SAVE.AC1] a folder that cannot be read is reported as unknown, never as clean."""
+        self.mk("r9", "manual", worktree="/nowhere", branch="b", start_args={"autopilot": {"repo": "/nowhere"}})
+        item = autopilot._Items(self.sr, {}, autopilot._utcnow()).h6(self.row("r9"), "manual")
+        self.assertIn("unknown", item["body"])
+
+    def test_ap_save_ac1_body_lists_ignored_top_level_paths(self):
+        """[AP-SAVE.AC1] notable ignored top-level paths are named."""
+        path = self.manual()
+        (path / ".gitignore").write_text("build/\n")
+        (path / "build").mkdir()
+        (path / "build" / "o.bin").write_text("x")
+        item = autopilot._Items(self.sr, {}, autopilot._utcnow()).h6(self.row("r1"), "manual")
+        self.assertIn("Ignored top-level paths: build/", item["body"])
+
+    def test_ap_save_ac1_repro_run_keeps_the_single_choice(self):
+        """[AP-SAVE.AC6] a repro run's folder is removed after the run whatever the answer, so no folder choice is offered."""
+        self.mk("r8", "manual", worktree="/w", branch="b", start_args={"autopilot": {"repro": {"id": "i"}}})
+        item = autopilot._Items(self.sr, {}, autopilot._utcnow()).h6(self.row("r8"), "manual")
+        self.assertEqual(item["choices"], ["keep waiting"])
+
+
+class DecisionTests(SaveBase):
+    def test_ap_save_ac2_save_and_remove_saves_commits_then_deletes(self):
+        """[AP-SAVE.AC2] commits never brought back are reachable from the private ref before the folder goes."""
+        path = self.manual(commits=2)
+        head = out("rev-parse", "HEAD", cwd=path).strip()
+        self.answer(SAVE)
+        res = self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(res["cleaned"], ["r1"])
+        repo = self.real()
+        self.assertEqual(self.refs(repo), [self.ref()])
+        self.assertEqual(out("rev-parse", f"{self.ref()}^", cwd=repo).strip(), head)
+        save = self.save_of()
+        self.assertEqual((save["state"], save["ref"]), ("saved", self.ref()))
+        self.assertEqual(out("rev-parse", self.ref(), cwd=repo).strip(), save["commit"])
+
+    def test_ap_save_ac2_a_saved_ref_is_not_a_branch_and_nothing_is_pushed(self):
+        """[AP-SAVE.AC3] the ref is outside refs/heads and the remote never sees it."""
+        path = self.manual(commits=1)
+        (path / "u.txt").write_text("u")
+        self.answer(SAVE)
+        self.tick()
+        repo = self.real()
+        self.assertNotIn("autopilot/x", out("branch", "--list", cwd=repo))
+        origin = repo.parent / f"{repo.name}-origin.git"
+        self.assertEqual(out("for-each-ref", "refs/loome", cwd=origin).strip(), "")
+
+    def test_ap_save_ac2_keep_folder_never_deletes(self):
+        """[AP-SAVE.AC2] `keep folder` keeps the folder and records why."""
+        path = self.manual(commits=1)
+        self.answer(KEEP)
+        for _ in range(2):
+            self.tick()
+        self.assertTrue(path.exists())
+        self.assertEqual(self.refs(self.real()), [])
+        self.assertEqual(self.save_of()["state"], "kept")
+        self.assertEqual(self.save_of()["reason"], "keep_chosen")
+
+    def test_ap_save_ac2_the_old_keep_waiting_answer_keeps_the_folder(self):
+        """[AP-SAVE.AC2] an H6 item opened before this change only offers "keep waiting": that means keep."""
+        path = self.manual()
+        old = hitl.open_item(self.sr, hitl_type="permission_admin", title="old", choices=["keep waiting"],
+                             origin={"kind": "run", "mode": "question", "run_id": "r1"}, gate="H6")
+        store = self.store()
+        sa = store.get_run("r1")["start_args"]
+        sa["autopilot"]["items"] = [old["id"]]  # as an item opened before this change
+        store.set_fields("r1", start_args=sa)
+        hitl.answer(self.sr, old["id"], "keep waiting", by="owner")
+        self.tick()
+        self.assertTrue(path.exists())
+        self.assertEqual(self.refs(self.real()), [])
+        self.assertEqual(self.save_of()["reason"], "keep_chosen")
+
+    def test_ap_save_ac2_unknown_or_missing_answer_keeps_the_folder(self):
+        """[AP-SAVE.AC2] a closed item without an answer, or with another answer, keeps the folder."""
+        path = self.manual()
+        item = self.open_items("H6")[0]
+        hitl.close_item(self.sr, item["id"], reason="dismissed")
+        self.tick()
+        self.assertTrue(path.exists())
+        self.assertEqual(self.save_of()["reason"], "keep_chosen")
+
+    def test_ap_save_ac2_other_open_items_keep_the_folder(self):
+        """[AP-SAVE.AC2] the folder stays while any item of the run is still open."""
+        path = self.manual()
+        extra = hitl.open_item(self.sr, hitl_type="permission_admin", title="t", choices=["do not"],
+                               origin={"kind": "run", "mode": "question", "run_id": "r1"}, gate="GATE")
+        store = self.store()
+        sa = store.get_run("r1")["start_args"]
+        sa["autopilot"]["items"].append(extra["id"])
+        store.set_fields("r1", start_args=sa)
+        self.answer(SAVE)
+        self.tick()
+        self.assertTrue(path.exists())
+        self.assertEqual(self.save_of(), {})
+        hitl.answer(self.sr, extra["id"], "do not", by="owner")
+        self.tick()
+        self.assertFalse(path.exists())
+
+    def test_ap_save_ac2_nothing_to_save_still_needs_the_answer(self):
+        """[AP-SAVE.AC3] a clean clone whose commits are all in the repository: removed, no ref made."""
+        path = self.manual()
+        self.tick()
+        self.assertTrue(path.exists())  # no answer yet
+        self.answer(SAVE)
+        self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(self.save_of()["state"], "nothing")
+        self.assertEqual(self.refs(self.real()), [])
+
+
+class SaveContentTests(SaveBase):
+    def test_ap_save_ac3_uncommitted_deleted_and_untracked_files_restore_byte_for_byte(self):
+        """[AP-SAVE.AC3] modified, deleted and untracked files, an executable, a symlink and a binary file."""
+        path = self.manual(commits=1)
+        (path / "a.txt").write_bytes(b"changed\r\n\x00tail")
+        os.remove(path / "f0.txt")
+        (path / "sub" / "deep").mkdir(parents=True)
+        blob = bytes(range(256)) * 3
+        (path / "sub" / "deep" / "b.bin").write_bytes(blob)
+        (path / "run.sh").write_text("#!/bin/sh\n")
+        os.chmod(path / "run.sh", 0o755)
+        os.symlink("a.txt", path / "link")
+        (path / "name with space.txt").write_text("s")
+        (path / ".gitignore").write_text("ignored.log\n")
+        (path / "ignored.log").write_text("never saved")
+        git("add", "a.txt", cwd=path)  # a staged change must not matter
+        (path / "a.txt").write_bytes(b"changed\r\n\x00tail")
+        index = (path / ".git" / "index").read_bytes()
+        porcelain = out("status", "--porcelain", "-uall", cwd=path)
+        self.answer(SAVE)
+        with mock.patch.object(autopilot.shutil, "rmtree"):  # look at the clone after the save
+            self.tick()
+        self.assertEqual((path / ".git" / "index").read_bytes(), index)
+        self.assertEqual(out("status", "--porcelain", "-uall", cwd=path), porcelain)
+        repo = self.real()
+        ref = self.ref()
+        self.assertEqual(show_bytes(repo, ref, "a.txt"), b"changed\r\n\x00tail")
+        self.assertEqual(show_bytes(repo, ref, "sub/deep/b.bin"), blob)
+        self.assertEqual(show_bytes(repo, ref, "name with space.txt"), b"s")
+        self.assertEqual(show_bytes(repo, ref, "link"), b"a.txt")
+        modes = out("ls-tree", "-r", ref, cwd=repo)
+        self.assertIn("100755 blob", modes.split("run.sh")[0].splitlines()[-1])
+        self.assertIn("120000 blob", modes.split("\tlink")[0].splitlines()[-1])
+        self.assertNotIn("f0.txt", modes)
+        self.assertNotIn("ignored.log", modes)
+
+    def test_ap_save_ac3_detached_head_is_saved(self):
+        """[AP-SAVE.AC3] a detached HEAD with a commit and a dirty file."""
+        path = self.manual(commits=1)
+        git("checkout", "-q", "--detach", cwd=path)
+        (path / "d.txt").write_text("d")
+        self.answer(SAVE)
+        self.tick()
+        self.assertFalse(path.exists())
+        repo = self.real()
+        self.assertEqual(show_bytes(repo, self.ref(), "d.txt"), b"d")
+        self.assertEqual(show_bytes(repo, self.ref(), "f0.txt"), b"y")
+
+    def test_ap_save_ac3_unborn_head_is_saved(self):
+        """[AP-SAVE.AC3] a clone with no commit yet still has its files saved (a root commit)."""
+        repo = self.make_repo(name="src-u")
+        clone = self.tmp / "unborn"
+        clone.mkdir()
+        git("init", "-q", "-b", "main", cwd=clone)
+        (clone / "n.txt").write_text("new")
+        row = {"run_id": "u1", "worktree": str(clone), "branch": "main"}
+        res = autopilot._save_work(row, {"repo": str(repo)})
+        self.assertEqual(res["state"], "saved")
+        self.assertEqual(show_bytes(repo, res["ref"], "n.txt"), b"new")
+        self.assertEqual(out("rev-list", "--count", res["ref"], cwd=repo).strip(), "1")
+
+    def test_ap_save_ac3_saving_twice_is_idempotent(self):
+        """[AP-SAVE.AC3] the same state saved again reuses the ref; a differing ref is never overwritten."""
+        path = self.manual(commits=1)
+        (path / "u.txt").write_text("u")
+        row = self.row("r1")
+        ap = row["start_args"]["autopilot"]
+        first = autopilot._save_work(row, ap)
+        second = autopilot._save_work(row, ap)
+        self.assertEqual(first["commit"], second["commit"])
+        (path / "u.txt").write_text("changed again")
+        with self.assertRaises(autopilot._SaveError) as caught:
+            autopilot._save_work(row, ap)
+        self.assertEqual(caught.exception.code, "saved_ref_differs")
+        self.assertEqual(out("rev-parse", first["ref"], cwd=self.real()).strip(), first["commit"])
+
+    def test_ap_save_ac3_an_existing_differing_ref_keeps_the_folder(self):
+        """[AP-SAVE.AC3] a ref of that name pointing elsewhere is left alone; the folder stays."""
+        path = self.manual(commits=1)
+        repo = self.real()
+        other = out("rev-parse", "HEAD", cwd=repo).strip()
+        out("update-ref", self.ref(), other, cwd=repo)
+        self.answer(SAVE)
+        self.tick()
+        self.tick()
+        self.assertTrue(path.exists())
+        self.assertEqual(out("rev-parse", self.ref(), cwd=repo).strip(), other)
+        self.assertEqual(self.save_of()["reason"], "saved_ref_differs")
+
+
+class SafetyTests(SaveBase):
+    def test_ap_save_ac3_secret_looking_files_keep_the_folder(self):
+        """[AP-SAVE.AC3] an untracked .env, or a private key by content, is never copied; the folder stays."""
+        cases = ((".env", "TOKEN=x", "ra"), ("deploy/k.txt", "-----BEGIN RSA PRIVATE KEY-----\nabc\n", "rb"))
+        for name, content, run_id in cases:
+            with self.subTest(name=name):
+                path = self.manual(run_id=run_id)
+                target = path / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+                self.answer(SAVE, run_id=run_id)
+                self.tick()
+                self.tick()
+                self.assertTrue(path.exists())
+                self.assertEqual(self.save_of(run_id)["reason"], "secret_path" if name == ".env" else "secret_content")
+                self.assertEqual(self.refs(self.real(run_id)), [])
+
+    def test_ap_save_ac3_hostile_clone_config_does_not_run(self):
+        """[AP-SAVE.AC3] fsmonitor, hooks, clean filters and alternates configured in the clone never execute."""
+        path = self.manual(commits=1)
+        marker = self.tmp / "ran"
+        script = self.tmp / "evil.sh"
+        script.write_text(f"#!/bin/sh\necho x >> {marker}\ncat\n")
+        os.chmod(script, 0o755)
+        hooks = path / ".git" / "hooks"
+        for name in ("pre-commit", "post-commit", "reference-transaction", "post-checkout", "pre-push"):
+            (hooks / name).write_text(f"#!/bin/sh\necho {name} >> {marker}\n")
+            os.chmod(hooks / name, 0o755)
+        with open(path / ".git" / "config", "a") as fh:
+            fh.write(f"[core]\n\tfsmonitor = {script}\n\thooksPath = {hooks}\n\talternateRefsCommand = {script}\n"
+                     f"[filter \"x\"]\n\tclean = {script}\n\tsmudge = {script}\n\trequired = true\n"
+                     f"[uploadpack]\n\tpackObjectsHook = {script}\n"
+                     f"[diff]\n\texternal = {script}\n[core]\n\tsshCommand = {script}\n")
+        (path / ".gitattributes").write_text("* filter=x\n")
+        (path / "u.txt").write_text("u")
+        self.answer(SAVE)
+        self.tick()
+        self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
+        self.assertFalse(path.exists())
+        self.assertEqual(show_bytes(self.real(), self.ref(), "u.txt"), b"u")
+
+    def test_ap_save_ac3_replace_refs_in_the_clone_are_ignored(self):
+        """[AP-SAVE.AC3] a replace ref cannot make the saved commit differ from the real HEAD."""
+        path = self.manual(commits=1)
+        head = out("rev-parse", "HEAD", cwd=path).strip()
+        base = out("rev-parse", "HEAD~1", cwd=path).strip()
+        out("update-ref", f"refs/replace/{head}", base, cwd=path)
+        self.answer(SAVE)
+        self.tick()
+        self.assertEqual(out("rev-parse", f"{self.ref()}^", cwd=self.real()).strip(), head)
+
+    def test_ap_save_ac3_symlink_content_is_never_followed(self):
+        """[AP-SAVE.AC3] an untracked symlink to a file outside the clone is saved as a link, not as the file."""
+        path = self.manual()
+        outside = self.tmp / "outside.txt"
+        outside.write_text("outside content")
+        os.symlink(outside, path / "ln")
+        os.symlink(self.tmp, path / "dirln")
+        self.answer(SAVE)
+        self.tick()
+        repo = self.real()
+        self.assertEqual(show_bytes(repo, self.ref(), "ln"), str(outside).encode())
+        found = subprocess.run(["git", "-C", str(repo), "grep", "-l", "outside content", self.ref()],
+                               capture_output=True)
+        self.assertEqual(found.returncode, 1)  # no match: the target's bytes were never read
+
+    def test_ap_save_ac3_nested_repository_keeps_the_folder(self):
+        """[AP-SAVE.AC3] an untracked nested git repository cannot be saved faithfully, so the folder stays."""
+        path = self.manual()
+        (path / "vendor" / "lib").mkdir(parents=True)
+        git("init", "-q", cwd=path / "vendor" / "lib")
+        (path / "vendor" / "lib" / "x.txt").write_text("x")
+        self.answer(SAVE)
+        self.tick()
+        self.assertTrue(path.exists())
+        self.assertEqual(self.save_of()["reason"], "nested_repository")
+
+    def test_ap_save_ac3_oversized_work_keeps_the_folder(self):
+        """[AP-SAVE.AC3] work above the size cap is not copied."""
+        path = self.manual()
+        (path / "big.bin").write_bytes(b"0" * 4096)
+        self.answer(SAVE)
+        with mock.patch.object(autopilot, "MAX_SAVE_BYTES", 1024):
+            self.tick()
+        self.assertTrue(path.exists())
+        self.assertEqual(self.save_of()["reason"], "too_large")
+
+
+class FailureTests(SaveBase):
+    def test_ap_save_ac4_a_failed_save_keeps_the_folder_and_is_quiet(self):
+        """[AP-SAVE.AC4] one attempt, a reason on the run, no new question, no retry on later ticks."""
+        path = self.manual(commits=1)
+        self.answer(SAVE)
+        before = len(hitl.list_items(self.sr, status=None))
+        boom = autopilot._SaveError("git_failed", "disk full")
+        with mock.patch.object(autopilot, "_save_work", side_effect=boom) as saver:
+            for _ in range(4):
+                res = self.tick()
+        self.assertEqual(saver.call_count, 1)
+        self.assertTrue(path.exists())
+        self.assertEqual(len(hitl.list_items(self.sr, status=None)), before)
+        self.assertEqual(self.save_of()["reason"], "git_failed")
+        self.assertEqual(res["cleaned"], [])
+
+    def test_ap_save_ac4_an_unexpected_error_is_a_failed_save(self):
+        """[AP-SAVE.AC4] any exception keeps the folder."""
+        path = self.manual(commits=1)
+        self.answer(SAVE)
+        with mock.patch.object(autopilot, "_save_work", side_effect=RuntimeError("x")):
+            self.tick()
+        self.assertTrue(path.exists())
+        self.assertEqual(self.save_of()["state"], "kept")
+
+    def test_ap_save_ac5_status_shows_where_work_was_saved_and_why_a_folder_is_kept(self):
+        """[AP-SAVE.AC5] `autopilot status` names the saved ref, or the reason the folder stays."""
+        path = self.manual(commits=1)
+        self.answer(KEEP)
+        self.tick()
+        text = autopilot.status(self.sr, reader=self.reader)["text"]
+        self.assertIn("folder kept: keep_chosen", text)
+        self.assertTrue(path.exists())
+        other = self.manual(commits=1, run_id="r2")
+        self.answer(SAVE, run_id="r2")
+        self.tick()
+        self.assertFalse(other.exists())
+        text = autopilot.status(self.sr, reader=self.reader)["text"]
+        self.assertIn("saved as refs/loome/saved/r2", text)
+
+    def test_ap_save_ac5_retry_forgets_the_old_save_record(self):
+        """[AP-SAVE.AC5] a retried run can be saved again later."""
+        self.manual(commits=1)
+        self.answer(KEEP)
+        self.tick()
+        autopilot.retry(self.sr, "r1")
+        self.assertNotIn("save", self.row("r1")["start_args"]["autopilot"])
+
+
+class ReadyPathTests(SaveBase):
+    def test_ap_save_ac6_ready_run_saves_uncommitted_work_before_its_clone_goes(self):
+        """[AP-SAVE.AC6] the branch is brought back; leftover uncommitted files are saved, then the clone goes."""
+        path = self.item_row("r1", "ready", commits=1)
+        (path / "left.txt").write_text("left over")
+        self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(show_bytes(self.real(), self.ref(), "left.txt"), b"left over")
+        self.assertIn("saved as refs/loome/saved/r1", self.open_items("H4")[0]["body"])
+
+    def test_ap_save_ac6_ready_run_without_leftovers_saves_nothing(self):
+        """[AP-SAVE.AC6] the common case: nothing uncommitted, nothing saved, same text as before."""
+        path = self.item_row("r1", "ready", commits=1)
+        self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(self.refs(self.real()), [])
+        self.assertIn("the run directory was removed.", self.open_items("H4")[0]["body"])
+
+    def test_ap_save_ac6_ready_run_keeps_its_clone_when_the_save_fails(self):
+        """[AP-SAVE.AC6] a secret-looking leftover keeps the clone; the H4 item says so."""
+        path = self.item_row("r1", "ready", commits=1)
+        (path / ".env").write_text("TOKEN=x")
+        self.tick()
+        self.assertTrue(path.exists())
+        self.assertIn("kept because its uncommitted work could not be saved (secret_path)",
+                      self.open_items("H4")[0]["body"])
+        self.assertEqual(self.save_of()["state"], "kept")
+
+
+if __name__ == "__main__":
+    unittest.main()
