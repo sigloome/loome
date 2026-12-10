@@ -531,6 +531,8 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
     sa = _sa(row)
     ap = _ap(sa)
     ap["processed"] = "manual"
+    if any(p.name.startswith(ANSWER_FILE) for p, _t in _queued_messages(items.sr, row["run_id"])):
+        ap["hold_messages"] = True  # an answer kept after a crash is no new message: it waits for `run retry`
     if store.transition(row["run_id"], [from_status], "manual", error_code=code, error_detail=code,
                         wait_reason=None, resume_after=None, start_args=sa):
         item = items.h6(row, code)
@@ -676,7 +678,8 @@ def _agent_ran(row: dict) -> bool:
 def _delivered(row: dict, outcome: dict) -> bool:
     """The last resume's messages reached the run: its agent ran, and did not end in a host error without
     leaving a result (it may have failed before it read the prompt)."""
-    return _agent_ran(row) and not (row["status"] == "manual" and outcome["error"] and not outcome["structured"])
+    failed = outcome["error"] or row.get("error_code") in ("runner", *run_outcome.CONFIG_ERRORS)
+    return _agent_ran(row) and not (row["status"] == "manual" and failed and not outcome["structured"])
 
 
 def _take_answer(sr: Path, row: dict) -> dict | None:

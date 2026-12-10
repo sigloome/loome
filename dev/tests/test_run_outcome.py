@@ -411,40 +411,41 @@ class ReviewTests(OutcomeBase):
 
     CTX = {"trust_zone": "internal_im", "handoff": {}}
 
-    def test_ro_rv1_a_question_that_mentions_a_credential_is_sent_without_that_sentence(self):
-        """[RO.RV1] G1 stays as strict as it was: the sentence it stops is left out, the rest reaches the owner."""
-        self.stopped({"outcome": "blocked", "summary": "The admin password is Abc12345 for now", "done": ["Read the code"],
-                      "needs": [{"kind": "access", "question": "Who can renew the API token", "why": "It ran out",
-                                 "options": ["I do it", "Skip it"], "recommended": "I do it"},
-                                {"kind": "info", "question": "Is the cookie sid=1 session=deadbeef99 right?"}]})
-        self.tick()
-        item = self.h6()
-        view = {k: item.get(k) for k in hitl.ITEM_FIELDS}
-        self.assertTrue(hitl._findings(view, self.CTX))
-        sent, findings = hitl._sendable(view, self.CTX)
-        self.assertEqual(findings, [])
-        for leak in ("Abc12345", "deadbeef99"):
-            self.assertNotIn(leak, json.dumps(sent))
-        self.assertIn("Who can renew the API token", sent["body"])
-        self.assertIn("   Why: It ran out", sent["body"])
-        self.assertIn("Read the code", sent["body"])
-        self.assertEqual(sent["outcome"]["summary"], hitl.WITHHELD)
-        self.assertEqual(sent["choices"], item["choices"])
-        card = _load("adapters/dingtalk/handoff/card.py", "ro_card2").item_card(sent)
-        self.assertNotIn(hitl.WITHHELD, card["body"])
-        self.assertIn("hitl show", card["body"])
+    def test_ro_rv1_a_question_about_a_credential_is_sent_without_the_runs_words(self):
+        """[RO.RV1] G1 stays as strict as it was. Where it stops the run's words, none of them leave: the value
+        may stand on any other line or field. The owner still hears of the question."""
+        details = "\n\nRun details:\nRun r1 is `manual`: x."
+        for outcome in ({"message": "The admin password is:\nAbc12345"}, {"message": "password:\n\n```\nAbc12345\n```"},
+                        {"summary": "s", "needs": [{"question": "Which admin password should I use on staging",
+                                                    "options": ["Abc12345", "Make a new one"]}]},
+                        {"summary": "s", "needs": [{"question": "Is the password for staging valid?",
+                                                    "why": "I tried Abc12345 and it failed"}]}):
+            view = {"title": "t", "body": "\n".join(hitl._strings(outcome)) + details, "choices": [ANSWER, SAVE, KEEP],
+                    "outcome": outcome}
+            sent, findings = hitl._sendable(view, self.CTX)
+            self.assertEqual(findings, [])
+            self.assertNotIn("Abc12345", json.dumps(sent))
+            self.assertIn("Run r1 is `manual`", sent["body"])
+            self.assertEqual(sent["choices"], view["choices"])
+        self.assertTrue(hitl._sendable({**view, "outcome": None}, self.CTX)[1])  # any other item: refused as before
+        self.assertTrue(hitl._sendable({**view, "title": "token abc123"}, self.CTX)[1])
 
-    def test_ro_rv1_a_secret_spread_over_lines_leaves_only_the_mechanics(self):
-        """[RO.RV1] what no single line shows is still stopped; items without an outcome are refused as before."""
-        body = "It said password:\nhunter2\n\nRun details:\nRun r1 is `manual`: x."
-        view = {"title": "t", "body": body, "choices": ["a"], "outcome": {"message": "password:\nhunter2"}}
-        sent, findings = hitl._sendable(view, self.CTX)
-        self.assertEqual(findings, [])
-        self.assertNotIn("hunter2", json.dumps(sent))
-        self.assertIn("Run r1 is `manual`", sent["body"])
-        view["outcome"] = None
-        self.assertTrue(hitl._sendable(view, self.CTX)[1])
-        self.assertTrue(hitl._sendable({**view, "outcome": {"message": ""}, "title": "token abc123"}, self.CTX)[1])
+    def test_ro_rv1_the_owner_card_says_where_to_read_it(self):
+        """[RO.RV1] the card of such a question; one without a credential keeps every label."""
+        card = _load("adapters/dingtalk/handoff/card.py", "ro_card2")
+        self.stopped({"outcome": "blocked", "summary": "The admin password is Abc12345 for now"})
+        self.stopped({**DECIDE, "needs": [{"question": "Who can renew the API token", "why": "It ran out"}]}, run_id="r2", item="i2")
+        self.config(enabled=True, slots={"background": 3})
+        self.tick()
+        for run_id, secret in (("r1", True), ("r2", False)):
+            item = self.h6(run_id)
+            sent, findings = hitl._sendable({k: item.get(k) for k in hitl.ITEM_FIELDS}, self.CTX)
+            self.assertEqual(findings, [])
+            body = card.item_card(sent)["body"]
+            self.assertNotIn("Abc12345", body)
+            self.assertNotIn(hitl.WITHHELD, body)
+            self.assertEqual("hitl show" in body, secret)
+            self.assertEqual("原因：It ran out" in body, not secret)
 
     def resumed(self):
         """The answered run is resumed and its agent starts."""
@@ -470,6 +471,25 @@ class ReviewTests(OutcomeBase):
             autopilot.retry(self.sr, "r1")
         self.tick()
         self.assertIn("use the sheet", self.resume_prompt())
+
+    def test_ro_rv12_a_failure_without_any_message_keeps_the_answer_too(self):
+        """[RO.RV12] the host said nothing at all: the row's code is enough."""
+        self.resumed()
+        self.store().transition("r1", ["running"], "manual", error_code="runner")
+        self.tick()
+        self.assertIn(run_outcome.UNDELIVERED, self.h6()["body"])
+
+    def test_ro_rv15_an_answer_never_gets_around_the_crash_cap(self):
+        """[RO.RV15] an agent that always dies is started again up to the cap, then waits for `run retry`."""
+        self.resumed()
+        for _ in range(12):
+            if self.row("r1")["status"] == "running":
+                self.store().set_fields("r1", pid=1 << 22, pid_started_at="x")
+            with mock.patch.object(autopilot, "_alive", return_value=False):
+                self.tick()
+        self.assertEqual(self.row("r1")["status"], "manual")
+        self.assertEqual(len(self.launched), 3)
+        self.assertIn(run_outcome.UNDELIVERED, self.h6()["body"])
 
     def test_ro_rv13_a_new_question_in_the_same_tick_is_asked(self):
         """[RO.RV13] the resumed run stops before the next tick settles its messages: its new question is whole."""

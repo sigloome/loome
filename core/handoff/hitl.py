@@ -560,7 +560,7 @@ def _scan_text(text: str, ctx: dict[str, Any]) -> list[str]:
     return drafts_mod.scan_trust_zone(text, ctx["trust_zone"], handoff_cfg=ctx["handoff"])["findings"]
 
 
-# Stands in an outlet's copy for a sentence of a run that G1 does not let out.
+# Stands in an outlet's copy for the words of a run that G1 does not let out.
 WITHHELD = "(not sent: this may contain a credential; `hitl show` on the host has the redacted text)"
 
 
@@ -573,24 +573,14 @@ def _findings(view: dict[str, Any], ctx: dict[str, Any]) -> list[str]:
 
 def _sendable(view: dict[str, Any], ctx: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """What may leave of an item, and the G1 findings that stop it. A question with an `outcome` quotes a
-    run's own words: the lines G1 stops are withheld, or all of those words when that is not enough, so the
-    owner still hears of the question. The copy passes the same scan as any item."""
+    run's own words: when G1 stops it, all of them are withheld (the secret may stand on any other line than
+    the word that gives it away), so the owner still hears of the question. The copy passes the same scan."""
     findings = _findings(view, ctx)
     if not findings or not view.get("outcome"):
         return view, findings
-
-    def hide(value: Any) -> Any:
-        if isinstance(value, str):
-            return "\n".join(WITHHELD if _scan_text(line, ctx) else line for line in value.split("\n"))
-        if isinstance(value, dict):
-            return {k: hide(v) for k, v in value.items()}
-        return [hide(v) for v in value] if isinstance(value, list) else value
     details = (view["body"] or "").rpartition("\n\n")[2]  # the mechanics are the last paragraph
-    for copy in ({**view, "body": hide(view["body"]), "outcome": hide(view["outcome"])},
-                 {**view, "body": f"{WITHHELD}\n\n{details}", "outcome": {"summary": WITHHELD}}):
-        if not _findings(copy, ctx):
-            return copy, []
-    return view, findings
+    copy = {**view, "body": f"{WITHHELD}\n\n{details}", "outcome": {"summary": WITHHELD}}
+    return (view, findings) if _findings(copy, ctx) else (copy, [])
 
 
 def _strings(value: Any) -> list[str]:
