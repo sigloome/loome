@@ -268,7 +268,7 @@ Written as rubrics (AGENTS.md); they go into the `reconciling-feedback` skill an
 | ID | Passes when | When | Level |
 | --- | --- | --- | --- |
 | RC-1 | `feedback reconcile` ran first and the run works only from its `next_actions` and the enabled stages | C | Must-fix |
-| RC-2 | Each group past the threshold became an intake item or was attached to an existing one (same fingerprint) | C | Must-fix |
+| RC-2 | Each group past the threshold became an intake item or was attached to an existing one (same fingerprint); groups with `route: audit` (`permission`) are left to the permission audit and open no item | C | Must-fix |
 | RC-3 | Each `suspect` check was re-confirmed, rewritten as a new check, or retired with a reason | C | Suggestion |
 | RC-4 | The report to the person contains only decisions and drafts to confirm, grouped, each with a recommendation; nothing about stages that are off | C | Must-fix |
 | RC-5 | Nothing was sent outside and no config was changed without the person's confirmation in this run | C | Must-fix |

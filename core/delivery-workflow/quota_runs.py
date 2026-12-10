@@ -393,7 +393,7 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
     sa = dict(row.get("start_args") or {})
     denials = [dict(d) for d in getattr(res, "denials", ()) or ()]
     if denials or sa.get("denials"):
-        sa["denials"] = denials  # structural; the autopilot maps them to HITL items (EQ/SKIP/GATE)
+        sa["denials"] = [*(d for d in sa.get("denials") or [] if isinstance(d, dict)), *denials]  # structural; earlier segments stay
         extra["start_args"] = sa
     ac = cfg.get("auto_continue") or {}
     clear = dict(wait_reason=None, resume_after=None)

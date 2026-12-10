@@ -437,6 +437,9 @@ class AutopilotTranslationTests(unittest.TestCase):
         its.h4(row, "loome", "main")
         its.gate(row, [{"tool": "Bash", "_class": "GATE", "source": "host", "command_prefix": "git push", "path_class": "outside"}], True)
         its.gate(row, [{"tool": "Edit", "_class": "UNKNOWN", "source": "host"}], False)
+        ap._summary_add(self.sr, row, "IN-9", "2026-12-05", [
+            {"tool": "Bash", "command_prefix": "npm", "kind": "unknown"}, {"tool": "Read", "path_class": "relative"}])
+        ap._denial_summary(self.sr, its, {})
         c = SimpleNamespace(sr=self.sr, items=its)
         for _ in range(ap.MAX_PREPARE_FAILURES):
             ap._prepare_failed(c, row, "item-1", "worktree_failed")
@@ -455,6 +458,12 @@ class AutopilotTranslationTests(unittest.TestCase):
             self.assertRegex(spec["summary"], r"[\u4e00-\u9fff]", it["title"])
             self.assertRegex(spec["body"], r"[\u4e00-\u9fff]", it["title"])
             self.assertNotIn("denied", spec["body"] + spec["summary"])
+
+    def test_denial_summary_notice_reads_in_chinese(self):
+        spec = next(card.item_card(it) for it in self.items() if "unclassified denied" in it["title"])
+        self.assertIn("未归类", spec["summary"])
+        self.assertIn("任务 IN-9 ×1：Bash，命令前缀 npm，类型 unknown", spec["body"])
+        self.assertNotIn("run IN-9", spec["body"])
 
     def test_translated_values_are_kept(self):
         spec = {it["title"] + it["body"]: card.item_card(it) for it in self.items()}

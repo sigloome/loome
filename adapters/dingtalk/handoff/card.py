@@ -56,6 +56,7 @@ TITLE_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "permission_admin": (
         (re.compile(r"^Run (?P<ref>.+) needs a person \((?P<code>.+)\)$"), "任务 {ref} 需要人工处理{why}"),
         (re.compile(r"^Run (?P<ref>.+): (?P<n>\d+) denied request\(s\)$"), "任务 {ref}：{n} 项请求被拒绝"),
+        (re.compile(r"^(?P<n>\d+) unclassified denied request\(s\) on (?P<days>.+)$"), "{n} 项未归类的被拒请求（{days}）"),
         (re.compile(r"^Item (?P<ref>.+) cannot be prepared \((?P<code>.+)\)$"), "条目 {ref} 无法准备（{code}）"),
     ),
     "acceptance_release": (
@@ -103,8 +104,12 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
 }
 _GATE_HEADERS = {
     "The host denied these requests and the run must not route around them:": "宿主拒绝了这些请求，任务不得绕过：",
-    "The host denied these requests; none could be classified, so the owner is told:": "宿主拒绝了这些请求，无法归类，所以告知你：",
 }
+_SUMMARY_HEADER = ("Unclassified denied requests (not a heredoc or chain shape, not a push, network, credential or "
+                   "outside-path request). Each stays on its run record. To see whether a pattern can be allowed "
+                   "or avoided, use the auditing-permission-prompts skill.")
+_SUMMARY_LINE = re.compile(r"^- (?P<day>\S+) run (?P<run>.+?) x(?P<n>\d+): (?P<tool>.+?)(?P<parts>(?:, (?:command prefix|path class|kind) \S+)*)$")
+_SUMMARY_MORE = re.compile(r"^- \.\.\. (?P<n>\d+) more group\(s\) not listed; each is on its run record$")
 _GATE_LINE = re.compile(r"^- (?P<tool>.+?) \(class (?P<cls>[^,]+), source (?P<src>[^)]*)\)(?:: (?P<parts>.*))?$")
 
 
@@ -120,6 +125,29 @@ def _reason_groups(groups: dict[str, Any]) -> dict[str, Any]:
             "because": f"（{label}，{code}）" if label else f"（{code}）"}
 
 
+def _translate_parts(parts: str) -> str:
+    return (parts.replace("command prefix ", "命令前缀 ").replace("path class ", "路径类别 ")
+            .replace("kind ", "类型 "))
+
+
+def _translate_summary_body(body: str) -> str | None:
+    lines = body.split("\n")
+    if lines[0] != _SUMMARY_HEADER:
+        return None
+    out = ["未归类的被拒请求（不是 heredoc 或命令串形状，也不是 push、联网、凭据或越界路径请求）。每条仍记在对应任务上。"
+           "想知道哪些模式可以放行或避免，请用 auditing-permission-prompts 技能。"]
+    for line in lines[1:]:
+        m = _SUMMARY_LINE.match(line)
+        if m:
+            out.append(f"- {m['day']} 任务 {m['run']} ×{m['n']}：{m['tool']}" + _translate_parts(m["parts"]).replace(", ", "，"))
+            continue
+        m = _SUMMARY_MORE.match(line)
+        if not m:
+            return None
+        out.append(f"- …另有 {m['n']} 组未列出，各自记在任务上")
+    return "\n".join(out)
+
+
 def _translate_gate_body(body: str) -> str | None:
     lines = body.split("\n")
     if lines[0] not in _GATE_HEADERS:
@@ -131,7 +159,7 @@ def _translate_gate_body(body: str) -> str | None:
             return None
         text = f"- {m['tool']}（类别 {m['cls']}，来源 {m['src']}）"
         if m["parts"]:
-            text += "：" + m["parts"].replace("command prefix ", "命令前缀 ").replace("path class ", "路径类别 ")
+            text += "：" + _translate_parts(m["parts"])
         out.append(text)
     return "\n".join(out)
 
@@ -150,7 +178,7 @@ def _body_text(item: dict[str, Any]) -> str:
     body = str(item.get("body") or "").strip()
     kind = item.get("hitl_type") or ""
     if kind == "permission_admin":
-        gate = _translate_gate_body(body)
+        gate = _translate_gate_body(body) or _translate_summary_body(body)
         if gate is not None:
             return gate
     for pattern, template in BODY_TEMPLATES.get(kind, ()):

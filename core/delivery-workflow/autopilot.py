@@ -89,8 +89,9 @@ Rules for this run:
   command to one simple command, with `git -C` and paths inside this directory instead of `cd` chains.
 - If a command is denied only because of its shape (a heredoc, a chain, a pipe), redo that same work
   with Edit, Write, Read or Grep, or as one plain command. If a denial concerns a push, the network, a
-  path outside this directory, credentials or any other gated effect, never look for another way to the
-  same effect: stop and say so in your final report.
+  path outside this directory, credentials, irreversible deletion, a permission change or any other
+  gated effect, never look for another way to the same effect: stop that step, carry on with independent
+  work and say so in your final report.
 - Finish with a short report: what changed, which tests ran, what is left.
 """
 
@@ -120,8 +121,9 @@ Rules for this run:
   command to one simple command, with `git -C` and paths inside this directory instead of `cd` chains.
 - If a command is denied only because of its shape (a heredoc, a chain, a pipe), redo that same work
   with Edit, Write, Read or Grep, or as one plain command. If a denial concerns a push, the network, a
-  path outside this directory, credentials or any other gated effect, never look for another way to the
-  same effect: stop and say so in your final report.
+  path outside this directory, credentials, irreversible deletion, a permission change or any other
+  gated effect, never look for another way to the same effect: stop that step, carry on with independent
+  work and say so in your final report.
 - Finish with a short report: reproduced or not, and how.
 """
 
@@ -289,8 +291,10 @@ class _Items:
             body=f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, base {base}. " + state,
             choices=["accept", "rework"], urgency="normal", origin=_item_origin(row["run_id"]), gate="H4")
 
-    def gate(self, row: dict, denials: list[dict]) -> dict:
-        """One hard gate per run (default "do not", no deadline) for denials that are GATE or a leftover EQ."""
+    def gate(self, row: dict, denials: list[dict], hard: bool = True) -> dict:
+        """One hard gate per run (default "do not", no deadline) for denials that are GATE or a leftover EQ.
+
+        `hard` is kept for callers of the old signature; unclassified denials no longer come here (daily summary)."""
         lines = []
         for d in denials:
             parts = [f"{k.replace('_', ' ')} {d[k]}" for k in ("kind", "command_prefix", "path_class") if d.get(k)]
@@ -329,7 +333,12 @@ def classify_denial(d: dict) -> str:
 # -- daily summary of unclassified denials ------------------------------------------------------
 
 DENIAL_SUMMARY = "denial-summary.json"
-SUMMARY_KEEP = 500          # entries kept in the pending file at most
+SUMMARY_KEEP = 2000         # pending entries kept at most (the oldest go first, and the drop is logged)
+SUMMARY_LINES = 30          # grouped lines shown in the notice; the rest is counted
+SUMMARY_FIELDS = ("tool", "command_prefix", "path_class", "kind")
+SUMMARY_HEADER = ("Unclassified denied requests (not a heredoc or chain shape, not a push, network, credential or "
+                  "outside-path request). Each stays on its run record. To see whether a pattern can be allowed "
+                  "or avoided, use the auditing-permission-prompts skill.")
 
 
 def _summary_path(sr: Path) -> Path:
@@ -339,13 +348,29 @@ def _summary_path(sr: Path) -> Path:
 def _summary_entries(sr: Path) -> list[dict]:
     try:
         data = json.loads(_summary_path(sr).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
     return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
 
 
-def _summary_add(sr: Path, entries: list[dict]) -> None:
-    _write_private(_summary_path(sr), json.dumps((_summary_entries(sr) + entries)[-SUMMARY_KEEP:]))
+def _summary_add(sr: Path, row: dict, ref: str, day: str, denials: list[dict]) -> None:
+    """Remember a run's unclassified denials once: a repeated call for the same run adds nothing."""
+    have = _summary_entries(sr)
+    keys = {e.get("key") for e in have}
+    seen: dict[str, int] = {}
+    new = []
+    for d in denials:
+        base = "|".join([row["run_id"], *(str(d.get(k, "")) for k in SUMMARY_FIELDS)])
+        seen[base] = seen.get(base, 0) + 1
+        key = f"{base}|{seen[base]}"
+        if key not in keys:
+            new.append({"key": key, "day": day, "run": ref, **{k: d[k] for k in SUMMARY_FIELDS if d.get(k)}})
+    if not new:
+        return
+    kept = (have + new)[-SUMMARY_KEEP:]
+    if len(have) + len(new) > SUMMARY_KEEP:
+        _log(sr, "denial_summary_trimmed", dropped=len(have) + len(new) - SUMMARY_KEEP)
+    _write_private(_summary_path(sr), json.dumps(kept))
 
 
 def _denial_summary(sr: Path, items: "_Items", out: dict) -> None:
@@ -356,15 +381,21 @@ def _denial_summary(sr: Path, items: "_Items", out: dict) -> None:
     if not due:
         return
     days = sorted({str(e.get("day")) for e in due})
-    lines = [f"- {e.get('day')} run {e.get('run')}: {e.get('tool', '?')}"
-             + "".join(f", {k.replace('_', ' ')} {e[k]}" for k in ("command_prefix", "path_class") if e.get(k))
-             for e in due]
+    groups: dict[tuple, int] = {}
+    for e in due:
+        k = (str(e.get("day")), str(e.get("run")), *(str(e.get(f, "")) for f in SUMMARY_FIELDS))
+        groups[k] = groups.get(k, 0) + 1
+    lines = []
+    for (day, run, tool, prefix, path_class, kind), n in sorted(groups.items()):
+        lines.append(f"- {day} run {run} x{n}: {tool or '?'}"
+                     + "".join(f", {label} {val}" for label, val in
+                               (("command prefix", prefix), ("path class", path_class), ("kind", kind)) if val))
+    shown = lines[:SUMMARY_LINES]
+    if len(lines) > len(shown):
+        shown.append(f"- ... {len(lines) - len(shown)} more group(s) not listed; each is on its run record")
     item = items.open(
         hitl_type="permission_admin", title=f"{len(due)} unclassified denied request(s) on {', '.join(days)}",
-        body=("Runs were denied these requests and nothing could classify them (not a heredoc or chain "
-              "shape, not a push, network, credential or outside-path request). Each is recorded in its "
-              "run. To see whether a pattern can be allowed or avoided, use the auditing-permission-prompts "
-              "skill.\n" + "\n".join(lines)),
+        body=SUMMARY_HEADER + "\n" + "\n".join(shown),
         choices=["noted"], recommended="noted", urgency="normal", gate="GATE", hard_gate=False)
     out["items_summary"] = item["id"]
     _write_private(_summary_path(sr), json.dumps([e for e in entries if e not in due]))
@@ -1152,9 +1183,7 @@ def _raise_denials(row: dict, sa: dict, items: _Items, out: dict) -> list[str]:
                            **({"kind": d["kind"]} if d.get("kind") else {})} for d in denials)
     unknown = [d for d in denials if d["_class"] == "UNKNOWN"]
     if unknown:
-        day = _iso(items.now)[:10]
-        _summary_add(items.sr, [{"day": day, "run": items.ref(row), **{k: d[k] for k in ("tool", "command_prefix", "path_class", "kind") if d.get(k)}}
-                                for d in unknown])
+        _summary_add(items.sr, row, items.ref(row), _iso(items.now)[:10], unknown)
     raised = [d for d in denials if d["_class"] in ("EQ", "GATE")]
     return [items.gate(row, raised)["id"]] if raised else []
 

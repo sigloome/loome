@@ -220,31 +220,51 @@ def rate_limit_info(event: dict) -> dict | None:
 #
 # `kind` says what a denial is about, from the shape of the request only (never stored as text):
 #   push, credential, network, outside-path: a gated effect (the owner is told, the run never routes around it);
-#   heredoc, multi: only a shell-shape problem (a heredoc, a chain of commands), nothing gated in it;
+#   heredoc, multi: only a shell-shape problem, and only when the command is PROVEN to be nothing else;
 #   unknown: anything else. When in doubt the kind is unknown, never a shape kind.
-# A request that is both a shape problem and a gated effect gets the gated kind.
+# A request that is both a shape problem and a gated effect gets the gated kind. The shape kinds are
+# an allowlist: a command is `multi` only when every segment is a known local command with checked
+# arguments, and `heredoc` only for `python3 -` or `cat > <file>` with a body that imports nothing
+# but a few pure modules and touches no process, environment or deletion API.
 
 GATED_KINDS = ("push", "credential", "network", "outside-path")
 SHAPE_KINDS = ("heredoc", "multi")
 
-_PUSH = re.compile(r"\bgit\b[^;&|\n]*\bpush\b")
+_PUSH = re.compile(r"\bgit\b[^;&|\n]*\b(push|send-pack)\b")
 _CREDENTIAL = re.compile(
-    r"\.ssh|\.aws|\.gnupg|\.netrc|\.npmrc|\.pypirc|\.kube|\.docker/config|\.env\b|secret|credential|token|"
+    r"\.ssh|\.aws|\.gnupg|\.netrc|\.npmrc|\.pypirc|\.kube|\.docker/config|\.env|secret|cred|token|"
     r"passw(or)?d|api[_-]?key|private[_-]?key|\.pem\b|id_(rsa|ed25519)|keychain", re.IGNORECASE)
 _NETWORK = re.compile(
-    r"://|\w@[\w.-]+:|(?<![\w./-])(curl|wget|nc|ncat|telnet|ssh|scp|sftp|rsync|ftp|npx|gh|glab)(?![\w-])"
+    r"://|\w@[\w.-]+:|(?<![\w./-])(curl|wget|nc|ncat|telnet|ssh|scp|sftp|rsync|ftp|npx|gh|glab|docker|podman|"
+    r"kubectl|terraform|helm|aws|gcloud|vercel|mail|sendmail|dig|nslookup|ping|openssl)(?![\w-])"
     r"|\bgit\b[^;&|\n]*\b(clone|pull|ls-remote)\b|\bgo\s+(get|install)\b"
     r"|\b(npm|yarn|pnpm|pip3?|uv|cargo|gem|brew|apt|apt-get|poetry|bundle|conda)\b[^;&|\n]*"
-    r"\b(install|add|ci|update|upgrade|fetch|publish|download|sync)\b"
-    r"|\b(urllib|socket|http\.client|httpx|aiohttp|websockets?)\b|\brequests\.[a-z]")
+    r"\b(install|add|ci|update|upgrade|fetch|publish|download|sync|deploy|dlx|i)\b"
+    r"|\b(urllib|socket|http\.client|httpx|aiohttp|websockets?)\b|\brequests\.[a-z]|\bfetch\(")
 _ABSOLUTE = re.compile(r"(?<![\w.:/$])/(?=[\w.~+@%=,-])[\w./~+@%=,-]*")
+_DOUBLE_SLASH = re.compile(r"(?<![\w.:/$])//+")
 _HOME = re.compile(r"(?<![\w$])~[\w./-]*|\$\{?HOME\b")
 _PARENT = re.compile(r"(?<![\w.])\.\.(?![\w.])")
-_HEREDOC = re.compile(r"(?<!<)<<-?\s*['\"]?\\?[A-Za-z_]")
-# Code that can run anything (so a heredoc or chain holding it is not proven to be only a shape problem).
+_BARE_CD = re.compile(r"(?<![\w./-])cd(?:\s*$|\s*[;&|]|\s+[-/~])")
 _EXEC = re.compile(r"\b(subprocess|os\.system|os\.popen|os\.exec\w*|popen|eval|exec|sudo|osascript|launchctl|"
                    r"xargs|ftplib|smtplib|paramiko)\b|\b(ba|z)?sh\s+-c\b")
 _TEMP_ROOTS = ("/tmp", "/var/folders", "/dev/null", "/dev/stdout", "/dev/stderr")
+
+_SAFE_IMPORTS = frozenset({"pathlib", "re", "json", "sys", "textwrap", "io", "difflib", "collections", "itertools",
+                           "typing", "string", "ast"})
+_PY_DANGER = re.compile(r"\b(os|shutil|subprocess|ctypes|importlib|socket|pty|signal|builtins)\b|rmtree|unlink|rmdir|"
+                        r"\.remove\(|rename|chmod|chown|symlink|expanduser|home\(|environ|getenv|\beval\b|\bexec\b|"
+                        r"\bcompile\b|__import__|getattr|globals|sys\.modules")
+_PY_IMPORT = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.,\s]+?))\s*(?:#.*)?$", re.MULTILINE)
+_HEREDOC_HEAD = re.compile(
+    r"^(?:python3?\s+-|cat\s+>>?\s*(?P<target>\S+))\s*<<-?\s*(?P<q>['\"]?)\\?(?P<tag>\w+)(?P=q)\s*$")
+_SAFE_CMDS = frozenset({"ls", "cat", "head", "tail", "wc", "grep", "rg", "sort", "uniq", "echo", "printf", "pwd",
+                        "true", "false", "test", "[", "basename", "dirname", "diff", "stat", "date", "which", "cut",
+                        "tr", "cd", "find"})
+_GIT_SAFE = frozenset({"status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files", "add", "commit",
+                       "cherry", "merge-base", "blame", "describe", "shortlog", "ls-tree", "cat-file", "show-ref"})
+_GIT_BRANCH_OK = frozenset({"--list", "-a", "-r", "-v", "-vv", "--show-current", "--merged", "--no-merged"})
+_FIND_BAD = frozenset({"-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprintf"})
 
 
 def _norm(path: str) -> str:
@@ -264,31 +284,119 @@ def _inside_run(path: str, cwd: str) -> bool:
 
 
 def _outside_path(text: str, cwd: str) -> bool:
-    if _HOME.search(text) or _PARENT.search(text):
+    if _HOME.search(text) or _PARENT.search(text) or _DOUBLE_SLASH.search(text) or _BARE_CD.search(text):
         return True
     return any(not _inside_run(m.group(0), cwd) for m in _ABSOLUTE.finditer(text))
 
 
-def _unquoted(text: str) -> str:
-    """`text` without quoted segments (a quoted `;` is not a command separator)."""
-    out, quote, i = [], "", 0
-    while i < len(text):
-        ch = text[i]
-        if quote:
-            if ch == "\\" and quote == '"':
-                i += 1
-            elif ch == quote:
-                quote = ""
-        elif ch in "'\"":
-            quote = ch
+def _token_ok(tok: str, cwd: str) -> bool:
+    """One argument of a shape-proven command stays inside the run and is fully literal."""
+    if tok == "$?" or tok == "$TMPDIR" or tok.startswith("$TMPDIR/"):
+        return True
+    if any(c in tok for c in "$`\\") or tok.startswith("~") or _PARENT.search(tok):
+        return False
+    if tok.startswith("-") and "/" in tok:
+        return False
+    if ":/" in tok or "=/" in tok:
+        return False
+    return not tok.startswith("/") or _inside_run(tok, cwd)
+
+
+def _segments(command: str) -> list[list[str]] | None:
+    """Tokens per command segment (split at ; && || | &), redirections to /dev/null removed; None when not literal."""
+    import shlex
+    if "\n" in command or "\\" in command:
+        return None
+    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        toks = list(lex)
+    except ValueError:
+        return None
+    segs: list[list[str]] = [[]]
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t in (";", "&&", "||", "|", "&"):
+            segs.append([])
+        elif t in (">", ">>", ">&"):
+            target = toks[i + 1] if i + 1 < len(toks) else ""
+            if target not in ("/dev/null", "1", "2"):
+                return None
+            if segs[-1] and segs[-1][-1] in ("1", "2"):
+                segs[-1].pop()
+            i += 1
+        elif set(t) <= set("();<>|&") or any(c in t for c in "();<>"):
+            return None
         else:
-            out.append(ch)
+            segs[-1].append(t)
         i += 1
-    return "".join(out)
+    return [s for s in segs if s] if len(segs) > 1 else None
 
 
-def _chained(text: str) -> bool:
-    return bool(re.search(r"[;|&\n`]|\$\(|\$\?", _unquoted(text)))
+def _segment_ok(seg: list[str], cwd: str) -> bool:
+    prog, args = seg[0], seg[1:]
+    if not all(_token_ok(a, cwd) for a in args):
+        return False
+    if prog == "git":
+        while args and args[0] in ("--no-pager", "-C"):
+            args = args[2:] if args[0] == "-C" else args[1:]
+        if not args:
+            return False
+        sub, rest = args[0], args[1:]
+        if sub in _GIT_SAFE:
+            return True
+        if sub == "branch":
+            return all(a in _GIT_BRANCH_OK for a in rest)
+        if sub == "remote":
+            return rest in ([], ["-v"])
+        if sub == "stash":
+            return rest == ["list"]
+        if sub == "worktree":
+            return rest[:1] == ["list"]
+        if sub == "config":
+            return rest[:1] == ["--get"]
+        return False
+    if prog in ("python3", "python"):
+        return args[:2] in (["-m", "unittest"], ["-m", "pytest"])
+    if prog == "cd":
+        return len(args) == 1 and args[0] != "-"
+    if prog == "find":
+        return not _FIND_BAD.intersection(args)
+    return prog in _SAFE_CMDS
+
+
+def _is_multi(command: str, cwd: str) -> bool:
+    segs = _segments(command)
+    return segs is not None and all(_segment_ok(s, cwd) for s in segs)
+
+
+def _is_heredoc(command: str, cwd: str) -> bool:
+    head, _, rest = command.partition("\n")
+    m = _HEREDOC_HEAD.match(head.strip())
+    if not m or not rest:
+        return False
+    target = m["target"]
+    if target is not None and not (
+            _token_ok(target, cwd) and "$" not in target.replace("$TMPDIR/", "", 1) and ".git" not in target):
+        return False
+    lines = rest.split("\n")
+    if m["tag"] not in lines:
+        return False
+    cut = lines.index(m["tag"])
+    body, trailer = "\n".join(lines[:cut]), "\n".join(lines[cut + 1:]).strip()
+    if trailer:
+        return False
+    if target is not None:
+        return True
+    if _PY_DANGER.search(body):
+        return False
+    for frm, imp in _PY_IMPORT.findall(body):
+        mods = [frm] if frm else [x.strip().split(" ")[0] for x in imp.split(",")]
+        if not all(mod.split(".")[0] in _SAFE_IMPORTS for mod in mods if mod):
+            return False
+    return True
 
 
 def command_kind(command: str, cwd: str = "") -> str:
@@ -303,9 +411,9 @@ def command_kind(command: str, cwd: str = "") -> str:
         return "outside-path"
     if _EXEC.search(command):
         return "unknown"
-    if _HEREDOC.search(command):
+    if _is_heredoc(command, cwd):
         return "heredoc"
-    return "multi" if _chained(command) else "unknown"
+    return "multi" if _is_multi(command, cwd) else "unknown"
 
 
 def _path_kind(path: str, cwd: str) -> str:

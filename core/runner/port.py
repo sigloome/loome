@@ -53,7 +53,8 @@ class RunnerResult:
     # Quota windows the host reported during the run, e.g. {"window": "5h", "remaining_fraction": 0.88,
     # "reset_at": ISO, "status": "allowed"}; empty when the host reports none.
     quota_windows: tuple[dict[str, Any], ...] = ()
-    # Permission requests the host denied, as structural dicts: {"tool", "source", "class"?, "target"?}
+    # Permission requests the host denied, as structural dicts: {"tool", "source", "kind"?, "class"?, "target"?}
+    # (`kind`: heredoc, multi, outside-path, network, push, credential or unknown, from the request's shape only)
     # (`class` is EQ, SKIP or GATE when the adapter can judge it; `source` "user" marks a user deny).
     denials: tuple[dict[str, Any], ...] = ()
 

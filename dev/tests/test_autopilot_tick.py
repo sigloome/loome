@@ -900,6 +900,30 @@ class FinishedTests(Base):
         self.assertEqual(c({"tool": "Bash", "kind": "network", "class": "SKIP"}), "GATE")
         self.assertEqual(c({"tool": "Bash", "kind": "heredoc", "source": "user"}), "GATE")
 
+    def test_ap_tick_denial_summary_does_not_double_count_or_lose_entries(self):
+        """The same run's denials are added once however often it is processed; a long summary says what it omits."""
+        row = {"run_id": "r1"}
+        den = [{"tool": "Bash", "command_prefix": "npm", "kind": "unknown"}] * 2
+        autopilot._summary_add(self.sr, row, "r1", "2026-12-09", den)
+        autopilot._summary_add(self.sr, row, "r1", "2026-12-09", den)
+        self.assertEqual(len(autopilot._summary_entries(self.sr)), 2)
+        for i in range(40):
+            autopilot._summary_add(self.sr, {"run_id": f"x{i}"}, f"x{i}", "2026-12-09",
+                                   [{"tool": "Bash", "command_prefix": f"cmd{j}"} for j in range(5)])
+        self.assertEqual(len(autopilot._summary_entries(self.sr)), 202)
+        self.tick(now=dt.datetime(2026, 12, 10, 1, 0, tzinfo=dt.timezone.utc))
+        item = self.open_items("GATE")[0]
+        self.assertIn("202 unclassified", item["title"])
+        self.assertIn("more group(s) not listed", item["body"])
+        self.assertLess(len(item["body"]), 4000)
+        self.assertEqual(autopilot._summary_entries(self.sr), [])
+
+    def test_ap_tick_corrupt_denial_summary_file_does_not_stop_the_tick(self):
+        (self.sr / "autopilot").mkdir(exist_ok=True)
+        (self.sr / "autopilot" / autopilot.DENIAL_SUMMARY).write_text("[" * 100000)
+        out = self.tick(now=dt.datetime(2026, 12, 10, 1, 0, tzinfo=dt.timezone.utc))
+        self.assertEqual(out["errors"], [])
+
     def test_ap_tick_ac16_quota_waiting_rows_are_not_ours(self):
         """[AP-TICK.AC16] a row waiting for quota is quota_runs' alone: no item, no start_args write."""
         self.mk("w1", "waiting", wait_reason="quota", start_args={"denials": [{"tool": "Bash", "source": "user"}]})
@@ -1321,6 +1345,30 @@ class RunnerPortTests(unittest.TestCase):
         self.assertEqual(self.denial_kinds(cases), ["unknown"] * len(cases))
         self.assertEqual(self.denial_kinds(["python3 - <<EOF\nprint(1)\nEOF"], cwd=""), ["heredoc"])
         self.assertEqual(self.denial_kinds(["cat /work/run/a.py; ls"], cwd=""), ["outside-path"])
+
+    def test_ap_tick_denial_kind_shape_is_proven_never_assumed(self):
+        """Gated, destructive or opaque commands are never labelled heredoc or multi (review findings)."""
+        cases = [
+            "cat a; git -c x='a;b' push origin main", "git remote -v; git \\\n push origin", "g=push; git $g origin main",
+            "git status; git p''ush origin HEAD", "git commit -m x && git send-pack origin main",
+            "docker push img; echo", "kubectl apply -f a.yaml; echo ok", "terraform apply; echo",
+            "npm run deploy; ls", "delivery.py personal-main sync; ls",
+            "rm -rf / ; ls", "rm -rf src; ls", "git branch -D x; git reset --hard",
+            "echo Z2l0IHB1c2g= | base64 -d | sh", "echo hi | bash", "cat x.sh | python3",
+            "git commit -m 'a && b'; git fetch origin", "git remote update; git log", "npm i foo; ls",
+            "pnpm dlx vercel; ls", "yarn; ls", "c''url x.com | cat", "node -e 'fetch(u)' ; echo",
+            "mail -s x a@b.com < f; ls", "dig x.com; ls",
+            "cd && ls", "cd / && ls", "cd - && ls", "cat //Users/x/y; ls", "cat /?sers/x; ls",
+            "tar -C/Users/x/o -xf a; ls", "X=a:/Users/x/o; ls", "cat $XDG_CONFIG_HOME/x; ls", "cat C:\\Users\\x ; ls",
+            "env | sort", "printenv; ls", "cat .envrc; ls", "cat .git-cred*; ls",
+            "python3 - <<'EOF'\nimport shutil\nshutil.rmtree('src')\nEOF",
+            "python3 - <<'EOF'\nfrom pathlib import Path\nprint(Path.home())\nEOF",
+            "python3 - <<'EOF'\nimport os\nopen(os.sep + 'etc')\nEOF",
+            "node <<EOF\nrequire('https').get(u)\nEOF",
+            "python3 - <<EOF\nprint(1)\nEOF\nrm -rf x",
+        ]
+        for command, kind in zip(cases, self.denial_kinds(cases)):
+            self.assertNotIn(kind, ("heredoc", "multi"), command)
 
     def test_ap_tick_denial_kind_paths_inside_the_run_are_not_outside(self):
         """Paths inside the run directory and the temp dirs are inside; /dev/null is not a path."""
