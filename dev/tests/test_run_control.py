@@ -59,8 +59,8 @@ class SendTests(Cli):
         self.assertEqual(args[:2], ["run", "resume"])
         self.assertEqual(Path(args[args.index("--prompt-file") + 1]).read_text(), "also handle the empty case")
         self.assertEqual(self.row("r1")["status"], "running")
-        self.assertEqual(len(list(autopilot._inbox(self.sr, "r1").glob("*.msg"))), 1)  # until the launcher adopts
-        self.store().set_fields("r1", pid=os.getpid())  # the launcher adopted the row
+        self.assertEqual(len(list(autopilot._inbox(self.sr, "r1").glob("*.msg"))), 1)  # until the agent starts
+        self.store().set_fields("r1", pid=os.getppid())  # the launcher recorded the agent's process
         self.tick()
         self.assertEqual(list(autopilot._inbox(self.sr, "r1").glob("*.msg")), [])
 

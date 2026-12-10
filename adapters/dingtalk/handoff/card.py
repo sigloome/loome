@@ -103,7 +103,7 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
                     r"checks the copy, then removes the folder; if that fails the folder stays\. "
                     r"`keep folder` removes nothing\. Ignored files are never saved\. Also not saved: earlier staged "
                     r"versions of files changed again, commits no branch or tag points to, and submodule contents\."
-                    r"(?: Ignored top-level paths: (?P<ign>.*?)\.)?(?P<cont> `answer and continue` sends your answers to the run, "
+                    r"(?: Ignored top-level paths: (?P<ign>.*?)\.)?(?P<cont> `answer and continue` sends your answer to the run, "
                     r"which goes on in the same folder; nothing is removed\.)?$", re.S),
          "任务 {run} 已转人工{because}，不会自动继续。工作目录：{wt}；分支：{br}。目录里未保存的工作：{state}。"
          "选「保存后删除目录」会把它们存到仓库里的私有引用（不会推送），核对无误后再删除目录；保存失败则保留目录。"
@@ -236,16 +236,25 @@ def _translate_reason(reason: str) -> str:
 _CODE = re.compile(r"^Run .+? is `manual`: (?P<code>.+?)\. It will not be resumed automatically\.")
 
 
+def _plain(value: Any) -> Any:
+    """Text a run wrote, without the characters that make a link, an image or a code span in a card."""
+    if isinstance(value, str):
+        return value.replace("`", "'").replace("](", "] (")
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    return [_plain(v) for v in value] if isinstance(value, list) else value
+
+
 def _outcome_text(item: dict[str, Any], details: str) -> str:
     """What a stopped run says about itself and asks (`outcome`, see run_outcome.py), in the run's own words
     under Chinese labels."""
-    o = item["outcome"]
+    o = _plain(item["outcome"])
     m = _CODE.match(details)
     parts = []
+    if m and (m["code"] != o.get("outcome") or not o.get("summary")):
+        parts.append((REASON_LABEL.get(m["code"]) or f"任务停止了（{m['code']}）") + "。")
     if o.get("summary"):
         parts.append(o["summary"])
-    elif m:
-        parts.append((REASON_LABEL.get(m["code"]) or f"任务停止了（{m['code']}）") + "。")
     error = o.get("error")
     if error and m:
         parts.append(f"记录的错误：{error.get('message') or error.get('code')}"
@@ -259,8 +268,11 @@ def _outcome_text(item: dict[str, Any], details: str) -> str:
                         + (f"\n选项：{' / '.join(n['options'])}" if n.get("options") else "")
                         + (f"\n建议：{n['recommended']}" if n.get("recommended") else ""))
         parts.append("需要你回答：\n" + "\n".join(rows))
-        if TEXT_CHOICE in (item.get("choices") or []):
-            parts.append(f"回复「/answer {item['id']} {TEXT_CHOICE} 你对每个问题的回答」，任务就会接着做。")
+    if TEXT_CHOICE in (item.get("choices") or []):
+        what = "你对每个问题的回答" if needs else "你要告诉它的话"
+        parts.append(f"回复「/answer {item['id']} {TEXT_CHOICE} {what}」，任务就会接着做。")
+    if "Your earlier answer is kept but has not reached the run." in item["body"]:
+        parts.append("你之前的回答已保存，但还没有送达任务。原因解决后，运行 run retry 会把它一起送过去。")
     if o.get("evidence"):
         parts.append(f"依据：{o['evidence']}")
     for head, lines in (("已完成：", o.get("done")), ("还没做：", o.get("left"))):

@@ -150,7 +150,7 @@ def redact(text: Any, limit: int = MAX_BODY) -> str:
         s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
     m = signals_mod
     s = m._HOME_UNIX_RE.sub("~", s)
-    s = m._PEM_RE.sub("<private-key>", s)
+    s = m._PEM_BLOCK_RE.sub("<private-key>", s)
     s = m._AUTH_HEADER_RE.sub(r"\1<redacted>", s)
     s = m._SECRET_RE.sub(r"\1<redacted>", s)
     s = m._KNOWN_TOKEN_RE.sub("<token>", s)
@@ -560,6 +560,20 @@ def _scan_text(text: str, ctx: dict[str, Any]) -> list[str]:
     return drafts_mod.scan_trust_zone(text, ctx["trust_zone"], handoff_cfg=ctx["handoff"])["findings"]
 
 
+def _without_mark(m: re.Match) -> str:
+    return "<redacted>" if m.group(0) == m.group(1) + "<redacted>" else m.group(0)
+
+
+def _item_findings(view: dict[str, Any], ctx: dict[str, Any]) -> list[str]:
+    """G1 findings over every text of an item, each scanned by itself: the end of one and the start of the
+    next are never read as one phrase. In the descriptive texts the redactor's own mark after a word like
+    "token" is no secret; a choice or a quick reply is sent back as it stands, so there it still is one."""
+    quick = [part for q in view.get("quick_replies") or [] for part in (q["label"], q["text"])]
+    texts = [view.get("title") or "", view.get("body") or "", *_strings(view.get("outcome"))]
+    parts = [*(signals_mod._SECRET_RE.sub(_without_mark, t) for t in texts), *(view.get("choices") or []), *quick]
+    return list(dict.fromkeys(f for part in parts for f in _scan_text(part, ctx)))
+
+
 def _strings(value: Any) -> list[str]:
     if isinstance(value, str):
         return [value]
@@ -574,9 +588,7 @@ def _send_one(item: dict[str, Any], name: str, ctx: dict[str, Any], loome_root: 
     try:
         mod = load_outlet(loome_root, name)
         view = {k: item.get(k) for k in ITEM_FIELDS}
-        quick = [part for q in view.get("quick_replies") or [] for part in (q["label"], q["text"])]
-        findings = _scan_text("\n".join([view["title"] or "", view["body"] or "", *view["choices"], *quick,
-                                         *_strings(view.get("outcome"))]), ctx)
+        findings = _item_findings(view, ctx)
         if findings:
             return fail("G1 trust-zone violation: " + ", ".join(findings))
         target_fn = getattr(mod, "target", None)

@@ -343,6 +343,16 @@ def _kill_group(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
+def _forget_result(args: dict) -> None:
+    """Before an item run's agent starts: the result file of its stop before must not pass for the next one's
+    (that outcome is on the record). Any other run's directory is left alone."""
+    if (args.get("autopilot") or {}).get("item") and args.get("cwd"):
+        try:
+            (Path(args["cwd"]) / run_outcome.RESULT_FILE).unlink()
+        except OSError:
+            pass
+
+
 def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
     argv = runner.build_argv(request)
     try:
@@ -360,7 +370,7 @@ def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
         raise ExecFailure("timeout", f"stopped after {request.timeout} seconds") from exc
     res = runner.parse_output(out, proc.returncode)
     if res.is_error and not res.error_message and (err or "").strip():
-        res = dataclasses.replace(res, error_message=err.strip()[-run_outcome.MAX_ERROR:])
+        res = dataclasses.replace(res, error_message=run_outcome.error_tail(err))
     return res
 
 
@@ -393,8 +403,8 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
 
     Statuses are the autopilot's (design section 3): a quota stop is `waiting` (reason `quota`),
     the attempt cap and runner failures are `manual`, a finished run is `ready`. `error_detail`
-    holds a structural code, never agent output; the final message and the host's error go, bounded and
-    redacted, to `start_args.last_result`. A host error code that only a configuration change can fix
+    holds a structural code, never agent output; an item run's final message and any host error go,
+    bounded and redacted, to `start_args.last_result`. A host error code that only a configuration change can fix
     (`run_outcome.CONFIG_ERRORS`) is the row's `error_code` instead of `runner`. The final write is guarded by the nonce the
     launcher owns (captured at launch, never re-read), so a replaced process cannot overwrite.
     """
@@ -407,7 +417,8 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
     if denials or sa.get("denials"):
         sa["denials"] = [*(d for d in sa.get("denials") or [] if isinstance(d, dict)), *denials]  # structural; earlier segments stay
     failed = res.status != "done" or res.is_error
-    sa["last_result"] = run_outcome.last_result(res.text, *((res.error_code, res.error_message) if failed else ()))
+    text = res.text if (sa.get("autopilot") or {}).get("item") else ""  # chat replies and reviews stay out
+    sa["last_result"] = run_outcome.last_result(text, *((res.error_code, res.error_message) if failed else ()))
     extra["start_args"] = sa
     ac = cfg.get("auto_continue") or {}
     clear = dict(wait_reason=None, resume_after=None)
@@ -568,6 +579,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
     try:
         if args["session_id"]:  # recorded before launch, so a crash can still resume it
             store.record_session(run_id, session_id=args["session_id"], nonce=nonce)
+        _forget_result(args)
         res = _execute(runner, _start_request(args, pfile.read_text(encoding="utf-8"), None),
                        _on_pid_for(store, run_id, nonce))
         _merge_result(state_root, sel["pool"], res, now)
@@ -715,6 +727,7 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
             store.record_session(run_id, session_id=args["session_id"], nonce=nonce)
         store.set_guarded(run_id, nonce, start_args=args)
         request = _start_request(args, prompt_text, None)
+    _forget_result(args)
     res = _execute(runner, request, _on_pid_for(store, run_id, nonce))
     _merge_result(state_root, row.get("pool") or args.get("pool"), res, now)
     return {"started": True, "resume_session_id": session,

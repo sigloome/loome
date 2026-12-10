@@ -20,9 +20,11 @@ from pathlib import Path
 from typing import Any
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
-if str(LOOME_ROOT) not in sys.path:
-    sys.path.insert(0, str(LOOME_ROOT))
+for _path in (str(Path(__file__).resolve().parent), str(LOOME_ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
+import signals as signals_mod  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 
 RESULT_FILE = ".loome-result.json"
@@ -35,6 +37,7 @@ MAX_SUMMARY, MAX_QUESTION, MAX_LINE, MAX_OPTION = 600, 500, 300, 160
 MAX_MESSAGE = 4000
 MAX_ERROR = 600
 DETAILS = "Run details:"                        # starts the mechanics at the end of a question body
+UNDELIVERED = "Your earlier answer is kept but has not reached the run. Once the cause is fixed, `run retry` sends it."
 CUT = "(cut; the whole text is in this item's `outcome`)"
 # Structural error codes of a host that a person must fix in the configuration; a retry fails the same way.
 CONFIG_ERRORS = frozenset({"model_not_found"})
@@ -81,7 +84,21 @@ def _line(value: Any, limit: int) -> str:
         return ""
     text = " ".join("".join(c if c.isprintable() else " " for c in value[:limit * 4]).split())
     text = hitl.redact(text, limit * 4)
-    return text if len(text) <= limit else text[:limit - 1] + "…"
+    return _ended(text if len(text) <= limit else text[:limit - 1] + "…")
+
+
+def _ended(text: str) -> str:
+    """A text ending in a word like "token" gets a full stop: the redactor would take whatever follows it in
+    the question, such as the next label, for the secret."""
+    if any(m.end() == len(text) + 2 for m in signals_mod._SECRET_RE.finditer(text + " x")):
+        return text.rstrip(" =:\"'") + "."
+    return text
+
+
+def error_tail(text: str) -> str:
+    """The end of a host's error output; redacted before the cut, which could drop the word that gives a
+    secret away."""
+    return hitl.redact(text.strip()[-64_000:], 64_000)[-MAX_ERROR:]
 
 
 def _lines(value: Any, count: int, limit: int) -> list[str]:
@@ -126,7 +143,7 @@ def clean(data: Any) -> dict | None:
 def last_result(text: str = "", code: str = "", message: str = "") -> dict:
     """What the run record keeps of one execution: the host's final message and its error."""
     code, message = _line(code, 80), _line(message, MAX_ERROR)
-    return {"text": hitl.redact((text or "").strip(), MAX_MESSAGE),
+    return {"text": _ended(hitl.redact((text or "").strip(), MAX_MESSAGE - 1).rstrip()),
             "error": {"code": code or None, "message": message} if code or message else None}
 
 
@@ -150,13 +167,20 @@ def _bullets(head: str, lines: list[str]) -> list[str]:
     return [f"{head}\n" + "\n".join(f"- {x}" for x in lines)] if lines else []
 
 
+def asks(outcome: dict) -> str | None:
+    """The code of a run that stopped for the owner: its own outcome, or `needs_decision` when it calls itself
+    finished but still asks something."""
+    return outcome["outcome"] if outcome["outcome"] in ASKING else "needs_decision" if outcome["needs"] else None
+
+
 def lead(outcome: dict, code: str | None = None) -> str:
-    """The part of a question the owner needs first. `code` is why the run is `manual` (None: it is ready)."""
+    """The part of a question the owner needs first. `code` is why the run is `manual` (None: it is ready);
+    unless it is the run's own outcome, it comes before what the run says of itself."""
     parts = []
+    if code and (code != outcome["outcome"] or not outcome["summary"]):
+        parts.append(REASONS.get(code, f"The run stopped ({code})."))
     if outcome["summary"]:
         parts.append(outcome["summary"])
-    elif code:
-        parts.append(REASONS.get(code, f"The run stopped ({code})."))
     error = outcome.get("error")
     if error and code:
         parts.append(f"Recorded error: {error['message'] or error['code']}"
@@ -177,9 +201,12 @@ def lead(outcome: dict, code: str | None = None) -> str:
     return "\n\n".join(parts)
 
 
-def body(outcome: dict, code: str | None, details: str) -> str:
-    """The whole question: the lead, then the mechanics, which are never cut."""
+def body(outcome: dict, code: str | None, details: str, undelivered: bool = False) -> str:
+    """The whole question: the lead, then the mechanics, which are never cut. `undelivered`: the owner's
+    earlier answer is still waiting for a resume that works."""
     text = lead(outcome, code)
+    if undelivered:
+        text += f"\n\n{UNDELIVERED}"
     if not text:
         return details
     room = hitl.MAX_BODY - len(details) - len(DETAILS) - 3
@@ -195,6 +222,8 @@ def check_answers(item: dict, choice: str, pairs: list[str] | None, text: str | 
     if choice != ANSWER_AND_CONTINUE or not needs:
         if pairs:
             raise hitl.HitlError(f"--answer goes with the choice {ANSWER_AND_CONTINUE!r} of a run's questions", "usage")
+        if choice == ANSWER_AND_CONTINUE and item.get("gate") == "H6" and not (text or "").strip():
+            raise hitl.HitlError("the run needs to hear something: pass --text with what it should know", "usage")
         return None
     given: dict[str, str] = {}
     by_id = {n["id"]: n for n in needs}
@@ -220,7 +249,7 @@ def answer_message(item: dict) -> str:
              for n in (item.get("outcome") or {}).get("needs") or [] if n["id"] not in answered]
     text = (item.get("answer_text") or "").strip()
     return "\n\n".join([
-        "The owner answered your questions:\n" + "\n".join(rows), *([f"The owner wrote:\n{text}"] if text else []),
+        *(["The owner answered your questions:\n" + "\n".join(rows)] if rows else []), *([f"The owner wrote:\n{text}"] if text else []),
         "These answers settle the questions only. They do not authorise a push, merge, deployment, sending anything "
         "outside, use of credentials, deletion or a permission change: the rules of this run stay as they are. "
         "Continue from where you stopped."])

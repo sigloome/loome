@@ -111,6 +111,8 @@ def redact(text: str | None, max_len: int = MAX_DETAIL) -> str:
 
 
 _PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+# The whole key: up to its end line, or to the end of the text when that was cut off.
+_PEM_BLOCK_RE = re.compile(_PEM_RE.pattern + r".*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.DOTALL)
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 

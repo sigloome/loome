@@ -291,12 +291,14 @@ class _Items:
 
     def h6(self, row: dict, code: str) -> dict:
         """The question for a manual run: what the run says is wrong and what it asks first, the mechanics
-        last (D-45bb8c5c). `answer and continue` is offered when it asks something and can be resumed. An
+        last (D-45bb8c5c). `answer and continue` is offered when the run said something to reply to and can be
+        resumed. An
         item run's folder is only removed on `save and remove`, which saves its work first (D-0795a2fe). A
         repro run's folder is removed after the run whatever is answered (`_repro_finished`), so that one
         keeps the single "keep waiting" choice."""
         ref = self.ref(row)
         outcome = _outcome(self.sr, row)
+        undelivered = any(p.name.startswith(ANSWER_FILE) for p, _t in _queued_messages(self.sr, row["run_id"]))
         title = f"Run {ref} needs a person ({code})"
         head = (f"Run {row['run_id']} is `manual`: {code}. It will not be resumed automatically. "
                 f"Worktree: {row.get('worktree') or '-'}; branch: {row.get('branch') or '-'}.")
@@ -312,13 +314,18 @@ class _Items:
                      f"the folder stays. `{KEEP_FOLDER}` removes nothing. Ignored files are never saved. Also not saved: earlier staged "
                      f"versions of files changed again, commits no branch or tag points to, and submodule contents.{ignored}")
             choices, recommended = [SAVE_AND_REMOVE, KEEP_FOLDER], SAVE_AND_REMOVE
-            if outcome["needs"] and _session(row) and _head_code(row) is None:
-                choices, recommended = [run_outcome.ANSWER_AND_CONTINUE, *choices], run_outcome.ANSWER_AND_CONTINUE
-                title = f"Run {ref} waits for your answer: {len(outcome['needs'])} question(s)"
-                head += (f" `{recommended}` sends your answers to the run, which goes on in the same folder; "
-                         "nothing is removed.")
+            if undelivered:
+                outcome = {**outcome, "needs": []}  # answered already
+            elif (run_outcome.asks(outcome) or outcome["message"]) and _session(row) and _head_code(row) is None:
+                choices = [run_outcome.ANSWER_AND_CONTINUE, *choices]
+                if run_outcome.asks(outcome):
+                    recommended = run_outcome.ANSWER_AND_CONTINUE
+                if outcome["needs"] and code in run_outcome.ASKING:
+                    title = f"Run {ref} waits for your answer: {len(outcome['needs'])} question(s)"
+                head += (f" `{run_outcome.ANSWER_AND_CONTINUE}` sends your answer to the run, which goes on in the "
+                         "same folder; nothing is removed.")
         return self.open(
-            hitl_type="permission_admin", title=title, body=run_outcome.body(outcome, code, head),
+            hitl_type="permission_admin", title=title, body=run_outcome.body(outcome, code, head, undelivered),
             choices=choices, recommended=recommended, urgency="normal",
             origin=_item_origin(row["run_id"]), gate="H6", outcome=outcome)
 
@@ -579,7 +586,7 @@ def _answer_prompt(a: dict) -> str:
 
 def _resume_text(ap: dict, *parts: str) -> str:
     """The prompt of a resume. An item run is told again how to report: its first prompt may be older than
-    the rule, and the file of the stop before is gone (`_fresh_result`)."""
+    the rule, and the file of the stop before is gone (`quota_runs._forget_result`)."""
     rules = [f"How to end this run:\n{run_outcome.RULES}"] if ap.get("item") else []
     return "\n\n".join([*parts, *rules])
 
@@ -656,29 +663,46 @@ def _queued_messages(sr: Path, run_id: str) -> list[tuple[Path, str]]:
     return out
 
 
+ANSWER_FILE = "answer-"  # inbox files with the owner's answers to a question; `run send` names its own
+
+
+def _agent_ran(row: dict) -> bool:
+    """The last launch got as far as the agent: the launcher records its own pid first, then the agent's."""
+    return bool(row.get("pid")) and row["pid"] != (_ap(_sa(row)).get("launcher") or {}).get("pid")
+
+
+def _take_answer(sr: Path, row: dict) -> dict | None:
+    """Put an unconsumed `answer and continue` to the run's latest question into its inbox. The file is named
+    by the question, so doing it again writes the same one. The caller marks the item consumed."""
+    asked = _h6_items(sr)
+    item = next((asked[i] for i in reversed(_ap(_sa(row)).get("items") or []) if i in asked), None)
+    if item is None or item.get("answer") != run_outcome.ANSWER_AND_CONTINUE or item.get("consumed"):
+        return None
+    _write_private(_inbox(sr, row["run_id"]) / f"{ANSWER_FILE}{item['id']}.msg", run_outcome.answer_message(item))
+    return item
+
+
 def _h6_items(sr: Path) -> dict[str, dict]:
     return {i["id"]: i for i in hitl.list_items(sr, status=None) if i.get("gate") == "H6"}
 
 
 def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict) -> None:
     """`answer and continue` on a manual run's question -> one inbox message with the answers, which
-    `_messages` turns into the resume. The file is named by the question, so a repeated tick writes the same
-    one. A run that can no longer be resumed gets a new question saying why; the answer stays on the old one."""
-    asked = _h6_items(sr)
+    `_messages` turns into the resume. A run that cannot be resumed now gets a new question saying why, and
+    the message is held for `run retry`."""
     for row in _rows(store, "manual"):
         sa = _sa(row)
         ap = _ap(sa)
-        item = next((asked[i] for i in reversed(ap.get("items") or []) if i in asked), None)
-        if item is None or item.get("answer") != run_outcome.ANSWER_AND_CONTINUE or item.get("consumed"):
+        item = _take_answer(sr, row)
+        if item is None:
             continue
         code = _head_code(row)
         if code:
             again = items.h6(row, code)
-            ap["items"], ap["outcome"] = [*ap["items"], again["id"]], again["outcome"]
+            ap["items"], ap["outcome"], ap["hold_messages"] = [*ap["items"], again["id"]], again["outcome"], True
             store.set_fields(row["run_id"], start_args=sa, error_code=code, error_detail=code)
             out["manual"].append({"run_id": row["run_id"], "code": code})
         else:
-            _write_private(_inbox(sr, row["run_id"]) / f"answer-{item['id']}.msg", run_outcome.answer_message(item))
             ap.pop("hold_messages", None)  # the owner asked for another go, like `run retry`
             store.set_fields(row["run_id"], start_args=sa)
             out["answered"].append({"run_id": row["run_id"], "items": [item["id"]]})
@@ -688,8 +712,12 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict) -> 
 def _close_obsolete(sr: Path, store: RunStore, out: dict) -> None:
     """Close the open H6 items that no longer ask anything: every one of a run that left `manual`, and all
     but the newest of a manual run. Closed without an answer, so `_cleanup` never reads a removal into it.
-    An item whose run row is gone ("cannot be prepared") stays: it is about the intake item."""
+    An item whose run row is gone ("cannot be prepared") stays: it is about the intake item. The newest goes
+    by its creation, and is put on the row when a tick died before it could record it."""
     asked = _h6_items(sr)
+    by_run: dict[str, list[dict]] = {}
+    for i in asked.values():
+        by_run.setdefault((i.get("origin") or {}).get("run_id"), []).append(i)
     for item in asked.values():
         origin = item.get("origin") or {}
         if item.get("status") != "open" or origin.get("purpose") != NOTICE or not origin.get("run_id"):
@@ -700,8 +728,13 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict) -> None:
         if row["status"] != "manual":
             reason = f"run_{row['status']}" if row["status"] in ("ready", "done", "failed") else "run_resumed"
         else:
-            mine = [i for i in _ap(_sa(row)).get("items") or [] if i in asked]
-            if not mine or item["id"] == mine[-1]:
+            sa = _sa(row)
+            known = {i: n for n, i in enumerate(_ap(sa).get("items") or [])}
+            newest = max(by_run[row["run_id"]], key=lambda i: (i.get("created_at") or "", known.get(i["id"], -1)))
+            if item["id"] == newest["id"]:
+                if item["id"] not in known:
+                    _ap(sa)["items"] = [*known, item["id"]]
+                    store.set_fields(row["run_id"], start_args=sa)
                 continue
             reason = "superseded"
         try:
@@ -718,8 +751,8 @@ def _messages(sr: Path, store: RunStore, out: dict) -> None:
     taken here: quota waits (`quota_runs`'), human waits (the person answers through `hitl answer`),
     interrupted rows (`_interrupted` adds the messages to its crash resume, under its attempt cap)
     and rows whose delivery failed before (`hold_messages`; `run retry` clears that). A row whose
-    worktree HEAD is not on its branch keeps its messages. The files stay until the launcher adopts
-    the row (`_settle_messages`).
+    worktree HEAD is not on its branch keeps its messages. The files stay until its agent
+    has started (`_settle_messages`).
     """
     for status in ("waiting", "ready", "manual"):
         for row in _rows(store, status):
@@ -745,24 +778,23 @@ def _messages(sr: Path, store: RunStore, out: dict) -> None:
 
 
 def _settle_messages(sr: Path, store: RunStore, out: dict) -> None:
-    """Delete the message files of a resume once its launcher adopted the row (`pid` is set). A row
-    that stopped without being adopted keeps them and is held: nothing re-delivers them until
-    `run retry`, so a failing launch cannot loop."""
+    """Delete the message files of a resume once its agent ran (`_agent_ran`). A row that stopped before
+    that keeps them and is held: nothing re-delivers them until `run retry`, so a failing launch cannot loop."""
     for status in ("queued", "running", "waiting", "interrupted", "ready", "manual"):
         for row in _rows(store, status):
             sa = _sa(row)
             ap = _ap(sa)
             paths = ap.get("delivering")
-            if ap.get("hold_messages") and row.get("pid"):
-                # A later launch was adopted (the hold was set while `pid` was empty): the held
-                # messages are deliverable again.
+            if ap.get("hold_messages") and status != "manual" and _agent_ran(row):
+                # A later launch reached the agent: the held messages are deliverable again. Not on a
+                # manual row, whose pid may be of the execution before the hold.
                 ap.pop("hold_messages")
                 store.set_fields(row["run_id"], start_args=sa)
             if not paths:
                 continue
-            if not row.get("pid"):
+            if not _agent_ran(row):
                 if status in ("queued", "running"):
-                    continue  # the launcher has not adopted it yet
+                    continue  # the agent has not started yet
                 ap["hold_messages"] = True
                 out["held_messages"].append({"run_id": row["run_id"], "code": "not_adopted"})
             else:
@@ -1376,6 +1408,7 @@ def _launch_row(c: _Ctx, row: dict) -> str:
         ap["delivering"] = resume["messages"]
     ap.pop("processed", None)
     ap.pop("launcher", None)
+    ap.pop("outcome", None)
     kind = _slot_kind(row)
     if not slots.acquire(c.store, row["run_id"], kind, c.limit(kind), start_args=sa, pid=None,
                          pid_started_at=None, boot_time=None, error_code=None, error_detail=None):
@@ -1383,7 +1416,7 @@ def _launch_row(c: _Ctx, row: dict) -> str:
     try:
         if resume:
             if ap.get("item"):
-                _fresh_result(c.sr, row)
+                _ignore_own_result(c.sr, row)
             pid = c.launcher(["run", "resume", "--run-id", row["run_id"], "--nonce", nonce,
                               "--prompt-file", resume["prompt_file"]], row["run_id"])
             _record_launcher(c, row["run_id"], nonce, pid)
@@ -1681,16 +1714,10 @@ def _ignore_result(clone: Path) -> None:
         pass  # the file then only counts as untracked
 
 
-def _fresh_result(sr: Path, row: dict) -> None:
-    """Before a resume: what the run said at its last stop is on the record; its file must not pass for the
-    next stop's."""
-    if not _inside(sr, row.get("worktree")):
-        return
-    _ignore_result(Path(row["worktree"]))
-    try:
-        (Path(row["worktree"]) / run_outcome.RESULT_FILE).unlink()
-    except OSError:
-        pass
+def _ignore_own_result(sr: Path, row: dict) -> None:
+    """Before a resume: a clone made by an earlier loome does not ignore the result file yet."""
+    if _inside(sr, row.get("worktree")):
+        _ignore_result(Path(row["worktree"]))
 
 
 def _outcome(sr: Path, row: dict) -> dict:
@@ -1934,11 +1961,11 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
             if status != "waiting":
                 ap["outcome"] = _outcome(sr, row)
             if status == "ready" and ap.get("item"):
-                code, said = _branch_ready(row, ap), ap["outcome"]["outcome"]
-                if code in (None, "no_commits") and said in run_outcome.ASKING:
-                    code = said
-                elif code == "no_commits" and said == "nothing_to_do":
-                    code = said
+                code, asks = _branch_ready(row, ap), run_outcome.asks(ap["outcome"])
+                if code in (None, "no_commits") and asks:
+                    code = asks
+                elif code == "no_commits" and ap["outcome"]["outcome"] == "nothing_to_do":
+                    code = "nothing_to_do"
                 code = code or _bring_back(row, ap)
                 if code:
                     final = "manual"
@@ -2250,7 +2277,10 @@ def retry(state_root: Path | str, run_id: str) -> dict:
     # Only a recorded session can be resumed; a host whose agent exited before any session
     # (a launch failure) has nothing to resume, so the tick starts the run again.
     if row.get("session_id") or sa.get("session_id"):
+        answered = _take_answer(sr, row)  # an answer no tick has picked up yet goes along
         msgs = _queued_messages(sr, run_id)
+        if answered:
+            hitl.mark_consumed(sr, answered["id"])  # it is in the inbox now, whatever happens next
         ap["resume"] = {"prompt_file": _prompt_file(sr, f"{run_id}-retry",
                                                     _resume_text(ap, RESUME_PREAMBLE, *(t for _p, t in msgs))),
                         "reason": "retry", **({"messages": [str(p) for p, _t in msgs]} if msgs else {})}

@@ -1254,13 +1254,16 @@ class Intake:
             elif view == "prep":
                 if item.get("trigger") or b or item.get("work_items"):
                     continue
-                if not owner_related(item, owner) or prep_state(item) == "fresh":
+                if not (owner_related(item, owner) or open_questions(item)) or prep_state(item) == "fresh":
                     continue
             elif view == "decide":
-                if not owner_related(item, owner) or prep_state(item) != "fresh":
+                if prep_state(item) != "fresh":
                     continue
-                if not open_questions(item) if item["status"] == "accepted" else decided_after_prep(item):
-                    continue  # an accepted item is here only while it waits for the owner's answers
+                if item["status"] == "accepted":  # only while it waits for answers, whoever asked for it:
+                    if not open_questions(item):  # nothing else would show why it does not start
+                        continue
+                elif not owner_related(item, owner) or decided_after_prep(item):
+                    continue
             elif view == "snoozed":
                 is_snoozed = (
                     (item["status"] == "deferred" and not is_overdue)

@@ -3,8 +3,9 @@
     "id": "H-0a1b2c3d",
     "hitl_type": "permission_admin",
     "title": "Run IN-7 needs a person (no_commits)",
-    "body": "The run ended without a commit.\n\nThe run left no structured result. Its final message:\nI stopped: the design link is missing.\n\nRun details:\nRun r-1 is `manual`: no_commits. It will not be resumed automatically. Worktree: /w; branch: b. Unsaved work in the folder: 2 commit(s) not in the repository, 3 uncommitted or untracked file(s). `save and remove` stores them under a private ref in the repository (nothing is pushed), checks the copy, then removes the folder; if that fails the folder stays. `keep folder` removes nothing. Ignored files are never saved. Also not saved: earlier staged versions of files changed again, commits no branch or tag points to, and submodule contents. Ignored top-level paths: build/, .venv/.",
+    "body": "The run ended without a commit.\n\nThe run left no structured result. Its final message:\nI stopped: the design link is missing.\n\nRun details:\nRun r-1 is `manual`: no_commits. It will not be resumed automatically. Worktree: /w; branch: b. Unsaved work in the folder: 2 commit(s) not in the repository, 3 uncommitted or untracked file(s). `save and remove` stores them under a private ref in the repository (nothing is pushed), checks the copy, then removes the folder; if that fails the folder stays. `keep folder` removes nothing. Ignored files are never saved. Also not saved: earlier staged versions of files changed again, commits no branch or tag points to, and submodule contents. Ignored top-level paths: build/, .venv/. `answer and continue` sends your answer to the run, which goes on in the same folder; nothing is removed.",
     "choices": [
+      "answer and continue",
       "save and remove",
       "keep folder"
     ],
@@ -28,7 +29,7 @@
     "v": 1,
     "category": "需要你处理",
     "summary": "任务 IN-7 需要人工处理：分支上没有新提交",
-    "body": "分支上没有新提交。\n\n任务没有留下结构化的结果。它的最后一条消息：\nI stopped: the design link is missing.\n\n任务 r-1 已转人工（分支上没有新提交，no_commits），不会自动继续。工作目录：/w；分支：b。目录里未保存的工作：2 个提交尚未进入仓库，3 个未提交或未跟踪的文件。选「保存后删除目录」会把它们存到仓库里的私有引用（不会推送），核对无误后再删除目录；保存失败则保留目录。选「保留目录」什么都不删。被忽略的文件不会保存。另外不会保存：被再次修改的文件的早先暂存版本、没有分支或标签指向的提交、子模块内容。已忽略的顶层路径：build/, .venv/。",
+    "body": "分支上没有新提交。\n\n回复「/answer H-0a1b2c3d answer and continue 你要告诉它的话」，任务就会接着做。\n\n任务没有留下结构化的结果。它的最后一条消息：\nI stopped: the design link is missing.\n\n任务 r-1 已转人工（分支上没有新提交，no_commits），不会自动继续。工作目录：/w；分支：b。目录里未保存的工作：2 个提交尚未进入仓库，3 个未提交或未跟踪的文件。选「保存后删除目录」会把它们存到仓库里的私有引用（不会推送），核对无误后再删除目录；保存失败则保留目录。选「保留目录」什么都不删。被忽略的文件不会保存。另外不会保存：被再次修改的文件的早先暂存版本、没有分支或标签指向的提交、子模块内容。已忽略的顶层路径：build/, .venv/。回答问题后，任务会在原目录里继续，不删任何东西。",
     "actions": [
       {
         "label": "保存后删除目录（建议）",

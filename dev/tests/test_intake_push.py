@@ -220,6 +220,15 @@ class OwnerQuestionsFirstTests(PushBase):
         self.assertEqual(self.ready(), [])
         self.assertEqual([r["id"] for r in self.decide_rows()], [item["id"]])
 
+    def test_a_held_item_of_someone_else_is_visible_too(self):
+        rules = {**self.AUTO, "rules": [{"id": "chat", "when": {"source": ["chat"]},
+                                         "then": {"priority": "P1", "auto_start": True}}]}
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", rules)
+        item = self.ok("intake", "add", "--source", "chat", "--ref", "q4", "--title", "t", "--requester", "bob")
+        self.record(item["alias"], questions=self.QUESTIONS)
+        self.assertEqual(self.ready(), [])
+        self.assertEqual([r["id"] for r in self.decide_rows()], [item["id"]])
+
     def test_no_questions_start_as_before_and_new_ones_hold_again(self):
         item = self.add("q3", "small thing", "--repo", "repo")
         self.record(item["alias"])
