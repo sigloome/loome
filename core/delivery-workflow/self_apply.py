@@ -1,0 +1,167 @@
+"""Apply a finished autopilot branch of loome's own repository (decision D-4ba728c7).
+
+When an autopilot run's repository is the loome source checkout, its branch is applied instead of
+waiting for the owner's acceptance (H4): rebase onto `main` in a temporary worktree, run
+`dev/check.sh --changed <main>` (must print PASS), fast-forward `main`, push `origin main`, then
+reinstall (`install --user` from the checkout, `doctor`, `sync`), as AGENTS.md "Apply after merge"
+describes. `main` must be checked out, clean and equal to `origin/main`. A branch that changes a
+safety-relevant path (`SAFETY_PATHS`) is never applied. Every failure returns a code and detail; the
+tick then opens H4 with that reason.
+
+Standard library only. Every command goes through `run`, so tests can replace it.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Callable
+
+CHECK_TIMEOUT = 1800
+STEP_TIMEOUT = 600
+PASS_LINE = "dev/check.sh: PASS"
+
+# Paths (fnmatch, `*` also crosses `/`) whose change keeps the owner's acceptance question.
+SAFETY_PATHS = (
+    "core/hooks/*",                    # hook scripts (secret_guard, rm_guard, commit_gate, ...) and pointers.json
+    "core/formats/hooks-json/*",
+    "adapters/*/hooks/*",              # git hooks (pre-commit, pre-push)
+    "adapters/*/hook_bridge.py",       # host hook bridges
+    "*permissions.json",               # permission rules and allowlists
+    "*permissions.py",
+    "adapters/*/pointers.json",        # host settings pointers (hooks, sandbox, permission settings)
+    "adapters/*/adapter.py",           # renders host settings
+    "adapters/*/runner/*",             # sandbox and permission flags of agent runs
+    "core/runner/port.py",             # the sandbox and restricted defaults of a run request
+    "install/loome_install/pointers.py",   # writes hook entries and permission rules into host settings
+    "install/loome_install/extensions.py",  # user hooks
+    "install/loome_install/confmerge.py",  # merges permission rules and hook groups
+    "install/loome_install/installer.py",
+    "install/loome_install/migrate.py",
+    "install/loome_install/posture.py",
+    "install/loome_install/restore.py",    # merges permission policies into clones
+    "install/loome_install/sync.py",       # writes pre-commit and pre-push hooks
+    "*sandbox*",
+    "*secret*",                        # secret handling (secrets.py, secret_guard.py, ...)
+    "*credential*",
+    "core/delivery-workflow/signals.py",  # sensitive-data detection (G1)
+    "core/delivery-workflow/self_apply.py",  # this guard
+    "dev/bench/arms/*",                # copies the owner's permission rules and reads secrets for bench arms
+    "dev/check.sh",                    # the merge check itself
+    "dev/run_tests.py",
+)
+
+Runner = Callable[[list[str], int], subprocess.CompletedProcess]
+
+
+def _run(argv: list[str], timeout: int) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(argv, 1, "", f"{type(exc).__name__}: {exc}")
+
+
+def is_loome_checkout(path: str | Path) -> bool:
+    """loome's own source checkout (the same test as install's `repos.is_loome_checkout`)."""
+    p = Path(path)
+    return (p / "install" / "loome.py").is_file() and (p / "core" / "router.md").is_file()
+
+
+def guard_hits(paths: list[str]) -> list[str]:
+    """The changed paths that are safety-relevant."""
+    return [p for p in paths if any(fnmatch.fnmatchcase(p, pat) for pat in SAFETY_PATHS)]
+
+
+def _tail(proc: subprocess.CompletedProcess, n: int = 5) -> str:
+    lines = ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()
+    return " | ".join(lines[-n:])
+
+
+def _checkout_problem(git: Callable[..., subprocess.CompletedProcess]) -> dict | None:
+    """A failure unless `main` is checked out and clean. Untracked files count: install copies files
+    from the directory, not from git."""
+    head = git("symbolic-ref", "--short", "-q", "HEAD")
+    if head.returncode != 0 or head.stdout.strip() != "main":
+        return _fail("main_not_checked_out", "the loome checkout is not on main")
+    status = git("status", "--porcelain")
+    if status.returncode != 0 or status.stdout.strip():
+        return _fail("main_dirty", "the loome checkout has uncommitted or untracked files")
+    return None
+
+
+def _fail(code: str, detail: str = "", **extra) -> dict:
+    return {"ok": False, "code": code, "detail": detail, **extra}
+
+
+def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | None = None) -> dict:
+    """Rebase, check, fast-forward, push and reinstall. `{"ok": True, "sha": ...}` or a failure
+    (`code`, `detail`; `sha` once `main` moved). Nothing is forced; a failure leaves `main` as is
+    unless the code says it was merged."""
+    repo = Path(repo)
+    home = home or Path.home()
+
+    def git(*args: str, timeout: int = 60, cwd: Path = repo) -> subprocess.CompletedProcess:
+        return run(["git", "-C", str(cwd), *args], timeout)
+
+    problem = _checkout_problem(git)
+    if problem:
+        return problem
+    fetched = git("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
+    if fetched.returncode != 0:
+        return _fail("fetch_failed", _tail(fetched))
+    if git("rev-parse", "main").stdout.strip() != git("rev-parse", "FETCH_HEAD").stdout.strip():
+        return _fail("main_not_synced", "main and origin/main differ; sync them first")
+    tmp = Path(tempfile.mkdtemp(prefix="loome-self-apply-"))
+    wt = tmp / "wt"
+    try:
+        added = git("worktree", "add", "--detach", str(wt), branch)
+        if added.returncode != 0:
+            return _fail("worktree_failed", _tail(added))
+        rebased = git("rebase", "main", cwd=wt, timeout=300)
+        if rebased.returncode != 0:
+            git("rebase", "--abort", cwd=wt)
+            return _fail("rebase_conflict", _tail(rebased))
+        base = git("rev-parse", "main").stdout.strip()
+        # No rename detection and NUL-separated: a moved or oddly named file cannot slip past the guard.
+        changed = git("diff", "--name-only", "--no-renames", "-z", f"{base}..HEAD", cwd=wt)
+        if changed.returncode != 0:
+            return _fail("diff_failed", _tail(changed))
+        hits = guard_hits([p for p in changed.stdout.split("\0") if p])
+        if hits:
+            return _fail("safety_guard", "changes safety-relevant paths: " + ", ".join(hits), paths=hits)
+        check = run(["sh", str(wt / "dev" / "check.sh"), "--changed", base], CHECK_TIMEOUT)
+        if check.returncode != 0 or PASS_LINE not in (check.stdout or ""):
+            return _fail("check_failed", _tail(check))
+        sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
+        problem = _checkout_problem(git)  # again: the check can take long
+        if problem:
+            return problem
+        merged = git("merge", "--ff-only", sha)
+        if merged.returncode != 0:
+            return _fail("merge_failed", _tail(merged))
+        if git("rev-parse", "main").stdout.strip() != sha:
+            return _fail("merge_failed", "main did not move to the checked commit")
+    finally:
+        git("worktree", "remove", "--force", str(wt))
+        shutil.rmtree(tmp, ignore_errors=True)
+    git("branch", "-D", branch)  # merged as rebased commits; the local ref is no longer needed
+    pushed = git("push", "origin", "main", timeout=STEP_TIMEOUT)
+    if pushed.returncode != 0:
+        return _fail("push_failed", _tail(pushed), sha=sha)
+    py, installed = sys.executable, home / ".loome" / "install" / "loome.py"
+    for step, argv in (("install", [py, str(repo / "install" / "loome.py"), "install", "--user"]),
+                       ("doctor", [py, str(installed), "doctor"]),
+                       ("sync", [py, str(installed), "sync"])):
+        proc = run(argv, STEP_TIMEOUT)
+        if proc.returncode != 0:
+            return _fail(f"{step}_failed", _tail(proc), sha=sha)
+    return {"ok": True, "sha": sha}
+
+
+def for_tick(repo: str, branch: str) -> dict | None:
+    """The tick's hook: None when `repo` is not loome's own checkout (the owner accepts it, H4)."""
+    return apply(repo, branch) if is_loome_checkout(repo) else None

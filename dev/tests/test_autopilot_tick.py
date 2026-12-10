@@ -720,6 +720,55 @@ class FinishedTests(Base):
         self.assertNotIn("autopilot/x", remote)  # a local ref only
         self.assertEqual(len(self.open_items("H4")), 1)
 
+    def test_ap_tick_self_apply_ok_opens_no_h4(self):
+        """[SELF-APPLY.AC8] D-4ba728c7: a ready loome branch applied by the hook opens no H4; the tick reports the sha."""
+        path = self.item_row("r1", "ready")
+        repo = self.row("r1")["start_args"]["autopilot"]["repo"]
+        calls = []
+
+        def hook(r, b):
+            calls.append((r, b))
+            return {"ok": True, "sha": "abc123"}
+        out = self.tick(self_apply=hook)
+        self.tick(self_apply=hook)
+        self.assertEqual(calls, [(repo, "autopilot/x")])
+        self.assertEqual(out["applied"], [{"run_id": "r1", "sha": "abc123"}])
+        self.assertEqual(self.open_items("H4"), [])
+        self.assertEqual(self.row("r1")["start_args"]["autopilot"]["applied"], "abc123")
+        self.assertFalse(path.exists())
+
+    def test_ap_tick_self_apply_failure_or_guard_opens_h4_saying_why(self):
+        """[SELF-APPLY.AC8] a failed apply, a tripped guard or a raising hook falls back to H4, whose body says why."""
+        self.item_row("r1", "ready", branch="autopilot/a")
+        self.item_row("r2", "ready", branch="autopilot/b")
+        self.item_row("r3", "ready", branch="autopilot/c")
+        results = {
+            "autopilot/a": {"ok": False, "code": "safety_guard", "detail": "changes safety-relevant paths: core/hooks/rm_guard.py"},
+            "autopilot/b": {"ok": False, "code": "sync_failed", "detail": "NEEDS YOU", "sha": "def456"}}
+
+        def hook(_r, b):
+            if b == "autopilot/c":
+                raise RuntimeError("boom")
+            return results[b]
+        out = self.tick(self_apply=hook)
+        self.assertEqual(out["applied"], [])
+        bodies = sorted(i["body"] for i in self.open_items("H4"))
+        self.assertEqual(len(bodies), 3)
+        self.assertIn("not applied automatically: safety_guard (changes safety-relevant paths: core/hooks/rm_guard.py)",
+                      next(b for b in bodies if "autopilot/a" in b))
+        self.assertIn("merged to main as def456, but applying it stopped: sync_failed (NEEDS YOU)",
+                      next(b for b in bodies if "autopilot/b" in b))
+        self.assertIn("not applied automatically: apply_error (RuntimeError: boom)",
+                      next(b for b in bodies if "autopilot/c" in b))
+
+    def test_ap_tick_self_apply_none_keeps_the_plain_h4(self):
+        """[SELF-APPLY.AC8] the hook returns None (not loome's repository): the usual H4, nothing said about applying."""
+        self.item_row("r1", "ready")
+        self.tick(self_apply=lambda _r, _b: None)
+        body = self.open_items("H4")[0]["body"]
+        self.assertIn("nothing was pushed, merged or deployed", body)
+        self.assertNotIn("applied", body)
+
     def test_ap_tick_ac33_an_existing_ref_with_other_commits_is_never_overwritten(self):
         """[AP-TICK.AC33] the ref exists with different commits: manual with an H6 item, the clone stays."""
         path = self.item_row("r1", "ready")
@@ -1083,6 +1132,13 @@ class HooksTests(DeliveryTestCase):
         self.assertEqual(hooks["resolve_repo"]("svc"), sibling.resolve())
         hooks["intake_start"](ready[0]["id"], "k1")
         self.assertEqual(self.ok("intake", "show", ok["alias"])["status"], "linked")
+
+    def test_ap_tick_self_apply_hook_is_wired_to_the_loome_check(self):
+        """[SELF-APPLY.AC8] the CLI tick applies through `self_apply.for_tick`, which skips other repositories."""
+        import self_apply
+        hook = self.hooks()["self_apply"]
+        self.assertIs(hook, self_apply.for_tick)
+        self.assertIsNone(hook(str(self.repo), "autopilot/x"))
 
     def test_ap_tick_intake_label_closure_gives_the_number_else_alias_else_none(self):
         """[AP-TICK.AC29] the label hook names an item by its number (alias when it has none); unknown ids give None."""

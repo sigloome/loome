@@ -23,6 +23,9 @@ message file under `autopilot/inbox/<run_id>/` plus a wake file, and the `messag
 queued messages of a stopped row into a resume prompt; `retry` re-queues a failed, manual or
 interrupted row; `stop` marks a running row `manual` (code `stopped`) before it signals the process.
 
+A ready branch of loome's own repository is applied by the `self_apply` hook (self_apply.py,
+D-4ba728c7) instead of waiting for acceptance; H4 opens only when that fails or its guard trips.
+
 Only background rows are the tick's. Bot-queued chat runs are left alone for now: starting or
 resuming one needs a later step that delivers the final reply (the run table keeps no result
 text yet), so the tick never starts them (known gap, design section 9).
@@ -255,12 +258,20 @@ class _Items:
             choices=["keep waiting"], recommended="keep waiting", urgency="normal",
             origin=_item_origin(row["run_id"]), gate="H6")
 
-    def h4(self, row: dict, repo: str, base: str) -> dict:
+    def h4(self, row: dict, repo: str, base: str, applied: dict | None = None) -> dict:
+        """`applied`: the failed self-apply result of a loome branch (`self_apply.apply`), said in the body."""
         ref = self.ref(row)
+        if applied is None:
+            state = "It has commits and nothing was pushed, merged or deployed; the run directory was removed."
+        elif applied.get("sha"):
+            state = (f"It was merged to main as {applied['sha']}, but applying it stopped: {applied.get('code')}"
+                     f" ({applied.get('detail') or '-'}). Finish or undo that step by hand.")
+        else:
+            state = (f"It was not applied automatically: {applied.get('code')} ({applied.get('detail') or '-'}); "
+                     "nothing was pushed, merged or deployed; the run directory was removed.")
         return self.open(
             hitl_type="acceptance_release", title=f"Branch ready for {ref}",
-            body=(f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, base {base}. "
-                  "It has commits and nothing was pushed, merged or deployed; the run directory was removed."),
+            body=f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, base {base}. " + state,
             choices=["accept", "rework"], urgency="normal", origin=_item_origin(row["run_id"]), gate="H4")
 
     def gate(self, row: dict, denials: list[dict], hard: bool) -> dict:
@@ -1076,10 +1087,23 @@ def _raise_denials(row: dict, sa: dict, items: _Items, out: dict) -> list[str]:
     return [items.gate(row, raised, any(d["_class"] in ("EQ", "GATE") for d in raised))["id"]]
 
 
+def _self_apply(self_apply: Callable[[str, str], dict | None] | None, row: dict, ap: dict) -> dict | None:
+    """The self-apply hook's result for a ready branch (None: not loome's repository, the owner accepts)."""
+    if self_apply is None:
+        return None
+    try:
+        return self_apply(ap["repo"], row["branch"])
+    except Exception as exc:  # noqa: BLE001 - a failed apply falls back to the acceptance item
+        return {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
+
+
 def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
-              intake_repro: Callable[[str, str], Any] | None = None) -> None:
+              intake_repro: Callable[[str, str], Any] | None = None,
+              self_apply: Callable[[str, str], dict | None] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
-    check), manual -> H6. Quota-waiting rows are `quota_runs`' and never touched here."""
+    check), manual -> H6. A ready branch of loome's own repository is applied by `self_apply`
+    instead (D-4ba728c7); H4 opens only when that fails or its safety guard trips. Quota-waiting
+    rows are `quota_runs`' and never touched here."""
     for status in ("ready", "manual", "waiting"):
         for row in _rows(store, status):
             if status == "waiting" and row.get("wait_reason") == "quota":
@@ -1108,7 +1132,12 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     out["manual"].append({"run_id": row["run_id"], "code": code})
                     opened.append(items.h6(row, code)["id"])
                 else:  # the branch is a local ref in the real repository now; the clone is not needed
-                    opened.append(items.h4(row, ap["repo"], ap["base"])["id"])
+                    applied = _self_apply(self_apply, row, ap)
+                    if applied is not None and applied.get("ok"):
+                        ap["applied"] = applied["sha"]
+                        out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"]})
+                    else:
+                        opened.append(items.h4(row, ap["repo"], ap["base"], applied)["id"])
                     if _inside(sr, row.get("worktree")):
                         shutil.rmtree(row["worktree"], ignore_errors=True)
                         ap["cleaned"] = True
@@ -1188,7 +1217,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          intake_repro_pending: Callable[[], list[dict]] | None = None,
          intake_repro: Callable[[str, str], Any] | None = None,
          intake_only: str | None = None,
-         intake_label: Callable[[str], str | None] | None = None) -> dict:
+         intake_label: Callable[[str], str | None] | None = None,
+         self_apply: Callable[[str, str], dict | None] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -1202,7 +1232,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
         except BlockingIOError:
             return {"busy": True, "message": "another tick running"}
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
-                     resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label)
+                     resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
+                     self_apply)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -1218,11 +1249,12 @@ def _phase(out: dict, sr: Path, name: str, fn: Callable[..., Any], *args: Any) -
 
 
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
-          intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None) -> dict:
+          intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
+          self_apply=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
-        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [],
+        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "applied": [],
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -1270,7 +1302,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
-        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         out["items_opened"] = items.opened

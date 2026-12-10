@@ -44,6 +44,7 @@ import pipeline as pipeline_mod  # noqa: E402
 import ports  # noqa: E402
 import pure  # noqa: E402
 import quota_runs  # noqa: E402
+import self_apply as self_apply_mod  # noqa: E402
 import signals as signals_mod  # noqa: E402
 import stops as stops_mod  # noqa: E402
 import testing  # noqa: E402
@@ -2004,7 +2005,8 @@ def autopilot_hooks(a) -> dict:
         return data_mod.label(intake.ident(item))
 
     return {"intake_ready": ready, "intake_start": start, "resolve_repo": resolve_repo,
-            "intake_repro_pending": repro_pending, "intake_repro": record_repro, "intake_label": label}
+            "intake_repro_pending": repro_pending, "intake_repro": record_repro, "intake_label": label,
+            "self_apply": self_apply_mod.for_tick}
 
 
 def run_control(a):

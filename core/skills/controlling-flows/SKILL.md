@@ -30,7 +30,7 @@ Read commands are safe to run any time. Write commands change shared state.
 | Message a run | `run send <run_id> --text <text>` | yes |
 | Stop / retry a run | `run stop <run_id>`, `run retry <run_id>` | yes |
 | Start work on an intake item | `intake start` and `intake next` belong to `triaging-intake` (IN-8 to IN-10); once the item has an iteration, start or restart its agent run with `autopilot tick --intake <ref>` | yes |
-| Record the owner's verdict on a ready branch | `hitl list`, then `hitl answer <H-id> accept\|rework --by <who> [--text <why>]` on the item titled "Branch ready for <ref>". The item is informational: the answer only records the verdict and starts nothing | yes |
+| Record the owner's verdict on a ready branch | `hitl list`, then `hitl answer <H-id> accept\|rework --by <who> [--text <why>]` on the item titled "Branch ready for <ref>". The item is informational: the answer only records the verdict and starts nothing. A branch of loome's own repository gets this item only when the tick's self-apply failed or its safety guard tripped; its body says why (D-4ba728c7) | yes |
 
 ## Rubric
 
