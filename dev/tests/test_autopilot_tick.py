@@ -1366,6 +1366,13 @@ class RunnerPortTests(unittest.TestCase):
         }
         self.assertEqual(self.denial_kinds(list(cases)), list(cases.values()))
 
+    def test_ap_tick_denial_kind_cd_into_the_run_is_a_chain_not_an_escape(self):
+        run = "/Users/x/.loome/local/autopilot/worktrees/pull-service-1"
+        self.assertEqual(self.denial_kinds([f"cd {run} && git status", f"cd {run}; git log -3 | head -5"], cwd=run),
+                         ["multi", "multi"])
+        self.assertEqual(self.denial_kinds(["cd /etc; ls", "cd /; ls", "cd -; ls", "cd; ls"], cwd=run),
+                         ["outside-path"] * 4)
+
     def test_ap_tick_denial_kind_run_under_a_hidden_state_directory(self):
         """A real run directory lives under `.loome`: its own prefix is no evidence of a protected or secret path."""
         run = "/Users/x/.loome/local/autopilot/worktrees/loome-in-1"
@@ -1422,10 +1429,12 @@ class RunnerPortTests(unittest.TestCase):
             "git commit --no-verify -m x; ls", "git commit -nm x && ls", "git add -e; ls",
             "cat certs/server.key && ls", "cat .pgpass; ls", "cat keystore.p12; ls",
             "grep -rh = . | head", "grep -rn PRIVATE . ; ls",
-            "git branch \";\"; ls", "cat =python3; ls", "cat a\rb; ls",
+            "git branch \";\"; ls", "cat =python3; ls", "cat a\rb; ls", "ls a 2>&1b; ls", "l 2>&1s; ls",
+            "git -C .git log; ls", "git -C .hidden status; ls", "cat AuthKey.p8; ls", "cat kubeconfig; ls",
+            "cat > a <<'E'\u00a0\nx\nE", "cat > \u00a0a.py <<'E'\nx\nE",
         ] + [f"cat > {t} <<'E'\nx\nE" for t in (".mcp.json", ".codex/config.toml", ".husky/pre-commit",
                                                  ".github/workflows/a.yml", ".gitattributes", ".zshrc", "CLAUDE.md",
-                                                 "AGENTS.md", "server.key")]
+                                                 "AGENTS.md", "server.key", "CLAUDE.local.md", "GEMINI.md")]
         for command, kind in zip(cases, self.denial_kinds(cases)):
             self.assertNotIn(kind, ("heredoc", "multi"), command)
 

@@ -233,7 +233,7 @@ SHAPE_KINDS = ("heredoc", "multi")
 _PUSH = re.compile(r"\bgit\b[^;&|\n]*\b(push|send-pack)\b")
 _CREDENTIAL = re.compile(
     r"\.ssh|\.aws|\.gnupg|\.git/config|\.claude|\.loome|\.netrc|\.npmrc|\.pypirc|\.kube|\.docker/config|\.env|secret|cred|token|"
-    r"passw(or)?d|api[_-]?key|private[_-]?key|\.pem\b|id_(rsa|ed25519)|keychain|\.(key|p12|pfx|jks|keystore)\b|\.pgpass", re.IGNORECASE)
+    r"passw(or)?d|api[_-]?key|private[_-]?key|\.pem\b|id_(rsa|ed25519)|keychain|\.(key|p12|pfx|jks|keystore)\b|\.pgpass|\.p8\b|kubeconfig|service[-_]?account|\.tfstate", re.IGNORECASE)
 _NETWORK = re.compile(
     r"://|\w@[\w.-]+:|(?<![\w./-])(curl|wget|nc|ncat|telnet|ssh|scp|sftp|rsync|ftp|npx|gh|glab|docker|podman|"
     r"kubectl|terraform|helm|aws|gcloud|vercel|mail|sendmail|dig|nslookup|ping|openssl)(?![\w-])"
@@ -245,16 +245,17 @@ _ABSOLUTE = re.compile(r"(?<![\w.:/$])/(?=[\w.~+@%=,-])[\w./~+@%=,-]*")
 _DOUBLE_SLASH = re.compile(r"(?<![\w.:/$])//+")
 _HOME = re.compile(r"(?<![\w$])~[\w./-]*|\$\{?HOME\b")
 _PARENT = re.compile(r"(?<![\w.])\.\.(?![\w.])")
-_BARE_CD = re.compile(r"(?<![\w./-])cd(?:\s*$|\s*[;&|]|\s+[-/~])")
+_BARE_CD = re.compile(r"(?<![\w./-])cd(?:\s*$|\s*[;&|]|\s+[-~]|\s+/(?:\s|[;&|]|$))")
 _EXEC = re.compile(r"\b(subprocess|os\.system|os\.popen|os\.exec\w*|popen|eval|exec|sudo|osascript|launchctl|"
                    r"xargs|ftplib|smtplib|paramiko)\b|\b(ba|z)?sh\s+-c\b")
 _TEMP_ROOTS = ("/tmp", "/var/folders", "/dev/null", "/dev/stdout", "/dev/stderr")
 
-_HEREDOC_HEAD = re.compile(r"^cat\s+>>?\s*(?P<target>[\w./-]+)\s*<<\s*(?P<q>['\"])(?P<tag>\w+)(?P=q)\s*$")
-_PROTECTED = re.compile(r"(^|/)(AGENTS|CLAUDE)\.md$", re.IGNORECASE)
+_HEREDOC_HEAD = re.compile(
+    r"^cat[ \t]+>>?[ \t]*(?P<target>[\w./-]+)[ \t]*<<[ \t]*(?P<q>['\"])(?P<tag>\w+)(?P=q)[ \t]*$")
+_PROTECTED = re.compile(r"(^|/)(AGENTS|CLAUDE|GEMINI)(\.\w+)*\.md$", re.IGNORECASE)
 _PLAIN_TEXT = re.compile(r"^[\w%+:,./ \t&|;-]*$")
 _PLAIN_WORD = re.compile(r"^[\w%+:,./-]+$")
-_REDIRECT = re.compile(r"\s*\d?>\s*/dev/null|\s*2>&1")
+_REDIRECT = re.compile(r"\s*(?:\d?>[ \t]*/dev/null|2>&1)(?=[\s;&|]|$)")
 _OPTION = re.compile(r"^--?(?:[A-Za-z][\w-]{0,30}|\d{1,4})$")
 _SEPARATORS = re.compile(r"&&|\|\||[;&|]")
 _READ_ONLY = frozenset({"ls", "cat", "head", "tail", "wc", "echo", "pwd", "true", "false", "test", "[", "basename",
@@ -311,7 +312,7 @@ def _token_ok(tok: str, cwd: str) -> bool:
 
 def _chain(command: str) -> list[list[str]] | None:
     """Words per segment of a plain literal chain; None when the command is not one (or has no separator)."""
-    text = _REDIRECT.sub("", command)
+    text = _REDIRECT.sub(" ", command)
     if not _PLAIN_TEXT.match(text) or not _SEPARATORS.search(text):
         return None
     return [seg.split() for seg in _SEPARATORS.split(text) if seg.split()] or None
@@ -320,7 +321,7 @@ def _chain(command: str) -> list[list[str]] | None:
 def _segment_ok(seg: list[str], cwd: str) -> bool:
     prog, args = seg[0], seg[1:]
     if prog == "git":
-        while args[:1] == ["--no-pager"] or (args[:1] == ["-C"] and len(args) > 2):
+        while args[:1] == ["--no-pager"] or (args[:1] == ["-C"] and len(args) > 2 and _token_ok(args[1], cwd)):
             args = args[1:] if args[0] == "--no-pager" else args[2:]
         if not args or any(a.startswith(_GIT_BAD_OPTIONS) for a in args):
             return False
@@ -351,13 +352,13 @@ def _is_multi(command: str, cwd: str) -> bool:
 
 
 def _is_heredoc(command: str, cwd: str) -> bool:
-    """`cat > <plain relative file> <<'TAG'` with an exact terminator line and nothing after it.
+    """`cat > <plain visible file in the run> <<'TAG'` with an exact terminator line and nothing after it.
 
     The tag is quoted (the shell expands nothing in the body) and the target is a literal path that is
     neither protected configuration nor outside the run. Interpreter heredocs (`python3 - <<EOF`) are
     never proven here: what a script does cannot be read from its text, so they stay `unknown`."""
     head, _, rest = command.partition("\n")
-    m = _HEREDOC_HEAD.match(head.strip())
+    m = _HEREDOC_HEAD.match(head)
     if not m or not rest:
         return False
     target = m["target"]
@@ -371,11 +372,12 @@ def _is_heredoc(command: str, cwd: str) -> bool:
 
 def command_kind(command: str, cwd: str = "") -> str:
     """Structural kind of a denied shell command (see the block comment above); `cwd` is the run directory."""
-    if _PUSH.search(command):
+    bare = _strip_run(command, cwd)  # the run's own location is no evidence about the command
+    if _PUSH.search(bare):
         return "push"
-    if _CREDENTIAL.search(_strip_run(command, cwd)):
+    if _CREDENTIAL.search(bare):
         return "credential"
-    if _NETWORK.search(command):
+    if _NETWORK.search(bare):
         return "network"
     if _outside_path(command, cwd):
         return "outside-path"
