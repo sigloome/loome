@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "delivery-workflow"))
+import acceptance  # noqa: E402
 import gates  # noqa: E402
 
 
@@ -19,7 +20,7 @@ def main(argv=None):
     parser.add_argument("--phase")
     args = parser.parse_args(argv)
     try:
-        ok, message, _ = gates.check(args.evidence, args.phase)
+        ok, message, _ = gates.check(args.evidence, args.phase, resolve=acceptance.resolver())
     except gates.GateError as exc:
         ok, message = False, f"BLOCK: {exc}"
     print(message)

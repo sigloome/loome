@@ -26,7 +26,12 @@
     "policies": {
       "worktree": "same-requirement-id",
       "spec_before_mr": true,
-      "human_acceptance_before_merge": true,
+      "review_gate": {
+        "default": "auto",
+        "rules": [
+          {"when": {"iteration": ["[0-9]*.[0-9]*.[0-9]*"]}, "gate": "required"}
+        ]
+      },
       "automatic_estimates": false,
       "background_settlement": false
     },

@@ -45,6 +45,7 @@ import ports  # noqa: E402
 import pure  # noqa: E402
 import quota_runs  # noqa: E402
 import self_apply as self_apply_mod  # noqa: E402
+import acceptance  # noqa: E402
 import signals as signals_mod  # noqa: E402
 import stops as stops_mod  # noqa: E402
 import testing  # noqa: E402
@@ -856,7 +857,8 @@ def advance(conf, db, a):
         if rid not in set(d.get("legacy", [])) | {store["id"], store["alias"]}:
             raise intake.IntakeError(f"{a.evidence} is for requirement {rid!r}, not {data_mod.label(store)} "
                                      f"(legacy {d.get('legacy', [])})", "invalid")
-        ok, message, _ = gates.check(a.evidence, a.phase, d.get("work_type"))
+        ok, message, _ = gates.check(a.evidence, a.phase, d.get("work_type"),
+                                     lambda _rid: gates.review_gate(conf.delivery.get("policies") or {}, [store]))
         if not ok:
             raise gates.GateError("gate", message)
         if a.phase == "selected":  # the prototype handoff (docs/prototype-flow.md)
@@ -1220,7 +1222,7 @@ def run(a):
     if a.cmd in pure.COMMANDS:
         return pure.run_pure(a.cmd, read_payload(a.payload)), warnings
     if a.cmd == "gate" and a.gcmd == "check":
-        ok, message, _ = gates.check(a.evidence, a.phase)
+        ok, message, _ = gates.check(a.evidence, a.phase, resolve=acceptance.resolver(a.config, a.db))
         sys.stderr.write(message + "\n")
         if not ok:
             raise gates.GateError("gate", message)
@@ -2004,9 +2006,13 @@ def autopilot_hooks(a) -> dict:
             return None
         return data_mod.label(intake.ident(item))
 
+    def accept(item_id: str, repo: str, branch: str, base: str) -> dict | None:
+        p = project()
+        return acceptance.for_tick(p["conf"], data_mod.Data(a.db), item_id, repo, branch, base)
+
     return {"intake_ready": ready, "intake_start": start, "resolve_repo": resolve_repo,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro, "intake_label": label,
-            "self_apply": self_apply_mod.for_tick}
+            "self_apply": self_apply_mod.for_tick, "accept": accept}
 
 
 def run_control(a):

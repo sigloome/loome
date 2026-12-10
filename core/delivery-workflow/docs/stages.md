@@ -13,7 +13,7 @@ flowchart TD
   F --> G{Evidence matches the current version?}
   G -- no --> E
   G -- yes --> H[MR ready and test deployment]
-  H --> I{A person confirmed this test version?}
+  H --> I{This test version accepted?<br/>by a person or by loome, per review_gate}
   I -- no --> E
   I -- yes --> J[Merge to main and release, when authorized]
   J --> K[Check delivered docs, platform records and leftovers]
@@ -29,7 +29,7 @@ flowchart TD
 | `verified` | `tests` (`test_count > 0`), `review`, `render` (automated functional rendering); actual changes, cross-repo scenarios, commands and limits | `verifying` (testing) |
 | `mr_ready` | `tests`, `review`, `specs`, `render`; each repo's check report and semantic review, in the repo's format | `verifying` (testing) |
 | `test_deployed` | the above plus `design_check`, `proposals`, `test_deploy`: actual test version, entry, pipeline, business scenario | `verifying` (testing) |
-| `accepted` | the above plus `human_acceptance`: `person`, `confirmed_at`, the version | `verifying` (awaiting release) |
+| `accepted` | the above plus the acceptance the [review gate](#review-gate-who-accepts) asks for: `human_acceptance` (`person`, `confirmed_at`, the version) or `agent_acceptance` (`verifier`, `confirmed_at`, the version) | `verifying` (awaiting release) |
 | `merged` | the above plus `merge`: the actual merge and its authorization; "mergeable" does not count | `verifying` (awaiting release) |
 | `released` | `production`: actual production version, release authorization and check | `released` |
 | `completed` | `production`, `documents_delivered`, `requirements_synced`; nothing unsynced may be reported as done | `done` |
@@ -39,6 +39,21 @@ The `tests` evidence is the item's own tests passing ([tests.md](tests.md)): lis
 The `review` evidence includes the decision recheck (review check DV-11): `delivery.py decisions <iteration> --path <repo>:<path> …`, one `--path` per changed file. It pulls the decisions linked to the iteration and those whose scopes cover the changed files, and flags superseded, revised and undecided ones and conflicting pairs; the reviewer then checks that the decisions in force don't contradict each other and that the code obeys each one. A conflict between decisions goes to the user.
 
 Bugs add `root_cause` and `fix_decision` (planned on), `regression_test` (verified on) and `reporter_notified` (completed); see [bug-workflow.md](bug-workflow.md).
+
+## Review gate: who accepts
+
+`delivery.policies.review_gate` decides per iteration whether a person accepts the work (`required`) or loome does (`auto`). It changes only who accepts: tests, review, the other evidence and the authorization to merge into a shared main, deploy or release stay as they are.
+
+```json
+"review_gate": {"default": "auto", "rules": [{"when": {"iteration": ["1.1.2"]}, "gate": "required"}]}
+```
+
+- Order: the iteration's own `review_gate` field, else the first rule with a glob in `when.iteration` that matches its number, alias or requirement ids, else `default`.
+- A large business iteration that no rule matches gets the field when it is created: `delivery.py data update <iteration> --set review_gate=required`. The same field set to `auto` exempts one requirement; only the user decides that.
+- An intake item linked to several iterations needs a person when any of them does.
+- Without a policy, or when the requirement is not in the store, a person accepts. A malformed policy blocks. The older `human_acceptance_before_merge` is read only when `review_gate` is absent (`true`: `required`; `false`: `auto`).
+- **`agent_acceptance`** is the verdict of an agent that did not implement the work: it goes through every acceptance criterion on the matching test version (runs the app, browser or device, or compares screenshots, as the criterion needs) and keeps the evidence. A criterion it cannot verify, or a failed one, is not a pass: fix it, or ask the person for that criterion. `human_acceptance` is also enough under `auto`.
+- A ready autopilot branch under `auto` is accepted by an independent read-only review against the intake item (`acceptance.py`). It runs no tests, records the verdict on the run and merges nothing; a verdict that is not clean opens the branch-ready question (H4).
 
 ## Checking and advancing
 

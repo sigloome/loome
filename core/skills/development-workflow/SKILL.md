@@ -67,6 +67,6 @@ Never claim done, fixed or ready without a passing run from this session on the 
 
 ## Done and boundaries
 
-Report each real state separately: development done, MR created, test deployment, human acceptance, merge, release. A task finishes on its own acceptance criteria; merge to shared/business `main` and release to production only after human confirmation on the matching test version and explicit authorization.
+Report each real state separately: development done, MR created, test deployment, acceptance, merge, release. A task finishes on its own acceptance criteria. The review gate (stages.md) says who accepts: a person or an independent agent. Merge to shared `main` and release only after that and explicit authorization.
 
 Never edit business scaffolding, start commands or CI to force the process. Prove install, build, test, start and business integration separately (worktrees do not isolate ports, routes, DBs or queues). External actions use existing tools and user authorization; delivery tools never deploy or call external services themselves.

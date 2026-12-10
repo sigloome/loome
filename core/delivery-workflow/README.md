@@ -59,7 +59,7 @@ The settings live in the project's `.loome/config/project.json` (see `core/route
 | `delivery.entrypoints.development` | | `{"skill", "method"}`; the development method the project uses |
 | `delivery.entrypoints.spec_review` | | `{"method"}` |
 | `delivery.reporting_timezone`, `daily_budget`, `precision` | | timesheet settings |
-| `delivery.policies` | | `worktree`, `spec_before_mr`, `human_acceptance_before_merge`, `automatic_estimates`, `background_settlement` |
+| `delivery.policies` | | `worktree`, `spec_before_mr`, `review_gate` (who accepts: a person or loome, per iteration; [docs/stages.md](docs/stages.md#review-gate-who-accepts)), `automatic_estimates`, `background_settlement` |
 | `delivery.repositories` | | per logical repo: `rules`, `spec_style`, `locations`, `indexes`, `notes` |
 | `delivery.profile_rule` | | how to turn the repository catalog into a task profile |
 | `delivery.ports` | none | per service: `ports` it may use, `singleton`, `lease`, `command`, `env`, `repo`, `note` ([docs/ports.md](docs/ports.md)) |

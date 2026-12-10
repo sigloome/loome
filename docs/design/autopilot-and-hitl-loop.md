@@ -41,6 +41,7 @@ flowchart TB
     RUN --> REV[Independent review] --> READY[Branch ready<br/>not pushed]
     READY -. person accepts .-> DONE[Merge / release]
     READY -. loome repo: self-apply .-> DONE
+  READY -. review gate auto: accepted by loome, not merged .-> DONE
   end
   subgraph HL[HITL loop]
     ASK[(HITL item<br/>id, deadline, default, origin)] --> OUT[Outlets<br/>blocking now, others queued]
@@ -65,7 +66,7 @@ Run status (one column, §5): `queued` → `running` → `waiting` (human or quo
 | H1 | intake triage | accept / defer / decline / duplicate | `triage_decision` | none; stays `new` |
 | H2 | pre-run plan | actions above the ceiling | `permission_admin` | skip those actions, run the rest |
 | H3 | during a run | choice, denial, hard gate | `clarification` / `permission_admin` / `outbound_confirm` | reversible: the recommendation; hard gate: "do not" |
-| H4 | branch ready | acceptance (a loome branch: only when self-apply fails, its safety guard trips or its independent review is not clean) | `acceptance_release` | keep waiting |
+| H4 | branch ready | acceptance, where the review gate is `required` or loome's own acceptance was not clean (a loome branch: only when self-apply fails, its safety guard trips or its independent review is not clean) | `acceptance_release` | keep waiting |
 | H5 | merge / release | push, merge, deploy | `acceptance_release` | keep waiting |
 | H6 | resume | interrupted run cannot be resumed safely | `permission_admin` | `save and remove` (recommended) or `keep folder` for an item run (`manual`); a repro run keeps `keep waiting` |
 

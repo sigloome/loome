@@ -136,6 +136,8 @@ Full runs by policy (SEL-9) and the comparison of a full run's failures with the
 - `auto`: no human step; the mechanical gate (tests evidence, review by an independent agent, full run where required) is the whole gate. A failed mechanical check blocks; it is never turned into a question.
 - Rules are evaluated like intake rules: the first match wins, then the default.
 
+Implemented for acceptance as `delivery.policies.review_gate` ([stages.md](../../core/delivery-workflow/docs/stages.md#review-gate-who-accepts)): per iteration, with the project choosing the default; the keys `enabled`, `when.trigger` and `human_review` below were not built.
+
 Defaults (decided, Q2; decisions.md, "2026-11-30 (shared engineering core: the user's answers)"):
 - business repos: `required` before merge to main, which is what `human_acceptance_before_merge: true` and following-development-process point 1 already say. That policy key becomes an alias of `review_gate` for `merge`.
 - harness: a new bench task derived from a user session: `required` (desensitization and grading need a human look, eval-loop §7.1); a fix that changes rules, skills or hooks: `required`; a grader-only change whose self-checks pass and whose re-grade flips no verdict: `auto`; everything else: `auto`, which is loome's current practice (check.sh PASS + independent review, then fast-forward main).

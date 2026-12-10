@@ -25,7 +25,9 @@ interrupted row; `stop` marks a running row `manual` (code `stopped`) before it 
 
 A ready branch of loome's own repository is applied by the `self_apply` hook (self_apply.py,
 D-4ba728c7) instead of waiting for acceptance, once its check and an independent review pass
-(D-2d0de44c); H4 opens only when one of them, the guard or a later step stops it.
+(D-2d0de44c); H4 opens only when one of them, the guard or a later step stops it. A branch of another
+repository is accepted by the `accept` hook (acceptance.py) when its iteration's review gate is `auto`:
+the verdict is recorded and nothing is merged; H4 opens when a person accepts or the verdict is not clean.
 
 Only background rows are the tick's. Bot-queued chat runs are left alone for now: starting or
 resuming one needs a later step that delivers the final reply (the run table keeps no result
@@ -291,12 +293,17 @@ class _Items:
             choices=choices, recommended=recommended, urgency="normal",
             origin=_item_origin(row["run_id"]), gate="H6")
 
-    def h4(self, row: dict, repo: str, base: str, applied: dict | None = None, folder: str | None = None) -> dict:
-        """`applied`: the failed self-apply result of a loome branch (`self_apply.apply`), said in the body.
+    def h4(self, row: dict, repo: str, base: str, applied: dict | None = None, folder: str | None = None,
+           accepted: dict | None = None) -> dict:
+        """`applied`: the failed self-apply result of a loome branch (`self_apply.apply`), `accepted`: the
+        failed acceptance of another one (`acceptance.for_tick`); either is said in the body.
         `folder`: what became of the run directory when it was not simply removed (its work saved, or kept)."""
         ref = self.ref(row)
         gone = folder or "the run directory was removed."
-        if applied is None:
+        if accepted is not None:
+            state = (f"loome did not accept it: {accepted.get('code')} ({accepted.get('detail') or '-'}); "
+                     f"nothing was pushed, merged or deployed; {gone}")
+        elif applied is None:
             state = f"It has commits and nothing was pushed, merged or deployed; {gone}"
         elif applied.get("sha"):
             state = (f"It was merged to main as {applied['sha']}, but applying it stopped: {applied.get('code')}"
@@ -1609,13 +1616,25 @@ def _self_apply(self_apply: Callable[[str, str], dict | None] | None, row: dict,
         return {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
 
 
+def _accept(accept: Callable[[str, str, str, str], dict | None] | None, row: dict, ap: dict) -> dict | None:
+    """The acceptance hook's result for a ready branch (None: a person accepts it)."""
+    if accept is None:
+        return None
+    try:
+        return accept(ap["item"]["id"], ap["repo"], row["branch"], ap["base"])
+    except Exception as exc:  # noqa: BLE001 - a failed acceptance falls back to the person
+        return {"ok": False, "code": "accept_error", "detail": f"{type(exc).__name__}: {exc}"}
+
+
 def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               intake_repro: Callable[[str, str], Any] | None = None,
-              self_apply: Callable[[str, str], dict | None] | None = None) -> None:
+              self_apply: Callable[[str, str], dict | None] | None = None,
+              accept: Callable[[str, str, str, str], dict | None] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A ready branch of loome's own repository is applied by `self_apply`
     instead (D-4ba728c7, D-2d0de44c); H4 opens only when its guard, check, review or a later step
-    stops it. Quota-waiting
+    stops it. Another repository's branch goes to `accept`; H4 opens when a person accepts it or the
+    verdict is not clean. Quota-waiting
     rows are `quota_runs`' and never touched here."""
     for status in ("ready", "manual", "waiting"):
         for row in _rows(store, status):
@@ -1646,8 +1665,11 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     opened.append(items.h6(row, code)["id"])
                 else:  # the branch is a local ref in the real repository now; the clone is not needed
                     applied = _self_apply(self_apply, row, ap)
-                    if applied and applied.get("review"):  # the kept verdict, relative to the state root
-                        ap["review"] = applied["review"]
+                    ap.pop("accepted", None)  # an earlier verdict was on other commits
+                    accepted = _accept(accept, row, ap) if applied is None else None
+                    for res in (applied, accepted):
+                        if res and res.get("review"):  # the kept verdict, relative to the state root
+                            ap["review"] = res["review"]
                     folder = None
                     if _inside(sr, row.get("worktree")):  # uncommitted leftovers are saved first (D-0795a2fe)
                         if _remove_clone(sr, row, ap, out, lambda: None, brought_back=True):  # row is written below
@@ -1660,8 +1682,11 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     if applied is not None and applied.get("ok"):
                         ap["applied"] = applied["sha"]
                         out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"]})
+                    elif accepted is not None and accepted.get("ok"):
+                        ap["accepted"] = "agent"
+                        out["accepted"].append({"run_id": row["run_id"], "review": accepted.get("review")})
                     else:
-                        opened.append(items.h4(row, ap["repo"], ap["base"], applied, folder)["id"])
+                        opened.append(items.h4(row, ap["repo"], ap["base"], applied, folder, accepted)["id"])
             elif status == "manual":
                 opened.append(items.h6(row, row.get("error_code") or "manual")["id"])
             ap["processed"] = final
@@ -1754,7 +1779,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          intake_repro: Callable[[str, str], Any] | None = None,
          intake_only: str | None = None,
          intake_label: Callable[[str], str | None] | None = None,
-         self_apply: Callable[[str, str], dict | None] | None = None) -> dict:
+         self_apply: Callable[[str, str], dict | None] | None = None,
+         accept: Callable[[str, str, str, str], dict | None] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -1769,7 +1795,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
             return {"busy": True, "message": "another tick running"}
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
                      resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
-                     self_apply)
+                     self_apply, accept)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -1786,11 +1812,11 @@ def _phase(out: dict, sr: Path, name: str, fn: Callable[..., Any], *args: Any) -
 
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
           intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
-          self_apply=None) -> dict:
+          self_apply=None, accept=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
-        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "applied": [],
+        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "applied": [], "accepted": [],
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -1838,7 +1864,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
-        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "prune", _prune, sr, store, now, out)
@@ -2062,7 +2088,8 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
     for r in rows:
         by_status.setdefault(r["status"], []).append(
             {**{k: r.get(k) for k in ("run_id", "kind", "intake_ref", "branch", "wait_reason", "error_code")},
-             "save": _save_line(r)})
+             "save": _save_line(r),
+             **({"accepted": ap["accepted"]} if (ap := _ap(_sa(r))).get("accepted") else {})})
     used = {k: sum(1 for r in rows if r["status"] == "running" and _slot_kind(r) == k) for k in ("background", "chat")}
     open_items = hitl.list_items(sr, status="open")
     out = {
@@ -2089,6 +2116,7 @@ def render_status(s: dict) -> str:
     for st, rs in s["runs"].items():
         lines.append(f"{st}: {len(rs)}")
         lines += [f"  {r['run_id']} {r['intake_ref'] or '-'} {r['branch'] or '-'} {r['wait_reason'] or ''}".rstrip()
+                  + (" accepted by loome, not merged" if r.get("accepted") else "")
                   + (f" [{r['save']}]" if r.get("save") else "") for r in rs]
     lines.append(f"HITL open: {s['hitl']['open']}")
     lines += [f"  {i['id']} {i['title']} [{' / '.join(i['choices'])}]" for i in s["hitl"]["first"]]

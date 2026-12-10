@@ -7,6 +7,7 @@ Python standard library only.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 from pathlib import Path
 
@@ -50,6 +51,7 @@ STATUS = {
     "accepted": ("verifying", "awaiting_release"), "merged": ("verifying", "awaiting_release"),
     "released": ("released", None), "completed": ("done", None),
 }
+REVIEW_GATES = ("required", "auto")  # a person accepts, or loome does (`delivery.policies.review_gate`)
 TASK_CARD_FIELDS = ("ui_section", "design_ref", "acceptance")
 COMPARE_WORDS = ("对照", "compare against")
 
@@ -65,22 +67,60 @@ def require(condition, message, code="gate"):
         raise GateError(code, message)
 
 
-def gates_for(phase: str, work_type: str | None = None) -> tuple[str, ...]:
+def review_gate(policies: dict, iterations) -> str:
+    """Who accepts work of these iteration records: `required` (a person) or `auto` (loome).
+
+    Per iteration: its own `review_gate` field, else the first rule whose `when.iteration` globs match
+    its number, alias or requirement ids, else `default`. One `required` is enough. No iteration, or no
+    policy: `required`. `human_acceptance_before_merge` is the older key, read when `review_gate` is absent.
+    """
+    policy = policies.get("review_gate")
+    if policy is None:
+        policy = {"default": "auto" if policies.get("human_acceptance_before_merge") is False else "required"}
+    where = "delivery.policies.review_gate"
+    require(isinstance(policy, dict) and set(policy) <= {"default", "rules"} and policy.get("default") in REVIEW_GATES,
+            f"{where} needs `default` (required or auto) and optional `rules`", "invalid")
+    rules = policy.get("rules", [])
+    require(isinstance(rules, list), f"{where}.rules must be a list", "invalid")
+    for rule in rules:
+        when = rule.get("when") if isinstance(rule, dict) else None
+        globs = when.get("iteration") if isinstance(when, dict) and set(when) == {"iteration"} else None
+        require(isinstance(globs, list) and globs and all(isinstance(g, str) and g for g in globs)
+                and rule.get("gate") in REVIEW_GATES,
+                f"{where} rule needs when.iteration (a list of globs) and gate (required or auto): {rule!r}", "invalid")
+    modes = set()
+    for rec in iterations:
+        data = rec["data"]
+        own = data.get("review_gate")
+        require(own is None or own in REVIEW_GATES, f"review_gate {own!r} must be required or auto", "invalid")
+        names = [n for n in (rec.get("number"), rec.get("alias"), *(data.get("legacy") or [])) if n]
+        modes.add(own or next((r["gate"] for r in rules for g in r["when"]["iteration"]
+                               if any(fnmatch.fnmatchcase(n, g) for n in names)), policy["default"]))
+    return "auto" if modes == {"auto"} else "required"
+
+
+def gates_for(phase: str, work_type: str | None = None, accept: str = "required") -> tuple[str, ...]:
     gates = GATES.get(phase, ())
+    if accept == "auto":
+        gates = tuple("agent_acceptance" if g == "human_acceptance" else g for g in gates)
     if work_type == "bug":
         gates = gates + tuple(g for g in BUG_GATES.get(phase, ()) if g not in gates)
     return gates
 
 
-def check_gate_contents(phase: str, combined: dict, base_dir=None, work_type: str | None = None) -> None:
+def check_gate_contents(phase: str, combined: dict, base_dir=None, work_type: str | None = None,
+                        accept: str = "required") -> None:
     """Check gate evidence content; repository freshness is not checked here."""
     require(phase in PHASES, f"Unknown phase {phase!r}", "invalid")
-    gates = gates_for(phase, work_type)
+    gates = gates_for(phase, work_type, accept)
     for gate in gates:
         item = combined.get(gate, {})
         require(item.get("status") == "passed" and bool(item.get("evidence")), f"Missing evidence: {gate}")
         if gate == "human_acceptance":
             require(item.get("person") and item.get("confirmed_at"), "Human acceptance must identify person and time")
+        if gate == "agent_acceptance":
+            require(item.get("verifier") and item.get("confirmed_at"),
+                    "Agent acceptance must identify its verifier (not the implementing agent) and time")
         if gate == "handoff":
             check_handoff(item)
         if gate == "tests":
@@ -185,22 +225,28 @@ def read_evidence(path) -> dict:
     return data
 
 
-def check(evidence_path, phase=None, work_type=None) -> tuple[bool, str, str]:
+def check(evidence_path, phase=None, work_type=None, resolve=None) -> tuple[bool, str, str]:
     """Return (ok, message, phase) for the gates of `phase` against an evidence file.
 
     The evidence file holds {"requirement_id", "phase", "kind", "branches", "evidence": {gate: item}}.
-    `kind: "bug"` adds the bug gates. Relative paths resolve against the file's directory.
+    `resolve(requirement_id)` gives the review gate (acceptance.resolver); it is asked only for a phase
+    that needs acceptance, and without it a person accepts. `kind: "bug"` adds the bug gates. Relative paths resolve against the file's directory.
     """
     data = read_evidence(evidence_path)
     phase = phase or data.get("phase")
     if not phase:
         return False, 'No phase given and evidence file has no "phase"', ""
     work_type = work_type or data.get("kind")
+    evidence, accept = data.get("evidence", {}), "required"
     try:
-        check_gate_contents(phase, data.get("evidence", {}), base_dir=Path(evidence_path).parent, work_type=work_type)
+        # A person's acceptance is enough under either gate.
+        if (resolve and "human_acceptance" in GATES.get(phase, ())
+                and evidence.get("human_acceptance", {}).get("status") != "passed"):
+            accept = resolve(data.get("requirement_id"))
+        check_gate_contents(phase, evidence, base_dir=Path(evidence_path).parent, work_type=work_type, accept=accept)
     except GateError as exc:
         return False, f"BLOCK {phase}: {exc}", phase
-    return True, f"PASS {phase}: {', '.join(gates_for(phase, work_type)) or 'no gates'}", phase
+    return True, f"PASS {phase}: {', '.join(gates_for(phase, work_type, accept)) or 'no gates'}", phase
 
 
 def next_state(current: str, requested: str, rework_reason: str | None) -> None:
