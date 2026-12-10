@@ -80,6 +80,10 @@ SYNC_LOCK_NAME = "sync.lock"
 DEBOUNCE_LOCK_NAME = "sync-debounce.lock"
 SYNC_STATE_NAME = "records-sync-state.json"
 PENDING_STATE_NAME = "records-sync-pending.json"
+# A hook that could not write a sync target (a host sandbox) leaves this marker; the next plain
+# sync clears it. core/hooks/session_rules.py reads the same name.
+DEFERRED_STATE_NAME = "records-sync-deferred.json"
+CATCH_UP = "python3 ~/.loome/install/loome.py sync"
 DEFAULT_PULL_TTL_SECONDS = 60.0
 DEFAULT_PUSH_DEBOUNCE_SECONDS = 3.0
 EXIT_OK, EXIT_PROBLEM, EXIT_INPUT, EXIT_NEEDS_USER = 0, 1, 2, 3
@@ -145,6 +149,57 @@ def touch_pending_sync(user: Scope) -> Path:
     path = resolve_state_root(user)[0] / PENDING_STATE_NAME
     write_atomic(path, dump_json({"pending_at": time.time()}))
     return path
+
+
+def read_deferred(user: Scope) -> dict | None:
+    """The deferred-sync marker a hook left, or None."""
+    try:
+        data = json.loads((resolve_state_root(user)[0] / DEFERRED_STATE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _mark_deferred(user: Scope, hook: str, repo: Path | None, blocked: list[str]) -> None:
+    try:
+        write_atomic(resolve_state_root(user)[0] / DEFERRED_STATE_NAME, dump_json(
+            {"deferred_at": time.time(), "hook": hook, "repo": str(repo) if repo else None,
+             "blocked": blocked, "catch_up": CATCH_UP}))
+    except OSError:
+        pass  # the printed line still names the catch-up
+
+
+def clear_deferred(user: Scope) -> None:
+    path = resolve_state_root(user)[0] / DEFERRED_STATE_NAME
+    if path.is_file():
+        path.unlink()
+
+
+def _unwritable(repo: Path) -> str | None:
+    """The first place a records sync of REPO must write but may not (EPERM/EACCES, as a host
+    sandbox gives): the work tree, its git dir (index.lock), the common dir's config (the merge
+    driver). None when all can be written or the repo cannot be read (the run reports that)."""
+    gd = git(repo, "rev-parse", "--path-format=absolute", "--git-dir")
+    cd = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if gd.returncode != 0 or cd.returncode != 0:
+        return None
+    for d in (repo, Path(gd.stdout.strip())):
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".loome-probe-", dir=d)
+            os.close(fd)
+            os.unlink(tmp)
+        except PermissionError:
+            return str(d)
+        except OSError:
+            continue
+    config = Path(cd.stdout.strip()) / "config"
+    try:
+        os.close(os.open(config, os.O_WRONLY | os.O_APPEND))
+    except PermissionError:
+        return str(config)
+    except OSError:
+        pass
+    return None
 
 
 # Repo-local variables set by git hooks / git -C that must not leak into another repo.
@@ -1658,6 +1713,16 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
     pulling = not no_push and hook != "pre-commit"
     pushing = pulling and cfg["push"]
     needs, problems = [], []
+    own = ([person] if person is not None and env_name != "bot" else []) + \
+        ([central_sync] if central_sync is not None else [])
+    if hook:
+        # A hook cannot write its targets (a host sandbox around the commit): defer, never fail.
+        blocked_paths = [b for b in (_unwritable(r) for r in own) if b]
+        if blocked_paths:
+            _mark_deferred(user, hook, repo, blocked_paths)
+            print(f"loome sync: deferred ({hook}; cannot write {blocked_paths[0]} here); "
+                  f"`{CATCH_UP}` catches up", file=out)
+            return EXIT_OK
 
     def say(text: str) -> None:
         print(f"  {text}", file=out)
@@ -1819,4 +1884,6 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
         print(f"NEEDS YOU {n}", file=out)
     if problems:
         return EXIT_PROBLEM
+    if not hook and not any(_unwritable(r) for r in own):
+        clear_deferred(user)  # the deferred writes are done (an export error is only a note)
     return EXIT_NEEDS_USER if needs else EXIT_OK

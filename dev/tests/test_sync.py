@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1243,6 +1244,119 @@ class CentralWorktreeTests(SyncTestCase):
         self.assertNotEqual(p.returncode, 0, p.stdout)
         self.assertIn("files not restored", p.stdout)
         self.assertIn("kept for later", (self.target / self.REL).read_text())  # the branch's file stands
+
+
+class SandboxDeferralTests(SyncTestCase):
+    """A git hook that cannot write a sync target (a host sandbox around the commit) defers the
+    records sync: no PROBLEM, a marker under the state root, one catch-up line; a plain sync
+    catches up and clears the marker. Read-only modes stand in for the sandbox's EPERM."""
+
+    slug = "team-x"
+    REL = CentralWorktreeTests.REL
+    central_worktree = CentralWorktreeTests.central_worktree
+    add = CentralWorktreeTests.add
+    MARKER = ".loome/local/records-sync-deferred.json"
+    CATCH_UP = "python3 ~/.loome/install/loome.py sync"
+
+    def read_only(self, path: Path, mode: int) -> None:
+        old = path.stat().st_mode & 0o777
+        path.chmod(mode)
+        self.addCleanup(path.chmod, old)
+
+    def commit_work(self, name: str = "notes.md"):
+        (self.target / name).write_text("work\n")
+        self.g(self.target, "add", name)
+        return self.g(self.target, "commit", "-m", "work")
+
+    def session_notice(self) -> str | None:
+        sys.path.insert(0, str(REPO / "core/hooks"))
+        try:
+            import session_rules  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+        with mock.patch.dict("os.environ", {"LOOME_STATE_ROOT": str(self.home / ".loome/local")}):
+            return session_rules.deferred_sync_notice(self.home / ".loome/core")
+
+    def test_sd_1_central_git_dir_read_only_defers_then_sync_catches_up(self):
+        wt = self.central_worktree()
+        self.add("decision", "made in the sandbox", "--project", self.slug)
+        gitdir = Path(self.g(wt, "rev-parse", "--path-format=absolute", "--git-dir").stdout.strip())
+        config = Path(self.g(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                      .stdout.strip()) / "config"
+        self.read_only(gitdir, 0o555)
+        self.read_only(config, 0o444)
+        c = self.commit_work()
+        out = c.stdout + c.stderr
+        self.assertIn("loome sync: deferred (pre-commit", out)
+        self.assertIn(self.CATCH_UP, out)
+        self.assertNotIn("PROBLEM", out)
+        self.assertEqual(self.g(self.target, "show", "--name-only", "--format=", "HEAD").stdout.split(),
+                         ["notes.md"])  # the user's commit went through
+        marker = json.loads((self.home / self.MARKER).read_text())
+        self.assertEqual(marker["hook"], "pre-commit")
+        self.assertEqual(marker["blocked"], [str(gitdir)])
+        self.assertIn(self.CATCH_UP, self.ok(self.loome("status")).stdout)
+        self.assertIn(self.CATCH_UP, self.session_notice() or "")
+        # Outside the sandbox: the catch-up sync exports, commits and clears the marker.
+        gitdir.chmod(0o755)
+        config.chmod(0o644)
+        self.ok(self.loome("sync", "--no-push"))
+        self.assertFalse((self.home / self.MARKER).exists())
+        self.assertIn("made in the sandbox", (wt / self.REL).read_text())
+        self.assertEqual(self.g(wt, "status", "--porcelain").stdout, "")
+        self.assertNotIn("deferred", self.ok(self.loome("status")).stdout)
+        self.assertIsNone(self.session_notice())
+
+    def test_sd_2_common_config_read_only_defers(self):
+        wt = self.central_worktree()
+        config = Path(self.g(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                      .stdout.strip()) / "config"
+        self.read_only(config, 0o444)
+        p = self.ok(self.loome("sync", "--hook", "pre-push", "--repo", str(self.target)))
+        self.assertIn("loome sync: deferred (pre-push", p.stdout)
+        self.assertNotIn("PROBLEM", p.stdout)
+        self.assertEqual(json.loads((self.home / self.MARKER).read_text())["blocked"], [str(config)])
+
+    def test_sd_3_env_repo_read_only_defers_and_a_failing_sync_keeps_the_marker(self):
+        self.central_worktree()
+        self.add("intake", "a private request")  # the user part: the env repo must be written
+        self.read_only(self.env_repo, 0o555)
+        c = self.commit_work()
+        self.assertIn("loome sync: deferred (pre-commit", c.stdout + c.stderr)
+        self.assertNotIn("PROBLEM", c.stdout + c.stderr)
+        self.assertEqual(json.loads((self.home / self.MARKER).read_text())["blocked"],
+                         [str(self.env_repo.resolve())])
+        p = self.loome("sync", "--no-push")  # still cannot write there: the marker stays
+        self.assertIn("not exported", p.stdout)
+        self.assertTrue((self.home / self.MARKER).is_file())
+
+
+class SandboxExcludedCommandsTests(SyncTestCase):
+    """The Claude Code adapter renders the catch-up sync into sandbox.excludedCommands as loome's
+    own items: the user's items stay theirs and never mix with loome's in the env repo."""
+
+    LOOME = sorted(f"python3 ~/.loome/install/loome.py sync{tail}" for tail in ("", " *"))
+
+    def excluded(self) -> list:
+        return sorted(json.loads(self.settings_file.read_text())["sandbox"]["excludedCommands"])
+
+    def test_se_1_rendered_next_to_the_users_items_and_not_captured(self):
+        settings = json.loads(self.settings_file.read_text())
+        settings["sandbox"] = {"enabled": True, "excludedCommands": ["mine *"]}
+        self.settings_file.write_text(json.dumps(settings))
+        self.first_machine()
+        self.assertEqual(self.excluded(), sorted(["mine *", *self.LOOME]))
+        owned = json.loads((self.home / ".loome/permission-rules.json").read_text())["rules"]
+        self.assertEqual(sorted(v for _f, path, v in owned if path == ["sandbox", "excludedCommands"]),
+                         self.LOOME)
+        self.ok(self.loome("sync", "--no-push"))  # captures the host settings into the env repo
+        prof = json.loads((self.env_repo / "environments/local.json").read_text())
+        self.assertEqual(prof["hosts"]["claude-code"]["settings"]["sandbox"]["excludedCommands"], ["mine *"])
+        before = self.settings_file.read_text()
+        self.ok(self.loome("restore", "--env", "local"))
+        self.assertEqual(self.settings_file.read_text(), before)
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("differ", doc.stdout)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ import shlex
 from collections import Counter
 from pathlib import Path
 
-from . import extensions, ledger, projectcfg
+from . import extensions, ledger, projectcfg, sync
 from .common import (
     CONFIG_NAME,
     LOCAL_NAME,
@@ -162,6 +162,10 @@ def run(scope: Scope, out, health: tuple[list[str] | None, str],
         print(f"warnings: {warnings} (`{launcher} doctor` shows them)", file=out)
     root, origin = resolve_state_root(scope)
     print(f"state root: {root} ({origin})", file=out)
+    deferred = sync.read_deferred(scope)
+    if deferred:
+        print(f"records sync: deferred by a {deferred.get('hook')} hook (could not write "
+              f"{', '.join(deferred.get('blocked') or [])}); run `{sync.CATCH_UP}`", file=out)
     clones = restored_clones(scope) if scope.kind == "user" else []
     if scope.kind == "user":
         env = extensions.environment(scope.root)

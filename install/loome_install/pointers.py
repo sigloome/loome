@@ -51,7 +51,8 @@ Some declarations expand into those records instead of naming one directly:
   posture-host    where a host keeps its permission mode, sandbox and network
                   settings (user scope); the adapter's render_posture()
                   turns the posture of the environment the last restore
-                  applied (see posture.py) into json-members of a .json file,
+                  applied (see posture.py) into json-members of a .json file
+                  (and owned json-list-items, rendered as ("list", path, item)),
                   recognised by the install's record of the values it wrote
                   (posture-values.json next to the ledger), or the lines of
                   a managed-file whose name holds `{env}` (one file per
@@ -441,15 +442,24 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
         elif kind == "posture-host":
             owned = _owned(scope, POSTURE_RECORD)
             owned_items = _owned(scope)
+            # A list loome wrote whole (an older rendering) goes away: its items are not the user's.
+            whole = [json.loads(r) for r in owned]
             for rec in host_records(tree, spec, scope):
                 if rec["kind"] == "json-list-item":
-                    if _rule_id(rec) not in owned_items and _on_disk(scope, rec):
+                    held = any(f == rec["file"] and p == rec["path"] and isinstance(v, list)
+                               and rec["value"] in v for f, p, v in whole)
+                    if _rule_id(rec) not in owned_items and _on_disk(scope, rec) and not held:
                         continue  # the user's own hook, as recorded: stays theirs
                 elif _rule_id(rec) not in owned \
                         and _json_value(scope, rec["file"], rec["path"]) == json.dumps(rec["value"]):
                     continue  # the user's own setting: stays theirs
                 out.append(rec)
             for rec in posture_records(tree, spec, scope):
+                if rec["kind"] == "json-list-item":
+                    if _rule_id(rec) not in owned_items and _on_disk(scope, rec):
+                        continue  # the user's own identical item: stays theirs
+                    out.append(rec)
+                    continue
                 current = (_json_value if rec["kind"] == "json-member" else _toml_value)(
                     scope, rec["file"], rec["path"]) if rec["kind"] in ("json-member", "toml-key") else None
                 if current is not None and _rule_id(rec) not in owned \
@@ -880,8 +890,11 @@ def posture_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
     rendered = mod.render_posture(dict(posture), env["env"], ctx)
     file = host_file(spec, scope).replace("{env}", env["env"])
     if file.endswith(".json"):
-        return [{"kind": "json-member", "file": file, "path": list(path), "value": value,
-                 "owned": True} for path, value in rendered]
+        # ("list", path, item) is a list item, owned like loome's rules; (path, value) a member.
+        return [{"kind": "json-list-item", "file": file, "path": list(r[1]), "value": r[2], "owned": True}
+                if len(r) == 3 else
+                {"kind": "json-member", "file": file, "path": list(r[0]), "value": r[1], "owned": True}
+                for r in rendered]
     if not rendered:
         return []
     top = {k: v for k, v in rendered.items() if not isinstance(v, dict)}

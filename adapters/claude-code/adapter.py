@@ -169,8 +169,13 @@ _MODE = {"ask": "default", "accept-edits": "acceptEdits", "bypass": "bypassPermi
 
 
 def render_posture(posture: dict, env: str, ctx: dict) -> list:
-    """(path, value) pairs for settings.json."""
+    """(path, value) pairs for settings.json, and ("list", path, item) for list items."""
     out = []
+    if ctx["kind"] == "user":
+        # A git hook inside the sandbox defers the records sync (install/loome_install/sync.py);
+        # the catch-up command the agent then runs must leave the sandbox, or it fails the same way.
+        sync = f"python3 {ctx['ref']}/install/loome.py sync"
+        out += [("list", EXCLUDED, c) for c in (sync, f"{sync} *")]
     mode = posture.get("permission_mode")
     if mode:
         out.append((["permissions", "defaultMode"], _MODE[mode]))
@@ -249,6 +254,9 @@ def _platform_sandbox_paths(value):
     return out
 
 
+EXCLUDED = ["sandbox", "excludedCommands"]  # commands Claude runs outside its sandbox
+
+
 def render_host(host: dict, ctx: dict) -> list:
     """The user's own host settings recorded in the env repo (`hosts.claude-code` of
     environments/local.json): ("list", path, item) for each hook group and ("member", path,
@@ -261,6 +269,9 @@ def render_host(host: dict, ctx: dict) -> list:
         for k, v in sorted(node.items()):
             if isinstance(v, dict) and v:
                 leaves(v, path + [k])
+            elif path + [k] == EXCLUDED and isinstance(v, list):
+                # render_posture() adds loome's own items to this list: the user's go in item by item.
+                out.extend(("list", EXCLUDED, item) for item in _home_values(v, False))
             else:
                 val = _home_values(v, False)
                 if path == ["sandbox", "filesystem"] and k in ("allowWrite", "allowRead"):
@@ -549,8 +560,14 @@ def migrate_read_user(ctx: dict) -> dict:
             if isinstance(sandbox.get("enabled"), bool) and \
                     not loome_wrote(["sandbox", "enabled"], sandbox["enabled"]):
                 out["posture"]["sandbox"] = sandbox["enabled"]
-            # The rest of the sandbox settings are the user's own, kept as they are.
+            # The rest of the sandbox settings are the user's own, kept as they are, except the
+            # excludedCommands items loome rendered (render_posture).
             rest = {k: v for k, v in sorted(sandbox.items()) if k != "enabled"}
+            mine = (ctx.get("loome_rules") or {}).get(str(path.resolve()), set())
+            if isinstance(rest.get(EXCLUDED[1]), list) and mine:
+                rest[EXCLUDED[1]] = [c for c in rest[EXCLUDED[1]] if c not in mine]
+                if not rest[EXCLUDED[1]]:
+                    del rest[EXCLUDED[1]]
             if rest:
                 out["host"].setdefault("settings", {})["sandbox"] = _home_values(rest, True)
         hooks = data.get("hooks") or {}

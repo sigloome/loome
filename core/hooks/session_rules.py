@@ -386,6 +386,26 @@ def pending_decision_notice(core: Path = CORE) -> str | None:
             f"Run `python3 {loome_ref}/install/loome.py decisions review` (skill `reviewing-decisions`).\n")
 
 
+DEFERRED_SYNC = "records-sync-deferred.json"  # install/loome_install/sync.py writes and clears it
+
+
+def deferred_sync_notice(core: Path = CORE) -> str | None:
+    """One line when a git hook deferred the records sync (it could not write there, as in a
+    host sandbox): the agent runs the catch-up command once."""
+    install = core.parent
+    try:
+        data = json.loads((_resolve_state_root(install) / DEFERRED_SYNC).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    cmd = data.get("catch_up") if isinstance(data.get("catch_up"), str) else \
+        "python3 ~/.loome/install/loome.py sync"
+    return (f"Records sync deferred: a git hook could not write {data.get('blocked') or 'its targets'}. "
+            f"Run `{cmd}` once, as one plain command (it runs outside the sandbox); "
+            "a clean run clears this notice.\n")
+
+
 def _resolve_state_root(install: Path) -> Path:
     sr_env = os.environ.get("LOOME_STATE_ROOT")
     if sr_env:
@@ -572,7 +592,7 @@ def main(argv: list[str] | None = None) -> int:
     if rules:
         rules = f"{rules}\n{parallelism_text(cwd, host=host)}"
     fb_text, commit_ps4 = feedback_notice(cwd)
-    notices = "".join(n for n in (pending_decision_notice(), fb_text) if n) or None
+    notices = "".join(n for n in (pending_decision_notice(), deferred_sync_notice(), fb_text) if n) or None
     text = combined(rules, project_rules(cwd), personal_rules(cwd),
                     lambda: project_pointer(cwd), lambda: personal_pointer(cwd),
                     notice=notices)
