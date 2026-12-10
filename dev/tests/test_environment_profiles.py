@@ -140,7 +140,8 @@ class PostureTests(ProfileTestCase):
         self.profile("local", {"posture": {"permission_mode": "accept-edits"}})
         self.ok(self.restore("local"))
         self.assertEqual(self.settings()["permissions"]["defaultMode"], "acceptEdits")
-        self.assertNotIn("sandbox", self.settings())
+        # Only loome's excludedCommands, which do nothing until a sandbox is on.
+        self.assertEqual(list(self.settings()["sandbox"]), ["excludedCommands"])
         self.assertNotIn("sandbox_mode", tomllib.loads(self.codex_profile("local").read_text()))
 
 
