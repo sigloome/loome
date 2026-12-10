@@ -251,6 +251,8 @@ class AnswerTests(OutcomeBase):
         self.assertNotIn("outcome", self.row("r1")["start_args"]["autopilot"])  # nor does `status` show the old one
         self.store().set_fields("r1", pid=os.getppid())  # the agent's own process is recorded
         self.tick()
+        self.store().transition("r1", ["running"], "ready")  # and it ended without an error
+        self.tick()
         self.assertEqual(list(autopilot._inbox(self.sr, "r1").glob("*.msg")), [])
         self.assertEqual(len([1 for a, _n in self.launched if a[:2] == ["run", "resume"]]), 1)
 
@@ -407,23 +409,126 @@ class ReviewTests(OutcomeBase):
     def agent_ran(self, run_id="r1"):
         self.store().set_fields(run_id, pid=os.getppid())
 
-    def test_ro_rv1_questions_about_tokens_and_passwords_reach_the_owner(self):
-        """[RO.RV1] the redactor's own placeholder is no secret, and no label is eaten after such a word."""
-        self.stopped({"outcome": "blocked", "summary": "The login token expired, a new token is needed", "needs": [
-            {"kind": "access", "question": "Who can renew the API token", "why": "The test needs a password",
-             "options": ["Renew the token", "Use a cookie"], "recommended": "Renew the token"}]})
+    CTX = {"trust_zone": "internal_im", "handoff": {}}
+
+    def test_ro_rv1_a_question_that_mentions_a_credential_is_sent_without_that_sentence(self):
+        """[RO.RV1] G1 stays as strict as it was: the sentence it stops is left out, the rest reaches the owner."""
+        self.stopped({"outcome": "blocked", "summary": "The admin password is Abc12345 for now", "done": ["Read the code"],
+                      "needs": [{"kind": "access", "question": "Who can renew the API token", "why": "It ran out",
+                                 "options": ["I do it", "Skip it"], "recommended": "I do it"},
+                                {"kind": "info", "question": "Is the cookie sid=1 session=deadbeef99 right?"}]})
         self.tick()
         item = self.h6()
-        self.assertIn("   Why: ", item["body"])
-        self.assertIn("   Options: ", item["body"])
-        ctx = {"trust_zone": "internal_im", "handoff": {}}
-        self.assertEqual(hitl._item_findings({k: item.get(k) for k in hitl.ITEM_FIELDS}, ctx), [])
-        self.assertTrue(hitl._item_findings({"title": "t", "body": "token abc123", "choices": []}, ctx))
-        card = _load("adapters/dingtalk/handoff/card.py", "ro_card2")
-        sender = _load("adapters/dingtalk/handoff/sender.py", "ro_sender")
-        body = sender._redact_spec(card.item_card({k: item.get(k) for k in hitl.ITEM_FIELDS}))["body"]
-        for label in ("原因：", "选项：", "建议："):
-            self.assertIn("\n" + label, body)
+        view = {k: item.get(k) for k in hitl.ITEM_FIELDS}
+        self.assertTrue(hitl._findings(view, self.CTX))
+        sent, findings = hitl._sendable(view, self.CTX)
+        self.assertEqual(findings, [])
+        for leak in ("Abc12345", "deadbeef99"):
+            self.assertNotIn(leak, json.dumps(sent))
+        self.assertIn("Who can renew the API token", sent["body"])
+        self.assertIn("   Why: It ran out", sent["body"])
+        self.assertIn("Read the code", sent["body"])
+        self.assertEqual(sent["outcome"]["summary"], hitl.WITHHELD)
+        self.assertEqual(sent["choices"], item["choices"])
+        card = _load("adapters/dingtalk/handoff/card.py", "ro_card2").item_card(sent)
+        self.assertNotIn(hitl.WITHHELD, card["body"])
+        self.assertIn("hitl show", card["body"])
+
+    def test_ro_rv1_a_secret_spread_over_lines_leaves_only_the_mechanics(self):
+        """[RO.RV1] what no single line shows is still stopped; items without an outcome are refused as before."""
+        body = "It said password:\nhunter2\n\nRun details:\nRun r1 is `manual`: x."
+        view = {"title": "t", "body": body, "choices": ["a"], "outcome": {"message": "password:\nhunter2"}}
+        sent, findings = hitl._sendable(view, self.CTX)
+        self.assertEqual(findings, [])
+        self.assertNotIn("hunter2", json.dumps(sent))
+        self.assertIn("Run r1 is `manual`", sent["body"])
+        view["outcome"] = None
+        self.assertTrue(hitl._sendable(view, self.CTX)[1])
+        self.assertTrue(hitl._sendable({**view, "outcome": {"message": ""}, "title": "token abc123"}, self.CTX)[1])
+
+    def resumed(self):
+        """The answered run is resumed and its agent starts."""
+        path, item = self.ask()
+        self.answer(item, "--text", "use the sheet")
+        self.tick()
+        quota_runs._forget_result({**self.row("r1")["start_args"], "cwd": str(path)})  # as the launcher does
+        self.agent_ran()
+        self.tick()
+        self.launched.clear()
+
+    def test_ro_rv12_an_answer_survives_an_agent_that_fails_at_once(self):
+        """[RO.RV12] a host error after the process started: the answer is kept and goes with `run retry`."""
+        self.resumed()
+        sa = self.row("r1")["start_args"]
+        sa["last_result"] = run_outcome.last_result("", "", "Error loading config.toml")
+        self.store().transition("r1", ["running"], "manual", error_code="runner", start_args=sa)
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(self.launched, [])  # no loop
+        self.assertIn(run_outcome.UNDELIVERED, self.h6()["body"])
+        with mock.patch.object(autopilot, "_alive", return_value=False):
+            autopilot.retry(self.sr, "r1")
+        self.tick()
+        self.assertIn("use the sheet", self.resume_prompt())
+
+    def test_ro_rv13_a_new_question_in_the_same_tick_is_asked(self):
+        """[RO.RV13] the resumed run stops before the next tick settles its messages: its new question is whole."""
+        path, item = self.ask()
+        self.answer(item, "--text", "use the sheet")
+
+        def stops_at_once(args, run_id):
+            (path / run_outcome.RESULT_FILE).write_text(json.dumps(
+                {"outcome": "blocked", "summary": "s", "needs": [{"question": "NEW QUESTION?"}]}), encoding="utf-8")
+            return os.getpid()
+        record = autopilot._record_launcher
+
+        def ended(c, run_id, nonce, pid):
+            record(c, run_id, nonce, pid)
+            c.store.set_fields(run_id, pid=1 << 22)
+            c.store.transition(run_id, ["running"], "ready")
+        with mock.patch.object(autopilot, "_record_launcher", ended):
+            self.tick(launcher=stops_at_once)
+        again = self.h6()
+        self.assertNotEqual(again["id"], item["id"])
+        self.assertIn("NEW QUESTION?", again["body"])
+        self.assertIn(ANSWER, again["choices"])
+        self.assertNotIn(run_outcome.UNDELIVERED, again["body"])
+        self.tick()
+        self.assertEqual(list(autopilot._inbox(self.sr, "r1").glob("*.msg")), [])
+
+    def test_ro_rv14_an_answer_without_questions_needs_a_run_that_can_take_it(self):
+        """[RO.RV14] refused once the run went on; one that slipped in is still delivered at its next stop."""
+        self.stopped({"outcome": "blocked", "summary": "The VPN is down."})
+        self.tick()
+        item = self.h6()
+        self.store().transition("r1", ["manual"], "running", pid=os.getppid())
+        self.assertNotEqual(self.answer(item, "--text", "use the other one")[0], 0)
+        self.assertEqual(hitl.get(self.sr, item["id"])["status"], "open")
+        hitl.answer(self.sr, item["id"], ANSWER, text="use the other one", by="owner")
+        self.tick()
+        self.assertEqual(len(list(autopilot._inbox(self.sr, "r1").glob("*.msg"))), 1)
+        self.assertEqual(self.row("r1")["status"], "running")
+
+    def test_ro_rv16_a_huge_final_message_is_cut_before_it_is_redacted(self):
+        """[RO.RV16] the redactor is slow on long unbroken text; a run must not hang on it."""
+        with mock.patch.object(hitl, "redact", side_effect=lambda t, n=0: t[:n]) as redact:
+            run_outcome.last_result("a" * 10_000_000)
+            run_outcome.error_tail("a" * 10_000_000)
+        self.assertTrue(all(len(c.args[0]) <= 4 * run_outcome.MAX_MESSAGE for c in redact.call_args_list))
+
+    def test_ro_rv17_a_launch_drops_the_error_of_the_execution_before(self):
+        """[RO.RV17] "could not be started" must not show an older recorded error."""
+        self.stopped(None, status="queued")
+        store = self.store()
+        sa = store.get_run("r1")["start_args"]
+        sa["last_result"] = run_outcome.last_result("", "", "old error")
+        sa["autopilot"]["resume"] = {"prompt_file": "p", "reason": "retry"}
+        store.set_fields("r1", start_args=sa)
+
+        def broken(args, run_id):
+            raise OSError("no such program")
+        self.tick(launcher=broken)
+        self.assertNotIn("old error", self.h6()["body"])
 
     def test_ro_rv2_retry_takes_the_answer_along(self):
         """[RO.RV2] an answer not yet picked up by a tick goes with the retry, once."""
@@ -452,7 +557,7 @@ class ReviewTests(OutcomeBase):
         for _ in range(3):
             self.tick()
         self.assertEqual(self.launched, [])  # no launch loop
-        self.assertIn("has not reached the run", self.h6()["body"])
+        self.assertIn(run_outcome.UNDELIVERED, self.h6()["body"])
         with mock.patch.object(autopilot, "_alive", return_value=False):  # this test process is the launcher
             autopilot.retry(self.sr, "r1")
         self.tick()
@@ -487,7 +592,7 @@ class ReviewTests(OutcomeBase):
         self.tick()
         again = self.h6("r2")["body"]
         self.assertTrue(again.startswith(run_outcome.REASONS["head_moved"]), again)
-        self.assertIn("has not reached the run", again)
+        self.assertIn(run_outcome.UNDELIVERED, again)
         self.assertNotIn("Questions:", again)
 
     def test_ro_rv6_every_launch_starts_without_an_old_result_file(self):

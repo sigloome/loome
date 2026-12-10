@@ -560,18 +560,37 @@ def _scan_text(text: str, ctx: dict[str, Any]) -> list[str]:
     return drafts_mod.scan_trust_zone(text, ctx["trust_zone"], handoff_cfg=ctx["handoff"])["findings"]
 
 
-def _without_mark(m: re.Match) -> str:
-    return "<redacted>" if m.group(0) == m.group(1) + "<redacted>" else m.group(0)
+# Stands in an outlet's copy for a sentence of a run that G1 does not let out.
+WITHHELD = "(not sent: this may contain a credential; `hitl show` on the host has the redacted text)"
 
 
-def _item_findings(view: dict[str, Any], ctx: dict[str, Any]) -> list[str]:
-    """G1 findings over every text of an item, each scanned by itself: the end of one and the start of the
-    next are never read as one phrase. In the descriptive texts the redactor's own mark after a word like
-    "token" is no secret; a choice or a quick reply is sent back as it stands, so there it still is one."""
+def _findings(view: dict[str, Any], ctx: dict[str, Any]) -> list[str]:
+    """G1 findings over everything an outlet would get of an item."""
     quick = [part for q in view.get("quick_replies") or [] for part in (q["label"], q["text"])]
-    texts = [view.get("title") or "", view.get("body") or "", *_strings(view.get("outcome"))]
-    parts = [*(signals_mod._SECRET_RE.sub(_without_mark, t) for t in texts), *(view.get("choices") or []), *quick]
-    return list(dict.fromkeys(f for part in parts for f in _scan_text(part, ctx)))
+    return _scan_text("\n".join([view.get("title") or "", view.get("body") or "", *(view.get("choices") or []), *quick,
+                                 *_strings(view.get("outcome"))]), ctx)
+
+
+def _sendable(view: dict[str, Any], ctx: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """What may leave of an item, and the G1 findings that stop it. A question with an `outcome` quotes a
+    run's own words: the lines G1 stops are withheld, or all of those words when that is not enough, so the
+    owner still hears of the question. The copy passes the same scan as any item."""
+    findings = _findings(view, ctx)
+    if not findings or not view.get("outcome"):
+        return view, findings
+
+    def hide(value: Any) -> Any:
+        if isinstance(value, str):
+            return "\n".join(WITHHELD if _scan_text(line, ctx) else line for line in value.split("\n"))
+        if isinstance(value, dict):
+            return {k: hide(v) for k, v in value.items()}
+        return [hide(v) for v in value] if isinstance(value, list) else value
+    details = (view["body"] or "").rpartition("\n\n")[2]  # the mechanics are the last paragraph
+    for copy in ({**view, "body": hide(view["body"]), "outcome": hide(view["outcome"])},
+                 {**view, "body": f"{WITHHELD}\n\n{details}", "outcome": {"summary": WITHHELD}}):
+        if not _findings(copy, ctx):
+            return copy, []
+    return view, findings
 
 
 def _strings(value: Any) -> list[str]:
@@ -588,7 +607,7 @@ def _send_one(item: dict[str, Any], name: str, ctx: dict[str, Any], loome_root: 
     try:
         mod = load_outlet(loome_root, name)
         view = {k: item.get(k) for k in ITEM_FIELDS}
-        findings = _item_findings(view, ctx)
+        view, findings = _sendable(view, ctx)
         if findings:
             return fail("G1 trust-zone violation: " + ", ".join(findings))
         target_fn = getattr(mod, "target", None)

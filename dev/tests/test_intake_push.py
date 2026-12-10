@@ -220,6 +220,13 @@ class OwnerQuestionsFirstTests(PushBase):
         self.assertEqual(self.ready(), [])
         self.assertEqual([r["id"] for r in self.decide_rows()], [item["id"]])
 
+    def test_an_agent_accepting_again_answers_nothing(self):
+        item = self.add("q5", "pick a storage", "--repo", "repo")
+        self.record(item["alias"], questions=self.QUESTIONS)
+        self.ok("intake", "decide", item["alias"], "--decision", "accept", "--priority", "P2", "--reason", "x",
+                "--by", "agent:triage")
+        self.assertEqual(self.ready(), [])
+
     def test_a_held_item_of_someone_else_is_visible_too(self):
         rules = {**self.AUTO, "rules": [{"id": "chat", "when": {"source": ["chat"]},
                                          "then": {"priority": "P1", "auto_start": True}}]}

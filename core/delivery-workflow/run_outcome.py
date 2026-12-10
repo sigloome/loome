@@ -37,7 +37,7 @@ MAX_SUMMARY, MAX_QUESTION, MAX_LINE, MAX_OPTION = 600, 500, 300, 160
 MAX_MESSAGE = 4000
 MAX_ERROR = 600
 DETAILS = "Run details:"                        # starts the mechanics at the end of a question body
-UNDELIVERED = "Your earlier answer is kept but has not reached the run. Once the cause is fixed, `run retry` sends it."
+UNDELIVERED = "Your earlier answer is kept; the run may not have received it. Once the cause is fixed, `run retry` sends it."
 CUT = "(cut; the whole text is in this item's `outcome`)"
 # Structural error codes of a host that a person must fix in the configuration; a retry fails the same way.
 CONFIG_ERRORS = frozenset({"model_not_found"})
@@ -98,7 +98,7 @@ def _ended(text: str) -> str:
 def error_tail(text: str) -> str:
     """The end of a host's error output; redacted before the cut, which could drop the word that gives a
     secret away."""
-    return hitl.redact(text.strip()[-64_000:], 64_000)[-MAX_ERROR:]
+    return hitl.redact(text.strip()[-MAX_MESSAGE * 4:], MAX_MESSAGE * 4)[-MAX_ERROR:]
 
 
 def _lines(value: Any, count: int, limit: int) -> list[str]:
@@ -143,7 +143,7 @@ def clean(data: Any) -> dict | None:
 def last_result(text: str = "", code: str = "", message: str = "") -> dict:
     """What the run record keeps of one execution: the host's final message and its error."""
     code, message = _line(code, 80), _line(message, MAX_ERROR)
-    return {"text": _ended(hitl.redact((text or "").strip(), MAX_MESSAGE - 1).rstrip()),
+    return {"text": _ended(hitl.redact((text or "").strip()[:MAX_MESSAGE * 4], MAX_MESSAGE - 1).rstrip()),
             "error": {"code": code or None, "message": message} if code or message else None}
 
 
@@ -203,7 +203,7 @@ def lead(outcome: dict, code: str | None = None) -> str:
 
 def body(outcome: dict, code: str | None, details: str, undelivered: bool = False) -> str:
     """The whole question: the lead, then the mechanics, which are never cut. `undelivered`: the owner's
-    earlier answer is still waiting for a resume that works."""
+    earlier answer still goes along with the next resume."""
     text = lead(outcome, code)
     if undelivered:
         text += f"\n\n{UNDELIVERED}"

@@ -56,6 +56,7 @@ REASON_LABEL = {
 TEXT_CHOICE = "answer and continue"
 NEED_LABEL = {"decision": "决定", "info": "信息", "access": "访问权限", "permission": "许可"}
 DETAILS = "\n\nRun details:\n"  # run_outcome.DETAILS: the mechanics after the part rendered from `outcome`
+WITHHELD = "(not sent: this may contain a credential; `hitl show` on the host has the redacted text)"  # hitl.WITHHELD
 
 # Fixed English titles the autopilot opens, per hitl_type: (pattern, Chinese template). `{why}` is the
 # reason: "：<phrase>" for a known code, "（<code>）" otherwise; `{because}` is the body's "（<phrase>，<code>）".
@@ -239,7 +240,7 @@ _CODE = re.compile(r"^Run .+? is `manual`: (?P<code>.+?)\. It will not be resume
 def _plain(value: Any) -> Any:
     """Text a run wrote, without the characters that make a link, an image or a code span in a card."""
     if isinstance(value, str):
-        return value.replace("`", "'").replace("](", "] (")
+        return value.replace(WITHHELD, "（这里可能含有凭据，没有发送；在主机上用 hitl show 可以看到脱敏后的内容）").replace("`", "'").replace("](", "] (")
     if isinstance(value, dict):
         return {k: _plain(v) for k, v in value.items()}
     return [_plain(v) for v in value] if isinstance(value, list) else value
@@ -271,8 +272,8 @@ def _outcome_text(item: dict[str, Any], details: str) -> str:
     if TEXT_CHOICE in (item.get("choices") or []):
         what = "你对每个问题的回答" if needs else "你要告诉它的话"
         parts.append(f"回复「/answer {item['id']} {TEXT_CHOICE} {what}」，任务就会接着做。")
-    if "Your earlier answer is kept but has not reached the run." in item["body"]:
-        parts.append("你之前的回答已保存，但还没有送达任务。原因解决后，运行 run retry 会把它一起送过去。")
+    if "Your earlier answer is kept;" in item["body"]:
+        parts.append("你之前的回答已保存，任务可能还没有收到。原因解决后，运行 run retry 会把它一起送过去。")
     if o.get("evidence"):
         parts.append(f"依据：{o['evidence']}")
     for head, lines in (("已完成：", o.get("done")), ("还没做：", o.get("left"))):

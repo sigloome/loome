@@ -298,7 +298,9 @@ class _Items:
         keeps the single "keep waiting" choice."""
         ref = self.ref(row)
         outcome = _outcome(self.sr, row)
-        undelivered = any(p.name.startswith(ANSWER_FILE) for p, _t in _queued_messages(self.sr, row["run_id"]))
+        sent = _ap(_sa(row)).get("delivering") or [] if _delivered(row, outcome) else []
+        undelivered = any(p.name.startswith(ANSWER_FILE) and str(p) not in sent
+                          for p, _t in _queued_messages(self.sr, row["run_id"]))
         title = f"Run {ref} needs a person ({code})"
         head = (f"Run {row['run_id']} is `manual`: {code}. It will not be resumed automatically. "
                 f"Worktree: {row.get('worktree') or '-'}; branch: {row.get('branch') or '-'}.")
@@ -671,6 +673,12 @@ def _agent_ran(row: dict) -> bool:
     return bool(row.get("pid")) and row["pid"] != (_ap(_sa(row)).get("launcher") or {}).get("pid")
 
 
+def _delivered(row: dict, outcome: dict) -> bool:
+    """The last resume's messages reached the run: its agent ran, and did not end in a host error without
+    leaving a result (it may have failed before it read the prompt)."""
+    return _agent_ran(row) and not (row["status"] == "manual" and outcome["error"] and not outcome["structured"])
+
+
 def _take_answer(sr: Path, row: dict) -> dict | None:
     """Put an unconsumed `answer and continue` to the run's latest question into its inbox. The file is named
     by the question, so doing it again writes the same one. The caller marks the item consumed."""
@@ -689,7 +697,13 @@ def _h6_items(sr: Path) -> dict[str, dict]:
 def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict) -> None:
     """`answer and continue` on a manual run's question -> one inbox message with the answers, which
     `_messages` turns into the resume. A run that cannot be resumed now gets a new question saying why, and
-    the message is held for `run retry`."""
+    the message is held for `run retry`. An answer that came in while the run was being started again
+    waits in the inbox for its next stop."""
+    for status in ("queued", "running", "interrupted"):
+        for row in _rows(store, status):
+            item = _take_answer(sr, row)
+            if item:
+                hitl.mark_consumed(sr, item["id"])
     for row in _rows(store, "manual"):
         sa = _sa(row)
         ap = _ap(sa)
@@ -778,8 +792,9 @@ def _messages(sr: Path, store: RunStore, out: dict) -> None:
 
 
 def _settle_messages(sr: Path, store: RunStore, out: dict) -> None:
-    """Delete the message files of a resume once its agent ran (`_agent_ran`). A row that stopped before
-    that keeps them and is held: nothing re-delivers them until `run retry`, so a failing launch cannot loop."""
+    """Delete the message files of a resume that reached the run (`_delivered`). Otherwise a stopped row
+    keeps them and is held: nothing re-delivers them until `run retry`, so a failing launch cannot loop.
+    The owner's answers are kept until the execution has ended, and go along again after a crash."""
     for status in ("queued", "running", "waiting", "interrupted", "ready", "manual"):
         for row in _rows(store, status):
             sa = _sa(row)
@@ -792,17 +807,24 @@ def _settle_messages(sr: Path, store: RunStore, out: dict) -> None:
                 store.set_fields(row["run_id"], start_args=sa)
             if not paths:
                 continue
-            if not _agent_ran(row):
+            answers = [p for p in paths if Path(p).name.startswith(ANSWER_FILE)]
+            if not _delivered(row, _outcome(sr, row)):
                 if status in ("queued", "running"):
                     continue  # the agent has not started yet
                 ap["hold_messages"] = True
-                out["held_messages"].append({"run_id": row["run_id"], "code": "not_adopted"})
+                out["held_messages"].append({"run_id": row["run_id"], "code": "not_delivered"})
             else:
-                for path in paths:
+                keep = answers if status in ("queued", "running", "interrupted") else []
+                for path in (p for p in paths if p not in keep):
                     try:
                         Path(path).unlink()
                     except OSError:
                         pass
+                if keep and status != "interrupted":
+                    if keep != paths:
+                        ap["delivering"] = keep
+                        store.set_fields(row["run_id"], start_args=sa)
+                    continue
             ap.pop("delivering", None)
             store.set_fields(row["run_id"], start_args=sa)
 
@@ -1409,6 +1431,7 @@ def _launch_row(c: _Ctx, row: dict) -> str:
     ap.pop("processed", None)
     ap.pop("launcher", None)
     ap.pop("outcome", None)
+    sa.pop("last_result", None)
     kind = _slot_kind(row)
     if not slots.acquire(c.store, row["run_id"], kind, c.limit(kind), start_args=sa, pid=None,
                          pid_started_at=None, boot_time=None, error_code=None, error_detail=None):

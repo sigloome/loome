@@ -506,7 +506,7 @@ def _last_prep(item: dict) -> int:
 def open_questions(item: dict) -> list[str]:
     """The questions an accepted auto-start item must have answered before work starts (D-45bb8c5c): its
     prep asks the owner something, suggests no decision, and no person has decided the item since. A rule
-    that accepts the item answers nothing. Read from fields only, never from what a text says."""
+    or an agent that accepts the item answers nothing. Read from fields only, never from what a text says."""
     prep = item.get("prep") if isinstance(item.get("prep"), dict) else {}
     if item["status"] != "accepted" or item.get("auto_start") is not True or not prep.get("questions"):
         return []
@@ -519,7 +519,7 @@ def _answer_entry(item: dict) -> dict | None:
     """The latest decision a person took after the latest prep."""
     later = (item.get("history") or [])[_last_prep(item) + 1:]
     return next((h for h in reversed(later) if h.get("state") == "accepted" and _decides(h)
-                 and not str(h.get("by")).startswith("rule:")), None)
+                 and not str(h.get("by")).startswith(("rule:", "agent:"))), None)
 
 
 def owner_answers(item: dict) -> str | None:

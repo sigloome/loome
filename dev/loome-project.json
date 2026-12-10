@@ -124,6 +124,8 @@
           {"from": "dev/tests/plugin_harness\\.py", "to": "dev/tests/test_plugins.py"},
           {"from": "core/delivery-workflow/(autopilot|quota_runs|delivery|self_apply|apply_review)\\.py", "to": "dev/tests/test_autopilot_tick.py"},
           {"from": "core/delivery-workflow/autopilot\\.py", "to": "dev/tests/test_autopilot_save.py"},
+          {"from": "core/delivery-workflow/(run_outcome|autopilot|quota_runs)\\.py", "to": "dev/tests/test_run_outcome.py"},
+          {"from": "core/handoff/hitl\\.py", "to": "dev/tests/test_run_outcome.py"},
           {"from": "core/delivery-workflow/(acceptance|gates|autopilot|delivery|apply_review)\\.py", "to": "dev/tests/test_acceptance.py"},
           {"from": "core/skills/development-workflow/scripts/check_gate\\.py", "to": "dev/tests/test_acceptance.py"},
           {"from": "core/delivery-workflow/(self_apply|apply_review|quota_runs|scheduling)\\.py", "to": "dev/tests/test_self_apply.py"},

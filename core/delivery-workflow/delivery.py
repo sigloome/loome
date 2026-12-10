@@ -1984,7 +1984,7 @@ def run_hitl(a):
         meta = run_outcome.check_answers(item, a.choice, a.answer, a.text)
         if origin.get("kind") == "record" and origin.get("record_kind") == "intake":
             return hitl_answer_intake(a, cfg.load(a.config), data_mod.Data(a.db), sr, ctx)
-        if meta is not None and item.get("status") == "open":
+        if a.choice == run_outcome.ANSWER_AND_CONTINUE and item.get("gate") == "H6" and item.get("status") == "open":
             autopilot_mod.check_answerable(sr, item)
         return hitl_items.answer(
             sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, meta=meta, **ctx)
