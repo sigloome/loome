@@ -1430,6 +1430,7 @@ class RunnerPortTests(unittest.TestCase):
             "cat certs/server.key && ls", "cat .pgpass; ls", "cat keystore.p12; ls",
             "grep -rh = . | head", "grep -rn PRIVATE . ; ls",
             "git branch \";\"; ls", "cat =python3; ls", "cat a\rb; ls", "ls a 2>&1b; ls", "l 2>&1s; ls",
+            "cat a\n>/dev/null rm b; ls", "cat a\n2>&1 rm b; ls", "ls \n 2>/dev/null sh run.sh | cat",
             "git -C .git log; ls", "git -C .hidden status; ls", "cat AuthKey.p8; ls", "cat kubeconfig; ls",
             "cat > a <<'E'\u00a0\nx\nE", "cat > \u00a0a.py <<'E'\nx\nE",
         ] + [f"cat > {t} <<'E'\nx\nE" for t in (".mcp.json", ".codex/config.toml", ".husky/pre-commit",

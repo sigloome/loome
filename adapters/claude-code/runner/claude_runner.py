@@ -255,7 +255,7 @@ _HEREDOC_HEAD = re.compile(
 _PROTECTED = re.compile(r"(^|/)(AGENTS|CLAUDE|GEMINI)(\.\w+)*\.md$", re.IGNORECASE)
 _PLAIN_TEXT = re.compile(r"^[\w%+:,./ \t&|;-]*$")
 _PLAIN_WORD = re.compile(r"^[\w%+:,./-]+$")
-_REDIRECT = re.compile(r"\s*(?:\d?>[ \t]*/dev/null|2>&1)(?=[\s;&|]|$)")
+_REDIRECT = re.compile(r"[ \t]*(?:\d?>[ \t]*/dev/null|2>&1)(?=[ \t;&|]|$)")
 _OPTION = re.compile(r"^--?(?:[A-Za-z][\w-]{0,30}|\d{1,4})$")
 _SEPARATORS = re.compile(r"&&|\|\||[;&|]")
 _READ_ONLY = frozenset({"ls", "cat", "head", "tail", "wc", "echo", "pwd", "true", "false", "test", "[", "basename",
@@ -312,6 +312,8 @@ def _token_ok(tok: str, cwd: str) -> bool:
 
 def _chain(command: str) -> list[list[str]] | None:
     """Words per segment of a plain literal chain; None when the command is not one (or has no separator)."""
+    if "\n" in command.rstrip("\n"):
+        return None  # a second command line is never part of a proven chain
     text = _REDIRECT.sub(" ", command)
     if not _PLAIN_TEXT.match(text) or not _SEPARATORS.search(text):
         return None
