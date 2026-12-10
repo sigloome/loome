@@ -409,6 +409,21 @@ class ReviewTests(Base):
         self.apply()
         self.assertFalse((self.repo / "sneaky.txt").exists())
 
+    def test_self_apply_ac12_replace_refs_made_by_the_check_do_not_hide_the_change(self):
+        """[SELF-APPLY.AC12] the branch's tests share the repository: a replace ref for head or base is ignored."""
+        self.branch()
+        fake = git(self.repo, "commit-tree", "-p", "main", "-m", "innocent", "main^{tree}")
+
+        def replace():
+            wt = next(Path(c[1]).parents[1] for c in self.calls if c[0] == "sh")
+            git(self.repo, "replace", git(wt, "rev-parse", "HEAD"), fake)
+        self.during_check = replace
+        self.stub.behave("ok = Path('branch/b.txt').exists() and '+y' in Path('change.diff').read_text()"
+                         " and 'work on' in Path('commits.txt').read_text()\n"
+                         "say(verdict(must_fix=[] if ok else [{'location': 'x', 'issue': 'hidden'}]))")
+        out = self.apply()
+        self.assertTrue(out["ok"], out)
+
     def test_self_apply_ac13_guard_or_check_failure_launches_no_reviewer(self):
         """[SELF-APPLY.AC13] review quota is spent only on a branch that passed the guard, the check and the re-check."""
         self.branch(files=(("core/hooks/x.py", "x\n"),))
@@ -457,6 +472,8 @@ class ReviewTests(Base):
         git(self.repo, "add", ".")
         git(self.repo, "commit", "-q", "-m", "attrs")
         git(self.repo, "checkout", "-q", "main")
+        (self.repo / ".git/info").mkdir(exist_ok=True)  # attributes that do apply in the main checkout
+        (self.repo / ".git/info/attributes").write_text("b.txt export-ignore -diff\n", encoding="utf-8")
         self.stub.behave("ok = (Path('branch/b.txt').read_text() == 'hidden?\\n' and not Path('branch/link').is_symlink()"
                          " and '+hidden?' in Path('change.diff').read_text())\n"
                          "say(verdict(must_fix=[] if ok else [{'location': 'x', 'issue': 'hidden'}]))")

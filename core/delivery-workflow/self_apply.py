@@ -109,7 +109,8 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
     home = home or Path.home()
 
     def git(*args: str, timeout: int = 60, cwd: Path = repo) -> subprocess.CompletedProcess:
-        return run(["git", "-C", str(cwd), *args], timeout)
+        # Replace refs are ignored: the branch's tests could have made one in the shared repository.
+        return run(["git", "--no-replace-objects", "-C", str(cwd), *args], timeout)
 
     def moved(base: str) -> dict | None:
         """A failure unless `main` and `origin/main` are still `base` and the checkout is clean."""
@@ -142,7 +143,7 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
         # Fixed before the branch's own tests run: what is guarded, reviewed and merged is this commit.
         sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
         # No rename detection and NUL-separated: a moved or oddly named file cannot slip past the guard.
-        changed = git("diff", "--name-only", "--no-renames", "-z", f"{base}..{sha}", cwd=wt)
+        changed = git("diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", f"{base}..{sha}", cwd=wt)
         if changed.returncode != 0:
             return _fail("diff_failed", _tail(changed))
         hits = guard_hits([p for p in changed.stdout.split("\0") if p])

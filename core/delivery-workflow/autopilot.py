@@ -1103,7 +1103,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               self_apply: Callable[[str, str], dict | None] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A ready branch of loome's own repository is applied by `self_apply`
-    instead (D-4ba728c7); H4 opens only when that fails or its safety guard trips. Quota-waiting
+    instead (D-4ba728c7, D-2d0de44c); H4 opens only when its guard, check, review or a later step
+    stops it. Quota-waiting
     rows are `quota_runs`' and never touched here."""
     for status in ("ready", "manual", "waiting"):
         for row in _rows(store, status):
