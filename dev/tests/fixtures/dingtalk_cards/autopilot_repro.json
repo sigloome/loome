@@ -3,7 +3,7 @@
     "id": "H-0a1b2c3d",
     "hitl_type": "triage_decision",
     "title": "Bug BUG-4 was not reproduced automatically",
-    "body": "No repro. Run r-2; the autopilot does not try again.",
+    "body": "The repro run was blocked; it needs: a DEV database. It reported: the stub cannot show the timeout. Run r-2; the autopilot does not try again by itself. Add what is missing with `delivery.py intake edit BUG-4 --review --note … --by <who>` to allow one more attempt, or record a reproduction yourself with `intake repro`.",
     "choices": [
       "noted"
     ],
@@ -16,7 +16,7 @@
     "v": 1,
     "category": "待你决定",
     "summary": "Bug BUG-4 未能自动复现",
-    "body": "No repro. Run r-2; the autopilot does not try again.",
+    "body": "复现任务做不了，缺少：a DEV database。它报告：the stub cannot show the timeout. 任务 r-2；自动流程不会自己再试。补充缺少的信息后可再试一次（`delivery.py intake edit BUG-4 --review --note … --by <who>`），也可以自己用 `intake repro` 记录复现。",
     "actions": [
       {
         "label": "知道了（建议）",

@@ -125,6 +125,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--ready", action="store_true",
                    help="only accepted items with no unresolved depends_on, open trigger or missing bug repro")
     s.add_argument("--auto-start", action="store_true", help="only items with auto_start enabled")
+    s.add_argument("--reason-code", choices=intake.REASON_CODES,
+                   help="only items closed with this structured reason, in any state, e.g. cannot_reproduce: "
+                        "bugs declined automatically because the repro run could not reproduce them")
 
     s = _intake_sub("next", help="top ready auto-start item for immediate or idle pickup, or null")
     s.add_argument("--assignee", action="append", help="only items assigned to this username (repeatable)")
@@ -163,7 +166,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--fixed-in", help="subject version (commit or loome fingerprint) that closed this item")
     s.add_argument("--source-ref", help="where the edit came from, e.g. run:<id>")
     s.add_argument("--review", action="store_true",
-                   help="an accepted, deferred or needs_info item goes back to new for a second decision")
+                   help="an accepted, deferred or needs_info item goes back to new for a second decision; with --note, "
+                        "so does a bug declined as cannot_reproduce, and it gets one more repro attempt")
 
     s = _intake_sub("repro", help="record a bug reproduction; matching rules then accept it")
     s.add_argument("id")
@@ -969,14 +973,14 @@ def test_command(conf, db, a):
 
 
 def open_intake_hitl(sr) -> dict[str, tuple]:
-    """Id -> (origin basis, prep_hash) of the open HITL items about an intake item (`current` in the decide view)."""
+    """Id -> `intake.hitl_key` of the open HITL items about an intake item (`current` in the decide view)."""
     if sr is None:
         return {}
     try:
         items = hitl_items.list_items(sr, status="open")
     except hitl_items.HitlError:
         return {}
-    return {h["id"]: ((h.get("origin") or {}).get("basis"), (h.get("origin") or {}).get("prep_hash")) for h in items
+    return {h["id"]: intake.hitl_key(h) for h in items
             if (h.get("origin") or {}).get("kind") == "record"
             and (h.get("origin") or {}).get("record_kind") == "intake"}
 
@@ -1044,12 +1048,58 @@ def emit_intake_callbacks(conf, db, sr, q, res: dict) -> None:
             res["callbacks"] = cb_res["fired"]
 
 
+def resolve_repo(root: Path, name: str) -> Path | None:
+    """The local checkout of a logical repo: from the project's registry, else next to the project."""
+    sys.path.insert(0, str(LOOME_ROOT / "install"))
+    try:
+        from loome_install import repos as repos_mod
+        rels = [rel for _u, rel, _off, _clone in repos_mod.registry_entries(root)]
+    except Exception:  # noqa: BLE001 - no registry: fall back to a sibling checkout
+        rels = []
+    finally:
+        sys.path.pop(0)
+    for rel in rels:
+        if Path(rel).name == name and (root / rel).is_dir():
+            return (root / rel).resolve()
+    sibling = root.parent / name
+    return sibling.resolve() if sibling.is_dir() else None
+
+
+def repro_cannot(conf, sr):
+    """item -> why the autopilot of this machine will not reproduce a bug (a code), None when it will."""
+    off = None
+    try:
+        if sr is None or not autopilot_config.load(sr).get("enabled"):
+            off = "autopilot_off"
+        elif not autopilot_mod.attempts_readable(sr):
+            off = "attempts_unreadable"
+    except autopilot_config.AutopilotConfigError:
+        off = "autopilot_off"
+
+    def why(item: dict) -> str | None:
+        repos = item.get("repos") or []
+        if off or len(repos) != 1:
+            return off or "needs_one_repo"
+        return None if resolve_repo(conf.root, repos[0]) else "repo_not_resolvable"
+    return why
+
+
+def _outlet_took(sr, item_id: str) -> bool:
+    """Whether an outlet took the item. The built-in local receipt is always written; it only counts when
+    it is the only outlet configured."""
+    outlets = hitl_items.configured_outlets(hitl_items.load_config(sr))
+    sent = hitl_items.get(sr, item_id).get("sent") or {}
+    return bool(set(sent) - ({hitl_items.LOCAL_OUTLET} if len(outlets) > 1 else set()))
+
+
 def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
     """Put every item waiting for the owner's decision into the HITL queue (`intake push`).
 
     Each pending item (`--view decide`) has exactly one open HITL item (origin record/intake with the
-    prep basis): kept when the basis is unchanged, otherwise the old one is closed (superseded) and a
-    new one opened. Every run also opens one overview item that lists all pending items, flushes the
+    prep basis): kept while it still matches (`intake.question_key`), otherwise the old one is closed
+    (superseded) and a new one opened. A bug the autopilot still has to reproduce is held back, and its
+    open question is superseded (D-52037868). Every run also opens one overview item that lists all
+    pending items and names the bugs declined as not reproducible since the last one, flushes the
     queue so everything goes out together, and closes the overview. Outlets, G1 to G4 and the owner
     route are the HITL loop's (core/handoff/hitl.py); `now_dt` is injectable for tests.
     """
@@ -1057,10 +1107,16 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
     now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
     out = {"pending": 0, "pushed": 0, "opened": [], "kept": [], "superseded": [], "closed": [], "overview": None,
            "flushed": [], "dry_run": bool(a.dry_run), "reason": None}
-    rows = q.list(None, None, view="decide")
+    rows = q.list(None, None, view="decide", repro_cannot=repro_cannot(conf, sr))
+    held = q.held
+    declined = q.list(None, None, reason_code=intake.CANNOT_REPRODUCE)
+    unannounced = [i for i in declined if not (i.get("repro_attempt") or {}).get("announced_at")]
     out["pending"] = len(rows)
+    ref_keys = ("id", "alias", "number", "full_number")
+    out["held"] = [{k: r[k] for k in ref_keys if k in r} for r in held]
+    out["auto_declined"] = [{k: r[k] for k in ref_keys if k in r} for r in unannounced]
     if sr is None:
-        if rows:
+        if rows or unannounced:
             raise hitl_items.HitlError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
         out["reason"] = "nothing_due"
         return out
@@ -1078,13 +1134,13 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
             origin = h.get("origin") or {}
             if origin.get("kind") == "notice" and origin.get("record_kind") == "intake":
                 hitl_items.close_item(sr, h["id"], reason="notice", by=a.by)
-    pending_ids = {r["id"] for r in rows}
-    gone = [h for ref, hs in open_by_ref.items() if ref not in pending_ids for h in hs]
-    for h in gone:
+    pending_ids, held_ids = {r["id"] for r in rows}, {r["id"] for r in held}
+    for ref, h in [(ref, h) for ref, hs in open_by_ref.items() if ref not in pending_ids for h in hs]:
+        waits = ref in held_ids  # it is asked again, with what works then, once the reproduction is in
         if not a.dry_run:
-            hitl_items.close_item(sr, h["id"], reason="resolved", by=a.by)
-        out["closed"].append(h["id"])
-    if not rows:
+            hitl_items.close_item(sr, h["id"], reason="superseded" if waits else "resolved", by=a.by)
+        out["superseded" if waits else "closed"].append(h["id"])
+    if not rows and not unannounced:
         out["reason"] = "nothing_due"
         return out
     plan = []
@@ -1092,15 +1148,18 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
         item, _ = q.load(row["id"])
         basis = item["prep"]["basis"]
         existing = open_by_ref.get(row["id"], [])
-        key = intake.prep_push_key(item["prep"])
-        keep = next((h for h in existing
-                     if ((h.get("origin") or {}).get("basis"), (h.get("origin") or {}).get("prep_hash")) == key), None)
+        key = intake.question_key(row, item["prep"])
+        keep = next((h for h in existing if intake.hitl_key(h) == key), None)
         plan.append((row, item, basis, keep, [h for h in existing if h is not keep]))
     out["items"] = [{**{k: r[k] for k in ("id", "alias", "number", "full_number") if k in r},
-                     "title": r.get("title"), **r["prep"]["digest"],
+                     "title": r.get("title"), **r["prep"]["digest"], "decision": r["offer"]["recommended"],
+                     "choices": r["offer"]["choices"], "blocked": r["offer"]["blocked"],
                      "action": "keep" if keep else ("supersede" if old else "open")}
                     for r, _i, _b, keep, old in plan]
-    out["message"] = intake.overview_body(rows)
+    out["message"] = "\n".join([
+        *([intake.auto_declined_line(unannounced, len(declined))] if unannounced else []),
+        *([intake.waiting_repro_line(held)] if held else []),
+        *([intake.overview_body(rows)] if rows else [])])
     if a.dry_run:
         return out
     for row, item, basis, keep, old in plan:
@@ -1111,16 +1170,13 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
             hid = keep["id"]
             out["kept"].append(hid)
         else:
-            digest = item["prep"].get("digest") or {}
-            choices = [c for c in intake.DECISIONS
-                       if c != "duplicate" or digest.get("duplicate_of") or digest.get("attach_to")]
-            fields = intake.hitl_item_fields(row, item["prep"].get("summary"), item["prep"].get("questions"),
-                                             choices)
+            offer, repro = row["offer"], intake.question_key(row, item["prep"])[-1]
+            fields = intake.hitl_item_fields(row, item["prep"].get("summary"), item["prep"].get("questions"))
             created = hitl_items.open_item(
-                sr, hitl_type="triage_decision", choices=choices,
-                recommended=digest.get("decision") if digest.get("decision") in choices else None,
+                sr, hitl_type="triage_decision", choices=offer["choices"], recommended=offer["recommended"],
                 origin={"kind": "record", "record_kind": "intake", "ref": row["id"], "basis": basis,
-                        "prep_hash": intake.prep_hash(item["prep"])},
+                        "prep_hash": intake.prep_hash(item["prep"]), "blocked": offer["blocked"],
+                        "inputs": offer["inputs"], **({"repro": repro} if repro else {})},
                 now=now_dt, **fields)
             hitl_items.notify(sr, created, **ctx)
             hid = created["id"]
@@ -1133,13 +1189,17 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
     # One overview of everything pending, whether or not it was pushed before; it goes out in the
     # same flush as the new items and is closed at once (a notice, nothing to answer).
     overview = hitl_items.open_item(
-        sr, hitl_type="triage_decision", title=intake.overview_title(len(rows)), body=out["message"],
+        sr, hitl_type="triage_decision", body=out["message"],
+        title=intake.overview_title(len(rows)) if rows else intake.declined_title(len(unannounced)),
         quick_replies=intake.overview_quick_replies(rows), origin={"kind": "notice", "record_kind": "intake"},
         now=now_dt)
     out["overview"] = overview["id"]
     try:
         hitl_items.notify(sr, overview, **ctx)
         out["flushed"] = hitl_items.flush(sr, **ctx)
+        if unannounced and _outlet_took(sr, overview["id"]):  # otherwise the next push names them again
+            for item in unannounced:
+                q.mark_announced(item["id"], now_dt.astimezone(dt.timezone.utc).isoformat(timespec="seconds"))
     finally:
         hitl_items.close_item(sr, overview["id"], reason="notice", by=a.by)
     return out
@@ -1175,10 +1235,7 @@ def feedback_open_notice(conf, sr, title, body, *, source="digest", now_dt=None,
     action = hitl_items.notify(sr, notice, **ctx).get("action")
     flushed = hitl_items.flush(sr, only=retry | {notice["id"]}, **ctx)
     cur = hitl_items.get(sr, notice["id"])
-    # The built-in local receipt is always written; it only counts when it is the only outlet configured.
-    outlets = hitl_items.configured_outlets(hitl_items.load_config(sr))
-    took = set(cur.get("sent") or {}) - ({hitl_items.LOCAL_OUTLET} if len(outlets) > 1 else set())
-    delivered = bool(took) or action == "drop"  # `drop` is the owner's own policy: nothing to retry
+    delivered = _outlet_took(sr, notice["id"]) or action == "drop"  # `drop` is the owner's own policy: nothing to retry
     if delivered:
         hitl_items.close_item(sr, notice["id"], reason="notice", by="feedback")
     return {"notice": notice["id"], "delivered": delivered, "held": action == "hold",
@@ -1708,8 +1765,12 @@ def run(a):
         out = q.list(
             a.status, a.assignee, ready=a.ready, auto_start=a.auto_start, repos=a.repo,
             bucket=a.bucket, view=a.view, sources_filter=a.source,
-            open_hitl=open_intake_hitl(sr) if a.view == "decide" else None,
+            open_hitl=open_intake_hitl(sr) if a.view == "decide" else None, reason_code=a.reason_code,
+            repro_cannot=repro_cannot(conf, sr) if a.view == "decide" else None,
         )
+        if q.held:
+            warnings.append(f"{len(q.held)} bug(s) left out until the autopilot has tried to reproduce them: "
+                            + ", ".join(data_mod.label(r) for r in q.held))
         warnings.extend(q.notes)
         warnings.extend(intake_sync.conflict_warnings(db))
         return out, warnings
@@ -1740,6 +1801,8 @@ def run(a):
         return res, warnings
     if a.icmd == "edit":
         out = q.edit(a)
+        if out.get("repro_retry"):
+            wake_files.drop(sr, f"intake-{out.get('id')}")  # best effort: the tick may try it again
         if do_sync:
             warnings.extend(intake_sync.after_write(a.db))
         return out, warnings
@@ -1815,7 +1878,7 @@ def run(a):
         intake.processor_config(conf.delivery.get("intake_processor"))
         res = intake_push(conf, q, sr, a)
         warnings.extend(q.notes)
-        if do_sync and res.get("pushed"):
+        if do_sync and (res.get("pushed") or res.get("auto_declined")):
             warnings.extend(intake_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "prep-apply":
@@ -1963,40 +2026,39 @@ def autopilot_hooks(a) -> dict:
         with _deadline(180, "intake start"):
             return run(a2)[0]
 
-    def resolve_repo(name: str):
-        root = project()["conf"].root
-        sys.path.insert(0, str(LOOME_ROOT / "install"))
-        try:
-            from loome_install import repos as repos_mod
-            rels = [rel for _u, rel, _off, _clone in repos_mod.registry_entries(root)]
-        except Exception:  # noqa: BLE001 - no registry: fall back to a sibling checkout
-            rels = []
-        finally:
-            sys.path.pop(0)
-        for rel in rels:
-            if Path(rel).name == name and (root / rel).is_dir():
-                return (root / rel).resolve()
-        sibling = root.parent / name
-        return sibling.resolve() if sibling.is_dir() else None
+    def repo_path(name: str):
+        return resolve_repo(project()["conf"].root, name)
 
     def repro_pending() -> list[dict]:
-        """New bugs without a reproduction whose stored rule match will accept and auto-start them."""
+        """Bugs waiting for their one repro attempt: a rule will accept and start them once reproduced, their
+        question would otherwise go to the owner now, or new information allowed another attempt."""
+        q = project()["q"]
+        asked = {r["id"] for r in q.list(None, None, view="decide")}
         out = []
-        for item in project()["q"].all():
+        for item in q.all():
             match = item.get("rule_match") or {}
-            if (item["status"] != "new" or item.get("kind") != "bug" or item.get("repro") or item.get("bucket") != "work"
-                    or match.get("auto_start") is not True):
+            rule = item["status"] == "new" and match.get("auto_start") is True
+            if not intake.awaiting_repro(item) or not (rule or item["_id"] in asked or item.get("repro_released")):
                 continue
+            priority = (match.get("priority") if rule else None) or intake.fresh_digest(item).get("priority")
             out.append({"id": item["_id"], "alias": item.get("_alias"), "title": item.get("title"),
                         "kind": "bug", "summary": item.get("summary"), "repos": list(item.get("repos") or []),
-                        "_order": (match.get("priority") or "P9", item.get("received_at") or "")})
+                        "released": list(item.get("repro_released") or []),
+                        "_order": (priority or item.get("priority") or "P9", item.get("received_at") or "")})
         out.sort(key=lambda i: i.pop("_order"))
         return out
 
-    def record_repro(item_id: str, evidence: str):
-        a2 = build_parser().parse_args([*glob, "intake", "repro", item_id, f"--evidence={evidence}", "--by", "autopilot"])
+    def record_repro(item_id: str, result: dict):
+        """Store a repro run's result. No callback fires: an automatic decline tells no reporter."""
         with _deadline(60, "intake repro"):
-            return run(a2)[0]
+            res = project()["q"].repro_result(item_id, result, by="autopilot")
+        if res.get("recorded"):
+            try:
+                with _deadline(60, "intake sync"):
+                    intake_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001 - a sync problem never undoes the record
+                pass
+        return res
 
     def label(item_id: str) -> str | None:
         """The intake item's own number (else its alias), for naming a run in HITL titles."""
@@ -2010,7 +2072,7 @@ def autopilot_hooks(a) -> dict:
         p = project()
         return acceptance.for_tick(p["conf"], data_mod.Data(a.db), item_id, repo, branch, base)
 
-    return {"intake_ready": ready, "intake_start": start, "resolve_repo": resolve_repo,
+    return {"intake_ready": ready, "intake_start": start, "resolve_repo": repo_path,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro, "intake_label": label,
             "self_apply": self_apply_mod.for_tick, "accept": accept}
 

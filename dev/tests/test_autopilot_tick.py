@@ -975,14 +975,25 @@ class ReproTests(Base):
 
     def setUp(self):
         super().setUp()
-        self.recorded: list[tuple[str, str]] = []
+        self.results: list[dict] = []
+        self.released: list[str] = []
+        self.asks_owner = False
+
+    @property
+    def recorded(self):
+        return [(r["item"], r["evidence"]) for r in self.results if r["outcome"] == "reproduced"]
 
     def pending(self):
+        """Like the real hook: the bug waits until a result is recorded for it."""
+        if any(r["run_id"] not in self.released for r in self.results):
+            return []
         return [{"id": "b1", "alias": "IN-1", "title": "login broken", "kind": "bug", "summary": "s",
-                 "repos": ["r"]}]
+                 "repos": ["r"], "released": list(self.released)}]
 
-    def record(self, item_id, evidence):
-        self.recorded.append((item_id, evidence))
+    def record(self, item_id, result):
+        self.results.append({"item": item_id, **result})
+        return {"recorded": True, "asks_owner": self.asks_owner,
+                "status": "declined" if result["outcome"] == "not_reproduced" else "new"}
 
     def kw(self, repo=None, ready=(), **extra):
         return dict(intake_ready=lambda: list(ready), intake_start=lambda i, k: self.started_items.append((i, k)),
@@ -1018,6 +1029,9 @@ class ReproTests(Base):
         prompt = Path(row["start_args"]["prompt_file"]).read_text(encoding="utf-8")
         self.assertIn(autopilot.REPRO_RESULT, prompt)
         self.assertIn("IN-1", prompt)
+        for needle in ('"not_reproduced"', '"blocked"', "stub", "declines the bug automatically"):
+            self.assertIn(needle, prompt)
+        self.assertRegex(row["start_args"]["autopilot"]["commit"], r"^[0-9a-f]{40}$")
         self.assertEqual(self.recorded, [])
         # The run ended without a result and the bug is still pending: it is never launched again.
         self.store().transition(row["run_id"], ["running"], "ready")
@@ -1095,32 +1109,99 @@ class ReproTests(Base):
         self.assertEqual(self.recorded, [])
         self.assertEqual(len(self.open_items("H1")), 2)
 
-    def test_ap_tick_ac36_no_reproduction_tells_the_owner_once_and_records_nothing(self):
-        """[AP-TICK.AC36] not reproduced, no or bad result, a failed run or a failed record: one notice each."""
-        paths = [self.repro_row("no", "ready", {"reproduced": False, "evidence": "passes on main"}),
-                 self.repro_row("none", "ready"),
-                 self.repro_row("empty", "ready", {"reproduced": True, "evidence": " "}),
-                 self.repro_row("bad", "manual", error_code="spawn_failed")]
-        link = self.repro_row("link", "ready")
+    def test_ap_tick_ac36_each_outcome_is_told_apart(self):
+        """[AP-TICK.AC36] only a finished, unhindered run that says so is `not_reproduced`; nothing else ever is."""
+        no = {"outcome": "not_reproduced", "evidence": "passes on main", "environment": "py3.13"}
+        want = {
+            "no": ("not_reproduced", None), "none": ("failed", "no_result"), "empty": ("failed", "no_result"),
+            "untold": ("failed", "no_result"), "crash": ("failed", "runner"), "late": ("failed", "timeout"),
+            "quota": ("failed", "quota_attempts"), "denied": ("failed", "denied"), "shape": ("not_reproduced", None),
+            "old": ("failed", "unclear"), "oldyes": ("reproduced", None), "blocked": ("blocked", None),
+            "vague": ("failed", "no_result"), "link": ("failed", "no_result"), "odd": ("failed", "no_result")}
+        self.repro_row("no", "ready", no, ap={"commit": "abc"})
+        self.repro_row("none", "ready")
+        self.repro_row("empty", "ready", {"outcome": "reproduced", "evidence": " "})
+        self.repro_row("untold", "ready", {"outcome": "not_reproduced"})
+        self.repro_row("crash", "manual", no, error_code="runner")
+        self.repro_row("late", "manual", no, error_code="timeout")
+        self.repro_row("quota", "manual", no, error_code="quota_attempts")
+        self.repro_row("denied", "ready", no, start_args={"denials": [{"tool": "Bash", "source": "policy"}]})
+        self.repro_row("shape", "ready", no, start_args={"denials": [{"tool": "Bash", "kind": "heredoc", "source": "policy"}]})
+        self.repro_row("old", "ready", {"reproduced": False, "evidence": "NOT RUN: the command was denied"})
+        self.repro_row("oldyes", "ready", {"reproduced": True, "evidence": "fails"})
+        self.repro_row("blocked", "ready", {"outcome": "blocked", "evidence": "no stub shows it", "needs": [
+            {"kind": "access", "question": "a DEV database"}, {"question": "an account"}]})
+        self.repro_row("vague", "ready", {"outcome": "blocked", "needs": []})
+        self.repro_row("odd", "ready", {"outcome": ["not_reproduced"], "evidence": {"a": 1}})
         target = self.tmp / "elsewhere.json"
-        target.write_text(json.dumps({"reproduced": True, "evidence": "x"}), encoding="utf-8")
-        os.symlink(target, link / autopilot.REPRO_RESULT)
+        target.write_text(json.dumps(no), encoding="utf-8")
+        os.symlink(target, self.repro_row("link", "ready") / autopilot.REPRO_RESULT)
+        self.asks_owner = True
+        out = self.tick(**self.kw())
         self.tick(**self.kw())
-        self.tick(**self.kw())
-        self.assertEqual(self.recorded, [])
-        items = hitl.list_items(self.sr)
-        self.assertEqual(len(items), 5)
-        self.assertEqual({i["hitl_type"] for i in items}, {"triage_decision"})
-        self.assertEqual(self.open_items("H6"), [])
-        self.assertTrue(all("needs_info" in i["body"] and "IN-1" in i["title"] for i in items))
-        self.assertFalse(any(p.exists() for p in [*paths, link]))
+        got = {r["run_id"]: (r["outcome"], r.get("code")) for r in self.results}
+        self.assertEqual(got, want)
+        self.assertEqual(len(self.results), len(want))  # each run is recorded once
+        by_run = {r["run_id"]: r for r in self.results}
+        self.assertEqual((by_run["no"]["commit"], by_run["no"]["environment"], by_run["no"]["evidence"]),
+                         ("abc", "py3.13", "passes on main"))
+        self.assertEqual(by_run["blocked"]["needs"], "a DEV database; an account")
+        self.assertEqual({e["run_id"] for e in out["auto_declined"]}, {"no", "shape"})
+        # The item's own question tells the owner; there is no second notice.
+        self.assertEqual(self.open_items("H1"), [])
+        self.assertEqual(list((self.sr / "autopilot" / "worktrees").iterdir()), [])
 
-        def boom(item_id, evidence):
-            raise RuntimeError("item is no longer new")
-        self.repro_row("late", "ready", {"reproduced": True, "evidence": "fails"})
+    def test_ap_tick_ac36_a_notice_only_when_no_question_will_tell_the_owner(self):
+        """[AP-TICK.AC36] an item outside the owner's questions, or an unrecorded result, opens one notice."""
+        self.repro_row("b", "ready", {"outcome": "blocked", "needs": "a device", "evidence": "x"})
+        self.tick(**self.kw())
+        self.tick(**self.kw())
+        notice, = self.open_items("H1")
+        self.assertIn("it needs: a device", notice["body"])
+        self.assertIn("IN-1", notice["title"])
+
+    def test_ap_tick_ac36_a_result_that_could_not_be_recorded_is_recorded_by_a_later_tick(self):
+        """[AP-TICK.AC36] a failing store loses nothing: the result stays on the run and the item never waits forever."""
+        def boom(item_id, result):
+            raise RuntimeError("store is locked")
+        self.repro_row("late", "ready", {"outcome": "reproduced", "evidence": "fails"})
         out = self.tick(**{**self.kw(), "intake_repro": boom})
-        self.assertEqual(len(hitl.list_items(self.sr)), 6)
+        self.assertEqual(len(self.open_items("H1")), 1)
         self.assertTrue(any("late" in w for w in out["warnings"]))
+        self.tick(**self.kw())
+        self.assertEqual(self.recorded, [("b1", "fails")])
+
+    def test_ap_tick_ac36_an_attempt_without_a_result_on_the_item_is_settled(self):
+        """[AP-TICK.AC36] an attempt made before results were kept, or whose run is gone, ends as `failed`."""
+        self.repro_row("old", "ready", ap={"processed": "ready", "repro_done": True},
+                       start_args={"denials": [{"tool": "Bash", "source": "policy"}]})
+        self.tick(**self.kw())
+        self.assertEqual([(r["outcome"], r["code"]) for r in self.results], [("failed", "denied")])
+        self.results.clear()
+        self.store().delete_run("old", ("ready",))
+        (self.sr / "autopilot" / "repro-attempts.json").write_text(json.dumps({"b1": {"run_id": "gone"}}))
+        self.tick(**self.kw(self.make_repo()))
+        self.assertEqual([(r["run_id"], r["code"]) for r in self.results], [("gone", "no_result")])
+        self.assertEqual(self.launched, [])
+
+    def test_ap_tick_ac34_new_information_allows_exactly_one_more_attempt(self):
+        """[AP-TICK.AC34] releasing the first run starts one second run, never a third."""
+        repo = self.make_repo()
+        def finish():
+            row = next(r for r in self.store().list_runs(kind="background") if r["status"] == "running")
+            self.store().transition(row["run_id"], ["running"], "ready")
+            self.tick(**self.kw(repo))
+            return row["run_id"]
+        self.tick(**self.kw(repo))
+        first = finish()
+        self.tick(**self.kw(repo))
+        self.assertEqual(len(self.launched), 1)
+        self.released.append(first)
+        self.tick(**self.kw(repo))
+        self.assertEqual(len(self.launched), 2)
+        self.assertNotEqual(finish(), first)
+        self.tick(**self.kw(repo))
+        self.assertEqual(len(self.launched), 2)
 
 
 def tree_hash(root: Path) -> dict:
@@ -1280,10 +1361,31 @@ class HooksTests(DeliveryTestCase):
         hooks = self.hooks()
         pending = hooks["intake_repro_pending"]()
         self.assertEqual([(i["alias"], i["repos"], i["kind"]) for i in pending], [(bug["alias"], ["svc"], "bug")])
-        hooks["intake_repro"](pending[0]["id"], "failing test tests/test_export.py")
+        hooks["intake_repro"](pending[0]["id"], {"outcome": "reproduced", "run_id": "run-1",
+                                                 "evidence": "failing test tests/test_export.py"})
         item = self.ok("intake", "show", bug["alias"])
         self.assertEqual((item["status"], item["auto_start"], item["repro"]["by"]), ("accepted", True, "autopilot"))
         self.assertEqual(hooks["intake_repro_pending"](), [])
+
+    def test_ap_tick_ac34_a_bug_whose_question_would_go_out_is_pending_without_a_rule(self):
+        """[AP-TICK.AC34] D-52037868: no rule match and no requester, but processed: reproduced before it is asked."""
+        bug = self.add("m20", "stats time out", "manual", "--kind", "bug", "--repo", "svc")
+        hooks = self.hooks()
+        self.assertEqual(hooks["intake_repro_pending"](), [])  # not processed yet: nothing would be asked
+        prep = self.tmp / "prep.json"
+        prep.write_text(json.dumps({"type": "bug", "summary": "s", "digest": {"decision": "accept", "priority": "P2",
+                                                                              "reason": "r"}}))
+        self.ok("intake", "prep-record", bug["alias"], "--data", f"@{prep}", "--by", "agent")
+        one, = hooks["intake_repro_pending"]()
+        self.assertEqual((one["alias"], one["released"]), (bug["alias"], []))
+        res = hooks["intake_repro"](one["id"], {"outcome": "not_reproduced", "run_id": "run-1", "evidence": "passes"})
+        self.assertEqual(res["status"], "declined")
+        self.assertEqual(hooks["intake_repro_pending"](), [])
+        # Reopened with new information it waits again at once, before it is processed again.
+        self.ok("intake", "edit", bug["alias"], "--review", "--note", "only with 300 classes", "--by", "alice")
+        one, = hooks["intake_repro_pending"]()
+        self.assertEqual(one["released"], ["run-1"])
+        self.assertIn("300 classes", one["summary"])
 
 
 class RunnerPortTests(unittest.TestCase):

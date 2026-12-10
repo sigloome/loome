@@ -61,7 +61,7 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
             warnings.append(f"{name}: {type(exc).__name__}: {exc}")
             return default
 
-    empty_intake = {"counts": {}, "open": []}
+    empty_intake = {"counts": {}, "open": [], "auto_declined": []}
     ap = section("autopilot", lambda: autopilot.status(sr, reader=reader, now=now), {})
     warnings.extend(ap.get("warnings") or [])
     runs = section("runs", lambda: _runs(sr), {})
@@ -114,7 +114,10 @@ def _intake(db: Any, project: str | None, full: bool, keep: set) -> dict:
         if full or per_state[item["status"]] <= INTAKE_PER_STATE or item["_id"] in keep:
             shown.append(item)
     return {"counts": counts, "open_total": len(live), "truncated": len(shown) < len(live),
-            "open": [intake.brief(i) for i in shown]}
+            "open": [intake.brief(i) for i in shown],
+            # Bugs declined because the autopilot could not reproduce them, newest first.
+            "auto_declined": [intake.brief(i) for i in sorted(
+                (i for i in items if intake.auto_declined(i)), key=lambda i: i.get("decided_at") or "", reverse=True)]}
 
 
 def _iterations(db: Any, project: str | None) -> list[dict]:

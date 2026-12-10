@@ -2,7 +2,9 @@
 
 Items are private `intake` records in the loome data store. Rules may only
 auto-accept; declining, deferring, asking for information and marking duplicates
-are human decisions. A bug is accepted only with a reproduction on record.
+are human decisions, except that a bug the autopilot's repro run could not reproduce is
+declined with the reason code `cannot_reproduce` (D-52037868). A bug is accepted only with a
+reproduction on record.
 Python standard library only.
 """
 
@@ -18,6 +20,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Callable
 
 from data import Data, DataError, label, numbers
 import callbacks as callbacks_mod
@@ -75,6 +78,33 @@ PUSH_DECISION_LABELS = {"accept": "接受", "defer": "推迟", "decline": "拒�
                         "needs_info": "待补充"}
 # Fixed labels of the quick replies in the owner message (structural, not parsed back by code).
 FOLLOW_UP_LABEL = "展开说说"
+# Why a decision cannot be taken on an item right now (`blocked_code`): code -> (error code, message).
+BLOCKED = {
+    "state": ("state", "the item's state does not allow it"),
+    "needs_repro": ("gate", "a bug is accepted only with a reproduction: record it with `intake repro` first "
+                            "(docs/bug-workflow.md)"),
+    "no_one_to_ask": ("usage", "needs_info needs someone to answer and the item has no requester; "
+                               "use `intake decide --waiting-on`"),
+    "no_duplicate_target": ("usage", "duplicate needs a kept item (the suggestion has no duplicate_of or attach_to)"),
+    "duplicate_target_closed": ("state", "the kept item is closed; a report cannot be attached to it"),
+}
+BLOCKED_LABELS = {"state": "当前状态不允许", "needs_repro": "还没有复现记录", "no_one_to_ask": "没有可以询问的人",
+                  "no_duplicate_target": "没有可归并的条目", "duplicate_target_closed": "要归并到的条目已关闭"}
+# Structured reason of an automatic decline (`reason_code` on the item and in its history).
+CANNOT_REPRODUCE = "cannot_reproduce"
+REASON_CODES = (CANNOT_REPRODUCE,)
+# How the one automatic repro run of a bug ended. Only `not_reproduced` declines the item.
+REPRO_OUTCOMES = ("reproduced", "not_reproduced", "blocked", "failed")
+REPRO_WAITING = "waiting"  # the autopilot still has to reproduce it: not put to the owner yet
+# Labels of the codes loome sets for a repro that gave no answer; a run's other error codes show as they are.
+REPRO_CODE_LABELS = {
+    "no_result": "没有留下有效结果", "unclear": "结果没有说明是没复现出来还是没法做", "denied": "运行中有请求被拒绝",
+    "timeout": "执行超时", "stopped": "任务已停止", "runner": "执行器出错", "spawn_failed": "没能启动执行器",
+    "quota_attempts": "额度重试次数用完", "autopilot_off": "自动流程未开启",
+    "needs_one_repo": "条目需要指明唯一的仓库", "repo_not_resolvable": "本机找不到对应仓库",
+    "attempts_unreadable": "复现尝试记录读不出来",
+}
+EVIDENCE_SHOWN = 500  # characters of evidence in lists and questions; `show` has all of it
 ALL_SUGGESTED_LABEL = "全部按建议"
 QUICK_TEXT_MAX = 500  # core/handoff/hitl.py QUICK_TEXT_MAX
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -317,6 +347,88 @@ def owner_related(item: dict, owner: str) -> bool:
     return item.get("source") == "manual" and not item.get("requester")
 
 
+def blocked_code(item: dict, decision: str, *, kind: str | None = None, repro: bool = False,
+                 waiting_on: str | None = None, target: bool = False, target_closed: bool = False) -> str | None:
+    """Why `decision` would be refused on `item` right now (a key of BLOCKED), or None.
+
+    The one precondition check behind `decide`, `prep-apply` and the choices `push` offers. `kind` is a
+    suggested kind correction; `repro` and `waiting_on` are what the command itself brings along."""
+    if decision not in DECIDABLE.get(item["status"], ()):
+        return "state"
+    if decision == "accept" and "bug" in (item.get("kind"), kind) and not (repro or item.get("repro")):
+        return "needs_repro"
+    if decision == "needs_info" and not (waiting_on or who_to_ask(item)):
+        return "no_one_to_ask"
+    if decision == "duplicate" and not target:
+        return "no_duplicate_target"
+    if decision == "duplicate" and target_closed:
+        return "duplicate_target_closed"
+    return None
+
+
+def check_decision(item: dict, decision: str, **kw) -> None:
+    """Raise the error for a blocked decision; its code is in the error's `blocked`."""
+    code = blocked_code(item, decision, **kw)
+    if code == "state":
+        raise IntakeError(f"{label(ident(item))} is {item['status']}; cannot {decision}", "state", {"blocked": code})
+    if code:
+        raise IntakeError(BLOCKED[code][1], BLOCKED[code][0], {"blocked": code})
+
+
+def missing_inputs(decision: str, priority: str | None, reason: str | None) -> list[str]:
+    """What an answer must still bring along: `accept` needs a priority, every other decision a reason."""
+    if decision == "accept":
+        return [] if priority else ["priority"]
+    return [] if reason else ["reason"]
+
+
+def who_to_ask(item: dict) -> str | None:
+    return item.get("requester") or item.get("waiting_on")
+
+
+def fresh_digest(item: dict) -> dict:
+    return ((item.get("prep") or {}).get("digest") or {}) if prep_state(item) == "fresh" else {}
+
+
+def needs_repro(item: dict) -> bool:
+    """A bug (by its kind or by the suggested correction) that cannot be accepted for want of a reproduction."""
+    return "bug" in (item.get("kind"), fresh_digest(item).get("kind")) and not item.get("repro")
+
+
+def awaiting_repro(item: dict) -> bool:
+    """An undecided work bug whose one automatic repro attempt has no result yet."""
+    return (item["status"] in ("new", "needs_info") and (item.get("bucket") or DEFAULT_BUCKET) == "work"
+            and needs_repro(item) and not item.get("repro_attempt"))
+
+
+def repro_view(item: dict, cannot: Callable[[dict], str | None] | None = None) -> dict | None:
+    """Where a bug's reproduction stands: `state` is `recorded`, `waiting`, an outcome of REPRO_OUTCOMES or
+    `not_attempted` (with the `code` `cannot` gave); None for anything that needs no reproduction."""
+    if item.get("repro"):
+        got, state = item["repro"], "recorded"
+    elif not needs_repro(item):
+        return None
+    elif item.get("repro_attempt"):
+        got, state = item["repro_attempt"], item["repro_attempt"]["outcome"]
+    else:
+        code = cannot(item) if cannot else None
+        return {"state": "not_attempted", "code": code} if code else {"state": REPRO_WAITING}
+    out = {"state": state, **{k: got[k] for k in ("code", "needs", "evidence", "environment", "commit", "run_id", "at")
+                              if got.get(k)}}
+    if out.get("evidence"):
+        out["evidence"] = clip(out["evidence"])
+    return out
+
+
+def clip(text: str, limit: int = EVIDENCE_SHOWN) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def reopen_command(ref: dict) -> str:
+    """The plain command that reopens an auto-declined bug and allows one more repro attempt."""
+    return f'delivery.py intake edit {label(ref)} --review --note "<new information>" --by <who>'
+
+
 def processor_config(raw) -> dict:
     """Validate `delivery.intake_processor` and fill the defaults; a bad value is a usage error."""
     if raw is None:
@@ -362,6 +474,8 @@ def decided_after_prep(item: dict) -> bool:
     for i, entry in enumerate(item.get("history") or []):
         if entry.get("event") == "prep_recorded":
             last_prep = i
+        elif "repro" in entry or (entry.get("state") == "new" and str(entry.get("by")).startswith("rule:")):
+            continue  # a recorded reproduction or a rule waiting for one decides nothing
         elif entry.get("state"):
             last_state = i
     return last_state > last_prep >= 0
@@ -371,10 +485,34 @@ def _one_line(text) -> str:
     return " ".join(str(text or "").split())
 
 
-def _suggestion_text(sug: dict) -> str:
+def _suggestion_text(row: dict) -> str:
+    sug, offer = row["prep"]["digest"], row["offer"]
     if not sug.get("decision"):
         return "无建议"
-    return f"建议 {PUSH_DECISION_LABELS[sug['decision']]}" + (f" {sug['priority']}" if sug.get("priority") else "")
+    shown = PUSH_DECISION_LABELS[sug["decision"]] + (f" {sug['priority']}" if sug.get("priority") else "")
+    if offer["recommended"]:
+        return f"建议 {shown}"
+    return f"原建议 {shown}，现在不能选（{BLOCKED_LABELS[offer['blocked'][sug['decision']]]}）"
+
+
+def _repro_lines(row: dict) -> list[str]:
+    """What the owner needs to know about a bug's reproduction."""
+    repro = row.get("repro")
+    if not repro:
+        return []
+    code, evidence = repro.get("code"), _one_line(repro.get("evidence"))
+    why = REPRO_CODE_LABELS.get(code, code)
+    if repro["state"] == "recorded":
+        return [f"复现：已复现。{evidence}"]
+    if repro["state"] == "not_attempted":
+        return [f"复现：没有自动复现（{why}）"]
+    if repro["state"] == "waiting":
+        return ["复现：等待自动复现"]
+    text = {"blocked": f"自动复现做不了，缺少：{_one_line(repro.get('needs'))}",
+            "not_reproduced": "自动复现没有复现出来",
+            "failed": f"自动复现没有得出结论（{why}）"}[repro["state"]]
+    return [f"复现：{text}" + (f"。运行记录：{evidence}" if evidence else ""),
+            f"补充信息后可再自动复现一次：`{reopen_command(row)}`"]
 
 
 def overview_title(count: int) -> str:
@@ -383,8 +521,29 @@ def overview_title(count: int) -> str:
 
 def overview_body(rows: list[dict]) -> str:
     """One line per pending item (number or alias, title, suggestion), built from structural fields only."""
-    return "\n".join(f"{label(r)} {_one_line(r.get('title'))} — {_suggestion_text(r['prep']['digest'])}"
-                     for r in rows)
+    return "\n".join(f"{label(r)} {_one_line(r.get('title'))} — {_suggestion_text(r)}" for r in rows)
+
+
+OVERVIEW_REFS = 10  # items named in a one-line summary; the count covers all
+
+
+def declined_title(count: int) -> str:
+    return f"无法复现，已自动拒绝 {count} 条 bug"
+
+
+def _refs_text(items: list[dict]) -> str:
+    return "、".join(label(i) for i in items[:OVERVIEW_REFS]) + (" 等" if len(items) > OVERVIEW_REFS else "")
+
+
+def auto_declined_line(new: list[dict], total: int) -> str:
+    """The overview's line about bugs declined since the last overview because they could not be reproduced."""
+    return (f"无法复现，已自动拒绝：新增 {len(new)} 条（{_refs_text(new)}），共 {total} 条。"
+            f"查看：`delivery.py intake list --reason-code {CANNOT_REPRODUCE}`；"
+            "重开并再复现一次：`delivery.py intake edit <编号> --review --note \"<新信息>\" --by <谁>`")
+
+
+def waiting_repro_line(held: list[dict]) -> str:
+    return f"等待自动复现，暂不需要你决定：{len(held)} 条（{_refs_text(held)}）"
 
 
 def prep_hash(prep: dict) -> str:
@@ -393,32 +552,47 @@ def prep_hash(prep: dict) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
 
 
-def prep_push_key(prep: dict) -> tuple:
-    """What a pushed HITL item must match to be current: the item content (basis) and the prep content."""
-    return (prep.get("basis"), prep_hash(prep))
+def question_key(row: dict, prep: dict) -> tuple:
+    """What an open question must match to be current: the item content, the prep content, the choices and
+    recommendation that work right now, and where the reproduction stands."""
+    repro = row.get("repro") or {}
+    state = ":".join(x for x in (repro.get("state"), repro.get("code"), repro.get("run_id")) if x) or None
+    return (prep.get("basis"), prep_hash(prep), tuple(row["offer"]["choices"]), row["offer"]["recommended"], state)
 
 
-def hitl_item_fields(row: dict, summary: str | None, questions: list | None = None,
-                     choices: list | None = None) -> dict:
+def hitl_key(h: dict) -> tuple:
+    """`question_key` of an open HITL item."""
+    origin = h.get("origin") or {}
+    return (origin.get("basis"), origin.get("prep_hash"), tuple(h.get("choices") or []), h.get("recommended"),
+            origin.get("repro"))
+
+
+def hitl_item_fields(row: dict, summary: str | None, questions: list | None = None) -> dict:
     """Title, body and quick replies of the HITL item for one pending decide row.
 
-    The body carries the prep's open questions; each quick reply sends "<number or alias> <label>"
-    (a decision, or a request for more detail) to the owner's chat with the bot."""
-    sug = row["prep"]["digest"]
-    lines = [_suggestion_text(sug)]
+    Only decisions that work right now are offered; the body says why another one is missing. It carries the
+    prep's open questions; each quick reply sends "<number or alias> <label>" (a decision, or a request for
+    more detail) to the owner's chat with the bot."""
+    sug, offer = row["prep"]["digest"], row["offer"]
+    lines = [_suggestion_text(row)]
     if sug.get("reason"):
         lines.append(f"理由：{_one_line(sug['reason'])}")
     if summary:
         lines.append(f"摘要：{_one_line(summary)}")
+    lines.extend(_repro_lines(row))
+    missing = [f"{PUSH_DECISION_LABELS[d]}（{BLOCKED_LABELS[code]}）" for d, code in offer["blocked"].items()
+               if code != "no_duplicate_target"]
+    if missing:
+        lines.append(f"现在不能选：{'、'.join(missing)}")
     if questions:
         lines.append("待你回答：")
         lines.extend(f"{i}. {_one_line(q)}" for i, q in enumerate(questions, 1))
         lines.append(f"回答问题：直接回复「{label(row)} 1. …」")
     quick = []
-    for choice in choices or []:
+    for choice in offer["choices"]:
         text = PUSH_DECISION_LABELS.get(choice, choice)
         shown = text
-        if choice == sug.get("decision"):
+        if choice == offer["recommended"]:
             shown = f"{text} {sug['priority']}（建议）" if sug.get("priority") else f"{text}（建议）"
         quick.append({"label": shown, "text": f"{label(row)} {text}"})
     quick.append({"label": f"💬 {FOLLOW_UP_LABEL}", "text": f"{label(row)} {FOLLOW_UP_LABEL}"})
@@ -426,8 +600,8 @@ def hitl_item_fields(row: dict, summary: str | None, questions: list | None = No
 
 
 def overview_quick_replies(rows: list[dict]) -> list[dict]:
-    """One quick reply that accepts every suggestion in the overview (items with a suggested decision)."""
-    refs = [label(r) for r in rows if (r["prep"].get("digest") or {}).get("decision")]
+    """One quick reply that accepts every suggestion in the overview (items whose suggestion works right now)."""
+    refs = [label(r) for r in rows if r["offer"]["recommended"]]
     text = f"{ALL_SUGGESTED_LABEL}：{'、'.join(refs)}"
     # Left out when it cannot name every item (the HITL quick-reply text limit): a partial "all" would mislead.
     if not refs or len(text) > QUICK_TEXT_MAX:
@@ -435,14 +609,24 @@ def overview_quick_replies(rows: list[dict]) -> list[dict]:
     return [{"label": f"✅ {ALL_SUGGESTED_LABEL}（{len(refs)} 条）", "text": text}]
 
 
+def auto_declined(item: dict) -> bool:
+    return item["status"] == "declined" and item.get("reason_code") == CANNOT_REPRODUCE
+
+
 def brief(item: dict) -> dict:
     out = {**ident(item), "status": item["status"], "bucket": item.get("bucket") or DEFAULT_BUCKET}
     for key in ("priority", "auto_start", "source", "ref", "kind", "title", "requester", "assignee",
                 "received_at", "due", "revisit_at", "waiting_on", "trigger", "blocked_by",
                 "work_items", "rule_match", "done_at", "result", "fixed_in",
-                "archived_at", "archived_reason"):
+                "archived_at", "archived_reason", "reason_code"):
         if item.get(key) not in (None, [], ""):
             out[key] = item[key]
+    if item.get("repro_attempt"):
+        out["repro_attempt"] = dict(item["repro_attempt"])
+        if out["repro_attempt"].get("evidence"):
+            out["repro_attempt"]["evidence"] = clip(out["repro_attempt"]["evidence"])
+    if auto_declined(item):
+        out["reopen"] = reopen_command(out)
     if item.get("prep"):
         out["prep_state"] = prep_state(item)
     if item.get("reports"):
@@ -542,6 +726,7 @@ class Intake:
     def __init__(self, data: Data, project: str | None, rules: dict | None):
         self.data, self.project, self.rules = data, project, rules
         self.notes: list[str] = []  # warnings for the caller to show next to the result
+        self.held: list[dict] = []  # bugs the last decide view left out until the autopilot has reproduced them
 
     # -- reads
     def all(self) -> list[dict]:
@@ -920,8 +1105,13 @@ class Intake:
     def list(self, statuses, assignees, ready: bool = False, auto_start: bool = False,
              repos: list[str] | None = None, *, bucket: str | None = None,
              view: str | None = None, sources_filter: list[str] | None = None,
-             open_hitl: dict[str, tuple] | None = None) -> list[dict]:
-        """`open_hitl` maps the id of each open HITL item about an intake item to its origin basis."""
+             open_hitl: dict[str, tuple] | None = None, reason_code: str | None = None,
+             repro_cannot: Callable[[dict], str | None] | None = None) -> list[dict]:
+        """`open_hitl` maps the id of each open HITL item about an intake item to its `hitl_key`.
+
+        `repro_cannot` says why the autopilot cannot reproduce a bug (None: it can). With it, the decide view
+        leaves out the bugs still waiting for their reproduction and puts them in `self.held`."""
+        self.held = []
         if view is not None and view not in VIEWS:
             raise IntakeError(f"unknown view {view!r}; expected: {', '.join(VIEWS)}", "usage")
         if bucket is not None and bucket not in (*BUCKETS, "all"):
@@ -970,7 +1160,7 @@ class Intake:
                 eff_bucket = "all"
             else:
                 eff_bucket = DEFAULT_BUCKET
-            states = statuses or (["accepted"] if ready else list(OPEN_STATES))
+            states = statuses or (["accepted"] if ready else list(STATES) if reason_code else list(OPEN_STATES))
 
         items = [
             i for i in self.all()
@@ -979,6 +1169,7 @@ class Intake:
             and (not sources_filter or i.get("source") in sources_filter)
             and (not assignees or i.get("assignee") in assignees)
             and (not auto_start or i.get("auto_start") is True)
+            and (not reason_code or i.get("reason_code") == reason_code)
             and (not repos or any(r in i.get("repos", []) for r in repos))
         ]
         _, blockers = self._enrich_links(items)
@@ -1020,6 +1211,13 @@ class Intake:
                 row["prep_state"] = prep_state(item)
                 row["prep_kind"] = prep_kind(item)
             elif view == "decide":
+                row["offer"] = self.offer(item)
+                repro = repro_view(item, repro_cannot)
+                if repro:
+                    row["repro"] = repro
+                if repro_cannot and repro and repro["state"] == REPRO_WAITING:
+                    self.held.append(row)
+                    continue
                 pushed = item["prep"].get("pushed")
                 row["prep"] = {"summary": item["prep"].get("summary"), "digest": prep_suggestion(item),
                                "questions": item["prep"].get("questions") or [],
@@ -1027,10 +1225,40 @@ class Intake:
                                "detail": (str(found) if (found := self._prep_detail_file(item["prep"])) else None),
                                "pushed": ({"at": pushed.get("at"), "hitl_id": pushed.get("hitl_id"),
                                            "current": bool((open_hitl or {}).get(pushed.get("hitl_id"))
-                                                           == prep_push_key(item["prep"]))}
+                                                           == question_key(row, item["prep"]))}
                                           if isinstance(pushed, dict) else None)}
             out.append(row)
         return out
+
+    def _kept_item(self, item: dict, digest: dict) -> tuple[str | None, bool]:
+        """The suggestion's kept item, and whether it is closed to the report `prep-apply` would attach."""
+        target = digest.get("attach_to") or digest.get("duplicate_of")
+        if not (digest.get("attach_to") and item.get("ref")):
+            return target, False
+        return target, self.load(digest["attach_to"])[0]["status"] not in (*OPEN_STATES, "linked")
+
+    def offer(self, item: dict) -> dict:
+        """What the owner can decide on a processed item right now, by the checks `prep-apply` makes.
+
+        `choices` work; `blocked` maps the others to a code of BLOCKED; `inputs` names what an answer must bring
+        along because the suggestion lacks it; `recommended` is the suggested decision when it works."""
+        digest = fresh_digest(item)
+        try:
+            target, closed = self._kept_item(item, digest)
+        except (DataError, IntakeError):
+            target, closed = None, False
+        blocked, inputs = {}, {}
+        for decision in DECISIONS:
+            code = blocked_code(item, decision, kind=digest.get("kind"), target=bool(target), target_closed=closed)
+            suggested = decision == digest.get("decision") or (decision == "duplicate" and target)
+            missing = missing_inputs(decision, digest.get("priority"), digest.get("reason") if suggested else None)
+            if code:
+                blocked[decision] = code
+            elif missing:
+                inputs[decision] = missing
+        choices = [d for d in DECISIONS if d not in blocked]
+        return {"choices": choices, "recommended": digest["decision"] if digest.get("decision") in choices else None,
+                "blocked": blocked, "inputs": inputs}
 
     def next(self, assignees: list[str] | None = None, repos: list[str] | None = None) -> dict | None:
         """Top ready auto-start item in priority/due/received order, or None."""
@@ -1119,13 +1347,9 @@ class Intake:
             target = self.data.get(a.duplicate_of)
 
         def fn(item):
-            if a.decision not in DECIDABLE.get(item["status"], ()):
-                raise IntakeError(f"{label(ident(item))} is {item['status']}; cannot {a.decision}", "state")
+            check_decision(item, a.decision, repro=bool(a.repro), waiting_on=a.waiting_on, target=bool(target))
             if target and target["id"] == item["_id"]:
                 raise IntakeError("an item cannot duplicate itself", "usage")
-            if a.decision == "accept" and item.get("kind") == "bug" and not (a.repro or item.get("repro")):
-                raise IntakeError("a bug is accepted only with a reproduction: pass --repro, or record it "
-                                  "with `intake repro` (docs/bug-workflow.md)", "gate")
             if a.repro:
                 item["repro"] = {"evidence": a.repro, "by": a.by, "at": now()}
             raw_fixed = getattr(a, "fixed_in", None)
@@ -1217,9 +1441,14 @@ class Intake:
             only_fixed_in = bool(fixed_in) and not any(
                 (a.title, a.kind, a.repo, due, a.assignee, a.note, trigger, clear_trigger, a.review)
             )
-            if item["status"] not in EDITABLE and not only_fixed_in:
+            # New information on a bug whose one repro attempt gave no reproduction allows one more attempt,
+            # also when it was declined for that.
+            retry = bool(a.review and (a.note or "").strip() and item.get("repro_attempt") and not item.get("repro")
+                         and (item["status"] in EDITABLE or auto_declined(item)))
+            if item["status"] not in EDITABLE and not only_fixed_in and not retry:
+                hint = f"; reopen it with `{reopen_command(ident(item))}`" if auto_declined(item) else ""
                 raise IntakeError(f"{label(ident(item))} is {item['status']}; only new, needs_info, accepted or "
-                                  "deferred items can be edited", "state")
+                                  f"deferred items can be edited{hint}", "state")
             ref = a.source_ref or "manual"
             changed = []
             for field, value in (("title", a.title), ("kind", a.kind), ("repos", a.repo), ("due", due),
@@ -1242,15 +1471,20 @@ class Intake:
             ts = now()
             item["updated_at"] = ts
             entry = {"at": ts, "by": a.by, "edit": changed, "ref": ref}
-            if a.review and item["status"] in ("accepted", "deferred", "needs_info"):
+            if retry:
+                attempt = item.pop("repro_attempt")
+                item["repro_released"] = [*(item.get("repro_released") or []), attempt["run_id"]]
+                entry["repro_attempt"] = attempt
+            if a.review and item["status"] in ("accepted", "deferred", "needs_info", "declined"):
                 # A decided item that changed goes back to the owner: priority stays as a suggestion only.
                 entry.update(state="new", reason="reopened after edit", **{"from": item["status"]})
                 item.update(status="new", auto_start=False)
                 # The earlier decision no longer applies; history keeps it.
-                for key in ("revisit_at", "decided_at", "duplicate_of", "waiting_on", "rule_match"):
+                for key in ("revisit_at", "decided_at", "duplicate_of", "waiting_on", "rule_match", "reason_code"):
                     item.pop(key, None)
             item["history"].append(entry)
-            return {**ident(item), "status": item["status"], "edited": changed}
+            return {**ident(item), "status": item["status"], "edited": changed,
+                    **({"repro_retry": True} if retry else {})}
 
         out = self.mutate(a.id, fn)
         out.pop("_unchanged", None)
@@ -1292,22 +1526,81 @@ class Intake:
         def fn(item):
             if item["status"] not in OPEN_STATES:
                 raise IntakeError(f"{label(ident(item))} is {item['status']}; it is no longer open", "state")
-            ts = now()
-            item["repro"] = {"evidence": a.evidence, "by": a.by, "at": ts}
-            item["history"].append({"at": ts, "by": a.by, "state": item["status"], "repro": a.evidence})
-            item["updated_at"] = ts
-            rule = None
-            if item["status"] == "new":
-                pending = item.get("rule_match")
-                rule = apply_rules(item, self.rules)
-                if rule is None and pending and not self.rules:
-                    # No rules file given now: apply the match recorded earlier.
-                    item.pop("rule_match", None)
-                    transition(item, "accepted", f"rule:{pending['rule']}", priority=pending["priority"],
-                               auto_start=pending["auto_start"], reason=f"matched rule {pending['rule']}")
-                    rule = pending["rule"]
+            rule = self._reproduced(item, {"evidence": a.evidence, "by": a.by, "at": now()})
             return {**ident(item), "status": item["status"], "rule": rule}
         return self.mutate(a.id, fn)
+
+    def _reproduced(self, item: dict, repro: dict) -> str | None:
+        item["repro"] = repro
+        item["history"].append({"at": repro["at"], "by": repro["by"], "state": item["status"],
+                                "repro": repro["evidence"]})
+        item["updated_at"] = repro["at"]
+        rule = None
+        if item["status"] == "new":
+            pending = item.get("rule_match")
+            rule = apply_rules(item, self.rules)
+            if rule is None and pending and not self.rules:
+                # No rules file given now: apply the match recorded earlier.
+                item.pop("rule_match", None)
+                transition(item, "accepted", f"rule:{pending['rule']}", priority=pending["priority"],
+                           auto_start=pending["auto_start"], reason=f"matched rule {pending['rule']}")
+                rule = pending["rule"]
+        return rule
+
+    def other_reporters(self, item: dict) -> list[str]:
+        """Who raised or reported the item besides the owner (by username, display name or channel)."""
+        owner = (self.rules or {}).get("owner")
+        names = [item.get("requester")] + [r.get("requester") or r.get("display_name") or r.get("source")
+                                           for r in item.get("reports") or []]
+        return list(dict.fromkeys(n for n in names if n and n != owner))
+
+    def repro_result(self, ref: str, result: dict, *, by: str) -> dict:
+        """Record how the autopilot's repro run ended (`outcome`, `run_id` and what it left).
+
+        `reproduced` records the reproduction like `repro`. `not_reproduced` declines the item with the
+        reason code `cannot_reproduce`; nobody outside is told, so the record names the other reporters. Any
+        other outcome only stays on the item, whose question then goes to the owner (`asks_owner`). The same
+        run is recorded once, and a decision a person took meanwhile stands."""
+        outcome = result.get("outcome")
+        if outcome not in REPRO_OUTCOMES or not result.get("run_id"):
+            raise IntakeError("a repro result needs a known outcome and its run id", "usage")
+
+        def fn(item):
+            owner = (self.rules or {}).get("owner")
+            out = {**ident(item), "asks_owner": bool(owner and owner_related(item, owner))}
+            if (item["status"] not in OPEN_STATES or item.get("repro")
+                    or item.get("repro_attempt") or result["run_id"] in (item.get("repro_released") or [])):
+                return {**out, "status": item["status"], "recorded": False, "asks_owner": True, "_unchanged": True}
+            ts = now()
+            attempt = {k: v for k, v in result.items() if v}
+            attempt.update(at=ts, by=by)
+            if outcome == "reproduced":
+                attempt.pop("outcome")
+                self._reproduced(item, attempt)
+                return {**out, "status": item["status"], "recorded": True}
+            item["repro_attempt"] = attempt
+            item["updated_at"] = ts
+            item["history"].append({"at": ts, "by": by, "event": "repro_attempted", "outcome": outcome,
+                                    "run_id": result["run_id"]})
+            undecided = item["status"] == "new" or (item["status"] == "needs_info" and not decided_after_prep(item))
+            if outcome == "not_reproduced" and undecided:
+                others = self.other_reporters(item)
+                if others:
+                    attempt["reporters_not_told"] = others
+                transition(item, "declined", by, at=ts, reason_code=CANNOT_REPRODUCE,
+                           reason=f"the repro run {result['run_id']} could not reproduce it")
+            return {**out, "status": item["status"], "recorded": True}
+        return self.mutate(ref, fn)
+
+    def mark_announced(self, ref: str, at: str) -> None:
+        """The owner has been told that this bug was declined automatically (one overview line)."""
+        def fn(item):
+            attempt = item.setdefault("repro_attempt", {})
+            if not auto_declined(item) or attempt.get("announced_at"):
+                return {"_unchanged": True}
+            attempt["announced_at"] = at
+            return {}
+        self.mutate(ref, fn)
 
     def start(self, a, workdir_root: Path | None, root: Path | None = None) -> dict:
         """Lead an accepted item to an iteration: a new one (--key) or an existing one (--iteration)."""
@@ -1655,36 +1948,17 @@ class Intake:
 
         # Validate everything first: nothing is written unless every step can succeed.
         if decision is not None:
-            if decision not in DECIDABLE.get(item["status"], ()):
-                raise IntakeError(f"{label(ident(item))} is {item['status']}; cannot {decision}", "state")
+            closed = self._kept_item(item, digest)[1] if decision == "duplicate" else False
+            check_decision(item, decision, kind=kind, target=bool(target), target_closed=closed)
             if decision == "accept":
                 priority = priority or digest.get("priority")
-                if not priority:
-                    raise IntakeError("accept needs a priority (--priority or the suggestion's priority)", "usage")
-                if "bug" in (item.get("kind"), kind) and not item.get("repro"):
-                    raise IntakeError("a bug is accepted only with a reproduction: record it with `intake repro` "
-                                      "first (docs/bug-workflow.md)", "gate")
-            if decision in ("decline", "defer", "duplicate") and not reason:
-                raise IntakeError(f"{decision} needs a reason (--reason or the suggestion's reason)", "usage")
+            for missing in missing_inputs(decision, priority, reason):
+                raise IntakeError(f"{decision} needs a {missing} (--{missing} or the suggestion's {missing})", "usage")
             if decision == "needs_info":
-                if not reason:
-                    raise IntakeError("needs_info needs a reason (--reason or the suggestion's reason)", "usage")
-                waiting_on = item.get("requester")
-                if not waiting_on:
-                    raise IntakeError("needs_info needs someone to answer and the item has no requester; "
-                                      "use `intake decide --waiting-on`", "usage")
+                waiting_on = who_to_ask(item)
             if decision == "duplicate":
-                if not target:
-                    raise IntakeError("duplicate needs a kept item (the suggestion has no duplicate_of or "
-                                      "attach_to)", "usage")
-                kept = self.data.get(target)
-                if kept["id"] == item["_id"]:
+                if self.data.get(target)["id"] == item["_id"]:
                     raise IntakeError("an item cannot duplicate itself", "usage")
-                if digest.get("attach_to") and item.get("ref"):
-                    kept_item, _ = self.load(digest["attach_to"])
-                    if kept_item["status"] not in (*OPEN_STATES, "linked"):
-                        raise IntakeError(f"{label(ident(kept_item))} is {kept_item['status']}; cannot attach "
-                                          "a report to a closed item", "state")
                 duplicate_of = target
         for rel, ref in links:
             linked = self._validate_target(rel, ref, src_id=item["_id"])

@@ -76,12 +76,15 @@ _HEADING_MARK = re.compile(r"^\s{0,3}#{1,6}[ \t]?")
 # Fixed bodies the autopilot opens (`autopilot.py`), per hitl_type: (pattern, Chinese template). Values
 # captured from the English text (run ids, branches, codes, free-text reasons) are kept as they are.
 _REPRO_REASONS = (
-    (re.compile(r"^The repro run stopped \((?P<code>.*)\)\.$", re.S), "复现任务已停止（{code}）。"),
-    (re.compile(r"^The repro run left no valid result file\.$"), "复现任务没有留下有效的结果文件。"),
-    (re.compile(r"^The repro run could not reproduce it\.(?: It reported: (?P<ev>.*))?$", re.S), None),
-    (re.compile(r"^The reproduction could not be recorded \(no intake hook\)\.$"), "复现结果无法记录（没有 intake 钩子）。"),
-    (re.compile(r"^Recording the reproduction failed \((?P<code>.*)\)\.$", re.S), "记录复现结果失败（{code}）。"),
+    (re.compile(r"^The repro run was blocked; it needs: (?P<needs>.+?)\.(?: It reported: (?P<ev>.*))?$", re.S),
+     "复现任务做不了，缺少：{needs}。"),
+    (re.compile(r"^The repro run gave no answer \((?P<code>.*?)\)\.(?: It reported: (?P<ev>.*))?$", re.S),
+     "复现任务没有得出结论（{code}）。"),
+    (re.compile(r"^The result of the repro run could not be recorded \(no intake hook\)\.$"), "复现结果无法记录（没有 intake 钩子）。"),
+    (re.compile(r"^Recording the result of the repro run failed \((?P<code>.*)\)\.$", re.S), "记录复现结果失败（{code}）。"),
 )
+# Codes of a repro run without an answer; run error codes are in REASON_LABEL.
+_REPRO_LABEL = {"no_result": "没有留下有效结果", "unclear": "结果没有说明是没复现出来还是没法做", "denied": "运行中有请求被拒绝"}
 BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "permission_admin": (
         (re.compile(r"^Run (?P<run>.+) is `manual`: (?P<code>.+?)\. It will not be resumed automatically\. "
@@ -132,10 +135,9 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
          "尚未推送、合并或部署，请你决定。运行目录已保留（{kept}，详见 autopilot status）。"),
     ),
     "triage_decision": (
-        (re.compile(r"^(?P<reason>.+?) Run (?P<run>\S+); the autopilot does not try again\. Suggested decision: "
-                    r"needs_info, asking the reporter for steps to reproduce \((?P<cmd>`[^`]*`)\), "
-                    r"or record a reproduction yourself with `intake repro`\.$", re.S),
-         "{reason} 任务 {run}；自动流程不会再试。建议决定：needs_info，向报告人询问复现步骤（{cmd}），或自己用 `intake repro` 记录复现。"),
+        (re.compile(r"^(?P<reason>.+?) Run (?P<run>\S+); the autopilot does not try again by itself\. Add what is missing "
+                    r"with (?P<cmd>`[^`]*`) to allow one more attempt, or record a reproduction yourself with `intake repro`\.$", re.S),
+         "{reason} 任务 {run}；自动流程不会自己再试。补充缺少的信息后可再试一次（{cmd}），也可以自己用 `intake repro` 记录复现。"),
     ),
 }
 _GATE_HEADERS = {
@@ -212,9 +214,11 @@ def _translate_reason(reason: str) -> str:
     for pattern, template in _REPRO_REASONS:
         m = pattern.match(reason)
         if m:
-            if template is None:
-                return "复现任务未能复现。" + (f"它报告：{m['ev']}" if m["ev"] else "")
-            return template.format(**m.groupdict())
+            groups = m.groupdict()
+            label = REASON_LABEL.get(groups.get("code")) or _REPRO_LABEL.get(groups.get("code"))
+            if label:
+                groups["code"] = f"{label}，{groups['code']}"
+            return template.format(**groups) + (f"它报告：{groups['ev']}" if groups.get("ev") else "")
     return reason
 
 

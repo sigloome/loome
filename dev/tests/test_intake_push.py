@@ -263,7 +263,9 @@ class PushTests(PushBase):
                          ("triage_decision", ["accept", "decline", "defer", "needs_info"], "accept"))
         prep_a = self.ok("intake", "show", a["alias"])["prep"]
         self.assertEqual(ha["origin"], {"kind": "record", "record_kind": "intake", "ref": a["id"],
-                                        "basis": prep_a["basis"], "prep_hash": intake_mod.prep_hash(prep_a)})
+                                        "basis": prep_a["basis"], "prep_hash": intake_mod.prep_hash(prep_a),
+                                        "blocked": {"duplicate": "no_duplicate_target"},
+                                        "inputs": {"decline": ["reason"], "defer": ["reason"], "needs_info": ["reason"]}})
         self.assertRegex(ha["title"], r"^IN-\S+ first item$")
         for text in ("建议 接受 P2", "理由：small and clear", "摘要：why it matters"):
             self.assertIn(text, ha["body"])
@@ -344,7 +346,7 @@ class PushTests(PushBase):
         self.assertEqual(overview["quick_replies"], [{"label": "✅ 全部按建议（1 条）", "text": f"全部按建议：{name}"}])
 
     def test_the_all_suggested_reply_is_left_out_when_it_cannot_name_every_item(self):
-        rows = [{"alias": f"IN-{i:08x}", "prep": {"digest": {"decision": "accept"}}} for i in range(60)]
+        rows = [{"alias": f"IN-{i:08x}", "offer": {"recommended": "accept"}} for i in range(60)]
         self.assertEqual(intake_mod.overview_quick_replies(rows), [])
         self.assertEqual(len(intake_mod.overview_quick_replies(rows[:3])), 1)
 
@@ -536,6 +538,233 @@ class HitlAnswerTests(PushBase):
         out = self.ok("hitl", "answer", it["id"], "yes", "--by", "alice")
         self.assertEqual((out["item"]["status"], out["dispatch"]["kind"]), ("closed", "run"))
         self.assertNotIn("intake", out)
+
+
+class ReproFirstTests(PushBase):
+    """A bug reaches the owner only after its repro attempt, with the decisions that work then (D-52037868)."""
+
+    def autopilot_on(self):
+        write_json(self.state / "config" / "autopilot.json", {"enabled": True})
+        (self.tmp / "svc").mkdir(exist_ok=True)
+
+    def bug(self, ref, digest=SUGGEST, *extra, requester=None):
+        item = self.ok("intake", "add", "--source", "manual", "--ref", ref, "--title", f"bug {ref}", "--kind", "bug",
+                       "--repo", "svc", *(("--requester", requester) if requester else ()), *extra)
+        self.record(item["alias"], digest, ptype="bug")
+        return item
+
+    def result(self, item, outcome, run_id="run-1", **fields):
+        _conf, q = self.inproc()
+        return q.repro_result(item["id"], {"outcome": outcome, "run_id": run_id, **fields}, by="autopilot")
+
+    def question(self, item):
+        return next((h for h in self.hitl_open() if (h["origin"] or {}).get("ref") == item["id"]), None)
+
+    def show(self, item):
+        return self.ok("intake", "show", item["alias"])
+
+    def test_a_bug_without_a_reproduction_is_held_then_asked_with_the_evidence(self):
+        """The IN-9057c83c case: manual bug, no requester, no rule, suggestion "accept", an old open question."""
+        self.autopilot_on()
+        item = self.bug("b1")
+        prep = self.show(item)["prep"]
+        old = hitl.open_item(self.state, hitl_type="triage_decision", title="t", recommended="accept",
+                             choices=["accept", "decline", "defer", "needs_info"],
+                             origin={"kind": "record", "record_kind": "intake", "ref": item["id"],
+                                     "basis": prep["basis"], "prep_hash": intake_mod.prep_hash(prep)})
+        out = self.push()
+        self.assertEqual((out["pending"], out["opened"], out["superseded"], [h["id"] for h in out["held"]]),
+                         (0, [], [old["id"]], [item["id"]]))
+        self.assertEqual(self.hitl_open(), [])
+        rc, env = self.run_cli("intake", "list", "--view", "decide")
+        self.assertEqual((rc, env["data"]), (0, []))
+        self.assertTrue(any(item["alias"] in w for w in env["warnings"]), env)
+
+        self.result(item, "reproduced", evidence="tests/test_stats.py fails with a timeout", commit="abc123")
+        shown = self.show(item)
+        self.assertEqual((shown["status"], shown["prep_state"], shown["repro"]["run_id"]), ("new", "fresh", "run-1"))
+        self.assertEqual(self.push()["pending"], 1)
+        asked = self.question(item)
+        self.assertEqual((asked["choices"], asked["recommended"]), (["accept", "decline", "defer"], "accept"))
+        self.assertEqual(asked["origin"]["blocked"],
+                         {"duplicate": "no_duplicate_target", "needs_info": "no_one_to_ask"})
+        self.assertIn("tests/test_stats.py fails with a timeout", asked["body"])
+        self.assertIn("待补充（没有可以询问的人）", asked["body"])
+        self.assertEqual(self.push()["kept"], [asked["id"]])
+        done = self.ok("hitl", "answer", asked["id"], "accept", "--by", "alice")
+        self.assertEqual(done["intake"]["status"], "accepted")
+
+    def test_without_an_autopilot_the_question_comes_without_accept(self):
+        item = self.bug("b2", requester="alice")
+        out = self.push()
+        asked = self.question(item)
+        self.assertEqual((asked["choices"], asked["recommended"]), (["decline", "defer", "needs_info"], None))
+        self.assertEqual(asked["origin"]["blocked"]["accept"], "needs_repro")
+        self.assertIn("自动流程未开启", asked["body"])
+        self.assertNotIn("接受", "".join(q["label"] for q in asked["quick_replies"]))
+        overview = hitl.get(self.state, out["overview"])
+        self.assertEqual(overview["quick_replies"], [])
+        row = self.decide_rows()[0]
+        self.assertEqual((row["repro"], row["prep"]["pushed"]["current"]),
+                         ({"state": "not_attempted", "code": "autopilot_off"}, True))
+        self.fails("hitl", "answer", asked["id"], "accept", "--by", "alice", code=1, error="gate")
+        err = self.fails("intake", "prep-apply", item["alias"], "--by", "alice", code=1, error="gate")
+        self.assertEqual(err["blocked"], "needs_repro")
+        # A reproduction recorded by hand makes the old choices wrong: the question is asked again.
+        self.ok("intake", "repro", item["alias"], "--evidence", "failing test", "--by", "alice")
+        out = self.push()
+        self.assertEqual(out["superseded"], [asked["id"]])
+        self.assertEqual(self.question(item)["recommended"], "accept")
+
+    def test_a_bug_the_autopilot_cannot_take_is_asked_about(self):
+        self.autopilot_on()
+        item = self.ok("intake", "add", "--source", "manual", "--ref", "b3", "--title", "no repo", "--kind", "bug")
+        self.record(item["alias"], SUGGEST, ptype="bug")
+        gone = self.bug("b4")
+        self.ok("intake", "edit", gone["alias"], "--repo", "nowhere", "--by", "alice")
+        self.record(gone["alias"], SUGGEST, ptype="bug")
+        codes = {r["id"]: r["repro"]["code"] for r in self.decide_rows()}
+        self.assertEqual(codes, {item["id"]: "needs_one_repo", gone["id"]: "repo_not_resolvable"})
+
+    def test_push_prep_apply_and_decide_agree_on_what_works(self):
+        kept, closed = self.add("k1", "kept"), self.add("k2", "closed")
+        self.ok("intake", "decide", closed["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        plain = {"decision": None, "priority": None, "reason": None}
+        cases = [self.processed("m1", "feature", SUGGEST), self.bug("m2"), self.bug("m3", requester="alice"),
+                 self.processed("m4", "turns out a bug", {**SUGGEST, "kind": "bug"}),
+                 self.processed("m5", "dup", {**plain, "duplicate_of": kept["alias"]}),
+                 self.processed("m6", "closed dup", {**plain, "attach_to": closed["alias"]})]
+        fixed = self.bug("m7")
+        self.ok("intake", "repro", fixed["alias"], "--evidence", "x", "--by", "a")
+        cases.append(fixed)
+        waiting = self.processed("m8", "asked", SUGGEST)
+        self.ok("intake", "decide", waiting["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        self.record(waiting["alias"], SUGGEST)
+        cases.append(waiting)
+        self.push()
+        _conf, q = self.inproc()
+        rows = {r["id"]: r for r in q.list(None, None, view="decide")}
+        seen = set()
+        for item in cases:
+            offer = rows[item["id"]]["offer"]
+            self.assertEqual(self.question(item)["choices"], offer["choices"])
+            for decision in intake_mod.DECISIONS:
+                args = SimpleNamespace(id=item["id"], by="alice", decision=decision, priority="P1", reason="r", dry_run=True)
+                code = offer["blocked"].get(decision)
+                seen.add(code)
+                with self.subTest(item=item["alias"], decision=decision):
+                    if code is None:
+                        self.assertEqual(q.prep_apply(args)["effective"]["decision"], decision)
+                        continue
+                    self.assertNotIn(decision, offer["choices"])
+                    with self.assertRaises(intake_mod.IntakeError) as caught:
+                        q.prep_apply(args)
+                    self.assertEqual(caught.exception.extra["blocked"], code)
+                    # A kind correction is `prep-apply`'s own; `decide` sees the bug once the kind is changed.
+                    if decision == "accept" and rows[item["id"]]["kind"] == "bug":
+                        with self.assertRaises(intake_mod.IntakeError) as caught:
+                            q.decide(SimpleNamespace(
+                                id=item["id"], decision=decision, by="alice", priority="P1", reason="r", duplicate_of=None,
+                                auto_start=False, due=None, revisit_at=None, waiting_on=None, repro=None))
+                        self.assertEqual(caught.exception.extra["blocked"], code)
+        self.assertEqual(seen, {None, "needs_repro", "no_one_to_ask", "no_duplicate_target", "duplicate_target_closed"})
+
+    def test_inputs_name_what_an_answer_must_bring(self):
+        self.processed("i1", "no suggestion")
+        offer = self.decide_rows()[0]["offer"]
+        self.assertEqual(offer["inputs"], {"accept": ["priority"], "decline": ["reason"], "defer": ["reason"],
+                                           "needs_info": ["reason"]})
+
+    def test_a_blocked_or_failed_run_never_declines_and_says_what_is_missing(self):
+        self.autopilot_on()
+        blocked, failed = self.bug("r1"), self.bug("r2", requester="alice")
+        res = self.result(blocked, "blocked", needs="a DEV database", evidence="no stub shows it")
+        self.assertEqual((res["status"], res["recorded"], res["asks_owner"]), ("new", True, True))
+        self.result(failed, "failed", run_id="run-2", code="timeout")
+        self.push()
+        asked = self.question(blocked)
+        self.assertEqual((asked["choices"], asked["recommended"]), (["decline", "defer"], None))
+        self.assertIn("缺少：a DEV database", asked["body"])
+        self.assertIn("--review --note", asked["body"])
+        self.assertIn("执行超时", self.question(failed)["body"])
+        self.assertEqual({self.show(i)["status"] for i in (blocked, failed)}, {"new"})
+        self.assertEqual(self.ok("intake", "list", "--reason-code", "cannot_reproduce"), [])
+
+    def test_not_reproduced_declines_is_listed_and_announced_once(self):
+        self.autopilot_on()
+        item = self.bug("n1", SUGGEST, "--callback", json.dumps(
+            {"id": "cb1", "kind": "notify", "on": ["intake.declined"], "target": "reporter"}), requester="alice")
+        self.ok("intake", "attach-report", item["alias"], "--source", "chat", "--ref", "rep-1", "--requester", "bob")
+        self.record(item["alias"], SUGGEST, ptype="bug")
+        res = self.result(item, "not_reproduced", evidence="ran the steps, page loads", environment="node 20",
+                          commit="abc123")
+        self.assertEqual(res["status"], "declined")
+        shown = self.show(item)
+        last = shown["history"][-1]
+        self.assertEqual((last["state"], last["by"], last["reason_code"]), ("declined", "autopilot", "cannot_reproduce"))
+        attempt = shown["repro_attempt"]
+        self.assertEqual({k: attempt[k] for k in ("outcome", "run_id", "commit", "environment", "evidence", "by")},
+                         {"outcome": "not_reproduced", "run_id": "run-1", "commit": "abc123", "environment": "node 20",
+                          "evidence": "ran the steps, page loads", "by": "autopilot"})
+        self.assertEqual(attempt["reporters_not_told"], ["bob"])
+        self.assertFalse((self.state / "callbacks" / "outbox.jsonl").exists())
+
+        row, = self.ok("intake", "list", "--reason-code", "cannot_reproduce")
+        self.assertEqual((row["alias"], row["title"], row["reason_code"], row["repro_attempt"]["run_id"]),
+                         (item["alias"], "bug n1", "cannot_reproduce", "run-1"))
+        self.assertTrue(row["repro_attempt"]["at"])
+        self.assertIn(f"intake edit {item['alias']} --review --note", row["reopen"])
+
+        import landscape
+        _conf, q = self.inproc()
+        snap = landscape._intake(q.data, q.project, False, set())
+        self.assertEqual([i["repro_attempt"]["run_id"] for i in snap["auto_declined"]], ["run-1"])
+
+        out = self.push()  # nothing to decide, but the owner still hears of it, once
+        self.assertEqual((out["pending"], [i["id"] for i in out["auto_declined"]]), (0, [item["id"]]))
+        overview = hitl.get(self.state, out["overview"])
+        self.assertEqual((overview["status"], overview["choices"]), ("closed", []))
+        self.assertIn("无法复现", overview["title"])
+        self.assertIn(item["alias"], overview["body"])
+        self.assertIn("--reason-code cannot_reproduce", overview["body"])
+        self.assertEqual(self.push()["reason"], "nothing_due")
+        self.assertEqual(len(self.ok("intake", "list", "--reason-code", "cannot_reproduce")), 1)
+
+    def test_an_undelivered_overview_names_the_declined_bug_again(self):
+        item = self.bug("n2")
+        self.result(item, "not_reproduced", evidence="passes")
+        write_json(self.state / "config" / "autopilot.json", {"outlets": ["local", "missing"]})
+        for _ in range(2):
+            self.assertEqual([i["id"] for i in self.push()["auto_declined"]], [item["id"]])
+
+    def test_new_information_reopens_it_for_exactly_one_more_attempt(self):
+        self.autopilot_on()
+        item = self.bug("o1")
+        self.result(item, "not_reproduced", evidence="passes")
+        err = self.fails("intake", "edit", item["alias"], "--review", "--title", "x", "--by", "alice",
+                         code=1, error="state")
+        self.assertIn("--review --note", err["message"])
+        self.fails("intake", "edit", item["alias"], "--note", "x", "--by", "alice", code=1, error="state")
+        out = self.ok("intake", "edit", item["alias"], "--review", "--note", "only with 300 classes", "--by", "alice")
+        self.assertEqual((out["status"], out["repro_retry"]), ("new", True))
+        shown = self.show(item)
+        self.assertEqual((shown.get("repro_attempt"), shown.get("reason_code"), shown["repro_released"]),
+                         (None, None, ["run-1"]))
+        self.assertEqual(shown["history"][-1]["repro_attempt"]["evidence"], "passes")
+        self.assertFalse(self.result(item, "not_reproduced", evidence="passes")["recorded"])  # the old run again
+        self.assertEqual(self.result(item, "not_reproduced", run_id="run-2", evidence="again")["status"], "declined")
+        # A person's own decline is not reopened this way.
+        other = self.bug("o2")
+        self.ok("intake", "decide", other["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        self.fails("intake", "edit", other["alias"], "--review", "--note", "x", "--by", "alice", code=1, error="state")
+
+    def test_a_result_never_overrides_a_person_or_a_reproduction(self):
+        later, fixed = self.bug("p1"), self.bug("p2")
+        self.ok("intake", "decide", later["alias"], "--decision", "defer", "--reason", "later", "--by", "alice")
+        self.assertEqual(self.result(later, "not_reproduced", evidence="passes")["status"], "deferred")
+        self.ok("intake", "repro", fixed["alias"], "--evidence", "fails", "--by", "alice")
+        self.assertFalse(self.result(fixed, "not_reproduced", evidence="passes")["recorded"])
+        self.assertEqual(self.show(fixed)["status"], "new")
 
 
 class PrepApplyTests(PushBase):

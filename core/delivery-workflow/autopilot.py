@@ -101,6 +101,7 @@ Rules for this run:
 REPRO_RESULT = ".loome-repro.json"  # a repro run's result, in its clone's root; the tick reads it
 MAX_RESULT_BYTES = 16384
 MAX_EVIDENCE = 4000
+MAX_RESULT_NOTE = 500  # characters kept of a result's `environment` and `needs`
 REPRO_PROMPT = """\
 Reproduce this reported bug. Do not fix it.
 
@@ -112,11 +113,23 @@ Rules for this run:
   report and reproduce the problem with a script or a failing test in this directory, on the branch
   you are on. This directory is removed after the run, so the evidence must hold the script or test
   itself (short), not only its path.
-- When it reproduces, write the file `{result}` in this directory's root (do not commit it):
-  {{"reproduced": true, "evidence": "<the script or failing test, the command that shows the failure,
-  the environment it ran in, and what it printed>"}}
-  When it does not reproduce, write {{"reproduced": false, "evidence": "<what you tried and saw>"}}.
-  Write nothing else to that file. The autopilot records the reproduction from it.
+- If the real database, service, account or device is not available here, reproduce the fault with a unit
+  test or a stub that creates the reported condition; that is the preferred way, not a fallback.
+- End by writing the file `{result}` in this directory's root (do not commit it), one JSON object with
+  the `outcome` that is true, and nothing else in that file:
+  {{"outcome": "reproduced", "evidence": "<the script or failing test, the command that shows the failure
+  and what it printed>", "environment": "<what it ran in: versions, stubs, data>"}}
+  {{"outcome": "not_reproduced", "evidence": "<each thing you ran and what it showed>", "environment": "…"}}
+  {{"outcome": "blocked", "needs": [{{"kind": "access", "question": "<what is missing, in a few words>"}}],
+  "evidence": "<what you tried and saw>"}}
+  (`kind` is decision, info, access or permission; one entry for each missing thing)
+- `not_reproduced` declines the bug automatically. Use it only when you ran the reported steps, or a test
+  that creates the reported condition, to the end and the fault did not appear. Reading the code is not a
+  run. A stub that cannot show the reported condition proves nothing.
+- `blocked` is for everything that kept you from such a run: a missing database, credential, device or
+  external service that no unit or stubbed test can stand in for, a denied command, a setup that does not
+  build, steps too unclear to run, or a reported branch or version that is not in this directory. When in
+  doubt between the two, it is `blocked`.
 - Do not change the intake item, push, merge, deploy, or send anything outside this worktree.
 - Edit files with the Edit and Write tools and read them with Read, Grep and Glob, not with a shell
   heredoc or a one-line interpreter script. A script with several steps goes in a file under `.tmp/`
@@ -127,7 +140,7 @@ Rules for this run:
   path outside this directory, credentials, irreversible deletion, a permission change or any other
   gated effect, never look for another way to the same effect: stop that step, carry on with independent
   work and say so in your final report.
-- Finish with a short report: reproduced or not, and how.
+- Finish with a short report: the outcome, and how you got it.
 """
 
 
@@ -1215,6 +1228,8 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], REPRO_PROMPT.format(
         ref=item.get("alias") or item["id"], title=item.get("title") or "", summary=summary, result=REPRO_RESULT))
+    head = _git(path, "rev-parse", "HEAD")
+    ap["commit"] = head.stdout.strip() if head is not None and head.returncode == 0 else None
     sa["write_access"] = True
     sa["dev_run"] = True
     sa.setdefault("timeout", DEV_TIMEOUT)
@@ -1471,7 +1486,7 @@ def _new_background(c: _Ctx) -> None:
             return
 
 
-# -- reproducing bugs a rule waits on (IN-530896d6) -----------------------------------------------
+# -- reproducing bugs before anyone decides on them (IN-530896d6, D-52037868) ------------------------
 
 
 def _attempts_path(sr: Path) -> Path:
@@ -1490,9 +1505,32 @@ def _load_attempts(sr: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def attempts_readable(sr: Path) -> bool:
+    return _load_attempts(sr) is not None
+
+
+def _repro_rows(store: RunStore) -> dict[str, list[dict]]:
+    """The repro runs of every item, by item id."""
+    out: dict[str, list[dict]] = {}
+    for status in (*OPEN_STATUSES, "ready", "done", "failed"):
+        for row in _rows(store, status):
+            if _ap(_sa(row)).get("repro"):
+                out.setdefault(row.get("intake_ref"), []).append(row)
+    return out
+
+
+def _used_attempts(item: dict, attempts: dict, rows: dict[str, list[dict]]) -> list[str]:
+    """Run ids of the item's repro attempts, without those new information has released (`released`)."""
+    runs = [r["run_id"] for r in rows.get(item["id"], [])]
+    if item["id"] in attempts:
+        rec = attempts[item["id"]]
+        runs.append(str(rec.get("run_id")) if isinstance(rec, dict) else "unknown")
+    return sorted(set(runs) - set(item.get("released") or []))
+
+
 def _new_repro(c: _Ctx) -> None:
-    """New bugs a rule will accept and start once reproduced get one repro run each, in the free
-    background slots after ready work. The attempt is recorded before launch: never a second one."""
+    """Every bug that waits for its reproduction gets one repro run, in the free background slots after
+    ready work. The attempt is recorded before launch: a second one needs new information on the item."""
     pending = c.intake_repro_pending
     if pending is None:
         return
@@ -1500,8 +1538,7 @@ def _new_repro(c: _Ctx) -> None:
     if attempts is None:  # never overwrite the record of what was tried
         c.out["warnings"].append(f"{_attempts_path(c.sr)} is unreadable; no repro run is started")
         return
-    tried: set[str] = set(attempts) | {r.get("intake_ref") for s in (*OPEN_STATUSES, "ready")
-                                       for r in _rows(c.store, s) if _ap(_sa(r)).get("repro")}
+    tried: set[str] = set()
     while c.limit("background") - c.store.count("background") > 0:
         busy = _busy(c.store)
         try:
@@ -1509,11 +1546,14 @@ def _new_repro(c: _Ctx) -> None:
         except Exception as exc:  # noqa: BLE001
             c.out["warnings"].append(f"intake repro queue not readable: {type(exc).__name__}: {exc}")
             return
+        rows = _repro_rows(c.store)
+        tried |= {i["id"] for i in candidates if _used_attempts(i, attempts, rows)}
         picked = _pick(c, candidates, busy, tried)
         if picked is None:
             return
         tried.add(picked["id"])
         run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
+        earlier = attempts.get(picked["id"])
         attempts[picked["id"]] = {"run_id": run_id, "at": _iso(c.now)}
         _write_private(_attempts_path(c.sr), json.dumps(attempts))
         c.store.create_run(run_id, kind="background", status="queued", intake_ref=picked["id"],
@@ -1522,17 +1562,19 @@ def _new_repro(c: _Ctx) -> None:
         if _launch_row(c, c.store.get_run(run_id)) == "no_slot":  # nothing happened: not an attempt
             c.store.delete_run(run_id)
             del attempts[picked["id"]]
+            if earlier is not None:
+                attempts[picked["id"]] = earlier
             _write_private(_attempts_path(c.sr), json.dumps(attempts))
             return
 
 
-def _repro_result(sr: Path, row: dict) -> dict | None:
-    """The result file a repro run left in its clone: one regular file (no link, FIFO or hard link)
+def _result_file(sr: Path, row: dict, name: str) -> dict | None:
+    """The result file a run left in its clone's root: one regular file (no link, FIFO or hard link)
     holding a JSON object of at most MAX_RESULT_BYTES."""
     if not _inside(sr, row.get("worktree")):
         return None
     try:
-        fd = os.open(str(Path(row["worktree"]) / REPRO_RESULT),
+        fd = os.open(str(Path(row["worktree"]) / name),
                      os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:  # a FIFO would block the tick
@@ -1546,44 +1588,126 @@ def _repro_result(sr: Path, row: dict) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _repro_finished(sr: Path, store: RunStore, items: _Items, row: dict, status: str,
-                    intake_repro: Callable[[str, str], Any] | None, out: dict) -> list[str]:
-    """Record the reproduction a ready repro run found (the rule then accepts and starts the item),
-    or tell the owner once. The clone goes either way. Returns the HITL items opened."""
-    item = _ap(_sa(row))["repro"]
-    ref = item.get("alias") or item["id"]
-    result = _repro_result(sr, row) if status == "ready" else None
-    evidence = (result or {}).get("evidence")
-    evidence = evidence.strip()[:MAX_EVIDENCE] if isinstance(evidence, str) else ""
+def _repro_result(sr: Path, row: dict) -> dict | None:
+    return _result_file(sr, row, REPRO_RESULT)
+
+
+def _needs_text(needs: Any) -> str:
+    """The questions of a result's `needs` (a list of {"question", ...}; a plain text is taken too)."""
+    parts = needs if isinstance(needs, list) else [needs]
+    texts = [n.get("question") if isinstance(n, dict) else n for n in parts]
+    return "; ".join(t.strip() for t in texts if isinstance(t, str) and t.strip())
+
+
+def _repro_outcome(row: dict, status: str, result: dict | None) -> dict:
+    """How a repro run ended: `outcome`, `run_id`, `commit` and what the run wrote about it.
+
+    Only a run that finished, was refused nothing but a command's shape, and says itself that the bug did
+    not reproduce, with what it tried, is `not_reproduced` (which declines the bug). Everything else that is
+    no reproduction is `blocked` (the run says what it needs) or `failed` (with a `code`)."""
+    ap = _ap(_sa(row))
+    out: dict[str, Any] = {"run_id": row["run_id"], "commit": ap.get("commit")}
     if status != "ready":
-        reason = f"The repro run stopped ({row.get('error_code') or status})."
-    elif result is None:
-        reason = "The repro run left no valid result file."
-    elif result.get("reproduced") is not True or not evidence:
-        reason = "The repro run could not reproduce it." + (f" It reported: {evidence[:500]}" if evidence else "")
-    elif intake_repro is None:
-        reason = "The reproduction could not be recorded (no intake hook)."
+        return {**out, "outcome": "failed", "code": row.get("error_code") or status}
+    result = result or {}
+    result = {**result, "needs": _needs_text(result.get("needs"))}
+    for key, limit in (("evidence", MAX_EVIDENCE), ("environment", MAX_RESULT_NOTE), ("needs", MAX_RESULT_NOTE)):
+        if isinstance(result.get(key), str) and result[key].strip():
+            out[key] = result[key].strip()[:limit]
+    said = result.get("outcome")
+    if said is None and result.get("reproduced") is True:  # a run started with the earlier prompt
+        said = "reproduced"
+    if said == "reproduced" and out.get("evidence"):
+        return {**out, "outcome": "reproduced"}
+    if said == "blocked" and out.get("needs"):
+        return {**out, "outcome": "blocked"}
+    if any(classify_denial(d) != "SKIP" for d in _sa(row).get("denials") or [] if isinstance(d, dict)):
+        return {**out, "outcome": "failed", "code": "denied"}
+    if said == "not_reproduced" and out.get("evidence"):
+        return {**out, "outcome": "not_reproduced"}
+    # The earlier prompt's `reproduced: false` did not tell "does not happen" from "could not run it".
+    return {**out, "outcome": "failed", "code": "unclear" if result.get("reproduced") is False else "no_result"}
+
+
+def _repro_finished(sr: Path, store: RunStore, items: _Items, row: dict, status: str,
+                    intake_repro: Callable[[str, dict], Any] | None, out: dict) -> list[str]:
+    """Record how a repro run ended on its intake item: a reproduction lets the rule or the owner decide,
+    `not_reproduced` declines the item, and anything else goes to the owner with the item's question. Only
+    an item whose question does not go to the owner, or a result that could not be recorded, opens a
+    notice. The clone goes either way. Returns the HITL items opened."""
+    ap = _ap(_sa(row))
+    item = ap["repro"]
+    ref = item.get("alias") or item["id"]
+    result = _repro_outcome(row, status, _repro_result(sr, row) if status == "ready" else None)
+    ap["repro_outcome"] = result  # kept on the run, so `_settle_repro` can record it after a failure
+    reason = None
+    if intake_repro is None:
+        reason = "The result of the repro run could not be recorded (no intake hook)."
     else:
         try:
-            intake_repro(item["id"], evidence)
-            out["reproduced"].append({"run_id": row["run_id"], "item": item["id"]})
-            reason = None
-        except Exception as exc:  # noqa: BLE001 - e.g. the item was decided meanwhile
-            out["warnings"].append(f"{row['run_id']}: recording the reproduction of {ref} failed: "
+            res = intake_repro(item["id"], result) or {}
+            _repro_out(out, row["run_id"], item["id"], result, res)
+            if result["outcome"] in ("blocked", "failed") and not res.get("asks_owner"):
+                reason = _repro_reason(result)
+        except Exception as exc:  # noqa: BLE001 - e.g. the store is locked
+            out["warnings"].append(f"{row['run_id']}: recording the repro result of {ref} failed: "
                                    f"{type(exc).__name__}: {exc}")
-            reason = f"Recording the reproduction failed ({type(exc).__name__})."
+            reason = f"Recording the result of the repro run failed ({type(exc).__name__})."
     if _inside(sr, row.get("worktree")):
         shutil.rmtree(row["worktree"], ignore_errors=True)
     if reason is None:
         return []
     notice = items.open(
         hitl_type="triage_decision", title=f"Bug {ref} was not reproduced automatically",
-        body=(f"{reason} Run {row['run_id']}; the autopilot does not try again. Suggested decision: "
-              f"needs_info, asking the reporter for steps to reproduce "
-              f"(`delivery.py intake decide {ref} --decision needs_info --waiting-on <reporter> --reason …`), "
+        body=(f"{reason} Run {row['run_id']}; the autopilot does not try again by itself. Add what is missing with "
+              f"`delivery.py intake edit {ref} --review --note … --by <who>` to allow one more attempt, "
               f"or record a reproduction yourself with `intake repro`."),
         choices=["noted"], recommended="noted", urgency="normal", origin=_item_origin(row["run_id"]), gate="H1")
     return [notice["id"]]
+
+
+def _repro_out(out: dict, run_id: str, item_id: str, result: dict, res: dict) -> None:
+    """Report a recorded repro result in the tick's output."""
+    if res.get("recorded") is False:
+        return
+    entry = {"run_id": run_id, "item": item_id}
+    if result["outcome"] == "reproduced":
+        out["reproduced"].append(entry)
+    elif res.get("status") == "declined":
+        out["auto_declined"].append(entry)
+    else:
+        out["repro_open"].append({**entry, **{k: result[k] for k in ("outcome", "code", "needs") if result.get(k)}})
+
+
+def _repro_reason(result: dict) -> str:
+    said = f" It reported: {result['evidence'][:500]}" if result.get("evidence") else ""
+    if result["outcome"] == "blocked":
+        return f"The repro run was blocked; it needs: {result['needs']}.{said}"
+    return f"The repro run gave no answer ({result['code']}).{said}"
+
+
+def _settle_repro(sr: Path, store: RunStore, out: dict, pending: Callable[[], list[dict]] | None,
+                  intake_repro: Callable[[str, dict], Any] | None) -> None:
+    """Record the result of a repro attempt whose item still waits for it: recording it failed, the run
+    row is gone, or the attempt is older than results on the item. Without this the item would wait forever."""
+    attempts = _load_attempts(sr)
+    if pending is None or intake_repro is None or attempts is None:
+        return
+    rows = _repro_rows(store)
+    for item in pending():
+        used = _used_attempts(item, attempts, rows)
+        mine = {r["run_id"]: r for r in rows.get(item["id"], []) if r["run_id"] in used}
+        if not used or any(not _ap(_sa(r)).get("repro_done") and r["status"] in (*OPEN_STATUSES, "ready")
+                           for r in mine.values()):
+            continue
+        row = mine.get(used[-1]) or {"run_id": used[-1], "status": "ready"}
+        result = _ap(_sa(row)).get("repro_outcome") or _repro_outcome(
+            row, row["status"], None)
+        try:
+            _repro_out(out, row["run_id"], item["id"], result, intake_repro(item["id"], result) or {})
+        except Exception as exc:  # noqa: BLE001 - the next tick tries again
+            out["warnings"].append(f"{row['run_id']}: recording the repro result of {item['id']} failed: "
+                                   f"{type(exc).__name__}: {exc}")
 
 
 def _raise_denials(row: dict, sa: dict, items: _Items, out: dict) -> list[str]:
@@ -1627,7 +1751,7 @@ def _accept(accept: Callable[[str, str, str, str], dict | None] | None, row: dic
 
 
 def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
-              intake_repro: Callable[[str, str], Any] | None = None,
+              intake_repro: Callable[[str, dict], Any] | None = None,
               self_apply: Callable[[str, str], dict | None] | None = None,
               accept: Callable[[str, str, str, str], dict | None] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
@@ -1776,7 +1900,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          resolve_repo: Callable[[str], Path | None] | None = None,
          sched_cfg: dict | None = None,
          intake_repro_pending: Callable[[], list[dict]] | None = None,
-         intake_repro: Callable[[str, str], Any] | None = None,
+         intake_repro: Callable[[str, dict], Any] | None = None,
          intake_only: str | None = None,
          intake_label: Callable[[str], str | None] | None = None,
          self_apply: Callable[[str, str], dict | None] | None = None,
@@ -1817,6 +1941,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "applied": [], "accepted": [],
+        "auto_declined": [], "repro_open": [],
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -1865,6 +1990,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
         _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept)
+        _phase(out, sr, "settle_repro", _settle_repro, sr, store, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "prune", _prune, sr, store, now, out)

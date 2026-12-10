@@ -22,9 +22,10 @@ Bugs and features share one workflow: the same intake, the same phases, the same
    The owner takes the report into [intake](intake.md): `source` by channel, the original report's ID or link in `ref`, `kind` `bug`.
 3. **Reproduce (before accepting).** Set up an environment from the report and reproduce the problem.
    - Keep the evidence: a repro script or a failing test, plus the environment it ran in. Record it with `intake repro`. Once the bug has its iteration, the failing test names the bug's alias (`[IT-…]`), and a red run is recorded before the fix: `delivery.py test run --repo <r> --item <bug> --expect fail` ([tests.md](tests.md)).
-   - If it doesn't reproduce, ask the reporter for more: `decide … --decision needs_info --waiting-on <reporter>`. If it still doesn't reproduce, decline it with the reason "cannot reproduce".
+   - The autopilot does this first, with one `repro` run, before the owner is asked anything about the bug ([intake.md](intake.md#automatic-reproduction), D-52037868). The owner then decides with the evidence at hand.
+   - If that run finishes and the bug does not appear, the bug is declined automatically with the reason code `cannot_reproduce`. `intake list --reason-code cannot_reproduce` lists those bugs with what was tried; `intake edit <item> --review --note "<new information>" --by <who>` reopens one and allows one more attempt. No reporter is told automatically.
+   - A run that could not be carried out (a missing database, credential, device or service, a denied command, a crash or a timeout) says nothing about the bug and never declines it: the owner is asked, and told what is missing. Prefer a unit or stubbed test where the real service is unavailable.
    - Mark repeated reports `duplicate`.
-   - A bug whose stored rule match will auto-start it is reproduced by the autopilot's one `repro` run ([intake.md](intake.md#automatic-reproduction)).
    - Accept only after it reproduces. Starting it creates an iteration with `work_type: bug`.
 4. **Root cause, candidate fixes, decision (before work starts).**
    - Write down why it happens.

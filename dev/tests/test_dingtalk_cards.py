@@ -56,7 +56,8 @@ class SpecGoldenTests(unittest.TestCase):
     def test_fixtures_exist_for_every_kind(self):  # [DC.AC1]
         names = {p.stem for p in fixtures()}
         for want in ("choices", "quick_replies", "free_text", "autopilot_h6", "autopilot_h4", "autopilot_gate",
-                     "autopilot_prepare", "autopilot_repro", "intake_push", "intake_overview", "feedback_notice"):
+                     "autopilot_prepare", "autopilot_repro", "intake_push", "intake_push_blocked",
+                     "intake_overview", "intake_overview_declined", "feedback_notice"):
             self.assertIn(want, names)
 
     def test_item_to_spec_matches_golden(self):  # [DC.AC1]
