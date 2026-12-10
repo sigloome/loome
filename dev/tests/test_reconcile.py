@@ -267,6 +267,34 @@ class ReconcileTests(TestsTestCase):
         act = next((a for a in res["next_actions"] if a["action"] == "derive_checks_from_signals"), None)
         return [i["fingerprint"] for i in act["items"]] if act else []
 
+    def test_permission_groups_open_no_intake_but_point_to_the_audit(self):
+        """A crossing `permission` group stays recorded and grouped, opens no intake item, and points at the audit."""
+        self.set_pipeline({"preset": "full@1",
+                           "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14}})
+        self._signal_events([("permission", "permfp01"), ("nudge", "nudgefp1"), ("tool_error", "toolfp01")])
+        res = self.ok("feedback", "reconcile")
+        self.assertEqual(len(res["intake"]["created"]), 2)  # the nudge and tool_error groups only
+        self.assertEqual(res["grouping"]["total_groups"], 3)  # the signals are still recorded and grouped
+        self.assertEqual(res["grouping"]["crossing"], 3)  # and still grouped
+        act = next(a for a in res["next_actions"] if a["action"] == "audit_permission_prompts")
+        self.assertEqual([i["fingerprint"] for i in act["items"]], ["permfp01"])
+        self.assertEqual(act["skill"], "auditing-permission-prompts")
+        self.assertEqual(act["count"], 1)
+        # Not repeated as intake on later runs, and the derive-checks action still lists the group.
+        again = self.ok("feedback", "reconcile")
+        self.assertEqual(again["intake"]["created"], [])
+        self.assertIn("permfp01", self._signal_fps(again))
+
+    def test_permission_groups_are_routed_to_audit_in_grouping(self):
+        """Signal grouping marks each group with where it goes: permission to the audit, others to intake."""
+        sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+        import signals
+        events = [{"at": "2026-12-09T10:00:00Z", "host": "claude", "session": s, "kind": k, "fingerprint": fp}
+                  for k, fp in (("permission", "pf"), ("tool_error", "tf")) for s in ("a", "b")]
+        groups = signals.group_events(events, thresholds={"group_count": 2, "group_sessions": 2, "window_days": 3650})
+        self.assertEqual({g["fingerprint"]: g["route"] for g in groups["groups"]},
+                         {"pf": "audit", "tf": "intake"})
+
     def test_derive_checks_from_signals_lists_nudge_kind(self):
         self.set_pipeline({"preset": "full@1",
                            "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14}})

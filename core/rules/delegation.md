@@ -2,7 +2,7 @@
 
 Source: workspace `modules/agent-delegation/docs/subagent-delegation.md` and the root `AGENTS.md` "主动使用 subagent" rule. Applies to every task an agent handles, not only requirement development: also design discussions, research, Q&A, troubleshooting and doc work.
 
-Short form: on complex tasks, delegate actively and take back only summaries. When the user raises several unrelated groups of questions or comments at once, group them first and delegate per group; each group's details go into the requirement record (`<requirement>/` folder of the delivery workflow), or into `paths.process_records` (default `<state-root>/research/`) when there is no requirement. Delegation needs no confirmation each time; simple or tightly coupled work is done directly. Coding delegations default to the `sonnet` model. The main agent consolidates, verifies and owns the delivery. This permission does not widen the task's scope or its permission for external actions.
+Short form: on complex tasks, delegate actively and take back only summaries. When the user raises several unrelated groups of questions or comments at once, group them first and delegate per group; each group's details go into the requirement record (`<requirement>/` folder of the delivery workflow), or into `paths.process_records` (default `<state-root>/research/`) when there is no requirement. Delegating to a background subagent needs no confirmation each time; simple or tightly coupled work is done directly. A subtask defaults to a background subagent, not to a separate session (see "Subagents by default, sessions on request"). Coding delegations default to the `sonnet` model. The main agent consolidates, verifies and owns the delivery. This permission does not widen the task's scope or its permission for external actions.
 
 ## Use subagents for complex tasks
 
@@ -17,6 +17,13 @@ A task is complex when any of these holds: it needs searching across several dir
 | Wide searches and code reading, research, log and failing-test analysis, verification per scenario, independent review, well-scoped implementation tasks | Understanding the requirement, design decisions, talking with the user, splitting the task, verifying results and the final report |
 
 The main agent does the work itself when a few tool calls finish it, the target location is known, it needs frequent back-and-forth with the user, or the steps depend heavily on the main session's context. Delegate independent subtasks when running them in parallel clearly improves speed or quality; otherwise the main agent weighs token use against coordination cost.
+
+## Subagents by default, sessions on request
+
+A subtask (research, development, troubleshooting, review) runs as a background subagent that returns a summary. Open a separate session (the host's `start_session` tool) only when the user asks for a session they can open and watch on its own.
+
+- A host that shows a confirmation card for every new session (the desktop app does, in every permission mode) asks the user each time. Opening a session is therefore never free: it costs a prompt and quota, and an allow rule does not remove the card.
+- When several sessions are wanted, ask for them in one request, not one card per session.
 
 ## Parallelism setting
 
@@ -51,13 +58,13 @@ Whenever several tasks or sessions write to the same repository at the same time
 
 - **Create a dedicated worktree** on its own branch: `git -C <repo> worktree add -b <branch> <path> <base>`, placing `<path>` outside the shared checkout (following the repo's worktree location convention, e.g. a sibling `<repo>-worktrees/` directory). Read-only work (reading, searching, `git log`/`diff`) needs no worktree.
 - **Keep the shared checkout untouched:** never edit, reset, checkout, or pop stashes in a shared checkout that another task is using. If the shared checkout's `main` is dirty when you are ready to integrate, leave it untouched and integrate from the worktree per the repo's merge and push policy (`asking-the-user.md` and `development-process.md`): rebase onto `origin/main` and push (never forced) where pushing `main` is permitted, integrate and auto-push via the personal main branch (`delivery.py personal-main sync --repo <repo>`) in repos whose `main` is shared or controlled, or keep the branch ready in the worktree until the shared checkout is clean or pushing is approved.
-- **Clean up when done:** after your branch is merged, verify no unique commits or uncommitted edits remain (`git rev-list --count <base>..<branch>` is 0 and `git status --porcelain` is empty), then remove the worktree and branch (`git worktree remove` and `git branch -d`).
+- **Clean up when done:** after your branch is merged, verify no unique commits or uncommitted edits remain (`git rev-list --count <base>..<branch>` is 0 and `git status --porcelain` is empty), then remove the worktree and branch with `git worktree remove <path>` and `git branch -d <branch>`, both without `--force`: git refuses a dirty worktree and an unmerged branch, and that refusal is the safety check (see `shell-commands.md`, "Git cleanup and experiments").
 - **Large requirement splits** (multiple child agents integrating into one feature branch) follow the stricter rules in `parallel-development.md` of the `following-development-process` skill (non-overlapping writable-file lists, child branch naming, manual `git worktree add`, one-at-a-time merges).
 
 ## Delegation requirements
 
 - State the goal, scope, decisions already made, directions already ruled out and what to return, so the subagent does not re-derive them. Prepare the context for an independent review as the project's review process says (the `reviewing-changes` skill).
-- Coding delegations (implementation, bug fixes, adding tests) specify the `sonnet` model by default, both for subagents and for separately started sessions; when the user specifies otherwise, follow the user. Other kinds of delegation are not bound by this.
+- Coding delegations (implementation, bug fixes, adding tests) specify the `sonnet` model by default, both for subagents and for sessions the user asked for; when the user specifies otherwise, follow the user. Other kinds of delegation are not bound by this.
 - Return only conclusions, key locations (`file:line`) and evidence paths, not raw output; aim for 1,000–2,000 tokens. When there is more, write it to a file and return the path and a summary.
 - Run read-only tasks in parallel as the parallelism setting above allows. When several agents write, file ownership follows the project's coordination convention; without one, only one agent writes a given file at a time. When requirement development needs parallel writes, split by worktree and writable-file list, as in the parallel-development reference of the `following-development-process` skill.
 - The main agent does not repeat reading a subagent has already done; it reads only the key evidence that affects the conclusion. A subagent's report is not verification.

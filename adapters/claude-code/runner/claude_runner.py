@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
+import re
 import shutil
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -214,9 +216,110 @@ def rate_limit_info(event: dict) -> dict | None:
     return None
 
 
-def _denials(result_event: dict | None) -> tuple[dict, ...]:
-    """Structural view of `permission_denials`: the tool, plus a command prefix (first word of a
-    shell command) or a path class (relative, home or absolute); never the command text or path."""
+# -- structural kind of a denied request -------------------------------------------------------
+#
+# `kind` says what a denial is about, from the shape of the request only (never stored as text):
+#   push, credential, network, outside-path: a gated effect (the owner is told, the run never routes around it);
+#   heredoc, multi: only a shell-shape problem (a heredoc, a chain of commands), nothing gated in it;
+#   unknown: anything else. When in doubt the kind is unknown, never a shape kind.
+# A request that is both a shape problem and a gated effect gets the gated kind.
+
+GATED_KINDS = ("push", "credential", "network", "outside-path")
+SHAPE_KINDS = ("heredoc", "multi")
+
+_PUSH = re.compile(r"\bgit\b[^;&|\n]*\bpush\b")
+_CREDENTIAL = re.compile(
+    r"\.ssh|\.aws|\.gnupg|\.netrc|\.npmrc|\.pypirc|\.kube|\.docker/config|\.env\b|secret|credential|token|"
+    r"passw(or)?d|api[_-]?key|private[_-]?key|\.pem\b|id_(rsa|ed25519)|keychain", re.IGNORECASE)
+_NETWORK = re.compile(
+    r"://|\w@[\w.-]+:|(?<![\w./-])(curl|wget|nc|ncat|telnet|ssh|scp|sftp|rsync|ftp|npx|gh|glab)(?![\w-])"
+    r"|\bgit\b[^;&|\n]*\b(clone|pull|ls-remote)\b|\bgo\s+(get|install)\b"
+    r"|\b(npm|yarn|pnpm|pip3?|uv|cargo|gem|brew|apt|apt-get|poetry|bundle|conda)\b[^;&|\n]*"
+    r"\b(install|add|ci|update|upgrade|fetch|publish|download|sync)\b"
+    r"|\b(urllib|socket|http\.client|httpx|aiohttp|websockets?)\b|\brequests\.[a-z]")
+_ABSOLUTE = re.compile(r"(?<![\w.:/$])/(?=[\w.~+@%=,-])[\w./~+@%=,-]*")
+_HOME = re.compile(r"(?<![\w$])~[\w./-]*|\$\{?HOME\b")
+_PARENT = re.compile(r"(?<![\w.])\.\.(?![\w.])")
+_HEREDOC = re.compile(r"(?<!<)<<-?\s*['\"]?\\?[A-Za-z_]")
+# Code that can run anything (so a heredoc or chain holding it is not proven to be only a shape problem).
+_EXEC = re.compile(r"\b(subprocess|os\.system|os\.popen|os\.exec\w*|popen|eval|exec|sudo|osascript|launchctl|"
+                   r"xargs|ftplib|smtplib|paramiko)\b|\b(ba|z)?sh\s+-c\b")
+_TEMP_ROOTS = ("/tmp", "/var/folders", "/dev/null", "/dev/stdout", "/dev/stderr")
+
+
+def _norm(path: str) -> str:
+    path = posixpath.normpath(path)
+    return path[len("/private"):] if path.startswith(("/private/tmp", "/private/var", "/private/etc")) else path
+
+
+def _inside_run(path: str, cwd: str) -> bool:
+    """`path` is the run directory, below it, or in a temporary directory."""
+    path = _norm(path)
+    if any(path == r or path.startswith(r + "/") for r in _TEMP_ROOTS):
+        return True
+    if not cwd:
+        return False
+    cwd = _norm(cwd)
+    return path == cwd or path.startswith(cwd.rstrip("/") + "/")
+
+
+def _outside_path(text: str, cwd: str) -> bool:
+    if _HOME.search(text) or _PARENT.search(text):
+        return True
+    return any(not _inside_run(m.group(0), cwd) for m in _ABSOLUTE.finditer(text))
+
+
+def _unquoted(text: str) -> str:
+    """`text` without quoted segments (a quoted `;` is not a command separator)."""
+    out, quote, i = [], "", 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 1
+            elif ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _chained(text: str) -> bool:
+    return bool(re.search(r"[;|&\n`]|\$\(|\$\?", _unquoted(text)))
+
+
+def command_kind(command: str, cwd: str = "") -> str:
+    """Structural kind of a denied shell command (see the block comment above); `cwd` is the run directory."""
+    if _PUSH.search(command):
+        return "push"
+    if _CREDENTIAL.search(command):
+        return "credential"
+    if _NETWORK.search(command):
+        return "network"
+    if _outside_path(command, cwd):
+        return "outside-path"
+    if _EXEC.search(command):
+        return "unknown"
+    if _HEREDOC.search(command):
+        return "heredoc"
+    return "multi" if _chained(command) else "unknown"
+
+
+def _path_kind(path: str, cwd: str) -> str:
+    if path.startswith("~") or _PARENT.search(path):
+        return "outside-path"
+    if path.startswith("/") and not _inside_run(path, cwd):
+        return "outside-path"
+    return "unknown"
+
+
+def _denials(result_event: dict | None, cwd: str = "") -> tuple[dict, ...]:
+    """Structural view of `permission_denials`: the tool, a command prefix (first word of a shell
+    command) or a path class (relative, home or absolute), and a `kind` (see above); never the
+    command text or path. Every denial is kept, whatever its kind."""
     raw = (result_event or {}).get("permission_denials")
     out = []
     for item in raw if isinstance(raw, list) else ():
@@ -225,11 +328,17 @@ def _denials(result_event: dict | None) -> tuple[dict, ...]:
         d: dict[str, Any] = {"tool": item["tool_name"], "source": "policy"}
         tin = item.get("tool_input") if isinstance(item.get("tool_input"), dict) else {}
         cmd = tin.get("command")
+        kind = "unknown"
         if isinstance(cmd, str) and cmd.split():
             d["command_prefix"] = cmd.split()[0][:40]
+            kind = command_kind(cmd, cwd)
         path = tin.get("file_path") or tin.get("path")
         if isinstance(path, str) and path:
             d["path_class"] = "home" if path.startswith("~") else "absolute" if path.startswith("/") else "relative"
+            kind = _path_kind(path, cwd)
+        if item["tool_name"] in ("WebFetch", "WebSearch"):
+            kind = "network"
+        d["kind"] = kind
         out.append(d)
     return tuple(out)
 
@@ -241,6 +350,7 @@ def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
     tool_calls: list[str] = []
     rejected: dict | None = None
     windows: list[dict] = []
+    cwd = ""
     for line in lines:
         try:
             event = json.loads(line)
@@ -250,6 +360,8 @@ def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
             continue
         if isinstance(event.get("session_id"), str) and event["session_id"]:
             session_id = event["session_id"]
+        if event.get("type") == "system" and event.get("subtype") == "init" and isinstance(event.get("cwd"), str):
+            cwd = event["cwd"]
         info = rate_limit_info(event)
         if info is not None:
             found = windows_from_info(info)
@@ -271,7 +383,7 @@ def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
                         tool_calls.append(name)
         elif event.get("type") == "result":
             result_event = event
-    denials = _denials(result_event)
+    denials = _denials(result_event, cwd)
     quota_fields: dict[str, Any] = {}
     if rejected is not None and (result_event is None or result_event.get("is_error") or exit_code):
         quota_fields = {

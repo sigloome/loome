@@ -83,7 +83,14 @@ Rules for this run:
   on; run the repository's tests; commit locally.
 - Do not push, merge, deploy, or send anything outside this worktree. A request that needs one of
   those is a decision for the owner: stop and say so in your final report.
-- If a permission request is denied, do not look for another route to the same effect.
+- Edit files with the Edit and Write tools and read them with Read, Grep and Glob, not with a shell
+  heredoc or a one-line interpreter script. A script with several steps goes in a file under `.tmp/`
+  in this directory (written with Write, not committed) and runs as one plain command. Keep each shell
+  command to one simple command, with `git -C` and paths inside this directory instead of `cd` chains.
+- If a command is denied only because of its shape (a heredoc, a chain, a pipe), redo that same work
+  with Edit, Write, Read or Grep, or as one plain command. If a denial concerns a push, the network, a
+  path outside this directory, credentials or any other gated effect, never look for another way to the
+  same effect: stop and say so in your final report.
 - Finish with a short report: what changed, which tests ran, what is left.
 """
 
@@ -107,7 +114,14 @@ Rules for this run:
   When it does not reproduce, write {{"reproduced": false, "evidence": "<what you tried and saw>"}}.
   Write nothing else to that file. The autopilot records the reproduction from it.
 - Do not change the intake item, push, merge, deploy, or send anything outside this worktree.
-- If a permission request is denied, do not look for another route to the same effect.
+- Edit files with the Edit and Write tools and read them with Read, Grep and Glob, not with a shell
+  heredoc or a one-line interpreter script. A script with several steps goes in a file under `.tmp/`
+  in this directory (written with Write, not committed) and runs as one plain command. Keep each shell
+  command to one simple command, with `git -C` and paths inside this directory instead of `cd` chains.
+- If a command is denied only because of its shape (a heredoc, a chain, a pipe), redo that same work
+  with Edit, Write, Read or Grep, or as one plain command. If a denial concerns a push, the network, a
+  path outside this directory, credentials or any other gated effect, never look for another way to the
+  same effect: stop and say so in your final report.
 - Finish with a short report: reproduced or not, and how.
 """
 
@@ -275,35 +289,85 @@ class _Items:
             body=f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, base {base}. " + state,
             choices=["accept", "rework"], urgency="normal", origin=_item_origin(row["run_id"]), gate="H4")
 
-    def gate(self, row: dict, denials: list[dict], hard: bool) -> dict:
-        """One item per run: a hard gate (default "do not") when a denial is GATE or a leftover EQ,
-        else a non-blocking notice for denials nobody could classify. No deadline either way."""
+    def gate(self, row: dict, denials: list[dict]) -> dict:
+        """One hard gate per run (default "do not", no deadline) for denials that are GATE or a leftover EQ."""
         lines = []
         for d in denials:
-            parts = [f"{k.replace('_', ' ')} {d[k]}" for k in ("command_prefix", "path_class") if d.get(k)]
+            parts = [f"{k.replace('_', ' ')} {d[k]}" for k in ("kind", "command_prefix", "path_class") if d.get(k)]
             lines.append(f"- {d.get('tool', '?')} (class {d['_class']}, source {d.get('source', '?')})"
                          + (f": {', '.join(parts)}" if parts else ""))
         ref = self.ref(row)
-        body = ("The host denied these requests and the run must not route around them:\n" if hard
-                else "The host denied these requests; none could be classified, so the owner is told:\n")
         return self.open(
             hitl_type="permission_admin", title=f"Run {ref}: {len(denials)} denied request(s)",
-            body=body + "\n".join(lines), choices=["do not"] if hard else ["noted"],
-            recommended="do not" if hard else "noted", default="do not" if hard else None,
-            urgency="normal", origin=_item_origin(row["run_id"]), gate="GATE", hard_gate=hard)
+            body="The host denied these requests and the run must not route around them:\n" + "\n".join(lines),
+            choices=["do not"], recommended="do not", default="do not",
+            urgency="normal", origin=_item_origin(row["run_id"]), gate="GATE", hard_gate=True)
+
+
+GATED_KINDS = ("outside-path", "network", "push", "credential")  # structural `kind`s the owner must hear about
+SHAPE_KINDS = ("heredoc", "multi")                              # shell-shape problems only: recorded, never raised
 
 
 def classify_denial(d: dict) -> str:
     """EQ, SKIP, GATE or UNKNOWN from structural fields only (design section 6).
 
-    The runner adapter may name the class itself; a user "deny" is always GATE. Anything else is
-    UNKNOWN: it becomes one non-blocking notice per run, never a silent skip. A request still
-    denied after its equivalent retries (EQ) is raised as a GATE item at the end.
+    A gated `kind` (outside-path, network, push, credential) or a user "deny" is always GATE, even
+    when the adapter also named another class: a command that is both a shape problem and a gated
+    effect counts as the gated one. Otherwise the adapter may name the class itself. A shape-only
+    kind (heredoc, multi) is SKIP: it is recorded on the run and raises nothing. Anything else is
+    UNKNOWN: it goes into the daily summary, never a silent skip. A request still denied after its
+    equivalent retries (EQ) is raised as a GATE item at the end.
     """
+    if d.get("kind") in GATED_KINDS or d.get("source") == "user":
+        return "GATE"
     cls = d.get("class")
     if cls in ("EQ", "SKIP", "GATE"):
         return cls
-    return "GATE" if d.get("source") == "user" else "UNKNOWN"
+    return "SKIP" if d.get("kind") in SHAPE_KINDS else "UNKNOWN"
+
+
+# -- daily summary of unclassified denials ------------------------------------------------------
+
+DENIAL_SUMMARY = "denial-summary.json"
+SUMMARY_KEEP = 500          # entries kept in the pending file at most
+
+
+def _summary_path(sr: Path) -> Path:
+    return ap_dir(sr) / DENIAL_SUMMARY
+
+
+def _summary_entries(sr: Path) -> list[dict]:
+    try:
+        data = json.loads(_summary_path(sr).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
+
+
+def _summary_add(sr: Path, entries: list[dict]) -> None:
+    _write_private(_summary_path(sr), json.dumps((_summary_entries(sr) + entries)[-SUMMARY_KEEP:]))
+
+
+def _denial_summary(sr: Path, items: "_Items", out: dict) -> None:
+    """Open one notice for the unclassified denials of the days before today, then forget them."""
+    entries = _summary_entries(sr)
+    today = _iso(items.now)[:10]
+    due = [e for e in entries if str(e.get("day", "")) < today]
+    if not due:
+        return
+    days = sorted({str(e.get("day")) for e in due})
+    lines = [f"- {e.get('day')} run {e.get('run')}: {e.get('tool', '?')}"
+             + "".join(f", {k.replace('_', ' ')} {e[k]}" for k in ("command_prefix", "path_class") if e.get(k))
+             for e in due]
+    item = items.open(
+        hitl_type="permission_admin", title=f"{len(due)} unclassified denied request(s) on {', '.join(days)}",
+        body=("Runs were denied these requests and nothing could classify them (not a heredoc or chain "
+              "shape, not a push, network, credential or outside-path request). Each is recorded in its "
+              "run. To see whether a pattern can be allowed or avoided, use the auditing-permission-prompts "
+              "skill.\n" + "\n".join(lines)),
+        choices=["noted"], recommended="noted", urgency="normal", gate="GATE", hard_gate=False)
+    out["items_summary"] = item["id"]
+    _write_private(_summary_path(sr), json.dumps([e for e in entries if e not in due]))
 
 
 # -- step helpers ---------------------------------------------------------------------------
@@ -1079,13 +1143,20 @@ def _repro_finished(sr: Path, store: RunStore, items: _Items, row: dict, status:
 
 
 def _raise_denials(row: dict, sa: dict, items: _Items, out: dict) -> list[str]:
-    """Denied requests of a finished run: one GATE item (hard or a notice); returns its id."""
+    """Denied requests of a finished run: one hard GATE item for the gated ones; returns its id.
+
+    Every denial stays on the run record (`start_args.denials`) and in `out["denials"]`. Shape-only
+    denials (SKIP) raise nothing; unclassified ones wait for the daily summary."""
     denials = [{**d, "_class": classify_denial(d)} for d in sa.get("denials") or [] if isinstance(d, dict)]
-    out["denials"].extend({"run_id": row["run_id"], "tool": d.get("tool"), "class": d["_class"]} for d in denials)
-    raised = [d for d in denials if d["_class"] != "SKIP"]
-    if not raised:
-        return []
-    return [items.gate(row, raised, any(d["_class"] in ("EQ", "GATE") for d in raised))["id"]]
+    out["denials"].extend({"run_id": row["run_id"], "tool": d.get("tool"), "class": d["_class"],
+                           **({"kind": d["kind"]} if d.get("kind") else {})} for d in denials)
+    unknown = [d for d in denials if d["_class"] == "UNKNOWN"]
+    if unknown:
+        day = _iso(items.now)[:10]
+        _summary_add(items.sr, [{"day": day, "run": items.ref(row), **{k: d[k] for k in ("tool", "command_prefix", "path_class", "kind") if d.get(k)}}
+                                for d in unknown])
+    raised = [d for d in denials if d["_class"] in ("EQ", "GATE")]
+    return [items.gate(row, raised)["id"]] if raised else []
 
 
 def _self_apply(self_apply: Callable[[str, str], dict | None] | None, row: dict, ap: dict) -> dict | None:
@@ -1307,6 +1378,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
         _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply)
+        _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         out["items_opened"] = items.opened

@@ -619,9 +619,13 @@ def reconcile(
             and stages["intake"]["mode"] != "off"
             and stages["intake"]["provider"] != "external"):
         reg_on = stages["regression"]["mode"] != "off" and stages["regression"]["provider"] != "external"
-        groups_to_process: dict[str, dict] = {g["fingerprint"]: g for g in groups_data.get("crossing") or []}
+        # Permission groups go to the audit (a next action below), not to one intake item per fingerprint.
+        groups_to_process: dict[str, dict] = {
+            g["fingerprint"]: g for g in groups_data.get("crossing") or [] if g.get("route") != "audit"}
         if reg_on:
             for g in groups_data.get("groups") or []:
+                if g.get("route") == "audit":
+                    continue
                 ref = f"fp:{g['fingerprint']}"
                 prev = existing_by_fp.get(ref)
                 if prev and prev.get("fixed_in") and prev.get("status") not in intake_mod.OPEN_STATES:
@@ -836,6 +840,14 @@ def reconcile(
             next_actions.append({"action": "derive_checks_from_signals", "stage": "checks",
                                  "count": len(pending_rule_signals), "items": pending_rule_signals})
     if stages["intake"]["mode"] == "suggest" and stages["intake"]["provider"] != "external":
+        audit_groups = [
+            {"fingerprint": g["fingerprint"], "title": _group_sample_detail(g) or g["fingerprint"],
+             "window_count": g["window_count"], "sessions": _group_session_count(g), "hosts": g.get("hosts") or []}
+            for g in groups_data.get("crossing") or [] if g.get("route") == "audit"]
+        if audit_groups:
+            next_actions.append({"action": "audit_permission_prompts", "stage": "intake",
+                                 "skill": "auditing-permission-prompts",
+                                 "count": len(audit_groups), "items": audit_groups})
         new_telemetry = [
             {**i.get("_numbers", {}), "id": i["_id"], "alias": i["_alias"], "ref": i.get("ref"), "title": i.get("title")}
             for i in existing_intake if i.get("source") == "telemetry" and i.get("status") == "new"
@@ -1053,7 +1065,8 @@ def notice_title(conf, count: int) -> str:
 
 # The notice is read by the owner in Chinese (IN-cc00a1a1); an action not listed shows its own name.
 ACTION_LABEL = {
-    "add_decision_scopes": "补充决定的适用范围", "derive_checks_for_decisions": "为决定补检查",
+    "add_decision_scopes": "补充决定的适用范围", "audit_permission_prompts": "审计权限弹窗",
+    "derive_checks_for_decisions": "为决定补检查",
     "derive_checks_from_findings": "从审查发现补检查", "derive_checks_from_signals": "从反馈信号补检查",
     "draft_harness_issues": "起草 harness 问题", "record_fixed_in": "记录修复版本",
     "resolve_suspect_checks": "处理可疑检查", "review_draft_checks": "评审草稿检查",

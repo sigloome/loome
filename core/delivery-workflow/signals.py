@@ -34,6 +34,10 @@ KINDS = (
     "decision_conflict",
 )
 
+# Kinds whose groups are read by the permission audit (auditing-permission-prompts) instead of becoming
+# one intake item per fingerprint; the events are recorded and grouped like any other kind.
+AUDIT_ROUTED_KINDS = ("permission",)
+
 RETENTION_DAYS = 90
 MAX_DETAIL = 200
 DEFAULT_THRESHOLDS = {"group_count": 3, "group_sessions": 2, "window_days": 14}
@@ -648,6 +652,7 @@ def group_events(events: list[dict], *, thresholds: dict | None = None,
             "latest_version": versions[-1] if versions else "",
             "sample_details": samples,
             "crosses_threshold": crosses,
+            "route": "audit" if ev_kind in AUDIT_ROUTED_KINDS else "intake",
         })
 
     groups.sort(key=lambda g: (-int(g["crosses_threshold"]), -g["window_count"], g["fingerprint"]))

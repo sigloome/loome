@@ -162,6 +162,10 @@ A handoff states at least: what was completed, the current branch and worktree, 
 
 At handoff also check the task platform's task breakdown, status and actual-time registration. Register by the work-record and daily-allocation rules the project enables, based on actually collected records or facts the user explicitly gives; keep gaps in history that has no basis, and do not estimate personal effort from chat span, waiting time or build duration, and do not auto-fill planned, estimated or remaining hours. Before registering, verify the project's unit, precision, conversion and registration level; query existing records to prevent parent-child duplicates or repeated appends; save the receipt and read back after writing; ask the user for gaps all at once, without blocking progress write-backs that can be completed independently.
 
+## Merging branches locally
+
+Fast-forward a local `main` with `git fetch . <branch>:main` (when `main` is checked out in a worktree, git refuses it: use `git merge --ff-only <branch>` there), not `git push .`. When several branches are merged in a row, merge them all locally first and push `main` once at the end (where pushing `main` is permitted). Tests that need a second repository sync it with `git fetch <path>`, not `git push`. Details: the shell-commands rule, "Git cleanup and experiments".
+
 ## Automatic cleanup of merged worktrees
 
 When a worktree's content has been fully merged into main, delete that worktree and its local branch directly, with no further instruction from the user; this applies at requirement wrap-up and also to leftover worktrees found during an inventory. Before deleting it must pass the two mutually independent checks below; if either fails, keep the scene and report the difference (for child branches of parallel development the integration branch is the reference, see [parallel development](parallel-development.md#cleanup)):
@@ -169,7 +173,7 @@ When a worktree's content has been fully merged into main, delete that worktree 
 1. **Commit verification**: `git rev-list --count <main>..<branch>` is 0, or the remaining commits are confirmed by `git cherry <main> <branch>` to have their patches already in main; and `git status --porcelain` is empty, with no uncommitted or untracked content.
 2. **Content verification**: check item by item the branch's unique changes and uncommitted/untracked files, confirming their content already exists in main or at the current authoritative location (such as the new path after a directory migration, or Git-ignored records under the state root). Squash merges, manual migrations or rewritten content cannot be judged by commit relations alone; where only stale content such as old-path links differs, list it in the report.
 
-After passing, delete: for an app-managed worktree prefer the host's archive or cleanup tool; for a manual Git worktree use `git worktree remove` and `git branch -D`, never delete the directory directly. Pinned or running sessions, other requirements' worktrees, remote branches and release branches are outside automatic cleanup. Report the deleted items, the basis of the two checks, and the items kept.
+After passing, delete: for an app-managed worktree prefer the host's archive or cleanup tool; for a manual Git worktree use `git worktree remove <path>` and `git branch -d <branch>` without `--force`, so git itself refuses a dirty worktree or an unmerged branch; never delete the directory directly. A branch merged as rebased, cherry-picked or squashed commits is refused by `-d`: once checks 1 and 2 above have passed, delete it with `git branch -D <branch>` as its own command, never as the first attempt. Pinned or running sessions, other requirements' worktrees, remote branches and release branches are outside automatic cleanup. Report the deleted items, the basis of the two checks, and the items kept.
 
 ## Repository wrap-up after the requirement is done
 
