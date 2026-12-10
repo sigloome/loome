@@ -173,6 +173,7 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                         last_asst = content
                         after_agent_turn = True
                         last_tool_kind = None
+                        last_wrap = None
                     for ci, tc in enumerate(tcs):
                         if not isinstance(tc, dict):
                             continue
@@ -182,9 +183,8 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                         args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
                         tk = _tool_kind(name)
                         last_tool_kind = tk
-                        if name.endswith("wrap_up"):
-                            ask_val = _as_str(args.get("ask")).strip()
-                            last_wrap = {"ask": ask_val} if ask_val else {}
+                        ask_val = _as_str(args.get("ask")).strip() if name.endswith("wrap_up") else ""
+                        last_wrap = {"ask": ask_val} if ask_val else None
                         if name in ("invoke_subagent", "run_workflow"):
                             pending_background = True
                         bypass = _is_truthy(args.get("BypassSandbox")) if name == "run_command" else False

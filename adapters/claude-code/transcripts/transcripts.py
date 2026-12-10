@@ -370,12 +370,12 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                                 last_tool_kind = "question" if name == ASK_TOOL else "plan"
                             else:
                                 last_tool_kind = "other"
-                            if name.endswith("wrap_up") and bool(inp.get("ask")):
-                                has_wrap_ask = True
+                            has_wrap_ask = name.endswith("wrap_up") and bool(inp.get("ask"))
                     elif bt == "text" and isinstance(b.get("text"), str) and b["text"].strip():
                         if include_prompts and not rec.get("isSidechain"):
                             after_agent_turn = True
                             last_tool_kind = None
+                            has_wrap_ask = False
                 continue
             if t != "user":
                 continue

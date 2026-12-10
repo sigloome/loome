@@ -200,11 +200,11 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
         self.assertTrue(any("capture_ledger.py" in c and "prompt" in c for c in pre_inv_cmds))
         self.assertTrue(any("signal_hook.py" in c and "prompt" in c for c in pre_inv_cmds))
 
-        # Stop is a flat handler list containing capture-stop and signal-stop.
+        # Stop is a flat handler list containing capture-stop only (no signal-stop; state is not kept).
         self.assertTrue(all("command" in h and "hooks" not in h for h in hooks["Stop"]))
         stop_cmds = [h["command"] for h in hooks["Stop"]]
         self.assertTrue(any("capture_ledger.py" in c and "stop" in c for c in stop_cmds))
-        self.assertTrue(any("signal_hook.py" in c and "stop" in c for c in stop_cmds))
+        self.assertFalse(any("signal_hook.py" in c for c in stop_cmds))
 
         # PostToolUse is grouped and maps AskUserQuestion -> ask_question while skipping doc-size.
         ask_groups = [g for g in hooks["PostToolUse"] if "capture_ledger.py" in g["hooks"][0]["command"]]
@@ -215,7 +215,6 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
     def test_end_to_end_capture_ledger_and_signal_prompt_via_antigravity_hooks(self):
         hooks = json.loads((self.gemini_cfg / "hooks.json").read_text())["loome"]
         stop_cmd = next(h["command"] for h in hooks["Stop"] if "capture_ledger.py" in h["command"])
-        stop_sig_cmd = next(h["command"] for h in hooks["Stop"] if "signal_hook.py" in h["command"])
         prompt_cap_cmd = next(h["command"] for h in hooks["PreInvocation"] if "capture_ledger.py" in h["command"])
         prompt_sig_cmd = next(h["command"] for h in hooks["PreInvocation"] if "signal_hook.py" in h["command"])
         ask_cmd = next(
@@ -313,19 +312,16 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
         self.assertEqual(pairs[1]["event"], "ask_user_question")
         self.assertEqual(pairs[1]["user_text"], "Use 0600 permissions?: Yes")
 
-        # 4. signal-stop + signal-prompt on PreInvocation records a structural nudge once (ignores invocationNum > 1).
-        r_sig_stop = self.run_hook(stop_sig_cmd, {
-            "hookEventName": "Stop",
-            "conversationId": "conv-ag-2",
-            "workspacePaths": [str(self.proj)],
-            "executionNum": 1,
-        })
-        self.assertEqual((r_sig_stop.returncode, json.loads(r_sig_stop.stdout)), (0, {"decision": "stop"}))
+        # 4. signal-prompt on PreInvocation reads the transcript tail and records a structural nudge
+        #    once (ignores invocationNum > 1).
+        sig_tx = self.root / "sig-transcript.jsonl"
+        sig_tx.write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": "Done."}) + "\n", encoding="utf-8")
         r_sig1 = self.run_hook(prompt_sig_cmd, {
             "hookEventName": "PreInvocation",
             "conversationId": "conv-ag-2",
             "workspacePaths": [str(self.proj)],
             "invocationNum": 1,
+            "transcriptPath": str(sig_tx),
             "lastUserInput": "ok",
         })
         self.assertEqual((r_sig1.returncode, json.loads(r_sig1.stdout)), (0, {}))
@@ -334,6 +330,7 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
             "conversationId": "conv-ag-2",
             "workspacePaths": [str(self.proj)],
             "invocationNum": 2,
+            "transcriptPath": str(sig_tx),
             "lastUserInput": "ok",
         })
         self.assertEqual((r_sig2.returncode, json.loads(r_sig2.stdout)), (0, {}))

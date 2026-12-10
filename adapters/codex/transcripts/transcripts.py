@@ -348,8 +348,7 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                     last_tool_kind = "plan"
                 else:
                     last_tool_kind = "other"
-                if name.endswith("wrap_up") and bool(_parse_tool_args(raw_args).get("ask")):
-                    has_wrap_ask = True
+                has_wrap_ask = name.endswith("wrap_up") and bool(_parse_tool_args(raw_args).get("ask"))
             elif pt in ("function_call_output", "custom_tool_call_output"):
                 cid = str(p.get("call_id") or p.get("id") or "")
                 tname, chead = call_info.get(cid, ("unknown", ""))
@@ -371,6 +370,7 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                 if _text(p.get("content")).strip():
                     after_agent_turn = True
                     last_tool_kind = None
+                    has_wrap_ask = False
             elif pt == "message" and p.get("role") == "user":
                 text = _text(p.get("content")).lstrip()
                 if not text or text.startswith(INJECTED_PREFIXES) \

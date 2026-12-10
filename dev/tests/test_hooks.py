@@ -99,7 +99,6 @@ class RegistrationTests(LoomeTestCase):
         self.assertIn('capture_ledger.py', self.commands(claude["UserPromptSubmit"])[0])
         self.assertIn('signal_hook.py', self.commands(claude["UserPromptSubmit"])[1])
         self.assertIn('capture_ledger.py', self.commands(claude["Stop"])[0])
-        self.assertTrue(any('signal_hook.py' in c and ' stop' in c for c in self.commands(claude["Stop"])))
         codex = json.loads((self.codex_home / "hooks.json").read_text())["hooks"]
         self.assertEqual(sorted(codex), [
             "PermissionRequest", "PostToolUse", "PreToolUse", "SessionStart", "Stop", "UserPromptSubmit",

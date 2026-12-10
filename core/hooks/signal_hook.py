@@ -2,12 +2,12 @@
 """Signal hook: append redacted session signals to `<state-root>/feedback/events/<yyyy-mm>.jsonl`.
 
 Modes (argv[1]):
-  tool          - post_tool_use hook: records tool errors when tool_response signals an error,
-                  and tracks whether the current turn ended with a structured question tool.
+  tool          - post_tool_use hook: records tool errors when tool_response signals an error.
   tool-failure  - post_tool_use_failure hook: records explicit tool failures.
-  stop          - stop hook: marks the session as waiting for user input after an agent stop.
-  prompt        - user_prompt_submit hook: records structural short-reply nudges after an agent
-                  stop without a structured question (redacted; never raw text).
+  prompt        - user_prompt_submit hook: records a structural nudge when a short reply follows an
+                  agent stop that did not end in a structured question, read from the bounded tail of
+                  the transcript the host passes (`transcript_path`); no transcript, no nudge. Never
+                  stores raw text.
   permission    - permission_request hook: records permission prompt events.
 
 Privacy (design §5.4):
@@ -39,74 +39,131 @@ import signals as sig_mod  # noqa: E402
 # Presets whose `signals` stage is enabled (design §3.2). Unknown presets stay off (PS-1).
 SIGNALS_ON_PRESETS = ("standard@1", "full@1")
 INTERACTIVE_DECISION_TOOLS = ("AskUserQuestion",)
-STRUCTURED_QUESTION_TOOLS = ("AskUserQuestion", "ExitPlanMode")
-# Hosts without a hook bridge may forward `request_user_input*` directly on PostToolUse.
-STRUCTURED_QUESTION_PREFIXES = ("request_user_input",)
-SHORT_REPLY_MAX_LEN = 20
-_TURN_STATE_LIMIT = 200
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
+STRUCTURED_QUESTION_TOOLS = ("AskUserQuestion", "ExitPlanMode", "ask_question")
+STRUCTURED_QUESTION_PREFIXES = ("request_user_input",)
+SHORT_REPLY_MAX_LEN = 20
+TRANSCRIPT_TAIL_BYTES = 128 * 1024
 
-def _is_structured_question_tool(tool_name: str, tool_input: dict) -> bool:
-    if tool_name in STRUCTURED_QUESTION_TOOLS:
+
+def _is_structured_question_tool(name: str, args: dict) -> bool:
+    if name in STRUCTURED_QUESTION_TOOLS or name.startswith(STRUCTURED_QUESTION_PREFIXES):
         return True
-    if any(tool_name.startswith(p) for p in STRUCTURED_QUESTION_PREFIXES):
-        return True
-    if tool_name.endswith("wrap_up") and bool(tool_input.get("ask")):
-        return True
-    return False
+    return name.endswith("wrap_up") and bool(args.get("ask"))
 
 
 def _is_short_reply_candidate(text: str) -> bool:
     """Structural check only: non-empty reply <= SHORT_REPLY_MAX_LEN, excluding protocol commands/tags."""
     s = text.strip()
-    if not s or len(s) > SHORT_REPLY_MAX_LEN:
-        return False
-    return not s.startswith(("/", "<"))
+    return bool(s) and len(s) <= SHORT_REPLY_MAX_LEN and not s.startswith(("/", "<"))
 
 
-def _turn_state_path(state_root: Path) -> Path:
-    return sig_mod.feedback_dir(state_root) / "turn_state.json"
+def _block_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(b.get("text") or "" for b in content
+                       if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return ""
 
 
-def _save_turn_state(path: Path, state: dict) -> None:
-    if len(state) > _TURN_STATE_LIMIT:
-        items = sorted(
-            state.items(),
-            key=lambda kv: str((kv[1] or {}).get("at") or "") if isinstance(kv[1], dict) else "",
-        )
-        state = dict(items[-_TURN_STATE_LIMIT:])
-    sig_mod._write_atomic(path, json.dumps(state, ensure_ascii=False, sort_keys=True) + "\n", mode=0o600)
+def _tool_args(raw) -> dict:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
 
 
-def _update_turn_state(state_root: Path, key: str, *, stopped: bool | None = None,
-                       structured_ask: bool | None = None, ts: str = "") -> None:
-    path = _turn_state_path(state_root)
-    with sig_mod._feedback_lock(state_root):
-        state = _load_json(path)
-        prev = state.get(key) if isinstance(state.get(key), dict) else {}
-        next_stopped = prev.get("stopped", False) if stopped is None else stopped
-        next_ask = prev.get("structured_ask", False) if structured_ask is None else structured_ask
-        if not next_stopped and not next_ask:
-            if key not in state:
-                return
-            state.pop(key, None)
+def _transcript_steps(rec: dict):
+    """Yield ("agent_text",), ("agent_tool", name, args) or ("human", text) for one record of a
+    Claude Code, Codex or Antigravity transcript; anything else yields nothing."""
+    t = rec.get("type")
+    if rec.get("isSidechain"):
+        return
+    msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+    content = msg.get("content")
+    if t == "assistant" and isinstance(content, list):
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use":
+                yield ("agent_tool", str(b.get("name") or ""), _tool_args(b.get("input")))
+            elif b.get("type") == "text" and str(b.get("text") or "").strip():
+                yield ("agent_text",)
+    elif t == "user":
+        if rec.get("isMeta") or "toolUseResult" in rec:
+            return
+        if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result"
+                                             for b in content):
+            return
+        text = _block_text(content).strip()
+        if text and not text.startswith("<"):
+            yield ("human", text)
+    elif t == "response_item" and isinstance(rec.get("payload"), dict):
+        p = rec["payload"]
+        pt = p.get("type")
+        if pt in ("function_call", "custom_tool_call"):
+            yield ("agent_tool", str(p.get("name") or ""), _tool_args(p.get("arguments") or p.get("input")))
+        elif pt == "message" and p.get("role") == "assistant" and _block_text(p.get("content")).strip():
+            yield ("agent_text",)
+        elif pt == "message" and p.get("role") == "user":
+            text = _block_text(p.get("content")).strip()
+            if text and not text.startswith("<"):
+                yield ("human", text)
+    elif t == "PLANNER_RESPONSE":
+        if str(rec.get("content") or "").strip():
+            yield ("agent_text",)
+        for tc in rec.get("tool_calls") or []:
+            if isinstance(tc, dict):
+                yield ("agent_tool", str(tc.get("name") or ""), _tool_args(tc.get("args")))
+    elif t == "USER_INPUT" and str(rec.get("content") or "").strip():
+        yield ("human", str(rec["content"]).strip())
+
+
+def _read_tail_records(transcript_path: str) -> list[dict]:
+    """Parse the last TRANSCRIPT_TAIL_BYTES of a JSONL transcript; [] when unusable (fail open)."""
+    try:
+        path = Path(transcript_path).expanduser()
+        if path.is_symlink() or not path.is_file():
+            return []
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            start = max(0, size - TRANSCRIPT_TAIL_BYTES)
+            fh.seek(start)
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+    except (OSError, ValueError):
+        return []
+    if start > 0 and lines:
+        lines = lines[1:]  # first line is probably cut
+    recs = []
+    for ln in lines:
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            recs.append(rec)
+    return recs
+
+
+def _stopped_without_structured_question(transcript_path: str, prompt: str) -> bool:
+    """True when the agent acted since the previous human turn and its last step was not a
+    structured question; a later tool call or text-only stop clears an earlier question."""
+    steps = [st for rec in _read_tail_records(transcript_path) for st in _transcript_steps(rec)]
+    if steps and steps[-1][0] == "human" and steps[-1][1] == prompt:
+        steps.pop()  # the host may already have written the prompt being submitted
+    acted = asked = False
+    for st in steps:
+        if st[0] == "human":
+            acted = asked = False
+        elif st[0] == "agent_text":
+            acted, asked = True, False
         else:
-            state[key] = {"stopped": bool(next_stopped), "structured_ask": bool(next_ask), "at": ts}
-        _save_turn_state(path, state)
-
-
-def _consume_turn_state(state_root: Path, key: str) -> tuple[bool, bool]:
-    path = _turn_state_path(state_root)
-    if path.is_symlink() or not path.is_file():
-        return False, False
-    with sig_mod._feedback_lock(state_root):
-        state = _load_json(path)
-        prev = state.pop(key, None)
-        if not isinstance(prev, dict):
-            return False, False
-        _save_turn_state(path, state)
-        return bool(prev.get("stopped")), bool(prev.get("structured_ask"))
+            acted, asked = True, _is_structured_question_tool(st[1], st[2])
+    return acted and not asked
 
 
 def _load_json(path: Path) -> dict:
@@ -278,17 +335,8 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     cmd_head = _command_head(tool_input)
 
-    sr = state_root if state_root is not None else _resolve_state_root(install_root)
-    session_key = f"{host}:{session_id}"
-
     event: dict | None = None
     if mode == "tool":
-        if _is_structured_question_tool(tool_name, tool_input):
-            _update_turn_state(sr, session_key, stopped=False, structured_ask=True, ts=ts)
-        else:
-            # Clear prior turn state once the agent invokes a non-question tool.
-            if _turn_state_path(sr).is_file():
-                _update_turn_state(sr, session_key, stopped=False, structured_ask=False, ts=ts)
         is_err, err_text = _error_from_response(payload)
         if not is_err:
             return False
@@ -301,8 +349,6 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
             "detail": f"{tool_name or 'tool'}: {err_text}",
         }
     elif mode == "tool-failure":
-        if _turn_state_path(sr).is_file():
-            _update_turn_state(sr, session_key, stopped=False, structured_ask=False, ts=ts)
         err_text = str(payload.get("error") or payload.get("message") or "tool failure")
         err_class = str(payload.get("error_class") or "tool_error")
         features = {"tool": tool_name or "unknown", "error_class": err_class}
@@ -313,9 +359,6 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
             "kind": "tool_error", "features": features,
             "detail": f"{tool_name or 'tool'}: {err_text}",
         }
-    elif mode == "stop":
-        _update_turn_state(sr, session_key, stopped=True, ts=ts)
-        return False
     elif mode == "permission":
         if tool_name in INTERACTIVE_DECISION_TOOLS:
             return False
@@ -331,8 +374,9 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
         text = str(payload.get("prompt") or payload.get("user_prompt") or payload.get("message") or "").strip()
         if not text:
             return False
-        stopped, structured_ask = _consume_turn_state(sr, session_key)
-        if stopped and not structured_ask and _is_short_reply_candidate(text):
+        tx = payload.get("transcript_path")
+        if isinstance(tx, str) and tx.strip() and _is_short_reply_candidate(text) \
+                and _stopped_without_structured_question(tx, text):
             event = {
                 "at": ts, "host": host, "session": session_id, "repo": repo,
                 "kind": "nudge", "features": {"mech": "short_reply_after_stop"},
@@ -343,6 +387,7 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
     else:
         return False
 
+    sr = state_root if state_root is not None else _resolve_state_root(install_root)
     sig_mod.append_event(sr, event)
     return True
 
@@ -350,7 +395,7 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     mode = argv[0] if argv else ""
-    if mode not in ("tool", "tool-failure", "stop", "prompt", "permission"):
+    if mode not in ("tool", "tool-failure", "prompt", "permission"):
         return 0
     try:
         raw = sys.stdin.read()

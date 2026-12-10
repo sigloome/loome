@@ -401,6 +401,7 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
             if isinstance(content, str) and content.strip():
                 after_agent_turn = True
                 last_tool_kind = None
+                has_wrap_ask = False
             for tc in step.get("tool_calls") or []:
                 if not isinstance(tc, dict):
                     continue
@@ -414,8 +415,7 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                     last_tool_kind = "plan"
                 else:
                     last_tool_kind = "other"
-                if raw_name.endswith("wrap_up") and _as_str(args.get("ask")).strip():
-                    has_wrap_ask = True
+                has_wrap_ask = raw_name.endswith("wrap_up") and bool(_as_str(args.get("ask")).strip())
                 bypass = _is_truthy(args.get("BypassSandbox")) if raw_name == "run_command" else False
                 cmd = _as_str(args.get("CommandLine")) if raw_name == "run_command" else ""
                 chead = _command_head(cmd)

@@ -13,6 +13,7 @@ Uses fake HOME / CODEX_HOME / CLAUDE_CONFIG_DIR and temporary directories only.
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import json
 import os
 import stat
@@ -32,6 +33,20 @@ SIGNAL_HOOK = HOOKS_DIR / "signal_hook.py"
 
 sys.path.insert(0, str(DELIVERY_DIR))
 import signals  # noqa: E402
+
+
+def _load_transcripts(host: str):
+    spec = importlib.util.spec_from_file_location(
+        f"transcripts_{host.replace('-', '_')}", ROOT / "adapters" / host / "transcripts" / "transcripts.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+claude_transcripts = _load_transcripts("claude-code")
+codex_transcripts = _load_transcripts("codex")
+agy_transcripts = _load_transcripts("antigravity")
 
 
 def _clean_env(home: Path, state_root: Path, db: Path) -> dict[str, str]:
@@ -318,6 +333,54 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
         for secret in ("ghp_abcdefghijklmnopqrstuvwxyz", "leakenv1", "hide1", "topsecret", "secret_file"):
             self.assertNotIn(secret, dumped)
 
+    def test_emitters_clear_wrap_ask_on_later_activity_or_text_stop(self):
+        """A wrap_up ask suppresses the nudge only while it is the agent's last step: a later tool
+        call or a later text-only stop clears it, on every host."""
+        def jl(path, rows):
+            path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        def nudges(evs):
+            return [e for e in evs if e["kind"] == "nudge"]
+
+        ask = {"ask": "Proceed?"}
+        human = {"origin": {"kind": "human"}, "message": {"content": "ok"}}
+        cc = lambda blocks, t: {"type": "assistant", "timestamp": t, "message": {"content": blocks}}  # noqa: E731
+        wrap = {"type": "tool_use", "id": "w", "name": "mcp__loome__wrap_up", "input": ask}
+        read = {"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "a"}}
+        text = {"type": "text", "text": "Done."}
+        for label, middle, expect in (("kept", [], 0), ("tool", [cc([read], "2026-11-30T10:00:02Z")], 1),
+                                      ("text", [cc([text], "2026-11-30T10:00:02Z")], 1)):
+            p = self.tmp / f"cc-{label}.jsonl"
+            jl(p, [cc([wrap], "2026-11-30T10:00:01Z"), *middle,
+                   {"type": "user", "timestamp": "2026-11-30T10:00:03Z", **human}])
+            self.assertEqual(len(nudges(claude_transcripts.emit_events(p, repo="r"))), expect, label)
+
+        def cx(payload, t):
+            return {"type": "response_item", "timestamp": t, "payload": payload}
+        cx_wrap = {"type": "function_call", "call_id": "w", "name": "mcp__loome__wrap_up",
+                   "arguments": json.dumps(ask)}
+        cx_read = {"type": "function_call", "call_id": "r", "name": "read_file", "arguments": "{}"}
+        cx_text = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]}
+        cx_user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "ok"}]}
+        meta = {"type": "session_meta", "timestamp": "2026-11-30T10:00:00Z", "payload": {"id": "s"}}
+        for label, middle, expect in (("kept", [], 0), ("tool", [cx(cx_read, "2026-11-30T10:00:02Z")], 1),
+                                      ("text", [cx(cx_text, "2026-11-30T10:00:02Z")], 1)):
+            p = self.tmp / f"cx-{label}.jsonl"
+            jl(p, [meta, cx(cx_wrap, "2026-11-30T10:00:01Z"), *middle, cx(cx_user, "2026-11-30T10:00:03Z")])
+            self.assertEqual(len(nudges(codex_transcripts.emit_events(p, repo="r"))), expect, label)
+
+        def ag(step, content="", calls=()):
+            return {"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": f"2026-11-30T10:00:0{step}Z", "content": content, "tool_calls": list(calls)}
+        ag_wrap = {"name": "mcp__loome__wrap_up", "args": ask}
+        ag_user = {"step_index": 9, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                   "created_at": "2026-11-30T10:00:09Z", "content": "<USER_REQUEST>ok</USER_REQUEST>"}
+        for label, middle, expect in (("kept", [], 0), ("tool", [ag(2, calls=[{"name": "view_file", "args": {}}])], 1),
+                                      ("text", [ag(2, content="Done.")], 1)):
+            p = self.tmp / f"ag-{label}.jsonl"
+            jl(p, [ag(1, calls=[ag_wrap]), *middle, ag_user])
+            self.assertEqual(len(nudges(agy_transcripts.emit_events(p, repo="r"))), expect, label)
+
     def test_claude_forked_sessions_and_subagent_copies_count_once(self):
         """A forked/resumed Claude Code session copies the parent's records (same uuid, timestamp
         and sessionId) into a new file, often under another project folder, together with copies
@@ -348,7 +411,11 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
             tool_use("2026-11-30T10:00:03Z", "tu9", "npm test", "orig-1"),
             tool_err("2026-11-30T10:00:04Z", "tu9", "PreToolUse hook did not respond in time", "orig-1", "u9"),
         ]
-        fork_own = [human("2026-11-30T12:00:00Z", "continue", "fork-2", "u20")]
+        fork_own = [
+            {"type": "assistant", "timestamp": "2026-11-30T11:59:00Z", "sessionId": "fork-2",
+             "message": {"content": [{"type": "text", "text": "Done."}]}},
+            human("2026-11-30T12:00:00Z", "continue", "fork-2", "u20"),
+        ]
 
         def write(path: Path, lines: list[dict]) -> None:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -380,7 +447,7 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
         again = signals.collect_transcript_events(ROOT, env=self.env, since_days=30000, hosts=["claude-code"])
         self.assertEqual(signals.append_events(self.state, again, retention_days=0)["appended"], 0)
         # Fingerprints of filed groups do not change.
-        self.assertEqual(by_kind["nudge"][0]["fingerprint"], "138e3b2d8afe")
+        self.assertEqual(by_kind["nudge"][0]["fingerprint"], "5834529df20c")
         self.assertEqual(by_kind["permission"][0]["fingerprint"], "c1c59719b7c9")
         self.assertEqual(by_kind["tool_error"][0]["fingerprint"], "c46cd0e94965")
 
@@ -560,80 +627,63 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
             "cwd": str(proj), "session_id": "s-hook", "tool_name": "Bash",
             "tool_input": {"command": "git push origin main"},
         }))
-        # Short prompt without a preceding stop must NOT emit a nudge.
-        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "prompt": "继续",
-        }))
-        # Stop without structured question -> short reply emits nudge (short_reply_after_stop).
-        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook",
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "prompt": "继续",
-        }))
-        # Structured question tool followed by stop -> short reply must NOT emit a nudge.
-        self._run([sys.executable, str(SIGNAL_HOOK), "tool"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "tool_name": "AskUserQuestion",
-            "tool_input": {"questions": [{"question": "Pick A or B?"}]},
-            "tool_response": {"answers": {"Pick A or B?": "A"}},
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook",
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "prompt": "A",
-        }))
-        # wrap_up with non-empty ask followed by stop -> short reply must NOT emit a nudge.
-        self._run([sys.executable, str(SIGNAL_HOOK), "tool"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "tool_name": "mcp__loome__wrap_up",
-            "tool_input": {"ask": "Proceed with deploy?"},
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook",
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "prompt": "yes",
-        }))
-        # A subsequent non-question tool clears structured_ask so a later stop + short reply emits a nudge.
-        self._run([sys.executable, str(SIGNAL_HOOK), "tool"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "tool_name": "AskUserQuestion",
-            "tool_input": {"questions": [{"question": "Continue?"}]},
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "tool"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "tool_name": "Read",
-            "tool_input": {"file_path": "README.md"},
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook",
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "prompt": "go on",
-        }))
-        # Stop followed by slash command or long reply (even with correction prose) -> no nudge/correction.
-        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook",
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "prompt": "/help",
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook",
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "prompt": "不对，不要碰secret_pw，请重新检查这个文件",
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "stop"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook",
-        }))
-        self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps({
-            "cwd": str(proj), "session_id": "s-hook", "prompt": "please explain this function",
-        }))
+        def _asst(*blocks):
+            return {"type": "assistant", "message": {"content": list(blocks)}}
+
+        def _tool(name, **inp):
+            return {"type": "tool_use", "id": "t", "name": name, "input": inp}
+
+        text = {"type": "text", "text": "Done."}
+
+        def _prompt(prompt, records=None, *, raw=None):
+            payload = {"cwd": str(proj), "session_id": "s-hook", "prompt": prompt}
+            if records is not None:
+                tx = self.tmp / "hook-transcript.jsonl"
+                tx.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+                payload["transcript_path"] = str(tx)
+            if raw is not None:
+                payload["transcript_path"] = raw
+            self._run([sys.executable, str(SIGNAL_HOOK), "prompt"], stdin_text=json.dumps(payload))
+            return len(signals.load_events(self.state))
+
+        before = len(signals.load_events(self.state))
+        # No usable transcript (absent, missing file, directory) -> no nudge, no state.
+        self.assertEqual(_prompt("继续"), before)
+        self.assertEqual(_prompt("继续", raw=str(self.tmp / "missing.jsonl")), before)
+        self.assertEqual(_prompt("继续", raw=str(self.tmp)), before)
+        self.assertFalse((self.state / "feedback" / "turn_state.json").exists())
+        # Agent stopped with text, then a short reply (already echoed as the last record) -> nudge.
+        human = {"type": "user", "origin": {"kind": "human"}, "message": {"content": "继续"}}
+        self.assertEqual(_prompt("继续", [_asst(text), human]), before + 1)
+        # A cut first line (bounded tail) does not break parsing.
+        self.assertEqual(_prompt("ok", [_asst(text)]), before + 2)
+        # Structured question / plan / wrap_up ask as the last step -> no nudge.
+        self.assertEqual(_prompt("A", [_asst(_tool("AskUserQuestion", questions=[]))]), before + 2)
+        self.assertEqual(_prompt("A", [_asst(_tool("ExitPlanMode"))]), before + 2)
+        self.assertEqual(_prompt("yes", [_asst(_tool("mcp__loome__wrap_up", ask="Deploy?"))]), before + 2)
+        self.assertEqual(_prompt("yes", [{"type": "response_item", "payload": {
+            "type": "function_call", "name": "request_user_input", "arguments": "{}"}}]), before + 2)
+        # Later non-question activity or a later text-only stop clears the earlier question.
+        self.assertEqual(_prompt("go", [_asst(_tool("AskUserQuestion")), _asst(_tool("Read", file_path="a"))]),
+                         before + 3)
+        self.assertEqual(_prompt("go", [_asst(_tool("mcp__loome__wrap_up", ask="Deploy?")), _asst(text)]),
+                         before + 4)
+        # Slash commands, long replies, and a reply with no agent turn since the last human turn -> none.
+        self.assertEqual(_prompt("/help", [_asst(text)]), before + 4)
+        self.assertEqual(_prompt("不对，不要碰secret_pw，请重新检查这个文件", [_asst(text)]), before + 4)
+        self.assertEqual(_prompt("ok", [_asst(text), human, {"type": "user", "origin": {"kind": "human"},
+                                                             "message": {"content": "wait"}}]), before + 4)
+        # A symlinked transcript is refused.
+        link = self.tmp / "link.jsonl"
+        link.symlink_to(self.tmp / "hook-transcript.jsonl")
+        self.assertEqual(_prompt("ok", raw=str(link)), before + 4)
+        self.assertEqual(_prompt("please explain this function"), before + 4)
 
         evs = signals.load_events(self.state)
-        self.assertEqual(len(evs), 5)
+        self.assertEqual(len(evs), 7)
         self.assertEqual({e["kind"] for e in evs}, {"tool_error", "permission", "nudge"})
         nudges = [e for e in evs if e["kind"] == "nudge"]
-        self.assertEqual(len(nudges), 2)
+        self.assertEqual(len(nudges), 4)
         self.assertTrue(all(n["features"]["mech"] == "short_reply_after_stop" for n in nudges))
         dumped = json.dumps(evs)
         for leak in ("abc123secret", "sec1", "secret_pw"):

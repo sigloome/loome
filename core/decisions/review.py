@@ -38,10 +38,10 @@ def is_distinctive_quote(text: str) -> bool:
 def audit_loome_decisions(store_decisions: list[dict]) -> dict:
     """Audit decided decision records of project `loome` by structural metadata.
 
-    Lists every agent-decided (`decided_by` starts with `agent:`) or non-verbatim
-    (missing `user_words`) record in `deferrals` for the reviewing-decisions model
-    to inspect for unapproved agent deferrals or unconfirmed choices (DC-3), and
-    lists non-agent records missing `user_words` in `missing_verbatim`.
+    Every record appears in at most one list. `deferrals` holds each agent-decided
+    record (`decided_by` starts with `agent:`) for the reviewing-decisions model to
+    inspect for unapproved agent deferrals or unconfirmed choices (DC-3);
+    `missing_verbatim` holds each non-agent record without `user_words`.
     """
     deferrals = []
     missing_verbatim = []
@@ -57,11 +57,10 @@ def audit_loome_decisions(store_decisions: list[dict]) -> dict:
         text = "\n".join(str(d[k]) for k in ("question", "recommendation", "decision") if d.get(k))
         by_agent = str(d.get("decided_by") or "").startswith("agent:")
         has_verbatim = bool((d.get("user_words") or "").strip())
-        if by_agent or not has_verbatim:
-            reason = "agent_decided" if by_agent else "missing_user_words"
+        if by_agent:
             excerpt = " ".join(text.split())[:200]
-            deferrals.append({"ref": ref, "heading": title, "reason": reason, "excerpt": excerpt})
-        if not by_agent and not has_verbatim:
+            deferrals.append({"ref": ref, "heading": title, "reason": "agent_decided", "excerpt": excerpt})
+        elif not has_verbatim:
             missing_verbatim.append({"ref": ref, "heading": title})
     return {"checked": checked, "deferrals": deferrals, "missing_verbatim": missing_verbatim}
 
@@ -179,7 +178,7 @@ def format_markdown(review: dict) -> str:
     ]
     da = review["doc_audit"]
     if da["deferrals"]:
-        lines.append(f"## 1. Audit: agent-decided or non-verbatim loome decisions ({len(da['deferrals'])})")
+        lines.append(f"## 1. Audit: agent-decided loome decisions ({len(da['deferrals'])})")
         for i, item in enumerate(da["deferrals"], 1):
             lines.append(f"{i}. `{item['ref']}` **{item['heading']}** ({item['reason']}): {item['excerpt']}")
         lines.append("")

@@ -356,14 +356,14 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                     last_asst = str(b)
                     after_agent_turn = True
                     last_tool_kind = None
+                    last_wrap = None
             elif kind == "tool_use":
                 after_agent_turn = True
                 last_tool_error = False
                 name = b.get("name") or ""
                 inp = b.get("input") if isinstance(b.get("input"), dict) else {}
                 last_tool_kind = _tool_kind(name)
-                if name.endswith("wrap_up"):
-                    last_wrap = inp
+                last_wrap = inp if name.endswith("wrap_up") else None
                 if inp.get("run_in_background") is True:
                     pending_background = True
             elif kind == "tool_result":

@@ -27,7 +27,7 @@ Batched review of raw user turns captured in `<state-root>/capture/ledger.jsonl`
 3. **Stage 2 — Label & dedupe** every `decision` item:
    - Assign `type` (`product` | `technical` | `process` — for mixed decisions, the primary type of what the user's words decide), `scope` (`loome` | `project` | `person`), and `repos` (affected business repos by registry name).
    - Check `dedupe` hints plus existing store records (`delivery.py data q --kind decision --text …`, loome's own with `--project loome`). Never dismiss a short reply (`needs_context_review`) without matching the paired question.
-   - Combine with `doc_audit.deferrals` (every agent-decided or non-verbatim `loome` record, to inspect for unapproved agent deferrals or unconfirmed choices) and `doc_audit.missing_verbatim`.
+   - Combine with `doc_audit.deferrals` (every agent-decided `loome` record, to inspect for unapproved agent deferrals or unconfirmed choices) and `doc_audit.missing_verbatim` (non-agent records without `user_words`; a record is in one list only).
 4. **Stage 3 — Present ONE batched digest** in this exact order and wait for one confirmation reply (e.g. "all", "all except 3; 5 is a preference"):
    1. **Conflicts & agent deferrals** (record disagrees with user words, or agent deferred a user decision without approval)
    2. **New decisions** (not yet recorded)

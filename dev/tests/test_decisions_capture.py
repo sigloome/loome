@@ -354,10 +354,8 @@ class CaptureLoopTests(LoomeTestCase):
 
         rev = self.decisions("review")["data"]
         deferral_by_heading = {item["heading"]: item["reason"] for item in rev["doc_audit"]["deferrals"]}
-        self.assertEqual(deferral_by_heading, {
-            "2026-11-28 (existing deferral)": "agent_decided",
-            "2026-11-28 (existing no words)": "missing_user_words",
-        })
+        # Each record shows once: agent-decided in deferrals, non-agent without words in missing_verbatim.
+        self.assertEqual(deferral_by_heading, {"2026-11-28 (existing deferral)": "agent_decided"})
         self.assertEqual(len(rev["doc_audit"]["missing_verbatim"]), 1)
         self.assertEqual(rev["doc_audit"]["missing_verbatim"][0]["heading"], "2026-11-28 (existing no words)")
         self.assertEqual(rev["stats"]["loome_decisions_checked"], 3)

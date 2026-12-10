@@ -235,8 +235,7 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                         args = _parse_args(p.get("arguments") or p.get("input"))
                         tk = _tool_kind(name)
                         last_tool_kind = tk
-                        if name.endswith("wrap_up"):
-                            last_wrap = args
+                        last_wrap = args if name.endswith("wrap_up") else None
                         cmd = _format_cmd(args.get("cmd") or args.get("command") or args.get("file_path") or "")
                         calls[call_id] = {"ts": ts, "name": name, "tk": tk, "args": args, "cmd": cmd}
 
@@ -332,6 +331,7 @@ def collect(since: datetime, project_root: str, env: dict, helpers: dict) -> dic
                             last_asst = txt
                             after_agent_turn = True
                             last_tool_kind = None
+                            last_wrap = None
                     elif pt == "message" and p.get("role") == "user":
                         txt = _text(p.get("content")).strip()
                         if not txt or txt.startswith(INJECTED_PREFIXES):

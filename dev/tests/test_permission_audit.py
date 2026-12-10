@@ -814,6 +814,115 @@ class PermissionAuditTests(unittest.TestCase):
         self.assertEqual(by_host["antigravity"]["why"], "unclassified")
         self.assertEqual(by_host["antigravity"]["ask"], "")
 
+    def test_collectors_tool_error_wrap_ask_and_stale_ask_flags(self):
+        t0 = self.now - timedelta(minutes=30)
+
+        def at(sec):
+            return (t0 + timedelta(seconds=sec)).isoformat()
+
+        # Codex: a shell output with a non-zero exit, an is_error output, a zero exit, a wrap_up ask,
+        # and a wrap_up ask that a later tool call or a later text-only stop clears.
+        def call(sec, name, args, cid):
+            return {"timestamp": at(sec), "type": "response_item",
+                    "payload": {"type": "function_call", "name": name, "call_id": cid,
+                                "arguments": json.dumps(args)}}
+
+        def out(sec, cid, text, **extra):
+            return {"timestamp": at(sec), "type": "response_item",
+                    "payload": {"type": "function_call_output", "call_id": cid, "output": text, **extra}}
+
+        def user(sec, text):
+            return {"timestamp": at(sec), "type": "response_item",
+                    "payload": {"type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": text}]}}
+
+        def asst(sec, text):
+            return {"timestamp": at(sec), "type": "response_item",
+                    "payload": {"type": "message", "role": "assistant",
+                                "content": [{"type": "output_text", "text": text}]}}
+
+        codex_home = self.tmp / "codex_err"
+        cases = {
+            "c1": [call(1, "exec_command", {"cmd": "ls"}, "k"), out(2, "k", "Process exited with code 2\nboom")],
+            "c2": [call(1, "read_file", {"path": "a"}, "k"), out(2, "k", "denied", is_error=True)],
+            "c3": [call(1, "exec_command", {"cmd": "ls"}, "k"), out(2, "k", "Process exited with code 0\nfine")],
+            "c4": [call(1, "mcp__loome__wrap_up", {"ask": "Proceed?"}, "k")],
+            "c5": [call(1, "mcp__loome__wrap_up", {"ask": "Proceed?"}, "k"),
+                   call(2, "read_file", {"path": "a"}, "k2")],
+            "c6": [call(1, "mcp__loome__wrap_up", {"ask": "Proceed?"}, "k"), asst(2, "Finished.")],
+        }
+        for name, rows in cases.items():
+            write_jsonl(codex_home / f"sessions/2026/11/30/rollout-{name}.jsonl",
+                        [{"timestamp": at(0), "type": "session_meta", "payload": {"id": name}},
+                         *rows, user(10, name)])
+
+        # Antigravity: tool errors from a failing command and from a tool-execution error, a clean
+        # exit, a wrap_up ask, and a wrap_up ask that a later tool call clears.
+        def planner(step, sec, calls, content=""):
+            row = {"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                   "created_at": at(sec), "tool_calls": calls}
+            if content:
+                row["content"] = content
+            return row
+
+        def generic(step, sec, content):
+            return {"step_index": step, "source": "MODEL", "type": "GENERIC", "created_at": at(sec),
+                    "content": content}
+
+        def agy_user(step, sec, text):
+            return {"step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                    "created_at": at(sec), "content": f"<USER_REQUEST>{text}</USER_REQUEST>"}
+
+        run = {"name": "run_command", "args": {"CommandLine": "ls"}}
+        agy = {
+            "a1": [planner(0, 1, [run]), generic(1, 2, "Command exited with code 1\nboom")],
+            "a2": [planner(0, 1, [{"name": "view_file", "args": {"Path": "x"}}]),
+                   generic(1, 2, "Encountered error in tool execution: nope")],
+            "a3": [planner(0, 1, [run]), generic(1, 2, "Command exited with code 0\nfine")],
+            "a4": [planner(0, 1, [{"name": "mcp__loome__wrap_up", "args": {"ask": "Go?"}}])],
+            "a5": [planner(0, 1, [{"name": "mcp__loome__wrap_up", "args": {"ask": "Go?"}}]),
+                   planner(1, 2, [run])],
+        }
+        for name, rows in agy.items():
+            write_jsonl(
+                self.home / f".gemini/antigravity/brain/conv-{name}/.system_generated/logs/transcript.jsonl",
+                [*rows, agy_user(9, 10, name)],
+            )
+
+        # Claude Code: a wrap_up ask cleared by a later tool call, and by a later text-only stop.
+        def cc_tool(sec, name, inp, tid):
+            return {"type": "assistant", "timestamp": at(sec),
+                    "message": {"content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}]}}
+
+        def cc_user(sec, text, uid):
+            return {"type": "user", "uuid": uid, "timestamp": at(sec), "message": {"content": text}}
+
+        write_jsonl(self.home / ".claude/projects/p/s-wrap.jsonl", [
+            cc_tool(1, "mcp__loome__wrap_up", {"ask": "Proceed?"}, "w1"), cc_user(5, "k1", "u1"),
+            cc_tool(6, "mcp__loome__wrap_up", {"ask": "Proceed?"}, "w2"),
+            cc_tool(7, "Read", {"file_path": "a"}, "r1"), cc_user(8, "k2", "u2"),
+            cc_tool(9, "mcp__loome__wrap_up", {"ask": "Proceed?"}, "w3"),
+            {"type": "assistant", "timestamp": at(10), "message": {"content": [{"type": "text", "text": "Done."}]}},
+            cc_user(11, "k3", "u3"),
+        ])
+
+        env = dict(self.env, CODEX_HOME=str(codex_home))
+        self.run_audit(str(self.out), "--host", "all", "--project-root", str(self.project), env=env)
+        nudges = json.loads((self.out / "nudges.json").read_text(encoding="utf-8"))
+        why = {n["text"]: n["why"] for n in nudges}
+        self.assertEqual(
+            {k: why.get(k) for k in ("c1", "c2", "c3", "c4", "c5", "c6")},
+            {"c1": "tool error", "c2": "tool error", "c3": "unclassified",
+             "c4": "wrap_up ask (go-ahead)", "c5": "unclassified", "c6": "unclassified"},
+        )
+        self.assertEqual({k: why.get(k) for k in ("a1", "a2", "a3", "a4", "a5")},
+                         {"a1": "tool error", "a2": "tool error", "a3": "unclassified",
+                          "a4": "wrap_up ask (go-ahead)", "a5": "unclassified"})
+        self.assertEqual({k: why.get(k) for k in ("k1", "k2", "k3")},
+                         {"k1": "wrap_up ask (go-ahead)", "k2": "unclassified", "k3": "unclassified"})
+        asks = {n["text"]: n["ask"] for n in nudges}
+        self.assertEqual((asks["c4"], asks["a4"], asks["k1"]), ("Proceed?", "Go?", "Proceed?"))
+
     def test_host_filter_and_unknown_host(self):
         self.run_audit(str(self.out), "--host", "codex,antigravity")
         perms = json.loads((self.out / "permissions.json").read_text(encoding="utf-8"))

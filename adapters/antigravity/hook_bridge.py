@@ -238,6 +238,9 @@ def to_loome_input(event: str, payload: dict) -> tuple[dict, str]:
     turn_id = _first_str(payload, "turnId", "turn_id")
     if turn_id:
         out["turn_id"] = turn_id
+    tx_path = _first_str(payload, "transcriptPath", "transcript_path")
+    if tx_path:
+        out["transcript_path"] = tx_path
 
     if event == "user_prompt_submit":
         inv = payload.get("invocationNum")
