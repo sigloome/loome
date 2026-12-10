@@ -1,60 +1,119 @@
 {
   "bench": "bench-skill-triggers-v1",
   "skill": "handling-walkthrough-feedback",
-  "description": "8a8dcfc0586e6aef",
+  "digest": {
+    "descriptions": "8a8dcfc0586e6aef",
+    "router": "d66e9a4cc20218e1"
+  },
   "model": "sonnet",
   "answers": {
-    "mixed-first-round": [
-      "handling-walkthrough-feedback",
-      "handling-walkthrough-feedback"
-    ],
-    "bugs-and-unclear": [
-      "handling-walkthrough-feedback",
-      "handling-walkthrough-feedback"
-    ],
-    "next-round": [
-      "handling-walkthrough-feedback",
-      "handling-walkthrough-feedback"
-    ],
-    "english-mixed": [
-      "handling-walkthrough-feedback",
-      "handling-walkthrough-feedback"
-    ],
-    "acceptance-list": [
-      "handling-walkthrough-feedback",
-      "handling-walkthrough-feedback"
-    ],
-    "single-bug": [
-      "following-development-process",
-      "following-development-process"
-    ],
-    "single-question": [
-      "none",
-      "none"
-    ],
-    "new-requests": [
-      "triaging-intake",
-      "triaging-intake"
-    ],
-    "production-problems": [
-      "triaging-intake",
-      "triaging-intake"
-    ],
-    "design-discussion": [
-      "none",
-      "none"
-    ],
-    "code-review-comments": [
-      "reviewing-changes",
-      "reviewing-changes"
-    ],
-    "flow-status": [
-      "controlling-flows",
-      "controlling-flows"
-    ],
-    "start-work": [
-      "development-workflow",
-      "development-workflow"
-    ]
+    "descriptions": {
+      "mixed-first-round": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "bugs-and-unclear": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "next-round": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "english-mixed": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "acceptance-list": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "single-bug": [
+        "following-development-process",
+        "following-development-process"
+      ],
+      "single-question": [
+        "none",
+        "none"
+      ],
+      "new-requests": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "production-problems": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "design-discussion": [
+        "none",
+        "none"
+      ],
+      "code-review-comments": [
+        "reviewing-changes",
+        "reviewing-changes"
+      ],
+      "flow-status": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "start-work": [
+        "development-workflow",
+        "development-workflow"
+      ]
+    },
+    "router": {
+      "mixed-first-round": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "bugs-and-unclear": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "next-round": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "english-mixed": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "acceptance-list": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "single-bug": [
+        "following-development-process",
+        "following-development-process"
+      ],
+      "single-question": [
+        "none",
+        "none"
+      ],
+      "new-requests": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "production-problems": [
+        "none",
+        "none"
+      ],
+      "design-discussion": [
+        "none",
+        "none"
+      ],
+      "code-review-comments": [
+        "reviewing-changes",
+        "reviewing-changes"
+      ],
+      "flow-status": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "start-work": [
+        "development-workflow",
+        "development-workflow"
+      ]
+    }
   }
 }

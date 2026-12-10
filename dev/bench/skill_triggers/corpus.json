@@ -1,8 +1,9 @@
 {
   "id": "bench-skill-triggers-v1",
-  "purpose": "TA-10: which skill an agent picks for a message, from the skills' names and descriptions alone. Cases are synthetic.",
+  "purpose": "TA-10: which skill an agent picks for a message, from the skills' descriptions, and from the router table. Cases are synthetic.",
   "skill": "handling-walkthrough-feedback",
-  "pass": "every `apply` case picks the skill and no `skip` case does, in every sample",
+  "samples": 2,
+  "pass": "for the descriptions and for the router table, every `apply` case picks the skill and no `skip` case does, in both samples",
   "cases": [
     {"id": "mixed-first-round", "side": "apply", "context": "The session built a coupon feature on a feature branch; it is not merged.", "message": "我点了一遍，几个事：1. 为什么一单只能用一张券？2. 满 100 减 20 算成 120 了 3. 按钮改成“立即使用”吧"},
     {"id": "bugs-and-unclear", "side": "apply", "context": "An order export page is in development on a feature branch and the user has been trying it in the test environment.", "message": "试用下来：导出的文件名是乱码；筛选之后导出的还是全部数据；另外表头那块看着别扭"},

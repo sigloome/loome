@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Skill trigger bench (TA-10): does a skill get picked where it should, and only there?
 
-Each case is one headless call that sees the names and descriptions of loome's core skills, a context line
-and the user's message, and names the skill to load first (or `none`).
+Each case is asked against both texts an agent routes by: the descriptions of loome's core skills
+(`descriptions`) and the skill table of `core/router.md` (`router`). One headless call sees one of them,
+a context line and the user's message, and names the skill to load first (or `none`).
 
-    python3 -B dev/bench/skill_triggers/run_bench.py --run --out <results.json> [--samples 2] [--model sonnet]
+    python3 -B dev/bench/skill_triggers/run_bench.py --run --out <results.json> [--model sonnet]
     python3 -B dev/bench/skill_triggers/run_bench.py --results <results.json>
 
-`--run` needs the `claude` CLI and spends quota; scoring does not. The results keep a digest of the
-skill's description: after the description changes, run again.
+`--run` needs the `claude` CLI and spends quota; scoring does not. The corpus sets the samples per case.
+The results keep a digest of the skill's description and router row: after either changes, run again.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 CORPUS = HERE / "corpus.json"
+SOURCES = ("descriptions", "router")
 
 PROMPT = """You are a coding agent. Below are the skills you can load. Choose the one skill to load first for the
 user's message, or "none" when no skill covers it.
@@ -47,8 +49,15 @@ def descriptions() -> dict[str, str]:
     return out
 
 
-def digest(skill: str) -> str:
-    return hashlib.sha256(descriptions()[skill].encode("utf-8")).hexdigest()[:16]
+def router_table() -> str:
+    text = (REPO / "core/router.md").read_text(encoding="utf-8").split("\n## Skills\n", 1)[1]
+    return "\n".join(line for line in text.split("\n## ", 1)[0].splitlines() if line.startswith("|"))
+
+
+def digest(skill: str) -> dict[str, str]:
+    row = next(line for line in router_table().splitlines() if line.endswith(f"| `{skill}` |"))
+    return {source: hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+            for source, text in (("descriptions", descriptions()[skill]), ("router", row))}
 
 
 def ask(prompt: str, model: str) -> str:
@@ -61,31 +70,32 @@ def ask(prompt: str, model: str) -> str:
     return proc.stdout.strip().strip("`\"' .")
 
 
-def run(corpus: dict, model: str, samples: int) -> dict:
-    skills = "\n".join(f"- {name}: {text}" for name, text in descriptions().items())
-    jobs = [(c["id"], PROMPT.format(skills=skills, context=c["context"], message=c["message"]))
-            for c in corpus["cases"] for _ in range(samples)]
+def run(corpus: dict, model: str) -> dict:
+    sources = {"descriptions": "\n".join(f"- {name}: {text}" for name, text in descriptions().items()),
+               "router": router_table()}
+    jobs = [((source, c["id"]), PROMPT.format(skills=skills, context=c["context"], message=c["message"]))
+            for source, skills in sources.items() for c in corpus["cases"] for _ in range(corpus["samples"])]
     with ThreadPoolExecutor(max_workers=4) as pool:
         picks = list(pool.map(lambda j: ask(j[1], model), jobs))
-    answers: dict[str, list[str]] = {}
-    for (case, _), pick in zip(jobs, picks):
-        answers.setdefault(case, []).append(pick)
-    return {"bench": corpus["id"], "skill": corpus["skill"], "description": digest(corpus["skill"]),
+    answers: dict[str, dict[str, list[str]]] = {source: {} for source in sources}
+    for ((source, case), _), pick in zip(jobs, picks):
+        answers[source].setdefault(case, []).append(pick)
+    return {"bench": corpus["id"], "skill": corpus["skill"], "digest": digest(corpus["skill"]),
             "model": model, "answers": answers}
 
 
 def score(corpus: dict, results: dict) -> dict:
     skill, failures, total = corpus["skill"], [], 0
-    for case in corpus["cases"]:
-        picks = results["answers"].get(case["id"]) or []
-        if not picks:
-            failures.append({"case": case["id"], "why": "no answer"})
-        for pick in picks:
-            total += 1
-            if (pick == skill) != (case["side"] == "apply"):
-                failures.append({"case": case["id"], "why": f"{case['side']}: picked {pick}"})
+    for source in SOURCES:
+        for case in corpus["cases"]:
+            picks = results["answers"].get(source, {}).get(case["id"]) or []
+            total += len(picks)
+            if len(picks) != corpus["samples"]:
+                failures.append({"source": source, "case": case["id"], "why": f"{len(picks)} answer(s)"})
+            failures += [{"source": source, "case": case["id"], "why": f"{case['side']}: picked {pick}"}
+                         for pick in picks if (pick == skill) != (case["side"] == "apply")]
     return {"skill": skill, "model": results.get("model"), "answers": total, "failures": failures,
-            "current": results.get("description") == digest(skill), "pass": not failures}
+            "current": results.get("digest") == digest(skill), "pass": not failures}
 
 
 def main() -> int:
@@ -95,13 +105,12 @@ def main() -> int:
     mode.add_argument("--results")
     ap.add_argument("--out", help="where --run writes the results")
     ap.add_argument("--model", default="sonnet")
-    ap.add_argument("--samples", type=int, default=2)
     args = ap.parse_args()
     if args.run and not args.out:
         ap.error("--run needs --out")
     corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
     if args.run:
-        results = run(corpus, args.model, args.samples)
+        results = run(corpus, args.model)
         Path(args.out).write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     else:
         results = json.loads(Path(args.results).read_text(encoding="utf-8"))
