@@ -435,7 +435,8 @@ class AutopilotTranslationTests(unittest.TestCase):
         row = {"run_id": "r-1", "worktree": "/w", "branch": "feat/x"}
         its.h6(row, "no_commits")
         its.h4(row, "loome", "main")
-        for folder in (None, "its uncommitted work was saved as refs/loome/saved/r-1 and the run directory was removed."):
+        for folder in (None, "its uncommitted work was saved as refs/loome/saved/r-1 and the run directory was removed.",
+                       "the run directory was kept (secret_path)."):
             its.h4(row, "svc", "c0", None, folder, {"ok": False, "code": "review_must_fix", "detail": "缺少导出"})
         its.gate(row, [{"tool": "Bash", "_class": "GATE", "source": "host", "command_prefix": "git push", "path_class": "outside"}])
         ap._summary_add(self.sr, row, "IN-9", "2026-12-05", [

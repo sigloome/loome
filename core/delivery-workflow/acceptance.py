@@ -36,12 +36,15 @@ def resolver(explicit: str | None = None, db: str | None = None):
 def of_iteration(policies: dict, db, rec: dict) -> str:
     """The gate of an iteration record. The intake items it was started from count with every iteration
     they are linked to: an item of a large iteration keeps the person although it has its own one."""
-    linked = {r["id"]: r for src in rec["data"].get("sources") or [] for r in db.q(kind="iteration", linked=src)}
-    return _judge(policies, [rec], [r for i, r in linked.items() if i != rec["id"]])
+    sources = rec["data"].get("sources") or []
+    linked = {r["id"]: r for src in sources for r in db.q(kind="iteration", linked=src)}
+    others = [r for i, r in linked.items() if i != rec["id"]]
+    return _judge(policies, [rec], others) if len(sources) <= 1 else gates.review_gate(policies, [rec, *others])
 
 
 def _judge(policies: dict, own: list[dict], others: list[dict]) -> str:
-    """A `review_gate` field on the item's own iteration was set for this requirement, so it decides alone."""
+    """A `review_gate` field on the item's own iteration was set for this requirement, so it decides alone
+    (one shared by several items is not `own`)."""
     if any(r["data"].get("review_gate") for r in own):
         others = []
     return gates.review_gate(policies, [*own, *others])

@@ -144,6 +144,10 @@ class GateCliTests(DeliveryTestCase):
         self.fails("gate", "advance", "IN-9", "--phase", "accepted", "--evidence", f, "--by", "agent", error="gate")
         self.data_cli("update", "IN-9", "--set", "review_gate=auto")  # this requirement alone is exempted
         self.ok("gate", "check", "--evidence", f)
+        other = self.add("m2", "another", "chat", "--kind", "feature", "--repo", "svc")
+        self.data_cli("update", "IN-9", "--data", json.dumps({"sources": [item["id"], other["id"]]}))
+        self.fails("gate", "check", "--evidence", f, error="gate")  # shared by two items: the field is not one item's own
+        self.data_cli("update", "IN-9", "--data", json.dumps({"sources": [item["id"]]}))
         self.ok("gate", "advance", "IN-9", "--phase", "accepted", "--evidence", f, "--by", "agent")
 
     def test_review_gate_ac8_the_commit_gate_script_uses_the_same_rule(self):
@@ -185,6 +189,8 @@ class TickTests(TickBase):
         status = autopilot.status(self.sr, reader=self.reader)
         self.assertEqual(status["runs"]["ready"][0]["accepted"], "agent")
         self.assertIn("accepted by loome on review, not run or merged", status["text"])
+        self.store().transition("r1", ["ready"], "queued")  # a message or a retry resumes it: new work, no verdict
+        self.assertNotIn("accepted by loome", autopilot.status(self.sr, reader=self.reader)["text"])
 
     def test_review_gate_ac10_the_owner_is_asked_when_required_refused_or_broken(self):
         """[REVIEW-GATE.AC10] None (a person accepts), a failed verdict and a crash all open H4; the last two say why."""

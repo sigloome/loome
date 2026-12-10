@@ -2089,7 +2089,8 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
         by_status.setdefault(r["status"], []).append(
             {**{k: r.get(k) for k in ("run_id", "kind", "intake_ref", "branch", "wait_reason", "error_code")},
              "save": _save_line(r),
-             **({"accepted": ap["accepted"]} if (ap := _ap(_sa(r))).get("accepted") else {})})
+             **({"accepted": ap["accepted"]} if (ap := _ap(_sa(r))).get("accepted")
+                 and r["status"] == "ready" else {})})
     used = {k: sum(1 for r in rows if r["status"] == "running" and _slot_kind(r) == k) for k in ("background", "chat")}
     open_items = hitl.list_items(sr, status="open")
     out = {

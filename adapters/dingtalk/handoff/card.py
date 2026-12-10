@@ -117,9 +117,19 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
          "运行目录已保留（{code}，详见 autopilot status）。"),
         (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
                     r"loome did not accept it: (?P<code>\w+) \((?P<detail>.*)\); nothing was pushed, merged or deployed; "
-                    r"(?:the run directory was|its uncommitted work was) .+\.$", re.S),
+                    r"the run directory was removed\.$", re.S),
          "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。loome 自动验收未通过（{code}）：{detail}。"
-         "尚未推送、合并或部署，请你决定。"),
+         "尚未推送、合并或部署，请你决定。运行目录已清理。"),
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"loome did not accept it: (?P<code>\w+) \((?P<detail>.*)\); nothing was pushed, merged or deployed; "
+                    r"its uncommitted work was saved as (?P<ref>\S+) and the run directory was removed\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。loome 自动验收未通过（{code}）：{detail}。"
+         "尚未推送、合并或部署，请你决定。未提交的改动已先保存为 {ref}，运行目录已清理。"),
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"loome did not accept it: (?P<code>\w+) \((?P<detail>.*)\); nothing was pushed, merged or deployed; "
+                    r"the run directory was kept \((?P<kept>.+)\)\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。loome 自动验收未通过（{code}）：{detail}。"
+         "尚未推送、合并或部署，请你决定。运行目录已保留（{kept}，详见 autopilot status）。"),
     ),
     "triage_decision": (
         (re.compile(r"^(?P<reason>.+?) Run (?P<run>\S+); the autopilot does not try again\. Suggested decision: "
