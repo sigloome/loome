@@ -988,7 +988,7 @@ class ReproTests(Base):
         if any(r["run_id"] not in self.released for r in self.results):
             return []
         return [{"id": "b1", "alias": "IN-1", "title": "login broken", "kind": "bug", "summary": "s",
-                 "repos": ["r"], "released": list(self.released)}]
+                 "repos": ["r"], "released": list(self.released), "basis": "b-1"}]
 
     def record(self, item_id, result):
         self.results.append({"item": item_id, **result})
@@ -1032,6 +1032,7 @@ class ReproTests(Base):
         for needle in ('"not_reproduced"', '"blocked"', "stub", "declines the bug automatically"):
             self.assertIn(needle, prompt)
         self.assertRegex(row["start_args"]["autopilot"]["commit"], r"^[0-9a-f]{40}$")
+        self.assertEqual(row["start_args"]["autopilot"]["repro"]["basis"], "b-1")
         self.assertEqual(self.recorded, [])
         # The run ended without a result and the bug is still pending: it is never launched again.
         self.store().transition(row["run_id"], ["running"], "ready")
@@ -1115,9 +1116,9 @@ class ReproTests(Base):
         want = {
             "no": ("not_reproduced", None), "none": ("failed", "no_result"), "empty": ("failed", "no_result"),
             "untold": ("failed", "no_result"), "crash": ("failed", "runner"), "late": ("failed", "timeout"),
-            "quota": ("failed", "quota_attempts"), "denied": ("failed", "denied"), "shape": ("not_reproduced", None),
+            "quota": ("failed", "quota_attempts"), "denied": ("failed", "denied"), "shape": ("failed", "denied"),
             "old": ("failed", "unclear"), "oldyes": ("reproduced", None), "blocked": ("blocked", None),
-            "vague": ("failed", "no_result"), "link": ("failed", "no_result"), "odd": ("failed", "no_result")}
+            "vague": ("failed", "no_result"), "link": ("failed", "no_result"), "deep": ("failed", "no_result"), "lone": ("failed", "no_result"), "odd": ("failed", "no_result")}
         self.repro_row("no", "ready", no, ap={"commit": "abc"})
         self.repro_row("none", "ready")
         self.repro_row("empty", "ready", {"outcome": "reproduced", "evidence": " "})
@@ -1133,6 +1134,8 @@ class ReproTests(Base):
             {"kind": "access", "question": "a DEV database"}, {"question": "an account"}]})
         self.repro_row("vague", "ready", {"outcome": "blocked", "needs": []})
         self.repro_row("odd", "ready", {"outcome": ["not_reproduced"], "evidence": {"a": 1}})
+        (self.repro_row("deep", "ready") / autopilot.REPRO_RESULT).write_text("[" * 16000)
+        self.repro_row("lone", "ready", {"outcome": "blocked", "needs": "db \ud800"})
         target = self.tmp / "elsewhere.json"
         target.write_text(json.dumps(no), encoding="utf-8")
         os.symlink(target, self.repro_row("link", "ready") / autopilot.REPRO_RESULT)
@@ -1146,7 +1149,7 @@ class ReproTests(Base):
         self.assertEqual((by_run["no"]["commit"], by_run["no"]["environment"], by_run["no"]["evidence"]),
                          ("abc", "py3.13", "passes on main"))
         self.assertEqual(by_run["blocked"]["needs"], "a DEV database; an account")
-        self.assertEqual({e["run_id"] for e in out["auto_declined"]}, {"no", "shape"})
+        self.assertEqual({e["run_id"] for e in out["auto_declined"]}, {"no"})
         # The item's own question tells the owner; there is no second notice.
         self.assertEqual(self.open_items("H1"), [])
         self.assertEqual(list((self.sr / "autopilot" / "worktrees").iterdir()), [])
@@ -1177,6 +1180,10 @@ class ReproTests(Base):
                        start_args={"denials": [{"tool": "Bash", "source": "policy"}]})
         self.tick(**self.kw())
         self.assertEqual([(r["outcome"], r["code"]) for r in self.results], [("failed", "denied")])
+        self.store().transition("old", ["ready"], "manual", error_code="clone_failed")
+        with self.assertRaisesRegex(autopilot.AutopilotError, "--review --note"):
+            autopilot.retry(self.sr, "old")
+        self.store().transition("old", ["manual"], "ready")
         self.results.clear()
         self.store().delete_run("old", ("ready",))
         (self.sr / "autopilot" / "repro-attempts.json").write_text(json.dumps({"b1": {"run_id": "gone"}}))
@@ -1378,7 +1385,8 @@ class HooksTests(DeliveryTestCase):
         self.ok("intake", "prep-record", bug["alias"], "--data", f"@{prep}", "--by", "agent")
         one, = hooks["intake_repro_pending"]()
         self.assertEqual((one["alias"], one["released"]), (bug["alias"], []))
-        res = hooks["intake_repro"](one["id"], {"outcome": "not_reproduced", "run_id": "run-1", "evidence": "passes"})
+        res = hooks["intake_repro"](one["id"], {"outcome": "not_reproduced", "run_id": "run-1", "evidence": "passes",
+                                               "basis": one["basis"]})
         self.assertEqual(res["status"], "declined")
         self.assertEqual(hooks["intake_repro_pending"](), [])
         # Reopened with new information it waits again at once, before it is processed again.

@@ -210,6 +210,11 @@ def last_tick_path(sr: Path) -> Path:
     return ap_dir(sr) / "last_tick.json"
 
 
+def ticked_within(sr: Path, seconds: float) -> bool:
+    age = _age_s((_read_last_tick(sr) or {}).get("at"), dt.datetime.now(dt.timezone.utc))
+    return age is not None and age <= seconds
+
+
 def _read_last_tick(sr: Path) -> dict | None:
     try:
         data = json.loads(last_tick_path(sr).read_text(encoding="utf-8"))
@@ -1558,7 +1563,7 @@ def _new_repro(c: _Ctx) -> None:
         _write_private(_attempts_path(c.sr), json.dumps(attempts))
         c.store.create_run(run_id, kind="background", status="queued", intake_ref=picked["id"],
                            task_type="repro", start_args={"autopilot": {"repro": {
-                               k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos")}}})
+                               k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos", "basis")}}})
         if _launch_row(c, c.store.get_run(run_id)) == "no_slot":  # nothing happened: not an attempt
             c.store.delete_run(run_id)
             del attempts[picked["id"]]
@@ -1583,7 +1588,8 @@ def _result_file(sr: Path, row: dict, name: str) -> dict | None:
         with os.fdopen(fd, "rb") as fh:
             raw = fh.read(MAX_RESULT_BYTES + 1)
         data = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_RESULT_BYTES else None
-    except (OSError, ValueError):
+        json.dumps(data, ensure_ascii=False).encode("utf-8")  # a lone surrogate could never be stored
+    except (OSError, ValueError, RecursionError):  # RecursionError: nested too deep
         return None
     return data if isinstance(data, dict) else None
 
@@ -1602,11 +1608,12 @@ def _needs_text(needs: Any) -> str:
 def _repro_outcome(row: dict, status: str, result: dict | None) -> dict:
     """How a repro run ended: `outcome`, `run_id`, `commit` and what the run wrote about it.
 
-    Only a run that finished, was refused nothing but a command's shape, and says itself that the bug did
+    Only a run that finished, was refused nothing, and says itself that the bug did
     not reproduce, with what it tried, is `not_reproduced` (which declines the bug). Everything else that is
     no reproduction is `blocked` (the run says what it needs) or `failed` (with a `code`)."""
     ap = _ap(_sa(row))
-    out: dict[str, Any] = {"run_id": row["run_id"], "commit": ap.get("commit")}
+    out: dict[str, Any] = {"run_id": row["run_id"], "commit": ap.get("commit"),
+                           "basis": (ap.get("repro") or {}).get("basis")}
     if status != "ready":
         return {**out, "outcome": "failed", "code": row.get("error_code") or status}
     result = result or {}
@@ -1621,7 +1628,7 @@ def _repro_outcome(row: dict, status: str, result: dict | None) -> dict:
         return {**out, "outcome": "reproduced"}
     if said == "blocked" and out.get("needs"):
         return {**out, "outcome": "blocked"}
-    if any(classify_denial(d) != "SKIP" for d in _sa(row).get("denials") or [] if isinstance(d, dict)):
+    if _sa(row).get("denials"):
         return {**out, "outcome": "failed", "code": "denied"}
     if said == "not_reproduced" and out.get("evidence"):
         return {**out, "outcome": "not_reproduced"}
@@ -2080,6 +2087,10 @@ def retry(state_root: Path | str, run_id: str) -> dict:
         raise AutopilotError(f"{run_id} still has a live process; `run stop` it first", "invalid")
     sa = _sa(row)
     ap = _ap(sa)
+    if ap.get("repro_done"):  # its result is on the item and its clone is gone
+        ref = ap["repro"].get("alias") or ap["repro"]["id"]
+        raise AutopilotError(f"{run_id} was the repro attempt of {ref}, whose result is already recorded; allow "
+                             f"another with `intake edit {ref} --review --note … --by <who>`", "invalid")
     # Only a recorded session can be resumed; a host whose agent exited before any session
     # (a launch failure) has nothing to resume, so the tick starts the run again.
     if row.get("session_id") or sa.get("session_id"):

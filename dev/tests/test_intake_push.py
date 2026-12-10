@@ -545,7 +545,12 @@ class ReproFirstTests(PushBase):
 
     def autopilot_on(self):
         write_json(self.state / "config" / "autopilot.json", {"enabled": True})
+        self.ticked(0)
         (self.tmp / "svc").mkdir(exist_ok=True)
+
+    def ticked(self, hours_ago):
+        at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours_ago)
+        write_json(self.state / "autopilot" / "last_tick.json", {"at": at.isoformat(timespec="seconds")})
 
     def bug(self, ref, digest=SUGGEST, *extra, requester=None):
         item = self.ok("intake", "add", "--source", "manual", "--ref", ref, "--title", f"bug {ref}", "--kind", "bug",
@@ -553,8 +558,13 @@ class ReproFirstTests(PushBase):
         self.record(item["alias"], digest, ptype="bug")
         return item
 
+    def basis(self, item):
+        _conf, q = self.inproc()
+        return intake_mod.repro_basis(q.load(item["id"])[0])
+
     def result(self, item, outcome, run_id="run-1", **fields):
         _conf, q = self.inproc()
+        fields.setdefault("basis", intake_mod.repro_basis(q.load(item["id"])[0]))
         return q.repro_result(item["id"], {"outcome": outcome, "run_id": run_id, **fields}, by="autopilot")
 
     def question(self, item):
@@ -661,7 +671,7 @@ class ReproFirstTests(PushBase):
                         q.prep_apply(args)
                     self.assertEqual(caught.exception.extra["blocked"], code)
                     # A kind correction is `prep-apply`'s own; `decide` sees the bug once the kind is changed.
-                    if decision == "accept" and rows[item["id"]]["kind"] == "bug":
+                    if decision == "accept" and rows[item["id"]].get("kind") == "bug":
                         with self.assertRaises(intake_mod.IntakeError) as caught:
                             q.decide(SimpleNamespace(
                                 id=item["id"], decision=decision, by="alice", priority="P1", reason="r", duplicate_of=None,
@@ -757,6 +767,43 @@ class ReproFirstTests(PushBase):
         other = self.bug("o2")
         self.ok("intake", "decide", other["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
         self.fails("intake", "edit", other["alias"], "--review", "--note", "x", "--by", "alice", code=1, error="state")
+
+    def test_a_run_never_declines_an_item_that_changed_since_it_started(self):
+        """A person's `needs_info` on a rule-matched bug without a prep, new information, or no basis at all."""
+        self.autopilot_on()
+        asked = self.ok("intake", "add", "--source", "manual", "--ref", "c1", "--title", "t", "--kind", "bug",
+                        "--repo", "svc")
+        noted, unknown = self.bug("c2"), self.bug("c3")
+        asked_basis, noted_basis = self.basis(asked), self.basis(noted)
+        self.ok("intake", "decide", asked["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        edited = self.ok("intake", "edit", noted["alias"], "--review", "--note", "only with 300 classes", "--by", "alice")
+        self.assertNotIn("repro_retry", edited)
+        for item, basis, status in ((asked, asked_basis, "needs_info"), (noted, noted_basis, "new"), (unknown, None, "new")):
+            res = self.result(item, "not_reproduced", evidence="passes", basis=basis)
+            self.assertEqual((res["status"], res["recorded"]), (status, True))
+            self.assertEqual(self.show(item)["repro_attempt"]["outcome"], "not_reproduced")
+        self.record(noted["alias"], SUGGEST, ptype="bug")
+        self.push()
+        self.assertIn("没有自动拒绝", self.question(noted)["body"])
+
+    def test_an_autopilot_that_does_not_run_holds_nothing_back(self):
+        self.autopilot_on()
+        item = self.bug("s1")
+        self.ticked(25)
+        self.assertEqual(self.push()["held"], [])
+        self.assertIn("超过一天没有运行", self.question(item)["body"])
+        self.ticked(1)
+        self.assertEqual(len(self.push()["held"]), 1)
+        write_json(self.state / "config" / "autopilot.json", {"enabled": True, "slots": {"background": 0}})
+        self.assertEqual(self.decide_rows()[0]["repro"]["code"], "autopilot_off")
+
+    def test_text_of_a_run_makes_no_link_in_the_question(self):
+        item = self.bug("x1")
+        self.result(item, "blocked", needs="[click](https://evil.example) `x`", evidence="![i](https://evil.example/i.png)")
+        self.push()
+        body = self.question(item)["body"]
+        self.assertNotIn("](http", body)
+        self.assertNotIn("`x`", body)
 
     def test_a_result_never_overrides_a_person_or_a_reproduction(self):
         later, fixed = self.bug("p1"), self.bug("p2")

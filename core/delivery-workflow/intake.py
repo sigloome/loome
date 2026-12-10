@@ -102,7 +102,7 @@ REPRO_CODE_LABELS = {
     "timeout": "执行超时", "stopped": "任务已停止", "runner": "执行器出错", "spawn_failed": "没能启动执行器",
     "quota_attempts": "额度重试次数用完", "autopilot_off": "自动流程未开启",
     "needs_one_repo": "条目需要指明唯一的仓库", "repo_not_resolvable": "本机找不到对应仓库",
-    "attempts_unreadable": "复现尝试记录读不出来",
+    "attempts_unreadable": "复现尝试记录读不出来", "autopilot_stopped": "自动流程超过一天没有运行",
 }
 EVIDENCE_SHOWN = 500  # characters of evidence in lists and questions; `show` has all of it
 ALL_SUGGESTED_LABEL = "全部按建议"
@@ -474,15 +474,32 @@ def decided_after_prep(item: dict) -> bool:
     for i, entry in enumerate(item.get("history") or []):
         if entry.get("event") == "prep_recorded":
             last_prep = i
-        elif "repro" in entry or (entry.get("state") == "new" and str(entry.get("by")).startswith("rule:")):
-            continue  # a recorded reproduction or a rule waiting for one decides nothing
-        elif entry.get("state"):
+        elif _decides(entry):
             last_state = i
     return last_state > last_prep >= 0
 
 
+def _decides(entry: dict) -> bool:
+    """Whether a history entry changed the item's state; a recorded reproduction or a rule that waits for
+    one decides nothing."""
+    return bool(entry.get("state")) and "repro" not in entry and not (
+        entry["state"] == "new" and str(entry.get("by")).startswith("rule:"))
+
+
+def repro_basis(item: dict) -> str:
+    """What a repro run was started on: the item's content and every decision taken on it so far. A run
+    declines a bug only while this is unchanged."""
+    decisions = sum(1 for h in item.get("history") or [] if _decides(h))
+    return f"{fingerprint(item)}:{item['status']}:{decisions}"
+
+
 def _one_line(text) -> str:
     return " ".join(str(text or "").split())
+
+
+def _run_text(text) -> str:
+    """Text a repro run wrote, as one line that makes no link, image or code span in a card."""
+    return _one_line(text).replace("`", "'").replace("](", "] (").replace("<", "‹")
 
 
 def _suggestion_text(row: dict) -> str:
@@ -500,7 +517,7 @@ def _repro_lines(row: dict) -> list[str]:
     repro = row.get("repro")
     if not repro:
         return []
-    code, evidence = repro.get("code"), _one_line(repro.get("evidence"))
+    code, evidence = repro.get("code"), _run_text(repro.get("evidence"))
     why = REPRO_CODE_LABELS.get(code, code)
     if repro["state"] == "recorded":
         return [f"复现：已复现。{evidence}"]
@@ -508,8 +525,8 @@ def _repro_lines(row: dict) -> list[str]:
         return [f"复现：没有自动复现（{why}）"]
     if repro["state"] == "waiting":
         return ["复现：等待自动复现"]
-    text = {"blocked": f"自动复现做不了，缺少：{_one_line(repro.get('needs'))}",
-            "not_reproduced": "自动复现没有复现出来",
+    text = {"blocked": f"自动复现做不了，缺少：{_run_text(repro.get('needs'))}",
+            "not_reproduced": "自动复现没有复现出来；运行期间条目有了新的信息或决定，所以没有自动拒绝",
             "failed": f"自动复现没有得出结论（{why}）"}[repro["state"]]
     return [f"复现：{text}" + (f"。运行记录：{evidence}" if evidence else ""),
             f"补充信息后可再自动复现一次：`{reopen_command(row)}`"]
@@ -1063,7 +1080,7 @@ class Intake:
                 item["regressed_from"] = fixed_in
                 # Clear fixed_in/fixed_in_at so a subsequent close without a new fixed_in won't loop.
                 for key in ("decided_at", "duplicate_of", "rule_match", "fixed_in", "fixed_in_at",
-                            "archived_at", "archived_reason"):
+                            "archived_at", "archived_reason", "reason_code"):
                     item.pop(key, None)
                 item["history"].append({
                     "at": ts,
@@ -1559,8 +1576,9 @@ class Intake:
 
         `reproduced` records the reproduction like `repro`. `not_reproduced` declines the item with the
         reason code `cannot_reproduce`; nobody outside is told, so the record names the other reporters. Any
-        other outcome only stays on the item, whose question then goes to the owner (`asks_owner`). The same
-        run is recorded once, and a decision a person took meanwhile stands."""
+        other outcome only stays on the item, whose question then goes to the owner (`asks_owner`), and so does
+        `not_reproduced` when the item changed since the run started (`basis`, from `repro_basis`): the run did
+        not see the new information, and a decision a person took meanwhile stands. The same run is recorded once."""
         outcome = result.get("outcome")
         if outcome not in REPRO_OUTCOMES or not result.get("run_id"):
             raise IntakeError("a repro result needs a known outcome and its run id", "usage")
@@ -1571,8 +1589,9 @@ class Intake:
             if (item["status"] not in OPEN_STATES or item.get("repro")
                     or item.get("repro_attempt") or result["run_id"] in (item.get("repro_released") or [])):
                 return {**out, "status": item["status"], "recorded": False, "asks_owner": True, "_unchanged": True}
+            unchanged = result.get("basis") == repro_basis(item) and item["status"] in ("new", "needs_info")
             ts = now()
-            attempt = {k: v for k, v in result.items() if v}
+            attempt = {k: v for k, v in result.items() if v and k != "basis"}
             attempt.update(at=ts, by=by)
             if outcome == "reproduced":
                 attempt.pop("outcome")
@@ -1582,8 +1601,7 @@ class Intake:
             item["updated_at"] = ts
             item["history"].append({"at": ts, "by": by, "event": "repro_attempted", "outcome": outcome,
                                     "run_id": result["run_id"]})
-            undecided = item["status"] == "new" or (item["status"] == "needs_info" and not decided_after_prep(item))
-            if outcome == "not_reproduced" and undecided:
+            if outcome == "not_reproduced" and unchanged:
                 others = self.other_reporters(item)
                 if others:
                     attempt["reporters_not_told"] = others

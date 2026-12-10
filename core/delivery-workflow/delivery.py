@@ -1065,12 +1065,18 @@ def resolve_repo(root: Path, name: str) -> Path | None:
     return sibling.resolve() if sibling.is_dir() else None
 
 
+TICK_STALE_S = 24 * 3600  # an autopilot that has not ticked for a day holds no bug back
+
+
 def repro_cannot(conf, sr):
     """item -> why the autopilot of this machine will not reproduce a bug (a code), None when it will."""
     off = None
     try:
-        if sr is None or not autopilot_config.load(sr).get("enabled"):
+        settings = autopilot_config.load(sr) if sr is not None else {}
+        if not settings.get("enabled") or settings["slots"]["background"] <= 0:
             off = "autopilot_off"
+        elif not autopilot_mod.ticked_within(sr, TICK_STALE_S):
+            off = "autopilot_stopped"
         elif not autopilot_mod.attempts_readable(sr):
             off = "attempts_unreadable"
     except autopilot_config.AutopilotConfigError:
@@ -1195,9 +1201,10 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
         now=now_dt)
     out["overview"] = overview["id"]
     try:
-        hitl_items.notify(sr, overview, **ctx)
+        action = hitl_items.notify(sr, overview, **ctx).get("action")
         out["flushed"] = hitl_items.flush(sr, **ctx)
-        if unannounced and _outlet_took(sr, overview["id"]):  # otherwise the next push names them again
+        # `drop` is the owner's own policy: nothing to repeat.
+        if unannounced and (action == "drop" or _outlet_took(sr, overview["id"])):  # otherwise the next push names them again
             for item in unannounced:
                 q.mark_announced(item["id"], now_dt.astimezone(dt.timezone.utc).isoformat(timespec="seconds"))
     finally:
@@ -2043,7 +2050,7 @@ def autopilot_hooks(a) -> dict:
             priority = (match.get("priority") if rule else None) or intake.fresh_digest(item).get("priority")
             out.append({"id": item["_id"], "alias": item.get("_alias"), "title": item.get("title"),
                         "kind": "bug", "summary": item.get("summary"), "repos": list(item.get("repos") or []),
-                        "released": list(item.get("repro_released") or []),
+                        "released": list(item.get("repro_released") or []), "basis": intake.repro_basis(item),
                         "_order": (priority or item.get("priority") or "P9", item.get("received_at") or "")})
         out.sort(key=lambda i: i.pop("_order"))
         return out
