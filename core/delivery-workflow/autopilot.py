@@ -934,16 +934,25 @@ def _secret_reason(c: _Clone, commit: str, excl: list[str], first: str | None, n
                 .decode().splitlines()]
         blobs = [i[0] for i in info if len(i) == 3 and i[1] == "blob"]
         sizes = [int(i[2]) for i in info if len(i) == 3 and i[1] == "blob"]
-        small = [s for s, n in zip(blobs, sizes) if n <= MAX_SCAN_BYTES]
-        data = c.git("cat-file", "--batch", input="".join(f"{s}\n" for s in small).encode()) if small else b""
-        pos = 0
-        while pos < len(data):
-            end = data.index(b"\n", pos)
-            size = int(data[pos:end].split()[2])
-            body = data[end + 1:end + 1 + size]
-            pos = end + 1 + size + 1
-            if signals._PEM_RE.search(body.decode("utf-8", "replace")):
-                return "secret_content"
+        batches, cur, total = [], [], 0  # read in batches of at most 64 MiB, so memory stays bounded
+        for sha, n in zip(blobs, sizes):
+            if n <= MAX_SCAN_BYTES:
+                if total + n > 64 << 20 and cur:
+                    batches.append(cur)
+                    cur, total = [], 0
+                cur.append(sha)
+                total += n
+        batches.append(cur)
+        for batch in batches:
+            data = c.git("cat-file", "--batch", input="".join(f"{s}\n" for s in batch).encode()) if batch else b""
+            pos = 0
+            while pos < len(data):
+                end = data.index(b"\n", pos)
+                size = int(data[pos:end].split()[2])
+                body = data[end + 1:end + 1 + size]
+                pos = end + 1 + size + 1
+                if signals._PEM_RE.search(body.decode("utf-8", "replace")):
+                    return "secret_content"
     return None
 
 
@@ -982,12 +991,14 @@ def _unsaved(c: _Clone, repo: str, handled_head: bool) -> dict:
     cands: dict[str, str] = {}
     if head and not handled_head:
         cands["HEAD"] = head
-    refs = c.git("for-each-ref", "--format=%(objectname) %(objecttype) %(refname)", "refs/heads", "refs/tags",
-                 "refs/stash").decode().splitlines()
+    refs = c.git("for-each-ref", "--format=%(objectname) %(objecttype) %(refname)").decode().splitlines()
     refs += [f"{s} commit refs/stash@{{{i}}}" for i, s in enumerate(  # older stashes are only in the stash's reflog
         c.git("reflog", "show", "--format=%H", "refs/stash", ok=(0, 128)).decode().split())]
+    held_tips = set(real_tips)
     for line in refs:
         sha, kind, name = line.split(" ", 2)
+        if sha in held_tips or name.startswith(("refs/remotes/", "refs/replace/", "refs/loome-save/")):
+            continue  # the repository has this very tip (the clone copied it), or it is not work
         if kind not in ("commit", "tag"):
             raise _SaveError("unsupported_ref", f"{name} points at a {kind}")
         peeled = c.git("rev-parse", "--verify", "-q", f"{sha}^{{commit}}", ok=(0, 1)).decode().strip()
@@ -2030,7 +2041,8 @@ def _save_line(row: dict) -> str | None:
     """Where a run folder's work was saved, or why the folder was kept (`start_args.autopilot.save`)."""
     save = _ap(_sa(row)).get("save") or {}
     if save.get("state") == "saved":
-        return f"saved as {save.get('ref')} (restore: git branch <name> {save.get('ref')})"
+        return (f"saved as {save.get('ref')} (restore: git branch <name> {save.get('ref')})"
+                + (f"; folder kept: {save['reason']}" if save.get("reason") else ""))
     if save.get("state") == "kept":
         return f"folder kept: {save.get('reason')}"
     return "nothing to save, folder removed" if save.get("state") == "nothing" else None

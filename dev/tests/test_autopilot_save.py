@@ -481,8 +481,8 @@ class MovedOnTests(SaveBase):
         path = self.manual()
         self.advance_real()
         row = self.row("r1")
-        item = autopilot._Items(self.sr, {}, autopilot._utcnow()).h6(row, "manual")
-        self.assertIn("0 commit(s) not in the repository", item["body"])
+        report = autopilot._work_report(row, row["start_args"]["autopilot"])
+        self.assertEqual((report["commits"], report["files"]), (0, 0))
         self.answer(SAVE)
         self.tick()
         self.assertFalse(path.exists())
@@ -518,6 +518,38 @@ class SecretNameTests(SaveBase):
         self.tick()
         self.assertTrue(path.exists())
         self.assertEqual(self.save_of()["reason"], "secret_path")
+
+
+class RefKindTests(SaveBase):
+    def test_ap_save_ac3_a_tag_the_repository_already_has_never_blocks_a_save(self):
+        """[AP-SAVE.AC3] a repository tag that points at a blob is copied into every clone and is not the run's work."""
+        path = self.manual()
+        real = self.real()
+        blob = out("hash-object", "-w", "a.txt", cwd=real).strip()
+        git("tag", "-a", "-m", "m", "keytag", blob, cwd=real)
+        git("fetch", "-q", "--tags", str(real), cwd=path)
+        self.assertIn("keytag", out("tag", "--list", cwd=path))
+        (path / "n.txt").write_text("n")
+        self.answer(SAVE)
+        self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(show_bytes(real, self.save_of()["ref"], "n.txt"), b"n")
+
+    def test_ap_save_ac3_notes_and_custom_refs_are_saved(self):
+        """[AP-SAVE.AC3] refs outside heads and tags that hold commits the repository lacks."""
+        path = self.manual()
+        git("checkout", "-q", "--detach", cwd=path)
+        (path / "c.txt").write_text("c")
+        git("add", ".", cwd=path)
+        git("commit", "-q", "-m", "custom", cwd=path)
+        out("update-ref", "refs/custom/x", "HEAD", cwd=path)
+        tip = out("rev-parse", "HEAD", cwd=path).strip()
+        git("checkout", "-q", "autopilot/x", cwd=path)
+        self.answer(SAVE)
+        self.tick()
+        self.assertFalse(path.exists())
+        self.assertEqual(subprocess.run(["git", "-C", str(self.real()), "merge-base", "--is-ancestor", tip,
+                                         self.save_of()["ref"]]).returncode, 0)
 
 
 class StashAndEpisodeTests(SaveBase):
