@@ -16,6 +16,7 @@ Standard library only. Every command goes through `run`, so tests can replace it
 from __future__ import annotations
 
 import fnmatch
+import os
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,7 @@ SAFETY_PATHS = (
     "adapters/*/hook_bridge.py",       # host hook bridges
     "*permissions.json",               # permission rules and allowlists
     "*permissions.py",
+    "core/environments/*",             # environment profiles: their permission rules
     "adapters/*/pointers.json",        # host settings pointers (hooks, sandbox, permission settings)
     "adapters/*/adapter.py",           # renders host settings
     "adapters/*/runner/*",             # sandbox and permission flags of agent runs
@@ -113,7 +115,8 @@ def _fail(code: str, detail: str = "", **extra) -> dict:
 
 def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | None = None) -> dict:
     """Rebase, check, review, fast-forward, push and reinstall. `{"ok": True, "sha": ...}` or a failure
-    (`code`, `detail`; `sha` once `main` moved; `review`, the kept verdict). Nothing is forced; a failure leaves `main` as is
+    (`code`, `detail`; `sha` once `main` moved; `review`, the kept verdict; `check`, the check's PASS line;
+    `branch_kept`, whether the local branch is still there). Nothing is forced; a failure leaves `main` as is
     unless the code says it was merged."""
     repo = Path(repo)
     home = home or Path.home()
@@ -143,7 +146,7 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
     tmp = Path(tempfile.mkdtemp(prefix="loome-self-apply-"))
     wt = tmp / "wt"
     try:
-        added = git("worktree", "add", "--detach", str(wt), branch)
+        added = git("worktree", "add", "--detach", str(wt), f"refs/heads/{branch}")
         if added.returncode != 0:
             return _fail("worktree_failed", _tail(added))
         tip = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
@@ -169,7 +172,7 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
         reviewed = review_gate(repo, base, sha)
         if reviewed.get("ok") is not True:
             return reviewed
-        kept = {"review": reviewed["review"]}
+        kept = {"review": reviewed["review"], "check": next(ln for ln in check.stdout.splitlines() if PASS_LINE in ln)}
         problem = moved(base)  # and the review too: only what was reviewed, onto what it was reviewed against
         if problem:
             return {**problem, **kept}
@@ -181,9 +184,11 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
     finally:
         git("worktree", "remove", "--force", str(wt))
         shutil.rmtree(tmp, ignore_errors=True)
-    if git("rev-parse", f"refs/heads/{branch}").stdout.strip() == tip:  # commits added meanwhile are not merged
-        git("branch", "-D", branch)  # merged as rebased commits; the local ref is no longer needed
-    pushed = git("push", "origin", "main", timeout=STEP_TIMEOUT)
+    # Merged as rebased commits, so the local ref is no longer needed, unless it gained commits meanwhile.
+    # Git also keeps a branch that is checked out in a worktree.
+    gone = git("rev-parse", f"refs/heads/{branch}").stdout.strip() == tip and git("branch", "-D", branch).returncode == 0
+    kept["branch_kept"] = not gone
+    pushed = git("push", "origin", f"{sha}:refs/heads/main", timeout=STEP_TIMEOUT)  # only what was reviewed
     if pushed.returncode != 0:
         return _fail("push_failed", _tail(pushed), sha=sha, **kept)
     py, installed = sys.executable, home / ".loome" / "install" / "loome.py"
@@ -209,7 +214,11 @@ def for_command(repo: Path | None, branch: str) -> dict:
     known = _run(["git", "-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], 60)
     if branch == "main" or known.returncode != 0:
         raise SelfApplyError("usage", f"{branch!r} is not a local branch of {repo} to merge into main")
-    out = apply(repo, branch)
+    os.chdir(Path.home())  # `doctor` and the state root choose their install from the directory
+    try:
+        out = apply(repo, branch)
+    except Exception as exc:  # noqa: BLE001 - the caller gets a code, as in the tick
+        raise SelfApplyError("apply_error", f"{type(exc).__name__}: {exc}") from exc
     if not out["ok"]:
         raise SelfApplyError(out["code"], out["detail"],
                              **{k: v for k, v in out.items() if k not in ("ok", "code", "detail")})

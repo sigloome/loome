@@ -260,6 +260,37 @@ class ApplyTests(Base):
         out = self.apply()
         self.assertTrue(out["ok"], out)
         self.assertEqual(git(self.repo, "rev-parse", "autopilot/x"), late)
+        self.assertTrue(out["branch_kept"])
+
+    def test_self_apply_ac15_a_branch_checked_out_in_a_worktree_is_reported_as_kept(self):
+        """[SELF-APPLY.AC15] git keeps a branch a worktree holds; the result says so."""
+        self.branch()
+        git(self.repo, "worktree", "add", "-q", str(self.tmp / "dev"), "autopilot/x")
+        out = self.apply()
+        self.assertTrue(out["ok"] and out["branch_kept"], out)
+
+    def test_self_apply_ac15_a_tag_of_the_same_name_is_not_applied(self):
+        """[SELF-APPLY.AC15] the branch is applied, not a tag that shadows its name."""
+        self.branch()
+        git(self.repo, "tag", "autopilot/x", "main")
+        out = self.apply()
+        self.assertTrue(out["ok"], out)
+        self.assertTrue((self.repo / "b.txt").is_file())
+        self.assertFalse(out["branch_kept"])
+
+    def test_self_apply_ac15_only_the_reviewed_commit_is_pushed(self):
+        """[SELF-APPLY.AC15] a commit that lands on the local main just before the push stays local."""
+        self.branch()
+        real = self.run_cmd
+
+        def run(argv, timeout):
+            if "push" in argv:
+                self.advance_main()
+            return real(argv, timeout)
+
+        out = self_apply.apply(self.repo, "autopilot/x", run=run, home=self.home)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(self.origin_main(), out["sha"])
 
 
 class CommandTests(Base):
@@ -270,6 +301,7 @@ class CommandTests(Base):
         record = self.home / ".loome" / "local" / "install-source.json"
         record.parent.mkdir(parents=True, exist_ok=True)
         record.write_text(json.dumps({"path": str(self.repo)}), encoding="utf-8")
+        self.addCleanup(os.chdir, os.getcwd())
         out = io.StringIO()
         real = self_apply.apply
         with mock.patch.object(self_apply, "apply",
@@ -279,9 +311,16 @@ class CommandTests(Base):
         return code, json.loads(out.getvalue())
 
     def test_self_apply_ac16_command_applies_a_branch_of_the_recorded_checkout(self):
-        """[SELF-APPLY.AC16] the command checks, reviews, merges, pushes and reinstalls, whatever the directory."""
+        """[SELF-APPLY.AC16] the command checks, reviews, merges, pushes and reinstalls; the reinstall
+        steps and the review record choose their install from the directory, so they run in the home directory."""
         self.branch(name="feat/x")
+        real, seen = self.run_cmd, []
+        self.run_cmd = lambda argv, timeout: (seen.append(Path.cwd()), real(argv, timeout))[1]
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
         code, env = self.command("feat/x")
+        self.assertEqual(set(seen), {self.home.resolve()})
+        self.assertIn("1 tests, 0 skipped", env["data"]["check"])
         self.assertEqual(code, 0, env)
         self.assertEqual(self.origin_main(), env["data"]["sha"])
         self.assertTrue(env["data"]["review"])
@@ -316,11 +355,33 @@ class CommandTests(Base):
         self.assertEqual(caught.exception.code, 2)
         self.assertEqual(self.calls, [])
 
-    def test_self_apply_ac18_only_the_scoped_command_is_allowed(self):
-        """[SELF-APPLY.AC18] the policy allows the command and still asks before a raw push."""
+    def test_self_apply_ac16_command_reports_failures_as_an_envelope(self):
+        """[SELF-APPLY.AC16] a failed push names the merged commit; a missing checkout and a crash are errors too."""
+        self.branch(name="feat/x")
+        self.fail_step = "push"
+        code, env = self.command("feat/x")
+        self.assertEqual((code, env["error"]["code"]), (1, "push_failed"))
+        self.assertEqual(env["error"]["sha"], git(self.repo, "rev-parse", "main"))
+        with mock.patch.object(self_apply, "apply", side_effect=OSError("disk full")):
+            self.branch(name="feat/y", files=(("y.txt", "y\n"),))
+            with self.assertRaises(self_apply.SelfApplyError) as caught:
+                self_apply.for_command(self.repo, "feat/y")
+        self.assertEqual(caught.exception.code, "apply_error")
+        for nowhere in (None, self.tmp):
+            with self.assertRaises(self_apply.SelfApplyError) as caught:
+                self_apply.for_command(nowhere, "feat/y")
+            self.assertEqual(caught.exception.code, "no_checkout")
+
+    def test_self_apply_ac18_only_the_owners_environment_allows_the_command(self):
+        """[SELF-APPLY.AC18] it runs the branch's tests, so only the `local` profile allows it; a raw push asks."""
+        rule = ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "self-apply"]
+        holders = [p.name for p in (REPO / "core" / "environments").glob("*.json")
+                   if rule in json.loads(p.read_text(encoding="utf-8")).get("permissions", {}).get("commands", {}).get("allow", [])]
+        self.assertEqual(holders, ["local.json"])
         commands = json.loads((REPO / "core" / "permissions.json").read_text(encoding="utf-8"))["commands"]
-        self.assertIn(["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "self-apply"], commands["allow"])
+        self.assertNotIn(rule, commands["allow"])
         self.assertIn(["git", "push"], commands["ask"])
+        self.assertEqual(self_apply.guard_hits(["core/environments/local.json"]), ["core/environments/local.json"])
 
 
 class ReviewTests(Base):
