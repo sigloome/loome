@@ -86,7 +86,7 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
     if mode == "prompt":
         event = "user_prompt"
         text = _first_str(payload, "prompt", "user_prompt", "message")
-        if ledger_mod.is_noise(text):
+        if str(payload.get("source")) in ledger_mod.MACHINE_SOURCES or ledger_mod.is_noise(text):
             return False
     elif mode == "stop":
         event = "assistant_stop"

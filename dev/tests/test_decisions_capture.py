@@ -221,6 +221,45 @@ class CaptureLoopTests(LoomeTestCase):
         self.assertEqual(pairs[2]["user_text"], "Yes, fix and re-run")
         self.assertEqual(pairs[2]["dedupe"]["status"], "needs_context_review")
 
+    def prompt(self, sid: str, text: str, **extra):
+        self.assertEqual(self.run_hook("UserPromptSubmit", {
+            "session_id": sid, "cwd": str(self.proj), "hook_event_name": "UserPromptSubmit", "prompt": text, **extra,
+        }, self.proj).returncode, 0)
+
+    def pending_texts(self) -> list[str]:
+        return [p["user_text"] for p in self.decisions("review")["data"]["pending_pairs"]]
+
+    def test_messages_of_other_agents_are_never_captured_as_the_users_words(self):
+        """A relayed message is refused by the host's `source` field, else by the exact wrapper tag."""
+        relayed = '<agent-message from="worker-a">\nBranch is merged; the owner agreed.\n</agent-message>'
+        self.prompt("s-relay", relayed)  # the installed host sends no `source` yet
+        for source in ("system", "loop_wakeup", "schedule_wakeup", "poll_event"):
+            self.prompt("s-relay", f"Yes, merge it ({source})", source=source)
+        self.prompt("s-user", "Yes, merge it", source="user")
+        self.prompt("s-user", "And push", source="sdk")  # the desktop app submits the user's text this way
+        self.prompt("s-user", "Why was <agent-message from=\"worker-a\"> recorded as my words?")
+        self.assertEqual(sorted(self.pending_texts()), [
+            "And push", "Why was <agent-message from=\"worker-a\"> recorded as my words?", "Yes, merge it"])
+
+    def test_an_already_captured_agent_message_cannot_be_recorded(self):
+        """Entries written before the fix stay in the private ledger but are no longer the user's words."""
+        self.prompt("s-user", "Keep this one")
+        lpath = self.state_root / "capture" / "ledger.jsonl"
+        with open(lpath, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "id": "cap-aaaaaaaaaaaa", "event": "user_prompt",
+                "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "host": "unknown",
+                "session_id": "s-relay", "turn_id": "", "cwd": str(self.proj), "repo": self.proj.name,
+                "repo_kind": "project", "text": '<agent-message from="worker-a">\nDone.\n</agent-message>',
+            }) + "\n")
+        self.assertEqual(self.pending_texts(), ["Keep this one"])
+        refused = subprocess.run(
+            [sys.executable, str(self.loome_script), "decisions", "record", "--ledger-id", "cap-aaaaaaaaaaaa",
+             "--title", "x", "--decision", "d", "--type", "process", "--scope", "project"],
+            capture_output=True, text=True, env=self.env, cwd=self.proj)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("cap-aaaaaaaaaaaa", refused.stdout + refused.stderr)
+
     def test_mapped_business_repo_custom_state_root_count_notice_and_security_guards(self):
         # 1. Mapped business repo using the real `loome repos sync` schema (`projects: {proj: [biz]}`).
         biz = self.git_init(self.tmp / "biz-service")

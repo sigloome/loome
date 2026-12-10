@@ -42,6 +42,7 @@ NOISE_PREFIXES = (
     "<system-reminder>",
     "<task-notification>",
     "<cross-session-message",
+    "<agent-message ",
     "<artifact-content-authored-by-others",
     "<command-name>",
     "<local-command-",
@@ -49,6 +50,9 @@ NOISE_PREFIXES = (
     "[Request interrupted by user",
 )
 RELAY_PREAMBLE_RE = re.compile(r"^Another \S+ session sent a message:")
+# Values of the prompt hook's `source` field that name a machine-injected turn (Claude Code documents
+# it as rolling out, so a payload may omit it; then only the wrapper tags above tell).
+MACHINE_SOURCES = frozenset({"system", "loop_wakeup", "schedule_wakeup", "poll_event"})
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -348,7 +352,9 @@ def append_entry(state_root: Path, entry: dict, *, retention_days: int = RETENTI
 
 
 def read_entries(state_root: Path, *, max_age_days: int | None = RETENTION_DAYS,
-                 now_dt: datetime | None = None) -> list[dict]:
+                 now_dt: datetime | None = None, with_noise: bool = False) -> list[dict]:
+    """Ledger entries, oldest first. A `user_prompt` that is noise (captured before its wrapper was
+    known) is left out, so it is neither reviewed nor recorded as the user's words; `with_noise` keeps it."""
     path = ledger_path(state_root)
     if path.is_symlink() or not path.is_file():
         return []
@@ -372,6 +378,8 @@ def read_entries(state_root: Path, *, max_age_days: int | None = RETENTION_DAYS,
             dt = parse_ts(item.get("ts"))
             if dt is not None and dt < cutoff:
                 continue
+        if not with_noise and item.get("event") == "user_prompt" and is_noise(item.get("text")):
+            continue
         out.append(item)
     return out
 
@@ -448,7 +456,7 @@ def _prune_unlocked(state_root: Path, *, retention_days: int = RETENTION_DAYS,
     path = ledger_path(state_root)
     if path.is_symlink() or not path.is_file():
         return {"kept": 0, "dropped": 0, "retention_days": retention_days}
-    all_entries = read_entries(state_root, max_age_days=None)
+    all_entries = read_entries(state_root, max_age_days=None, with_noise=True)
     cutoff = (now_dt or now_utc()) - timedelta(days=retention_days)
     kept = []
     for e in all_entries:
