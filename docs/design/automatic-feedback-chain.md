@@ -172,8 +172,9 @@ stateDiagram-v2
 | Source | Read by | Live (with hooks) | After the fact (without) |
 | --- | --- | --- | --- |
 | tool errors | host adapter | `post_tool_use` (and the host's tool-failure event where it has one) | transcript reader |
-| permission prompts, "continue" nudges | host adapter | the host's permission event where exposed | transcript reader (what `auditing-permission-prompts` does today) |
-| user corrections | host adapter | none (the prompt hook records no corrections) | transcript reader, interrupt events only (Claude Code, Codex); Antigravity records none |
+| permission prompts | host adapter | the host's permission event where exposed | transcript reader (what `auditing-permission-prompts` does today) |
+| "continue" nudges | none | none: recording them automatically was dropped (a short reply is usually an ordinary answer); `auditing-permission-prompts` lists candidates in its on-demand report for a model to review, and `nudge` events already stored are still read | none |
+| user corrections | host adapter | none (no prompt hook) | transcript reader, interrupt events only (Claude Code, Codex); Antigravity records none |
 | bot failures and thumbs | bot run dirs, `feedback.jsonl` | — | reconcile reads them |
 | test regressions, flakes | `testrun` records | — | reconcile reads them |
 | review findings | the review's structured findings | — | reconcile reads them |

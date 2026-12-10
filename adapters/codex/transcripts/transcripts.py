@@ -204,21 +204,7 @@ def count(path: Path) -> dict:
 
 # --- automatic feedback chain: signal event emission (design §5.1, §12 step 3) ---
 
-_SHORT_REPLY_MAX_LEN = 20
 _NONZERO_EXIT_RE = re.compile(r"(?:^|\n)\s*(?:Process exited with code|exit code[: ]+)\s*([1-9]\d*)", re.I)
-
-
-def _is_short_reply(text: str) -> bool:
-    s = text.strip()
-    return bool(s) and len(s) <= _SHORT_REPLY_MAX_LEN and not s.startswith(("/", "<"))
-
-
-def _parse_tool_args(raw) -> dict:
-    try:
-        args = json.loads(raw) if isinstance(raw, str) else (raw or {})
-    except (ValueError, TypeError):
-        return {}
-    return args if isinstance(args, dict) else {}
 _SHELL_TOOLS = ("shell", "exec_command", "bash", "run_shell", "local_shell")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _AUTH_HDR_RE = re.compile(r"(?i)(authorization[\s:=]+(?:(?:bearer|basic|token)\s+))[^\s\"',;]+")
@@ -304,9 +290,6 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
     derived_repo = repo if repo is not None else (Path(meta["cwd"]).name if meta.get("cwd") else "")
     call_info: dict[str, tuple[str, str]] = {}
     events: list[dict] = []
-    after_agent_turn = False
-    last_tool_kind: str | None = None
-    has_wrap_ask = False
 
     for rec in read_jsonl(path):
         ts = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else ""
@@ -322,9 +305,6 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                     "subject_version": subject_version,
                     "detail": "user interrupted agent turn",
                 })
-                after_agent_turn = False
-                last_tool_kind = None
-                has_wrap_ask = False
             elif et.endswith(APPROVAL_SUFFIX):
                 tool_kind = et[: -len(APPROVAL_SUFFIX)] or "unknown"
                 events.append({
@@ -337,18 +317,8 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
             pt = p.get("type")
             if pt in ("function_call", "custom_tool_call"):
                 cid = p.get("call_id") or p.get("id")
-                name = str(p.get("name") or "unknown")
-                raw_args = p.get("arguments") or p.get("input")
                 if cid:
-                    call_info[str(cid)] = (name, _extract_cmd_head(raw_args))
-                after_agent_turn = True
-                if name.startswith(QUESTION_TOOL_PREFIX):
-                    last_tool_kind = "question"
-                elif name == "ExitPlanMode":
-                    last_tool_kind = "plan"
-                else:
-                    last_tool_kind = "other"
-                has_wrap_ask = name.endswith("wrap_up") and bool(_parse_tool_args(raw_args).get("ask"))
+                    call_info[str(cid)] = (str(p.get("name") or "unknown"), _extract_cmd_head(p.get("arguments")))
             elif pt in ("function_call_output", "custom_tool_call_output"):
                 cid = str(p.get("call_id") or p.get("id") or "")
                 tname, chead = call_info.get(cid, ("unknown", ""))
@@ -366,31 +336,4 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                         "subject_version": subject_version,
                         "detail": _redact_text(f"{tname}: {out_text}"),
                     })
-            elif pt == "message" and p.get("role") == "assistant":
-                if _text(p.get("content")).strip():
-                    after_agent_turn = True
-                    last_tool_kind = None
-            elif pt == "message" and p.get("role") == "user":
-                text = _text(p.get("content")).lstrip()
-                if not text or text.startswith(INJECTED_PREFIXES) \
-                        or text.startswith(ATTACHMENT_PREFIXES):
-                    continue
-                if text.startswith(QUESTION_REPLY_PREFIX):
-                    after_agent_turn = False
-                    last_tool_kind = None
-                    has_wrap_ask = False
-                    continue
-                stripped = text.strip()
-                if (after_agent_turn and not has_wrap_ask
-                        and last_tool_kind not in ("question", "plan")
-                        and _is_short_reply(stripped)):
-                    events.append({
-                        "at": ts, "host": "codex", "session": session_id, "repo": derived_repo,
-                        "kind": "nudge", "features": {"mech": "short_reply_after_stop"},
-                        "subject_version": subject_version,
-                        "detail": "short user reply after agent stop without structured question",
-                    })
-                after_agent_turn = False
-                last_tool_kind = None
-                has_wrap_ask = False
     return events

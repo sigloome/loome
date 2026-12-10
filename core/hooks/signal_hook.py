@@ -4,10 +4,6 @@
 Modes (argv[1]):
   tool          - post_tool_use hook: records tool errors when tool_response signals an error.
   tool-failure  - post_tool_use_failure hook: records explicit tool failures.
-  prompt        - user_prompt_submit hook: records a structural nudge when a short reply follows an
-                  agent stop that did not end in a structured question, read from the bounded tail of
-                  the transcript the host passes (`transcript_path`); no transcript, no nudge. Never
-                  stores raw text.
   permission    - permission_request hook: records permission prompt events.
 
 Privacy (design §5.4):
@@ -40,132 +36,6 @@ import signals as sig_mod  # noqa: E402
 SIGNALS_ON_PRESETS = ("standard@1", "full@1")
 INTERACTIVE_DECISION_TOOLS = ("AskUserQuestion",)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-STRUCTURED_QUESTION_TOOLS = ("AskUserQuestion", "ExitPlanMode", "ask_question")
-STRUCTURED_QUESTION_PREFIXES = ("request_user_input",)
-SHORT_REPLY_MAX_LEN = 20
-TRANSCRIPT_TAIL_BYTES = 128 * 1024
-
-
-def _is_structured_question_tool(name: str, args: dict) -> bool:
-    if name in STRUCTURED_QUESTION_TOOLS or name.startswith(STRUCTURED_QUESTION_PREFIXES):
-        return True
-    return name.endswith("wrap_up") and bool(args.get("ask"))
-
-
-def _is_short_reply_candidate(text: str) -> bool:
-    """Structural check only: non-empty reply <= SHORT_REPLY_MAX_LEN, excluding protocol commands/tags."""
-    s = text.strip()
-    return bool(s) and len(s) <= SHORT_REPLY_MAX_LEN and not s.startswith(("/", "<"))
-
-
-def _block_text(content) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(b.get("text") or "" for b in content
-                       if isinstance(b, dict) and isinstance(b.get("text"), str))
-    return ""
-
-
-def _tool_args(raw) -> dict:
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            return {}
-    return raw if isinstance(raw, dict) else {}
-
-
-def _transcript_steps(rec: dict):
-    """Yield ("agent_text",), ("agent_tool", name, args) or ("human", text) for one record of a
-    Claude Code, Codex or Antigravity transcript; anything else yields nothing."""
-    t = rec.get("type")
-    if rec.get("isSidechain"):
-        return
-    msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
-    content = msg.get("content")
-    if t == "assistant" and isinstance(content, list):
-        for b in content:
-            if not isinstance(b, dict):
-                continue
-            if b.get("type") == "tool_use":
-                yield ("agent_tool", str(b.get("name") or ""), _tool_args(b.get("input")))
-            elif b.get("type") == "text" and str(b.get("text") or "").strip():
-                yield ("agent_text",)
-    elif t == "user":
-        if rec.get("isMeta") or "toolUseResult" in rec:
-            return
-        if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result"
-                                             for b in content):
-            return
-        text = _block_text(content).strip()
-        if text and not text.startswith("<"):
-            yield ("human", text)
-    elif t == "response_item" and isinstance(rec.get("payload"), dict):
-        p = rec["payload"]
-        pt = p.get("type")
-        if pt in ("function_call", "custom_tool_call"):
-            yield ("agent_tool", str(p.get("name") or ""), _tool_args(p.get("arguments") or p.get("input")))
-        elif pt == "message" and p.get("role") == "assistant" and _block_text(p.get("content")).strip():
-            yield ("agent_text",)
-        elif pt == "message" and p.get("role") == "user":
-            text = _block_text(p.get("content")).strip()
-            if text and not text.startswith("<"):
-                yield ("human", text)
-    elif t == "PLANNER_RESPONSE":
-        if str(rec.get("content") or "").strip():
-            yield ("agent_text",)
-        for tc in rec.get("tool_calls") or []:
-            if isinstance(tc, dict):
-                yield ("agent_tool", str(tc.get("name") or ""), _tool_args(tc.get("args")))
-    elif t == "USER_INPUT" and str(rec.get("content") or "").strip():
-        yield ("human", str(rec["content"]).strip())
-
-
-def _read_tail_records(transcript_path: str) -> list[dict]:
-    """Parse the last TRANSCRIPT_TAIL_BYTES of a JSONL transcript; [] when unusable (fail open)."""
-    try:
-        path = Path(transcript_path).expanduser()
-        if path.is_symlink() or not path.is_file():
-            return []
-        with open(path, "rb") as fh:
-            size = fh.seek(0, os.SEEK_END)
-            start = max(0, size - TRANSCRIPT_TAIL_BYTES)
-            fh.seek(start)
-            lines = fh.read().decode("utf-8", errors="replace").splitlines()
-    except (OSError, ValueError):
-        return []
-    if start > 0 and lines:
-        lines = lines[1:]  # first line is probably cut
-    recs = []
-    for ln in lines:
-        try:
-            rec = json.loads(ln)
-        except ValueError:
-            continue
-        if isinstance(rec, dict):
-            recs.append(rec)
-    return recs
-
-
-def _stopped_without_structured_question(transcript_path: str, prompt: str) -> bool:
-    """True when the agent acted since the previous human turn and its last step was not a
-    structured question. A wrap_up ask stays pending through closing text and is cleared only by a
-    later tool call; a question tool answered in-turn is cleared by later text or any later tool."""
-    steps = [st for rec in _read_tail_records(transcript_path) for st in _transcript_steps(rec)]
-    if steps and steps[-1][0] == "human" and steps[-1][1] == prompt:
-        steps.pop()  # the host may already have written the prompt being submitted
-    acted = asked = wrap_pending = False
-    for st in steps:
-        if st[0] == "human":
-            acted = asked = wrap_pending = False
-        elif st[0] == "agent_text":
-            acted, asked = True, False
-        else:
-            wrap_pending = st[1].endswith("wrap_up") and bool(st[2].get("ask"))
-            acted, asked = True, _is_structured_question_tool(st[1], st[2]) and not wrap_pending
-    return acted and not asked and not wrap_pending
 
 
 def _load_json(path: Path) -> dict:
@@ -372,20 +242,6 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
             "kind": "permission", "features": features,
             "detail": f"permission requested for {tool_name or 'tool'}" + (f" ({cmd_head})" if cmd_head else ""),
         }
-    elif mode == "prompt":
-        text = str(payload.get("prompt") or payload.get("user_prompt") or payload.get("message") or "").strip()
-        if not text:
-            return False
-        tx = payload.get("transcript_path")
-        if isinstance(tx, str) and tx.strip() and _is_short_reply_candidate(text) \
-                and _stopped_without_structured_question(tx, text):
-            event = {
-                "at": ts, "host": host, "session": session_id, "repo": repo,
-                "kind": "nudge", "features": {"mech": "short_reply_after_stop"},
-                "detail": "short user reply after agent stop without structured question",
-            }
-        else:
-            return False
     else:
         return False
 
@@ -397,7 +253,7 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     mode = argv[0] if argv else ""
-    if mode not in ("tool", "tool-failure", "prompt", "permission"):
+    if mode not in ("tool", "tool-failure", "permission"):
         return 0
     try:
         raw = sys.stdin.read()

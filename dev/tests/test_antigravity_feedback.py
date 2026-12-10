@@ -204,7 +204,7 @@ class AntigravityTranscriptPortTests(TestsTestCase):
         with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
             events = self.mod.emit_events(cli_tx)
         kinds = [e["kind"] for e in events]
-        self.assertEqual(kinds, ["permission", "permission", "tool_error", "nudge"])
+        self.assertEqual(kinds, ["permission", "permission", "tool_error"])
         self.assertTrue(all(e["host"] == "antigravity" for e in events))
         self.assertTrue(all(e["session"] == "conv-cli-2" for e in events))
         # Tool names are normalized identically to hook_bridge.py so fingerprints match live hooks.
@@ -214,8 +214,6 @@ class AntigravityTranscriptPortTests(TestsTestCase):
         self.assertEqual(events[1]["features"]["tool"], "Bash")
         self.assertEqual(events[1]["features"]["mech"], "sandbox_error")
         self.assertEqual(events[2]["features"]["tool"], "Bash")
-        self.assertEqual(events[3]["features"]["mech"], "short_reply_after_stop")
-        self.assertEqual(events[3]["at"], "2026-11-30T10:00:25Z")
         # PV-2/PV-3: secrets, emails, phones, auth headers, home paths, and raw user text never leak.
         serialized = json.dumps(events)
         self.assertNotIn("ghp_ABCDEF", serialized)
@@ -259,8 +257,8 @@ class AntigravityTranscriptPortTests(TestsTestCase):
             "delivery": {"pipeline": {"sessions": True}},
         })
         res_on = self.ok("feedback", "reconcile")
-        self.assertEqual(res_on["signals"]["collected"], 4)
-        self.assertEqual(res_on["signals"]["appended"], 4)
+        self.assertEqual(res_on["signals"]["collected"], 3)
+        self.assertEqual(res_on["signals"]["appended"], 3)
         res_on2 = self.ok("feedback", "reconcile")
         self.assertEqual(res_on2["signals"]["appended"], 0)
 
@@ -270,38 +268,6 @@ class AntigravityTranscriptPortTests(TestsTestCase):
         write_json(self.home / ".loome" / "local" / "environment.json", {"env": "bot"})
         res_bot = self.ok("feedback", "reconcile")
         self.assertEqual(res_bot["signals"]["collected"], 0)
-
-    def test_structural_nudge_boundaries_and_no_phrase_regexes(self):
-        self.assertFalse(hasattr(self.mod, "_NUDGE_RE"))
-        self.assertFalse(hasattr(self.mod, "_CORRECTION_RE"))
-        tx = self.tmp / "ag-boundaries.jsonl"
-        steps = [
-            # First user turn with no preceding agent stop -> no nudge.
-            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT",
-             "created_at": "2026-11-30T10:00:00Z", "content": "<USER_REQUEST>hi</USER_REQUEST>"},
-            # Structured ask_question followed immediately by a short user reply -> no nudge.
-            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL",
-             "created_at": "2026-11-30T10:00:05Z",
-             "tool_calls": [{"name": "ask_question", "args": {"questions": json.dumps([{"question": "A or B?"}])}}]},
-            {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT",
-             "created_at": "2026-11-30T10:00:10Z", "content": "<USER_REQUEST>A</USER_REQUEST>"},
-            # Prose-only stop followed by slash command -> no nudge.
-            {"step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL",
-             "created_at": "2026-11-30T10:00:15Z", "content": "Done."},
-            {"step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT",
-             "created_at": "2026-11-30T10:00:20Z", "content": "<USER_REQUEST>/help</USER_REQUEST>"},
-            # Prose-only stop followed by short reply with missing created_at -> nudge inherits previous timestamp.
-            {"step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL",
-             "created_at": "2026-11-30T10:00:25Z", "content": "Waiting."},
-            {"step_index": 6, "type": "USER_INPUT", "source": "USER_EXPLICIT",
-             "content": "<USER_REQUEST>ok</USER_REQUEST>"},
-        ]
-        tx.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
-        evs = self.mod.emit_events(tx)
-        self.assertEqual(len(evs), 1)
-        self.assertEqual(evs[0]["kind"], "nudge")
-        self.assertEqual(evs[0]["features"]["mech"], "short_reply_after_stop")
-        self.assertEqual(evs[0]["at"], "2026-11-30T10:00:25Z")
 
 
 class AntigravityPostToolSignalBridgeTests(AntigravityTestCase):

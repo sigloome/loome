@@ -14,9 +14,8 @@ Counting rules (only counts and identifiers leave `count()`, never raw content):
 
 Signal emission (`emit_events()`, design §5.1, §10):
   Reads compact `PLANNER_RESPONSE` / `GENERIC` / `USER_INPUT` steps, pairs tool calls FIFO with
-  model tool-output steps in the same turn, and emits redacted `permission`, `tool_error`, and
-  structural `nudge` events (PV-2/PV-3: never stores raw user text or secrets). Antigravity
-  `transcript.jsonl` records no interrupt markers, so no `correction` events are emitted.
+  model tool-output steps in the same turn, and emits redacted `permission` and `tool_error` events
+  (PV-2/PV-3: never stores raw user text or secrets). It records no nudges or corrections.
 
 Standard library only. Never follows symlinks outside `brain/`.
 """
@@ -56,13 +55,7 @@ _SANDBOX_ERR_RE = re.compile(r"There were sandbox errors that may or may not be 
 _NONZERO_EXIT_RE = re.compile(r"(?:^|\n)\s*(?:Command exited with code|Process exited with code|exit code[: ]+)\s*([1-9]\d*)", re.I)
 _TOOL_ERR_RE = re.compile(r"Encountered error in tool execution", re.I)
 
-_SHORT_REPLY_MAX_LEN = 20
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-
-def _is_short_reply(text: str) -> bool:
-    s = text.strip()
-    return bool(s) and len(s) <= _SHORT_REPLY_MAX_LEN and not s.startswith(("/", "<"))
 _AUTH_HDR_RE = re.compile(r"(?i)(authorization[\s:=]+(?:(?:bearer|basic|token)\s+))[^\s\"',;]+")
 _SEC_RE = re.compile(
     r"(?i)((?:token|secret|password|passwd|cookie|authorization|api[_-]?key|bearer|private[_-]?key)"
@@ -383,9 +376,6 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
     last_ts = fallback_ts
     pending_calls: list[dict] = []
     events: list[dict] = []
-    after_agent_turn = False
-    last_tool_kind: str | None = None
-    has_wrap_ask = False
 
     for step in read_jsonl(path):
         raw_ts = step.get("created_at")
@@ -397,24 +387,12 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
 
         if stype == "PLANNER_RESPONSE":
             pending_calls = []
-            content = step.get("content")
-            if isinstance(content, str) and content.strip():
-                after_agent_turn = True
-                last_tool_kind = None
             for tc in step.get("tool_calls") or []:
                 if not isinstance(tc, dict):
                     continue
-                after_agent_turn = True
                 raw_name = str(tc.get("name") or "unknown")
                 canon_name = _canonical_tool(raw_name)
                 args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-                if raw_name in ("ask_question", "AskUserQuestion"):
-                    last_tool_kind = "question"
-                elif raw_name == "ExitPlanMode":
-                    last_tool_kind = "plan"
-                else:
-                    last_tool_kind = "other"
-                has_wrap_ask = raw_name.endswith("wrap_up") and bool(_as_str(args.get("ask")).strip())
                 bypass = _is_truthy(args.get("BypassSandbox")) if raw_name == "run_command" else False
                 cmd = _as_str(args.get("CommandLine")) if raw_name == "run_command" else ""
                 chead = _command_head(cmd)
@@ -457,23 +435,5 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                     "subject_version": subject_version,
                     "detail": _redact_text(f"{tname}: {out_txt}"),
                 })
-
-        elif source == "USER_EXPLICIT" and stype == "USER_INPUT":
-            pending_calls = []
-            txt = _extract_user_text(str(step.get("content") or ""))
-            if not txt:
-                continue
-            if (after_agent_turn and not has_wrap_ask
-                    and last_tool_kind not in ("question", "plan")
-                    and _is_short_reply(txt)):
-                events.append({
-                    "at": ts, "host": "antigravity", "session": session_id, "repo": derived_repo,
-                    "kind": "nudge", "features": {"mech": "short_reply_after_stop"},
-                    "subject_version": subject_version,
-                    "detail": "short user reply after agent stop without structured question",
-                })
-            after_agent_turn = False
-            last_tool_kind = None
-            has_wrap_ask = False
 
     return events

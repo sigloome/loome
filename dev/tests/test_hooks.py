@@ -68,6 +68,17 @@ class RegistrationTests(LoomeTestCase):
     def commands(self, entries):
         return [e["hooks"][0]["command"] for e in entries]
 
+    def test_upgrade_drops_the_old_signal_prompt_registration(self):
+        self.ok(self.install_user())
+        settings = self.home / ".claude/settings.json"
+        data = json.loads(settings.read_text())
+        old = {"hooks": [{"type": "command", "command":
+               'f="$HOME/.loome/core/hooks/signal_hook.py"; [ -f "$f" ] || exit 0; exec python3 "$f" prompt'}]}
+        data["hooks"]["UserPromptSubmit"].insert(1, old)
+        settings.write_text(json.dumps(data))
+        self.ok(self.install_user())
+        self.assertFalse(any("signal_hook.py" in c for c in self.commands(self.claude_hooks()["UserPromptSubmit"])))
+
     def test_user_install_registers_all_on_claude_and_commit_gate_on_codex(self):
         self.ok(self.install_user())
         claude = self.claude_hooks()
@@ -97,7 +108,8 @@ class RegistrationTests(LoomeTestCase):
         self.assertIn('signal_hook.py', self.commands(claude["PostToolUseFailure"])[0])
         self.assertIn('signal_hook.py', self.commands(claude["PermissionRequest"])[0])
         self.assertIn('capture_ledger.py', self.commands(claude["UserPromptSubmit"])[0])
-        self.assertIn('signal_hook.py', self.commands(claude["UserPromptSubmit"])[1])
+        # No signal hook runs on a prompt (nudges are not recorded automatically).
+        self.assertFalse(any("signal_hook.py" in c for c in self.commands(claude["UserPromptSubmit"])))
         self.assertIn('capture_ledger.py', self.commands(claude["Stop"])[0])
         codex = json.loads((self.codex_home / "hooks.json").read_text())["hooks"]
         self.assertEqual(sorted(codex), [

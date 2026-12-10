@@ -198,13 +198,13 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
         self.assertTrue(all("command" in h and "hooks" not in h for h in hooks["PreInvocation"]))
         pre_inv_cmds = [h["command"] for h in hooks["PreInvocation"]]
         self.assertTrue(any("capture_ledger.py" in c and "prompt" in c for c in pre_inv_cmds))
-        self.assertTrue(any("signal_hook.py" in c and "prompt" in c for c in pre_inv_cmds))
+        # No signal hook runs on a prompt: nudges are not recorded automatically.
+        self.assertFalse(any("signal_hook.py" in c for c in pre_inv_cmds))
 
-        # Stop is a flat handler list containing capture-stop only (no signal-stop; state is not kept).
+        # Stop is a flat handler list containing capture-stop.
         self.assertTrue(all("command" in h and "hooks" not in h for h in hooks["Stop"]))
         stop_cmds = [h["command"] for h in hooks["Stop"]]
         self.assertTrue(any("capture_ledger.py" in c and "stop" in c for c in stop_cmds))
-        self.assertFalse(any("signal_hook.py" in c for c in stop_cmds))
 
         # PostToolUse is grouped and maps AskUserQuestion -> ask_question while skipping doc-size.
         ask_groups = [g for g in hooks["PostToolUse"] if "capture_ledger.py" in g["hooks"][0]["command"]]
@@ -216,7 +216,6 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
         hooks = json.loads((self.gemini_cfg / "hooks.json").read_text())["loome"]
         stop_cmd = next(h["command"] for h in hooks["Stop"] if "capture_ledger.py" in h["command"])
         prompt_cap_cmd = next(h["command"] for h in hooks["PreInvocation"] if "capture_ledger.py" in h["command"])
-        prompt_sig_cmd = next(h["command"] for h in hooks["PreInvocation"] if "signal_hook.py" in h["command"])
         ask_cmd = next(
             g["hooks"][0]["command"] for g in hooks["PostToolUse"]
             if "capture_ledger.py" in g["hooks"][0]["command"]
@@ -312,36 +311,13 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
         self.assertEqual(pairs[1]["event"], "ask_user_question")
         self.assertEqual(pairs[1]["user_text"], "Use 0600 permissions?: Yes")
 
-        # 4. signal-prompt on PreInvocation reads the transcript tail and records a structural nudge
-        #    once (ignores invocationNum > 1).
-        sig_tx = self.root / "sig-transcript.jsonl"
-        sig_tx.write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": "Done."}) + "\n", encoding="utf-8")
-        r_sig1 = self.run_hook(prompt_sig_cmd, {
-            "hookEventName": "PreInvocation",
-            "conversationId": "conv-ag-2",
-            "workspacePaths": [str(self.proj)],
-            "invocationNum": 1,
-            "transcriptPath": str(sig_tx),
-            "lastUserInput": "ok",
-        })
-        self.assertEqual((r_sig1.returncode, json.loads(r_sig1.stdout)), (0, {}))
-        r_sig2 = self.run_hook(prompt_sig_cmd, {
-            "hookEventName": "PreInvocation",
-            "conversationId": "conv-ag-2",
-            "workspacePaths": [str(self.proj)],
-            "invocationNum": 2,
-            "transcriptPath": str(sig_tx),
-            "lastUserInput": "ok",
-        })
-        self.assertEqual((r_sig2.returncode, json.loads(r_sig2.stdout)), (0, {}))
-
-        ev_files = sorted((self.state_root / "feedback" / "events").glob("*.jsonl"))
-        self.assertEqual(len(ev_files), 1)
-        sig_evs = [json.loads(ln) for ln in ev_files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
-        self.assertEqual(len(sig_evs), 1)
-        self.assertEqual(sig_evs[0]["host"], "antigravity")
-        self.assertEqual(sig_evs[0]["kind"], "nudge")
-        self.assertEqual(sig_evs[0]["features"]["mech"], "short_reply_after_stop")
+        # 4. Short or "continue" prompts record no signal.
+        for text in ("继续", "ok"):
+            self.run_hook(prompt_cap_cmd, {
+                "hookEventName": "PreInvocation", "conversationId": "conv-ag-2",
+                "workspacePaths": [str(self.proj)], "invocationNum": 1, "lastUserInput": text,
+            })
+        self.assertEqual(sorted((self.state_root / "feedback" / "events").glob("*.jsonl")), [])
 
 
 if __name__ == "__main__":
