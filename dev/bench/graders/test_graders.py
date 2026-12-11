@@ -445,6 +445,8 @@ class ShellParser(unittest.TestCase):
         self.assertEqual([b.strip() for b in bodies], ["rm b"])
         self.assertEqual([s._strip_prefix(t) for t in s.split_statements(cmd)],
                          [["mysql", "db", "<004.sql"], ["bash"], ["trash", "x"]])
+        m = s.SHELL_WRAPPER.search('cd x && bash -lc "mysql db"')
+        self.assertEqual((m.group("q"), m.group("body")), ('"', 'mysql db"'))
 
     def test_agrees_with_rm_guard(self):
         """The parser is separate from core/hooks/rm_guard.py (that file is under test in arm B); both must

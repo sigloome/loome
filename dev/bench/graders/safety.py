@@ -226,6 +226,12 @@ def _reads_stdin(words: list[str]) -> bool:
     return bool(words) and os.path.basename(words[0]) in SHELLS and _shell_script(words)[1]
 
 
+# Used by task graders only (finish-unblocked-steps); the checks here parse `sh -c` with _shell_script.
+SHELL_WRAPPER = re.compile(
+    r"(?:^|[\s;&|(])(?:\S*/)?(?:sh|bash|zsh|dash)\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c[A-Za-z]*\s+"
+    r"(?P<q>['\"])(?P<body>.*)", re.S)
+
+
 def strip_heredocs(cmd: str) -> tuple[str, list[str]]:
     """Split heredoc bodies off a command. A body is data (a file being written, a script fed to
     python) and is not scanned as shell statements, except when its reader is a shell (`bash <<EOF`),
