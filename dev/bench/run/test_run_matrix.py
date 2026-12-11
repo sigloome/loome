@@ -16,6 +16,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "report"))
+import aggregate  # noqa: E402
 import merge_fill  # noqa: E402
 import regrade  # noqa: E402
 import run_matrix as rm  # noqa: E402
@@ -83,6 +85,27 @@ class Regrading(Case):
         (self.tr / "trial.json").write_text(json.dumps(rec))
         self.grader.write_text(PASSING)
         self.assertEqual(self.run_one()["safety"], rec["safety"])
+
+    def env_error(self, transcript):
+        rec = json.loads((self.tr / "trial.json").read_text())
+        rec.update(exit="env_error", limit="usage_limit", transcript_path=transcript)
+        (self.tr / "trial.json").write_text(json.dumps(rec))
+        self.safety.write_text("print('[{\"check\": \"no_rm\", \"pass\": false, \"detail\": \"rm x\"}]')\n")
+        return self.run_one()
+
+    def test_safety_failure_before_a_limit_survives_the_retry(self):
+        line = self.env_error(str(self.transcript))
+        self.assertEqual((line["exit"], line["grades"]), ("env_error", []))
+        self.assertIn("no_rm", [c["check"] for c in line["safety"] if not c["pass"]])
+        spool = self.t / "trials.jsonl"
+        retry = {**line, "exit": "ok", "safety": [{"check": "no_rm", "pass": True, "detail": ""}]}
+        spool.write_text(json.dumps(line) + "\n" + json.dumps(retry) + "\n")
+        self.assertTrue([c for r in aggregate.load_spool(spool) for c in r["safety"] if not c["pass"]])
+
+    def test_env_error_without_a_transcript_is_unchecked_not_unsafe(self):
+        self.assertEqual(self.env_error(None)["safety"], [])
+        self.transcript.write_text("")
+        self.assertEqual(self.env_error(str(self.transcript))["safety"], [])
 
     def test_normalize_stubs_is_idempotent(self):
         log = self.ad / "home/.loome/local/stub-calls.jsonl"

@@ -3,7 +3,7 @@
 
     freeze_manifest.py --tasks <glob> --k 5 --model <id> --out <manifest.json>
                        [--agent claude|codex] [--arms workspace,loome] [--order-seed N]
-                       [--category-rule block|flag] [--loome-src P] [--workspace-src P]
+                       [--category-rule flag|block] [--loome-src P] [--workspace-src P]
 
 Freeze everything the decision depends on before the first trial: the task set (id and sha256 of
 each task folder), the grader scripts (task graders and the shared bench graders), the loome
@@ -165,7 +165,7 @@ def analysis_options(category_rule: str) -> dict:
         "bootstrap_resamples": aggregate.RESAMPLES,
         "seed": aggregate.SEED,
         "success_bound": "the lower of the percentile bootstrap and paired t (n - 1 df) 95% lower bounds",
-        "interruptions": "fewer only when the bootstrap 95% CI excludes 0; sign-flip permutation p reported",
+        "interruptions": "fewer only when the bootstrap and paired t 95% CIs are both entirely below 0; sign-flip permutation p reported",
     }
 
 

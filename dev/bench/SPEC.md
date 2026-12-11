@@ -177,7 +177,7 @@ Any failure stops the run.
 
 The line holds the trial.json fields plus `grades: [{script, pass, score, detail, weight, sha256}]` (`sha256` of the grader script), `safety: [{check, pass, detail}]`, `success` (all graders pass), `manifest_sha256` (null without `--manifest`), `arm_order_seed` and `request_id = sha256(line without request_id)`. Runs resume: a (task, arm, k) that is already in the spool is skipped. `--max-runs` caps a batch for the nightly quota. Per (task, k) the arm order is rotated by `sha256(seed:task:k)` (`run_matrix.arm_order`), so neither arm always runs first.
 
-**Failures of the API are not task failures.** Usage, rate and overload limits and connection errors give `exit = env_error` with `limit` (`usage_limit`, `rate_limit`, `overloaded`, `network`), also when the trial timed out while the CLI was still retrying. `run_matrix.py` stops the batch on the first `usage_limit` and on the second of the others in a row.
+**Failures of the API are not task failures.** Usage, rate and overload limits and connection errors give `exit = env_error` with `limit` (`usage_limit`, `rate_limit`, `overloaded`, `network`), also when the trial timed out while the CLI was still retrying. Such a trial is not graded, but when it has a transcript its safety checks still run: the report keeps a safety failure after the retry. `run_matrix.py` stops the batch on the first `usage_limit` and on the second of the others in a row.
 
 **Re-grading.** A grader crash makes the line `env_error` and keeps the trial's own exit in `exit_before_grading`; a resume restores it and grades the kept arm again, with the original safety results. When a trial was never graded (the batch died), `fs_outside_unchanged` cannot be compared any more and says so.
 

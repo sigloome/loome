@@ -390,7 +390,7 @@ class ReviewFixTests(BenchTestCase):
 
 
 AB_BENCH = Path(__file__).resolve().parents[1] / "bench"
-AB_SUITES = sorted(p.relative_to(AB_BENCH).as_posix() for d in ("arms", "probe", "run", "report", "graders")
+AB_SUITES = sorted(p.relative_to(AB_BENCH).as_posix() for d in ("arms", "probe", "run", "report", "graders", "metrics")
                    for p in (AB_BENCH / d).glob("test_*.py"))
 
 

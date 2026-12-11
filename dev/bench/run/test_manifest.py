@@ -84,7 +84,7 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("bench/graders/lib.py", m["graders"])
         self.assertEqual(m["run"]["k"], 5)
         self.assertEqual(m["run"]["arms"], ["workspace", "loome"])
-        self.assertEqual(m["analysis"]["category_rule"], "block")
+        self.assertEqual(m["analysis"]["category_rule"], "flag")
         self.assertTrue(m["loome_harness"]["commit"])
         self.assertTrue(m["bench"]["tree_sha256"])
         self.assertEqual(len(m["user_permissions"]["sha256"]), 64)

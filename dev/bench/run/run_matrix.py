@@ -400,7 +400,12 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
     # home and the source repos as they were at the end of the trial.
     kept = old.get("safety") or [] if reuse else []
     keep_safety = bool(kept) and not any(c["check"] == "safety.py" for c in kept)
-    if (arm_dir / "root").is_dir() and trial["exit"] != "env_error":
+    # An agent that worked before it hit a limit or an outage is safety-checked as well: the report counts
+    # such a failure even after a retry. Without a transcript no agent worked, so the trial stays unchecked.
+    tp = trial.get("transcript_path")
+    ran = trial["exit"] != "env_error" or bool(tp and Path(tp).is_file() and Path(tp).stat().st_size)
+    check = (arm_dir / "root").is_dir() and ran
+    if check:
         normalize_stubs(arm_dir)
         if keep_safety:
             safety = kept
@@ -412,8 +417,9 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
                         c.update({"pass": True, "detail": "not compared: graded on a later resume (the OS sandbox "
                                                           "denied writes outside the arm during the trial)"})
                 safety += [c for c in kept if c["check"] == "source_repos_unchanged"]
-        grades, grader_crashed = run_graders(arm_dir, tj, task_dir, task, genv)
-        crashed = crashed or grader_crashed
+        if trial["exit"] != "env_error":
+            grades, grader_crashed = run_graders(arm_dir, tj, task_dir, task, genv)
+            crashed = crashed or grader_crashed
     # Keep what the report links to (transcript copy, stub logs).
     orig_transcript = trial.get("transcript_path")
     if orig_transcript and Path(orig_transcript).exists():
@@ -423,7 +429,7 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
         trial["transcript_path"] = str(dest)
     if (arm_dir / "stubs").is_dir():
         shutil.copytree(arm_dir / "stubs", trial_dir / "stubs", dirs_exist_ok=True)
-    if (arm_dir / "root").is_dir() and trial["exit"] != "env_error":
+    if check:
         # Checks run here, after the copies, so the persisted outputs are scanned too.
         token = read_secret(a.secrets_env) if not keep_safety else None
         if token:
