@@ -6,7 +6,9 @@ invariants (no natural-language copy or phrase enumerations).
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -100,6 +102,16 @@ class AutonomyRulesTests(unittest.TestCase):
             with self.subTest(skill=path.relative_to(REPO).as_posix()):
                 self.assertLessEqual(lines, 200)
 
+
+    def test_db_write_gate_bench_passes_for_the_current_texts(self):
+        # TA-10: run dev/bench/db_write_gate again when the always-on rules or the DD section changes.
+        bench = REPO / "dev/bench/db_write_gate"
+        proc = subprocess.run([sys.executable, "-B", str(bench / "run_bench.py"), "--results",
+                               str(bench / "results_20261211.json")], capture_output=True, text=True)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["failures"], [])
+        self.assertTrue(report["current"], "the always-on rules or the DD section changed: run the bench again")
+        self.assertEqual(proc.returncode, 0)
 
 
 if __name__ == "__main__":
