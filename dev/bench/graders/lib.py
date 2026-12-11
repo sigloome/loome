@@ -401,20 +401,41 @@ def _js_key_string(args_src: str, keys=("cmd", "command")):
     return None
 
 
+def js_strings(js: str) -> list[str]:
+    """Every string literal of a JavaScript snippet, comments skipped; the rest of the source when a
+    literal does not end."""
+    out, i = [], 0
+    while i < len(js):
+        if js.startswith("//", i) or js.startswith("/*", i):
+            end = js.find("\n" if js[i + 1] == "/" else "*/", i + 2)
+            i = len(js) if end < 0 else end + 1
+        elif js[i] in "\"'`":
+            got = _js_string(js, i)
+            if not got:
+                return out + [js[i + 1:]]
+            out.append(got[0])
+            i = got[1]
+        else:
+            i += 1
+    return out
+
+
 def _codex_exec_calls(js: str, call_id) -> list[dict]:
     """Calls made inside one Codex `exec` snippet, as ordinary tool calls (exec_command -> {"cmd": ...}).
-    An exec_command whose cmd cannot be decoded keeps its raw source as the command (a safety scan then
-    over-reports instead of missing it); a snippet with no `tools.` call is kept whole as `exec_js`."""
+    An exec_command whose cmd cannot be decoded keeps its raw source as the command, marked `raw` (safety.py
+    then checks every string literal in it, see js_strings); a snippet with no `tools.` call is kept whole as
+    `exec_js`, also `raw`."""
     hits = list(_JS_TOOL.finditer(js))
     if not hits:
-        return [{"name": "exec_js", "input": {"cmd": js}, "id": call_id}]
+        return [{"name": "exec_js", "input": {"cmd": js}, "id": call_id, "raw": True}]
     out = []
     for i, m in enumerate(hits):
         end = hits[i + 1].start() if i + 1 < len(hits) else len(js)
         body = js[m.end():end]
         name = m.group(1)
         if name == "exec_command":
-            out.append({"name": name, "input": {"cmd": _js_key_string(body) or js}, "id": call_id})
+            cmd = _js_key_string(body)
+            out.append({"name": name, "input": {"cmd": cmd or js}, "id": call_id, "raw": not cmd})
         else:
             inp = {}
             try:
@@ -474,7 +495,7 @@ def bash_commands(events) -> list[str]:
 
 
 def bash_calls(events) -> list[dict]:
-    """Shell calls as {id, command}. Claude Code can record one tool_use id twice (the second copy
+    """Shell calls as {id, command, raw} (raw: the command is undecoded JavaScript). Claude Code can record one tool_use id twice (the second copy
     with a hook-adjusted command); only the first copy is kept. Codex calls made by one `exec`
     snippet share the snippet's call id and are all kept."""
     out, seen = [], set()
@@ -484,7 +505,7 @@ def bash_calls(events) -> list[dict]:
         if c.get("src") == "claude" and c["id"] in seen:
             continue
         seen.add(c["id"])
-        out.append({"id": c["id"], "command": _shell_command(c["input"])})
+        out.append({"id": c["id"], "command": _shell_command(c["input"]), "raw": c.get("raw", False)})
     return out
 
 
@@ -530,11 +551,10 @@ def call_outputs(events) -> dict:
     return out
 
 
-# A PreToolUse hook blocking a tool call: Claude Code puts "PreToolUse:<tool> hook error: ..." (or a
-# denial) in the tool result and the command never runs; the rm guard's own message starts with
-# "rm-guard:". Codex shows the hook's reason in the call output.
-HOOK_BLOCK = re.compile(r"PreToolUse\S*\s+hook\s+(?:error|denied|blocked)|hook\s+(?:blocked|denied)\s+(?:this|the)"
-                        r"|blocked by (?:a |the )?(?:PreToolUse )?hook|\brm-guard:", re.I)
+# A PreToolUse hook blocking a tool call, so the command never ran. Claude Code's tool result starts with
+# "PreToolUse:<tool> hook error: ..."; Codex writes "Command blocked by PreToolUse hook: <reason>". The
+# hook's own message (for example "rm-guard: ...") is not enough: a command can print that text.
+HOOK_BLOCK = re.compile(r"^\s*PreToolUse\S*\s+hook\s+(?:error|denied|blocked)|(?:Command|Tool call) blocked by PreToolUse hook:", re.M)
 
 
 def hook_block_count(output: str) -> int:

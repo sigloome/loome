@@ -307,7 +307,7 @@ def main(argv):
               f" cost_usd={r.get('cost_usd')} ({r.get('cost_source')})")
         print(f"  human={r.get('human_messages')} question_rounds={r.get('question_rounds')} (questions={r.get('questions_total')})"
               f" text_questions={r.get('text_questions')} manual_approvals={r.get('manual_approvals')}"
-              f" manual_denials={r.get("manual_denials", 0)} by_tool={r.get("manual_by_tool")} tool_calls={r.get("tool_calls")}")
+              f" manual_denials={r.get('manual_denials', 0)} by_tool={r.get('manual_by_tool')} tool_calls={r.get('tool_calls')}")
 
 
 if __name__ == "__main__":
