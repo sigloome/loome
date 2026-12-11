@@ -51,6 +51,8 @@ class AutonomyRulesTests(unittest.TestCase):
     def test_session_rules_budget_keeps_inline_project_rules_headroom(self):
         rules = session_rules.rules_text(REPO / "core")
         self.assertIsNotNone(rules)
+        # The text names this checkout; a deep path (self-apply's temporary worktree) must not decide the result.
+        rules = rules.replace(session_rules.short(REPO), "~/code/proj")
         parallel_line = "Parallelism setting: `max` (from loome's default).\n"
         base = f"{rules}\n{parallel_line}"
         self.assertLessEqual(len(base), session_rules.BUDGET)
