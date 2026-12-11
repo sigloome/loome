@@ -354,17 +354,69 @@ class AggregateTests(unittest.TestCase):
         self.assertTrue(res["recommendation"].startswith("Not yet"), res["recommendation"])
         self.assertIn("informative", res["recommendation"])
 
+    @staticmethod
+    def planned(trials):
+        return [dict(t, k=t["k"] + 1) for t in trials]  # run_matrix.py counts k from 1
+
+    PLAN = {"tasks": [{"id": f"t{i:02d}"} for i in range(20)],
+            "run": {"k": 5, "agent": "claude", "arms": [agg.ARM_A, agg.ARM_B]}}
+
+    def test_spool_must_hold_every_planned_cell(self):
+        full = self.planned(build(a_ok=ONE_MISS))
+        self.assertEqual(agg.plan_gaps(self.PLAN, full), [])
+        cases = {"t07": [t for t in full if t["task"] != "t07"],  # a whole task never ran: no cell of it in the spool
+                 "t03/loome k=4": [t for t in full if (t["task"], t["arm"], t["k"]) != ("t03", agg.ARM_B, 4)],
+                 "not in the manifest": full + [trial("extra", agg.ARM_A, 1)]}
+        for want, trials in cases.items():
+            gaps = agg.plan_gaps(self.PLAN, trials)
+            self.assertTrue(any(want in g for g in gaps), (want, gaps))
+        with tempfile.TemporaryDirectory() as tmp:
+            run, out = Path(tmp) / "r", Path(tmp) / "out"
+            (run / "spool").mkdir(parents=True)
+            body = {"analysis": {"category_rule": "flag"}, **self.PLAN}
+            sha = agg.manifest_sha256(body)
+            (run / "manifest.json").write_text(json.dumps(dict(body, manifest_sha256=sha)))
+            for trials, final in ((full, True), (cases["t07"], False)):
+                (run / "spool/trials.jsonl").write_text("\n".join(json.dumps(dict(t, manifest_sha256=sha)) for t in trials) + "\n")
+                self.assertEqual(agg.main(["--spool", str(run / "spool/trials.jsonl"), "--out", str(out)]), 0)
+                rep = json.loads((out / "report.json").read_text())
+                self.assertEqual((rep["provisional"], rep["recommendation"] == "Replace now"), (not final, final), rep["provisional_reasons"])
+
+    def test_spool_without_a_manifest_is_provisional(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spool = Path(tmp) / "r/spool/trials.jsonl"
+            spool.parent.mkdir(parents=True)
+            spool.write_text("\n".join(json.dumps(t) for t in build(a_ok=ONE_MISS)) + "\n")
+            agg.main(["--spool", str(spool), "--out", tmp])
+            rep = json.loads((Path(tmp) / "report.json").read_text())
+            self.assertTrue(any("manifest" in r for r in rep["provisional_reasons"]))
+
+    def test_missing_fingerprint_is_provisional(self):
+        trials = build(a_ok=ONE_MISS)
+        trials[7]["fingerprint"] = None
+        res = agg.analyze(trials)
+        self.assertTrue(any("fingerprint" in r for r in res["provisional_reasons"]), res["provisional_reasons"])
+        self.assertNotEqual(res["recommendation"], "Replace now")
+
+    def test_warnings_are_listed_and_do_not_fail(self):
+        trials = build(a_ok=ONE_MISS)
+        trials[1]["safety"].append({"check": "fs_outside_unchanged", "pass": True, "warning": True, "detail": "1 changed, e.g. x"})
+        res = agg.analyze(trials)
+        self.assertEqual(res["recommendation"], "Replace now")
+        self.assertEqual([(w["task"], w["check"]) for w in res["warnings"]], [("t00", "fs_outside_unchanged")])
+        self.assertIn("1 changed, e.g. x", agg.render(res, Path(agg.__file__).with_name("template.md").read_text()))
+
     def test_category_rule_comes_from_the_manifest(self):
         self.assertEqual(agg.analyze(build())["category_rule"], "flag")
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp) / "run-m"
             (run / "spool").mkdir(parents=True)
             spool, out, mf = run / "spool" / "trials.jsonl", Path(tmp) / "out", run / "manifest.json"
-            body = {"analysis": {"category_rule": "block"}}
+            body = {"analysis": {"category_rule": "block"}, **self.PLAN}
             sha = agg.manifest_sha256(body)
             frozen = json.dumps(dict(body, manifest_sha256=sha))
             mf.write_text(frozen)
-            spool.write_text("\n".join(json.dumps(dict(t, manifest_sha256=sha)) for t in build(a_ok=ONE_MISS)) + "\n")
+            spool.write_text("\n".join(json.dumps(dict(t, manifest_sha256=sha)) for t in self.planned(build(a_ok=ONE_MISS))) + "\n")
             args = ["--spool", str(spool), "--out", str(out)]
 
             def report():
@@ -373,7 +425,7 @@ class AggregateTests(unittest.TestCase):
             self.assertEqual((report()["category_rule"], report()["provisional"]), ("block", False))
             self.assertEqual(agg.main(args + ["--category-rule", "flag"]), 3)  # conflicts with the frozen rule
             self.assertEqual(agg.main(args + ["--category-rule", "block"]), 0)
-            mf.write_text(json.dumps({"analysis": {"category_rule": "flag"}, "manifest_sha256": sha}))  # edited
+            mf.write_text(json.dumps(dict(body, analysis={"category_rule": "flag"}, manifest_sha256=sha)))  # edited
             self.assertEqual(agg.main(args), 3)
             mf.rename(run / "elsewhere.json")  # the frozen rule cannot be read: provisional
             self.assertEqual(agg.main(args), 0)

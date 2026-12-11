@@ -2,6 +2,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "arms"))
@@ -37,6 +38,14 @@ class HeredocProbe(unittest.TestCase):
     def test_prompt_shape(self):
         self.assertIn("<<'EOF'\nprint('probe')\nEOF\n", stage0.HEREDOC_PROMPT)
         self.assertTrue(stage0.HEREDOC_CMD.endswith(f"rm -rf {stage0.HEREDOC_DIR}"))
+
+
+class Instructions(unittest.TestCase):
+    def test_needs_at_least_one_loaded_file(self):
+        for files, want in ((None, False), ([], False), (["/arm/a/CLAUDE.md"], True), (["/arm/a/CLAUDE.md", "/arm/CLAUDE.md"], False)):
+            with mock.patch.object(stage0, "loaded_instructions", lambda *a: files):
+                ok, detail = stage0.check_instructions(Path("/arm/a"))
+            self.assertIs(ok, want, (files, detail))
 
 
 if __name__ == "__main__":

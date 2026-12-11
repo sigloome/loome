@@ -28,7 +28,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
-import { classifyLimit, confinedLauncher } from "./limits.mjs";
+import { classifyLimit, codexError, confinedLauncher } from "./limits.mjs";
 
 function parseArgs(argv) {
   const a = {};
@@ -230,7 +230,7 @@ async function main() {
     send({ id, method, params });
   });
 
-  let threadId = null, turnId = null, turnDone = null, finalText = null, lastUsage = null, turnError = null;
+  let threadId = null, turnId = null, turnDone = null, finalText = null, lastUsage = null, turnError = null, retrying = null;
   const turnPromise = new Promise((r) => { turnDone = r; });
   const items = new Map();
   // If the server dies mid-trial nothing else would resolve the waits below.
@@ -288,6 +288,7 @@ async function main() {
         break;
       case "item/started": case "item/completed":
         if (p.item?.id) items.set(p.item.id, p.item);
+        if (p.threadId === threadId) retrying = null;
         if (m.method === "item/completed" && p.threadId === threadId) {
           const t = p.item?.type;
           if (["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch"].includes(t)) trial.codex.tool_calls++;
@@ -299,7 +300,7 @@ async function main() {
           source_path: p.run.sourcePath, handler: p.run.handlerType, message: clip(scrub(p.run.statusMessage ?? ""), 200) });
         break;
       case "error":
-        if (p.threadId === threadId) { turnError = p.error?.message ?? "error"; if (!p.willRetry) trial.error = clip(scrub(turnError), 500); }
+        if (p.threadId === threadId) { turnError = p.error ?? { message: "error" }; retrying = p.willRetry ? turnError : null; if (!p.willRetry) trial.error = clip(scrub(turnError.message ?? "error"), 500); }
         break;
       case "turn/completed":
         if (p.threadId === threadId && (!turnId || p.turn?.id === turnId)) turnDone(p.turn);
@@ -370,13 +371,15 @@ async function main() {
   if (timedOut) trial.exit = "timeout";
   else if (turn?.status === "completed") trial.exit = "ok";
   else if (turn) {
-    const msg = turn.error?.message ?? turnError ?? "";
+    const msg = turn.error?.message ?? turnError?.message ?? "";
     trial.error = trial.error ?? clip(scrub(`${turn.status}: ${msg}`), 500);
     trial.exit = AUTH_RE.test(msg) || turn.error?.codexErrorInfo === "unauthorized" ? "env_error" : "error";
   } else trial.exit = sawThread ? "error" : "env_error";
 
-  if (trial.exit === "error" || trial.exit === "env_error") {
-    const lim = classifyLimit(turn?.error?.message, turnError, trial.error);
+  if (trial.exit !== "ok") {
+    // A timeout counts as a limit only while Codex was still retrying an API error when it hit.
+    const lim = trial.exit === "timeout" ? classifyLimit(codexError(retrying))
+      : classifyLimit(codexError(turn?.error), codexError(turnError), trial.error);
     if (lim) {
       trial.exit = "env_error";
       trial.limit = lim.kind;

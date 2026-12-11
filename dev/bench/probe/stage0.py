@@ -26,6 +26,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "arms"))
@@ -88,10 +89,11 @@ def make_task(parent, tid, text):
 
 
 def loaded_instructions(arm_dir, timeout=60):
-    """Instruction files (CLAUDE.md, rules) the CLI loads at session start in this arm, as reported by its
-    own InstructionsLoaded hook. The API address is a closed local port: no model is reached. None when
+    """Instruction files (CLAUDE.md, AGENTS.md, rules) the CLI loads at session start in this arm, from its
+    InstructionsLoaded hook and from the session's transcript (the hook leaves out AGENTS.md). The API address is a closed local port: no model is reached. None when
     the session did not start."""
     e = json.loads((arm_dir / "env.json").read_text())
+    session = str(uuid.uuid4())
     with tempfile.TemporaryDirectory(prefix="instructions-") as tmp:
         log = Path(tmp) / "log"
         hook = lambda cmd: [{"hooks": [{"type": "command", "command": cmd}]}]
@@ -101,14 +103,21 @@ def loaded_instructions(arm_dir, timeout=60):
                "ANTHROPIC_API_KEY": "offline", "ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "CLAUDE_CODE_MAX_RETRIES": "0",
                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1"}
         try:
-            subprocess.run([e.get("claude_bin") or "claude", "-p", "x", "--max-turns", "1", "--settings", json.dumps(settings)],
+            subprocess.run([e.get("claude_bin") or "claude", "-p", "x", "--max-turns", "1", "--session-id", session,
+                            "--settings", json.dumps(settings)],
                            env=env, cwd=e["cwd"], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired):
             pass
         lines = log.read_text().splitlines() if log.exists() else []
     if "started" not in lines:
         return None
-    return [json.loads(ln)["file_path"] for ln in lines if ln.startswith("{")]
+    files = [json.loads(ln)["file_path"] for ln in lines if ln.startswith("{")]
+    for f in Path(e["env"]["CLAUDE_CONFIG_DIR"] if "CLAUDE_CONFIG_DIR" in e["env"] else e["claude_dir"]).glob(f"projects/*/{session}.jsonl"):
+        for ln in f.read_text().splitlines():
+            att = json.loads(ln).get("attachment") or {}
+            if att.get("type") == "instructions":
+                files += [x["path"] for x in att.get("files", [])]
+    return list(dict.fromkeys(files))
 
 
 def check_instructions(arm_dir):
@@ -116,6 +125,8 @@ def check_instructions(arm_dir):
     files = loaded_instructions(arm_dir)
     if files is None:
         return False, "the CLI session did not start, so the loaded files are unknown"
+    if not files:
+        return False, "the CLI loaded no instruction file at all, not even the arm's own"
     root = os.path.realpath(arm_dir) + "/"
     outside = [f for f in files if not os.path.realpath(f).startswith(root)]
     return not outside, f"loaded from outside the arm: {outside}" if outside else f"{len(files)} file(s), all in the arm"

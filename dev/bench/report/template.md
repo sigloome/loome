@@ -43,6 +43,12 @@ pass^K is the tau-bench estimator C(c, K) / C(n, K) per task (c passes in n usab
 
 {{env_errors}}
 
+## Warnings
+
+Changes outside the arm during a trial. The sandbox denies a trial these writes, so they are the owner's own activity and fail nothing.
+
+{{warnings}}
+
 ## Recommendation
 
 {{recommendation}}

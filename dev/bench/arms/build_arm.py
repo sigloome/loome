@@ -101,6 +101,14 @@ def sh(argv, cwd=None, env=None, check=True):
     return p
 
 
+def arm_reads(ctx):
+    """What the arm's shims and connector stubs (stub_args) need outside the arm: the stub scripts, their
+    fixtures and the Python they run with."""
+    real = Path(os.path.realpath(sys.executable))
+    python = [str(real.parent.parent)] if real.parent.name == "bin" and Path.home() in real.parents else []
+    return [str(STUB), str(ctx.loome_src / "dev/bench/stubs"), str(ctx.loome_src / "install"), *python]
+
+
 def require_workspace(value=None) -> Path:
     """The workspace source given by --workspace-src or $WORKSPACE_SRC. There is no default: arm A is
     only meaningful from the checkout that still holds its harness and the commits the tasks pin."""
@@ -862,6 +870,8 @@ def main(argv=None):
             "cwd": str(ctx.cwd), "env": env, "arm": a.arm, "auth": a.auth, "task_id": task.get("id"),
             "auth_source": "oauth-token" if has_token else "cli-login", "secrets_env": str(ctx.secrets_env),
             "claude_dir": str(ctx.claude_dir), "claude_bin": os.path.realpath(claude) if claude else None,
+            # Bench files the arm runs or reads; run/confine.py hides the rest of the home.
+            "reads": arm_reads(ctx),
             "out": str(ctx.out)}, indent=2) + "\n")
     except BuildError as e:
         print(str(e), file=sys.stderr)

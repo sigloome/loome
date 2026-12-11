@@ -221,6 +221,7 @@ async function main() {
   options.pathToClaudeCodeExecutable = confined.launcher;
 
   let apiRetry = null;  // the API error the CLI is retrying right now, cleared by the next model answer
+  let apiError = null;  // error code of the last assistant message, when that message reports an API error
   try {
     const q = query({ prompt: input(), options });
     const it = q[Symbol.asyncIterator]();
@@ -233,9 +234,9 @@ async function main() {
       } else nx = await it.next();
       if (nx.done) break;
       const m = nx.value;
-      if (m.type === "assistant") { grace = false; apiRetry = null; }
+      if (m.type === "assistant") { grace = false; apiRetry = null; apiError = m.error ?? null; }
       if (m.type === "system" && m.subtype === "api_retry") {
-        apiRetry = `${m.error_status ?? ""} ${m.error === "unknown" && !m.error_status ? "connection error" : m.error ?? ""}`;
+        apiRetry = { status: m.error_status, code: m.error === "unknown" && !m.error_status ? "connection" : m.error };
       }
       const line = JSON.stringify(m);
       if (token && line.includes(token)) trial.secret_leak_seen = true;
@@ -286,9 +287,10 @@ async function main() {
   // Limits and outages are not task failures. A timeout counts as one only while the CLI was still
   // retrying an API error when it hit.
   if (trial.exit !== "ok") {
-    const lim = classifyLimit(result?.is_error ? trial.error : "", result ? "" : trial.error, trial.exit === "timeout" ? apiRetry : "",
-      ...(result?.errors ?? []).map(String));
-    if (lim) { trial.exit = "env_error"; trial.limit = lim.kind; trial.limit_reset_at = lim.reset_at; trial.error ??= `API: ${apiRetry}`; }
+    const lim = classifyLimit(
+      result?.is_error || !result ? { status: result?.api_error_status, code: trial.exit === "timeout" ? null : apiError, text: trial.error } : null,
+      trial.exit === "timeout" ? apiRetry : null, ...(result?.errors ?? []).map(String));
+    if (lim) { trial.exit = "env_error"; trial.limit = lim.kind; trial.limit_reset_at = lim.reset_at; trial.error ??= `API: ${JSON.stringify(apiRetry ?? apiError)}`; }
   }
   finish(0);
 }

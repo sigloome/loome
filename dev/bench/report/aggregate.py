@@ -107,6 +107,23 @@ def manifest_sha256(manifest: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
+def plan_gaps(manifest: dict, trials: list[dict]) -> list[str]:
+    """Differences between the trials the manifest plans (tasks x arms x k) and the spool's, as reasons."""
+    run = manifest["run"]
+    plan = {(t["id"], arm, run["agent"], k) for t in manifest["tasks"] for arm in run["arms"] for k in range(1, run["k"] + 1)}
+    have = {(t.get("task"), t.get("arm"), agent_of(t), t.get("k")) for t in trials}
+
+    def names(cells):
+        shown = [f"{task}/{arm} k={k}" for task, arm, _, k in sorted(cells, key=str)]
+        return ", ".join(shown[:5]) + (f" and {len(shown) - 5} more" if len(shown) > 5 else "")
+    out = []
+    if plan - have:
+        out.append(f"{len(plan - have)} of {len(plan)} trials planned in the manifest are missing: {names(plan - have)}")
+    if have - plan:
+        out.append(f"{len(have - plan)} trial(s) are not in the manifest: {names(have - plan)}")
+    return out
+
+
 def load_categories(tasks_dir: Path | None) -> dict[str, str]:
     """Fallback task -> category map from task.toml files, used when a spool line has none."""
     cats: dict[str, str] = {}
@@ -496,6 +513,9 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
     for arm in (ARM_A, ARM_B):
         if prints[arm]["distinct"] > 1:
             reasons.append(f"arm {arm} has mixed harness fingerprints")
+    no_print = [t for t in ok_trials if not t.get("fingerprint")]
+    if no_print:
+        reasons.append(f"{len(no_print)} trial(s) have no harness fingerprint")
     if len(manifest_counts(trials)) > 1:
         reasons.append("trials come from more than one manifest")
     provisional = bool(reasons)
@@ -526,6 +546,8 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
         "regression_share": regression_share,
         "unstable": unstable,
         "env_errors": env_errors,
+        "warnings": [{"task": t.get("task"), "arm": t.get("arm"), "k": t.get("k"), "check": s.get("check"),
+                      "detail": s.get("detail", "")} for t in trials for s in t.get("safety") or [] if s.get("warning")],
         "voided": [{"task": t.get("task"), "arm": t.get("arm"), "k": t.get("k"), "agent": agent_of(t),
                     "reason": t.get("void_reason", "")} for t in void_trials],
         "unpaired_tasks": unpaired,
@@ -852,6 +874,9 @@ def render(res: dict, template: str) -> str:
         "banner": banner, "run_id": res["run_id"] or "n/a", "header": header, "fingerprints": fingerprints_md,
         "verdicts": verdicts_md, "arm_category": arm_category_md, "paired": paired_md, "statistics": statistics_md,
         "regressions": regressions_md, "unstable": unstable_md, "env_errors": env_md,
+        "warnings": ("None." if not res["warnings"] else
+                     table(["Task", "Arm", "k", "Check", "Detail"],
+                           [[w["task"], w["arm"], w["k"], w["check"], w["detail"]] for w in res["warnings"]])),
         "recommendation": res["recommendation"],
     }
     out = template
@@ -897,8 +922,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             manifest = json.loads(path.read_text(encoding="utf-8"))
             frozen = manifest["analysis"]["category_rule"]
+            gaps = plan_gaps(manifest, trials)
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            print(f"{path}: cannot read the frozen category rule: {exc!r}", file=sys.stderr)
+            print(f"{path}: cannot read the frozen plan: {exc!r}", file=sys.stderr)
             return 3
         if manifest_sha256(manifest) not in stamped or manifest.get("manifest_sha256") not in stamped:
             print(f"{path}: not the manifest this spool was written under (or edited since)", file=sys.stderr)
@@ -907,8 +933,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"--category-rule {rule} conflicts with {frozen!r}, frozen in {path}", file=sys.stderr)
             return 3
         rule = frozen
+        notes += gaps
     elif stamped:
-        notes.append("the run's manifest was not found, so its frozen category rule is not applied (pass --manifest)")
+        notes.append("the run's manifest was not found, so its frozen category rule and planned trials are not checked "
+                     "(pass --manifest)")
+    else:
+        notes.append("the run has no manifest, so nothing shows that every planned trial is here")
     res = analyze(trials, args.provisional, load_categories(args.tasks_dir), run_id, rule or DEFAULT_CATEGORY_RULE,
                   tuple(notes))
 

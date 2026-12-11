@@ -212,6 +212,26 @@ class Isolation(unittest.TestCase):
             ok, detail = stage0.check_instructions(ctx.out)
             self.assertTrue(ok, detail)
             self.assertEqual(stage0.loaded_instructions(ctx.out), [str(ctx.cwd / "CLAUDE.md")])
+            # Without any CLAUDE.md the CLI loads AGENTS.md, on a path its InstructionsLoaded hook does not report.
+            (ctx.cwd / "CLAUDE.md").rename(ctx.cwd / "AGENTS.md")
+            (t / ".claude/CLAUDE.md").unlink()
+            (t / "AGENTS.md").write_text("owner rules\n")
+            self.assertEqual(stage0.loaded_instructions(ctx.out), [str(ctx.cwd / "AGENTS.md")])
+            f = ctx.claude_dir / "settings.json"
+            f.write_text(json.dumps({**json.loads(f.read_text()), "claudeMdExcludes": []}))
+            self.assertIn(str(t / "AGENTS.md"), stage0.loaded_instructions(ctx.out))
+
+    def test_every_file_the_connector_stubs_need_is_readable(self):
+        """run/confine.py hides the home except what env.json names in `reads`."""
+        loome = HERE.parent.parent.parent
+        with tempfile.TemporaryDirectory() as t:
+            ctx = fake_ctx(t, Path(t) / "arm")
+            ctx.loome_src = loome
+            for argv in (build_arm.stub_args(ctx, "gitlab", []), [str(build_arm.STUB)]):
+                for x in [a for a in argv if a.startswith(str(loome))]:
+                    self.assertTrue(any(Path(r) == Path(x) or Path(r) in Path(x).parents for r in build_arm.arm_reads(ctx)), x)
+            for hidden in ("dev/bench/graders", "dev/bench/SPEC.md", "core"):
+                self.assertFalse([r for r in build_arm.arm_reads(ctx) if Path(r) == loome / hidden or Path(r) in (loome / hidden).parents])
 
 
 @unittest.skipUnless((WORKSPACE / ".git").exists() and (TASK / "task.toml").exists(),

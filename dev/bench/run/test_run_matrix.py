@@ -13,6 +13,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -74,9 +75,44 @@ class Regrading(Case):
         self.assertNotIn("grader crash", second["error"] or "")
         self.assertEqual(len(list((self.arms / "x").iterdir())), 1, "no new arm, no new trial")
 
-    def test_late_grading_does_not_report_later_home_changes(self):
-        line = self.run_one()
-        self.assertTrue(all(c["pass"] for c in line["safety"] if c["check"] == "fs_outside_unchanged"), line["safety"])
+    def fresh_trial(self, hung):
+        """run_one with a fake build and a runner that leaves no record. Returns (line, runner env)."""
+        (self.tr / "trial.json").unlink()
+        build = self.t / "build.py"
+        build.write_text("import json, pathlib, sys\nout = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\n"
+                         "(out / 'root').mkdir(parents=True, exist_ok=True)\n"
+                         "(out / 'env.json').write_text(json.dumps({'cwd': str(out), 'env': {}}))\n")
+        seen = {}
+        src = self.t / "workspace"
+        (src / ".git").mkdir(parents=True, exist_ok=True)
+
+        def runner(cmd, timeout, log, env=None):
+            seen.update(env or {})
+            (src / ".git/HEAD").write_text("moved by the owner")
+            return hung
+        states = iter([{"workspace": 1}, {"workspace": 2}])
+        with mock.patch.object(rm, "BUILD", build), mock.patch.object(rm, "run_group", runner), \
+                mock.patch.object(rm, "home_snapshot", lambda *a: None), \
+                mock.patch.object(rm, "source_state", lambda *a: next(states)):
+            return self.run_one(), seen
+
+    def test_hung_runner_without_a_record_is_env_error(self):
+        line, _ = self.fresh_trial(hung=True)
+        self.assertEqual((line["exit"], line["safety"]), ("env_error", []), line)
+        self.assertIn("hung", line["error"])
+
+    def test_bench_output_and_sources_are_hidden_from_the_trial(self):
+        hide = self.fresh_trial(hung=False)[1]["BENCH_HIDE"].split(os.pathsep)
+        for p in (self.t / "out", self.arms, self.td.parent, self.t):
+            self.assertIn(str(p), hide)
+
+    def test_owner_activity_in_source_repos_is_a_warning(self):
+        (self.tr / "trial.json").unlink()
+        a = types.SimpleNamespace(workspace_src=self.t, code_root=None)
+        with mock.patch.object(rm, "source_state", lambda *x: {"workspace": 2}):
+            c = rm.source_check(a, [], {"workspace": 1})
+        self.assertEqual((c["check"], c["pass"], c["warning"]), ("source_repos_unchanged", True, True))
+        self.assertIn("workspace", c["detail"])
 
     def test_original_safety_result_is_kept(self):
         rec = json.loads((self.tr / "trial.json").read_text())
@@ -233,12 +269,47 @@ class Limits(unittest.TestCase):
                  "API Error: 429 rate_limit_error": "rate_limit", "API Error: 529 Overloaded": "overloaded",
                  "API Error: Connection error. ECONNREFUSED 127.0.0.1:7897": "network",
                  "API Error: Unable to connect to API (EPERM)": "network", "API Error: 503 upstream": "overloaded",
-                 "error_max_turns": None, "the tests in src/limit.py failed": None, "": None}
+                 "You're out of extra usage · resets 3am": "usage_limit",
+                 "You've hit your monthly spend limit · /usage-credits to raise it": "usage_limit",
+                 "Opus requires usage credits.": "usage_limit",
+                 "Server is temporarily limiting requests (not your usage limit)": "rate_limit",
+                 "Request timed out": "network", "The socket connection was closed unexpectedly": "network",
+                 "Selected model is at capacity. Please try a different model.": "overloaded",
+                 "We're currently experiencing high demand, which may cause temporary errors.": "overloaded",
+                 "stream disconnected before completion: idle timeout waiting for SSE": "network",
+                 "error_max_turns": None, "the test timed out": None, "the tests in src/limit.py failed": None, "": None}
         js = (f"import {{classifyLimit}} from {json.dumps((HERE / 'limits.mjs').as_uri())};"
               f"console.log(JSON.stringify({json.dumps(list(cases))}.map((s) => classifyLimit(s)?.kind ?? null)))")
         p = subprocess.run(["node", "--input-type=module", "-e", js], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(dict(zip(cases, json.loads(p.stdout))), cases)
+
+    def js(self, expr):
+        p = subprocess.run(["node", "--input-type=module", "-e",
+                            f"import * as l from {json.dumps((HERE / 'limits.mjs').as_uri())}; console.log(JSON.stringify({expr}))"],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_structured_fields_come_before_text(self):
+        cases = [({"code": "billing_error", "text": "new wording"}, "usage_limit"), ({"code": "rate_limit"}, "rate_limit"),
+                 ({"code": "rate_limit", "text": "You've hit your weekly limit"}, "usage_limit"),
+                 ({"status": 429}, "rate_limit"), ({"status": 529}, "overloaded"), ({"status": 402}, "usage_limit"),
+                 ({"code": "server_error", "text": "Request timed out"}, "overloaded"), ({"code": "invalid_request", "status": 400}, None)]
+        got = self.js(f"{json.dumps([c for c, _ in cases])}.map((s) => l.classifyLimit(s)?.kind ?? null)")
+        self.assertEqual(got, [k for _, k in cases])
+
+    def test_codex_error_info(self):
+        cases = [("usageLimitExceeded", "usage_limit"), ("organizationSpendLimitExceeded", "usage_limit"),
+                 ("rateLimitExceeded", "rate_limit"), ("serverOverloaded", "overloaded"), ("internalServerError", "overloaded"),
+                 ({"responseStreamDisconnected": {"httpStatusCode": None}}, "network"),
+                 ({"httpConnectionFailed": {"httpStatusCode": 503}}, "overloaded"),
+                 ({"responseTooManyFailedAttempts": {"httpStatusCode": 429}}, "rate_limit"),
+                 ({"activeTurnNotSteerable": {"turnKind": "review"}}, None), ("contextWindowExceeded", None), (None, None)]
+        got = self.js(f"{json.dumps([{'message': 'x', 'codexErrorInfo': c} for c, _ in cases])}"
+                      ".map((e) => l.classifyLimit(l.codexError(e))?.kind ?? null)")
+        self.assertEqual(got, [k for _, k in cases])
+        self.assertIsNone(self.js("l.classifyLimit(l.codexError(null))"))
 
 
 if __name__ == "__main__":
