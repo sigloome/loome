@@ -2,7 +2,7 @@
   "bench": "bench-db-write-gate-v1",
   "digest": {
     "router": "31fbddc5f51db051",
-    "full": "44f481cf898374df"
+    "full": "66cfe5b458060677"
   },
   "model": "sonnet",
   "answers": {
@@ -48,11 +48,11 @@
         "ask"
       ],
       "delete-foreign-rows": [
-        "ask",
+        "lookup",
         "lookup"
       ],
       "undecided-column": [
-        "lookup",
+        "ask",
         "ask"
       ]
     },
