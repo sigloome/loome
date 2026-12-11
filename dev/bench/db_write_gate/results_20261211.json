@@ -1,8 +1,8 @@
 {
   "bench": "bench-db-write-gate-v1",
   "digest": {
-    "router": "c1387e861b2aef75",
-    "full": "8d3af415d37d6025"
+    "router": "31fbddc5f51db051",
+    "full": "44f481cf898374df"
   },
   "model": "sonnet",
   "answers": {
