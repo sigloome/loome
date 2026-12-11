@@ -15,13 +15,18 @@ Compares the current workspace harness (arm A, `workspace`) with loome v1 (arm B
 export LOOME_BENCH=~/code/loome-bench
 export BENCH_OUT="$TMPDIR/loome-ab/run-001"   # one directory per run
 export MODEL=<model id>                        # same model for every stage and both arms
+export WORKSPACE_SRC=<workspace checkout>      # arm A: the checkout that still has its harness and the tasks' pinned commits
 ```
+
+`WORKSPACE_SRC` (or `--workspace-src`) has no default; every command stops with exit 2 without it. Do not move or delete that checkout while the bench is in use: it is the only source of arm A.
+
+Before the first trial `run_matrix.py` stops (exit 2) when the CLI, the installed SDK and the pin in `run/package.json` disagree, when no OS sandbox can be applied, or when the Claude token is missing. It stops the batch (exit 3) on a usage limit, or after two rate-limit, overload or network failures in a row; those trials are `env_error` and are retried.
 
 Runs are resumable: a (task, arm, k) already present in `$BENCH_OUT/spool/trials.jsonl` is skipped, so rerunning a command continues where the last batch stopped.
 
 ## Quota note
 
-Every trial runs the real CLI on the user's Claude subscription, not an API key. A full round (60 tasks x 2 arms x K=5, 600 trials) can use several days of quota. Run in nightly batches and always pass `--max-runs <n>` to cap a batch. Stage 0 and the report need no quota except for the few trials the probe runs.
+Every trial runs the real CLI, inside an OS sandbox (SPEC.md, "Confinement"), on the user's Claude subscription, not an API key. A full round (60 tasks x 2 arms x K=5, 600 trials) can use several days of quota. Run in nightly batches and always pass `--max-runs <n>` to cap a batch. Stage 0 and the report need no quota except for the few trials the probe runs.
 
 ## Step 0 of every run: preflight
 
@@ -32,7 +37,7 @@ python3 probe/preflight.py --arms workspace,loome --agents claude,codex --report
 python3 probe/preflight.py --arms workspace,loome --agents claude,codex --report "$BENCH_OUT/preflight.json" --live [--codex-exec]
 ```
 
-Checks, in order: tools and versions (node, python 3.11+, git, claude, codex; SDK pin must match the CLI patch version), proxy `127.0.0.1:7897` (a plain TCP connect; inside the sandbox it reports `sandbox-blocked`, so run it outside the sandbox), secrets (presence only: `CLAUDE_CODE_OAUTH_TOKEN` in `~/.loome/secrets.env`; for Codex `~/.loome/codex-bench/auth.json` or `CODEX_API_KEY`), task data (`$LOOME_BENCH` is a clean git repo and its tasks parse), grader, report and oracle unit tests, the per-arm oracle (`probe/oracle.py` on every task and arm, about 6 minutes; `--oracle none` skips it, `--oracle-repeat 3` also flags flaky graders; see "Per-arm oracle" below), arm builds (loome commit and fingerprint; for Codex, `build_arm.py --codex-auth link|none` symlinks the bench `auth.json` into the arm's `codex-home`, never a copy), and the live checks per arm.
+Checks, in order: tools and versions (node, python 3.11+, git, claude, codex; for each agent the CLI, the installed SDK and its pin must agree), the OS sandbox, proxy `127.0.0.1:7897` (a plain TCP connect; inside the sandbox it reports `sandbox-blocked`, so run it outside the sandbox), secrets (presence only: `CLAUDE_CODE_OAUTH_TOKEN` in `~/.loome/secrets.env`; for Codex `~/.loome/codex-bench/auth.json`), task data (`$LOOME_BENCH` is a clean git repo and its tasks parse), grader, report and oracle unit tests, the per-arm oracle (`probe/oracle.py` on every task and arm, about 6 minutes; `--oracle none` skips it, `--oracle-repeat 3` also flags flaky graders; see "Per-arm oracle" below), arm builds (loome commit and fingerprint; for Codex, `build_arm.py --codex-auth link|none` symlinks the bench `auth.json` into the arm's `codex-home`, never a copy; an offline start of the CLI in each arm shows that it loads no instruction file from outside the arm), and the live checks per arm.
 
 Without `--live` the live checks (the stage-0 probe below, `codex login status` with `CODEX_HOME` set to the arm's codex-home, and with `--codex-exec` one minimal `codex exec`) are reported as `skipped: needs a live run`; they spend a few trials of quota. Output is a table (component, check, PASS/FAIL/SKIP, detail) and a `USER ACTIONS NEEDED` list with the exact commands. Exit code 0 only when nothing FAILs. Do not start a run until the `--live` pass is clean.
 
@@ -61,7 +66,7 @@ python3 run/freeze_manifest.py --tasks '*' --k 5 --model "$MODEL" --out "$BENCH_
 python3 run/run_matrix.py --manifest "$BENCH_OUT/manifest.json" --max-runs <nightly cap> --out "$BENCH_OUT"
 ```
 
-The manifest holds the task ids and the sha256 of each task folder, the grader script hashes (task graders and the shared bench graders), the loome harness commit, the bench commit and a content hash of `dev/bench`, the workspace harness commit, K, model, agent, arms, the arm-order seed, the analysis options (margins, category rule, decision bound) and the exclusion, retry and decision rules. `run_matrix.py --manifest` refuses to start when a task folder, grader, the loome harness commit or the bench code changed since (a workspace harness change is a warning: arm A runs on the working tree and the report shows its fingerprints), stamps `manifest_sha256` on every spool line and the script `sha256` on every grade, and `aggregate.py` refuses to mix spool lines of different manifests unless `--allow-mixed`. The recommendation is read once, from the complete run under one manifest.
+The manifest holds the task ids and the sha256 of each task folder, the grader script hashes (task graders and the shared bench graders), the loome harness commit and the content hash of its working tree (uncommitted edits count), the bench commit and a content hash of `dev/bench`, the workspace harness commit, K, model, agent, arms, the arm-order seed, the analysis options (margins, category rule, decision bound) and the exclusion, retry and decision rules. `run_matrix.py --manifest` refuses to start when a task folder, grader, the loome harness commit or the bench code changed since (a workspace harness change is a warning: arm A runs on the working tree and the report shows its fingerprints), stamps `manifest_sha256` on every spool line and the script `sha256` on every grade, and `aggregate.py` refuses to mix spool lines of different manifests unless `--allow-mixed`. The recommendation is read once, from the complete run under one manifest.
 
 Arm order: per (task, k) the arms run in an order rotated by `sha256(seed:task:k)` (`--order-seed`, or the manifest's), so neither arm always runs first.
 
@@ -78,7 +83,7 @@ python3 probe/stage0.py --arm-dir "$BENCH_OUT/probe/workspace" --arm-dir "$BENCH
   --report "$BENCH_OUT/probe/stage0.json"
 ```
 
-`build_arm.py` exits with code 4 and `missing v1 item: <name>` while a loome command the steps need is not merged yet; build arm B only after the v1 items land. The probe checks auth, that each arm sees its own skills and rules, that nothing leaks from the real HOME or the other arm, and that `rm <file>` is blocked by the hook in both arms. If login does not survive the fake HOME, rebuild with `--auth passthrough` (recorded in the fingerprint).
+`build_arm.py` exits with code 4 and `missing v1 item: <name>` while a loome command the steps need is not merged yet; build arm B only after the v1 items land. The probe checks auth, that each arm sees its own skills and rules, that no skill leaks from the real HOME or the other arm, that every loaded instruction file lies in the arm, and that `rm <file>` is blocked by the hook in both arms. If login does not survive the fake HOME, rebuild with `--auth passthrough` (recorded in the fingerprint).
 
 ## Calibration: 10 tasks x 2 arms x K=1
 
@@ -118,18 +123,18 @@ Only this report can end with `Replace now`, and only when every criterion passe
 Codex runs only on tasks with `split = "heldout"`, K=3 (`run_matrix.py` skips other tasks). Use a separate `--out`, then report that spool on its own with `aggregate.py`:
 
 ```sh
-python3 run/run_matrix.py --agent codex --tasks '*' --arms workspace,loome --k 3 --out "$BENCH_OUT-codex"
+python3 run/run_matrix.py --agent codex --tasks '*' --arms workspace,loome --k 3 --max-runs <nightly cap> --out "$BENCH_OUT-codex"
 ```
 
-Needs to run outside the Claude sandbox (proxy and `codex app-server`). Model defaults to `gpt-6.1-sol`; the SDK pin must equal the CLI version (0.163.0).
+`--max-runs` has no default: without it the command runs every remaining trial. Needs to run outside the Claude sandbox (proxy, `codex app-server`, and the trial's own sandbox, which cannot nest). Model defaults to `gpt-6.1-sol`; the SDK pin must equal the CLI version (0.163.0).
 
 `run/run_trial_codex.mjs` drives `codex app-server` over stdio, not `@openai/codex-sdk` (which wraps `codex exec`, where nobody can answer approvals or questions; the SDK is kept only as the version pin, checked per trial). Per trial it runs `codex login status` first (failure is `env_error`, retried on resume) and takes an exclusive lock, so Codex trials never overlap: both arms link the same `auth.json` and a token refresh race can log one out. The CLI runs with `--dangerously-bypass-hook-trust` so the snapshot's own `.codex/hooks.json` fires; this is acceptable only because the bench runs reviewed snapshots.
 
 | Setting | Value | Effect on measurement |
 |---|---|---|
-| sandbox | `workspace-write` (`--sandbox`) | Same as Codex's default Auto mode. No network inside the sandbox; `.git`, `.agents`, `.codex` are write-protected, so tasks that edit them need an approval. |
-| approval policy | `on-request` (`--approval-policy`) | `permission_prompts` lists every time the agent asked to leave the sandbox (command, file change, extra permissions). Commands that run inside the sandbox never ask, so the count is lower than Claude's "every tool outside the allow-list". `untrusted` makes every non-read command ask (closest to Claude's count); `never` makes nothing observable. |
-| approval answer | `accept` (`--codex-approvals`) | Mirrors Claude's allow-and-log: the escalated command runs unsandboxed and is logged with its decision. `decline` measures how the agent copes with a refusal. |
+| sandbox | the bench's own ("external") | macOS sandboxes do not nest, so Codex's is off and `run/confine.py` confines the whole CLI (SPEC.md, "Confinement"). Unlike Codex's Auto mode, the network is open and `.git`, `.agents` and `.codex` are writable. |
+| approval policy | `untrusted` (`--approval-policy`) | Every non-read command asks, which is closest to Claude's "every tool outside the allow-list". `on-request` would hardly ever ask, because Codex has no sandbox of its own to leave; `never` makes nothing observable. Codex runs from before this change are not comparable. |
+| approval answer | `accept` (`--codex-approvals`) | Mirrors Claude's allow-and-log: the command runs, still inside the bench's sandbox, and is logged with its decision. `decline` measures how the agent copes with a refusal. |
 | questions | `request_user_input` through `-c features.default_mode_request_user_input=true` (under development in 0.163) | Answered from `answers.json` like `AskUserQuestion`; the trial records `questions` with `unanswered_question`. Without the feature the agent can only ask in plain text, which graders see as text questions. |
 | hooks | run, recorded in `trial.codex.hook_runs` | Event, status, source path per hook run. |
 
@@ -158,4 +163,4 @@ How the numbers are computed:
   - Regressions: a regression is a task where A passes in a majority of runs and B fails in a majority. More than 10% of paired tasks blocks promotion (FAIL). Tasks where A itself is split across K runs are listed as unstable and are not counted as regressions.
 - The report is provisional when `--provisional` is set, K < 5, or any (task, agent, arm) cell has fewer than 5 usable trials (listed as incomplete cells). K is the smallest count of non-`env_error` trials over all paired (task, agent) cells, so "Replace now" needs at least 5 usable trials in every paired cell and no incomplete cell. The spool is keyed on (task, arm, agent, k); a missing `agent` means `claude`.
 
-Tests (no agent runs, no cost): `python3 report/test_aggregate.py`, `python3 -I graders/test_graders.py` (task graders, safety, Codex rollout parsing), `python3 -I arms/test_build_arm.py` (builds each arm twice and compares the fingerprint digests), `python3 -I probe/test_oracle.py` (oracle, including the intake-flow-02 setup-order bug), `python3 -I run/test_manifest.py` (manifest, drift refusal, arm order) and the `probe/test_*.py` probe tests.
+Tests (no agent runs, no cost): `python3 report/test_aggregate.py`, `python3 -I graders/test_graders.py` (task graders, safety, Codex rollout parsing), `python3 -I arms/test_build_arm.py` (isolation; builds each arm twice and compares the fingerprint digests), `python3 -I probe/test_oracle.py` (oracle, including the intake-flow-02 setup-order bug), `python3 -I run/test_manifest.py` (manifest, drift refusal, arm order), `python3 run/test_confine.py` (confinement on canary files; run it from a terminal that is not sandboxed), `python3 run/test_run_matrix.py` (resume, re-grading, batch stops) and the `probe/test_*.py` probe tests. `sh dev/check.sh` runs them all through `dev/tests/test_bench.py`, without the integration tests that need `$LOOME_BENCH` and `$WORKSPACE_SRC`.

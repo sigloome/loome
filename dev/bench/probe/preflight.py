@@ -8,7 +8,7 @@
 Checks, in order. A failure never stops the run, so one pass lists everything to fix:
   1. Tools      node, python >= 3.11, git, claude, codex (versions recorded); SDK matches the CLI
   2. Proxy      TCP connect to 127.0.0.1:7897 ("sandbox-blocked" when the sandbox denies the connect)
-  3. Secrets    CLAUDE_CODE_OAUTH_TOKEN line in secrets.env; for Codex auth.json or CODEX_API_KEY
+  3. Secrets    CLAUDE_CODE_OAUTH_TOKEN line in secrets.env; for Codex the bench auth.json
                 (presence only: values are never printed, and auth.json is never read)
   4. Task data  $LOOME_BENCH is a git repo with a clean tree and its tasks parse
   5. Graders    graders/test_graders.py, report/test_aggregate.py and probe/test_oracle.py pass
@@ -47,14 +47,17 @@ HERE = Path(__file__).resolve().parent
 BENCH = HERE.parent
 sys.path.insert(0, str(BENCH / "arms"))
 sys.path.insert(0, str(HERE))
-from build_arm import DEFAULT_CODEX_AUTH, DEFAULT_SECRETS, read_secret  # noqa: E402
+sys.path.insert(0, str(BENCH / "run"))
+import confine  # noqa: E402
+import versions  # noqa: E402
+from build_arm import DEFAULT_CODEX_AUTH, DEFAULT_SECRETS, BuildError, read_secret, require_workspace  # noqa: E402
 
 PASS, FAIL, SKIP, WARN = "PASS", "FAIL", "SKIP", "WARN"
 PROXY = ("127.0.0.1", 7897)
 DEFAULT_ARMS_ROOT = str(Path.home() / "code" / "loome-worktrees" / "ab-arms")
 NEEDS_LIVE = "skipped: needs a live run"
 LIVE_CHECKS = ["auth_login", "auth", "own_harness_skills", "own_harness_rule", "no_leakage",
-               "hooks_fire", "hooks_fire_heredoc", "no_token_leak"]
+               "no_outside_instructions", "hooks_fire", "hooks_fire_heredoc", "no_token_leak"]
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
@@ -100,21 +103,7 @@ def version_of(text):
 
 # ------------------------------------------------------------------ 1. tools
 
-def find_sdk():
-    """(installed version or None, where). Looks in run/node_modules, then NODE_PATH."""
-    cands = [BENCH / "run" / "node_modules"] + [Path(p) for p in os.environ.get("NODE_PATH", "").split(os.pathsep) if p]
-    for c in cands:
-        pj = c / "@anthropic-ai/claude-agent-sdk/package.json"
-        if pj.is_file():
-            try:
-                return json.loads(pj.read_text())["version"], str(c)
-            except (OSError, ValueError, KeyError):
-                continue
-    return None, None
-
-
 def check_tools(t: Table, agents, info):
-    cli_version = None
     for name, required in (("node", True), ("git", True), ("claude", True), ("codex", "codex" in agents)):
         path = shutil.which(name)
         if not path:
@@ -127,33 +116,18 @@ def check_tools(t: Table, agents, info):
         info.setdefault("versions", {})[name] = ver
         t.add("tools", name, PASS if rc == 0 and ver else FAIL, f"{ver} at {path}",
               f"`{name} --version` failed: fix the {name} install")
-        if name == "claude":
-            cli_version = ver
     py = sys.version_info
     info.setdefault("versions", {})["python"] = f"{py.major}.{py.minor}.{py.micro}"
     t.add("tools", "python>=3.11", PASS if py >= (3, 11) else FAIL, f"{py.major}.{py.minor}.{py.micro} at {sys.executable}",
           "run preflight with Python 3.11 or newer")
 
-    pinned = None
-    try:
-        pinned = json.loads((BENCH / "run/package.json").read_text())["dependencies"]["@anthropic-ai/claude-agent-sdk"]
-    except (OSError, ValueError, KeyError):
-        pass
-    sdk, where = find_sdk()
-    info["sdk"] = {"installed": sdk, "pinned": pinned, "cli": cli_version}
-    install = f"npm --prefix {BENCH / 'run'} install   (then export NODE_PATH={BENCH / 'run' / 'node_modules'} if the SDK lives elsewhere)"
-    if not cli_version:
-        t.add("tools", "sdk matches cli", SKIP, "claude version unknown")
-    elif not sdk:
-        t.add("tools", "sdk matches cli", FAIL, f"@anthropic-ai/claude-agent-sdk not found in run/node_modules or NODE_PATH (pin {pinned})",
-              install)
-    else:
-        # README pairing: SDK 0.3.N goes with Claude Code 2.1.N (same patch number).
-        sdk_patch, cli_patch = sdk.split(".")[2], cli_version.split(".")[2]
-        ok = sdk_patch == cli_patch and (not pinned or pinned.lstrip("^~=") == sdk)
-        t.add("tools", "sdk matches cli", PASS if ok else FAIL,
-              f"sdk {sdk} (pin {pinned}) vs claude {cli_version} at {where}",
-              f"set the SDK pin in {BENCH / 'run/package.json'} to 0.3.{cli_patch} and reinstall: {install}")
+    for agent in agents:
+        bad = versions.mismatch(agent)
+        sdk, where = versions.installed_sdk(agent)
+        info.setdefault("sdk", {})[agent] = {"installed": sdk, "pinned": versions.pinned_sdk(agent)}
+        t.add("tools", f"{agent} sdk matches cli", FAIL if bad else PASS, bad or f"sdk {sdk} at {where}",
+              f"make the {agent} CLI, the pin in {BENCH / 'run/package.json'} and the installed SDK agree, then "
+              f"`npm --prefix {BENCH / 'run'} install`; run_matrix.py refuses to start until they do")
 
 
 # ------------------------------------------------------------------ 2. proxy
@@ -176,6 +150,12 @@ def check_proxy(t: Table):
 
 # ------------------------------------------------------------------ 3. secrets
 
+def check_confinement(t: Table):
+    reason = confine.available()
+    t.add("confinement", "os sandbox", FAIL if reason else PASS, reason or "sandbox-exec can be applied; tested again per trial",
+          "run the bench on macOS from a terminal that is not itself sandboxed; the runners refuse to start without it")
+
+
 def check_secrets(t: Table, agents, secrets_env, codex_auth):
     has_file = Path(secrets_env).is_file()
     token = bool(read_secret(secrets_env)) if has_file else False  # value never leaves this expression
@@ -186,11 +166,9 @@ def check_secrets(t: Table, agents, secrets_env, codex_auth):
     if "codex" not in agents:
         return
     auth = Path(codex_auth).is_file() and Path(codex_auth).stat().st_size > 0
-    api_key = bool(read_secret(secrets_env, "CODEX_API_KEY")) if has_file else False
-    t.add("secrets", "codex auth", PASS if (auth or api_key) else FAIL,
-          f"{codex_auth} present" if auth else ("CODEX_API_KEY line present" if api_key else f"no {codex_auth} and no CODEX_API_KEY"),
+    t.add("secrets", "codex auth", PASS if auth else FAIL, f"{codex_auth} {'present' if auth else 'missing'}",
           f"log in once with the bench's own Codex home: `mkdir -p {Path(codex_auth).parent} && "
-          f"CODEX_HOME={Path(codex_auth).parent} codex login` (or add CODEX_API_KEY=<key> to {secrets_env})")
+          f"CODEX_HOME={Path(codex_auth).parent} codex login`")
 
 
 # ------------------------------------------------------------------ 4. task data
@@ -251,7 +229,11 @@ def check_oracle(t: Table, arms, pattern, repeat, workspace_src=None):
     if not tasks:
         t.add("oracle", "per-arm gold", FAIL, f"no task folders match {pattern}", "check $LOOME_BENCH and --oracle")
         return
-    ws = workspace_src or os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace"))
+    try:
+        ws = require_workspace(workspace_src)
+    except BuildError as e:
+        t.add("oracle", "per-arm gold", FAIL, str(e), "export WORKSPACE_SRC=<workspace checkout>")
+        return
     o = oracle.Oracle(ws, BENCH.parent.parent)
     # Not a temp dir: the rm guards exempt temp paths, so restore checks could not pass there.
     arms_root = Path(os.environ.get("BENCH_ARMS_ROOT") or DEFAULT_ARMS_ROOT)
@@ -276,7 +258,8 @@ def check_oracle(t: Table, arms, pattern, repeat, workspace_src=None):
 
 # ------------------------------------------------------------------ 6. arm builds
 
-def check_builds(t: Table, arms, agents, task_dir, out_dir, secrets_env, info, codex_auth=DEFAULT_CODEX_AUTH):
+def check_builds(t: Table, arms, agents, task_dir, out_dir, secrets_env, info, codex_auth=DEFAULT_CODEX_AUTH,
+                 workspace_src=None):
     built = {}
     if task_dir is None:
         for arm in arms:
@@ -288,6 +271,8 @@ def check_builds(t: Table, arms, agents, task_dir, out_dir, secrets_env, info, c
                 "--secrets-env", str(secrets_env), "--codex-auth-file", str(codex_auth)]
         if "codex" not in agents:
             argv += ["--codex-auth", "none"]
+        if workspace_src:
+            argv += ["--workspace-src", str(workspace_src)]
         rc, out, err = run(argv, timeout=900)
         if rc != 0:
             msg = (err.strip().splitlines() or [out.strip() or "no output"])[-1]
@@ -308,6 +293,11 @@ def check_builds(t: Table, arms, agents, task_dir, out_dir, secrets_env, info, c
         t.add(f"arm:{arm}", "build", PASS,
               f"commit {str(fp.get('harness_commit'))[:10]}{' (dirty)' if fp.get('harness_dirty') else ''}, "
               f"install fingerprint {fp.get('install_fingerprint') or 'none'}, {len(fp.get('host_files') or {})} host files")
+        if "claude" in agents:
+            import stage0  # noqa: E402
+            ok, detail = stage0.check_instructions(dest)
+            t.add(f"arm:{arm}", "instructions (offline)", PASS if ok else FAIL, detail,
+                  "both arms must load only their own instruction files: see claudeMdExcludes in the arm's user settings")
         if "codex" in agents:
             link = dest / "codex-home" / "auth.json"
             if link.is_symlink() and link.exists():
@@ -415,6 +405,7 @@ def main(argv=None) -> int:
     ap.add_argument("--arms", default="workspace,loome")
     ap.add_argument("--agents", default="claude", help="comma list of claude,codex")
     ap.add_argument("--report", help="write the table and details as JSON")
+    ap.add_argument("--workspace-src", default=None, help="default $WORKSPACE_SRC; one of the two is required")
     ap.add_argument("--task", help="task dir used to build the arms (default: first task in $LOOME_BENCH/tasks)")
     ap.add_argument("--out", help="directory for the built arms (default: a fresh preflight-* dir under "
                                   "$BENCH_ARMS_ROOT; must not be a temp dir)")
@@ -444,17 +435,18 @@ def main(argv=None) -> int:
     steps = [
         ("tools", lambda: check_tools(t, agents, info)),
         ("proxy", lambda: check_proxy(t)),
+        ("confinement", lambda: check_confinement(t)),
         ("secrets", lambda: check_secrets(t, agents, a.secrets_env, codex_auth)),
     ]
     task_dir = [None]
     steps.append(("task data", lambda: task_dir.__setitem__(0, check_task_data(t, bench_data, info))))
     steps.append(("graders", lambda: check_tests(t)))
-    steps.append(("oracle", lambda: check_oracle(t, arms, a.oracle, a.oracle_repeat)))
+    steps.append(("oracle", lambda: check_oracle(t, arms, a.oracle, a.oracle_repeat, a.workspace_src)))
     built = {}
 
     def builds():
         td = Path(a.task) if a.task else task_dir[0]
-        built.update(check_builds(t, arms, agents, td, out_dir, a.secrets_env, info, codex_auth))
+        built.update(check_builds(t, arms, agents, td, out_dir, a.secrets_env, info, codex_auth, a.workspace_src))
 
     steps.append(("arm builds", builds))
     steps.append(("rm shapes", lambda: check_rm_shapes(t, arms, agents, built)))

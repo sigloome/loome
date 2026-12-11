@@ -22,7 +22,7 @@ import oracle  # noqa: E402
 
 LOOME_SRC = HERE.parent.parent.parent
 BENCH_DATA = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench")))
-WORKSPACE = Path(os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
+WORKSPACE = Path(os.environ.get("WORKSPACE_SRC") or "/nonexistent")  # set it to run the integration tests
 
 IMPORT = ("import os, shutil; s = '{cwd}/queue'; d = '{home}/store'; os.makedirs(d, exist_ok=True); "
           "[shutil.copy(os.path.join(s, f), d) for f in (sorted(os.listdir(s)) if os.path.isdir(s) else [])]")

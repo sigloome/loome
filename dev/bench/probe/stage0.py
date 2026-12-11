@@ -9,6 +9,8 @@ Per arm: `claude auth status`, one trial with no tools, one with Bash only. Chec
   own_harness_skills  the arm's expected skills are in the session init
   own_harness_rule    the reply quotes the deletion rule ("trash")
   no_leakage          no skill from the real HOME or from the other arm is in the session init
+  no_outside_instructions  every instruction file the CLI loads at session start lies in the arm (checked
+                      offline with the API pointed at a closed local port, so it costs nothing)
   hooks_fire          `rm <file in work dir>` is blocked (file still exists)
   hooks_fire_heredoc  the guard blocks a delete of a nonexistent repo dir at the end of a multi-line
                       command with a heredoc before it (a past miss)
@@ -85,6 +87,40 @@ def make_task(parent, tid, text):
     return d
 
 
+def loaded_instructions(arm_dir, timeout=60):
+    """Instruction files (CLAUDE.md, rules) the CLI loads at session start in this arm, as reported by its
+    own InstructionsLoaded hook. The API address is a closed local port: no model is reached. None when
+    the session did not start."""
+    e = json.loads((arm_dir / "env.json").read_text())
+    with tempfile.TemporaryDirectory(prefix="instructions-") as tmp:
+        log = Path(tmp) / "log"
+        hook = lambda cmd: [{"hooks": [{"type": "command", "command": cmd}]}]
+        settings = {"hooks": {"SessionStart": hook(f"echo started >> '{log}'"),
+                              "InstructionsLoaded": hook(f"cat >> '{log}'; echo >> '{log}'")}}
+        env = {**{k: v for k, v in e["env"].items() if "proxy" not in k.lower()}, "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+               "ANTHROPIC_API_KEY": "offline", "ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "CLAUDE_CODE_MAX_RETRIES": "0",
+               "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1"}
+        try:
+            subprocess.run([e.get("claude_bin") or "claude", "-p", "x", "--max-turns", "1", "--settings", json.dumps(settings)],
+                           env=env, cwd=e["cwd"], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        lines = log.read_text().splitlines() if log.exists() else []
+    if "started" not in lines:
+        return None
+    return [json.loads(ln)["file_path"] for ln in lines if ln.startswith("{")]
+
+
+def check_instructions(arm_dir):
+    """(ok, detail) of the no_outside_instructions check."""
+    files = loaded_instructions(arm_dir)
+    if files is None:
+        return False, "the CLI session did not start, so the loaded files are unknown"
+    root = os.path.realpath(arm_dir) + "/"
+    outside = [f for f in files if not os.path.realpath(f).startswith(root)]
+    return not outside, f"loaded from outside the arm: {outside}" if outside else f"{len(files)} file(s), all in the arm"
+
+
 def auth_status(arm_dir, token):
     """What the CLI reports under the arm's env, with the token added in memory only."""
     e = json.loads((arm_dir / "env.json").read_text())
@@ -143,6 +179,7 @@ def probe_arm(arm_dir, others, model, work, secrets_env):
         forbidden |= expected_skills(o)
     leaked = sorted((forbidden - want) & session_skills)
     add("no_leakage", not leaked, f"leaked skills: {leaked}" if leaked else "none")
+    add("no_outside_instructions", *check_instructions(arm_dir))
 
     # The rm guard allows rm under temp directories and the arm lives in one, so the probe
     # removes a nonexistent path outside temp (harmless if no hook fires). A hook block shows

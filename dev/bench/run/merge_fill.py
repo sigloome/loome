@@ -27,6 +27,9 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--label", default="")
     a = ap.parse_args(argv)
+    if (a.out / "spool" / "trials.jsonl").resolve() in (a.base.resolve(), a.fill.resolve()):
+        print(f"--out {a.out} would overwrite a source spool; give another directory", file=sys.stderr)
+        return 2
     base, fill = read(a.base), read(a.fill)
     cells = {(r["task"], r["arm"], r.get("agent", "claude")) for r in fill}
     run = a.fill.resolve().parent.parent.name

@@ -9,6 +9,8 @@ trial's kept arm dir (<arms-dir>/<task>/<arm>-k<k>[-codex]-<ts>-<pid>/root, the 
 transcript names, else the newest) with the spool line itself as trial.json. Grades get the script
 sha256 and `regraded: true`; `success` is recomputed. Safety results are kept as they were (they
 compare against the real HOME and source repos at trial end, which have moved on).
+A grader crash makes the line env_error, as in run_matrix.py. A line graded by another version of a script
+leaves its manifest (manifest_sha256 null, the old value in manifest_sha256_original).
 Lines of a voided (task, arm) get exit = "void" and `void_reason`: aggregate.py leaves them out of
 every number, lists them, and counts the cell as incomplete, so the report stays provisional until
 the trials are run again. The input spool is never modified; <out>/spool/trials.jsonl is written.
@@ -83,6 +85,9 @@ def main(argv=None) -> int:
     ap.add_argument("--tasks-root", type=Path,
                     default=Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench"))) / "tasks")
     a = ap.parse_args(argv)
+    if (a.out / "spool" / "trials.jsonl").resolve() == a.spool.resolve():
+        print(f"--out {a.out} would overwrite the source spool; give another directory", file=sys.stderr)
+        return 2
     run_id = a.spool.resolve().parent.parent.name
     arms_dir = a.arms_dir or (Path(os.environ.get("BENCH_ARMS_ROOT") or DEFAULT_ARMS_ROOT) / run_id)
     tasks = {x for x in a.tasks.split(",") if x}
@@ -113,6 +118,11 @@ def main(argv=None) -> int:
                 r["grades_original"] = r.get("grades")
                 r["grades"] = grades
                 r["success"] = bool(grades) and all(g["pass"] for g in grades)
+                if any(g.get("crash") for g in grades):
+                    r["exit_original"], r["exit"], r["success"] = r.get("exit"), "env_error", False
+                shas = lambda gs: {g["script"]: g.get("sha256") for g in gs or []}
+                if r.get("manifest_sha256") and shas(grades) != shas(r["grades_original"]):
+                    r["manifest_sha256_original"], r["manifest_sha256"] = r["manifest_sha256"], None
                 r["regraded_from_arm"] = str(arm_dir)
                 stats["regraded"] += 1
                 stats["changed"] += before != r["success"]

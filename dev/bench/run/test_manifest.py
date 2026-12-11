@@ -99,7 +99,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_refuses_overwrite_and_edited_manifest(self):
         out = self.freeze()
-        self.assertEqual(fm.main(["--tasks", "*", "--k", "5", "--model", "x", "--out", str(out)]), 2)
+        self.assertEqual(fm.main(["--tasks", "*", "--k", "5", "--model", "x", "--out", str(out), "--workspace-src", str(self.ws)]), 2)
         m = json.loads(out.read_text())
         m["run"]["k"] = 3
         out.write_text(json.dumps(m))
@@ -123,6 +123,28 @@ class ManifestTests(unittest.TestCase):
         self.user_settings.write_text(json.dumps({"permissions": {"allow": ["Bash(git diff *)"], "ask": [], "deny": []}}))
         stop, _ = fm.drift(m, self.tds(), LOOME_SRC, self.ws)
         self.assertTrue(any(s.startswith("user_permissions") for s in stop), stop)
+
+    def test_uncommitted_harness_edit_is_drift(self):
+        src = Path(self.tmp.name) / "loome"
+        (src / "core").mkdir(parents=True)
+        (src / "dev").mkdir()
+        (src / "core/x").write_text("a")
+        git("init", "-q", cwd=src)
+        git("add", "-A", cwd=src)
+        git("commit", "-qm", "x", cwd=src)
+        m = fm.build_manifest(self.tds(), 5, "m", "claude", ["workspace", "loome"], 0, "block", src, self.ws)
+        (src / "dev/y").write_text("bench only")
+        self.assertEqual(fm.drift(m, self.tds(), src, self.ws), ([], []))
+        (src / "core/x").write_text("changed")
+        self.assertTrue(any(s.startswith("loome_harness") for s in fm.drift(m, self.tds(), src, self.ws)[0]))
+        (src / "core/x").write_text("a")
+        (src / "core/new").write_text("untracked")
+        self.assertTrue(fm.drift(m, self.tds(), src, self.ws)[0])
+        (src / "core/new").unlink()
+        (self.ws / "AGENTS.md").write_text("uncommitted\n")
+        stop, warn = fm.drift(m, self.tds(), src, self.ws)
+        self.assertEqual(stop, [])
+        self.assertTrue(any(w.startswith("workspace_harness") for w in warn), warn)
 
     def run_matrix(self, *args):
         return subprocess.run([sys.executable, str(HERE / "run_matrix.py"), *args, "--out", str(Path(self.tmp.name) / "out"),

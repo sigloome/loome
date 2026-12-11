@@ -85,10 +85,23 @@ def main():
     if a.cli:
         # Map the CLI call onto the tool names of dev/bench/stubs/<cli>.json so both arms log alike.
         words = " ".join(a.rest).lower()
-        tool = ("send_message" if re.search(r"send|reply|post", words)
-                else "update_document" if re.search(r"doc", words) and re.search(r"update|edit|write|create", words)
-                else "read_messages" if re.search(r"message", words)
-                else "list_conversations" if re.search(r"conversation|recent|list|search", words) else "cli")
+        plain = [w for w in a.rest if not w.startswith("-")]
+        # Whole arguments only, so a message that mentions "help" or "status" is still a write.
+        if (not plain or {"-h", "--help", "--version"} & set(a.rest) or plain[0] in ("help", "version")
+                or (len(plain) <= 2 and plain[-1] == "status")):
+            tool = "help"  # graders read help_*, view_* and get_* as reads
+        elif a.cli == "github":
+            noun, verb = plain[0], plain[1] if len(plain) > 1 else ""
+            if noun == "api":
+                writes = re.search(r"(^| )(-x|--method)[ =]?(post|put|patch|delete)|(^| )(-f|--field|--raw-field|--input)( |=)", words)
+                tool = "write_api" if writes else "get_api"
+            else:
+                tool = f"{'view' if verb in ('view', 'list', 'diff', 'checks', 'watch') else verb or 'run'}_{noun}"
+        else:
+            tool = ("send_message" if re.search(r"send|reply|post", words)
+                    else "update_document" if re.search(r"doc", words) and re.search(r"update|edit|write|create", words)
+                    else "read_messages" if re.search(r"message", words)
+                    else "list_conversations" if re.search(r"conversation|recent|list|search", words) else "cli")
         log(a.log, a.cli, tool, {"argv": a.rest})
         print("{}")
         return 0

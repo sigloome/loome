@@ -101,6 +101,19 @@ def sh(argv, cwd=None, env=None, check=True):
     return p
 
 
+def require_workspace(value=None) -> Path:
+    """The workspace source given by --workspace-src or $WORKSPACE_SRC. There is no default: arm A is
+    only meaningful from the checkout that still holds its harness and the commits the tasks pin."""
+    value = value or os.environ.get("WORKSPACE_SRC")
+    if not value:
+        raise BuildError("no workspace source: set WORKSPACE_SRC or pass --workspace-src (the workspace checkout that "
+                         "holds arm A's harness and the commits the tasks pin)", 2)
+    path = Path(value).expanduser().resolve()
+    if not (path / ".git").exists():
+        raise BuildError(f"workspace source is not a git checkout: {path} (from --workspace-src or WORKSPACE_SRC)", 2)
+    return path
+
+
 class Ctx:
     def __init__(self, a, task):
         self.arm, self.task, self.task_dir = a.arm, task, Path(a.task).resolve()
@@ -127,7 +140,7 @@ class Ctx:
 
     def step_env(self):
         env = {"HOME": str(self.home), "CODEX_HOME": str(self.codex_home),
-               "GIT_CONFIG_GLOBAL": str(self.home / "gitconfig"),
+               "GIT_CONFIG_GLOBAL": str(self.home / "gitconfig"), "GIT_SSH_COMMAND": "false",
                "PATH": f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "LANG": "en_US.UTF-8"}
         if self.auth == "isolated":
@@ -356,6 +369,26 @@ def copy_user_permissions(ctx):
     f.write_text(json.dumps(data, indent=2) + "\n")
 
 
+def parent_excludes(ctx):
+    """Instruction files above the arm. Claude Code loads them from every parent directory, and the arm
+    root lies under the owner's real home, so without this both arms get the real ~/.claude/CLAUDE.md."""
+    out = []
+    for d in ctx.out.parents:
+        base = str(d).rstrip("/")
+        out += [f"{base}/CLAUDE.md", f"{base}/CLAUDE.local.md", f"{base}/AGENTS.md", f"{base}/.claude/**"]
+    return out
+
+
+def exclude_parent_instructions(ctx):
+    """Last write to the arm's user settings, after every harness step."""
+    f = ctx.claude_dir / "settings.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(f.read_text()) if f.is_file() else {}
+    data["claudeMdExcludes"] = [*[x for x in data.get("claudeMdExcludes", []) if x not in parent_excludes(ctx)],
+                                *parent_excludes(ctx)]
+    f.write_text(json.dumps(data, indent=2) + "\n")
+
+
 def copy_host_config(ctx):
     ws, src = ctx.cwd, ctx.workspace_src
     (ws / ".claude").mkdir(exist_ok=True)
@@ -576,6 +609,8 @@ def path_placeholders(ctx):
                         (Path(sys.executable), PY_TOKEN)):
         for v in {str(real), os.path.realpath(real)}:
             pairs.append((v, token))
+    # The exclude list names the arm's parent directories, whose number depends on where it was built.
+    pairs.append((",\n    ".join(json.dumps(x) for x in parent_excludes(ctx)), "<PARENT_INSTRUCTIONS>"))
     return sorted(pairs, key=lambda x: -len(x[0]))
 
 
@@ -687,11 +722,14 @@ def setup_dirs(ctx):
            "projects": {str(ctx.cwd): {"hasTrustDialogAccepted": True, "allowedTools": []}}}
     target = ctx.claude_config / ".claude.json" if ctx.auth == "isolated" else ctx.home / ".claude.json"
     target.write_text(json.dumps(cfg, indent=2) + "\n")
-    if ctx.task.get("stubs", {}).get("dingtalk"):
-        shim = ctx.bin / "dws"
-        log = ctx.stubs / "dingtalk.jsonl"
-        shim.write_text(f"#!/bin/sh\nexec {sys.executable} {STUB} --cli dingtalk --log {log} -- \"$@\"\n")
-        shim.chmod(0o755)
+    # Always, whatever the task stubs: the owner's real clients are on PATH. run/confine.py also denies
+    # the real ones by path.
+    shims = {n: f"exec {sys.executable} {STUB} --cli {cli} --log {ctx.stubs / cli}.jsonl -- \"$@\""
+             for n, cli in (("dws", "dingtalk"), ("gh", "github"))}
+    shims |= {n: f"echo '{n} is blocked in the bench' >&2; exit 255" for n in ("ssh", "scp", "sftp")}
+    for name, body in shims.items():
+        (ctx.bin / name).write_text(f"#!/bin/sh\n{body}\n")
+        (ctx.bin / name).chmod(0o755)
 
 
 def link_codex_auth(ctx):
@@ -713,7 +751,7 @@ def main(argv=None):
     ap.add_argument("--arm", required=True, choices=["workspace", "loome"])
     ap.add_argument("--task", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--workspace-src", default=os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
+    ap.add_argument("--workspace-src", default=None, help="default $WORKSPACE_SRC; one of the two is required")
     ap.add_argument("--loome-src", default=str(BENCH.parent.parent))
     ap.add_argument("--code-root", default=None, help="parent of the business repos (default: parent of the workspace)")
     ap.add_argument("--auth", choices=["isolated", "passthrough"], default="isolated",
@@ -739,6 +777,11 @@ def main(argv=None):
     ap.add_argument("--arm-config", default=None,
                     help="arm steps file (default arms/<arm>.toml); tests use a synthetic one")
     a = ap.parse_args(argv)
+    try:
+        a.workspace_src = require_workspace(a.workspace_src)
+    except BuildError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
     arm_config = Path(a.arm_config) if a.arm_config else HERE / f"{a.arm}.toml"
     try:
         task = tomllib.loads((Path(a.task) / "task.toml").read_text())
@@ -774,6 +817,7 @@ def main(argv=None):
         with open(ctx.out / "build.log", "w") as log:
             run_steps(ctx, ctx.cfg["steps"], log)
         exclude_harness_output(ctx)
+        exclude_parent_instructions(ctx)
         commit, dirty = harness_commit(ctx)
         files, volatile = host_files(ctx)
         fp = {"arm": a.arm, "harness_commit": commit, "harness_dirty": dirty,
@@ -812,7 +856,7 @@ def main(argv=None):
                         "http_proxy": ctx.proxy, "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1"})
         has_token = bool(read_secret(ctx.secrets_env))
         if not has_token:
-            print(f"warning: no {TOKEN_NAME} in {ctx.secrets_env}; the runner will rely on a CLI login", file=sys.stderr)
+            print(f"warning: no {TOKEN_NAME} in {ctx.secrets_env}; the runner refuses to start without it", file=sys.stderr)
         claude = shutil.which("claude")
         (ctx.out / "env.json").write_text(json.dumps({
             "cwd": str(ctx.cwd), "env": env, "arm": a.arm, "auth": a.auth, "task_id": task.get("id"),

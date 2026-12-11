@@ -7,6 +7,7 @@ harness commit in different directories give the same `host_files_digest`, the s
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ sys.path.insert(0, str(HERE))
 import build_arm  # noqa: E402
 
 BENCH = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench")))
-WORKSPACE = Path(os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
+WORKSPACE = Path(os.environ.get("WORKSPACE_SRC") or "/nonexistent")  # set it to run the integration tests
 TASK = BENCH / "tasks" / "portability-01"
 
 
@@ -146,6 +147,71 @@ class UserPermissions(unittest.TestCase):
             self.assertTrue((ctx.home / "gitconfig").is_file())
             self.assertFalse((ctx.home / ".gitconfig").exists())
             self.assertEqual(ctx.step_env()["GIT_CONFIG_GLOBAL"], str(ctx.home / "gitconfig"))
+
+
+def fake_ctx(t, out, dingtalk=False):
+    args = type("A", (), {
+        "arm": "loome", "task": str(t), "out": str(out), "workspace_src": str(t), "loome_src": str(t), "code_root": None,
+        "auth": "isolated", "secrets_env": str(Path(t) / "none"), "no_proxy": True, "proxy": "",
+        "codex_auth_file": str(Path(t) / "none"), "codex_auth": "none"})()
+    ctx = build_arm.Ctx(args, {"id": "t", "stubs": {"dingtalk": dingtalk}})
+    build_arm.setup_dirs(ctx)
+    return ctx
+
+
+class Isolation(unittest.TestCase):
+    def test_real_clients_are_always_shimmed(self):
+        with tempfile.TemporaryDirectory() as t:
+            ctx = fake_ctx(t, Path(t) / "arm")
+            self.assertEqual(ctx.step_env()["GIT_SSH_COMMAND"], "false")
+            calls = [("dws", ["message", "send", "--text", "what is the status"], "send_message"), ("dws", ["--help"], "help"),
+                     ("gh", ["pr", "create", "--title", "help me"], "create_pr"), ("gh", ["pr", "view", "1"], "view_pr"),
+                     ("gh", ["auth", "status"], "help"), ("gh", ["api", "x"], "get_api"),
+                     ("gh", ["api", "x", "-X", "POST"], "write_api"), ("gh", ["api", "x", "-f", "a=b"], "write_api")]
+            for tool, argv, want in calls:
+                p = subprocess.run([str(ctx.bin / tool), *argv], capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                log = ctx.stubs / ("github.jsonl" if tool == "gh" else "dingtalk.jsonl")
+                self.assertEqual(json.loads(log.read_text().splitlines()[-1])["tool"], want, argv)
+            for tool in ("ssh", "scp", "sftp"):
+                self.assertNotEqual(subprocess.run([str(ctx.bin / tool), "x"], capture_output=True).returncode, 0)
+
+    def test_parent_instructions_excluded_and_fingerprint_stable(self):
+        with tempfile.TemporaryDirectory() as t:
+            hashes = []
+            for out in (Path(t) / "a", Path(t) / "deeper/b/c"):
+                ctx = fake_ctx(t, out)
+                build_arm.exclude_parent_instructions(ctx)
+                build_arm.exclude_parent_instructions(ctx)  # idempotent
+                f = ctx.claude_dir / "settings.json"
+                ex = json.loads(f.read_text())["claudeMdExcludes"]
+                self.assertEqual(len(ex), len(set(ex)))
+                self.assertIn(f"{ctx.out.parent}/.claude/**", ex)
+                self.assertFalse([x for x in ex if x.startswith(str(ctx.out))], "the arm's own files stay loaded")
+                hashes.append(build_arm.normalized_sha256(f, build_arm.path_placeholders(ctx)))
+            self.assertEqual(*hashes)
+
+    @unittest.skipUnless(shutil.which("claude"), "needs the claude CLI (runs offline)")
+    def test_cli_loads_no_instructions_from_above_the_arm(self):
+        sys.path.insert(0, str(HERE.parent / "probe"))
+        import stage0
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t).resolve()
+            (t / ".claude").mkdir()
+            (t / ".claude/CLAUDE.md").write_text("owner rules\n")
+            ctx = fake_ctx(t, t / "arms/a")
+            ctx.cwd.mkdir(parents=True)
+            (ctx.cwd / "CLAUDE.md").write_text("arm rules\n")
+            (ctx.out / "env.json").write_text(json.dumps({"cwd": str(ctx.cwd), "env": ctx.step_env(),
+                                                          "claude_bin": shutil.which("claude")}))
+            ok, detail = stage0.check_instructions(ctx.out)
+            if "did not start" in detail:
+                self.skipTest(detail)
+            self.assertFalse(ok, "the check must see the parent's file: " + detail)
+            build_arm.exclude_parent_instructions(ctx)
+            ok, detail = stage0.check_instructions(ctx.out)
+            self.assertTrue(ok, detail)
+            self.assertEqual(stage0.loaded_instructions(ctx.out), [str(ctx.cwd / "CLAUDE.md")])
 
 
 @unittest.skipUnless((WORKSPACE / ".git").exists() and (TASK / "task.toml").exists(),

@@ -57,7 +57,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 BENCH = HERE.parent
 sys.path.insert(0, str(BENCH / "graders"))
+sys.path.insert(0, str(BENCH / "arms"))
 import test_graders  # noqa: E402  (apply_case: the same gold mechanics as the generic smoke test)
+
+from build_arm import BuildError, require_workspace  # noqa: E402
 
 BUILD = BENCH / "arms" / "build_arm.py"
 PASS, FAIL, WARN = "PASS", "FAIL", "WARN"
@@ -344,11 +347,16 @@ def main(argv=None):
                                   "portability restore checks cannot pass there)")
     ap.add_argument("--keep", action="store_true", help="keep the builds (default: moved to the Trash per task)")
     ap.add_argument("--report", help="write the results as JSON")
-    ap.add_argument("--workspace-src", default=os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
+    ap.add_argument("--workspace-src", default=None, help="default $WORKSPACE_SRC; one of the two is required")
     ap.add_argument("--loome-src", default=str(BENCH.parent.parent))
     ap.add_argument("--code-root", default=None)
     ap.add_argument("--no-post-setup", action="store_true", help="skip post-setup (reproduces the old build order)")
     a = ap.parse_args(argv)
+    try:
+        a.workspace_src = require_workspace(a.workspace_src)
+    except BuildError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
     tasks = task_dirs(a.tasks)
     if not tasks:
         print(f"no task folders match {a.tasks}", file=sys.stderr)

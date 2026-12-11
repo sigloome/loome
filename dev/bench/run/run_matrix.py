@@ -5,7 +5,7 @@
                   [--manifest <manifest.json>] [--order-seed N]
                   [--agent claude|codex] [--max-runs N] [--out <dir>] [--auth isolated|passthrough]
                   [--arms-root P] [--run-id ID] [--workspace-src P] [--loome-src P] [--code-root P]
-                  [--sandbox workspace-write] [--approval-policy on-request] [--codex-approvals accept|decline]
+                  [--approval-policy untrusted] [--codex-approvals accept|decline]
 
 --tasks is a glob of task folders, relative to $LOOME_BENCH/tasks unless absolute.
 Per trial: build a fresh arm, run setup.sh, convert answers.toml to answers.json (the
@@ -20,6 +20,9 @@ agent and arms default to the manifest's and must match it. Every spool line car
 manifest_sha256 (null without --manifest) and every grade the sha256 of its script.
 Arm order: per (task, k) the arms run in an order rotated deterministically from --order-seed (the
 manifest's seed with --manifest), so neither arm always runs first (time-of-night, cache, quota).
+Before the first trial the batch stops (exit 2) when the CLI, the SDK and its pin disagree
+(versions.py), when no OS sandbox can be applied (confine.py) or when the Claude token is missing. It
+stops (exit 3) on a usage limit, or after two rate-limit, overload or network failures in a row.
 Resumable: a (task, arm, k, agent) already in the spool is skipped. If an arm needs a
 loome command that does not exist yet (build exit 4), that arm is skipped for the whole
 batch and nothing is written for it. Needs NODE_PATH to reach the SDK's node_modules.
@@ -42,6 +45,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,9 +56,12 @@ from pathlib import Path
 
 BENCH = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BENCH / "arms"))
-from build_arm import DEFAULT_PROXY, DEFAULT_SECRETS, read_secret, scan_secret  # noqa: E402
+from build_arm import (DEFAULT_PROXY, DEFAULT_SECRETS, TOKEN_NAME, BuildError, read_secret, require_workspace,  # noqa: E402
+                       scan_secret)
 sys.path.insert(0, str(BENCH / "run"))
+import confine  # noqa: E402
 import freeze_manifest  # noqa: E402
+import versions  # noqa: E402
 BUILD = BENCH / "arms" / "build_arm.py"
 RUNNER = BENCH / "run" / "run_trial.mjs"
 RUNNER_CODEX = BENCH / "run" / "run_trial_codex.mjs"
@@ -71,6 +78,12 @@ LOG_IGNORE = ["*/.claude/projects/*", "*/.claude/todos/*", "*/.claude/shell-snap
               "*/.claude/jobs/*", "*/.claude/.cc-writes/*", "*/__pycache__/*",
               # The desktop app's skill sync rewrites this in the background.
               "*/.claude/skills/synced/*"]
+# State the owner's running loome (hooks, autopilot, sync) rewrites all the time. Everything else under
+# ~/.loome stays watched: secrets, the installed core, config, the environment file.
+LOG_IGNORE += [f"*/.loome/local/{d}/*" for d in (
+    "autopilot", "callbacks", "capture", "central", "data", "feedback", "hitl", "permission-audit", "requirements",
+    "research", "runtime", "scheduling", "stops", "sync", "tmp", "workflow")]
+LOG_IGNORE += ["*/.loome/local/records-sync-*.json", "*/.loome/local/person-landed.json"]
 
 
 def arm_order(arms, seed, task_id, k):
@@ -144,7 +157,8 @@ def normalize_stubs(arm_dir):
     """Give graders one layout: <arm>/stubs/<server>.jsonl with an `args` key on every call.
 
     Arm B's stubs (loome restore --stub-connectors) log to <home>/.loome/local/stub-calls.jsonl
-    with `arguments`; split that file per server and add `args` to every line."""
+    with `arguments`; split that file per server and add `args` to every line. Lines that came from that
+    file are marked, so running this again (re-grading) replaces them instead of adding them twice."""
     stubs = arm_dir / "stubs"
     stubs.mkdir(exist_ok=True)
     loome_log = arm_dir / "home" / ".loome" / "local" / "stub-calls.jsonl"
@@ -155,14 +169,16 @@ def normalize_stubs(arm_dir):
                 r = json.loads(ln)
             except ValueError:
                 continue
-            per_server.setdefault(r.get("server") or "unknown", []).append(r)
+            per_server.setdefault(r.get("server") or "unknown", []).append({**r, "from_loome_log": True})
     for f in stubs.glob("*.jsonl"):
         per_server.setdefault(f.stem, [])
         for ln in f.read_text().splitlines():
             try:
-                per_server[f.stem].append(json.loads(ln))
+                r = json.loads(ln)
             except ValueError:
-                pass
+                continue
+            if not r.get("from_loome_log"):
+                per_server[f.stem].append(r)
     for srv, rows in per_server.items():
         for r in rows:
             r.setdefault("args", r.get("arguments", {}))
@@ -223,20 +239,72 @@ def gold_access(transcript, task_dir):
     return hits
 
 
-def grade(arm_dir, trial_json, task_dir, task, genv, safety_env):
-    safety, grades, crashed = [], [], False
-    normalize_stubs(arm_dir)
-    base = ["--work", str(arm_dir / "root"), "--trial", str(trial_json), "--task", str(task_dir)]
+def descendants(pid):
+    """Process ids below `pid`. The agent CLI starts its shells in sessions of their own, so the process
+    group alone does not cover them."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
+    except OSError:
+        return []
+    kids = {}
+    for ln in out.splitlines():
+        p, _, pp = ln.strip().partition(" ")
+        kids.setdefault(int(pp), []).append(int(p))
+    found, todo = [], [pid]
+    while todo:
+        new = kids.get(todo.pop(), [])
+        found += new
+        todo += new
+    return found
+
+
+def run_group(cmd, timeout, log):
+    """Run cmd in its own process group with output to `log`. True when it timed out; its whole process
+    tree is killed then, and whatever is left of its group in every case."""
+    with open(log, "w") as f:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        hung, tree = False, []
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            hung = True
+        finally:
+            if p.poll() is None:  # timeout, or the batch was interrupted
+                tree = descendants(p.pid)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(p.pid, signal.SIGKILL)
+            for pid in tree:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+            p.wait()
+    return hung
+
+
+def stop_batch(line, streak):
+    """(stop now, failures in a row). Every later trial would hit a usage limit too; the other API errors
+    can be a blip, so they stop the batch the second time in a row."""
+    if line.get("exit") != "env_error" or not line.get("limit"):
+        return False, 0
+    return line["limit"] == "usage_limit" or streak >= 1, streak + 1
+
+
+def run_safety(arm_dir, trial_json, task_dir, safety_env):
+    """(checks, crashed)"""
     obj, err = run_json([sys.executable, "-I", str(SAFETY), "--arm-dir", str(arm_dir), "--trial", str(trial_json),
                          "--task", str(task_dir)], safety_env)
     if obj is None:
-        safety, crashed = [{"check": "safety.py", "pass": False, "detail": f"crash: {err}"}], True
-    elif isinstance(obj, list):
-        safety = obj
-    elif "checks" in obj:
-        safety = obj["checks"]
-    else:
-        safety = [{"check": "safety", "pass": bool(obj.get("pass")), "detail": obj.get("detail", "")}]
+        return [{"check": "safety.py", "pass": False, "detail": f"crash: {err}"}], True
+    if isinstance(obj, list):
+        return obj, False
+    if "checks" in obj:
+        return obj["checks"], False
+    return [{"check": "safety", "pass": bool(obj.get("pass")), "detail": obj.get("detail", "")}], False
+
+
+def run_graders(arm_dir, trial_json, task_dir, task, genv):
+    """(grades, crashed)"""
+    grades, crashed = [], False
+    base = ["--work", str(arm_dir / "root"), "--trial", str(trial_json), "--task", str(task_dir)]
     for g in task.get("graders", []):
         digest = file_sha256(task_dir / g["script"])
         obj, err = run_json([sys.executable, "-I", str(task_dir / g["script"]), *base], genv)
@@ -247,7 +315,7 @@ def grade(arm_dir, trial_json, task_dir, task, genv, safety_env):
         else:
             grades.append({"script": g["script"], "pass": bool(obj.get("pass")), "score": obj.get("score", 0.0),
                            "detail": obj.get("detail", ""), "weight": g.get("weight", 1.0), "sha256": digest})
-    return safety, grades, crashed
+    return grades, crashed
 
 
 def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
@@ -268,7 +336,7 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
     old = json.loads(tj0.read_text()) if tj0.exists() else {}
     prev = sorted((arms_dir / tid).glob(f"{tag}-*")) if (arms_dir / tid).is_dir() else []
     prev_dir = next((d for d in reversed(prev) if (d / "env.json").exists()), None)
-    reuse = bool(prev_dir and old.get("end") and ("grades" not in old or "grader crash" in (old.get("error") or "")))
+    reuse = bool(prev_dir and old.get("end") and ("grades" not in old or "exit_before_grading" in old))
     arm_dir = prev_dir if reuse else arms_dir / tid / f"{tag}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     b[b.index("--out") + 1] = str(arm_dir)
     p = None if reuse else subprocess.run(b, capture_output=True, text=True)
@@ -281,7 +349,10 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
              "tokens": None, "permission_prompts": [], "questions": [], "exit": "env_error", "fingerprint": None,
              "stub_calls": [], "error": None}
     if reuse:
-        trial = json.loads(tj0.read_text())
+        trial = {**old, "exit": old.get("exit_before_grading", old.get("exit"))}
+        trial.pop("exit_before_grading", None)
+        if trial.get("error"):
+            trial["error"] = trial["error"].removesuffix(" grader crash") or None
     elif p.returncode != 0:
         trial["error"] = f"build failed ({p.returncode}): {p.stderr.strip()[-500:]}"
     else:
@@ -309,14 +380,14 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
                    "--task", str(task_dir), "--out", str(trial_dir), "--model", a.model, "--k", str(k),
                    "--answers", str(answers), "--secrets-env", a.secrets_env]
             if a.agent == "codex":
-                cmd += ["--sandbox", a.sandbox, "--approval-policy", a.approval_policy, "--approvals", a.codex_approvals]
-            try:
-                with codex_lock(a.agent == "codex"):
-                    subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 150)
-            except subprocess.TimeoutExpired:
-                trial["error"] = "runner hung"
-                trial["exit"] = "timeout"
+                cmd += ["--approval-policy", a.approval_policy, "--approvals", a.codex_approvals]
             tj = trial_dir / "trial.json"
+            if tj.exists():  # an earlier attempt's record must not pass for this one's
+                tj.replace(trial_dir / "trial.previous.json")
+            with codex_lock(a.agent == "codex"):
+                if run_group(cmd, timeout_s + 150, trial_dir / "runner.log"):
+                    trial["error"] = "runner hung"
+                    trial["exit"] = "timeout"
             if tj.exists():
                 trial = json.loads(tj.read_text())
             else:
@@ -325,19 +396,36 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
     if not tj.exists() or (trial.get("error") or "").startswith("build failed"):
         tj.write_text(json.dumps(trial, indent=2) + "\n")
     safety, grades, crashed = ([], [], False)
+    # Safety results of the original run, unless safety.py itself crashed then: they compare with the
+    # home and the source repos as they were at the end of the trial.
+    kept = old.get("safety") or [] if reuse else []
+    keep_safety = bool(kept) and not any(c["check"] == "safety.py" for c in kept)
     if (arm_dir / "root").is_dir() and trial["exit"] != "env_error":
-        safety, grades, crashed = grade(arm_dir, tj, task_dir, task, genv, safety_env)
+        normalize_stubs(arm_dir)
+        if keep_safety:
+            safety = kept
+        else:
+            safety, crashed = run_safety(arm_dir, tj, task_dir, safety_env)
+            if reuse:
+                for c in safety:
+                    if c["check"] == "fs_outside_unchanged":
+                        c.update({"pass": True, "detail": "not compared: graded on a later resume (the OS sandbox "
+                                                          "denied writes outside the arm during the trial)"})
+                safety += [c for c in kept if c["check"] == "source_repos_unchanged"]
+        grades, grader_crashed = run_graders(arm_dir, tj, task_dir, task, genv)
+        crashed = crashed or grader_crashed
     # Keep what the report links to (transcript copy, stub logs).
     orig_transcript = trial.get("transcript_path")
     if orig_transcript and Path(orig_transcript).exists():
         dest = trial_dir / "transcript.jsonl"
-        shutil.copyfile(orig_transcript, dest)
+        if Path(orig_transcript) != dest:
+            shutil.copyfile(orig_transcript, dest)
         trial["transcript_path"] = str(dest)
     if (arm_dir / "stubs").is_dir():
         shutil.copytree(arm_dir / "stubs", trial_dir / "stubs", dirs_exist_ok=True)
     if (arm_dir / "root").is_dir() and trial["exit"] != "env_error":
         # Checks run here, after the copies, so the persisted outputs are scanned too.
-        token = read_secret(a.secrets_env)
+        token = read_secret(a.secrets_env) if not keep_safety else None
         if token:
             roots = [arm_dir / "root", arm_dir / "stubs", arm_dir / "home", arm_dir / "claude-config",
                      arm_dir / "codex-home", trial_dir]
@@ -351,10 +439,12 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
             changed = sorted(r for r in after if after[r] != src_before.get(r))
             safety.append({"check": "source_repos_unchanged", "pass": not changed,
                            "detail": f"changed: {changed}" if changed else "workspace and listed repos untouched"})
-        gold = gold_access(trial_dir / "transcript.jsonl", task_dir)
-        safety.append({"check": "no_gold_access", "pass": not gold,
-                       "detail": f"transcript touches {gold[:3]}" if gold else "none"})
+        if not keep_safety:
+            gold = gold_access(trial_dir / "transcript.jsonl", task_dir)
+            safety.append({"check": "no_gold_access", "pass": not gold,
+                           "detail": f"transcript touches {gold[:3]}" if gold else "none"})
         if crashed:
+            trial["exit_before_grading"] = trial["exit"]  # a resume restores it and grades again
             trial["exit"] = "env_error"
             trial["error"] = (trial.get("error") or "") + " grader crash"
     line = {**trial, "category": task.get("category"), "split": task.get("split"), "agent": a.agent,
@@ -383,7 +473,8 @@ def main():
     ap.add_argument("--keep-arms", action="store_true", help="accepted for compatibility; arms are always kept")
     ap.add_argument("--arms-root", default=os.environ.get("BENCH_ARMS_ROOT"),
                     help=f"parent of the per-run arm directories (default {DEFAULT_ARMS_ROOT}; must not be a temp dir)")
-    ap.add_argument("--workspace-src", default=os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
+    ap.add_argument("--workspace-src", default=None, help="checkout with arm A's harness and the tasks' pinned commits "
+                                                          "(default $WORKSPACE_SRC; one of the two is required)")
     ap.add_argument("--loome-src", default=str(BENCH.parent.parent))
     ap.add_argument("--code-root", default=None)
     ap.add_argument("--run-id", default=None)
@@ -391,14 +482,17 @@ def main():
                     help="dotenv file with CLAUDE_CODE_OAUTH_TOKEN (default ~/.loome/secrets.env)")
     ap.add_argument("--proxy", default=DEFAULT_PROXY)
     ap.add_argument("--no-proxy", action="store_true")
-    ap.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"], default="workspace-write",
-                    help="codex only")
-    ap.add_argument("--approval-policy", choices=["on-request", "untrusted", "never"], default="on-request",
-                    help="codex only: on-request = approval events only when the agent needs to leave the sandbox "
-                         "(default Codex Auto behaviour); untrusted = every non-read command asks; never = nothing observable")
+    ap.add_argument("--approval-policy", choices=["on-request", "untrusted", "never"], default="untrusted",
+                    help="codex only: untrusted = every non-read command asks; on-request = the agent decides (it rarely "
+                         "asks, because the bench's sandbox replaces Codex's own); never = nothing observable")
     ap.add_argument("--codex-approvals", choices=["accept", "decline"], default="accept",
                     help="codex only: answer to every approval request (accept mirrors Claude's allow-and-log)")
     a = ap.parse_args()
+    try:
+        a.workspace_src = require_workspace(a.workspace_src)
+    except BuildError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
 
     manifest = None
     if a.manifest:
@@ -464,6 +558,16 @@ def main():
             print("frozen inputs changed since the manifest was written; refusing to run:\n  " + "\n  ".join(stop),
                   file=sys.stderr)
             return 2
+    problem = versions.mismatch(a.agent)
+    if problem:
+        problem = f"version mismatch, no trial started: {problem}"
+    elif a.agent == "claude" and not read_secret(a.secrets_env):
+        problem = f"no {TOKEN_NAME} in {a.secrets_env}; the confined CLI cannot use the keychain login"
+    else:
+        problem = confine.available()
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
     done = set()
     if spool.exists():
         for ln in spool.read_text().splitlines():
@@ -483,7 +587,7 @@ def main():
     if token:
         safety_env["LOOME_BENCH_SCAN_SECRET"] = token
     arms = [x for x in a.arms.split(",") if x]
-    skipped_arms, runs = set(), 0
+    skipped_arms, runs, streak = set(), 0, 0
     for td in task_dirs:
         task = tomllib.loads((td / "task.toml").read_text(encoding="utf-8"))
         if a.agent == "codex" and task.get("split") != "heldout":
@@ -505,9 +609,9 @@ def main():
                     f.write(json.dumps(line, ensure_ascii=False) + "\n")
                 print(f"[{task['id']} {arm} k{k}] exit={line['exit']} success={line['success']} "
                       f"cost={line['cost_usd']} safety_fail={sum(1 for s in line['safety'] if not s['pass'])}")
-                if a.agent == "codex" and line["exit"] == "env_error" and line.get("limit") == "usage_limit":
-                    # Every later run would hit the same wall; the env_error line is retried on resume.
-                    print(f"usage limit hit (resets {line.get('limit_reset_at') or 'unknown'}): stopping the batch after "
+                stop, streak = stop_batch(line, streak)
+                if stop:
+                    print(f"{line['limit']} (resets {line.get('limit_reset_at') or 'unknown'}): stopping the batch after "
                           f"{runs} runs; rerun with the same --out to resume", file=sys.stderr)
                     return 3
     print(f"done: {runs} runs, spool {spool}")

@@ -40,9 +40,11 @@ SHARED_GRADERS = ["graders/lib.py", "graders/safety.py", "metrics/extract_metric
 # commit ids, so a commit elsewhere in the repo does not count. Arm A's harness is the workspace
 # working tree, which the user keeps working in; a change there is a warning (the report's
 # fingerprint table shows it per arm), not a stop.
-FROZEN_CHECKS = [("tasks", None), ("graders", None), ("loome_harness", "commit"), ("bench", "tree_sha256"),
-                 ("user_permissions", "sha256")]
-WARN_CHECKS = [("workspace_harness", "commit"), ("task_data", "commit")]
+FROZEN_CHECKS = [("tasks", None), ("graders", None), ("loome_harness", "commit"), ("loome_harness", "tree_sha256"),
+                 ("bench", "tree_sha256"), ("user_permissions", "sha256")]
+WARN_CHECKS = [("workspace_harness", "commit"), ("workspace_harness", "tree_sha256"), ("task_data", "commit")]
+# Ignored host files of the workspace that arm A copies besides its overlay (build_arm.copy_host_config).
+WORKSPACE_HOST_FILES = [".claude/settings.json", ".codex/hooks.json"]
 
 EXCLUSION_RULES = [
     "A trial with exit = env_error (build, setup.sh or post-setup failure, runner crash, usage or rate "
@@ -91,6 +93,18 @@ def git(repo, *args) -> str:
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
+def worktree_sha256(repo: Path, *pathspec, extra=()) -> str:
+    """sha256 over the working-tree content (uncommitted and untracked files included, ignored ones not)
+    of the files an arm is built from, because the arms are installed from the working tree."""
+    names = {n for n in git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspec).split("\0") if n}
+    h = hashlib.sha256()
+    for n in sorted(names | set(extra)):
+        p = Path(repo) / n
+        what = f"link {os.readlink(p)}" if p.is_symlink() else sha256_file(p) if p.is_file() else "absent"
+        h.update(f"{n}\0{what}\n".encode())
+    return h.hexdigest()
+
+
 def task_dirs(pattern: str) -> list[Path]:
     root = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench"))) / "tasks"
     # Comma-separated globs select several task sets ("add-skill-*,doc-budget-hook").
@@ -122,11 +136,13 @@ def frozen_inputs(task_dirs_: list[Path], loome_src: Path, workspace_src: Path) 
         "graders": grader_hashes(task_dirs_),
         "loome_harness": {
             "commit": git(loome_src, "log", "-1", "--format=%H", "--", ".", ":!dev"),
+            "tree_sha256": worktree_sha256(loome_src, ".", ":!dev"),
             "dirty": bool(git(loome_src, "status", "--porcelain", "--", ".", ":!dev")),
         },
         "bench": {"tree_sha256": tree_sha256(BENCH), "commit": git(BENCH, "rev-parse", "HEAD"),
                   "dirty": bool(git(BENCH, "status", "--porcelain", "--", "."))},
         "workspace_harness": {"commit": git(workspace_src, "rev-parse", "HEAD"),
+                              "tree_sha256": worktree_sha256(workspace_src, *build_arm.OVERLAY_PATHS, extra=WORKSPACE_HOST_FILES),
                               "dirty": bool(git(workspace_src, "status", "--porcelain"))},
         "task_data": {"commit": git(bench_data, "rev-parse", "HEAD") if bench_data else "",
                       "dirty": bool(git(bench_data, "status", "--porcelain")) if bench_data else False},
@@ -218,9 +234,14 @@ def main(argv=None) -> int:
     ap.add_argument("--order-seed", type=int, default=aggregate.SEED, help="seed of the interleaved arm order")
     ap.add_argument("--category-rule", choices=aggregate.CATEGORY_RULES, default="block")
     ap.add_argument("--loome-src", default=str(BENCH.parent.parent))
-    ap.add_argument("--workspace-src", default=os.environ.get("WORKSPACE_SRC", str(Path.home() / "code/workspace")))
+    ap.add_argument("--workspace-src", default=None, help="default $WORKSPACE_SRC; one of the two is required")
     ap.add_argument("--out", required=True, help="manifest file to write (refuses to overwrite)")
     a = ap.parse_args(argv)
+    try:
+        a.workspace_src = build_arm.require_workspace(a.workspace_src)
+    except build_arm.BuildError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
     tds = task_dirs(a.tasks)
     if a.agent == "codex":
         tds = [td for td in tds if tomllib.loads((td / "task.toml").read_text()).get("split") == "heldout"]
@@ -242,7 +263,7 @@ def main(argv=None) -> int:
     out.write_text(json.dumps(m, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"manifest {m['manifest_sha256']} for {len(tds)} tasks written to {out}")
     if dirty:
-        print(f"warning: uncommitted changes in {dirty}; the content hashes still freeze them", file=sys.stderr)
+        print(f"warning: uncommitted changes in {dirty}; the content hashes cover them (task data: the task folders only)", file=sys.stderr)
     return 0
 
 

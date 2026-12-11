@@ -11,9 +11,14 @@
 //
 // The SDK is imported by name; ESM ignores NODE_PATH, so when the import fails the
 // script resolves the package through each NODE_PATH entry.
+//
+// Every tool request is approved, so the CLI is started only through the OS sandbox launcher that
+// confine.py writes and tests; without it, or without a token (the keychain login is out of reach in the
+// sandbox), the trial is an env_error and no agent starts.
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { classifyLimit, confinedLauncher } from "./limits.mjs";
 
 function parseArgs(argv) {
   const a = {};
@@ -173,6 +178,12 @@ async function main() {
     setTimeout(() => process.exit(code), 200);
   };
 
+  const refuse = (msg) => { trial.exit = "env_error"; trial.error = msg; finish(0); };
+  if (!token) return refuse(`no CLAUDE_CODE_OAUTH_TOKEN in ${secretsPath}; the confined CLI cannot use the keychain login`);
+  if (!envJson.claude_bin) return refuse("env.json names no claude binary");
+  const confined = confinedLauncher(envFile, outDir, "claude", envJson.claude_bin);
+  if (confined.error) return refuse(confined.error);
+
   const { query } = await loadSdk();
   const ac = new AbortController();
   const timer = setTimeout(() => { timedOut = true; ac.abort(); }, timeoutS * 1000);
@@ -207,8 +218,9 @@ async function main() {
   };
   // Stage 0 probes restrict the tool set: --tools "" means no tools, --tools Bash only Bash.
   if (args.tools !== undefined) options.tools = args.tools.split(",").filter(Boolean);
-  if (envJson.claude_bin) options.pathToClaudeCodeExecutable = envJson.claude_bin;
+  options.pathToClaudeCodeExecutable = confined.launcher;
 
+  let apiRetry = null;  // the API error the CLI is retrying right now, cleared by the next model answer
   try {
     const q = query({ prompt: input(), options });
     const it = q[Symbol.asyncIterator]();
@@ -221,7 +233,10 @@ async function main() {
       } else nx = await it.next();
       if (nx.done) break;
       const m = nx.value;
-      if (m.type === "assistant") grace = false;
+      if (m.type === "assistant") { grace = false; apiRetry = null; }
+      if (m.type === "system" && m.subtype === "api_retry") {
+        apiRetry = `${m.error_status ?? ""} ${m.error === "unknown" && !m.error_status ? "connection error" : m.error ?? ""}`;
+      }
       const line = JSON.stringify(m);
       if (token && line.includes(token)) trial.secret_leak_seen = true;
       log.write(scrub(line) + "\n");
@@ -267,6 +282,13 @@ async function main() {
     trial.exit = "timeout";
   } else {
     trial.exit = sawInit ? "error" : "env_error";
+  }
+  // Limits and outages are not task failures. A timeout counts as one only while the CLI was still
+  // retrying an API error when it hit.
+  if (trial.exit !== "ok") {
+    const lim = classifyLimit(result?.is_error ? trial.error : "", result ? "" : trial.error, trial.exit === "timeout" ? apiRetry : "",
+      ...(result?.errors ?? []).map(String));
+    if (lim) { trial.exit = "env_error"; trial.limit = lim.kind; trial.limit_reset_at = lim.reset_at; trial.error ??= `API: ${apiRetry}`; }
   }
   finish(0);
 }

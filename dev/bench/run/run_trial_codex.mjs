@@ -2,8 +2,8 @@
 // Run one trial through `codex app-server` (see ../SPEC.md "Runner", Codex path).
 //
 //   node run_trial_codex.mjs --env <env.json> --task <task dir> --out <trial dir> --model <id> --k <n>
-//        [--answers <answers.json>] [--timeout-s N] [--secrets-env P] [--sandbox workspace-write]
-//        [--approval-policy on-request|untrusted|never] [--approvals accept|decline]
+//        [--answers <answers.json>] [--timeout-s N] [--secrets-env P]
+//        [--approval-policy untrusted|on-request|never] [--approvals accept|decline]
 //        [--effort low|medium|high|...] [--no-user-input-feature]
 //
 // Same CLI and trial.json contract as run_trial.mjs. Why app-server and not @openai/codex-sdk:
@@ -17,6 +17,10 @@
 // .codex/hooks.json runs. Acceptable only because the bench runs reviewed snapshots built by
 // build_arm.py. Hook runs are recorded in trial.codex.hook_runs.
 //
+// Confinement: the CLI is started only through the OS sandbox launcher that confine.py writes and tests;
+// without it the trial is an env_error and no agent starts. macOS sandboxes do not nest, so Codex's own
+// sandbox is off and Codex is told so ("externalSandbox").
+//
 // Auth: CODEX_HOME comes from env.json and its auth.json is a symlink to the bench login. This
 // script never reads or copies that file; it only runs `codex login status` before the trial.
 import fs from "node:fs";
@@ -24,6 +28,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
+import { classifyLimit, confinedLauncher } from "./limits.mjs";
 
 function parseArgs(argv) {
   const a = {};
@@ -109,16 +114,7 @@ function answerQuestion(q, rules) {
   return { answer: labels[0] ?? "", matched: false };
 }
 
-// Quota and rate limits are environment problems, not task failures: the trial is env_error (excluded, retried on
-// resume). The apostrophe in "You've" is U+2019 in the real text, hence the loose match.
-const LIMIT_RE = /hit your usage limit|usage limit|rate[ _-]?limit|too many requests|\b429\b|quota (exceeded|exhausted)/i;
-const RESET_RE = /try again at ([A-Z][a-z]{2,8} \d{1,2}(?:st|nd|rd|th)?,? \d{4},? \d{1,2}:\d{2}\s?[AP]M)/i;
-export function classifyLimit(...texts) {
-  const text = texts.filter(Boolean).join(" ");
-  if (!LIMIT_RE.test(text)) return null;
-  return { reset_at: RESET_RE.exec(text)?.[1] ?? null, usage_limit: /usage limit/i.test(text) };
-}
-const AUTH_RE =/not logged in|log ?in|unauthorized|authentication|invalid api key|401|token.*(expired|refresh)|sign in/i;
+const AUTH_RE = /not logged in|log ?in|unauthorized|authentication|invalid api key|401|token.*(expired|refresh)|sign in/i;
 
 async function main() {
   const args = parseArgs(process.argv);
@@ -133,8 +129,7 @@ async function main() {
   const timeoutS = Number(args["timeout-s"] ?? task.timeout_s ?? 900);
   const prompt = fs.readFileSync(path.join(taskDir, "instruction.md"), "utf8");
   const rules = args.answers ? readJson(path.resolve(args.answers), []) : [];
-  const sandbox = args.sandbox ?? "workspace-write";
-  const approvalPolicy = args["approval-policy"] ?? "on-request";
+  const approvalPolicy = args["approval-policy"] ?? "untrusted";
   const approvalDecision = args.approvals === "decline" ? "decline" : "accept";
   const userInputFeature = args["no-user-input-feature"] === undefined;
 
@@ -174,7 +169,7 @@ async function main() {
     cost_usd: null, tokens: null, permission_prompts: [], questions: [], exit: "error", error: null,
     fingerprint: readJson(path.join(armDir, "fingerprint.json"), null), stub_calls: [],
     num_turns: null, result_text: null, auth: "codex-login", auth_source: "codex-login", secret_leak_seen: false,
-    codex: { cli_version: null, sdk_version: sdkPkg?.version ?? null, sandbox, approval_policy: approvalPolicy,
+    codex: { cli_version: null, sdk_version: sdkPkg?.version ?? null, sandbox: "external", approval_policy: approvalPolicy,
       approvals_answer: approvalDecision, user_input_feature: userInputFeature, hook_trust_bypass: true,
       thread_id: null, hook_runs: [], tool_calls: 0, approval_events: 0 },
   };
@@ -197,6 +192,9 @@ async function main() {
   const envError = (msg) => { trial.exit = "env_error"; trial.error = msg; finish(0); };
 
   if (!codexBin) return envError("codex binary not found on the arm's PATH");
+  const confined = confinedLauncher(envFile, outDir, "codex", codexBin);
+  if (confined.error) return envError(confined.error);
+  const agentBin = confined.launcher;
   trial.codex.cli_version = cliVersionOf(codexBin);
   if (!sdkPkg || sdkPkg.version !== trial.codex.cli_version) {
     return envError(`codex CLI ${trial.codex.cli_version} does not match @openai/codex-sdk ${sdkPkg?.version ?? "(not installed)"}`);
@@ -204,7 +202,7 @@ async function main() {
 
   // Login check before every trial. Both arms link the same auth.json, so a failure here usually
   // means a token refresh raced with another process; the trial is marked env_error (retried).
-  const ls = spawnSync(codexBin, ["login", "status"], { env, encoding: "utf8", timeout: 60000 });
+  const ls = spawnSync(agentBin, ["login", "status"], { env, encoding: "utf8", timeout: 60000 });
   const lsText = `${ls.stdout ?? ""}${ls.stderr ?? ""}`.replace(/WARNING: proceeding[^\n]*\n?/g, "").trim();
   fs.writeFileSync(path.join(outDir, "login-status.txt"), scrub(lsText) + "\n");
   if (ls.status !== 0 || /not logged in/i.test(lsText)) {
@@ -212,7 +210,7 @@ async function main() {
   }
 
   // --- app-server session -------------------------------------------------------------------
-  const child = spawn(codexBin, ["--dangerously-bypass-hook-trust", "app-server", "--listen", "stdio://",
+  const child = spawn(agentBin, ["--dangerously-bypass-hook-trust", "app-server", "--listen", "stdio://",
     "-c", `projects.${JSON.stringify(envJson.cwd)}.trust_level="trusted"`], { cwd: envJson.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
   child.stderr.on("data", (d) => { const s = d.toString(); if (leaks(s)) trial.secret_leak_seen = true; stderrLog.write(scrub(s)); });
   let childExited = false;
@@ -338,12 +336,13 @@ async function main() {
     await request("initialize", { clientInfo: { name: "loome-bench", title: "loome A/B bench", version: "0.1.0" }, capabilities: { experimentalApi: true } });
     send({ method: "initialized" });
     const config = userInputFeature ? { features: { default_mode_request_user_input: true } } : {};
-    const ts = await request("thread/start", { cwd: envJson.cwd, model: args.model, approvalPolicy, sandbox, config,
+    const ts = await request("thread/start", { cwd: envJson.cwd, model: args.model, approvalPolicy, sandbox: "danger-full-access", config,
       ephemeral: false, serviceName: "loome-bench" });
     threadId = ts.thread.id; sawThread = true;
     trial.session_id = threadId; trial.codex.thread_id = threadId;
     trial.transcript_path = ts.thread.path ?? null;
     const tsRes = await request("turn/start", { threadId, input: [{ type: "text", text: prompt, text_elements: [] }],
+      sandboxPolicy: { type: "externalSandbox", networkAccess: "enabled" },
       ...(args.effort ? { effort: args.effort } : {}) });
     turnId = tsRes?.turn?.id ?? null;
     turn = await turnPromise;
@@ -380,7 +379,7 @@ async function main() {
     const lim = classifyLimit(turn?.error?.message, turnError, trial.error);
     if (lim) {
       trial.exit = "env_error";
-      trial.limit = lim.usage_limit ? "usage_limit" : "rate_limit";
+      trial.limit = lim.kind;
       trial.limit_reset_at = lim.reset_at;
     }
   }

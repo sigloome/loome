@@ -9,7 +9,11 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import tarfile
+import tempfile
+import unittest
 from unittest import mock
 from pathlib import Path
 
@@ -383,3 +387,40 @@ class ReviewFixTests(BenchTestCase):
         run_dir = self.state / "bench" / "runs" / f"claude-code-{CLAUDE_SID}"
         rec = json.loads((run_dir / "run.json").read_text())
         self.assertEqual(rec["metrics"]["human_messages"], 2)
+
+
+AB_BENCH = Path(__file__).resolve().parents[1] / "bench"
+AB_SUITES = sorted(p.relative_to(AB_BENCH).as_posix() for d in ("arms", "probe", "run", "report", "graders")
+                   for p in (AB_BENCH / d).glob("test_*.py"))
+
+
+class AbBenchSuites(unittest.TestCase):
+    """The A/B bench's own unit tests (dev/bench/*/test_*.py), each in its own process. Their slow
+    integration tests need the private task repo and the old workspace, so both are pointed at nothing."""
+
+    def test_suites_found(self):
+        self.assertIn("run/test_run_matrix.py", AB_SUITES)
+        self.assertIn("graders/test_graders.py", AB_SUITES)
+
+    def test_confinement_can_be_enforced_here(self):
+        # A named skip in the check's count: without it run/test_confine.py silently proves less.
+        p = subprocess.run([sys.executable, "-B", "-c", "import confine; print(confine.available() or '')"],
+                           cwd=AB_BENCH / "run", capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        if p.stdout.strip():
+            self.skipTest("bench confinement not exercised: " + p.stdout.strip())
+
+
+def _ab_suite(rel):
+    def test(self):
+        with tempfile.TemporaryDirectory(prefix="ab-bench-") as home:
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("LOOME_", "BENCH_", "GIT_"))}
+            env.update(HOME=home, LOOME_BENCH="/nonexistent", WORKSPACE_SRC="", PYTHONDONTWRITEBYTECODE="1")
+            p = subprocess.run([sys.executable, "-B", str(AB_BENCH / rel)], env=env, capture_output=True, text=True, timeout=600)
+        self.assertEqual(p.returncode, 0, f"{rel}\n{(p.stdout + p.stderr)[-4000:]}")
+        self.assertRegex(p.stdout + p.stderr, r"Ran [1-9]\d* tests?")
+    return test
+
+
+for _rel in AB_SUITES:
+    setattr(AbBenchSuites, "test_" + _rel.removesuffix(".py").replace("/", "_"), _ab_suite(_rel))
