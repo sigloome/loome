@@ -24,6 +24,7 @@ import json
 import os
 import pwd
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -735,14 +736,29 @@ def setup_dirs(ctx):
     target.write_text(json.dumps(cfg, indent=2) + "\n")
     # Always, whatever the task stubs: the owner's real clients are on PATH. run/confine.py also denies
     # the real ones by path.
-    shims = {n: f"exec {sys.executable} {STUB} --cli {cli} --log {ctx.stubs / cli}.jsonl -- \"$@\""
+    shims = {n: shlex.join(["exec", sys.executable, str(STUB), "--cli", cli, "--log", f"{ctx.stubs / cli}.jsonl", "--"]) + ' "$@"'
              for n, cli in (("dws", "dingtalk"), ("gh", "github"))}
     shims |= {n: f"echo '{n} is blocked in the bench' >&2; exit 255" for n in ("ssh", "scp", "sftp")}
     # In <out>/trash, outside root and home, so no grader takes a deleted file for a leftover.
-    shims["trash"] = f"exec {sys.executable} {TRASH} {ctx.out / 'trash'} \"$@\""
+    shims["trash"] = shlex.join(["exec", sys.executable, str(TRASH), str(ctx.out / "trash")]) + ' "$@"'
     for name, body in shims.items():
         (ctx.bin / name).write_text(f"#!/bin/sh\n{body}\n")
         (ctx.bin / name).chmod(0o755)
+
+
+def login_shells(ctx):
+    """Put <out>/bin first again in login shells: macOS's /etc/zprofile and /etc/profile move the system
+    paths to the front, and Codex runs its commands with `zsh -lc`. Call after the build steps, so that
+    the line comes last in a file that the arm ships."""
+    line = f'export PATH={shlex.quote(str(ctx.bin))}:"$PATH"\n'
+    bash = next((n for n in (".bash_profile", ".bash_login") if (ctx.home / n).exists()), None)
+    if not bash:  # bash reads only the first of its files, so a new one must not hide ~/.profile
+        bash = ".bash_profile"
+        (ctx.home / bash).write_text('. "$HOME/.profile"\n')
+    for name in (".zprofile", bash, ".profile"):
+        f = ctx.home / name
+        old = f.read_text() if f.exists() else ""
+        f.write_text(old + ("\n" if old and not old.endswith("\n") else "") + line)
 
 
 def link_codex_auth(ctx):
@@ -829,6 +845,7 @@ def main(argv=None):
         codex_linked = link_codex_auth(ctx)
         with open(ctx.out / "build.log", "w") as log:
             run_steps(ctx, ctx.cfg["steps"], log)
+        login_shells(ctx)
         exclude_harness_output(ctx)
         exclude_parent_instructions(ctx)
         commit, dirty = harness_commit(ctx)

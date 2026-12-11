@@ -161,6 +161,26 @@ def fake_ctx(t, out, dingtalk=False):
     return ctx
 
 
+def check_shells(case, out, env, cwd, reads):
+    """Under the trial profile, every shell form finds the arm's shims, and its `trash` works."""
+    cwd, records = Path(cwd), out.parent / f"{out.name}-records"
+    records.mkdir()
+    for agent in ("claude", "codex"):
+        prof = records / f"{agent}.sb"
+        prof.write_text(confine.profile(out, records, agent, confine.real_home(), search_path="", reads=reads))
+        for shell in ("zsh", "bash", "sh"):
+            for flag in ("-lc", "-c"):
+                with case.subTest(arm=out.name, agent=agent, shell=shell, flag=flag):
+                    name = f"gone {agent} {shell}{flag}"
+                    (cwd / name).write_text("x")
+                    p = subprocess.run([confine.SANDBOX_EXEC, "-f", str(prof), f"/bin/{shell}", flag,
+                                        f"command -v trash gh dws ssh; trash '{name}'"],
+                                       cwd=cwd, env=env, capture_output=True, text=True)
+                    case.assertEqual((p.returncode, p.stdout.split("\n")[:-1], p.stderr),
+                                     (0, [str(out / "bin" / n) for n in ("trash", "gh", "dws", "ssh")], ""))
+                    case.assertEqual(((cwd / name).exists(), (out / "trash" / name).is_file()), (False, True))
+
+
 class Isolation(unittest.TestCase):
     def test_real_clients_are_always_shimmed(self):
         with tempfile.TemporaryDirectory() as t:
@@ -219,18 +239,30 @@ class Isolation(unittest.TestCase):
             self.assertEqual((trash(str(ctx.out))[0], ctx.out.is_dir()), (5, True), "the folder cannot hold its own parent")
 
     @unittest.skipIf(confine.available(), "a macOS sandbox cannot be applied here")
-    def test_trash_works_confined(self):
+    def test_shims_win_in_login_shells(self):
+        """macOS login shells put the system paths first (path_helper); Codex runs `/bin/zsh -lc`."""
         with tempfile.TemporaryDirectory() as t:
             t = Path(t).resolve()
-            ctx = fake_ctx(t, t / "arm")
-            (ctx.root / "a b").write_text("x")
-            (t / "out").mkdir()
-            (t / "p.sb").write_text(confine.profile(ctx.out, t / "out", "claude", confine.real_home(), search_path="",
-                                                    reads=build_arm.arm_reads(ctx)))
-            p = subprocess.run([confine.SANDBOX_EXEC, "-f", str(t / "p.sb"), "/bin/sh", "-c", "trash 'a b'"], cwd=ctx.root,
-                               env=ctx.step_env(), capture_output=True, text=True)
-            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
-            self.assertTrue((ctx.out / "trash/a b").is_file())
+            for name in ("arm", "it's an arm"):
+                ctx = fake_ctx(t, t / name)
+                build_arm.login_shells(ctx)
+                check_shells(self, ctx.out, ctx.step_env(), ctx.root, build_arm.arm_reads(ctx))
+
+    def test_login_files_keep_what_the_arm_ships(self):
+        for shipped in ((".zprofile", ".bash_profile", ".profile"), (".bash_login",), (".profile",), ()):
+            with self.subTest(shipped=shipped), tempfile.TemporaryDirectory() as t:
+                ctx = fake_ctx(t, Path(t).resolve() / "arm")
+                before = build_arm.host_files(ctx)
+                for n in shipped:
+                    (ctx.home / n).write_text(f"export PATH=/shipped:$PATH SHIPPED={n}")  # no final newline
+                build_arm.login_shells(ctx)
+                self.assertEqual(build_arm.host_files(ctx), before, "not instruction files")
+                self.assertEqual(list(ctx.root.iterdir()), [], "not in the checkouts the task graders look at")
+                for shell, files in (("zsh", (".zprofile",)), ("bash", (".bash_profile", ".bash_login", ".profile")), ("sh", (".profile",))):
+                    want = next((n for n in files if n in shipped), "")
+                    p = subprocess.run([f"/bin/{shell}", "-lc", 'echo "$SHIPPED"; command -v trash'], env=ctx.step_env(),
+                                       capture_output=True, text=True)
+                    self.assertEqual((p.stdout, p.stderr), (f"{want}\n{ctx.bin}/trash\n", ""), shell)
 
     @unittest.skipUnless(os.path.exists("/usr/bin/trash"), "needs macOS trash to compare with")
     def test_trash_answers_like_the_real_one(self):
@@ -324,6 +356,10 @@ class BuildTwice(unittest.TestCase):
             secrets_env = Path(t) / "missing-secrets.env"
             one = self.build(arm, Path(t) / "first" / "arm", user_settings, secrets_env)
             two = self.build(arm, Path(t) / "second-longer-name" / "nested" / "arm", user_settings, secrets_env)
+            if confine.available() is None:
+                out = (Path(t) / "first" / "arm").resolve()
+                env = json.loads((out / "env.json").read_text())
+                check_shells(self, out, env["env"], env["cwd"], env["reads"])
         self.assertEqual(one["harness_commit"], two["harness_commit"])
         self.assertEqual(one["install_fingerprint"], two["install_fingerprint"])
         self.assertEqual(one["host_files"], two["host_files"])
