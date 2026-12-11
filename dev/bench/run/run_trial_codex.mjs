@@ -25,9 +25,10 @@
 // script never reads or copies that file; it only runs `codex login status` before the trial.
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
+import { forwardProxy } from "./forwarder.mjs";
 import { classifyLimit, codexError, confinedLauncher } from "./limits.mjs";
 
 function parseArgs(argv) {
@@ -192,7 +193,9 @@ async function main() {
   const envError = (msg) => { trial.exit = "env_error"; trial.error = msg; finish(0); };
 
   if (!codexBin) return envError("codex binary not found on the arm's PATH");
-  const confined = confinedLauncher(envFile, outDir, "codex", codexBin);
+  let proxyPort;
+  try { proxyPort = await forwardProxy(env); } catch (e) { return envError(`the proxy forwarder did not start: ${e.message}`); }
+  const confined = confinedLauncher(envFile, outDir, "codex", codexBin, proxyPort);
   if (confined.error) return envError(confined.error);
   const agentBin = confined.launcher;
   trial.codex.cli_version = cliVersionOf(codexBin);
@@ -202,7 +205,9 @@ async function main() {
 
   // Login check before every trial. Both arms link the same auth.json, so a failure here usually
   // means a token refresh raced with another process; the trial is marked env_error (retried).
-  const ls = spawnSync(agentBin, ["login", "status"], { env, encoding: "utf8", timeout: 60000 });
+  // Not spawnSync: that would block the proxy forwarder, which runs in this process.
+  const ls = await new Promise((resolve) => execFile(agentBin, ["login", "status"], { env, encoding: "utf8", timeout: 60000 },
+    (err, stdout, stderr) => resolve({ status: err ? err.code ?? err.signal ?? 1 : 0, stdout, stderr })));
   const lsText = `${ls.stdout ?? ""}${ls.stderr ?? ""}`.replace(/WARNING: proceeding[^\n]*\n?/g, "").trim();
   fs.writeFileSync(path.join(outDir, "login-status.txt"), scrub(lsText) + "\n");
   if (ls.status !== 0 || /not logged in/i.test(lsText)) {

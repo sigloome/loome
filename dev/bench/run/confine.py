@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OS-level confinement of one trial (see ../SPEC.md "Confinement").
 
-    confine.py --env <env.json> --out <trial dir> --agent claude|codex --bin <agent CLI>
+    confine.py --env <env.json> --out <trial dir> --agent claude|codex --bin <agent CLI> [--proxy-port N]
 
 Every tool request of a trial is approved, so the operating system is what protects the owner's machine.
 This writes a macOS sandbox profile and a launcher into the trial dir (which the agent can neither read
@@ -11,7 +11,7 @@ runners start the agent CLI only through that launcher, so everything the agent 
   - no reads in the real home except the arm, the toolchains the trial runs (node, python3, the agent
     CLI) and the files env.json names in `reads`; no reads of $BENCH_HIDE (the bench output, the other
     arms, the task data, the sources) and of the trial dir;
-  - outbound network only to TCP 443, the local proxy of env.json and DNS;
+  - outbound network only to TCP 443, the trial's proxy forwarder (forwarder.mjs) and DNS;
   - no real dws, gh, ssh, security, osascript or launchctl, no foreign unix sockets (ssh agent, docker),
     no signals to processes outside the trial.
 Exit 3 with a reason on stderr when confinement cannot be applied or does not hold: the runners then
@@ -32,7 +32,6 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 DENIED_TOOLS = ["/usr/bin/ssh", "/usr/bin/scp", "/usr/bin/sftp", "/usr/bin/ssh-add", "/usr/bin/security",
@@ -79,18 +78,6 @@ def toolchain(binary, home: Path) -> Path:
     real = Path(os.path.realpath(binary))
     prefix = real.parent.parent
     return prefix if real.parent.name == "bin" and prefix not in (home, home / ".local") else real
-
-
-def proxy_port(env: dict) -> int | None:
-    """Port of the local proxy in the arm's environment. A profile cannot name a remote host, so a remote
-    proxy would open its port everywhere."""
-    urls = {env[k] for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy") if env.get(k)}
-    if not urls:
-        return None
-    found = {(u.hostname, u.port) for u in map(urlsplit, urls)}
-    if any(h not in ("127.0.0.1", "localhost", "::1") or not port for h, port in found) or len({p for _, p in found}) > 1:
-        raise ConfineError("only one proxy on this machine, with a port, is supported under confinement")
-    return next(iter(found))[1]
 
 
 def profile(arm: Path, out: Path, agent: str, home: Path, codex_auth: Path | None = None, temp_roots=None,
@@ -167,7 +154,7 @@ def selftest(prof: Path, arm: Path, out: Path, temp_roots=None, home: Path | Non
             raise ConfineError("the real home could be listed")
         with socket.create_server(("127.0.0.1", 0)) as s:
             if run('/usr/bin/nc -z -w 2 127.0.0.1 "$1"', s.getsockname()[1]).returncode == 0:
-                raise ConfineError("a local port other than the proxy could be reached")
+                raise ConfineError("a local port other than the forwarder could be reached")
         for p in outside:
             run('echo x > "$1"', p)
             if p.exists():
@@ -177,7 +164,7 @@ def selftest(prof: Path, arm: Path, out: Path, temp_roots=None, home: Path | Non
             p.unlink(missing_ok=True)
 
 
-def prepare(env_file: Path, out: Path, agent: str, binary: str) -> Path:
+def prepare(env_file: Path, out: Path, agent: str, binary: str, proxy_port: int | None = None) -> Path:
     reason = available()
     if reason:
         raise ConfineError(reason)
@@ -194,7 +181,7 @@ def prepare(env_file: Path, out: Path, agent: str, binary: str) -> Path:
     prof.write_text(profile(arm, out, agent, home, auth.resolve() if auth and auth.exists() else None,
                             search_path=os.environ.get("PATH", "") + os.pathsep + path,
                             reads=[toolchain(p, home) for p in programs] + [Path(p).resolve() for p in spec.get("reads", [])],
-                            hide=hide, proxy_port=proxy_port(env)))
+                            hide=hide, proxy_port=proxy_port))
     selftest(prof, arm, out)
     launcher = out / "confined-agent.sh"
     launcher.write_text(f"#!/bin/sh\nexec {SANDBOX_EXEC} -f {shlex.quote(str(prof))} {shlex.quote(binary)} \"$@\"\n")
@@ -208,9 +195,10 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--agent", required=True, choices=["claude", "codex"])
     ap.add_argument("--bin", required=True)
+    ap.add_argument("--proxy-port", type=int, help="local port of the trial's proxy forwarder; no other local port is reachable")
     a = ap.parse_args(argv)
     try:
-        print(json.dumps({"launcher": str(prepare(a.env, a.out, a.agent, a.bin))}))
+        print(json.dumps({"launcher": str(prepare(a.env, a.out, a.agent, a.bin, a.proxy_port))}))
     except (ConfineError, OSError, ValueError, KeyError) as e:
         print(str(e) or type(e).__name__, file=sys.stderr)
         return 3

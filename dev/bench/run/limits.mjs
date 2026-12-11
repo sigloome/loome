@@ -49,10 +49,11 @@ export function codexError(e) {
 }
 
 // The launcher that starts `bin` inside the trial's OS sandbox (confine.py), or an error. Callers must
-// not start the agent any other way.
-export function confinedLauncher(envFile, outDir, agent, bin) {
+// not start the agent any other way. `proxyPort` is the trial's forwarder (forwarder.mjs), or null.
+export function confinedLauncher(envFile, outDir, agent, bin, proxyPort) {
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "confine.py");
-  const r = spawnSync("python3", ["-B", script, "--env", envFile, "--out", outDir, "--agent", agent, "--bin", bin],
+  const r = spawnSync("python3", ["-B", script, "--env", envFile, "--out", outDir, "--agent", agent, "--bin", bin,
+    ...(proxyPort ? ["--proxy-port", String(proxyPort)] : [])],
     { encoding: "utf8", timeout: 60000 });
   let launcher = null;
   if (r.status === 0) { try { launcher = JSON.parse(r.stdout).launcher; } catch { /* reported below */ } }

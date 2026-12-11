@@ -18,6 +18,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { forwardProxy } from "./forwarder.mjs";
 import { classifyLimit, confinedLauncher } from "./limits.mjs";
 
 function parseArgs(argv) {
@@ -181,7 +182,9 @@ async function main() {
   const refuse = (msg) => { trial.exit = "env_error"; trial.error = msg; finish(0); };
   if (!token) return refuse(`no CLAUDE_CODE_OAUTH_TOKEN in ${secretsPath}; the confined CLI cannot use the keychain login`);
   if (!envJson.claude_bin) return refuse("env.json names no claude binary");
-  const confined = confinedLauncher(envFile, outDir, "claude", envJson.claude_bin);
+  let proxyPort;
+  try { proxyPort = await forwardProxy(env); } catch (e) { return refuse(`the proxy forwarder did not start: ${e.message}`); }
+  const confined = confinedLauncher(envFile, outDir, "claude", envJson.claude_bin, proxyPort);
   if (confined.error) return refuse(confined.error);
 
   const { query } = await loadSdk();

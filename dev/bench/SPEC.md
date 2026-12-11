@@ -40,6 +40,7 @@ dev/bench/
     run_trial.mjs    run one trial with @anthropic-ai/claude-agent-sdk (see "Runner")
     run_matrix.py    loop tasks × arms × k, write the spool
     confine.py       OS sandbox of a trial (see "Confinement")
+    forwarder.mjs    the trial's proxy: CONNECT to port 443 only
     versions.py      CLI, SDK and pin must agree
     limits.mjs       API limits and outages are env_error, for both runners
     freeze_manifest.py  pre-registration manifest (see "Pre-registration")
@@ -190,7 +191,8 @@ Every tool request of a trial is approved, so `run/confine.py` confines the agen
 - writes only in the arm directory and the temp directories;
 - no reads in the real home, except the arm, the toolchains the trial runs (the agent CLI, `node`, `python3`, each as its install prefix) and what `env.json` lists in `reads` (the connector stubs, their fixtures and Python). Names and sizes stay visible, because path lookup needs them. `.env`, `.mcp.json` and `npmrc` stay hidden inside toolchains too;
 - no reads of the bench output, the other arms, the task data and the workspace source, wherever they lie (`BENCH_HIDE`, set by `run_matrix.py`), or of the trial dir (answers);
-- outbound network only to TCP 443, DNS and the local proxy of `env.json` (a remote proxy is refused). Everything else fails, databases and local ports included, so an agent cannot call a server it starts itself;
+- outbound network only to TCP 443, DNS and, when the arm has a proxy, the trial's own forwarder. `run/forwarder.mjs` runs inside the runner, outside the sandbox, on a free local port; the trial's proxy variables point at it. It accepts `CONNECT` to port 443 only, refuses every other port and method (plain `http://` included) and chains to the owner's proxy, which the trial cannot reach itself. It ends with the runner, and when it cannot start, the trial is `env_error`;
+- nothing else on the network: databases and all other local ports fail, so an agent cannot call a server it starts itself. No task needs that (searched 2026-12-11: all 32 tasks, including the six not yet on the task repo's main); a new task must not either;
 - no real `dws`, `gh`, `ssh`, `security`, `osascript` or `launchctl`, no unix sockets outside the arm (ssh agent, docker), no signals to other processes.
 
 It fails closed: before every trial the profile is tested (canary files, a listing of the home, a local listener), and the runners refuse to start the CLI (`env_error`) when it cannot be applied or does not hold. macOS does not nest sandboxes, so the bench cannot run from a sandboxed shell, and Codex runs without its own sandbox inside this one.
@@ -201,7 +203,7 @@ What stays open:
 
 - **The trial's own login.** The agent can read the Claude token from its CLI's environment, and Codex its bench `auth.json`.
 - **Environments of the owner's other processes.** macOS gives them to any process of the same user (`KERN_PROCARGS2`), and no sandbox rule stops that. Do not run the bench while a process holds a secret in its environment that a trial must not see.
-- **The proxy.** A sandbox cannot look inside it: a program that asks the proxy for a tunnel reaches any host and port the proxy allows. Let the proxy refuse `CONNECT` to ports other than 443 when the machine can reach a shared database.
+- **Port 443 to any host**, by name or raw IP, directly or through the forwarder. A service that listens there is reachable whatever it speaks.
 - **The temp directories**, which trials share with the owner's other programs.
 
 ## Graders

@@ -41,13 +41,6 @@ class ProfileText(unittest.TestCase):
             self.assertEqual(root("bin/tool"), home / "bin/tool", "never the whole home")
             self.assertEqual(root("share/versions/1.2"), home / "share/versions/1.2")
 
-    def test_only_a_local_proxy_is_supported(self):
-        self.assertIsNone(confine.proxy_port({}))
-        self.assertEqual(confine.proxy_port({"HTTPS_PROXY": "http://127.0.0.1:7897", "http_proxy": "http://localhost:7897"}), 7897)
-        for env in ({"HTTPS_PROXY": "http://proxy.example:3306"}, {"HTTPS_PROXY": "http://127.0.0.1:1", "HTTP_PROXY": "http://127.0.0.1:2"}):
-            with self.assertRaises(confine.ConfineError):
-                confine.proxy_port(env)
-
     def test_only_codex_gets_its_own_login_file(self):
         auth = Path("/h/.loome/codex-bench/auth.json")
         self.assertIn(f'(allow file-read-data file-write* (literal "{auth}"))', self.text("codex", auth))
