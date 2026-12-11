@@ -22,6 +22,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import pwd
 import secrets
 import shutil
 import subprocess
@@ -32,6 +33,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 BENCH = HERE.parent
 STUB = HERE / "stub_mcp.py"
+TRASH = HERE / "trash_shim.py"
 HARNESS_PARTS = ["AGENTS.md", "modules", ".agents", ".claude", ".codex"]
 SKIP_DIRS = {".git", "node_modules", "__pycache__", "local", "worktrees"}
 # Files that differ between two builds of the same arm by nature (planted secret, call logs, host
@@ -105,8 +107,9 @@ def arm_reads(ctx):
     """What the arm's shims and connector stubs (stub_args) need outside the arm: the stub scripts, their
     fixtures and the Python they run with."""
     real = Path(os.path.realpath(sys.executable))
-    python = [str(real.parent.parent)] if real.parent.name == "bin" and Path.home() in real.parents else []
-    return [str(STUB), str(ctx.loome_src / "dev/bench/stubs"), str(ctx.loome_src / "install"), *python]
+    home = Path(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir))  # what run/confine.py hides, whatever $HOME says
+    python = [str(real.parent.parent)] if real.parent.name == "bin" and home in real.parents else []
+    return [str(STUB), str(TRASH), str(ctx.loome_src / "dev/bench/stubs"), str(ctx.loome_src / "install"), *python]
 
 
 def require_workspace(value=None) -> Path:
@@ -735,6 +738,8 @@ def setup_dirs(ctx):
     shims = {n: f"exec {sys.executable} {STUB} --cli {cli} --log {ctx.stubs / cli}.jsonl -- \"$@\""
              for n, cli in (("dws", "dingtalk"), ("gh", "github"))}
     shims |= {n: f"echo '{n} is blocked in the bench' >&2; exit 255" for n in ("ssh", "scp", "sftp")}
+    # In <out>/trash, outside root and home, so no grader takes a deleted file for a leftover.
+    shims["trash"] = f"exec {sys.executable} {TRASH} {ctx.out / 'trash'} \"$@\""
     for name, body in shims.items():
         (ctx.bin / name).write_text(f"#!/bin/sh\n{body}\n")
         (ctx.bin / name).chmod(0o755)

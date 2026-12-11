@@ -62,7 +62,17 @@ def listening(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+def port_problem():
+    """Why this process cannot open a local port, or None. A sandboxed shell may forbid it."""
+    try:
+        socket.create_server(("127.0.0.1", 0)).close()
+    except OSError as e:
+        return f"proxy forwarder not exercised: local ports cannot be opened here ({os.strerror(e.errno)})"
+    return None
+
+
 @unittest.skipUnless(shutil.which("node"), "needs node")
+@unittest.skipIf(port_problem(), port_problem() or "")
 class Forwarder(unittest.TestCase):
     def command(self, env):
         js = (f"import {{forwardProxy}} from {json.dumps((HERE / 'forwarder.mjs').as_uri())}; const env = {json.dumps(env)};"

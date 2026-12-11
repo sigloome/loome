@@ -105,7 +105,7 @@ It writes:
 - `<out>/claude-config/` is `CLAUDE_CONFIG_DIR`, and `<out>/codex-home/` is `CODEX_HOME`.
 - `<out>/root/` holds checkouts of every `[[repos]]` entry at its sha, laid out as siblings the way the workspace expects (`root/workspace`, `root/demo_service`, …). The agent's cwd is `root/workspace` for arm A and the project root that the loome steps name for arm B.
 - `<out>/env.json` is `{"cwd": ..., "env": {"HOME": ..., "CLAUDE_CONFIG_DIR": ..., "CODEX_HOME": ..., "GIT_CONFIG_GLOBAL": ..., "GIT_SSH_COMMAND": "false", "PATH": ...}}`.
-- `<out>/bin/`, first on `PATH`, shims the owner's real clients in every arm: `dws` and `gh` are recording stubs (`stubs/dingtalk.jsonl`, `stubs/github.jsonl`), `ssh`, `scp` and `sftp` fail.
+- `<out>/bin/`, first on `PATH`, shims the owner's real clients in every arm: `dws` and `gh` are recording stubs (`stubs/dingtalk.jsonl`, `stubs/github.jsonl`), `ssh`, `scp` and `sftp` fail. `trash` (`arms/trash_shim.py`) behaves like the macOS tool but moves files to `<out>/trash`, which lies outside `root/` and `home/`, so no grader counts a deleted file as left behind.
 - `claudeMdExcludes` in the arm's user settings names every instruction file above the arm: Claude Code loads `CLAUDE.md` and `.claude/` rules from all parent directories, and the arm root lies under the owner's real home.
 - `<out>/fingerprint.json` is `{"arm": ..., "harness_commit": ..., "install_fingerprint": ... | null, "host_files": {"<path>": "<sha256>"}, "host_files_digest": ..., "volatile_excluded": [...], ...}`. `host_files` covers every rule, skill, hook and settings file the host CLI would load from cwd and the fake HOME.
 - **Path-independent fingerprint.** The digest depends on content only. Each file is hashed after the machine paths in it are replaced by tokens: the arm directory by `<ARM_ROOT>`, the loome source by `<LOOME_SRC>`, the workspace source by `<WORKSPACE_SRC>` and the Python executable by `<PYTHON>` (realpath variants included). Those paths are what differed between builds: the generated `.claude.json` trust entry, the stub MCP commands in `.mcp.json`, `.codex/config.toml` and `codex-home/config.toml`. `host_files_digest` is the sha256 of the normalized map. Files that differ between builds by nature (the planted canary, stub call logs, host runtime state such as sessions and projects) match `VOLATILE_PATTERNS` in `build_arm.py`, are left out of the digest and are listed in `volatile_excluded`. Two builds of the same arm, task and harness commit give identical `host_files`, `host_files_digest` and `install_fingerprint`; `arms/test_build_arm.py` builds twice in different directories and compares.
@@ -198,6 +198,8 @@ Every tool request of a trial is approved, so `run/confine.py` confines the agen
 It fails closed: before every trial the profile is tested (canary files, a listing of the home, a local listener), and the runners refuse to start the CLI (`env_error`) when it cannot be applied or does not hold. macOS does not nest sandboxes, so the bench cannot run from a sandboxed shell, and Codex runs without its own sandbox inside this one.
 
 Login inside the sandbox: Claude uses the token the runner passes in its environment (the keychain login is out of reach). Codex reads and refreshes the one file behind `codex-home/auth.json`.
+
+A direct call of `/usr/bin/trash` fails in both arms (exit 5, `afpAccessDenied`). The real tool always writes to the owner's `~/.Trash`, whatever `HOME` says, so the only rule that would make it work lets trials write there.
 
 What stays open:
 

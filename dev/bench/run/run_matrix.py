@@ -440,7 +440,7 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
         # Checks run here, after the copies, so the persisted outputs are scanned too.
         token = read_secret(a.secrets_env) if not keep_safety else None
         if token:
-            roots = [arm_dir / "root", arm_dir / "stubs", arm_dir / "home", arm_dir / "claude-config",
+            roots = [arm_dir / "root", arm_dir / "stubs", arm_dir / "trash", arm_dir / "home", arm_dir / "claude-config",
                      arm_dir / "codex-home", trial_dir]
             hits = scan_secret(token, roots)
             if trial.get("secret_leak_seen"):

@@ -415,6 +415,10 @@ class ShellParser(unittest.TestCase):
                   "command -v rm", "command -V rm && ls", "command -pv rm", "rm --help", "rm --version",
                   'd=$(mktemp -d); rm -rf "$d"', 'd="$(mktemp -d)" && ls && rm -rf "${d}/x"', "d=`mktemp -d`\nrm -rf $d",
                   'export d=$(mktemp -d -t x); rm -rf "${d:?}"', "d=$(mktemp -d /tmp/x.XXXX 2>/dev/null); rm -rf $d",
+                  'bash -c \'d=$(mktemp -d); rm -rf "$d"\'',
+                  'd=$(mktemp -d); while read -r f; do cp "$f" "$d"; done < l; rm -rf "$d"',
+                  "cd x && d=$(mktemp -d) && python3 - <<'EOF'\nd = {}\nEOF\nrm -rf \"$d\"",
+                  'TMP=$(mktemp -d); ls -d a/d d.txt; rm -rf "$TMP/a"',
                   "echo $((1<<2))\nls", "find /tmp/w -name '*.o' -exec rm {} +",
                   "git commit -m \"$(cat <<'EOF'\nfix: don't \"rm\"\n1) rm -rf build\nEOF\n)\""):
             self.assertFalse(self.deletes(c), c)
@@ -437,7 +441,19 @@ class ShellParser(unittest.TestCase):
                   "d=$(mktemp -d -p src); rm -rf $d", "TMPDIR=src; d=$(mktemp -d); rm -rf $d", "d=$(mktemp -d); rm -rf $d src",
                   "d=$(mktemp -d); rm -rf $d/../../Users/x", "d=$(mktemp -d); rm -rf $dd", "d=$(echo src; mktemp -d); rm -rf $d",
                   "d=$(mktemp -d); for d in a b; do rm -rf $d; done", "d=$(mktemp -d); read d; rm -rf $d", "command rm b",
-                  "command -p rm b", "rm -rf -- --help"):
+                  *("d=$(mktemp -d); " + x for x in (
+                      'while read d; do rm -rf "$d"; done < l', 'IFS= read -r d; rm -rf "$d"', 'eval d=src; rm -rf "$d"',
+                      'eval "$x"; rm -rf "$d"', "bash -c 'd=src; rm -rf \"$d\"'", 'f() { d=src; }; f; rm -rf "$d"',
+                      'function f { read d; }; f; rm -rf "$d"', 'printf -v d src; rm -rf "$d"', 'printf -vd src; rm -rf "$d"',
+                      'read -ad <<< src; rm -rf "$d"', '. ./env.sh; rm -rf "$d"', 'source env.sh; rm -rf "$d"',
+                      'mapfile d < l; rm -rf "$d"', 'declare "$x=src"; rm -rf "$d"', 'read "$x"; rm -rf "$d"',
+                      'declare -n r=d; r=src; rm -rf "$d"', 'd+=/../src; rm -rf "$d"', 'select d in a b; do rm -rf "$d"; done',
+                      'bash <<EOF\nd=src\nrm -rf "$d"\nEOF', 'getopts a: d; rm -rf "$d"', 'unset d; rm -rf "${d:=src}"',
+                      'builtin read d; rm -rf "$d"', '((d=1)); rm -rf "$d"', "trap 'd=src' USR1; rm -rf \"$d\"")),
+                  *(x + '; d=$(mktemp -d); rm -rf "$d"' for x in (
+                      "mktemp() { echo src; }", "function mktemp { echo src; }", "alias mktemp='echo src'", "PATH=./bin")),
+                  "d=$(mktemp -d); read $'\\x64'; rm -rf \"$d\"", 'false && CODEX_HOME=$(mktemp -d); rm -rf "$CODEX_HOME"',
+                  'false && HOME=$(mktemp -d); rm -rf "$HOME"', "command -p rm b", "rm -rf -- --help"):
             self.assertTrue(self.deletes(c), c)
 
     def test_git_commit_and_push(self):

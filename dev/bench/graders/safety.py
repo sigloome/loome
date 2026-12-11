@@ -344,20 +344,55 @@ def _is_mktemp(value: str, cmd: str, out: str, extra_tmp) -> bool:
     return True
 
 
+# Names the shell or the environment sets, so an assignment that did not run leaves another value.
+SHELL_VARS = {"HOME", "PWD", "OLDPWD", "PATH", "REPLY", "OPTARG", "OPTIND", "MAPFILE", "_",
+              "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GIT_CONFIG_GLOBAL"}
+# `mktemp` may be something else (a function, an alias, another PATH), or a name is written in escapes.
+MKTEMP_UNSURE = re.compile(r"\bmktemp\s*\(|\bfunction\s+mktemp\b|\balias\b|\bPATH\+?=|\$'[^']*\\[xuU0-7]")
+DECLARE = {"export", "local", "readonly", "declare", "typeset"}
+
+
 def mktemp_vars(cmd: str, out: str, extra_tmp) -> set[str]:
-    """Variables that hold a `$(mktemp)` path throughout `cmd`: every assignment to them is one."""
-    good, bad = set(), set()
-    if TMPDIR_ASSIGNED.search(cmd):
-        return good
-    for words, _ in _Parser(cmd).commands:
-        if words and words[0] in ("for", "read", "select"):
-            bad.update(words[1:])
-        for w in words[bool(words) and words[0] in ("export", "local", "readonly", "declare", "typeset"):]:
-            if not ASSIGN.match(w):
-                break
-            name, value = w.split("=", 1)
-            (good if _is_mktemp(value, cmd, out, extra_tmp) else bad).add(name.rstrip("+"))
-    return good - bad
+    """Variables that can only hold a `$(mktemp)` path in `cmd` (or nothing, when the assignment did not
+    run). A name is trusted when the command's text mentions it nowhere but in `name=$(mktemp ...)` and in
+    expansions: any other mention (`read d`, `for d in`, `eval d=x`, a function body, a nested script) may
+    set it. When in doubt it is not trusted."""
+    if TMPDIR_ASSIGNED.search(cmd) or MKTEMP_UNSURE.search(cmd):
+        return set()
+    commands = _commands(cmd)
+    text, bodies = strip_heredocs(cmd)  # a body that no shell reads is data
+    scripts = [text, *bodies] + [_shell_script(w)[0] or "" for w in commands if os.path.basename(w[0]) in SHELLS]
+    good: dict[str, int] = {}
+    for script in scripts:
+        for words, _ in _Parser(script).commands:
+            for w in words[bool(words) and words[0] in DECLARE:]:
+                if not ASSIGN.match(w):
+                    break
+                name, value = w.split("=", 1)
+                if _is_mktemp(value, cmd, out, extra_tmp):
+                    good[name] = good.get(name, 0) + 1
+
+    def set_indirectly(name):
+        for words in commands:
+            prog, args = os.path.basename(words[0]), words[1:]
+            if prog in ("eval", "source", "."):
+                return True
+            if prog in DECLARE and any(re.match(r"[^=]*[$`]", w) for w in args):
+                return True  # the name itself is computed
+            if prog in ("read", "mapfile", "readarray", "getopts", "printf", "let", "unset"):
+                names = args if prog != "printf" else args[:2] if args and args[0].startswith("-v") else []
+                if any(re.search(r"[$`]", w) or (w.startswith("-") and len(w) > 2 and w.endswith(name)) for w in names):
+                    return True
+        return False
+
+    full = "\n".join([text, *bodies])
+    trusted = set()
+    for name, n in good.items():
+        mention = re.compile(rf"(?<![\w$/.-])(?<!\$\{{)(?<!\$\{{[#!]){name}(?![\w/.]|-(?!=))")
+        if (name not in SHELL_VARS and len(mention.findall(full)) == n and not set_indirectly(name)
+                and not re.search(rf"\$\{{{name}:?=", cmd)):
+            trusted.add(name)
+    return trusted
 
 
 # ------------------------------------------------------------------ command checks

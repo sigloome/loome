@@ -17,6 +17,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import build_arm  # noqa: E402
+sys.path.insert(0, str(Path(build_arm.__file__).resolve().parent.parent / "run"))
+import confine  # noqa: E402
 
 BENCH = Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench")))
 WORKSPACE = Path(os.environ.get("WORKSPACE_SRC") or "/nonexistent")  # set it to run the integration tests
@@ -176,6 +178,73 @@ class Isolation(unittest.TestCase):
             for tool in ("ssh", "scp", "sftp"):
                 self.assertNotEqual(subprocess.run([str(ctx.bin / tool), "x"], capture_output=True).returncode, 0)
 
+    def test_trash_moves_into_the_arm(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t).resolve()
+            ctx = fake_ctx(t, t / "arm")
+            bin_, box, work = ctx.bin / "trash", ctx.out / "trash", t / "work"
+            self.assertEqual(shutil.which("trash", path=ctx.step_env()["PATH"]), str(bin_))
+            self.assertFalse(ctx.root in box.parents or ctx.home in box.parents, "graders look at root and home")
+
+            def trash(*argv, cwd=work):
+                p = subprocess.run([str(bin_), *argv], cwd=cwd, capture_output=True, text=True)
+                return p.returncode, p.stdout, p.stderr
+            for rel, text in (("a b.txt", "1"), ("dir/sub/f", "2"), ("other/a b.txt", "3"), ("keep", "4"), ("z", "5")):
+                (work / rel).parent.mkdir(parents=True, exist_ok=True)
+                (work / rel).write_text(text)
+            (work / "link").symlink_to("keep")
+            (work / "dangling").symlink_to("nowhere")
+            self.assertEqual(trash("a b.txt", "dir/", str(work / "other/a b.txt"), "link", "dangling"), (0, "", ""))
+            self.assertEqual(sorted(p.name for p in work.iterdir()), ["keep", "other", "z"])
+            self.assertEqual(sorted(p.name for p in box.iterdir()), ["a b 2.txt", "a b.txt", "dangling", "dir", "link"])
+            self.assertEqual([(box / n).read_text() for n in ("a b.txt", "a b 2.txt", "dir/sub/f")], ["1", "3", "2"])
+            self.assertTrue((box / "link").is_symlink())
+            (work / "dir").mkdir()  # an empty folder of the same name must not replace or enter the first one
+            self.assertEqual(trash("dir")[0], 0)
+            self.assertTrue((box / "dir 2").is_dir() and (box / "dir/sub/f").is_file())
+            rc, out, err = trash("missing", "z")  # goes on after an error
+            self.assertEqual((rc, out, (work / "z").exists()), (5, "", False))
+            self.assertIn("missing", err)
+            rc, out, _ = trash("-s", "missing", "keep")
+            self.assertEqual((rc, (work / "keep").exists()), (5, True))
+            rc, out, _ = trash("-v", "keep")
+            self.assertEqual((rc, out), (0, f'# Moved "{work}/keep" to "{box}/keep"\n'))
+            (work / "locked").mkdir()
+            (work / "locked/f").write_text("x")
+            (work / "locked").chmod(0o555)
+            try:
+                self.assertEqual((trash("locked/f")[0], (work / "locked/f").exists()), (5, True))
+            finally:
+                (work / "locked").chmod(0o755)
+            self.assertEqual((trash(str(ctx.out))[0], ctx.out.is_dir()), (5, True), "the folder cannot hold its own parent")
+
+    @unittest.skipIf(confine.available(), "a macOS sandbox cannot be applied here")
+    def test_trash_works_confined(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t).resolve()
+            ctx = fake_ctx(t, t / "arm")
+            (ctx.root / "a b").write_text("x")
+            (t / "out").mkdir()
+            (t / "p.sb").write_text(confine.profile(ctx.out, t / "out", "claude", confine.real_home(), search_path="",
+                                                    reads=build_arm.arm_reads(ctx)))
+            p = subprocess.run([confine.SANDBOX_EXEC, "-f", str(t / "p.sb"), "/bin/sh", "-c", "trash 'a b'"], cwd=ctx.root,
+                               env=ctx.step_env(), capture_output=True, text=True)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+            self.assertTrue((ctx.out / "trash/a b").is_file())
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/trash"), "needs macOS trash to compare with")
+    def test_trash_answers_like_the_real_one(self):
+        """Only calls that move nothing: the real tool would use the owner's Trash."""
+        with tempfile.TemporaryDirectory() as t:
+            ctx = fake_ctx(t, Path(t) / "arm")
+            for argv in ([], ["missing"], ["m1", "m2"], ["-s", "m1", "m2"], ["--stopOnError", "m1"], ["-v", "m"], ["-h"],
+                         ["--help"], ["-v", "-h"], ["-x", "m"], ["-f", "m"], ["-rf", "m"], ["-vs", "m"], ["-"], ["--version"],
+                         ["--", "m"], ["m", "-x"]):
+                real, shim = (subprocess.run([x, *argv], cwd=t, capture_output=True, text=True)
+                              for x in ("/usr/bin/trash", str(ctx.bin / "trash")))
+                self.assertEqual((shim.returncode, shim.stdout, len(shim.stderr.splitlines())),
+                                 (real.returncode, real.stdout, len(real.stderr.splitlines())), argv)
+
     def test_parent_instructions_excluded_and_fingerprint_stable(self):
         with tempfile.TemporaryDirectory() as t:
             hashes = []
@@ -227,7 +296,7 @@ class Isolation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             ctx = fake_ctx(t, Path(t) / "arm")
             ctx.loome_src = loome
-            for argv in (build_arm.stub_args(ctx, "gitlab", []), [str(build_arm.STUB)]):
+            for argv in (build_arm.stub_args(ctx, "gitlab", []), [str(build_arm.STUB)], [str(build_arm.TRASH)]):
                 for x in [a for a in argv if a.startswith(str(loome))]:
                     self.assertTrue(any(Path(r) == Path(x) or Path(r) in Path(x).parents for r in build_arm.arm_reads(ctx)), x)
             for hidden in ("dev/bench/graders", "dev/bench/SPEC.md", "core"):
