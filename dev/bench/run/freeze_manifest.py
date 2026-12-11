@@ -232,7 +232,7 @@ def main(argv=None) -> int:
     ap.add_argument("--agent", choices=["claude", "codex"], default="claude")
     ap.add_argument("--arms", default="workspace,loome")
     ap.add_argument("--order-seed", type=int, default=aggregate.SEED, help="seed of the interleaved arm order")
-    ap.add_argument("--category-rule", choices=aggregate.CATEGORY_RULES, default="block")
+    ap.add_argument("--category-rule", choices=aggregate.CATEGORY_RULES, default="flag")
     ap.add_argument("--loome-src", default=str(BENCH.parent.parent))
     ap.add_argument("--workspace-src", default=None, help="default $WORKSPACE_SRC; one of the two is required")
     ap.add_argument("--out", required=True, help="manifest file to write (refuses to overwrite)")

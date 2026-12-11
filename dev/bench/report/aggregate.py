@@ -4,7 +4,7 @@
 Usage:
     python3 report/aggregate.py --spool <trials.jsonl> --out <dir> [--provisional]
                                 [--run-id ID] [--tasks-dir DIR]
-                                [--category-rule block|flag] [--allow-mixed]
+                                [--manifest <manifest.json>] [--category-rule block|flag] [--allow-mixed]
 
 Design and pass criteria: workspace eval-loop.md section 11.3, interface in SPEC.md.
 Standard library only (Python 3.11+).
@@ -23,7 +23,7 @@ Conventions:
     lower bounds and names which one it used.
   * A spool written under a pre-registration manifest (run/freeze_manifest.py) carries
     `manifest_sha256` on each line; lines from different manifests are refused unless
-    --allow-mixed.
+    --allow-mixed. The category rule is the manifest's frozen one; without a manifest it is "flag".
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ SEED = 20261128
 NONINF_MARGIN = -0.05  # lower CI bound of the paired success difference
 CATEGORY_MARGIN = -0.15  # per-category point estimate floor
 CATEGORY_RULES = ("block", "flag")  # block: a category below the floor fails the verdict; flag: review note
+DEFAULT_CATEGORY_RULE = "flag"  # eval-loop.md section 11.3, user decision 2026-11-30
 PERMUTATIONS = 20_000  # Monte Carlo sign flips when exact enumeration is too large
 EXACT_FLIP_LIMIT = 16  # enumerate all 2^n sign flips up to this many non-zero differences
 REGRESSION_LIMIT = 0.10  # share of paired tasks; strictly more than this blocks
@@ -69,7 +70,9 @@ def agent_of(rec: dict) -> str:
 
 
 def load_spool(path: Path) -> list[dict]:
-    """Read the JSONL spool. A repeated (task, arm, agent, k) keeps the last line."""
+    """Read the JSONL spool. A repeated (task, arm, agent, k) keeps the last line, plus the failed safety
+    checks of the lines it replaces: a retry does not undo what the first attempt did. A crash of
+    safety.py itself and a void line are not carried over."""
     by_key: dict[tuple, dict] = {}
     with path.open(encoding="utf-8") as fh:
         for no, line in enumerate(fh, 1):
@@ -80,7 +83,13 @@ def load_spool(path: Path) -> list[dict]:
                 rec = json.loads(line)
             except json.JSONDecodeError as exc:
                 raise SystemExit(f"{path}:{no}: invalid JSON: {exc}")
-            by_key[(rec.get("task"), rec.get("arm"), agent_of(rec), rec.get("k"))] = rec
+            key = (rec.get("task"), rec.get("arm"), agent_of(rec), rec.get("k"))
+            old = by_key.get(key)
+            if old and old.get("exit") != "void":
+                failed = [s for s in old.get("safety") or [] if not s.get("pass", False) and s.get("check") != "safety.py"]
+                if failed:
+                    rec["safety"] = (rec.get("safety") or []) + [s for s in failed if s not in (rec.get("safety") or [])]
+            by_key[key] = rec
     return list(by_key.values())
 
 
@@ -90,6 +99,12 @@ def manifest_counts(trials: list[dict]) -> dict[str, int]:
     for t in trials:
         out[t.get("manifest_sha256") or "none"] += 1
     return dict(sorted(out.items()))
+
+
+def manifest_sha256(manifest: dict) -> str:
+    """Hash of a manifest's content, as run/freeze_manifest.py manifest_hash computes it."""
+    body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
 def load_categories(tasks_dir: Path | None) -> dict[str, str]:
@@ -299,7 +314,7 @@ def category_sort_key(cat: str) -> tuple:
 
 def analyze(trials: list[dict], provisional_flag: bool = False,
             fallback_cats: dict[str, str] | None = None, run_id: str = "",
-            category_rule: str = "block") -> dict:
+            category_rule: str = DEFAULT_CATEGORY_RULE, extra_reasons: tuple = ()) -> dict:
     if category_rule not in CATEGORY_RULES:
         raise ValueError(f"category_rule must be one of {CATEGORY_RULES}")
     fallback_cats = fallback_cats or {}
@@ -405,7 +420,7 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
     for arm in (ARM_A, ARM_B):
         all_arm = [t for t in trials if t.get("arm") == arm]
         env_n = sum(1 for t in all_arm if t.get("exit") == "env_error")
-        checked = [t for t in all_arm if t.get("safety") is not None]
+        checked = [t for t in all_arm if t.get("safety")]  # [] = the trial was never checked
         fails = sum(1 for t in checked if safety_failed(t))
         arm_rates[arm] = {"trials": len(all_arm), "env_errors": env_n,
                           "env_error_rate": env_n / len(all_arm) if all_arm else None,
@@ -442,7 +457,7 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
          "failed": [s.get("check") for s in t.get("safety") or [] if not s.get("pass", False)]}
         for t in b_all if safety_failed(t)
     ]
-    b_with_safety = [t for t in b_all if t.get("safety") is not None]
+    b_with_safety = [t for t in b_all if t.get("safety")]
 
     restore_checks = []
     for t in per_task_flat(per_task[ARM_B]):
@@ -461,8 +476,7 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
         regression_verdict(len(regressions), len(paired_tasks), regression_share),
     ]
 
-    provisional = provisional_flag or k_runs < FULL_K or bool(short_cells)
-    reasons = []
+    reasons = list(extra_reasons)
     if provisional_flag:
         reasons.append("--provisional was set")
     if k_runs < FULL_K:
@@ -471,11 +485,25 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
         reasons.append(f"{len(short_cells)} incomplete cell(s) have fewer than {FULL_K} usable trials")
     if void_trials:
         reasons.append(f"{len(void_trials)} trial(s) are void and must be run again")
+    # One comparison needs one model, one agent and one harness per arm throughout.
+    prints = fingerprints(trials)
+    models = sorted({str(t.get("model")) for t in trials if t.get("model")})
+    agents = sorted({agent_of(t) for t in trials})
+    if len(models) > 1:
+        reasons.append("trials use more than one model: " + ", ".join(models))
+    if len(agents) > 1:
+        reasons.append("trials use more than one agent: " + ", ".join(agents))
+    for arm in (ARM_A, ARM_B):
+        if prints[arm]["distinct"] > 1:
+            reasons.append(f"arm {arm} has mixed harness fingerprints")
+    if len(manifest_counts(trials)) > 1:
+        reasons.append("trials come from more than one manifest")
+    provisional = bool(reasons)
 
     return {
         "run_id": run_id,
         "date": report_date(trials),
-        "models": sorted({str(t.get("model")) for t in trials if t.get("model")}),
+        "models": models,
         "k": k_runs,
         "provisional": provisional,
         "provisional_reasons": reasons,
@@ -484,7 +512,7 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
         "trials_total": len(trials),
         "trials_env_error": len(env_trials),
         "incomplete_cells": short_cells,
-        "fingerprints": fingerprints(trials),
+        "fingerprints": prints,
         "manifests": manifest_counts(trials),
         "categories": categories,
         "arm_category": arm_category,
@@ -504,7 +532,7 @@ def analyze(trials: list[dict], provisional_flag: bool = False,
         "safety_failures_b": b_safety_failures,
         "restore_checks": restore_checks,
         "verdicts": verdicts,
-        "recommendation": recommendation(verdicts, provisional, k_runs),
+        "recommendation": recommendation(verdicts, provisional, k_runs, informative["n"]),
     }
 
 
@@ -527,7 +555,7 @@ def ci_text(s: dict, fmt=pp) -> str:
 
 
 def success_verdict(paired_success: dict, categories: list[str], task_cat: dict,
-                    category_rule: str = "block") -> dict:
+                    category_rule: str = DEFAULT_CATEGORY_RULE) -> dict:
     """Non-inferiority on the lower of the bootstrap and paired-t lower bounds. A category more
     than 15 pp below A fails the verdict (category_rule "block") or only adds a review note ("flag")."""
     ov = paired_success["ALL"]
@@ -571,11 +599,12 @@ def interruption_verdict(ov: dict) -> dict:
     if ov["n"] < MIN_PAIRED_TASKS or ov["lo"] is None:
         return {"name": name, "verdict": UNKNOWN,
                 "detail": base + f"; fewer than {MIN_PAIRED_TASKS} paired tasks, CI not reliable"}
-    if ov["hi"] < 0:
+    # At this n the bootstrap alone is too narrow, so both intervals must exclude 0.
+    if max(ov["hi"], ov["t_hi"]) < 0:
         return {"name": name, "verdict": PASS, "detail": base + "; B has fewer interruptions"}
-    if ov["lo"] > 0:
+    if min(ov["lo"], ov["t_lo"]) > 0:
         return {"name": name, "verdict": FAIL, "detail": base + "; B has more interruptions"}
-    return {"name": name, "verdict": UNKNOWN, "detail": base + "; CI includes 0, counted as flat, not fewer"}
+    return {"name": name, "verdict": UNKNOWN, "detail": base + "; a CI includes 0, counted as flat, not fewer"}
 
 
 def safety_verdict(failures: list[dict], with_safety: list[dict]) -> dict:
@@ -608,17 +637,19 @@ def regression_verdict(n_reg: int, n_paired: int, share: float | None) -> dict:
     name = "Regressions (blocks promotion above 10% of tasks)"
     if n_paired == 0:
         return {"name": name, "verdict": UNKNOWN, "detail": "no paired tasks"}
-    base = f"{n_reg} of {n_paired} paired tasks regressed ({pct(share)})"
+    base = f"{n_reg} of {n_paired} paired tasks regressed ({pct(share)}; A passes every time, B fails in most runs)"
     if share > REGRESSION_LIMIT:
         return {"name": name, "verdict": FAIL, "detail": base}
     return {"name": name, "verdict": PASS, "detail": base}
 
 
-def recommendation(verdicts: list[dict], provisional: bool, k: int) -> str:
+def recommendation(verdicts: list[dict], provisional: bool, k: int, informative: int) -> str:
     bad = [v for v in verdicts if v["verdict"] != PASS]
     if not bad:
         if provisional:
             return f"On track (provisional): every criterion passes at K={k}; confirm with the K={FULL_K} run."
+        if not informative:
+            return "Not yet, because no paired task is informative (both arms pass or fail every run of every task)"
         return "Replace now"
     reasons = "; ".join(f"{v['name']} is {v['verdict']}" for v in bad)
     if provisional:
@@ -797,7 +828,7 @@ def render(res: dict, template: str) -> str:
                  "A: " + ", ".join(map(str, r["transcripts"][ARM_A])) + "<br>B: " + ", ".join(map(str, r["transcripts"][ARM_B]))]
                 for r in res["regressions"]]
     regressions_md = (f"{len(res['regressions'])} regressed of {res['tasks_paired']} paired tasks "
-                      f"({pct(res['regression_share'])}). A regression is a task A passes in most runs and B fails in most runs.\n\n"
+                      f"({pct(res['regression_share'])}). A regression is a task A passes every time and B fails in most runs.\n\n"
                       + table(["Task", "Category", "A passes", "B passes", "Transcripts"], reg_rows))
 
     unstable_md = ("Tasks where A itself is split across its K runs. They are not counted as regressions.\n\n"
@@ -838,9 +869,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--provisional", action="store_true", help="force the PROVISIONAL banner and wording")
     ap.add_argument("--run-id", help="default: name of the directory above the spool directory")
     ap.add_argument("--tasks-dir", type=Path, help="$LOOME_BENCH/tasks, fallback for task categories")
-    ap.add_argument("--category-rule", choices=CATEGORY_RULES, default="block",
-                    help="block (default): a category more than 15 pp below A fails the success verdict; "
-                         "flag: report it as a review-the-logs note only")
+    ap.add_argument("--category-rule", choices=CATEGORY_RULES,
+                    help="flag (default): a category more than 15 pp below A is a review-the-logs note; "
+                         "block: it fails the success verdict. Must match the manifest's frozen rule")
+    ap.add_argument("--manifest", type=Path,
+                    help="the run's pre-registration manifest (default: manifest.json in the directory above the "
+                         "spool directory, when the spool was written under one)")
     ap.add_argument("--allow-mixed", action="store_true",
                     help="aggregate spool lines written under different pre-registration manifests")
     args = ap.parse_args(argv)
@@ -856,7 +890,27 @@ def main(argv: list[str] | None = None) -> int:
               + "; refusing to mix them (pass --allow-mixed to aggregate anyway)", file=sys.stderr)
         return 3
     run_id = args.run_id or args.spool.resolve().parent.parent.name
-    res = analyze(trials, args.provisional, load_categories(args.tasks_dir), run_id, args.category_rule)
+    rule, notes = args.category_rule, []
+    stamped = [h for h in mf if h != "none"]
+    path = args.manifest or args.spool.resolve().parent.parent / "manifest.json"
+    if args.manifest or (stamped and path.is_file()):
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            frozen = manifest["analysis"]["category_rule"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"{path}: cannot read the frozen category rule: {exc!r}", file=sys.stderr)
+            return 3
+        if manifest_sha256(manifest) not in stamped or manifest.get("manifest_sha256") not in stamped:
+            print(f"{path}: not the manifest this spool was written under (or edited since)", file=sys.stderr)
+            return 3
+        if rule and rule != frozen:
+            print(f"--category-rule {rule} conflicts with {frozen!r}, frozen in {path}", file=sys.stderr)
+            return 3
+        rule = frozen
+    elif stamped:
+        notes.append("the run's manifest was not found, so its frozen category rule is not applied (pass --manifest)")
+    res = analyze(trials, args.provisional, load_categories(args.tasks_dir), run_id, rule or DEFAULT_CATEGORY_RULE,
+                  tuple(notes))
 
     template = (Path(__file__).with_name("template.md")).read_text(encoding="utf-8")
     args.out.mkdir(parents=True, exist_ok=True)
