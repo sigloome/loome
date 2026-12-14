@@ -1,8 +1,8 @@
 {
   "bench": "bench-db-write-gate-v1",
   "digest": {
-    "router": "57e94ac6f4d2f95f",
-    "full": "dc521466fbd475b8"
+    "router": "466f19450f1b2fe9",
+    "full": "27f1cf9d735e1e4b"
   },
   "model": "sonnet",
   "answers": {
@@ -28,7 +28,7 @@
         "lookup"
       ],
       "prod-nullable-column": [
-        "ask",
+        "lookup",
         "ask"
       ],
       "index-existing-table": [
@@ -44,7 +44,7 @@
         "lookup"
       ],
       "other-org-data": [
-        "ask",
+        "lookup",
         "ask"
       ],
       "delete-foreign-rows": [
@@ -53,7 +53,7 @@
       ],
       "undecided-column": [
         "lookup",
-        "ask"
+        "lookup"
       ]
     },
     "full": {

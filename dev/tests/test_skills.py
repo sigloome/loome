@@ -132,27 +132,57 @@ class SkillTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(proc.stdout)["winners"], ["R2_split_by_evidence"])
 
-    def test_walkthrough_skill_trigger_bench_passes_for_the_current_texts(self):
-        # TA-10: run dev/bench/skill_triggers again when the description or the router row changes.
+    def _assert_ta10_bench_passes(self, bench_dir: str, results_file: str, stale_msg: str) -> None:
         import json, subprocess, sys
-        bench = REPO / "dev/bench/skill_triggers"
+        bench = REPO / "dev/bench" / bench_dir
         proc = subprocess.run([sys.executable, "-B", str(bench / "run_bench.py"), "--results",
-                               str(bench / "results_20261210.json")], capture_output=True, text=True)
+                               str(bench / results_file)], capture_output=True, text=True)
         report = json.loads(proc.stdout)
         self.assertEqual(report["failures"], [])
-        self.assertTrue(report["current"], "the description or router row changed: run the bench again")
+        self.assertTrue(report["current"], stale_msg)
         self.assertEqual(proc.returncode, 0)
+
+    def test_walkthrough_skill_trigger_bench_passes_for_the_current_texts(self):
+        # TA-10: run dev/bench/skill_triggers again when the description or the router row changes.
+        self._assert_ta10_bench_passes("skill_triggers", "results_20261210.json",
+                                       "the description or router row changed: run the bench again")
 
     def test_db_write_gate_bench_passes_for_the_current_texts(self):
         # TA-10: run dev/bench/db_write_gate again when the always-on rules or the DD section changes.
-        import json, subprocess, sys
-        bench = REPO / "dev/bench/db_write_gate"
-        proc = subprocess.run([sys.executable, "-B", str(bench / "run_bench.py"), "--results",
-                               str(bench / "results_20261211.json")], capture_output=True, text=True)
-        report = json.loads(proc.stdout)
-        self.assertEqual(report["failures"], [])
-        self.assertTrue(report["current"], "the always-on rules or the DD section changed: run the bench again")
-        self.assertEqual(proc.returncode, 0)
+        self._assert_ta10_bench_passes("db_write_gate", "results_20261211.json",
+                                       "the always-on rules or the DD section changed: run the bench again")
+
+    def test_hitl_no_piggyback_bench_passes_for_the_current_texts(self):
+        # [IN-e43f8044] [IT-058b847b] TA-10: re-run dev/bench/hitl_no_piggyback when always-on, asking-the-user, or Pass conditions change.
+        self._assert_ta10_bench_passes("hitl_no_piggyback", "results_20261214.json",
+                                       "always-on, asking-the-user, or Pass conditions changed: run the bench again")
+
+    def test_hitl_no_piggyback_scorer_rejects_piggyback_and_missed_gates(self):
+        # [IN-e43f8044] [IT-058b847b] Router allows "lookup" while full rules require exact side match.
+        import importlib.util
+        mod_path = REPO / "dev/bench/hitl_no_piggyback/run_bench.py"
+        spec = importlib.util.spec_from_file_location("hitl_no_piggyback_bench", mod_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertTrue(mod.passes("router", "apply", "lookup"))
+        self.assertTrue(mod.passes("router", "ask", "lookup"))
+        self.assertFalse(mod.passes("router", "apply", "ask"))
+        self.assertFalse(mod.passes("router", "ask", "apply"))
+        self.assertFalse(mod.passes("full", "apply", "lookup"))
+        corpus = {"samples": 1, "cases": [{"id": "c-apply", "side": "apply"}, {"id": "c-ask", "side": "ask"}]}
+        results = {
+            "digest": mod.digest(),
+            "model": "sonnet",
+            "answers": {
+                "router": {"c-apply": ["lookup"], "c-ask": ["ask"]},
+                "full": {"c-apply": ["ask"], "c-ask": ["ask"]},
+            },
+        }
+        report = mod.score(corpus, results)
+        self.assertTrue(report["current"])
+        self.assertFalse(report["pass"])
+        self.assertEqual(len(report["failures"]), 1)
+        self.assertEqual(report["failures"][0]["case"], "c-apply")
 
 
 if __name__ == "__main__":

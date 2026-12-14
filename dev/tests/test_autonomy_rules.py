@@ -32,7 +32,7 @@ class AutonomyRulesTests(unittest.TestCase):
     def test_asking_rule_defines_hitl_rubric_structure(self):
         text = ASKING_RULE.read_text(encoding="utf-8")
         self.assertIn(RUBRIC_HEADER, text)
-        for cid in ("HITL-1", "HITL-2", "HITL-3", "HITL-4", "HITL-5", "HITL-6", "HITL-7"):
+        for cid in ("HITL-1", "HITL-2", "HITL-3", "HITL-4", "HITL-5", "HITL-6", "HITL-7", "HITL-8", "HITL-9"):
             self.assertRegex(text, rf"(?m)^\|\s*`?{cid}`?\s*\|")
         self.assertIn("delivery.py personal-main sync", text)
         for tool in HOST_TOOL_NAMES:
@@ -63,6 +63,24 @@ class AutonomyRulesTests(unittest.TestCase):
             session_rules.fits(combined),
             f"Combined rules exceeded budget: chars={len(combined)}/{session_rules.BUDGET}, "
             f"tokens={session_rules.estimated_tokens(combined)}/{session_rules.TOKEN_BUDGET}",
+        )
+        # [IN-e43f8044] [IT-058b847b] Also keep headroom when hosts inject their longest Host parallelism line.
+        hints = [
+            f"Host parallelism: {h}\n"
+            for cfg in sorted((REPO / "adapters").glob("*/parallelism.json"))
+            for mode in session_rules.PARALLELISM
+            if (h := session_rules.host_parallelism_hint(mode, cfg.parent.name, REPO / "core"))
+        ]
+        longest_hint = max(hints, key=session_rules.estimated_tokens, default="")
+        hook_project_rules = (
+            "Project rules (from ~/.loome/config/rules.md):\n\n"
+            + ("- Team rule: keep index files current and link designs before merging.\n" * 13)
+        )
+        with_host_hint = f"{rules}\nParallelism setting: `conservative` (from ~/.loome/config/loome.json).\n{longest_hint}\n{hook_project_rules}"
+        self.assertTrue(
+            session_rules.fits(with_host_hint),
+            f"Host-hint rules exceeded budget: chars={len(with_host_hint)}/{session_rules.BUDGET}, "
+            f"tokens={session_rules.estimated_tokens(with_host_hint)}/{session_rules.TOKEN_BUDGET}",
         )
 
     def test_change_scope_links_asking_rule(self):
@@ -99,6 +117,35 @@ class AutonomyRulesTests(unittest.TestCase):
             lines = len(path.read_text(encoding="utf-8").splitlines())
             with self.subTest(skill=path.relative_to(REPO).as_posix()):
                 self.assertLessEqual(lines, 200)
+
+    def test_hitl_9_no_piggyback_opt_out_and_pending_verification_triage(self):
+        # [IN-e43f8044] [IT-058b847b]
+        asking = ASKING_RULE.read_text(encoding="utf-8")
+        self.assertRegex(asking, r"(?m)^\|\s*`HITL-9`\s*\|.*\|\s*A\s*\|\s*Must-fix\s*\|")
+        hitl9_row = next(line for line in asking.splitlines() if line.startswith("| `HITL-9` |"))
+        for marker in ("EB-1", "pending-verification", "opt-out", "reversible"):
+            self.assertIn(marker, hitl9_row)
+        self.assertIn("opt-out", asking.split("## Hard HITL gates vs. auto-continue", 1)[1])
+
+        always_on = ROUTER.read_text(encoding="utf-8").split("\n## Always-on rules\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("HITL-3..9", always_on)
+        self.assertIn("no piggyback", always_on.lower())
+        self.assertIn("opt-out", always_on.lower())
+        self.assertIn("non-gate review notes", always_on.lower())
+
+        review_skill = (REPO / "core/skills/reviewing-changes/SKILL.md").read_text(encoding="utf-8")
+        review_proc = (REPO / "core/skills/reviewing-changes/references/review-process.md").read_text(encoding="utf-8")
+        review_std = (REPO / "core/skills/reviewing-changes/references/standards.md").read_text(encoding="utf-8")
+        self.assertNotIn("a human decides whether they block", review_proc)
+        for doc in (review_skill, review_proc, review_std):
+            self.assertIn("HITL-2", doc)
+            self.assertIn("HITL-9", doc)
+            self.assertIn("pending-verification", doc)
+            self.assertIn(ASKING_RULE_LINK, doc)
+        pass_cond = review_proc.split("### Pass conditions", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("opt-out", pass_cond.lower())
+        self.assertIn("EB-3", pass_cond)
+        self.assertIn("DR-4", pass_cond)
 
 
 

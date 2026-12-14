@@ -93,7 +93,7 @@ Beside every review Markdown file (`<name>.md`), write `<name>.findings.jsonl` (
 
 - `id`: rubric clause ID (e.g. `CR-1`, `TS-4`, `DV-11`) or project check alias (`CK-<8 hex>`).
 - `location`: `file:line` (or relative file path when whole-file).
-- `level`: `must-fix`, `suggestion`, or `pending-verification`.
+- `level`: `must-fix`, `suggestion`, or `pending-verification` (triaged under [Review process](review-process.md#pass-conditions) and `<loome>/core/rules/asking-the-user.md` `HITL-2`/`HITL-9`: escalate to HITL only on genuine hard gates).
 - `fixed_here`: `true` if fixed in this change before commit/merge, else `false`.
 - `reusable`: `true` when the finding represents a recurring rule or failure mode that should become a project check; `false` for one-off issues.
 - Optional fields: `summary` (redacted, at most 200 characters), `repo`, `at` (ISO timestamp), `waived_by` (decision alias), `reason`.
