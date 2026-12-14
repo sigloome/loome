@@ -61,7 +61,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from . import extensions, migrate, projectcfg, retention
 from .common import CATCH_UP, CONFIG_NAME, DEFERRED_STATE_NAME, LEDGER_NAME, LOCAL_NAME, \
-    LOOME_DIRNAME, USER_NAME, LoomeError, Scope, dump_json, read_deferred, resolve_state_root, \
+    LOOME_DIRNAME, USER_NAME, LoomeError, Scope, dump_json, resolve_state_root, \
     sha256_file, write_atomic
 
 USER_RECORDS = "records.loome.jsonl"  # at the env repo root
