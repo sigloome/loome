@@ -45,6 +45,51 @@ _SECTION_TYPES = {
 }
 
 
+SLOT_AUTO_KEYS = {
+    "mode": str, "min": int, "max": int, "reserve_gib": (int, float), "default_run_gib": (int, float),
+    "grow_after_ticks": int, "history": int, "min_samples": int,
+}
+# Tuning defaults for `{"mode": "auto"}`; the per-run estimate is used until `min_samples` runs were measured.
+SLOT_AUTO_DEFAULTS: dict[str, Any] = {
+    "reserve_gib": 16, "grow_after_ticks": 3, "history": 20, "min_samples": 3,
+}
+SLOT_DEFAULT_RUN_GIB = {"background": 6, "chat": 2}
+
+
+def parse_slot(kind: str, value: Any) -> dict[str, Any]:
+    """Normalise one `slots.<kind>` value: `{"mode": "fixed", "n": N}` or the full auto settings.
+
+    An integer is the fixed limit (unchanged behaviour). An object needs `"mode": "auto"` and `max`;
+    `min` defaults to the kind's default limit. Raises AutopilotConfigError with the reason.
+    """
+    where = f"slots.{kind}"
+    if isinstance(value, bool) or not isinstance(value, (int, dict)):
+        raise AutopilotConfigError(f"{where} must be an integer or an object with mode \"auto\", "
+                                   f"got {type(value).__name__}")
+    if isinstance(value, int):
+        return {"mode": "fixed", "n": value}
+    for key, item in value.items():
+        want = SLOT_AUTO_KEYS.get(key)
+        if want is None:
+            raise AutopilotConfigError(f"{where}: unknown key {key!r} (allowed: {', '.join(SLOT_AUTO_KEYS)})")
+        if isinstance(item, bool) or not isinstance(item, want):
+            raise AutopilotConfigError(f"{where}.{key} has the wrong type: {item!r}")
+    if value.get("mode") != "auto":
+        raise AutopilotConfigError(f"{where}.mode must be \"auto\" (use a plain integer for a fixed limit)")
+    if "max" not in value:
+        raise AutopilotConfigError(f"{where}.max is required in auto mode")
+    out = {**SLOT_AUTO_DEFAULTS, "default_run_gib": SLOT_DEFAULT_RUN_GIB.get(kind, 4),
+           "min": DEFAULTS["slots"].get(kind, 1), **value}
+    if out["min"] < 0 or out["max"] < out["min"]:
+        raise AutopilotConfigError(f"{where}: need 0 <= min <= max, got min={out['min']} max={out['max']}")
+    for key in ("grow_after_ticks", "history", "min_samples"):
+        if out[key] < 1:
+            raise AutopilotConfigError(f"{where}.{key} must be at least 1")
+    if out["reserve_gib"] < 0 or out["default_run_gib"] <= 0:
+        raise AutopilotConfigError(f"{where}: reserve_gib must be >= 0 and default_run_gib > 0")
+    return out
+
+
 def config_path(state_root: Path | str) -> Path:
     return Path(state_root) / "config" / "autopilot.json"
 
@@ -77,6 +122,11 @@ def load(state_root: Path | str) -> dict[str, Any]:
             raise AutopilotConfigError(
                 f"autopilot config {path}: {key!r} must be {want.__name__}, got {type(data[key]).__name__}"
             )
+    for kind, value in (data.get("slots") or {}).items():
+        try:
+            parse_slot(kind, value)
+        except AutopilotConfigError as exc:
+            raise AutopilotConfigError(f"autopilot config {path}: {exc}") from exc
     if "notify_policy" in data and data["notify_policy"] is not None and not isinstance(
             data["notify_policy"], (str, dict, list)):
         raise AutopilotConfigError(f"autopilot config {path}: 'notify_policy' has an unsupported type")

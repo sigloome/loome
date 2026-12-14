@@ -279,3 +279,51 @@ def check(
     except Exception as exc:  # bad reading types or config values
         return Decision(False, [f"admission check failed: {exc}"], dict(readings), notes)
     return Decision(not reasons, reasons, dict(readings), notes)
+
+
+def read_readings(state_root: Path | str, reader: Any = None) -> dict[str, Any]:
+    """Raw readings from the reader, for callers that need them without a decision (never raises).
+
+    An unusable reader gives `{}`: callers then see no readings, the same as an unreadable signal.
+    """
+    try:
+        return _call_read(load_reader() if reader is None else reader, Path(state_root))
+    except Exception:  # noqa: BLE001 - same contract as `check`: reader problems do not propagate
+        return {}
+
+
+def early_pressure(
+    cfg: dict[str, Any], readings: dict[str, Any], state_root: Path | str, now: Any = None,
+) -> list[str]:
+    """Signs that the machine is heading towards a pause, before admission would deny.
+
+    Pressure "warning" or worse; compressed memory at 75% of the admission threshold; swap growth
+    at 50% of the admission swap threshold (over the same sample window). `cfg` is the
+    `admission` config section. Reads the samples file, never writes it. A disabled threshold, a
+    missing reading or a bad value contributes no sign (admission itself fails closed on those).
+    """
+    signs: list[str] = []
+    try:
+        pressure = readings.get("pressure")
+        if pressure in _PRESSURE_RANK and _PRESSURE_RANK[pressure] >= _PRESSURE_RANK["warning"]:
+            signs.append(f"memory pressure is {pressure}")
+        comp_pct, compressed, ram = cfg.get("compressed_max_pct_of_ram"), readings.get("compressed"), readings.get("ram")
+        if comp_pct is not None and compressed is not None and ram:
+            if _num(compressed, "compressed") >= 0.75 * _num(comp_pct, "compressed_max_pct_of_ram") / 100 * _num(ram, "ram"):
+                signs.append(f"compressed memory {_fmt_gib(compressed)} is at 75% of its limit")
+        growth_gib, swap = cfg.get("swap_growth_gib"), readings.get("swap_used")
+        if growth_gib is not None and swap is not None:
+            path = _samples_path(Path(state_root))
+            samples = [] if path.is_symlink() else _load_samples(path)
+            t_now = _epoch(now)
+            cutoff = t_now - _num(cfg.get("swap_window_min"), "swap_window_min") * 60
+            before = [s for s in samples if s["t"] < cutoff]
+            kept = ([max(before, key=lambda s: s["t"])] if before else []) + [
+                s for s in samples if cutoff <= s["t"] <= t_now]
+            if kept:
+                growth = int(_num(swap, "swap_used")) - min(s["swap_used"] for s in kept)
+                if growth >= 0.5 * _num(growth_gib, "swap_growth_gib") * GIB:
+                    signs.append(f"swap grew {_fmt_gib(growth)}, at 50% of its limit")
+    except (TypeError, ValueError):
+        pass
+    return signs

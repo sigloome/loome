@@ -8,4 +8,6 @@ Adapter for the macOS platform: machine-state readings and unattended-run plumbi
 | `notify/` | Desktop notification outlet. Phase 1, added by another change. |
 | [`trigger/`](trigger/launchd.plist.template) | launchd job template (`QueueDirectories` on the wake dir, `StartInterval` 300, `AbandonProcessGroup`) printed by `delivery.py autopilot trigger --print` for the owner to install; loome never installs it. Core uses the single installed `adapters/*/trigger/*.template`, or `LOOME_AUTOPILOT_TRIGGER`. |
 
+The reader also offers `process_rss(pids)` (resident bytes of each pid's process tree and group, from one `ps -A -o pid=,ppid=,pgid=,rss=`), which core's auto slot sizing uses to measure run memory; core works without it.
+
 Core loads the reader by path: the one installed `adapters/*/admission/reader.py`, or the file named by `LOOME_ADMISSION_READER`.

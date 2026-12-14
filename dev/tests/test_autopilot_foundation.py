@@ -439,7 +439,7 @@ class HitlMappingTests(TmpCase):
 class CoreNeutralityTests(unittest.TestCase):
     def test_ap1_ac9_core_names_no_platform_or_tool(self):
         """[AP1.AC9] the new core files name no platform, channel or host tool."""
-        for name in ("run_store", "slots", "admission", "autopilot_config"):
+        for name in ("run_store", "slots", "admission", "autopilot_config", "slot_sizing"):
             text = (REPO / "core" / "workflow" / f"{name}.py").read_text(encoding="utf-8").lower()
             for word in ("macos", "darwin", "dingtalk", "claude"):
                 with self.subTest(file=name, word=word):

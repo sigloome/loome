@@ -56,6 +56,51 @@ def parse_boot_session(text: str) -> str | None:
     return value or None
 
 
+def parse_ps_table(text: str) -> list[tuple[int, int, int, int]]:
+    """`(pid, ppid, pgid, rss_bytes)` rows from `ps -A -o pid=,ppid=,pgid=,rss=` (rss is in KiB there)."""
+    rows: list[tuple[int, int, int, int]] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) != 4:
+            continue
+        try:
+            pid, ppid, pgid, rss = (int(p) for p in parts)
+        except ValueError:
+            continue
+        rows.append((pid, ppid, pgid, rss * 1024))
+    return rows
+
+
+def sum_process_trees(table: list[tuple[int, int, int, int]], pids: list[int]) -> dict[int, int]:
+    """Resident bytes per requested pid: the process, its descendants and its process group (once each)."""
+    children: dict[int, list[int]] = {}
+    rss = {pid: size for pid, _ppid, _pgid, size in table}
+    for pid, ppid, _pgid, _size in table:
+        children.setdefault(ppid, []).append(pid)
+    out: dict[int, int] = {}
+    for root in pids:
+        if root not in rss:
+            continue
+        seen = {root}
+        stack = [root]
+        while stack:
+            for child in children.get(stack.pop(), []):
+                if child not in seen:
+                    seen.add(child)
+                    stack.append(child)
+        seen |= {pid for pid, _ppid, pgid, _size in table if pgid == root}
+        out[root] = sum(rss[p] for p in seen)
+    return out
+
+
+def process_rss(pids: list[int]) -> dict[int, int]:
+    """Resident memory in bytes of each pid's process tree and group; pids that cannot be read are left out."""
+    if not pids:
+        return {}
+    table = _sub(parse_ps_table, "/bin/ps", "-A", "-o", "pid=,ppid=,pgid=,rss=")
+    return sum_process_trees(table, [int(p) for p in pids]) if table else {}
+
+
 def _run(*argv: str) -> str | None:
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False)
