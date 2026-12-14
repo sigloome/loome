@@ -53,7 +53,7 @@ import testing  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import hitl as hitl_items  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
-from core.workflow import autopilot_config, wake as wake_files  # noqa: E402
+from core.workflow import autopilot_config, slot_sizing, wake as wake_files  # noqa: E402
 from model import PROMOTED_INTAKE_STATES, lead  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
@@ -1110,7 +1110,7 @@ def repro_cannot(conf, sr):
     off = None
     try:
         settings = autopilot_config.load(sr) if sr is not None else {}
-        if not settings.get("enabled") or int(settings["slots"]["background"]) <= 0:
+        if not settings.get("enabled") or not slot_sizing.is_enabled("background", settings):
             off = "autopilot_off"
         elif not autopilot_mod.ticked_within(sr, TICK_STALE_S):
             off = "autopilot_stopped"

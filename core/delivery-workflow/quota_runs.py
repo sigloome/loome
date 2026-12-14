@@ -26,7 +26,7 @@ import scheduling
 from core.runner.port import RunnerRequest, RunnerResult, UnsupportedRequest
 from core.runner.quota import discover_readers_with_errors
 from core.runner.registry import discover_runners
-from core.workflow import autopilot_config, liveness, slots, wake
+from core.workflow import autopilot_config, liveness, slot_sizing, slots, wake
 from core.workflow.run_store import RunStore, default_db_path
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
@@ -82,7 +82,7 @@ def slot_limit(state_root: Path, kind: str) -> int:
         cfg = autopilot_config.load(state_root)
     except autopilot_config.AutopilotConfigError:
         cfg = autopilot_config.DEFAULTS
-    return int((cfg.get("slots") or {}).get(kind, 1))
+    return slot_sizing.limit(kind, state_root=state_root, config=cfg)
 
 
 def _identity() -> dict:

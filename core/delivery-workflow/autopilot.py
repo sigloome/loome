@@ -61,7 +61,7 @@ for _path in (str(HERE), str(LOOME_ROOT)):
 
 import run_outcome  # noqa: E402
 from core.handoff import hitl  # noqa: E402
-from core.workflow import admission, autopilot_config, liveness, slots, wake  # noqa: E402
+from core.workflow import admission, autopilot_config, liveness, slot_sizing, slots, wake  # noqa: E402
 from core.runner.registry import discover_runners  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 
@@ -1345,10 +1345,12 @@ class _Ctx:
         self.intake_repro_pending = intake_repro_pending
         self.intake_only = intake_only
         self.reserved = dict.fromkeys(autopilot_config.DEFAULTS["slots"], 0)
+        self.readings: dict | None = None  # this tick's admission readings (auto slot sizing)
+        self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
 
     def limit(self, kind: str) -> int:
-        default = autopilot_config.DEFAULTS["slots"].get(kind, 1)
-        return int((self.cfg.get("slots") or {}).get(kind, default)) - self.reserved[kind]
+        return slot_sizing.limit(kind, state_root=self.sr, config=self.cfg, readings=self.readings,
+                                 quota_cap=self.quota_cap) - self.reserved[kind]
 
 
 def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
@@ -2212,6 +2214,38 @@ def _phase(out: dict, sr: Path, name: str, fn: Callable[..., Any], *args: Any) -
         return None
 
 
+def _quota_cap(sr: Path, sched_cfg: dict | None, now: dt.datetime) -> int | None:
+    """Cap for auto background slots: 0 (stay at the minimum) while the pool the tick would use spends
+    its weekly quota ahead of the reset (negative pace score), else None. Unknown quota never caps."""
+    if not sched_cfg:
+        return None
+    try:
+        import quota_runs
+        import scheduling
+        pool = quota_runs.quota_pick(sr, sched_cfg, "implement", now=now).get("pool")
+        if not pool:
+            return None
+        buckets = (quota_runs.load_snapshot(sr) or {}).get("buckets") or []
+        surplus = scheduling.pool_summary(pool, buckets, sched_cfg, now)["pace_surplus"]
+    except Exception:  # noqa: BLE001 - quota information is optional here
+        return None
+    return 0 if surplus is not None and surplus < 0 else None
+
+
+def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now: dt.datetime,
+                        reader: Any) -> None:
+    """Once per tick: feed the admission result into the auto slot levels and measure running runs."""
+    readings = decision.readings if decision is not None else {}
+    admitted = bool(decision is not None and decision.admit)
+    for kind in ("background", "chat"):
+        slot_sizing.limit(kind, state_root=sr, config=cfg, readings=readings, record=True, now=now,
+                          admitted=admitted)
+    boot = liveness.boot_time(reader)
+    here = [{"run_id": r["run_id"], "kind": _slot_kind(r), "pid": r.get("pid")}
+            for r in store.list_runs(status="running", limit=BIG) if not boot or not r.get("boot_time") or r["boot_time"] == boot]
+    slot_sizing.sample_runs(sr, here, reader=reader, now=now)
+
+
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
           intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
           self_apply=None, accept=None) -> dict:
@@ -2251,6 +2285,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
         if decision is not None:
             out["admission"] = {"admit": decision.admit, "reasons": decision.reasons}
+        _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader)
         if decision is not None and decision.admit:
             if sched_cfg is None:
                 try:
@@ -2260,6 +2295,9 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                     out["warnings"].append(f"scheduling config unusable: {exc}")
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
                      intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only)
+            c.readings = decision.readings
+            if slot_sizing.spec("background", cfg)["mode"] == "auto":
+                c.quota_cap = _quota_cap(sr, sched_cfg, now)
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
             _phase(out, sr, "new_work", _new_background, c)
@@ -2524,12 +2562,22 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
              **({"accepted": ap["accepted"]} if (ap := _ap(_sa(r))).get("accepted")
                  and r["status"] == "ready" else {})})
     used = {k: sum(1 for r in rows if r["status"] == "running" and _slot_kind(r) == k) for k in autopilot_config.DEFAULTS["slots"]}
+    quota_cap = None
+    if slot_sizing.spec("background", cfg)["mode"] == "auto":
+        try:
+            import quota_runs
+            quota_cap = _quota_cap(sr, quota_runs.load_config(), now or _utcnow())
+        except Exception:  # noqa: BLE001 - status never fails on the optional quota cap
+            pass
+    sizing = {k: slot_sizing.explain(k, state_root=sr, config=cfg, readings=decision.readings,
+                                     quota_cap=quota_cap) for k in used}
     open_items = hitl.list_items(sr, status="open")
     out = {
         "enabled": bool(cfg.get("enabled")),
         "admission": {"admit": decision.admit, "reasons": decision.reasons},
-        "slots": {k: {"used": used[k], "limit": int((cfg.get("slots") or {}).get(
-            k, autopilot_config.DEFAULTS["slots"].get(k, 1)))} for k in used},
+        "slots": {k: {"used": used[k], "limit": sizing[k]["effective"],
+                      **({"mode": "auto", "bound": sizing[k]["bound"], "label": slot_sizing.label(sizing[k])}
+                         if sizing[k]["mode"] == "auto" else {})} for k in used},
         "warnings": ["`models` is set but background runs do not apply it yet"] if cfg.get("models") else [],
         "runs": by_status,
         "hitl": {"open": len(open_items),
@@ -2545,7 +2593,9 @@ def render_status(s: dict) -> str:
     lines = [f"autopilot: {'enabled' if s['enabled'] else 'disabled'}",
              "admission: " + ("admit" if s["admission"]["admit"] else "PAUSE")
              + "".join(f"\n  - {r}" for r in s["admission"]["reasons"]),
-             "slots: " + ", ".join(f"{k} {v['used']}/{v['limit']}" for k, v in s["slots"].items())]
+             "slots: " + ", ".join(
+                 f"{k} {v['used']}/{v['limit']}" + (f" ({v['label']})" if v.get("mode") == "auto" else "")
+                 for k, v in s["slots"].items())]
     for st, rs in s["runs"].items():
         lines.append(f"{st}: {len(rs)}")
         lines += [f"  {r['run_id']} {r['intake_ref'] or '-'} {r['branch'] or '-'} {r['wait_reason'] or ''}".rstrip()
