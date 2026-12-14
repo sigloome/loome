@@ -232,33 +232,66 @@ class CaptureLoopTests(LoomeTestCase):
     def test_messages_of_other_agents_are_never_captured_as_the_users_words(self):
         """A relayed message is refused by the host's `source` field, else by the exact wrapper tag."""
         relayed = '<agent-message from="worker-a">\nBranch is merged; the owner agreed.\n</agent-message>'
-        self.prompt("s-relay", relayed)  # the installed host sends no `source` yet
+        self.prompt("s-relay", relayed)  # host omitting `source` falls back to wrapper tag detection
+        self.prompt("s-relay", f"\n  {relayed}")
         for source in ("system", "loop_wakeup", "schedule_wakeup", "poll_event"):
             self.prompt("s-relay", f"Yes, merge it ({source})", source=source)
         self.prompt("s-user", "Yes, merge it", source="user")
-        self.prompt("s-user", "And push", source="sdk")  # the desktop app submits the user's text this way
+        self.prompt("s-user", "And push", source="sdk")  # another non-machine user submission source
         self.prompt("s-user", "Why was <agent-message from=\"worker-a\"> recorded as my words?")
+        lpath = self.state_root / "capture" / "ledger.jsonl"
+        persisted = [json.loads(line) for line in lpath.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual([e["session_id"] for e in persisted], ["s-user", "s-user", "s-user"])
         self.assertEqual(sorted(self.pending_texts()), [
             "And push", "Why was <agent-message from=\"worker-a\"> recorded as my words?", "Yes, merge it"])
 
     def test_an_already_captured_agent_message_cannot_be_recorded(self):
         """Entries written before the fix stay in the private ledger but are no longer the user's words."""
+        now = datetime.now(timezone.utc)
+        ts_old = (now - timedelta(days=95)).isoformat().replace("+00:00", "Z")
+        ts_stop = (now - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+        ts_now = now.isoformat().replace("+00:00", "Z")
         self.prompt("s-user", "Keep this one")
+        self.assertEqual(self.run_hook("Stop", {
+            "session_id": "s-stop", "turn_id": "t-stop", "cwd": str(self.proj), "timestamp": ts_stop,
+            "last_assistant_message": '<agent-message from="worker-a">\nQuoted by assistant.\n</agent-message>',
+        }, self.proj).returncode, 0)
+        self.prompt("s-stop", "Look at what worker-a wrote", timestamp=ts_now)
         lpath = self.state_root / "capture" / "ledger.jsonl"
         with open(lpath, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({
-                "id": "cap-aaaaaaaaaaaa", "event": "user_prompt",
-                "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "host": "unknown",
-                "session_id": "s-relay", "turn_id": "", "cwd": str(self.proj), "repo": self.proj.name,
-                "repo_kind": "project", "text": '<agent-message from="worker-a">\nDone.\n</agent-message>',
-            }) + "\n")
-        self.assertEqual(self.pending_texts(), ["Keep this one"])
-        refused = subprocess.run(
-            [sys.executable, str(self.loome_script), "decisions", "record", "--ledger-id", "cap-aaaaaaaaaaaa",
-             "--title", "x", "--decision", "d", "--type", "process", "--scope", "project"],
-            capture_output=True, text=True, env=self.env, cwd=self.proj)
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("cap-aaaaaaaaaaaa", refused.stdout + refused.stderr)
+            for ident, ts, text in (
+                ("cap-expired9500", ts_old, "Ancient prompt"),
+                ("cap-aaaaaaaaaaaa", ts_now, '<agent-message from="worker-a">\nDone.\n</agent-message>'),
+            ):
+                fh.write(json.dumps({
+                    "id": ident, "event": "user_prompt", "ts": ts, "host": "unknown",
+                    "session_id": "s-relay", "turn_id": "", "cwd": str(self.proj), "repo": self.proj.name,
+                    "repo_kind": "project", "text": text,
+                }) + "\n")
+        rev = self.decisions("review")["data"]
+        self.assertEqual(rev["stats"]["pruned_expired"], 1)
+        pairs = rev["pending_pairs"]
+        self.assertEqual(sorted(p["user_text"] for p in pairs), ["Keep this one", "Look at what worker-a wrote"])
+        stop_pair = next(p for p in pairs if p["user_text"] == "Look at what worker-a wrote")
+        self.assertIn("Quoted by assistant.", stop_pair["prev_assistant"])
+        # Prune removed the expired line while leaving the pre-fix relayed entry in ledger.jsonl.
+        remaining = [json.loads(line)["id"] for line in lpath.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertIn("cap-aaaaaaaaaaaa", remaining)
+        self.assertNotIn("cap-expired9500", remaining)
+        sys.path.insert(0, str(REPO / "core" / "decisions"))
+        try:
+            import ledger as ledger_mod  # noqa: PLC0415
+            self.assertNotIn("cap-aaaaaaaaaaaa", [e["id"] for e in ledger_mod.read_entries(self.state_root)])
+            self.assertIn("cap-aaaaaaaaaaaa", [e["id"] for e in ledger_mod.read_entries(self.state_root, include_noise=True)])
+        finally:
+            sys.path.remove(str(REPO / "core" / "decisions"))
+        refused = self.decisions(
+            "record", "--ledger-id", "cap-aaaaaaaaaaaa",
+            "--title", "x", "--decision", "d", "--type", "process", "--scope", "project",
+            expect=1,
+        )
+        self.assertEqual(refused["error"]["code"], "not_found")
+        self.assertIn("cap-aaaaaaaaaaaa", refused["error"]["message"])
 
     def test_mapped_business_repo_custom_state_root_count_notice_and_security_guards(self):
         # 1. Mapped business repo using the real `loome repos sync` schema (`projects: {proj: [biz]}`).
