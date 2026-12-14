@@ -22,6 +22,10 @@ CONFIG_NAME = "config"
 # Where restore lands the person layer (a checkout of the private env repo).
 USER_NAME = "user"
 CONFIG_FILE = "config/loome.json"
+# A hook that could not write a sync target (a host sandbox) leaves this marker; the next plain
+# sync clears it. core/hooks/session_rules.py reads the same name via common.read_deferred().
+DEFERRED_STATE_NAME = "records-sync-deferred.json"
+CATCH_UP = "python3 ~/.loome/install/loome.py sync"
 
 # Source groups copied into the install root. dev/ is never installed.
 INSTALLED_GROUPS = ("core", "profiles", "practices", "install", "adapters")
@@ -196,3 +200,17 @@ def resolve_state_root(scope: Scope) -> tuple[Path, str]:
 def _resolve(base: Path, value: str) -> Path:
     p = Path(value).expanduser()
     return p if p.is_absolute() else base / p
+
+
+def read_deferred(scope: Scope) -> dict | None:
+    """The deferred-sync marker a hook left, or None."""
+    if (scope.root / CONFIG_FILE).is_symlink():
+        return None
+    try:
+        path = resolve_state_root(scope)[0] / DEFERRED_STATE_NAME
+        if path.is_symlink() or not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (LoomeError, OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None

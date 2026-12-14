@@ -386,22 +386,32 @@ def pending_decision_notice(core: Path = CORE) -> str | None:
             f"Run `python3 {loome_ref}/install/loome.py decisions review` (skill `reviewing-decisions`).\n")
 
 
-DEFERRED_SYNC = "records-sync-deferred.json"  # install/loome_install/sync.py writes and clears it
-
-
 def deferred_sync_notice(core: Path = CORE) -> str | None:
     """One line when a git hook deferred the records sync (it could not write there, as in a
     host sandbox): the agent runs the catch-up command once."""
     install = core.parent
+    inst_dir = install / "install"
+    if not inst_dir.is_dir():
+        inst_dir = Path(__file__).resolve().parents[2] / "install"
+    inst_str = str(inst_dir)
+    sys.path.insert(0, inst_str)
     try:
-        data = json.loads((_resolve_state_root(install) / DEFERRED_SYNC).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        from loome_install import common  # noqa: PLC0415
+        host = install.parent
+        kind = "user" if install.resolve() == common.user_scope().root.resolve() else "repo"
+        data = common.read_deferred(common.Scope(kind, host, install))
+        if not isinstance(data, dict):
+            return None
+        raw_blocked = data.get("blocked")
+        blocked = ", ".join(x for x in raw_blocked if isinstance(x, str) and x) if isinstance(raw_blocked, list) else ""
+        raw_cmd = data.get("catch_up")
+        cmd = raw_cmd.strip() if isinstance(raw_cmd, str) and raw_cmd.strip() else common.CATCH_UP
+    except Exception:  # noqa: BLE001 - a broken config/install must not block SessionStart
         return None
-    if not isinstance(data, dict):
-        return None
-    cmd = data.get("catch_up") if isinstance(data.get("catch_up"), str) else \
-        "python3 ~/.loome/install/loome.py sync"
-    return (f"Records sync deferred: a git hook could not write {data.get('blocked') or 'its targets'}. "
+    finally:
+        if sys.path and sys.path[0] == inst_str:
+            sys.path.pop(0)
+    return (f"Records sync deferred: a git hook could not write {blocked or 'its targets'}. "
             f"Run `{cmd}` once, as one plain command (it runs outside the sandbox); "
             "a clean run clears this notice.\n")
 

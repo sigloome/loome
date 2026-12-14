@@ -43,6 +43,7 @@ clone-local; a repo whose hooks belong to a hook manager gets a NOTE with the li
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import io
 import json
 import os
@@ -59,8 +60,9 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
 from . import extensions, migrate, projectcfg, retention
-from .common import CONFIG_NAME, LEDGER_NAME, LOCAL_NAME, LOOME_DIRNAME, USER_NAME, LoomeError, Scope, \
-    dump_json, resolve_state_root, sha256_file, write_atomic
+from .common import CATCH_UP, CONFIG_NAME, DEFERRED_STATE_NAME, LEDGER_NAME, LOCAL_NAME, \
+    LOOME_DIRNAME, USER_NAME, LoomeError, Scope, dump_json, read_deferred, resolve_state_root, \
+    sha256_file, write_atomic
 
 USER_RECORDS = "records.loome.jsonl"  # at the env repo root
 PROJECT_RECORDS = f"{LOOME_DIRNAME}/records.loome.jsonl"  # in a project repo
@@ -80,10 +82,6 @@ SYNC_LOCK_NAME = "sync.lock"
 DEBOUNCE_LOCK_NAME = "sync-debounce.lock"
 SYNC_STATE_NAME = "records-sync-state.json"
 PENDING_STATE_NAME = "records-sync-pending.json"
-# A hook that could not write a sync target (a host sandbox) leaves this marker; the next plain
-# sync clears it. core/hooks/session_rules.py reads the same name.
-DEFERRED_STATE_NAME = "records-sync-deferred.json"
-CATCH_UP = "python3 ~/.loome/install/loome.py sync"
 DEFAULT_PULL_TTL_SECONDS = 60.0
 DEFAULT_PUSH_DEBOUNCE_SECONDS = 3.0
 EXIT_OK, EXIT_PROBLEM, EXIT_INPUT, EXIT_NEEDS_USER = 0, 1, 2, 3
@@ -151,15 +149,6 @@ def touch_pending_sync(user: Scope) -> Path:
     return path
 
 
-def read_deferred(user: Scope) -> dict | None:
-    """The deferred-sync marker a hook left, or None."""
-    try:
-        data = json.loads((resolve_state_root(user)[0] / DEFERRED_STATE_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
 def _mark_deferred(user: Scope, hook: str, repo: Path | None, blocked: list[str]) -> None:
     try:
         write_atomic(resolve_state_root(user)[0] / DEFERRED_STATE_NAME, dump_json(
@@ -176,29 +165,37 @@ def clear_deferred(user: Scope) -> None:
 
 
 def _unwritable(repo: Path) -> str | None:
-    """The first place a records sync of REPO must write but may not (EPERM/EACCES, as a host
-    sandbox gives): the work tree, its git dir (index.lock), the common dir's config (the merge
-    driver). None when all can be written or the repo cannot be read (the run reports that)."""
-    gd = git(repo, "rev-parse", "--path-format=absolute", "--git-dir")
-    cd = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if gd.returncode != 0 or cd.returncode != 0:
+    """The first place a records sync of REPO must write but may not (EPERM/EACCES/EROFS, as a
+    host sandbox gives): the work tree, its git dir (index.lock), the common dir's config (the
+    merge driver). None when all can be written or the repo cannot be read (the run reports that)."""
+    rev = git(repo, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+    lines = rev.stdout.splitlines() if rev.returncode == 0 else []
+    if len(lines) < 2:
         return None
-    for d in (repo, Path(gd.stdout.strip())):
+    git_dir, common_dir = Path(lines[0]), Path(lines[1])
+    for d in (repo, git_dir):
         try:
             fd, tmp = tempfile.mkstemp(prefix=".loome-probe-", dir=d)
             os.close(fd)
             os.unlink(tmp)
         except PermissionError:
             return str(d)
-        except OSError:
-            continue
-    config = Path(cd.stdout.strip()) / "config"
+        except OSError as exc:
+            if exc.errno == errno.EROFS:
+                return str(d)
+            if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                continue
+            raise
+    config = common_dir / "config"
     try:
         os.close(os.open(config, os.O_WRONLY | os.O_APPEND))
     except PermissionError:
         return str(config)
-    except OSError:
-        pass
+    except OSError as exc:
+        if exc.errno == errno.EROFS:
+            return str(config)
+        if not isinstance(exc, (FileNotFoundError, NotADirectoryError, IsADirectoryError)):
+            raise
     return None
 
 
@@ -1667,13 +1664,22 @@ def debounced_records_sync(user: Scope, delay: float, *, no_push: bool = False, 
 
 def run(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push: bool,
         merge, out) -> int:
-    with sync_lock(user):
-        return _run_locked(source, user, repo, hook, no_push, merge, out)
+    cfg = settings(user.root)
+    if hook and (not cfg["auto"] or os.environ.get(ACTIVE)):
+        return EXIT_OK
+    try:
+        with sync_lock(user):
+            return _run_locked(source, user, repo, hook, no_push, merge, out, cfg=cfg)
+    except OSError as exc:
+        if hook and (isinstance(exc, PermissionError) or exc.errno == errno.EROFS):
+            return _run_locked(source, user, repo, hook, no_push, merge, out,
+                               cfg=cfg, lock_blocked=str(resolve_state_root(user)[0]))
+        raise
 
 
 def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, no_push: bool,
-                merge, out) -> int:
-    cfg = settings(user.root)
+                merge, out, *, cfg: dict | None = None, lock_blocked: str | None = None) -> int:
+    cfg = cfg if cfg is not None else settings(user.root)
     if hook and (not cfg["auto"] or os.environ.get(ACTIVE)):
         return EXIT_OK
     central_wt = central_repo(user)
@@ -1713,11 +1719,14 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
     pulling = not no_push and hook != "pre-commit"
     pushing = pulling and cfg["push"]
     needs, problems = [], []
-    own = ([person] if person is not None and env_name != "bot" else []) + \
-        ([central_sync] if central_sync is not None else [])
+    # Records with a user part go to the env repo, except in a bot run (the owner's repo).
+    person_records = person is not None and env_name != "bot"
+    synced = ([person] if person_records else []) + ([central_sync] if central_sync is not None else [])
     if hook:
-        # A hook cannot write its targets (a host sandbox around the commit): defer, never fail.
-        blocked_paths = [b for b in (_unwritable(r) for r in own) if b]
+        # A hook cannot write its targets or lock (a host sandbox around the commit): defer, never fail.
+        blocked_paths = [b for b in (_unwritable(r) for r in synced) if b] or (
+            [lock_blocked] if lock_blocked else []
+        )
         if blocked_paths:
             _mark_deferred(user, hook, repo, blocked_paths)
             print(f"loome sync: deferred ({hook}; cannot write {blocked_paths[0]} here); "
@@ -1731,9 +1740,6 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
           + (f", hook {hook}" if hook else "") + ("" if pushing else ", no push"), file=out)
     if central is not None and env_name == "bot":
         say(f"NOTE    {BOT_CENTRAL_NOTE.format(central)}")
-    # Records with a user part go to the env repo, except in a bot run (the owner's repo).
-    person_records = person is not None and env_name != "bot"
-    synced = ([person] if person_records else []) + ([central_sync] if central_sync is not None else [])
 
     # 1. pull
     pulled_failed: set[Path] = set()
@@ -1884,6 +1890,7 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
         print(f"NEEDS YOU {n}", file=out)
     if problems:
         return EXIT_PROBLEM
-    if not hook and not any(_unwritable(r) for r in own):
+    if not hook and (resolve_state_root(user)[0] / DEFERRED_STATE_NAME).is_file() \
+            and not any(_unwritable(r) for r in synced):
         clear_deferred(user)  # the deferred writes are done (an export error is only a note)
     return EXIT_NEEDS_USER if needs else EXIT_OK

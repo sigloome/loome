@@ -52,11 +52,12 @@ Some declarations expand into those records instead of naming one directly:
                   settings (user scope); the adapter's render_posture()
                   turns the posture of the environment the last restore
                   applied (see posture.py) into json-members of a .json file
-                  (and owned json-list-items, rendered as ("list", path, item)),
-                  recognised by the install's record of the values it wrote
-                  (posture-values.json next to the ledger), or the lines of
-                  a managed-file whose name holds `{env}` (one file per
-                  environment, any of which is found by its header)
+                  (recognised via posture-values.json next to the ledger),
+                  owned json-list-items rendered as ("list", path, item)
+                  (recorded like rules in permission-rules.json), or the
+                  lines of a managed-file whose name holds `{env}` (one
+                  file per environment, found by its header; toml-keys for
+                  default_file also go into posture-values.json)
   parallelism-host
                   where a host keeps its concurrency and multi-agent settings
                   (user scope); the adapter's render_parallelism(level, ctx)
@@ -444,20 +445,27 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
             owned_items = _owned(scope)
             # A list loome wrote whole (an older rendering) goes away: its items are not the user's.
             whole = [json.loads(r) for r in owned]
+            emitted_items: set[str] = set()
             for rec in host_records(tree, spec, scope):
                 if rec["kind"] == "json-list-item":
+                    rid = _rule_id(rec)
                     held = any(f == rec["file"] and p == rec["path"] and isinstance(v, list)
                                and rec["value"] in v for f, p, v in whole)
-                    if _rule_id(rec) not in owned_items and _on_disk(scope, rec) and not held:
-                        continue  # the user's own hook, as recorded: stays theirs
+                    if rid not in owned_items and _on_disk(scope, rec) and not held:
+                        continue  # the user's own item, as recorded: stays theirs
+                    if rid in emitted_items:
+                        continue
+                    emitted_items.add(rid)
                 elif _rule_id(rec) not in owned \
                         and _json_value(scope, rec["file"], rec["path"]) == json.dumps(rec["value"]):
                     continue  # the user's own setting: stays theirs
                 out.append(rec)
             for rec in posture_records(tree, spec, scope):
                 if rec["kind"] == "json-list-item":
-                    if _rule_id(rec) not in owned_items and _on_disk(scope, rec):
-                        continue  # the user's own identical item: stays theirs
+                    rid = _rule_id(rec)
+                    if rid in emitted_items or (rid not in owned_items and _on_disk(scope, rec)):
+                        continue  # already emitted by hosts, or the user's own identical item
+                    emitted_items.add(rid)
                     out.append(rec)
                     continue
                 current = (_json_value if rec["kind"] == "json-member" else _toml_value)(

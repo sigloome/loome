@@ -166,6 +166,7 @@ def _mapped_projects(root: Path) -> list[str]:
 # network switch (it allows domains one by one), so `network` is not rendered.
 
 _MODE = {"ask": "default", "accept-edits": "acceptEdits", "bypass": "bypassPermissions"}
+EXCLUDED = ["sandbox", "excludedCommands"]  # commands Claude runs outside its sandbox
 
 
 def render_posture(posture: dict, env: str, ctx: dict) -> list:
@@ -252,9 +253,6 @@ def _platform_sandbox_paths(value):
         elif item not in out:
             out.append(item)
     return out
-
-
-EXCLUDED = ["sandbox", "excludedCommands"]  # commands Claude runs outside its sandbox
 
 
 def render_host(host: dict, ctx: dict) -> list:
@@ -563,9 +561,12 @@ def migrate_read_user(ctx: dict) -> dict:
             # The rest of the sandbox settings are the user's own, kept as they are, except the
             # excludedCommands items loome rendered (render_posture).
             rest = {k: v for k, v in sorted(sandbox.items()) if k != "enabled"}
-            mine = (ctx.get("loome_rules") or {}).get(str(path.resolve()), set())
-            if isinstance(rest.get(EXCLUDED[1]), list) and mine:
-                rest[EXCLUDED[1]] = [c for c in rest[EXCLUDED[1]] if c not in mine]
+            loome_excluded = {r[2] for r in render_posture({}, "", dict(ctx, kind="user"))
+                              if len(r) == 3 and r[0] == "list" and r[1] == EXCLUDED and isinstance(r[2], str)}
+            if isinstance(rest.get(EXCLUDED[1]), list) and loome_excluded:
+                rest[EXCLUDED[1]] = [
+                    c for c in rest[EXCLUDED[1]] if not (isinstance(c, str) and c in loome_excluded)
+                ]
                 if not rest[EXCLUDED[1]]:
                     del rest[EXCLUDED[1]]
             if rest:

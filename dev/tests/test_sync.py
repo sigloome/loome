@@ -7,8 +7,12 @@ Synthetic workspace (test_init's), fake HOMEs and temp repos only; values are ma
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -1251,6 +1255,7 @@ class SandboxDeferralTests(SyncTestCase):
     records sync: no PROBLEM, a marker under the state root, one catch-up line; a plain sync
     catches up and clears the marker. Read-only modes stand in for the sandbox's EPERM."""
 
+    WITH_CORE_HOOKS = True
     slug = "team-x"
     REL = CentralWorktreeTests.REL
     central_worktree = CentralWorktreeTests.central_worktree
@@ -1263,19 +1268,20 @@ class SandboxDeferralTests(SyncTestCase):
         path.chmod(mode)
         self.addCleanup(path.chmod, old)
 
-    def commit_work(self, name: str = "notes.md"):
+    def commit_work(self, name: str = "notes.md", check: bool = True):
         (self.target / name).write_text("work\n")
         self.g(self.target, "add", name)
-        return self.g(self.target, "commit", "-m", "work")
+        return sh(self.target, "git", "commit", "-m", "work", env=self.env, check=check)
 
-    def session_notice(self) -> str | None:
-        sys.path.insert(0, str(REPO / "core/hooks"))
-        try:
-            import session_rules  # noqa: PLC0415
-        finally:
-            sys.path.pop(0)
-        with mock.patch.dict("os.environ", {"LOOME_STATE_ROOT": str(self.home / ".loome/local")}):
-            return session_rules.deferred_sync_notice(self.home / ".loome/core")
+    def session_notice(self) -> str:
+        hook = self.home / ".loome/core/hooks/session_rules.py"
+        p = subprocess.run([sys.executable, str(hook)], cwd=self.target, env=self.env, text=True,
+                           capture_output=True,
+                           input=json.dumps({"hook_event_name": "SessionStart", "cwd": str(self.target)}))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        if not p.stdout.strip():
+            return ""
+        return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
 
     def test_sd_1_central_git_dir_read_only_defers_then_sync_catches_up(self):
         wt = self.central_worktree()
@@ -1296,7 +1302,10 @@ class SandboxDeferralTests(SyncTestCase):
         self.assertEqual(marker["hook"], "pre-commit")
         self.assertEqual(marker["blocked"], [str(gitdir)])
         self.assertIn(self.CATCH_UP, self.ok(self.loome("status")).stdout)
-        self.assertIn(self.CATCH_UP, self.session_notice() or "")
+        notice = self.session_notice()
+        self.assertIn(self.CATCH_UP, notice)
+        self.assertIn(str(gitdir), notice)
+        self.assertNotIn("['", notice)
         # Outside the sandbox: the catch-up sync exports, commits and clears the marker.
         gitdir.chmod(0o755)
         config.chmod(0o644)
@@ -1305,7 +1314,7 @@ class SandboxDeferralTests(SyncTestCase):
         self.assertIn("made in the sandbox", (wt / self.REL).read_text())
         self.assertEqual(self.g(wt, "status", "--porcelain").stdout, "")
         self.assertNotIn("deferred", self.ok(self.loome("status")).stdout)
-        self.assertIsNone(self.session_notice())
+        self.assertNotIn("Records sync deferred", self.session_notice())
 
     def test_sd_2_common_config_read_only_defers(self):
         wt = self.central_worktree()
@@ -1330,6 +1339,92 @@ class SandboxDeferralTests(SyncTestCase):
         self.assertIn("not exported", p.stdout)
         self.assertTrue((self.home / self.MARKER).is_file())
 
+    def test_sd_4_unwritable_state_root_defers_and_keeps_branch_guard(self):
+        self.central_worktree()
+        state_root = self.home / ".loome/local"
+        guarded = self.target / self.REL
+        guarded.parent.mkdir(parents=True, exist_ok=True)
+        guarded.write_text("{\"id\":\"hand-edited\"}\n")
+        self.g(self.target, "add", self.REL)
+        self.read_only(state_root / "sync.lock", 0o444)
+        self.read_only(state_root, 0o555)
+        refused = self.commit_work("blocked.md", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("commit refused", refused.stdout + refused.stderr)
+        self.g(self.target, "reset", "-q", "--", self.REL, "blocked.md")
+        guarded.unlink()
+        (self.target / "blocked.md").unlink()
+
+        c = self.commit_work()
+        out = c.stdout + c.stderr
+        self.assertEqual(c.returncode, 0, out)
+        self.assertIn("loome sync: deferred (pre-commit", out)
+        self.assertIn(str(state_root.resolve()), out)
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn("PROBLEM", out)
+
+        # Even with empty synced repos (bot env), unwritable sync.lock defers instead of running unlocked.
+        state_root.chmod(0o755)
+        (state_root / "sync.lock").chmod(0o644)
+        self.ok(self.loome("restore", "--env", "bot"))
+        self.read_only(state_root / "sync.lock", 0o444)
+        self.read_only(state_root, 0o555)
+        p = self.ok(self.loome("sync", "--hook", "pre-commit", "--repo", str(self.target)))
+        self.assertIn("loome sync: deferred (pre-commit", p.stdout)
+
+    def test_sd_5_erofs_and_bot_and_problem_marker_retention_and_notice_fail_open(self):
+        wt = self.central_worktree()
+        with mock.patch("loome_install.sync.tempfile.mkstemp",
+                        side_effect=OSError(errno.EROFS, "Read-only file system")):
+            self.assertEqual(sync._unwritable(wt), str(wt))
+        config = Path(self.g(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                      .stdout.strip()) / "config"
+        real_open = os.open
+
+        def erofs_on_config(path, flags, *args, **kwargs):
+            if str(path) == str(config):
+                raise OSError(errno.EROFS, "Read-only file system")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("loome_install.sync.os.open", side_effect=erofs_on_config):
+            self.assertEqual(sync._unwritable(wt), str(config))
+
+        # Bot run ignores read-only central in hooks (central is outside bot's synced targets).
+        self.ok(self.loome("restore", "--env", "bot"))
+        gitdir = Path(self.g(wt, "rev-parse", "--path-format=absolute", "--git-dir").stdout.strip())
+        self.read_only(gitdir, 0o555)
+        p = self.ok(self.loome("sync", "--hook", "pre-commit", "--repo", str(self.target)))
+        self.assertNotIn("deferred", p.stdout)
+        self.assertFalse((self.home / self.MARKER).exists())
+        gitdir.chmod(0o755)
+
+        # Writable targets with EXIT_PROBLEM keeps the deferred marker.
+        self.ok(self.loome("restore", "--env", "local"))
+        self.read_only(self.env_repo, 0o555)
+        self.commit_work("m1.md")
+        self.assertTrue((self.home / self.MARKER).is_file())
+        self.env_repo.chmod(0o755)
+        env_git = Path(self.g(self.env_repo, "rev-parse", "--path-format=absolute", "--git-dir").stdout.strip())
+        merge_head = env_git / "MERGE_HEAD"
+        merge_head.write_text(self.g(self.env_repo, "rev-parse", "HEAD").stdout)
+        self.addCleanup(lambda: merge_head.unlink() if merge_head.exists() else None)
+        p = self.loome("sync", "--no-push")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("PROBLEM", p.stdout)
+        self.assertTrue((self.home / self.MARKER).is_file())
+
+        # SessionStart hook notice fails open on malformed marker JSON and broken loome.json.
+        (self.home / self.MARKER).write_text("[]")
+        self.assertNotIn("Records sync deferred", self.session_notice())
+        (self.home / ".loome/config").mkdir(parents=True, exist_ok=True)
+        (self.home / ".loome/config/loome.json").write_text("{bad")
+        sys.path.insert(0, str(REPO / "core/hooks"))
+        try:
+            import session_rules  # noqa: PLC0415
+            self.assertIsNone(session_rules.deferred_sync_notice(self.home / ".loome/core"))
+        finally:
+            sys.path.remove(str(REPO / "core/hooks"))
+
 
 class SandboxExcludedCommandsTests(SyncTestCase):
     """The Claude Code adapter renders the catch-up sync into sandbox.excludedCommands as loome's
@@ -1337,10 +1432,11 @@ class SandboxExcludedCommandsTests(SyncTestCase):
 
     LOOME = sorted(f"python3 ~/.loome/install/loome.py sync{tail}" for tail in ("", " *"))
 
-    def excluded(self) -> list:
-        return sorted(json.loads(self.settings_file.read_text())["sandbox"]["excludedCommands"])
+    def excluded(self, settings_path: Path | None = None) -> list:
+        path = settings_path or self.settings_file
+        return sorted(json.loads(path.read_text())["sandbox"]["excludedCommands"])
 
-    def test_se_1_rendered_next_to_the_users_items_and_not_captured(self):
+    def test_se_1_rendered_next_to_the_users_items_and_not_captured_and_uninstalled(self):
         settings = json.loads(self.settings_file.read_text())
         settings["sandbox"] = {"enabled": True, "excludedCommands": ["mine *"]}
         self.settings_file.write_text(json.dumps(settings))
@@ -1357,6 +1453,102 @@ class SandboxExcludedCommandsTests(SyncTestCase):
         self.assertEqual(self.settings_file.read_text(), before)
         doc = self.ok(self.loome("doctor", "--user"))
         self.assertNotIn("differ", doc.stdout)
+        self.ok(self.loome("uninstall", "--user"))
+        self.assertEqual(self.excluded(), ["mine *"])
+
+    def test_se_2_second_machine_and_legacy_whole_list_upgrade_preserve_user_items(self):
+        settings = json.loads(self.settings_file.read_text())
+        settings["sandbox"] = {"enabled": True, "excludedCommands": ["mine *"]}
+        self.settings_file.write_text(json.dumps(settings))
+        self.first_machine()
+
+        # Second machine: restore owns user items from hosts.claude-code, yet sync must preserve them.
+        home_b, env_b = self.home_env("home-b-excl")
+        target_b = home_b / "code/project-repo"
+        p = self.loome("init", "--to", str(target_b), "--clone", str(self.project_remote),
+                       "--person", f"file://{self.env_remote}", env=env_b)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertEqual(self.excluded(home_b / ".claude/settings.json"), sorted(["mine *", *self.LOOME]))
+        self.ok(self.loome("sync", "--no-push", env=env_b))
+        prof_b = json.loads((home_b / "code/env/environments/local.json").read_text())
+        self.assertEqual(prof_b["hosts"]["claude-code"]["settings"]["sandbox"]["excludedCommands"], ["mine *"])
+        self.assertNotIn("differ", self.ok(self.loome("doctor", "--user", env=env_b)).stdout)
+        self.ok(self.loome("restore", "--env", "bot", env=env_b))
+        self.assertNotIn("mine *", json.dumps(json.loads((home_b / ".claude/settings.json").read_text())))
+
+        # Legacy whole-list posture-values.json upgrade: main's disk state holds ["mine *"] only.
+        cur = json.loads(self.settings_file.read_text())
+        cur["sandbox"]["excludedCommands"] = ["mine *"]
+        self.settings_file.write_text(json.dumps(cur))
+        posture_path = self.home / ".loome/posture-values.json"
+        posture_doc = json.loads(posture_path.read_text())
+        posture_doc["rules"].append([".claude/settings.json", ["sandbox", "excludedCommands"], ["mine *"]])
+        posture_path.write_text(json.dumps(posture_doc))
+        perm_path = self.home / ".loome/permission-rules.json"
+        perm_doc = json.loads(perm_path.read_text())
+        perm_doc["rules"] = [r for r in perm_doc["rules"] if r[1] != ["sandbox", "excludedCommands"]]
+        perm_path.write_text(json.dumps(perm_doc))
+        self.ok(self.loome("restore", "--env", "local"))
+        new_posture = json.loads(posture_path.read_text())["rules"]
+        self.assertFalse(any(r[1] == ["sandbox", "excludedCommands"] for r in new_posture))
+        self.ok(self.loome("sync", "--no-push"))
+        prof_a = json.loads((self.env_repo / "environments/local.json").read_text())
+        self.assertEqual(prof_a["hosts"]["claude-code"]["settings"]["sandbox"]["excludedCommands"], ["mine *"])
+
+    def test_se_3_duplicate_hosts_and_preexisting_user_loome_command_do_not_clash(self):
+        settings = json.loads(self.settings_file.read_text())
+        settings["sandbox"] = {"enabled": True, "excludedCommands": ["mine *"]}
+        self.settings_file.write_text(json.dumps(settings))
+        self.first_machine()
+        # Manually adding loome's sync command under hosts must not crash pointer deduplication.
+        local_path = self.env_repo / "environments/local.json"
+        prof = json.loads(local_path.read_text())
+        prof["hosts"]["claude-code"]["settings"]["sandbox"]["excludedCommands"].append(self.LOOME[0])
+        local_path.write_text(json.dumps(prof, indent=2) + "\n")
+        self.g(self.env_repo, "commit", "-qam", "duplicate excludedCommand in hosts")
+        self.g(self.env_repo, "push", "-q")
+        self.ok(self.loome("restore", "--env", "local"))
+        self.ok(self.loome("doctor", "--user"))
+
+        # A user who already had one of loome's sync commands before install keeps it on uninstall.
+        clean_person = self.tmp / "clean-person"
+        (clean_person / "environments").mkdir(parents=True)
+        (clean_person / "environments/local.json").write_text(json.dumps({"posture": {"permission_mode": "accept-edits"}}))
+        home_c, env_c = self.home_env("home-c-pre")
+        (home_c / ".claude").mkdir(parents=True)
+        (home_c / ".claude/settings.json").write_text(json.dumps({
+            "permissions": {"allow": []},
+            "sandbox": {"enabled": True, "excludedCommands": [self.LOOME[0]]},
+        }))
+        self.ok(self.loome("install", env=env_c))
+        self.ok(self.loome("restore", "--env", "local", "--person", str(clean_person), env=env_c))
+        raw_list = json.loads((home_c / ".claude/settings.json").read_text())["sandbox"]["excludedCommands"]
+        self.assertEqual(sorted(raw_list), self.LOOME)
+        owned_c = json.loads((home_c / ".loome/permission-rules.json").read_text())["rules"]
+        owned_excl = sorted(v for _f, path, v in owned_c if path == ["sandbox", "excludedCommands"])
+        self.assertEqual(owned_excl, [self.LOOME[1]])
+        self.ok(self.loome("uninstall", "--user", env=env_c))
+        self.assertEqual(json.loads((home_c / ".claude/settings.json").read_text())["sandbox"]["excludedCommands"],
+                         [self.LOOME[0]])
+
+    def test_se_4_migrate_empties_loome_only_excluded_commands_and_ignores_non_strings(self):
+        settings = json.loads(self.settings_file.read_text())
+        settings["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": True}
+        self.settings_file.write_text(json.dumps(settings))
+        self.first_machine()
+        prof = json.loads((self.env_repo / "environments/local.json").read_text())
+        self.assertEqual(prof["hosts"]["claude-code"]["settings"]["sandbox"], {"autoAllowBashIfSandboxed": True})
+
+        cur = json.loads(self.settings_file.read_text())
+        cur["sandbox"]["excludedCommands"].append({"cmd": "user-obj"})
+        self.settings_file.write_text(json.dumps(cur))
+        out_dir = self.tmp / "migrated-non-str"
+        out_dir.mkdir()
+        p = self.loome("migrate", "user", "--to", str(out_dir))
+        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+        migrated = json.loads((out_dir / "environments/local.json").read_text())
+        self.assertEqual(migrated["hosts"]["claude-code"]["settings"]["sandbox"]["excludedCommands"],
+                         [{"cmd": "user-obj"}])
 
 
 if __name__ == "__main__":
