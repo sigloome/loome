@@ -218,10 +218,16 @@ class ReconcileTests(TestsTestCase):
 
         self.write_raw_events([
             ev(at[0], "s1", bad_repo, "bash", "regex repo"),
+            ev(at[0], "s1", "foo\\bar", "bash", "regex repo"),
             ev(at[1], "s2", "loome", "bash", "regex repo"),
             ev(at[2], "s2", "My Project", "bash", "regex repo"),
             ev(at[0], "s1", "app", "grep", poison),
             ev(at[2], "s2", "app", "grep", poison),
+            # Sorts after the failing grep group (fp:8616d96af3c1 > fp:75fa6cf72bff) and drops every repo.
+            ev(at[0], "s1", "loome:main", "glob", "later group"),
+            ev(at[1], "s1", "a\nb", "glob", "later group"),
+            ev(at[1], "s2", "a\x1fb", "glob", "later group"),
+            ev(at[2], "s2", "a\x7fb", "glob", "later group"),
         ])
         # A data CLI that refuses any write mentioning the poison marker stands in for a store
         # validation error on one group.
@@ -230,9 +236,14 @@ class ReconcileTests(TestsTestCase):
         def write_wrapper(error_code: str) -> None:
             wrapper.write_text(
                 "import io, json, runpy, sys\n"
-                "data = sys.stdin.read()\n"
-                "sys.stdin = io.StringIO(data)\n"
-                f"if {poison!r} in data or any({poison!r} in a for a in sys.argv[1:]):\n"
+                "args = sys.argv[1:]\n"
+                "reads_stdin = '--data=-' in args or any("
+                "args[i] == '--data' and i + 1 < len(args) and args[i + 1] == '-' "
+                "for i in range(len(args)))\n"
+                "data = sys.stdin.read() if reads_stdin else ''\n"
+                "if reads_stdin:\n"
+                "    sys.stdin = io.StringIO(data)\n"
+                f"if {poison!r} in data or any({poison!r} in a for a in args):\n"
                 f"    print(json.dumps({{'ok': False, 'error': {{'code': {error_code!r}, "
                 "'message': 'refused for test'}}))\n"
                 "    sys.exit(2)\n"
@@ -247,15 +258,27 @@ class ReconcileTests(TestsTestCase):
         code, envelope = self.run_cli("feedback", "reconcile")
         self.assertEqual(code, 0, envelope)
         res = envelope["data"]
-        self.assertEqual(res["grouping"]["crossing"], 2)
-        self.assertEqual(len(res["intake"]["created"]), 1)
+        self.assertEqual(res["grouping"]["crossing"], 3)
+        self.assertEqual(len(res["intake"]["created"]), 2)
         self.assertTrue(any("skipped signal group" in w and "refused for test" in w
                             for w in envelope["warnings"]), envelope["warnings"])
         groups_doc = json.loads((self.state_root / "feedback" / "groups.json").read_text(encoding="utf-8"))
         bash_group = next(g for g in groups_doc["groups"] if g["sample_details"] == ["regex repo"])
+        grep_group = next(g for g in groups_doc["groups"] if poison in g["sample_details"][0])
+        glob_group = next(g for g in groups_doc["groups"] if g["sample_details"] == ["later group"])
+        self.assertLess(bash_group["fingerprint"], grep_group["fingerprint"])
+        self.assertLess(grep_group["fingerprint"], glob_group["fingerprint"])
         self.assertEqual(bash_group["repos"], ["My Project", "loome"])
-        shown = self.ok("intake", "show", res["intake"]["created"][0]["alias"])
-        self.assertNotIn(bad_repo, json.dumps(shown))
+        self.assertEqual(glob_group["repos"], [])
+        created_by_ref = {
+            shown["ref"]: shown
+            for item in res["intake"]["created"]
+            for shown in (self.ok("intake", "show", item["alias"]),)
+        }
+        self.assertIn(f"fp:{bash_group['fingerprint']}", created_by_ref)
+        self.assertIn(f"fp:{glob_group['fingerprint']}", created_by_ref)
+        self.assertNotIn(bad_repo, json.dumps(created_by_ref[f"fp:{bash_group['fingerprint']}"]))
+        self.assertEqual(created_by_ref[f"fp:{glob_group['fingerprint']}"]["repos"], [])
 
         # A storage failure is not a bad group: it still aborts the run.
         write_wrapper("storage")
