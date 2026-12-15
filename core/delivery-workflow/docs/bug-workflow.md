@@ -20,6 +20,7 @@ Bugs and features share one workflow: the same intake, the same phases, the same
    - problems in a project go to the platform the project's config names.
 
    The owner takes the report into [intake](intake.md): `source` by channel, the original report's ID or link in `ref`, `kind` `bug`.
+   - Route every test-found fix per [IS-1..4](../../rules/delegation.md). For slowdowns carry the [speed matrix](speed-rubric.md) from real red reproduction through optimization and same-condition regression. A stub can help isolate a cause but cannot settle a timing report.
 3. **Reproduce (before accepting).** Set up an environment from the report and reproduce the problem.
    - Keep the evidence: a repro script or a failing test, plus the environment it ran in. Record it with `intake repro`. Once the bug has its iteration, the failing test names the bug's alias (`[IT-…]`), and a red run is recorded before the fix: `delivery.py test run --repo <r> --item <bug> --expect fail` ([tests.md](tests.md)).
    - The autopilot does this first, with one `repro` run, before the owner is asked anything about the bug ([intake.md](intake.md#automatic-reproduction), D-52037868). The owner then decides with the evidence at hand.

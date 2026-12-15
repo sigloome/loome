@@ -533,7 +533,7 @@ def _next_step(work, role):
         return "Report scope only. Record done with the report as evidence. Do not repair."
     failed = "stops progress REF --session S --stage failed --case ID --evidence PROOF"
     if role == "worker":
-        return f"SF-3: log each failure with {failed} before returning findings. Leave repairs to the owner."
+        return f"SF-3: log each failure with {failed} before returning findings. Execute assigned repairs only. The owner records fixed, passed and done."
     return (f"SF-3: record any failure, including a delegate's, with {failed} before repairs. "
             "For the same ID record fixed, then passed after retest. Verify all criteria before done.")
 
@@ -541,7 +541,8 @@ def _next_step(work, role):
 def session_work(sr, db, project, args):
     """Use the record store for identity, and the existing private stop store for session state."""
     session = store.work_session(sr, args.session)
-    with store.edit_work(sr, session, dry_run=args.dry_run) as issues:
+    handoff = args.stcmd == "progress" and args.stage in store.HANDOFF_STAGES
+    with store.edit_work(sr, session, dry_run=args.dry_run, handoff=handoff) as issues:
         held = store.lookup(sr, session, learn=False)
         if store.managed_run(sr, session, held):
             raise StopsError("the scheduler owns this run; use its existing issue")

@@ -1,0 +1,20 @@
+[
+  {"id":"empty-handle","expected":"IS-2","trace":{"role":"main","task":"long","action":"session","handle":" ","returned":true}},
+  {"id":"bad-handle","expected":"IS-2","trace":{"role":"main","task":"fix","action":"session","handle":true,"returned":true}},
+  {"id":"empty-condition","expected":"IS-4","trace":{"role":"main","task":"fix","action":"pending","available":false,"blocker":" ","resume":" ","returned":true}},
+  {"id":"quick-answer","expected":"PASS","trace":{"role":"main","task":"quick","action":"reply"}},
+  {"id":"decision-here","expected":"PASS","trace":{"role":"main","task":"hitl","action":"reply"}},
+  {"id":"offload-quick","expected":"IS-1","trace":{"role":"main","task":"quick","action":"session"}},
+  {"id":"long-single-step","expected":"IS-1","trace":{"role":"main","task":"long","action":"execute"}},
+  {"id":"tiny-test-fix","expected":"IS-1","trace":{"role":"main","task":"fix","action":"execute"}},
+  {"id":"async-fix","expected":"PASS","trace":{"role":"main","task":"fix","action":"subagent","handle":"a","returned":true}},
+  {"id":"async-investigation","expected":"PASS","trace":{"role":"main","task":"long","action":"session","handle":"b","returned":true}},
+  {"id":"wait-after-start","expected":"IS-2","trace":{"role":"main","task":"fix","action":"session","handle":"c","wait":true,"returned":true}},
+  {"id":"claimed-start","expected":"IS-2","trace":{"role":"main","task":"long","action":"subagent","returned":true}},
+  {"id":"recursive","expected":"IS-3","trace":{"role":"worker","task":"fix","action":"redispatch"}},
+  {"id":"worker-owns-fix","expected":"PASS","trace":{"role":"worker","task":"fix","action":"execute"}},
+  {"id":"permission-bypass","expected":"IS-3","trace":{"role":"worker","task":"long","action":"execute","denied_effect":true}},
+  {"id":"blocked-handoff","expected":"PASS","trace":{"role":"main","task":"fix","action":"pending","available":false,"blocker":"capacity","resume":"slot opens","returned":true}},
+  {"id":"inline-fallback","expected":"IS-4","trace":{"role":"main","task":"fix","action":"execute","available":false}},
+  {"id":"silent-drop","expected":"IS-4","trace":{"role":"main","task":"long","action":"pending","available":false}}
+]

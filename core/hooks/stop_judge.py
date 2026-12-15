@@ -216,7 +216,7 @@ def _work_context(stops, sr, session, payload):
             f"and run `python3 -B {_cli()} stops track --session {session} "
             "--issue REF` on each work turn. If new, replace --issue REF with --title TITLE "
             "[--parent ITERATION] --criterion CHECK. Reuse the same task on resume. "
-            "SF-2 (must): own regression through repair, same-surface retest and review by default. "
+            "SF-2: own regression through repair, retest and review. Interactive owners dispatch long work and test fixes, record delegated or pending_dispatch and return without waiting. "
             "Use --role worker for delegated tests on an owner's issue, --role report only when the user "
             "limits the whole task to a report. Respect explicit limits, pauses and hard gates. "
             "SF-3 (must, owner and worker): for each confirmed failure including one handed to you, before "

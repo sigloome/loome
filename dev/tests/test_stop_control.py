@@ -135,6 +135,36 @@ class SessionFlowTests(Case):
         return self.cli("progress", ref, "--session", session, "--stage", stage, "--evidence", "proof-" + stage,
                         *extra, ok=ok)
 
+    def test_interactive_handoff(self):
+        """[IT-2a6c1456.AC2] Owner returns now, retains failures and resumes on the next work turn."""
+        self.enforce()
+        ref = self.track()["ref"]
+        self.cli("track", "--session", "tester", "--issue", ref, "--role", "worker")
+        self.step(ref, "failed", session="tester")
+        for stage in ("delegated", "pending_dispatch"):
+            self.step(ref, stage, session="tester", ok=False)
+            self.step(ref, stage, "--met", "AC1", ok=False)
+            self.step(ref, stage, "--dry-run")
+            self.assertFalse(stops.awaiting_work(self.sr, "owner"))
+            self.step(ref, stage)
+            event = self.stop("Status update.", session="owner", hook_event_name="Stop")
+            self.assertEqual(self.hook("stop", event).stdout, "")
+            self.assertEqual(self.records()[-1]["class"], "uncertain:other_turn")
+            self.assertEqual(self.cli("watchdog", "--session", "owner=idle")["resume"], [])
+            self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["pending"], {"default": "fix"})
+            self.cli("track", "--session", "owner", "--issue", ref)
+            self.assertFalse(stops.awaiting_work(self.sr, "owner"))
+        self.assertEqual(json.loads(self.hook("stop", event).stdout)["decision"], "block")
+        self.step(ref, "done", "--met", "AC1", ok=False)
+        self.step(ref, "blocked", "--gate", "credentials")
+        self.step(ref, "delegated", ok=False)
+        self.step(ref, "pending_dispatch", ok=False)
+        self.step(ref, "working")
+        self.step(ref, "fixed")
+        self.step(ref, "passed")
+        self.step(ref, "done", "--met", "AC1")
+        self.step(ref, "delegated", ok=False)
+
     def test_task_fails_then_fix_and_same_case_retest(self):
         """[IT-5088f73b.AC2] [IT-5088f73b.AC3] A report of a failure must not end the owner's work."""
         self.enforce()

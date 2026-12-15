@@ -47,7 +47,8 @@ CONFIG_REL = ("config", "stop-control.json")
 MODES = ("observe", "enforce")
 CAUSES = ("continue", "adopt_recommendation", "idle")  # the avoidable causes; each has a mode
 ISSUE_STATUSES = ("draft", "ready", "done")
-WORK_STAGES = ("working", "failed", "fixed", "passed", "blocked", "done")
+HANDOFF_STAGES = ("delegated", "pending_dispatch")
+WORK_STAGES = ("working", *HANDOFF_STAGES, "failed", "fixed", "passed", "blocked", "done")
 BOUNCE_TTL_S = 6 * 3600  # a bounce mark older than this belongs to a turn that never ended
 MAX_RECORDS_BYTES = 8 * 1024 * 1024
 
@@ -328,7 +329,7 @@ def work_rows(sr, *, ref=None, project=None, include_done=False):
 
 
 @contextmanager
-def edit_work(sr, session, *, dry_run):
+def edit_work(sr, session, *, dry_run, handoff=False):
     """Serialize owner checks and changes across CLI calls. Dry runs never create the lock file."""
     with (_Lock(sr) if not dry_run else nullcontext()):
         issues = load_issues(sr)
@@ -336,7 +337,12 @@ def edit_work(sr, session, *, dry_run):
         if not dry_run:
             _save_issues(sr, issues)
             turns = _turns(sr)
-            if turns.get(session, {}).pop("awaiting_work", None):
+            if handoff:
+                # Yield only this owner turn. The next track/progress renews work.
+                turn = turns.setdefault(session, {})
+                turn.update(awaiting_work=True, at=now_iso())
+                _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns))
+            elif turns.get(session, {}).pop("awaiting_work", None):
                 _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns))
 
 

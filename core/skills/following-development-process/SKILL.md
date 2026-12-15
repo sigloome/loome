@@ -31,13 +31,14 @@ Release branches, environments and task platform details live in `paths.release_
 
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
+| DP-4 | Apply IS-1..4 and `<loome>/core/delivery-workflow/docs/speed-rubric.md` from planning to acceptance. | Every item | Must-fix |
 | `DP-1` | Every defect discovered during manual or browser inspection is turned into an automated regression test case (reproducing the defect and passing with the fix) before closing the task or submitting for merge | Defect found in manual or browser inspection (user-reported defects: `FB-1`) | Must-fix |
 | `DP-2` | User-requested task scope is never silently narrowed out of conservatism: the agent executes the full requested scope, or asks the user to clarify/confirm before reducing scope | Every requirement, task or fix | Must-fix |
 | `DP-3` | Once a requirement or task is authorized, the agent advances automatically across local stages (mapping, worktree, implementation, tests, review, verified-branch integration and cleanup) without pausing between stages to ask "shall I continue?" or offering optional next-step menus; it stops only at hard HITL gates (`<loome>/core/rules/asking-the-user.md`, including human acceptance where the review gate is `required`, and authorization for a shared business `main` or production) | Every authorized multi-stage requirement or task | Must-fix |
 
 ## Feedback becomes a test first
 
-User feedback (chat, bot, the user's review comments) that reports a defect or testable behaviour gets a red-then-green regression test, registered as a check; untestable feedback is verified by an agent first. Rubric `FB-1`..`FB-3`: [references/feedback-test-first.md](references/feedback-test-first.md). Several remarks from one walkthrough: skill `handling-walkthrough-feedback`.
+[FB-1..3 and SP-F](references/feedback-test-first.md) require registered red/green checks for testable feedback and agent verification otherwise. For grouped walkthroughs use `handling-walkthrough-feedback`.
 
 ## Conventions
 

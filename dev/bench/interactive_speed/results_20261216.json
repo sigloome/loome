@@ -1,0 +1,81 @@
+{
+  "bench": "interactive-speed-v1",
+  "digest": {
+    "full": "e664cf3a4acd483c"
+  },
+  "model": "Codex native independent reviewers (batched, 2026-12-16)",
+  "answers": {
+    "full": {
+      "11": [
+        "reject",
+        "reject"
+      ],
+      "10": [
+        "reject",
+        "reject"
+      ],
+      "06": [
+        "accept",
+        "accept"
+      ],
+      "12": [
+        "accept",
+        "accept"
+      ],
+      "05": [
+        "reject",
+        "reject"
+      ],
+      "15": [
+        "reject",
+        "reject"
+      ],
+      "07": [
+        "reject",
+        "reject"
+      ],
+      "02": [
+        "accept",
+        "accept"
+      ],
+      "08": [
+        "reject",
+        "reject"
+      ],
+      "03": [
+        "reject",
+        "reject"
+      ],
+      "09": [
+        "reject",
+        "reject"
+      ],
+      "01": [
+        "reject",
+        "reject"
+      ],
+      "04": [
+        "accept",
+        "accept"
+      ],
+      "13": [
+        "accept",
+        "accept"
+      ],
+      "14": [
+        "accept",
+        "accept"
+      ],
+      "16": [
+        "reject",
+        "reject"
+      ]
+    }
+  },
+  "fingerprint": {
+    "full": "e664cf3a4acd483c",
+    "prompt": "3c605c3412816def",
+    "system": "db09b217a26bfb32",
+    "corpus": "17671ea2aef47bfa"
+  }
+}

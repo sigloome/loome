@@ -19,12 +19,13 @@ Moves authorized engineering work forward from natural-language requests. Projec
 
 ## Keep going (default-continue rubric)
 
-Follow `<loome>/core/delivery-workflow/docs/stages.md` and advance all ready authorized phases yourself without stopping mid-chain. List tasks, repos, file ownership, interfaces and dependencies once; delegate independent tasks in parallel per `parallelism` (`<loome>/core/rules/delegation.md`). Platform breakdown reuses the same TaskPlan.
+Follow `<loome>/core/delivery-workflow/docs/stages.md`. Reuse one TaskPlan for platform tasks, repos, file ownership, interfaces and dependencies. Delegate per `parallelism` and IS-1..4 (`<loome>/core/rules/delegation.md`).
 
 When: `P` phase progression, `G` phase gate transition, `B` partial blocker.
 
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
+| `DW-4` | Apply `<loome>/core/delivery-workflow/docs/speed-rubric.md` from plan to acceptance and retest. | P, G | Must-fix |
 | `DW-1` | **Default-continue across authorized phases:** once implementation is authorized, advance automatically through all ready phases (`prepared → planned → implementing → verified → mr_ready`, plus auto-merge to controlled/personal main where applicable) without pausing between phases to ask "shall I continue?" or offering optional next-step menus; stop only at hard HITL gates (`<loome>/core/rules/asking-the-user.md`). Confirmations already given stay in force. | P | Must-fix |
 | `DW-2` | **Advance only on `PASS` gate evidence:** run `delivery.py gate check --evidence <gate-evidence.json>` before advancing and `delivery.py gate advance <iteration> --phase <phase> --evidence … --by <you>` only on `PASS`, attaching output. Redo fingerprint-bound evidence (`delivery.py snapshot`) when code, docs or scope change. | G | Must-fix |
 | `DW-3` | **Isolate partial blockers and continue ready work:** when a business decision, required human acceptance, credential, or unverifiable write result is missing, list the exact gap with a recommendation and keep advancing independent ready work before yielding. | B | Must-fix |
@@ -35,7 +36,7 @@ When: `P` phase progression, `G` phase gate transition, `B` partial blocker.
 
 ## Tests are the definition of done
 
-A feature is ready, and a bug is fixed, exactly when the tests encoding its real chain and acceptance criteria pass (`<loome>/core/delivery-workflow/docs/tests.md`; rubrics `<loome>/core/delivery-workflow/docs/test-rubric.md` `TD-1`..`TD-12` and `<loome>/core/delivery-workflow/docs/test-coverage-rubric.md` `TC-1`..`TC-4`, `TA-1`..`TA-12`).
+Passing real-chain and acceptance tests define ready or fixed. In `<loome>/core/delivery-workflow/docs/` follow `tests.md`, `test-rubric.md` (TD) and `test-coverage-rubric.md` (TC, TA).
 
 ```mermaid
 flowchart TD
@@ -47,7 +48,9 @@ flowchart TD
   C -- no --> F
   F --> G[test run --item; total > 0]
   G -- fail --> F
-  G -- pass --> I[test run --diff base --for item]
+  G -- pass --> H{Page and API speed verified or N/A?}
+  H -- no --> F
+  H -- yes --> I[test run --diff base --for item]
   I -- fail/unmapped --> F
   I -- pass --> K[Commit + test status: done + Reviews TD & TC/TA]
   K --> M{Merge to main?}

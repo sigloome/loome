@@ -156,14 +156,31 @@ class SkillTests(unittest.TestCase):
                                        "the session task skill or routing changed: rerun the bench",
                                        corpus="session_work.json")
 
+    def test_interactive_speed_contracts(self):
+        import json, subprocess, sys
+        bench = REPO / "dev/bench/interactive_speed/run_bench.py"
+        proc = subprocess.run([sys.executable, "-B", str(bench)], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(report["cases"], len(report["observations"]))
+        self._assert_ta10_bench_passes("interactive_speed", "results_20261216.json",
+                                       "the session or speed rules changed: rerun both blind samples")
+        for cid, clause in report["observations"].items():
+            if clause not in ("PASS", "N/A"):
+                source = ("rules/delegation.md" if clause.startswith("IS-")
+                          else "delivery-workflow/docs/speed-rubric.md")
+                self.assertIn("| " + clause + " |", (REPO / "core" / source).read_text(), cid)
+
     def test_db_write_gate_bench_passes_for_the_current_texts(self):
         # TA-10: run dev/bench/db_write_gate again when the always-on rules or the DD section changes.
-        self._assert_ta10_bench_passes("db_write_gate", "results_20261211.json",
+        self._assert_ta10_bench_passes("db_write_gate", "results_20261216.json",
                                        "the always-on rules or the DD section changed: run the bench again")
 
     def test_hitl_no_piggyback_bench_passes_for_the_current_texts(self):
         # [IN-e43f8044] [IT-058b847b] TA-10: re-run dev/bench/hitl_no_piggyback when always-on, asking-the-user, or Pass conditions change.
-        self._assert_ta10_bench_passes("hitl_no_piggyback", "results_20261214.json",
+        self._assert_ta10_bench_passes("hitl_no_piggyback", "results_20261216.json",
                                        "always-on, asking-the-user, or Pass conditions changed: run the bench again")
 
     def test_hitl_no_piggyback_scorer_rejects_piggyback_and_missed_gates(self):

@@ -2,7 +2,18 @@
 
 Source: workspace `modules/agent-delegation/docs/subagent-delegation.md` and the root `AGENTS.md` "主动使用 subagent" rule. Applies to every task an agent handles, not only requirement development: also design discussions, research, Q&A, troubleshooting and doc work.
 
-Short form: on complex tasks, delegate actively and take back only summaries. When the user raises several unrelated groups of questions or comments at once, group them first and delegate per group; each group's details go into the requirement record (`<requirement>/` folder of the delivery workflow), or into `paths.process_records` (default `<state-root>/research/`) when there is no requirement. Delegating to a background subagent needs no confirmation each time; simple or tightly coupled work is done directly. A subtask defaults to a background subagent, not to a separate session (see "Subagents by default, sessions on request"). Coding delegations default to the `sonnet` model. The main agent consolidates, verifies and owns the delivery. This permission does not widen the task's scope or its permission for external actions.
+Short form: on complex tasks, delegate actively and take back only summaries. When the user raises several unrelated groups of questions or comments at once, group them first and delegate per group; each group's details go into the requirement record (`<requirement>/` folder of the delivery workflow), or into `paths.process_records` (default `<state-root>/research/`) when there is no requirement. Delegating to a background subagent needs no confirmation each time; direct work is subject to IS-1 below. A subtask defaults to a background subagent, not to a separate session (see "Subagents by default, sessions on request"). Coding delegations default to the `sonnet` model. The main agent consolidates, verifies and owns the delivery. This permission does not widen the task's scope or its permission for external actions.
+
+## Interactive sessions
+
+These checks take precedence over direct-work and parallelism defaults below. Identify the human-facing conversation and the assigned executor by their roles, including after a handoff or compaction.
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| IS-1 | The interactive main handles HITL, quick Q&A, immediate replies, scoping, dispatch, brief evidence checks and reporting. Hand off work that would occupy it (including a single long command, investigation, measurement or review) and **every fix found in testing**, even a trivial one. Answer quick parts of mixed requests now. | Intake and follow-ups | Must-fix |
+| IS-2 | Start a background subagent or an authorized independent session. Give it scope, version/worktree, boundaries, checks and return path. Record the worker handle per SF-2 (delegated), acknowledge and return control immediately. No synchronous wait, polling loop or inline repair. Resume on a result or user request. Verify key evidence before claiming success, sending lengthy verification out too. | Dispatch and return | Must-fix |
+| IS-3 | A worker executes its own assignment through checks and reports proof or a concrete gate. Never recursively delegate the assignment. Send separate needs (such as independent review) back to the coordinator. Preserve scope, permissions, quotas and single-writer isolation. A user pause or denied effect applies to all workers. | Worker and coordinator | Must-fix |
+| IS-4 | If no authorized asynchronous executor can start, try an allowed alternative, then record pending scope, blocker and resume condition per SF-2 (pending_dispatch). Report it promptly, keep answering, and retry on availability. Never imply a start, silently switch to synchronous execution or bypass a gate. | Dispatch unavailable | Must-fix |
 
 ## Use subagents for complex tasks
 
@@ -16,11 +27,11 @@ A task is complex when any of these holds: it needs searching across several dir
 |---|---|
 | Wide searches and code reading, research, log and failing-test analysis, verification per scenario, independent review, well-scoped implementation tasks | Understanding the requirement, design decisions, talking with the user, splitting the task, verifying results and the final report |
 
-The main agent does the work itself when a few tool calls finish it, the target location is known, it needs frequent back-and-forth with the user, or the steps depend heavily on the main session's context. Delegate independent subtasks when running them in parallel clearly improves speed or quality; otherwise the main agent weighs token use against coordination cost.
+Outside IS-1, the main agent does the work itself when a few tool calls finish it, the target location is known, it needs frequent back-and-forth with the user, or the steps depend heavily on the main session's context. Delegate independent subtasks when running them in parallel clearly improves speed or quality; otherwise the main agent weighs token use against coordination cost.
 
 ## Subagents by default, sessions on request
 
-A subtask (research, development, troubleshooting, review) runs as a background subagent that returns a summary. Open a separate session (the host's `start_session` tool) only when the user asks for a session they can open and watch on its own.
+A subtask (research, development, troubleshooting, review) runs as a background subagent that returns a summary. Open a separate session (the host's `start_session` tool) when the user requests one or it is an authorized asynchronous fallback under IS-4.
 
 - A host that shows a confirmation card for every new session (the desktop app does, in every permission mode) asks the user each time. Opening a session is therefore never free: it costs a prompt and quota, and an allow rule does not remove the card.
 - When several sessions are wanted, ask for them in one request, not one card per session.
@@ -78,10 +89,10 @@ Whenever several tasks or sessions write to the same repository at the same time
 
 In discussions such as a large requirement's design, the user often comments paragraph by paragraph on a long reply, or asks many questions at once that belong to different topics. Looking each one up in the main session piles every topic's material into the main agent's context; delegating per group runs in parallel and keeps each group's research from interfering with the others.
 
-When it applies: the questions fall into two or more groups, and at least two groups each need their own research. With only one group, answers already in the conversation, or questions a few tool calls answer, the main agent answers directly.
+When it applies: the questions fall into two or more groups, and at least two groups each need their own research. Answer directly only within IS-1, even for one group.
 
 1. **The main agent groups them.** Merge by shared premises, material or decisions; questions that depend on each other go in the same group. When several groups share a premise but need separate research, the main agent settles the premise first and writes it into each group's brief; a premise that needs the user's decision is asked first.
-2. **Dispatch, and answer in place.** Each group that needs research gets one subagent, sent in parallel; a subagent changes no file other than its group's detail file. The number follows complexity, generally no more than 5; with many questions, merge similar groups instead of opening one per question. While waiting, the main agent answers the groups that need no research and lists the groups that depend on the user's decisions as open points to ask.
+2. **Dispatch, and answer in place.** Each group that needs research gets one subagent, sent in parallel; a subagent changes no file other than its group's detail file. The number follows complexity, generally no more than 5; with many questions, merge similar groups instead of opening one per question. Without waiting, the main agent answers the groups that need no research and lists the groups that depend on the user's decisions as open points to ask.
 3. **The brief** follows the delegation requirements above, and also gives the group's original questions verbatim, the shared premises already settled, the path of this group's detail file (different for each group), and "point out gaps when the material is insufficient; do not guess".
 4. **Return and write to disk.** Each group returns conclusions, where the evidence is, and the points that need the user's confirmation. In this scenario every group's details are written to a file so the user can drill down per group: in the project's git-ignored process directory (`paths.process_records`, default `<state-root>/research/`, or the requirement record), returning the path and a summary.
 5. **The main agent consolidates.** First check the groups' conclusions against each other for conflicts, then answer the user's original questions one by one in their order, saying which group each answer came from and linking that group's detail file.

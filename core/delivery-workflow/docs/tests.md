@@ -5,6 +5,7 @@ A feature is ready, and a bug is fixed, exactly when the tests that encode it pa
 Basis: decisions.md, "2026-11-28 (tests as the definition of done for project work)" (the user's request) and "… the user's answers". The survey is kept in the workspace that asked for it.
 
 - **Enforcement.** The agent follows the flow below, and independent reviewers apply both [test-rubric.md](test-rubric.md) (`TD-1`..`TD-12`, process and run evidence) and [test-coverage-rubric.md](test-coverage-rubric.md) (`TC-1`..`TC-4` and `TA-1`..`TA-12`, chain fidelity, mock discipline and authoring completeness). This keeps Superpowers-style flow + rubric enforcement without tightening stage gates; `delivery.py test status` gives the mechanical part of `TD` to cite.
+- **Timing.** Include [SP-1..5](speed-rubric.md) in the plan, item and diff runs, integration, acceptance, release checks and feedback regressions. Retain per-page and per-operation proof beside run IDs. Functional success alone cannot close an applicable item. The interactive coordinator follows [IS-1..4](../../rules/delegation.md) for long runs and every test-found repair.
 - **Bugs.** A bug uses the same flow, plus its red run at the exposed seam (`TC-3`, [bug-workflow.md](bug-workflow.md)).
 
 ## The flow
@@ -23,7 +24,9 @@ flowchart TD
   F --> G[test run --item]
   G --> H{Passed, total > 0?}
   H -- no --> F
-  H -- yes --> I[test run --diff base]
+  H -- yes --> S{Page and API speed verified or justified N/A?}
+  S -- no --> F
+  S -- yes --> I[test run --diff base]
   I --> J{Passed, unmapped handled?}
   J -- no --> F
   J -- yes --> K[test status: done true]

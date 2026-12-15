@@ -36,6 +36,8 @@ flowchart TD
 
 The `tests` evidence is the item's own tests passing ([tests.md](tests.md)): list the passing runs' `TR-…` aliases in its `runs`. Before a merge into a main branch, the repo's full-suite policy applies. The reviewer applies [test-rubric.md](test-rubric.md).
 
+Plan the [speed matrix](speed-rubric.md) with scope and budgets. Link it from `tests` at verification and MR review. Recheck on the deployed build for both acceptance modes and for authorized production verification. A stage checker PASS or branch-only review does not certify speed. Route long tests and all fixes found during testing per [IS-1..4](../../rules/delegation.md).
+
 The `review` evidence includes the decision recheck (review check DV-11): `delivery.py decisions <iteration> --path <repo>:<path> …`, one `--path` per changed file. It pulls the decisions linked to the iteration and those whose scopes cover the changed files, and flags superseded, revised and undecided ones and conflicting pairs; the reviewer then checks that the decisions in force don't contradict each other and that the code obeys each one. A conflict between decisions goes to the user.
 
 Bugs add `root_cause` and `fix_decision` (planned on), `regression_test` (verified on) and `reporter_notified` (completed); see [bug-workflow.md](bug-workflow.md).

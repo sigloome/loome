@@ -2,6 +2,8 @@
 
 Pass/fail checks for the [tests flow](tests.md). The agent applies them to its own work at the points in the "When" column. The reviewer applies all of them in review, as one review document handed to an independent review agent (the `reviewing-changes` skill, trigger table). An item is done only when every applicable check passes.
 
+Score page and API timing separately with [speed-rubric.md](speed-rubric.md) against the same version and run evidence. TD success alone leaves applicable speed checks open.
+
 ## Sources
 
 - Superpowers `test-driven-development` and `verification-before-completion` skills: test first, watch it fail for the right reason, no completion claim without fresh evidence. https://github.com/obra/superpowers

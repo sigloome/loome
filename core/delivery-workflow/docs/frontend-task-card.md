@@ -8,7 +8,7 @@ For a requirement with pages, each front-end task in the development plan gets o
 | Front-end task | `frontend` | yes | `true` |
 | UI chapter node | `ui_section` | yes | link to the design doc's UI chapter (node or section anchor) |
 | Design or PRD node | `design_ref` | yes | design file and node, or PRD section / demo page; without a design file, the PRD basis |
-| Acceptance | `acceptance` | yes | "compare against <UI chapter node / design node>", then the concrete checks |
+| Acceptance | `acceptance` | yes | "compare against <UI chapter node / design node>", then the concrete checks, including usable-state and dependent API targets from the [speed matrix](speed-rubric.md) |
 | Writable files, dependencies, contract location | — | per the parallel development convention | see the project's multi-worktree parallel development rules |
 
 In the evidence file (the iteration's `gate-evidence.json`; location in [stages.md](stages.md)):

@@ -138,6 +138,8 @@ To publish a reviewed doc to the project's document platform, follow that platfo
 
 ## Front-end task cards and the gate
 
+Identify the [speed matrix](speed-rubric.md) rows for every designed page and API, including API-only work. Specify the usable state, response boundary and basis for cold and warm budgets.
+
 Each front-end task in the plan gets a task card whose acceptance says "compare against <node>", pointing at a UI chapter node or design node. The `planned` gate checks the cards; see [frontend-task-card.md](frontend-task-card.md) and [stages.md](stages.md). The checker accepts "compare against" or "对照".
 
 ## Sources
