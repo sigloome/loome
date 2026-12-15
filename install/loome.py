@@ -416,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="sync only records.loome.jsonl in the env repo (safe for bot and dirty config trees)")
     p.add_argument("--pull-only", action="store_true",
                    help="with --records-only: pull and merge remote records without committing or pushing")
+    p.add_argument("--restore-person", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--debounce", type=float, default=None, help=argparse.SUPPRESS)
     p.add_argument("--yes", action="store_true", help="no questions: conflicts are merged (--strategy merge)")
     _merge_args(p)
@@ -531,6 +532,8 @@ def main(argv: list[str] | None = None) -> int:
             import math  # noqa: PLC0415
             if args.pull_only and not args.records_only:
                 raise LoomeError("--pull-only requires --records-only")
+            if args.restore_person and args.debounce is None:
+                raise LoomeError("--restore-person requires --debounce")
             if args.debounce is not None and not args.records_only:
                 raise LoomeError("--debounce requires --records-only")
             if args.pull_only and args.debounce is not None:
@@ -551,7 +554,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.records_only:
                 if args.debounce is not None:
                     res = sync.debounced_records_sync(
-                        user_scope(), args.debounce, no_push=args.no_push, out=out
+                        user_scope(), args.debounce, no_push=args.no_push, restore_person=args.restore_person, out=out
                     )
                 else:
                     res = sync.records_sync(

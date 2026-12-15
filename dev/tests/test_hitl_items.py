@@ -340,6 +340,193 @@ class AnswerTests(Base):
         self.assertEqual({r["item"]["answer"] for r in results}, {"yes"})
 
 
+class GitShaRedactionTests(Base):
+    """[HITL1.AC7] Keep full commit IDs even when their digits resemble a phone number."""
+
+    sha = "bd479c6293cc8d822a04516436566756ddd2c2d0"
+
+    def test_commit_round_trip_and_g1(self):
+        import observations
+        from adapters.dingtalk.handoff import sender
+        from core.handoff import drafts
+
+        text = f"commit `{self.sha}`\n  提交{self.sha}。"
+        with self.subTest("HITL"):
+            self.config(outlets=["stubchat"])
+            item = self.item(body=text)
+            stored = hitl.get(self.sr, item["id"])
+            self.assertEqual(stored["body"], text)
+            self.assertEqual(hitl.notify(self.sr, stored, **self.ctx())["action"], "sent")
+            self.assertEqual([call["id"] for call in self.calls("send")], [item["id"]])
+        with self.subTest("G1"):
+            self.assertTrue(drafts.scan_trust_zone(text, "public_oss")["clean"])
+        with self.subTest("DingTalk"):
+            self.assertEqual(sender._sanitize_body(text), (text, []))
+        with self.subTest("observation"):
+            self.assertEqual(observations.redact_text(self.sha, preserve_git_sha=True), self.sha)
+            self.assertNotIn(self.sha, observations.redact_text(self.sha))
+
+    def test_credentials_and_actual_phones_stay_private(self):
+        import observations
+        from adapters.dingtalk.handoff import sender
+        from core.handoff import drafts
+
+        for raw, sensitive, category in (
+            (f"secret={self.sha}", self.sha, "secret assignment"),
+            (f"token={self.sha}", self.sha, "secret assignment"),
+            (f"Authorization: Bearer {self.sha}", self.sha, "authorization header"),
+            (f"Authorization: Bearer\r\n {self.sha}", self.sha, "authorization header"),
+            (f'Authorization: Bearer "{self.sha}"', self.sha, "authorization header"),
+            (f'Authorization: Bearer "\r\n {self.sha}"', self.sha, "authorization header"),
+            (f'Authorization: Bearer " {self.sha}"', self.sha, "authorization header"),
+            (f"Authorization: Basic\n{self.sha}", self.sha, "authorization header"),
+            ("Authorization: Basic mysecret\nAccept: application/json", "mysecret", "authorization header"),
+            ("Authorization: Bearer mocktoken\nNext: example", "mocktoken", "authorization header"),
+            ("Authorization: Basic YTpiY2Q=\nNext: value", "YTpiY2Q=", "authorization header"),
+            (f"Authorization: Basic abc:{self.sha}", self.sha, "authorization header"),
+            (f"Authorization: Custom+Scheme {self.sha}", self.sha, "authorization header"),
+            (f"token=Bearer {self.sha}", self.sha, "secret assignment"),
+            (f"Authorization: ApiKey {self.sha}", self.sha, "authorization header"),
+            (json.dumps({"Authorization": f"Bearer {self.sha}"}), self.sha, "authorization header"),
+            (f"{self.sha} 13800138000", "13800138000", "phone number"),
+        ):
+            with self.subTest(category):
+                self.assertEqual(drafts.scan_trust_zone(raw, "public_oss")["findings"], [category])
+                cleaned, findings = sender._sanitize_body(raw)
+                self.assertEqual(findings, [category])
+                for value in (cleaned, hitl.redact(raw), observations.redact_text(raw, preserve_git_sha=True)):
+                    self.assertNotIn(sensitive, value)
+                    if category == "phone number":
+                        self.assertEqual(value, f"{self.sha} <phone>")
+
+    def test_auth_scheme_does_not_consume_the_next_field(self):
+        import observations
+        from adapters.dingtalk.handoff import sender
+
+        for sep in ("\npassword: ", " password: ", "\r\n  password: ", " password= ", ' password="',
+                    "\nx-api-key: ", " db_password= ", " access_token= ", " password = ",
+                    ' "password": "', " password ", " db_password ", ' password "',
+                    " password=\n", " password: \n", " password\n", " password \n",
+                    " password\r\n ", ' password\n"', "\npassword\n: "):
+            for prefix in ("Authorization: disabled", "Authorization: Bearer", "token=Bearer"):
+                raw = f"{prefix}{sep}{self.sha}"
+                for cleaned in (hitl.redact(raw), sender._sanitize_body(raw)[0],
+                                observations.redact_text(raw, preserve_git_sha=True)):
+                    self.assertNotIn(self.sha, cleaned)
+
+        for sep in (" password: ", "\npassword: ", " password =", " password "):
+            raw = f"Authorization: Basic mysecret{sep}{self.sha}"
+            self.assertNotIn("mysecret", hitl.redact(raw))
+            self.assertNotIn(self.sha, hitl.redact(raw))
+
+    def test_quota_result_credential_boundaries(self):
+        import signals
+
+        for raw in (
+            'password=syntheticValue',
+            'password="nonsecret syntheticValue"',
+            "password='nonsecret syntheticValue'",
+            'password=\n "syntheticValue"',
+            'password="nonsecret\nsyntheticValue"',
+            '{"password":"nonsecret syntheticValue", "ok":"done"}',
+            'password="nonsecret \\"test\\" syntheticValue"',
+            'password="nonsecret syntheticValue',
+            'Authorization: Bearer syntheticValue',
+            'password=pass token=syntheticValue',
+            'password="<redacted> syntheticValue"',
+        ):
+            with self.subTest(raw=raw):
+                for redact in (hitl.redact, signals.redact):
+                    cleaned = redact(raw)
+                    self.assertNotIn("syntheticValue", cleaned)
+                    self.assertEqual(redact(cleaned), cleaned)
+                    if raw.startswith("{"):
+                        self.assertEqual(json.loads(cleaned)["ok"], "done")
+
+    def test_quoted_credentials_are_redacted_before_truncation(self):
+        import inputs
+        import observations
+        import signals
+        from adapters.dingtalk.handoff import sender
+
+        for field in (
+            'password="not a syntheticValue"', 'password="not\na syntheticValue"',
+            "password= \r\n 'not a syntheticValue'", 'password="not \\"a\\" syntheticValue"',
+            r'password="token\": not syntheticValue"', 'dbPassword "not syntheticValue"',
+            r'password="/home/mock\" suffix syntheticValue"', r"token='/Users/mock\' suffix syntheticValue'",
+            r"password='password\'=new syntheticValue'", 'password="token\': not syntheticValue"',
+            r"password='not \'a\' syntheticValue'", r'password="not a syntheticValue\\"',
+            r'password=\"not a syntheticValue\"', '"db_password": "not, a; syntheticValue"',
+            'password="not a syntheticValue"token="more adjacentValue"',
+            'password="" token="more adjacentValue"', 'password="not a syntheticValue" token=adjacentValue',
+            'password="not a syntheticValue" "access_token": "more adjacentValue"',
+            'Authorization: Bearer "not a syntheticValue"', 'Authorization: "Basic not a syntheticValue"',
+            'token=Bearer "not a syntheticValue"', 'Authorization: disabled password="not a syntheticValue"',
+            'Authorization: Bearer "password": "not a syntheticValue"',
+            'token=Bearer password "not a syntheticValue"', 'password="not a syntheticValue" password=adjacentValue',
+            json.dumps(json.dumps({"password": "a syntheticValue", "note": "public body"})),
+            json.dumps({"password": 'not "a" syntheticValue', "token": "more adjacentValue"}),
+        ):
+            raw = f"before {field} after"
+            with self.subTest(field=field):
+                self.assertIsNotNone(signals.find_sensitive_data(raw))
+                for result in (signals.redact(raw), hitl.redact(raw), observations.redact_text(raw),
+                               inputs._redact_long(raw, 400), sender._sanitize_body(raw)[0]):
+                    self.assertNotRegex(result, "syntheticValue|adjacentValue")
+                    self.assertIn("<redacted>", result)
+                    self.assertTrue(result.startswith("before ") and result.endswith(" after"), result)
+
+    def test_quoted_body_and_escaped_json_survive_redaction(self):
+        import observations
+        import signals
+
+        self.assertEqual(hitl.redact('Authorization: Bearer "a syntheticValue" after'),
+                         "Authorization: <redacted> after")
+        body = 'password=existingsecret\n"public title line" after'
+        with self.subTest("body"):
+            self.assertEqual(hitl.redact(body), 'password=<redacted>\n"public title line" after')
+        nested = json.dumps(json.dumps({"password": 'a "test" syntheticValue', "note": "public body"}))
+        wrapped = json.dumps(r"password='first\'x\' syntheticValue' token=adjacentValue")
+        for redact in (signals.redact, hitl.redact, observations.redact_text):
+            with self.subTest(redact=redact):
+                self.assertEqual(json.loads(json.loads(redact(nested))),
+                                 {"password": "<redacted>", "note": "public body"})
+            with self.subTest(wrapped=redact):
+                self.assertEqual(json.loads(redact(wrapped)), "password='<redacted>' token=<redacted>")
+
+    def test_unclosed_or_long_quoted_credentials_and_public_sha(self):
+        import signals
+
+        for value in ('"not a syntheticValue', "'not\na syntheticValue", '"first ' + '\\"' * 50000 + 'tail'):
+            raw = "password=" + value
+            for redact in (hitl.redact, signals.redact):
+                self.assertEqual(redact(raw), "password=" + value[0] + "<redacted>")
+        raw = f'password="not {self.sha}"\n  published "{self.sha}"'
+        self.assertEqual(hitl.redact(raw).count(self.sha), 1)
+        self.assertTrue(hitl.redact(raw).endswith(f'\n  published "{self.sha}"'))
+        self.assertNotIn(self.sha, signals.redact(raw))
+
+    def test_long_ids_are_masked_as_a_whole_even_next_to_chinese(self):
+        import observations
+        import signals
+
+        for value in (self.sha + "b", self.sha.upper(), "a1" * 20 + "e", "a1" * 19 + "e"):
+            text = f"编号{value}。"
+            with self.subTest(value):
+                self.assertEqual(signals.find_sensitive_data(text), "long credential-like string")
+                self.assertEqual(hitl.redact(text), "编号<id>。")
+                self.assertEqual(observations.redact_text(text), "编号<id>。")
+                self.assertEqual(signals.redact(text), "编号<id>。")
+
+    def test_only_standalone_lowercase_full_hashes_are_exempt(self):
+        from core.handoff import drafts
+
+        for value in (self.sha.upper(), self.sha[:-1], "x" + self.sha, self.sha + "_", "-" + self.sha):
+            with self.subTest(value):
+                self.assertFalse(drafts.scan_trust_zone(value, "public_oss")["clean"])
+                self.assertNotEqual(hitl.redact(value), value)
+
+
 class NotifyTests(Base):
     def policy(self, verdict_code: str):
         script = self.tmp / "policy.py"

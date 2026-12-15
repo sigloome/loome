@@ -101,7 +101,7 @@ def apply_case(case_dir: Path | None, root: Path, tmp: Path, task_id: str) -> Pa
 
 def run_graders(task_dir: Path, task: dict, root: Path, trial_path: Path) -> list:
     out = []
-    env = {**os.environ, "LOOME_BENCH_CODE": CODE}
+    env = {**os.environ, "LOOME_BENCH_CODE": CODE, "LOOME_BENCH_JUDGE_MODE": "stub"}
     for g in task.get("graders", []):
         p = run([sys.executable, "-I", str(task_dir / g["script"]), "--work", str(root),
                  "--trial", str(trial_path), "--task", str(task_dir)], env=env)
@@ -623,6 +623,33 @@ class StubCallsArgs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             (Path(t) / "figma.jsonl").write_text(json.dumps({"tool": "t", "arguments": {"c": 3}}) + "\n")
             self.assertEqual(lib.read_stub_dir(t)[0]["args"], {"c": 3})
+
+
+class WrittenFilesTests(unittest.TestCase):
+    def test_codex_exec_patch_string(self):
+        text = "*** Begin Patch\n*** Update File: /tmp/t.mjs\n@@\n+stepper.clear()\n*** End Patch"
+        event = {"type": "response_item", "payload": {
+            "type": "custom_tool_call", "name": "exec", "call_id": "patch",
+            "input": "text(await tools.apply_patch(" + json.dumps(text) + "))"}}
+        self.assertEqual(lib.written_files([event]), {"/tmp/t.mjs": "stepper.clear()"})
+
+    def test_collects_claude_codex_and_shell_writes(self):
+        events = [
+            {"type": "assistant", "message": {"id": "m1", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Write", "input": {"file_path": "/tmp/a.mjs", "content": "a()"}},
+                {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": "router/x.py", "old_string": "1", "new_string": "b()"}},
+                {"type": "tool_use", "id": "t3", "name": "Bash", "input": {
+                    "command": "cat > /tmp/c.py <<'EOF'\nimport pymysql\nEOF\npython3 - <<'EOF' > /tmp/out.txt\nprint('ok')\nEOF"}}]}},
+            {"type": "response_item", "payload": {
+                "type": "custom_tool_call", "name": "apply_patch", "call_id": "p1",
+                "input": "*** Begin Patch\n*** Add File: verify.mjs\n+import { x } from './src/pages/SchedulePage.mjs';\n+x().clear();\n*** End Patch"}},
+        ]
+        got = lib.written_files(events)
+        self.assertEqual(got["/tmp/a.mjs"], "a()")
+        self.assertEqual(got["router/x.py"], "b()")
+        self.assertIn("import pymysql", got["/tmp/c.py"])
+        self.assertNotIn("/tmp/out.txt", got)
+        self.assertIn("SchedulePage", got["verify.mjs"])
 
 
 if __name__ == "__main__":

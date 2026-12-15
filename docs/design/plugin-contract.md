@@ -1,6 +1,6 @@
 # Minimal plugin contract
 
-Status: decided, 2026-12-03 (D-db455d43, D-3444fb27, D-cc5f69bd, D-9e917fe7, D-a76ab94e). No open questions. Built so far: manifest, config layers and registry in `core/workflow/` (IN-980fbf76); `plugins list`, the `doctor` checks, the pipeline wiring and the pilot are not. Workspace intake IN-b7d94a24.
+Status: decided, 2026-12-03 (D-db455d43, D-3444fb27, D-cc5f69bd, D-9e917fe7, D-a76ab94e). No open questions. Built so far: manifest, config layers and registry in `core/workflow/` (IN-980fbf76); the DingTalk meeting adapter uses these hooks in the admitted chat workflow (IN-408af911). General pipeline wiring, `plugins list`, `doctor` checks and the planned figma or docs pilot remain pending. Workspace intake IN-b7d94a24.
 
 Decisions this draft implements:
 

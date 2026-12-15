@@ -71,13 +71,15 @@ class ReconcileTests(TestsTestCase):
             "summary": "Missing timeout on HTTP call",
         }) + "\n", encoding="utf-8")
 
-        # 3. Bot feedback failure.
+        # 3. Both bot events must stay inside the configured grouping window.
+        now = dt.datetime.now(dt.timezone.utc)
+        at = [(now - dt.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ") for h in (2, 1)]
         bot_dir = self.state_root / "bot"
         bot_dir.mkdir()
         (bot_dir / "feedback.jsonl").write_text(
-            json.dumps({"at": "2026-11-30T10:00:00Z", "run_id": "run-1", "thumb": "down",
+            json.dumps({"at": at[0], "run_id": "run-1", "thumb": "down",
                         "repo": "loome", "detail": "loome delivery.py timeout"}) + "\n"
-            + json.dumps({"at": "2026-11-30T11:00:00Z", "run_id": "run-2", "thumb": "down",
+            + json.dumps({"at": at[1], "run_id": "run-2", "thumb": "down",
                           "repo": "loome", "detail": "loome delivery.py timeout"}) + "\n",
             encoding="utf-8",
         )

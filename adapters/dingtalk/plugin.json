@@ -1,0 +1,17 @@
+{
+  "name": "bot-meeting",
+  "version": "0.1.0",
+  "description": "DingTalk meeting summaries and opt-in same-group reminders",
+  "extensions": {
+    "loome": {
+      "id": "bot-meeting",
+      "requires_core": ">=1,<2",
+      "provides": [
+        {"point": "authorize", "impl": "meeting.plugin:authorize"},
+        {"point": "route_options", "impl": "meeting.plugin:route_options"},
+        {"point": "prepare", "impl": "meeting.plugin:prepare"},
+        {"point": "after_run", "impl": "meeting.plugin:after_run"}
+      ]
+    }
+  }
+}

@@ -46,6 +46,31 @@ USAGE = {
 
 
 class AgyRunnerTest(unittest.TestCase):
+    def test_startup_unavailable_is_structural(self):
+        """IT-5c37d79f.AC3 Distinguish a service code from ordinary message text."""
+        out = json.dumps({"status": "ERROR", "error": {"code": "UNAVAILABLE"}})
+        self.assertEqual(agy_runner.parse_json(out, 1).error_code, "service_unavailable")
+        out = json.dumps({"status": "ERROR", "error": {"message": "UNAVAILABLE"}})
+        self.assertEqual(agy_runner.parse_json(out, 1).error_code, "")
+
+    def test_sandbox_is_required_on_start_and_resume(self):
+        # IT-5c37d79f.AC3 Preserve the caller's boundary even if the default settings are permissive.
+        r = agy_runner.AgyRunner()
+        settings = {"enableTerminalSandbox": False, "toolPermission": "always-proceed", "theme": "dark"}
+        req = RunnerRequest(prompt="edit", cwd=Path("/w"), settings=settings, sandbox=True, write_access=True)
+        for argv in [r.build_argv(req), r.build_resume_argv("s", "resume", req)]:
+            self.assertIn("--sandbox", argv)
+            self.assertEqual(json.loads(argv[argv.index("--settings") + 1]),
+                             {"enableTerminalSandbox": True, "toolPermission": "request-review", "theme": "dark"})
+        self.assertIs(settings["enableTerminalSandbox"], False)
+        self.assertNotIn("--sandbox", r.build_argv(RunnerRequest(prompt="hi", cwd=Path("/w"))))
+
+    def test_unsupported_constraints_never_produce_an_argv(self):
+        r = agy_runner.AgyRunner()
+        for fields in [{"write_access": False}, {"tools": ("Read",)}, {"allowed_tools": ("Read",)}]:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                r.build_argv(RunnerRequest(prompt="inspect", cwd=Path("/w"), **fields))
+
     def test_argv_new_and_resume(self):
         r = agy_runner.AgyRunner()
         req = RunnerRequest(prompt="hi", cwd=Path("/w"), model="gemini-x", add_dirs=(Path("/a"),), timeout=90)

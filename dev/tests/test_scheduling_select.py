@@ -76,8 +76,8 @@ class ConfigTest(Base):
     def test_effective_defaults_come_from_adapters_and_core_names_no_tool(self):
         cfg = self.cfg()
         self.assertEqual(cfg["task_types"], {
-            "implement": ["claude", "codex"], "repro": ["claude", "codex"], "review": ["codex", "agy-gemini", "claude"],
-            "research": ["agy-gemini", "codex", "claude"], "chore": ["codex", "agy-gemini"]})
+            "implement": ["claude", "codex", "agy-gemini"], "repro": ["claude", "codex", "agy-gemini"], "review": ["codex", "agy-gemini", "claude"],
+            "research": ["agy-gemini", "codex", "claude"], "chore": ["codex", "agy-gemini", "claude"]})
         self.assertEqual(cfg["pools"]["claude"], {"host": "claude-code", "primary": True, "reserve_weekly": 0.05})
         self.assertEqual(cfg["pools"]["agy-gemini"], {"host": "antigravity", "group": "Gemini Models"})
         self.assertFalse(cfg["cross_host_review"])
@@ -139,7 +139,7 @@ class BalancingSwitchTest(Base):
     def test_disabled_returns_the_primary_pool_whatever_the_scores(self):
         out = self.pick(self.cfg())
         self.assertEqual((out["pool"], out["reason"]), ("claude", "balancing disabled"))
-        self.assertEqual(self.pick(self.cfg(), "chore")["pool"], "codex")  # no primary: first candidate
+        self.assertEqual(self.pick(self.cfg(), "chore")["pool"], "claude")  # also eligible for chores
 
     def test_disabled_reports_caps_without_switching(self):
         capped = [bucket("claude", "5h", 0.0, 0.1)]
@@ -224,16 +224,39 @@ class SelectTest(Base):
         self.assertLess(r["scores"]["codex"], r["scores"]["agy-gemini"])
         self.assertLess(r["scores"]["codex"], 0.0)
 
-    def test_missing_reading_is_neutral(self):
+    def test_known_quota_beats_neutral_missing_reading(self):
         r = self.select("implement", [bucket("codex", "weekly", 0.2, 6.5)])
         self.assertEqual(r["scores"]["claude"], 0.0)
-        self.assertEqual(r["pool"], "claude")
+        self.assertEqual(r["pool"], "codex")
+
+    def test_all_task_types_support_personal_codex_only(self):
+        """IT-5c37d79f.AC1 Disabled pools cannot win, including without any readings."""
+        self.write_env({"pools": {"claude": {"enabled": False}, "agy-gemini": {"enabled": False}}})
+        for tt in self.cfg()["task_types"]:
+            self.assertEqual(self.select(tt, [])["pool"], "codex")
+
+    def test_probe_errors_are_not_candidates_and_exclusion_is_bounded(self):
+        r = self.select("implement", [bucket("claude", "weekly", 1)], errors={"claude": "failed"},
+                        exclude={"codex"})
+        self.assertEqual(r["pool"], "agy-gemini")
+        self.assertIn("probe", r["rejected"][0]["reason"])
+        self.assertIsNone(self.select("implement", [], errors={"claude": "failed"},
+                                      exclude={"codex", "agy-gemini"})["pool"])
+        self.assertEqual(self.select("implement", [bucket("codex", "5h", 0.2)])["pool"], "codex")
 
     def test_ties_keep_candidate_order(self):
         self.assertEqual(self.select("review", [])["pool"], "codex")
 
+    def test_failed_probes_do_not_claim_a_known_reset(self):
+        errors = {pool: "unavailable" for pool in self.cfg()["pools"]}
+        r = self.select("implement", [], errors=errors)
+        self.assertIsNone(r["pool"])
+        self.assertIsNone(r["earliest_reset"])
+        self.assertNotIn("earliest reset", r["reason"])
+
     def test_none_eligible_earliest_reset(self):
-        r = self.select("chore", [bucket("codex", "weekly", 0.0, 2.0), bucket("agy-gemini", "5h", 0.0, 0.2)])
+        r = self.select("chore", [bucket("codex", "weekly", 0.0, 2.0), bucket("agy-gemini", "5h", 0.0, 0.2),
+                                  bucket("claude", "5h", 0.0, 1.0)])
         self.assertIsNone(r["pool"])
         self.assertEqual(r["earliest_reset"], iso(NOW + datetime.timedelta(days=0.2)))
 
@@ -248,12 +271,14 @@ class SelectTest(Base):
         self.assertAlmostEqual(summary["pace_surplus"], -0.05)
 
     def test_hard_caps_apply_to_stale_buckets_with_future_reset(self):
+        self.write_env({"pools": {"agy-gemini": {"enabled": False}}})
         r = self.select("implement", [bucket("claude", "weekly", 0.01, 3.0, age_min=500),
                                       bucket("codex", "5h", 0.0, 0.1, age_min=500)])
         self.assertIsNone(r["pool"])
         self.assertEqual({x["pool"] for x in r["rejected"]}, {"claude", "codex"})
 
     def test_blocked_pool_resets_at_latest_blocker_and_overall_is_min(self):
+        self.write_env({"pools": {"agy-gemini": {"enabled": False}}})
         r = self.select("implement", [bucket("claude", "5h", 0.0, 0.5), bucket("claude", "weekly", 0.0, 3.0),
                                       bucket("codex", "5h", 0.0, 1.0)])
         self.assertIsNone(r["pool"])

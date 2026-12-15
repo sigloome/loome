@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Stop hook: when the local record store changed since the last successful push, start a detached
-`loome.py sync --records-only --debounce N` so decisions, signals, checks and intake reach the
+`loome.py sync --records-only --debounce N --restore-person` so decisions, signals, checks and intake reach the
 env repo and the central repo without anyone running `loome sync`.
 
 Why a hook: record writes happen in many commands, and an agent's own shell may be sandboxed so a
@@ -90,7 +90,7 @@ def _spawn(user, sync) -> None:
     sync.touch_pending_sync(user)
     subprocess.Popen(
         [sys.executable, "-B", str(user.root / "install" / "loome.py"), "sync", "--records-only",
-         "--debounce", str(DEBOUNCE_SECONDS)],
+         "--debounce", str(DEBOUNCE_SECONDS), "--restore-person"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True, close_fds=True, env=sync._clean_env(),
     )

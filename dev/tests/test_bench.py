@@ -399,6 +399,9 @@ class AbBenchSuites(unittest.TestCase):
     integration tests need the private task repo and the old workspace, so both are pointed at nothing."""
 
     def test_suites_found(self):
+        # [IT-1d99b6e3.AC1] Discover the offline judge, probe and safety regression suites.
+        self.assertIn("graders/test_candidate.py", AB_SUITES)
+        self.assertIn("graders/test_judge.py", AB_SUITES)
         self.assertIn("run/test_run_matrix.py", AB_SUITES)
         self.assertIn("graders/test_graders.py", AB_SUITES)
 

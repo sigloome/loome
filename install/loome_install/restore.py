@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import tempfile
 from pathlib import Path
 
 from . import (extensions, installer, mcp_config, permissions, pointers, posture, projectcfg, retention,
@@ -85,20 +86,22 @@ def _hashes(tree: Path) -> dict:
             if p.is_file() and ".git" not in p.relative_to(tree).parts}
 
 
-def landed_changes(user: Scope, person: Path) -> list[str]:
+def landed_changes(user: Scope, person: Path, *, automatic: bool = False) -> list[str]:
     """Files in the landed person layer that were added or changed after restore
     landed it. With no record (landed before this check existed) only files the
     incoming copy does not have count, since the env repo may have moved on."""
     landed = user.root / USER_NAME
-    if not landed.is_dir():
+    if not landed.is_dir() and not automatic:
         return []
     now = _hashes(landed)
     try:
         before = json.loads((user.root / LOCAL_NAME / LANDED).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         incoming = _hashes(person)
-        return sorted(r for r in now if r not in incoming)
-    return sorted(r for r in now if now[r] != before.get(r))
+        return sorted(r for r in now if r not in incoming or (automatic and now[r] != incoming[r]))
+    # Automatic refresh must also respect files the owner deliberately deleted.
+    keys = now.keys() | before.keys() if automatic else now.keys()
+    return sorted(r for r in keys if now.get(r) != before.get(r))
 
 
 def _record(user: Scope, env: str, prof: dict, person: Path | None, central: Path | None = None) -> None:
@@ -140,6 +143,8 @@ def _record(user: Scope, env: str, prof: dict, person: Path | None, central: Pat
         data["person_dir"] = str(person) if person is not None else prev["person_dir"]
     if central is not None or prev.get("central_dir"):
         data["central_dir"] = str(central) if central is not None else prev["central_dir"]
+    if prev.get("central_slug") and (central is None or str(central) == prev.get("central_dir")):
+        data["central_slug"] = prev["central_slug"]
     (local / extensions.ENVIRONMENT_FILE).write_bytes(dump_json(data))
 
 
@@ -517,6 +522,152 @@ def _user_connectors(user: Scope) -> tuple[Path, dict | None]:
         raise LoomeError(f"{path}: invalid JSON ({exc})") from None
 
 
+def _person_inputs(source: Path, user: Scope, env: str, layer: Path | None, person: Path | None,
+                   *, automatic: bool = False) -> tuple[dict, dict | None, dict]:
+    """Validate a person layer consistently before either kind of restore writes anything."""
+    if layer is not None:
+        # The checks install would make on the landed skills, made before anything is copied.
+        pointers.user_skills(user, pointers.skills_in(source), base=layer / "skills")
+        check_extension_names(source, user, layer)
+    if person is not None:
+        changed = landed_changes(user, person, automatic=automatic)
+        if changed:
+            raise LoomeError(f"{user.root / USER_NAME} was changed after the last restore ("
+                             + ", ".join(changed[:10]) + (" …" if len(changed) > 10 else "")
+                             + "); copy those changes into the env repo (or `loome ext add`), "
+                             "then restore again")
+    prof = environment(source, env, layer)
+    person_servers = (mcp_config.load_file(layer / "connectors.json", "person layer connectors.json")
+                      if layer is not None else None)
+    if person_servers:
+        # Connectors the user turned off with `loome ext disable`.
+        off = {n for n, e in extensions.collect(layer, user.root).items()
+               if e["kind"] == "connector" and not e["enabled"]}
+        person_servers = {n: d for n, d in person_servers.items() if n not in off}
+    override = retention_override(source, user, prof)
+    ext_prof = prof.get("extensions", {})
+    if not isinstance(ext_prof, dict) or ext_prof.get("person", True) not in PERSON_MODES \
+            or not isinstance(ext_prof.get("person", True), (bool, str)):
+        raise LoomeError(f"environment {env}: 'extensions' must be "
+                         "{\"person\": true|false|\"owner\"}")
+
+    return prof, person_servers, override
+
+
+def apply_person(user: Scope, env: str, person: Path) -> tuple[int, list[str], list[str]]:
+    """Land `person` into `~/.loome/user/` and refresh user-level host pointers from the
+    installed copy without upgrading loome's own files or touching clones.
+
+    Returns `(exit_code, conflicts_or_errors, missing_secrets)`. Atomic with respect to
+    conflicts: if validation fails or any host pointer conflicts, `~/.loome/user/`, metadata,
+    `config/connectors.json`, and every host file are left unchanged.
+    """
+    if not user.ledger.is_file():
+        return EXIT_ERROR, [f"no install ledger at {user.ledger}"], []
+    code_root = user.root
+    landed = user.root / USER_NAME
+    try:
+        person = person.resolve()
+        check_person(person)
+        copy_person = person
+        if landed.resolve() == person:
+            copy_person = None
+        elif landed.resolve() in person.parents:
+            raise LoomeError(f"--person {person} is inside {landed}, which restore replaces")
+        prof, person_servers, _ = _person_inputs(code_root, user, env, person, copy_person,
+                                                 automatic=True)
+        conn_path, conn_data = _user_connectors(user)
+        if (person_servers is not None and conn_data is not None
+                and conn_data.get("generated_by") != GENERATED):
+            return EXIT_BLOCKED, [
+                f"{conn_path} was not written by restore; move its servers to the "
+                "person layer's connectors.json, then delete it"
+            ], []
+    except LoomeError as exc:
+        return EXIT_ERROR, [str(exc)], []
+
+    meta_files = [
+        user.root / LOCAL_NAME / LANDED,
+        user.root / LOCAL_NAME / extensions.ENVIRONMENT_FILE,
+        user.root / LOCAL_NAME / OWNER_RUN,
+        conn_path,
+        user.local / installer.SKIPPED_RECORD,
+        *(user.root / name for name in (pointers.PERMISSION_RECORD, pointers.POSTURE_RECORD,
+                                        pointers.PARALLELISM_RECORD)),
+    ]
+    with tempfile.TemporaryDirectory(prefix="loome-person-snap-") as snap_dir:
+        snap_user = Path(snap_dir) / "user"
+        had_landed = landed.exists()
+        if had_landed:
+            shutil.copytree(landed, snap_user, symlinks=True)
+        backups: dict[Path, Path | None] = {}
+
+        def remember(path: Path) -> None:
+            if path not in backups:
+                copy = Path(snap_dir) / str(len(backups))
+                if path.is_symlink() or path.is_file():
+                    shutil.copy2(path, copy, follow_symlinks=False)
+                    backups[path] = copy
+                else:
+                    backups[path] = None
+
+        for path in meta_files:
+            remember(path)
+
+        def rollback() -> None:
+            if landed.exists():
+                shutil.rmtree(landed)
+            if had_landed and snap_user.exists():
+                shutil.copytree(snap_user, landed, symlinks=True)
+            for path, saved in backups.items():
+                if saved is None:
+                    path.unlink(missing_ok=True)
+                elif saved.is_symlink() or path.is_symlink():
+                    path.unlink(missing_ok=True)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(saved, path, follow_symlinks=False)
+                elif not path.is_file() or path.read_bytes() != saved.read_bytes():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(saved, path)
+
+        try:
+            if copy_person is not None:
+                if landed.exists():
+                    shutil.rmtree(landed)
+                shutil.copytree(copy_person, landed, ignore=shutil.ignore_patterns(*NOT_LANDED))
+            _record(user, env, prof, copy_person, central=None)
+            servers = _filter(person_servers, prof, "person") if person_servers is not None else {}
+            if person_servers is not None:
+                conn_path.parent.mkdir(parents=True, exist_ok=True)
+                conn_path.write_bytes(dump_json({"generated_by": GENERATED, "servers": servers}))
+            p = installer.plan_pointers(code_root, user)
+            if p.conflicts:
+                rollback()
+                return EXIT_BLOCKED, list(p.conflicts), []
+            for rec in p.ptr_remove + p.ptr_write:
+                if rec["kind"] == "symlink":
+                    remember(user.host / rec["path"])
+                elif "file" in rec:
+                    remember(user.host / rec["file"])
+            installer.apply_pointers(user, p)
+        except (LoomeError, OSError) as exc:
+            rollback()
+            return EXIT_ERROR, [str(exc)], []
+        except Exception:
+            rollback()
+            raise
+
+    needed = sorted({n for d in servers.values() for n in mcp_config.secret_names(d)})
+    missing = []
+    if needed:
+        try:
+            st = secrets.status(user.root, needed, commands=False)
+            missing = [n for n in needed if st.get(n) != "set"]
+        except secrets.SecretError:
+            missing = needed
+    return (EXIT_MISSING if missing else EXIT_OK), [], missing
+
+
 def run(source: Path, env: str, person: Path | None, clones: list[Path],
         stubs: Path | None, out, skip_conflicts: bool = False, central: Path | None = None) -> int:
     user = user_scope()
@@ -533,30 +684,11 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
     if central is not None:
         central = sync.check_central(user, central, [p for p in [person, *clones] if p is not None])
     layer = person if person is not None else (landed if landed.is_dir() else None)
-    if layer is not None:
-        # The checks install would make on the landed skills, made before anything is copied.
-        pointers.user_skills(user, pointers.skills_in(source), base=layer / "skills")
-        check_extension_names(source, user, layer)
-    if person is not None:
-        changed = landed_changes(user, person)
-        if changed:
-            raise LoomeError(f"{user.root / USER_NAME} was changed after the last restore ("
-                             + ", ".join(changed[:10]) + (" …" if len(changed) > 10 else "")
-                             + "); copy those changes into the env repo (or `loome ext add`), "
-                             "then restore again")
-    prof = environment(source, env, layer)
+    prof, person_servers, override = _person_inputs(source, user, env, layer, person)
     if stubs is not None:
         stubs = stubs.resolve()
         if not stubs.is_dir():
             raise LoomeError(f"--stub-connectors {stubs}: not a directory")
-    person_servers = (mcp_config.load_file(layer / "connectors.json", "person layer connectors.json")
-                      if layer is not None else None)
-    if person_servers:
-        # Connectors the user turned off with `loome ext disable`.
-        off = {n for n, e in extensions.collect(layer, user.root).items()
-               if e["kind"] == "connector" and not e["enabled"]}
-        person_servers = {n: d for n, d in person_servers.items() if n not in off}
-    override = retention_override(source, user, prof)
     targets = []
     for clone in clones:
         root = repo_root(clone)
@@ -591,12 +723,6 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         raise LoomeError(f"{conn_path} was not written by restore; move its servers to the "
                          "person layer's connectors.json, then delete it")
     log = resolve_state_root(user)[0] / STUB_LOG
-    ext_prof = prof.get("extensions", {})
-    if not isinstance(ext_prof, dict) or ext_prof.get("person", True) not in PERSON_MODES \
-            or not isinstance(ext_prof.get("person", True), (bool, str)):
-        raise LoomeError(f"environment {env}: 'extensions' must be "
-                         "{\"person\": true|false|\"owner\"}")
-
     print(f"loome restore: environment {env}, {user.label()}", file=out)
     # 2. Person layer.
     if person is not None:

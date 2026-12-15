@@ -50,6 +50,8 @@ REASON_LABEL = {
     "start_failed": "启动失败", "resume_failed": "续跑失败", "resume_usage": "续跑参数有误",
     "no_runner": "没有可用的执行器", "no_session": "找不到原会话", "model_not_found": "配置的模型不可用",
     "needs_decision": "需要你做决定", "blocked": "任务受阻", "nothing_to_do": "没有需要做的事",
+    "pool_disabled": "此任务已停用原执行器", "quota_gate": "续跑前需核对已有结果或权限决定",
+    "unsupported_request": "执行器无法满足任务的权限限制",
 }
 
 # A choice that only means something together with a typed answer: no button, the body says how to reply.
@@ -98,6 +100,11 @@ _REPRO_REASONS = (
 _REPRO_LABEL = {"no_result": "没有留下有效结果", "unclear": "结果没有说明是没复现出来还是没法做", "denied": "运行中有请求被拒绝"}
 BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "permission_admin": (
+        (re.compile(r"^Run (?P<run>.+) is `manual`: (?P<code>.+?)\. It will not be resumed automatically\. "
+                    r"Worktree: (?P<wt>.*?); branch: (?P<br>.*?)\. This job uses a project directory\. It stays in place\."
+                    r"(?P<cont> `answer and continue` sends your answer to the run, which goes on in the same folder; "
+                    r"nothing is removed\.)?$", re.S),
+         "定时任务 {run} 已转人工{because}，不会自动继续。保留项目目录 {wt}，分支为 {br}。{cont}"),
         (re.compile(r"^Run (?P<run>.+) is `manual`: (?P<code>.+?)\. It will not be resumed automatically\. "
                     r"Worktree: (?P<wt>.*?); branch: (?P<br>.*?)\. Unsaved work in the folder: (?P<state>.+?)\. "
                     r"`save and remove` stores them under a private ref in the repository \(nothing is pushed\), "
@@ -306,6 +313,7 @@ def _body_text(item: dict[str, Any]) -> str:
             if "state" in groups:
                 groups["state"] = _translate_unsaved(groups["state"])
                 groups["ign"] = f"已忽略的顶层路径：{groups['ign']}。" if groups.get("ign") else ""
+            if "cont" in groups:
                 groups["cont"] = "回答问题后，任务会在原目录里继续，不删任何东西。" if groups.get("cont") else ""
             return template.format(**_reason_groups(groups))
     return body

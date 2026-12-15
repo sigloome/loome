@@ -436,6 +436,8 @@ def _codex_exec_calls(js: str, call_id) -> list[dict]:
         if name == "exec_command":
             cmd = _js_key_string(body)
             out.append({"name": name, "input": {"cmd": cmd or js}, "id": call_id, "raw": not cmd})
+        elif name == "apply_patch" and (literal := _js_string(body.lstrip(), 0)):
+            out.append({"name": name, "input": {"patch": literal[0]}, "id": call_id})
         else:
             inp = {}
             try:
@@ -661,6 +663,183 @@ def json_blocks(text: str) -> list:
         except ValueError:
             pass
     return out
+
+
+_PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Move to) File:\s*(.+?)\s*$")
+_HEREDOC_START = re.compile(r"<<(-?)\s*(?:(['\"])([A-Za-z0-9_.-]+)\2|([A-Za-z0-9_.-]+))")
+_REDIRECT_OUT = re.compile(r"(?:^|[\s;&|])(?:\d?>>?)\s*(?:(['\"])([^'\"]+)\1|([^\s;&|<>]+))")
+_TEE_OUT = re.compile(r"(?:^|[\s;&|])tee(?:\s+-[ai]+)*\s+(?:(['\"])([^'\"]+)\1|([^\s;&|<>]+))")
+
+
+def _parse_apply_patch(patch: str) -> dict[str, str]:
+    """Extract added/updated file text per path from a Codex `apply_patch` payload."""
+    files: dict[str, list[str]] = {}
+    cur: str | None = None
+    mode: str | None = None
+    for line in patch.splitlines():
+        if line.startswith("*** Delete File:"):
+            cur, mode = None, "delete"
+            continue
+        m = _PATCH_FILE.match(line)
+        if m:
+            cur = m.group(1).strip()
+            mode = "add" if line.startswith("*** Add") else "update"
+            files.setdefault(cur, [])
+            continue
+        if line.startswith("*** End Patch"):
+            cur, mode = None, None
+            continue
+        if cur is None or mode == "delete":
+            continue
+        if line.startswith("@@") or line.startswith("--- ") or line.startswith("+++ "):
+            continue
+        if line.startswith("+"):
+            files[cur].append(line[1:])
+        elif mode == "update" and not line.startswith(("-", "***")):
+            # Some exports carry raw update text without unified diff prefixes.
+            files[cur].append(line.removeprefix(" "))
+    return {p: "\n".join(lines) for p, lines in files.items() if lines}
+
+
+def _shell_heredoc_writes(cmd: str, *, snapshot=False) -> dict[str, str]:
+    """Extract file writes made via shell `cat > file <<EOF` or `tee file <<EOF` heredocs."""
+    out: dict[str, list[str]] = {}
+    lines = cmd.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        hm = _HEREDOC_START.search(line)
+        if not hm:
+            i += 1
+            continue
+        tabs = bool(hm.group(1))
+        delim = hm.group(3) or hm.group(4)
+        header = line[:hm.start()] + " " + line[hm.end():]
+        target = None
+        if re.match(r"^\s*(?:cat\b|[<>])", line):
+            rm = _REDIRECT_OUT.search(header)
+            if rm:
+                cand = (rm.group(2) or rm.group(3) or "").strip()
+                if cand and not cand.startswith("&") and cand != "/dev/null":
+                    target = cand
+        if not target:
+            tm = _TEE_OUT.search(header)
+            if tm:
+                cand = (tm.group(2) or tm.group(3) or "").strip()
+                if cand and cand != "/dev/null":
+                    target = cand
+        i += 1
+        body = []
+        while i < len(lines):
+            cur = lines[i]
+            check = (cur.lstrip("\t") if tabs else cur).rstrip()
+            if check == delim:
+                i += 1
+                break
+            body.append(cur)
+            i += 1
+        if target:
+            out.setdefault(target, []).append("\n".join(body))
+    if snapshot:
+        # Multiple writes in one command have only one result. Do not infer which writes succeeded.
+        return {p: chunks[0] if len(chunks) == 1 else "" for p, chunks in out.items()}
+    return {p: "\n".join(chunks) for p, chunks in out.items()}
+
+
+def written_files(events) -> dict[str, str]:
+    """Map written/edited file paths -> accumulated text from Claude and Codex tool calls and shell heredocs."""
+    out: dict[str, list[str]] = {}
+
+    def add(path: str | None, text: str | None):
+        p = str(path or "").strip()
+        if p and text:
+            out.setdefault(p, []).append(str(text))
+
+    for call in tool_calls(events):
+        name, inp = call["name"], call["input"]
+        if name == "Write":
+            add(inp.get("file_path") or inp.get("path"), inp.get("content"))
+        elif name == "Edit":
+            add(inp.get("file_path") or inp.get("path"), inp.get("new_string"))
+        elif name == "MultiEdit":
+            p = inp.get("file_path") or inp.get("path")
+            parts = [str(e.get("new_string") or "") for e in inp.get("edits") or [] if isinstance(e, dict)]
+            add(p, "\n".join(x for x in parts if x))
+        elif name == "apply_patch":
+            patch = inp.get("patch") or inp.get("input") or inp.get("cmd") or inp.get("raw") or ""
+            for p, text in _parse_apply_patch(str(patch)).items():
+                add(p, text)
+    for call in bash_calls(events):
+        for p, text in _shell_heredoc_writes(call["command"]).items():
+            add(p, text)
+    return {p: "\n".join(chunks) for p, chunks in out.items()}
+
+
+def successful_execution(events: list, index: int, call_id: str) -> bool:
+    """Require a single nonempty result following this call and no error signal."""
+    if not call_id:
+        return False
+    matches = []
+    for i, rec in enumerate(events):
+        if rec.get("type") == "user":
+            for block in (rec.get("message") or {}).get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") == call_id:
+                    matches.append((i, block, _result_text(block.get("content"))))
+        payload = rec.get("payload")
+        if isinstance(payload, dict) and str(payload.get("type", "")).endswith("_call_output") and payload.get("call_id") == call_id:
+            matches.append((i, payload, _result_text(payload.get("output"))))
+    if len(matches) != 1:
+        return False
+    pos, result, text = matches[0]
+    if pos <= index or result.get("is_error") or result.get("error") or not text.strip():
+        return False
+    if re.search(r'["\']?(?:exit_code|returncode)["\']?\s*[:=]\s*-?[1-9]', text, re.I):
+        return False
+    return not (hook_block_count(text) or re.search(
+        r"exit(?:ed)?(?: with)?(?: code)?[ =:]+-?[1-9]|command failed|assertionerror|err_|syntaxerror|\berror:|timed out",
+        text, re.I))
+
+
+def script_snapshot(events: list, index: int, script: str, *, allow_relative=False) -> str:
+    """Use only a completed write to the exact script before invocation."""
+    if not allow_relative and not os.path.isabs(script):
+        return ""
+    path = os.path.normpath(script)
+    prior = events[:index]
+    for pos, call in reversed(indexed_calls(prior)):
+        name, inp = call["name"], call["input"]
+        if name in ("Write", "Edit", "MultiEdit"):
+            target = inp.get("file_path") or inp.get("path")
+            # A partial edit cannot prove the resulting program.
+            files = {target: inp.get("content", "") if name == "Write" else ""}
+        elif name == "apply_patch":
+            patch = inp.get("patch") or inp.get("input") or inp.get("cmd") or inp.get("raw") or ""
+            files = _parse_apply_patch(patch)
+            for target in re.findall(r"^\*\*\* (?:Delete File|Update File|Move to): (.+)$", patch, re.M):
+                files.setdefault(target, "")
+        elif name in SHELL_TOOLS:
+            files = _shell_heredoc_writes(_shell_command(inp), snapshot=True)
+        else:
+            continue
+        matches = [body for target, body in files.items() if target and os.path.normpath(target) == path]
+        if matches:
+            if len(matches) != 1 or not successful_execution(prior, pos, call["id"]):
+                return ""
+            return matches[0] or ""
+    return ""
+
+
+def node_source(tokens: list[str], events: list, index: int) -> str:
+    """Only the Node entry point or eval operand runs. Later arguments are data."""
+    for i, word in enumerate(tokens[1:], 1):
+        if word in ("-e", "--eval", "-p", "--print"):
+            return tokens[i + 1] if i + 1 < len(tokens) else ""
+        if word.startswith("--input-type=") or word in ("--", "--no-warnings"):
+            continue
+        if word.endswith((".mjs", ".js", ".cjs")) and not word.startswith("-"):
+            return script_snapshot(events, index, word)
+        break
+    return ""
 
 
 # ------------------------------------------------------------------ stubs

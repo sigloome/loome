@@ -26,6 +26,7 @@ from loome_install import common, confmerge, sync  # noqa: E402
 
 USER_RECORDS = "records.loome.jsonl"
 PROJECT_RECORDS = ".loome/records.loome.jsonl"
+BACKGROUND = ("--records-only", "--debounce", "0", "--restore-person")
 
 
 class SyncTestCase(InitTestCase):
@@ -552,14 +553,15 @@ class SafetyTests(SyncTestCase):
         self.assertIn("PROBLEM", p.stdout)
         self.assertFalse(self.sync_mod._busy(self.target))
 
-    def test_remote_env_repo_changes_surface_as_stale_restore_in_sync_and_doctor(self):
+    def test_remote_env_repo_changes_auto_restore_on_sync_and_clear_doctor(self):
+        """[IT-5d48a84c.AC3] `loome sync` pulls remote env-repo changes and auto-restores when conflict-free."""
         home_b, env_b = self.home_env("home-b-drift")
         target_b = home_b / "code/project-repo"
         p = self.loome("init", "--to", str(target_b), "--clone", str(self.project_remote),
                        "--person", f"file://{self.env_remote}", env=env_b)
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
 
-        # Machine B adds a new allow rule, a new user connector, and a new user skill, then syncs.
+        # Machine B adds a new allow rule, a new user connector, a new skill, and a new rule, then syncs.
         sb = json.loads((home_b / ".claude/settings.json").read_text())
         sb["permissions"]["allow"].append("Bash(make fmt *)")
         (home_b / ".claude/settings.json").write_text(json.dumps(sb))
@@ -568,29 +570,274 @@ class SafetyTests(SyncTestCase):
             {"servers": {"wiki": {"url": "https://wiki.example.invalid/mcp"}}}))
         (env_b_repo / "skills/b-skill").mkdir(parents=True)
         (env_b_repo / "skills/b-skill/SKILL.md").write_text("---\nname: b-skill\ndescription: b\n---\n")
-        self.g(env_b_repo, "add", "-A", env=env_b)
-        self.g(env_b_repo, "commit", "-qm", "b additions", env=env_b)
+        (env_b_repo / "rules").mkdir(exist_ok=True)
+        (env_b_repo / "rules/b-rule.md").write_text("- Rule from B.\n")
+        (env_b_repo / "extensions.json").write_text(json.dumps({
+            "extensions": {
+                "b-skill": {"kind": "skill"},
+                "b-rule": {"kind": "rule"},
+                "wiki": {"kind": "connector"},
+            }
+        }))
+        # A manual edit must be committed explicitly before sync can publish it.
+        self.g(env_b_repo, "add", "extensions.json", "skills", "rules", "connectors.json", env=env_b)
+        self.g(env_b_repo, "commit", "-qm", "configuration from B", env=env_b)
         self.ok(self.loome("sync", env=env_b))
+        self.assertEqual(self.g(env_b_repo, "status", "--porcelain", env=env_b).stdout, "")
 
-        # Machine A syncs: pulls Machine B's changes, surfaces unapplied changes + restore command.
+        # Machine A syncs: pulls Machine B's changes and auto-restores ~/.loome/user/ and host pointers.
         sa = self.ok(self.loome("sync"))
-        self.assertIn("restore --env local --person", sa.stdout)
-        self.assertIn("make fmt", sa.stdout)
-        doc = self.ok(self.loome("doctor", "--user"))
-        self.assertIn("not yet applied on this machine", doc.stdout)
-        self.assertIn("make fmt", doc.stdout)
-        self.assertIn("wiki", doc.stdout)
-        self.assertIn("b-skill", doc.stdout)
-        self.assertIn("restore --env local --person", doc.stdout)
-
-        # Running restore applies them onto Machine A and clears the doctor warning.
-        r = self.loome("restore", "--env", "local", "--person", str(self.env_repo))
-        self.assertIn(r.returncode, (0, 3), r.stdout + r.stderr)
+        self.assertIn("restored person layer from", sa.stdout)
         self.assertIn("Bash(make fmt:*)", json.loads(self.settings_file.read_text())["permissions"]["allow"])
         self.assertIn("wiki", json.loads((self.home / ".claude.json").read_text())["mcpServers"])
-        self.assertTrue((self.home / ".claude/skills/b-skill/SKILL.md").is_file())
+        self.assertTrue((self.home / ".claude/skills/b-skill").is_symlink())
+        self.assertTrue((self.home / ".agents/skills/b-skill").is_symlink())
+        self.assertTrue((self.home / ".loome/user/rules/b-rule.md").is_file())
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("not yet applied on this machine", doc.stdout)
+
+    def test_sync_auto_restore_blocks_on_local_hand_edits_and_host_conflicts(self):
+        """[IT-5d48a84c.AC3] Auto-restore refuses to overwrite local ~/.loome/user/ hand-edits or host conflicts."""
+        home_b, env_b = self.home_env("home-b-conflict")
+        target_b = home_b / "code/project-repo"
+        p = self.loome("init", "--to", str(target_b), "--clone", str(self.project_remote),
+                       "--person", f"file://{self.env_remote}", env=env_b)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+
+        env_b_repo = home_b / "code/env"
+        (env_b_repo / "skills/b-skill").mkdir(parents=True)
+        (env_b_repo / "skills/b-skill/SKILL.md").write_text("---\nname: b-skill\ndescription: b\n---\n")
+        self.g(env_b_repo, "add", "skills", env=env_b)
+        self.g(env_b_repo, "commit", "-qm", "skill from B", env=env_b)
+        self.ok(self.loome("sync", env=env_b))
+
+        # 1) Local hand-edit inside ~/.loome/user/ blocks auto-restore without overwriting it.
+        hand = self.home / ".loome/user/rules/local-hand.md"
+        hand.parent.mkdir(parents=True, exist_ok=True)
+        hand.write_text("- Local hand edit\n")
+        s1 = self.loome("sync")
+        self.assertEqual(s1.returncode, 3, s1.stdout + s1.stderr)
+        self.assertIn("NEEDS YOU", s1.stdout)
+        self.assertIn("restore --env local --person", s1.stdout)
+        self.assertTrue(hand.is_file())
+        self.assertFalse((self.home / ".claude/skills/b-skill").exists())
+        doc1 = self.ok(self.loome("doctor", "--user"))
+        self.assertIn("not yet applied on this machine", doc1.stdout)
+        hand.unlink()
+
+        # 2) Conflicting unmanaged directory at ~/.claude/skills/b-skill blocks auto-restore and rolls back.
+        blocker = self.home / ".claude/skills/b-skill"
+        blocker.mkdir(parents=True)
+        (blocker / "KEEP.md").write_text("do not overwrite\n")
+        s2 = self.loome("sync")
+        self.assertEqual(s2.returncode, 3, s2.stdout + s2.stderr)
+        self.assertIn("CONFLICT", s2.stdout)
+        self.assertIn("NEEDS YOU", s2.stdout)
+        self.assertIn("restore --env local --person", s2.stdout)
+        self.assertTrue((blocker / "KEEP.md").is_file())
+        # Rollback ensures ~/.loome/user/ was not partially updated when host pointers conflicted.
+        self.assertFalse((self.home / ".loome/user/skills/b-skill").exists())
         doc2 = self.ok(self.loome("doctor", "--user"))
-        self.assertNotIn("not yet applied on this machine", doc2.stdout)
+        self.assertIn("not yet applied on this machine", doc2.stdout)
+
+        # 3) Clearing the host conflict lets the next sync auto-restore cleanly.
+        (blocker / "KEEP.md").unlink()
+        blocker.rmdir()
+        s3 = self.ok(self.loome("sync"))
+        self.assertIn("restored person layer from", s3.stdout)
+        self.assertTrue((self.home / ".claude/skills/b-skill").is_symlink())
+        self.assertTrue((self.home / ".agents/skills/b-skill").is_symlink())
+        doc3 = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("not yet applied on this machine", doc3.stdout)
+
+    @unittest.skipIf(sync.fcntl is None, "requires advisory locks")
+    def test_debounce_coalesces_by_restore_intent(self):
+        """[IT-5d48a84c.AC4] Concurrent stops coalesce without losing a restore behind intake."""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        entered, release = Event(), Event()
+
+        def pause_stop(user, **kwargs):
+            if kwargs.get("restore_person"):
+                entered.set()
+                release.wait(10)
+            return {"exit_code": 0, "restored": kwargs.get("restore_person")}
+
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sync, "records_sync", pause_stop), \
+                ThreadPoolExecutor(max_workers=2) as executor:
+            user = common.user_scope()
+            first = executor.submit(sync.debounced_records_sync, user, 0, restore_person=True)
+            try:
+                self.assertTrue(entered.wait(3))
+                second = executor.submit(sync.debounced_records_sync, user, 0, restore_person=True)
+                self.assertEqual(second.result(timeout=3)["skipped"], "debouncer_active")
+                self.assertFalse(sync.debounced_records_sync(user, 0)["restored"])
+            finally:
+                release.set()
+            self.assertTrue(first.result()["restored"])
+
+    def test_auto_restore_fails_closed_on_status_error(self):
+        """[IT-5d48a84c.AC3] An unreadable index cannot authorize a config write."""
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sync, "_unapplied", return_value=["rule"]), \
+                mock.patch.object(sync, "git", return_value=subprocess.CompletedProcess([], 1, "", "")), \
+                mock.patch("loome_install.restore.apply_person", return_value=(0, [], [])) as apply:
+            user = common.user_scope()
+            result = sync.auto_restore_person(user.root, user, self.env_repo, allow_dirty=False)
+            apply.assert_not_called()
+            self.assertIn("status", str(result["needs"]))
+
+    def test_auto_restore_rolls_back_host_writes(self):
+        """[IT-5d48a84c.AC3] A late pointer failure must not leave half a host update."""
+        from loome_install import restore, pointers
+
+        new = self.env_repo / "skills/rollback/SKILL.md"
+        new.parent.mkdir(parents=True)
+        new.write_text("---\nname: rollback\ndescription: test\n---\n")
+        user = self.home / ".loome/user"
+        metadata = self.home / ".loome/local/person-landed.json"
+        before = metadata.read_bytes()
+        apply = pointers.apply
+
+        def fail_after_write(scope, rec):
+            apply(scope, rec)
+            if rec["kind"] == "symlink" and rec["path"].endswith("/rollback"):
+                raise OSError("simulated host failure")
+
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(pointers, "apply", fail_after_write):
+            code, issues, _ = restore.apply_person(common.user_scope(), "local", self.env_repo)
+            self.assertNotEqual(code, 0)
+            self.assertIn("simulated host failure", str(issues))
+        self.assertEqual(metadata.read_bytes(), before)
+        self.assertFalse((user / "skills/rollback").exists())
+        for host in (".agents", ".claude"):
+            self.assertFalse((self.home / host / "skills/rollback").is_symlink())
+            self.assertTrue((self.home / host / "skills/reviewing-changes").is_symlink())
+
+    def test_hook_leaves_extension_drafts_unpublished(self):
+        """[IT-5d48a84c.AC1] Project Git hooks must not publish staged or untracked extensions."""
+        draft = self.env_repo / "rules/draft.md"
+        draft.parent.mkdir(exist_ok=True)
+        draft.write_text("- staged\n")
+        self.g(self.env_repo, "add", "rules/draft.md")
+        draft.write_text("- more work\n")
+        (draft.parent / "another.md").write_text("- untracked\n")
+        before = self.g(self.env_repo, "status", "--porcelain").stdout
+        self.g(self.target, "commit", "--allow-empty", "-qm", "project change")
+        self.g(self.target, "push", "-q")
+        self.assertEqual(self.g(self.env_repo, "status", "--porcelain").stdout, before)
+        self.assertEqual(self.g(self.env_repo, "show", ":rules/draft.md").stdout, "- staged\n")
+        self.assertNotIn("draft.md", self.g(self.env_remote, "ls-tree", "-r", "main").stdout)
+
+    def test_background_validates_retention_and_respects_local_deletion(self):
+        """[IT-5d48a84c.AC3] Invalid profiles and deleted landed files block automatic writes."""
+        other = self.tmp / "other"
+        self.g(self.tmp, "clone", "-q", str(self.env_remote), str(other))
+        profile = other / "environments/local.json"
+        before = profile.read_bytes()
+        profile.write_text(json.dumps(dict(json.loads(before), retention={"unknown": "bad"})))
+        self.g(other, "commit", "-qam", "invalid retention")
+        self.g(other, "push", "-q")
+        with self.subTest("invalid profile"):
+            failed = self.loome("sync", *BACKGROUND)
+            self.assertEqual(failed.returncode, 3, failed.stdout)
+            self.assertIn("retention", failed.stdout)
+        profile.write_bytes(before)
+        self.g(other, "commit", "-qam", "restore retention")
+        self.g(other, "push", "-q")
+        landed = self.home / ".loome/user/environments/local.json"
+        self.assertEqual(landed.read_bytes(), before)
+        landed.unlink()
+        (other / "rules").mkdir(exist_ok=True)
+        (other / "rules/incoming.md").write_text("- Incoming")
+        self.g(other, "add", "rules")
+        self.g(other, "commit", "-qm", "new rule")
+        self.g(other, "push", "-q")
+        failed = self.loome("sync", *BACKGROUND)
+        self.assertEqual(failed.returncode, 3, failed.stdout)
+        self.assertFalse(landed.exists())
+
+    def test_background_removes_generated_connector_when_remote_file_is_deleted(self):
+        """[IT-5d48a84c.AC3] A deleted remote file must not leave a stale managed connector."""
+        other = self.tmp / "env-other"
+        self.g(self.tmp, "clone", "-q", str(self.env_remote), str(other))
+        config = other / "connectors.json"
+        config.write_text(json.dumps({"servers": {"wiki": {"url": "https://wiki.example.invalid/mcp"}}}))
+        self.g(other, "add", "connectors.json")
+        self.g(other, "commit", "-qm", "add connector")
+        self.g(other, "push", "-q")
+        local = self.home / ".loome/config/connectors.json"
+        saved = local.read_bytes()
+        private = b'{"servers": {}}'
+        local.write_bytes(private)
+        failed = self.loome("sync", *BACKGROUND)
+        self.assertEqual(failed.returncode, 3, failed.stdout)
+        self.assertIn("not written by restore", failed.stdout)
+        self.assertEqual(local.read_bytes(), private)
+        local.write_bytes(saved)
+        self.ok(self.loome("sync", *BACKGROUND))
+        host = self.home / ".claude.json"
+        self.assertIn("wiki", json.loads(host.read_text())["mcpServers"])
+        config.unlink()
+        self.g(other, "commit", "-qam", "remove managed file")
+        self.g(other, "push", "-q")
+        self.ok(self.loome("sync", *BACKGROUND))
+        self.assertNotIn("wiki", json.loads(host.read_text()).get("mcpServers", {}))
+
+    def test_e2e_ext_push_and_records_only_background_auto_restore(self):
+        """[IT-5d48a84c.AC3] End-to-end: `loome ext` pushes from A, `stop-hook worker` auto-restores on B."""
+        home_b, env_b = self.home_env("home-b-bg")
+        env_b["CODEX_HOME"] = str(home_b / ".codex")
+        target_b = home_b / "code/project-repo"
+        p = self.loome("init", "--to", str(target_b), "--clone", str(self.project_remote),
+                       "--person", f"file://{self.env_remote}", env=env_b)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+
+        # Machine A adds a skill and a rule using `loome ext`: auto-commits & pushes to env_remote.
+        src = self.tmp / "ext-src"
+        skill_dir = src / "sync-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: sync-skill\ndescription: s\n---\nbody\n")
+        rule_file = src / "sync-rule.md"
+        rule_file.write_text("- Synced rule.\n")
+        self.ok(self.loome("ext", "add", "skill", "sync-skill", "--from", str(skill_dir)))
+        self.ok(self.loome("ext", "add", "rule", "sync-rule", "--from", str(rule_file)))
+
+        # Machine B runs background-equivalent `stop-hook command`: pulls & auto-restores.
+        pb = self.ok(self.loome("sync", *BACKGROUND, env=env_b,
+                                script=home_b / ".loome/install/loome.py"))
+        self.assertIn("restored person layer from", pb.stdout)
+        self.assertTrue((home_b / ".loome/user/skills/sync-skill/SKILL.md").is_file())
+        self.assertTrue((home_b / ".claude/skills/sync-skill").is_symlink())
+        self.assertTrue((home_b / ".agents/skills/sync-skill").is_symlink())
+        self.assertTrue((home_b / ".loome/user/rules/sync-rule.md").is_file())
+
+        # Machine A disables the skill; Machine B with sync.push=false still pulls & removes symlink via --records-only.
+        self.ok(self.loome("ext", "disable", "sync-skill"))
+        cfg_b = home_b / ".loome/config/loome.json"
+        data_b = json.loads(cfg_b.read_text())
+        data_b["sync"] = {"push": False}
+        cfg_b.write_text(json.dumps(data_b))
+        pb2 = self.ok(self.loome("sync", *BACKGROUND, env=env_b,
+                                 script=home_b / ".loome/install/loome.py"))
+        self.assertIn("restored person layer from", pb2.stdout)
+        self.assertFalse((home_b / ".claude/skills/sync-skill").exists())
+        self.assertFalse((home_b / ".agents/skills/sync-skill").exists())
+
+        # Uncommitted non-records WIP in Machine B's env repo causes --records-only to skip auto-restore safely.
+        self.ok(self.loome("ext", "enable", "sync-skill"))
+        env_b_repo = home_b / "code/env"
+        (env_b_repo / "rules/wip.md").write_text("- uncommitted wip\n")
+        pb3 = self.ok(self.loome("sync", *BACKGROUND, env=env_b,
+                                 script=home_b / ".loome/install/loome.py"))
+        self.assertIn("auto-restore skipped", pb3.stdout)
+        self.assertFalse((home_b / ".loome/user/rules/wip.md").exists())
+        (env_b_repo / "rules/wip.md").unlink()
+
+        # Once WIP is removed, --records-only auto-restores and re-links sync-skill.
+        self.ok(self.loome("sync", *BACKGROUND, env=env_b,
+                           script=home_b / ".loome/install/loome.py"))
+        self.assertTrue((home_b / ".claude/skills/sync-skill").is_symlink())
 
     def test_sync_push_false_still_pulls_remote_changes(self):
         home_b, env_b = self.home_env("home-b-pull")
@@ -714,6 +961,30 @@ class OtherEnvironmentTests(SyncTestCase):
         self.assertEqual(self.g(bot_env_repo, "rev-parse", "HEAD", env=env_d).stdout, bot_env_before)
         doc = self.ok(self.loome("doctor", "--user", env=env_d))
         self.assertNotIn("records.loome.jsonl", doc.stdout)
+
+    def test_bot_never_auto_restores_personal_extensions_on_records_sync(self):
+        """[IT-5d48a84c.AC3] Bot pulling env_repo via --records-only never applies personal extensions."""
+        home_d, env_d = self.home_env("bot-no-ext")
+        target = home_d / "code/project"
+        p = self.loome("init", "--env", "bot", "--to", str(target), "--clone", str(self.project_remote),
+                       "--person", f"file://{self.env_remote}", "--yes", env=env_d)
+        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+
+        # Owner adds a personal skill via `loome ext add` (auto-pushes to env_remote).
+        skill_dir = self.tmp / "bot-skip-skill"
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text("---\nname: bot-skip-skill\ndescription: s\n---\n")
+        self.ok(self.loome("ext", "add", "skill", "bot-skip-skill", "--from", str(skill_dir)))
+
+        # Bot pulls env_repo via --records-only (e.g. intake sync): personal extensions stay unapplied.
+        pb = self.ok(self.loome("sync", "--records-only", "--pull-only", env=env_d,
+                                script=home_d / ".loome/install/loome.py"))
+        self.assertNotIn("restored person layer", pb.stdout)
+        self.ok(self.loome("sync", *BACKGROUND, env=env_d,
+                           script=home_d / ".loome/install/loome.py"))
+        self.assertFalse((home_d / ".claude/skills/bot-skip-skill").exists())
+        self.assertFalse((home_d / ".agents/skills/bot-skip-skill").exists())
+        self.assertFalse((home_d / ".loome/user/skills/bot-skip-skill").exists())
 
     def test_non_local_envs_without_person_on_fresh_home(self):
         proj_head = self.g(self.project_remote, "rev-parse", "main").stdout

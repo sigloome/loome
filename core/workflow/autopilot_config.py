@@ -11,7 +11,7 @@ from typing import Any
 # their attempt counts and jitter belong to `delivery.scheduling.auto_continue`.
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
-    "slots": {"background": 1, "chat": 2},
+    "slots": {"background": 1, "chat": 2, "scheduled": 1},
     "admission": {
         "disk_free_min_gib": 30,
         "disk_free_min_pct": 10,

@@ -1,13 +1,13 @@
 # Quota balancing across agent subscriptions
 
-**Status: decided (decisions.md, "2026-12-02 (multi-subscription quota balancing across Claude Code, Codex and Antigravity)"); contracts, readers, selector and the run table with auto-continue are built (S1-S6); the autopilot tick, which is the only caller of `run start` and `run resume-due`, is not.** Intake IN-3fbe9580. Extends [autopilot-and-hitl-loop.md](autopilot-and-hitl-loop.md): `quota()` and the Codex and `agy` runners move from phase 2 into this round.
+IN-3fbe9580 and IN-a8af777c. D-009f43df revises the fixed-host rule for quota stops. See also [autopilot-and-hitl-loop.md](autopilot-and-hitl-loop.md).
 
 ## 1. Two independent capabilities (balancing is off by default)
 
-- **Auto-continue.** A run stopped by quota exhaustion (`RunnerResult.status == "quota"`, with `resume_after`) becomes `waiting`; the tick resumes it at reset plus jitter with the same session, host, model, account and config (prompt-cache hits). The weekly window is primary; a 5-hour block is just a short wait handled here.
-- **Scheduling.** At task start only, choose a quota pool. Never switch pool or host mid-task.
+- **Auto-continue.** After a quota stop, retry at reset plus jitter in the same session when its pool remains enabled. This works even if balancing is disabled.
+- **Scheduling.** With balancing enabled, choose among the enabled pools at startup. When automatic continuation is also on, a quota stop can hand off an unpinned task to another eligible pool before reset. See section 6 for checks and exclusions.
 
-They share only the `QuotaBucket` data; either can be disabled alone. **Scheduling is off by default** (`balancing.enabled: false`): a new user gets no quota-based choice, only the primary pool; auto-continue is unaffected. A person turns balancing on with `delivery.scheduling.balancing.enabled: true` in `user/environments/<env>.json`.
+Balancing is off for new users. Set `delivery.scheduling.balancing.enabled` in the personal environment to opt in. To restrict execution to one tool, enable only its pool and include it in every relevant task type. An unavailable single pool cannot fail over to a disabled one.
 
 ## 2. Pools
 
@@ -21,8 +21,9 @@ Merged loome default < person (`user/environments/<env>.json`) < environment pro
 {"balancing": {"enabled": false},
  "pools": {"claude": {"host": "claude-code", "primary": true, "reserve_weekly": 0.05},
            "codex": {"host": "codex"}, "agy-gemini": {"host": "antigravity", "group": "Gemini Models"}},
- "task_types": {"implement": ["claude", "codex"], "review": ["codex", "agy-gemini", "claude"],
-                "research": ["agy-gemini", "codex", "claude"], "chore": ["codex", "agy-gemini"]},
+ "task_types": {"implement": ["claude", "codex", "agy-gemini"], "repro": ["claude", "codex", "agy-gemini"],
+                "review": ["codex", "agy-gemini", "claude"], "research": ["agy-gemini", "codex", "claude"],
+                "chore": ["codex", "agy-gemini", "claude"]},
  "kind_task_type": {"bug": "implement", "feature": "implement", "improvement": "implement", "chore": "chore"},
  "cross_host_review": false,
  "auto_continue": {"enabled": true, "jitter_min": [1, 5], "max_attempts": 3},
@@ -41,7 +42,9 @@ With `balancing.enabled` false, steps 2-5 are skipped: `select_pool`, `quota pic
 2. Normalise buckets: a bucket whose `reset_at` is at or before now counts as remaining 1.0 (refreshed; a fresh window, so its time to reset is a full week).
 3. Drop a pool whose 5-hour bucket is exhausted (remaining 0) or whose weekly remaining is at or below its `reserve_weekly` (default 0 for non-primary pools). These hard caps apply whenever the reset is in the future, however old the reading.
 4. Score = weekly pace surplus = `(remaining_fraction − reserve_weekly) − time_to_reset / 7d`. The pace score is neutral (0) only when the bucket is missing or its reset is unknown; a stale reading with a future reset still scores, since remaining only falls until the reset (an upper bound).
-5. Pick the highest score; ties go to list order. If nothing is eligible, the task waits (auto-continue's wait path) rather than failing: a blocked pool is free again at the latest of its blocking resets, and the wait ends at the earliest such time over pools (`earliest_reset`).
+5. Skip pools with probe errors and prefer known quota to unknown quota, even when a known pool has a negative pace score. Within each group pick the highest score, breaking ties in list order. When nothing is eligible, wait until the earliest time a pool clears all its blocking resets (`earliest_reset`).
+
+With balancing enabled and no explicit `--pool`, an initial service rejection (structural quota, billing or availability code) or unavailable runner can try the next eligible pool once per candidate. The launcher keeps the row, nonce, slot and prompt, clears the old session and records the failed pools under `start_args.startup_failures`. A returned session, text, tool calls, charged usage, a denial or a result file rules out replaying the initial prompt. Timeouts and unrelated errors follow the normal failure path.
 
 The choice is recorded on the run row (pool, host, model); resume reads it back.
 
@@ -56,13 +59,19 @@ The choice is recorded on the run row (pool, host, model); resume reads it back.
 ```mermaid
 flowchart LR
   R[run] -- quota stop --> W[waiting, resume_after]
-  W -- tick, due + jitter --> A{admission}
-  A -- ok --> X[resume same session]
+  W -- tick, eligible alternative or reset + jitter --> A{admission}
+  A -- alternative before reset --> Y[handoff in same worktree]
+  A -- reset --> X[resume original session]
+  Y -- quota again --> W
   X -- quota again --> W
   X -- attempts over max --> M[manual]
 ```
 
-Run statuses are the autopilot's (autopilot design sections 3 and 5): `running`, `waiting` (`wait_reason` `quota` or `human`), `ready` (the runner finished), `manual`. The attempt cap (`quota_attempts`), a quota stop with `auto_continue.enabled` false (`quota_auto_continue_off`), a runner failure, a timeout, no recorded session, and any exception after a row is claimed all end in `manual` with a structural `error_code` (`error_detail` repeats a structural code such as `exit_1`, never agent output; the bounded, redacted final message and host error are in `start_args.last_result`, and a configuration error such as `model_not_found` is the `error_code` itself); the autopilot raises the H6/HITL item for `manual` rows. A row is never left `running`. One quota resume per tick; `max_attempts` bounds repeats.
+Run statuses are the autopilot's (autopilot design sections 3 and 5): `running`, `waiting` (`wait_reason` `quota` or `human`), `ready` (the runner finished), `manual`. The attempt cap (`quota_attempts`), a quota stop with `auto_continue.enabled` false (`quota_auto_continue_off`), a runner failure, a timeout, a same-pool resume without a session, and any exception after a row is claimed all end in `manual` with a structural `error_code` (`error_detail` repeats a structural code such as `exit_1`, never agent output; the bounded, redacted final message and host error are in `start_args.last_result`, and a configuration error such as `model_not_found` is the `error_code` itself); the autopilot raises the H6/HITL item for `manual` rows. A row is never left `running`. One quota resume per tick; `max_attempts` bounds repeats.
+
+When balancing and automatic continuation are enabled, an unpinned quota stop can resume before reset on another pool from the same task type. The tick excludes the current pool, startup failures and prior handoffs. A switch starts a fresh session in the same worktree under the existing slot, attempt cap and run identity. Its brief includes the original prompt, follow-ups by file reference and the previous runner's bounded, redacted progress as untrusted data. The receiving agent checks the worktree and existing records before acting and stops on unverifiable side effects. This transfers task context, not a host transcript.
+
+Permission gates, a pending result file or a changed worktree stop automatic handoff. An unavailable alternative keeps the original waiting deadline and attempt budget. Explicit pins and rows predating pin tracking stay with their original pool. A disabled pool cannot be resumed automatically.
 
 ## 7. CLI
 
@@ -70,7 +79,7 @@ Run statuses are the autopilot's (autopilot design sections 3 and 5): `running`,
 delivery.py quota refresh
 delivery.py quota status [--refresh]
 delivery.py quota pick --task-type T [--kind K] [--impl-host H]
-delivery.py run start --task-type T|--kind K --cwd DIR --prompt-file F [--intake REF] [--pool P] [--impl-host H] [--tools A,B] [--write|--no-write] [--timeout S] [--out FILE] [--dry-run]
+delivery.py run start --task-type T|--kind K --cwd DIR --prompt-file F [--intake REF] [--pool P] [--impl-host H] [--tools A,B] [--write|--no-write] [--timeout S] [--out FILE | --scheduled] [--dry-run]
 delivery.py run resume-due [--dry-run]
 delivery.py run resume --run-id ID --nonce N --prompt-file F  (autopilot-claimed running row)
 delivery.py run list [--status S]
@@ -78,19 +87,23 @@ delivery.py run list [--status S]
 
 - `quota refresh` reads every discovered reader and writes `<state-root>/scheduling/quota.json` atomically under the scheduling lock. Each reader gets the configured pools of its host, so renamed or added pools are read under their own ids. Unconfigured or `enabled: false` pools are skipped; an adapter that fails to import is skipped (like `core/runner/registry.py`) and a reader failure is recorded per pool in `errors`, never raised, and the other readers still run. It must run outside the macOS sandbox (section 5).
 - `quota status`, `quota pick`, `run list` and `run resume-due --dry-run` only read: no migration, no lock file, no directory is created (the run table is opened read-only; a missing one is empty). `status --refresh` is the one writer. Status shows per pool the buckets, `reserve_weekly`, weekly pace surplus and a `stale` flag.
-- `run start` selects a pool (or takes `--pool`), pins host and model (pool config may carry `model`; `--impl-host` feeds cross-host review), records a row in `workflow/runs.db` (`kind=background`, `start_args` = JSON of the pinned fields and the prompt file path, never the prompt text) and runs the host's runner. A quota stop sets `waiting`, `wait_reason=quota`, `resume_after` = the runner's reset time (else the earliest bucket reset) plus a random `jitter_min` minutes. With `balancing.enabled` false, `run start` and `resume-due` never refresh the snapshot (no probe, no `agy`); an existing one only supplies the fallback reset time. No eligible pool: the row waits for the earliest reset and nothing starts. Where the host lets us pre-assign the session id (Claude `--session-id`; the runner sets `assigns_session_id`), it is recorded on the row before launch, so a run that dies early can still resume. The agent runs in its own process group; a timeout kills the whole group. `--write`/`--no-write` says whether the run may edit files (default: yes for `implement` and `chore`, no otherwise); it is independent of `--tools`, so an empty `--tools` does not leave Codex read-only for an `implement` task (`RunnerRequest.write_access`).
-- `run resume-due` claims at most one due row under the scheduling lock (conditional update, so concurrent calls claim once), then runs it outside the lock with the pinned host, model and `resume_session_id`; the pool is never re-selected (a row that never started selects now). Each claim adds an attempt; past `max_attempts` the row becomes `manual` (the autopilot raises the H6/HITL item). The session is the recorded one, else the pre-assigned `start_args.session_id`; with neither the row is `manual` (`no_session`). `auto_continue.enabled: false` makes it a no-op.
+- `run start` selects a pool (or takes `--pool`), pins host and model (pool config may carry `model`; `--impl-host` feeds cross-host review), records a row in `workflow/runs.db` (`kind=background` by default or `kind=scheduled` for `--scheduled`, `start_args` = JSON of the pinned fields and the prompt file path, never the prompt text) and runs the host's runner. A quota stop sets `waiting`, `wait_reason=quota`, `resume_after` = the runner's reset time (else the earliest bucket reset) plus a random `jitter_min` minutes. With `balancing.enabled` false, `run start` and `resume-due` never refresh the snapshot (no probe, no `agy`); an existing one only supplies the fallback reset time. With no eligible pool, a row waits for the earliest reset. If the reset time is unknown, the scheduler uses `stale_after_min` plus jitter. Where the host lets us pre-assign the session id (Claude `--session-id`; the runner sets `assigns_session_id`), it is recorded on the row before launch, so a run that dies early can still resume. The agent runs in its own process group; a timeout kills the whole group. `--write`/`--no-write` says whether the run may edit files (default: yes for `implement` and `chore`, no otherwise); it is independent of `--tools`, so an empty `--tools` does not leave Codex read-only for an `implement` task (`RunnerRequest.write_access`).
+- `run resume-due` claims at most one due row under the scheduling lock (conditional update, so concurrent calls claim once), then runs it outside the lock according to section 6. A row that never started selects now. Every actual resume consumes an attempt, and past `max_attempts` the row becomes `manual` (the autopilot raises the H6/HITL item). A same-pool resume needs the recorded session or a pre-assigned `start_args.session_id`. If both are missing, that resume becomes `manual` (`no_session`). An eligible handoff opens a fresh session. `auto_continue.enabled: false` makes it a no-op.
 - `--dry-run` selects and reports; it starts no agent and writes nothing.
 - Test seams: `LOOME_ADAPTERS_ROOT` redirects reader and runner discovery.
 
-`run start` creates its row `queued` and claims a background slot (`slots.claim`, limit from the autopilot config) before `running`; with no free slot it stays `queued` and reports `queue_reason: no_slot` (the tick starts it later), and the no-eligible-pool path stays `waiting`/`quota` without a slot. `resume-due` claims through the same slot check; with no slot the row stays `waiting` and `attempts` is unchanged (`no_slot` in the result). `run start --run-id --nonce` and `run resume --nonce` adopt a row the tick already claimed: one conditional update (running, nonce matches, pid empty) lets exactly one launcher adopt it, and every final write of the run is guarded by the same nonce, so a replaced process cannot overwrite a newer state. `resume-due` and a plain `run start` generate their own nonce at claim. `run start` and `run resume-due` are admission-free building blocks: they check neither memory or disk admission nor the worktree `HEAD`. Only the autopilot's `autopilot tick` (not built), which owns admission and the worktree-`HEAD` check, calls them: `run resume-due`, then `run start` for ready intake items, launching `run start` detached so the tick does not block. This design adds no tick of its own. The run table is `core/workflow/run_store.py` schema v2 (autopilot design, section 5; `channel`, `conversation_id` and `actor_id` are nullable, scheduled rows use channel `scheduler`).
+`run start` creates its row `queued` and claims a slot (`slots.background` or the separate `slots.scheduled`, each limited by the autopilot config) before `running`; with no free slot it stays `queued` and reports `queue_reason: no_slot` (the tick starts it later), and the no-eligible-pool path stays `waiting`/`quota` without a slot. `resume-due` claims through the same slot check; with no slot the row stays `waiting` and `attempts` is unchanged (`no_slot` in the result). `run start --run-id --nonce` and `run resume --nonce` adopt a row the tick already claimed: one conditional update (running, nonce matches, pid empty) lets exactly one launcher adopt it, and every final write of the run is guarded by the same nonce, so a replaced process cannot overwrite a newer state. `resume-due` and a plain `run start` generate their own nonce at claim.
+
+The autopilot tick owns memory and disk admission. Both tick and CLI launches check the target directory and branch again before starting a queued job, recovering a quota wait or changing pools. A direct standalone first launch can run on a detached commit if the directory and commit are unchanged. That exception never applies to a retry, handoff, queued launch or `--scheduled` job. Scheduled agents require a Git working directory on a branch and store a bounded, redacted report visible through `run list`. See the [timer examples](../../core/delivery-workflow/README.md) for the distinction between agent jobs and fixed local checks. No additional tick is installed.
+
+The run table is `core/workflow/run_store.py` schema v2 (autopilot design, section 5; `channel`, `conversation_id` and `actor_id` are nullable, scheduled rows use channel `scheduler`).
 
 ## 8. Contracts (S1)
 
 - `RunnerRequest.resume_session_id` (default `None`): a runner's `build_argv` resumes that session and re-passes the original configuration. `ResumableRunner.build_resume_argv(session_id, prompt, request)` (named in the autopilot design) is the optional explicit form.
 - `RunnerResult.status` (`done|failed|quota|waiting`, default `done`), `resume_after` (ISO-8601 UTC), `quota_window` (`5h|weekly`).
 - `RunnerResult.quota_windows` (tuple of `{window, remaining_fraction, reset_at, status}`, default empty): windows the host reported during the run.
-- `RunnerRequest.write_access` (default `None`: infer from `tools`): whether the run may edit files; Codex maps it to its sandbox.
+- `RunnerRequest.write_access` (default `None` infers from `tools`) determines whether the run may edit files. Codex maps it to its sandbox. Antigravity receives `--sandbox` and session-only terminal restrictions on development runs. It rejects read-only and explicit tool-list requests before spawning because its terminal sandbox cannot enforce those restrictions. A scheduled or background request with an explicit tool list requires a runner that enforces the list. File sandboxing alone cannot provide that restriction. An unpinned launch can try an eligible alternative. A rejected handoff preserves the original session.
 - `QuotaBucket`, `QuotaReader` (`host`, `pools`, `read(env, pools)`), `discover_readers_with_errors` (readers plus per-adapter import errors), `discover_readers` and `discover_default_pools` in `core/runner/quota.py`.
 
 ## 9. Subtasks

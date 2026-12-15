@@ -74,7 +74,8 @@ EXIT_GUARD = 4  # a pre-commit hook refuses the commit
 BOT_CENTRAL_NOTE = ("a bot run leaves the central repo {} alone, so the project records in this "
                     "store are not exported anywhere (the bot has its own state; give it its own "
                     "central worktree to export them)")
-PERSON_FILES = ("connectors.json", "environments", USER_RECORDS)  # what sync commits in the env repo
+# Extension files belong to the specific ext action, never a project hook or a bulk sync.
+PERSON_FILES = ("connectors.json", "environments", USER_RECORDS)
 HOOK_MARK = "# loome sync hook"
 ACTIVE = "LOOME_SYNC_ACTIVE"  # set while loome itself commits: the hooks then do nothing
 HOOKS = ("pre-commit", "pre-push")
@@ -817,6 +818,76 @@ def _unapplied(source: Path, user: Scope) -> list[str]:
     return items
 
 
+def _dirty_non_records(repo: Path) -> list[str] | None:
+    """Uncommitted tracked or untracked paths in `repo` outside `USER_RECORDS`."""
+    p = git(repo, "status", "--porcelain", "-z", "--untracked-files=all")
+    if p.returncode != 0:
+        return None
+    dirty: list[str] = []
+    entries = iter(p.stdout.split("\0"))
+    for entry in entries:
+        if len(entry) <= 3:
+            continue
+        rel = entry[3:]
+        if entry[0] in "RC":
+            orig = next(entries, None)
+            if orig and orig != USER_RECORDS:
+                dirty.append(orig)
+        if rel != USER_RECORDS:
+            dirty.append(rel)
+    return sorted(set(dirty))
+
+
+def auto_restore_person(source: Path, user: Scope, person: Path, *,
+                        allow_dirty: bool = True, out=None) -> dict:
+    """Apply unapplied person-layer changes from `person` to this user install when safe.
+
+    Never runs in `bot` (personal extensions stay off there). Never overwrites local hand-edits
+    in `~/.loome/user/`, hand-written `config/connectors.json`, or conflicting host files; on
+    any conflict or validation error everything stays untouched and a needs-user message is returned.
+    """
+    from . import restore  # noqa: PLC0415 - restore imports sync at module level
+
+    env_name = extensions.environment(user.root).get("env")
+    if not env_name or env_name == "bot":
+        return {"status": "skipped", "items": [], "needs": [], "notes": []}
+    if not user.ledger.is_file():
+        return {"status": "skipped", "items": [], "needs": [], "notes": []}
+    pending = _unapplied(source, user)
+    if not pending:
+        return {"status": "skipped", "items": [], "needs": [], "notes": []}
+    shown = "; ".join(pending[:4]) + (f"; … {len(pending) - 4} more" if len(pending) > 4 else "")
+    cmd = restore_command(user, person)
+    if not allow_dirty:
+        dirty = _dirty_non_records(person)
+        if dirty is None:
+            return {"status": "blocked", "items": pending, "notes": [],
+                    "needs": [f"{person}: cannot verify git status; auto-restore skipped"]}
+        if dirty:
+            note = (f"{person} has uncommitted changes ({', '.join(dirty[:3])}"
+                    + (" …" if len(dirty) > 3 else "")
+                    + f"); auto-restore skipped ({shown}); run `{cmd}` when ready")
+            if out is not None:
+                print(f"  NOTE    {note}", file=out)
+            return {"status": "skipped_dirty", "items": pending, "needs": [], "notes": [note]}
+    code, issues, missing = restore.apply_person(user, env_name, person)
+    if code in (restore.EXIT_OK, restore.EXIT_MISSING):
+        notes = [f"restored person layer from {person} ({shown})"]
+        for n in missing:
+            notes.append(f"MISSING secret {n} (add it to ~/.loome/secrets.env or a configured store)")
+        if out is not None:
+            for line in notes:
+                print(f"  {line}", file=out)
+        return {"status": "restored", "items": pending, "needs": [], "notes": notes}
+    detail = "; ".join(issues[:4]) + (f"; … {len(issues) - 4} more" if len(issues) > 4 else "")
+    msg = (f"{person} has changes not yet applied on this machine ({shown}); "
+           f"auto-restore skipped ({detail}); run `{cmd}`")
+    if out is not None:
+        for issue in issues[:4]:
+            print(f"  CONFLICT {issue}", file=out)
+    return {"status": "blocked", "items": pending, "needs": [msg], "notes": []}
+
+
 def drift(source: Path, user: Scope) -> list[str]:
     """doctor: the host settings and the env repo differ (what sync would write), or the
     env repo has changes not yet applied on this machine (what restore would apply)."""
@@ -1432,17 +1503,20 @@ def hook_problems(user: Scope) -> list[str]:
 # --- the command ---------------------------------------------------------------------------
 
 
-def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False, out=None) -> dict:
+def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
+                 restore_person: bool = False, out=None) -> dict:
     """Sync only the records files: the user part (`records.loome.jsonl`) in the env repo and, when
     a central repo is set, each project's part (`projects/<slug>/records.loome.jsonl`) there.
 
     Safe across local, cloud, and bot environments: never captures host settings, never touches
-    project repos, and never modifies any other file in the env repo or the central repo.
+    project repos, and never commits other files in the env repo or the central repo.
+    Only the stop hook requests a user-level refresh after a clean pull.
     """
     cfg = settings(user.root)
+    env_name = extensions.environment(user.root).get("env")
     person = env_repo(user)
     # A bot run points at the owner's checkout: it leaves the central repo alone, like the user part.
-    central = None if extensions.environment(user.root).get("env") == "bot" else central_repo(user)
+    central = None if env_name == "bot" else central_repo(user)
     notes: list[str] = []
     problems: list[str] = []
     needs: list[str] = []
@@ -1452,6 +1526,7 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
         "pulled": False,
         "pushed": False,
         "changed": False,
+        "restored": False,
         "conflicts": 0,
         "race_conflict": False,
         "notes": notes,
@@ -1601,6 +1676,12 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
             one(person, USER_RECORDS, USER_RECORDS,
                 lambda export: _records_core(user, person, "user", export=export),
                 lambda: [USER_RECORDS], lambda: _conflict_count(person / USER_RECORDS))
+            if restore_person and not pull_only and res["pulled"] and not problems and not needs:
+                ar = auto_restore_person(user.root, user, person, allow_dirty=False, out=out)
+                if ar["status"] == "restored":
+                    res["restored"] = True
+                notes.extend(ar["notes"])
+                needs.extend(ar["needs"])
         if central is not None:
             one(central, CENTRAL_PATTERN, CENTRAL_PATTERN,
                 lambda export: _central_core(user, central, export=export),
@@ -1617,27 +1698,30 @@ def _read_pending_at(pending_path: Path, default: float) -> float:
         return default
 
 
-def debounced_records_sync(user: Scope, delay: float, *, no_push: bool = False, out=None) -> dict:
+def debounced_records_sync(user: Scope, delay: float, *, no_push: bool = False,
+                           restore_person: bool = False, out=None) -> dict:
     """Coalesce rapid writes into one records-only sync using a non-blocking debounce lock.
 
     Re-checks `pending_at` after each sync pass while still holding the lock so writes that
     arrive during an in-flight push are never lost.
     """
     state_root = resolve_state_root(user)[0]
-    lock_path = state_root / DEBOUNCE_LOCK_NAME
+    # Intake workers cannot apply configuration. Coalesce like requests separately,
+    # then serialize all actual Git and restore operations through sync_lock.
+    lock_path = state_root / ("sync-restore-debounce.lock" if restore_person else DEBOUNCE_LOCK_NAME)
     pending_path = state_root / PENDING_STATE_NAME
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if fcntl is None:  # pragma: no cover - non-POSIX fallback
         if delay > 0:
             time.sleep(delay)
-        return records_sync(user, pull_only=False, no_push=no_push, out=out)
+        return records_sync(user, no_push=no_push, restore_person=restore_person, out=out)
     with open(lock_path, "a+", encoding="utf-8") as fh:
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {"exit_code": EXIT_OK, "skipped": "debouncer_active", "pulled": False,
-                    "pushed": False, "changed": False, "conflicts": 0, "race_conflict": False,
-                    "notes": [], "problems": [], "needs": []}
+                    "pushed": False, "changed": False, "restored": False, "conflicts": 0,
+                    "race_conflict": False, "notes": [], "problems": [], "needs": []}
         try:
             max_passes = 5
             res = None
@@ -1652,7 +1736,7 @@ def debounced_records_sync(user: Scope, delay: float, *, no_push: bool = False, 
                         break
                     time.sleep(min(0.2, remaining))
                 synced_pending_at = _read_pending_at(pending_path, start)
-                res = records_sync(user, pull_only=False, no_push=no_push, out=out)
+                res = records_sync(user, no_push=no_push, restore_person=restore_person, out=out)
                 if res["exit_code"] != EXIT_OK:
                     break
                 if _read_pending_at(pending_path, synced_pending_at) <= synced_pending_at:
@@ -1767,20 +1851,28 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
                 problems.append(f"{r}: has a rebase or merge in progress; not synced")
 
     # 2. capture
+    capture_ok = True
     if person is not None and env_name == "local" and person not in blocked:
         code, lines = capture(source, person, merge, out)
         for line in lines:
             say(("" if line.startswith("CONFLICT") else "settings ") + line)
         if code == migrate.EXIT_CONFLICT:
+            capture_ok = False
             needs.append(f"host settings not captured into {person}: settle the conflicts above "
                          "with --strategy mine|theirs|merge (or run sync at a terminal)")
         elif code != migrate.EXIT_OK:
+            capture_ok = False
             problems.append(f"capture into {person} exited {code}")
-    pending = [] if (person is not None and person in blocked) else _unapplied(source, user)
-    if pending:
-        shown = "; ".join(pending[:4]) + (f"; … {len(pending) - 4} more" if len(pending) > 4 else "")
-        say(f"NOTE    {person} has changes not yet applied on this machine ({shown}); "
-            f"run `{restore_command(user, person)}`")
+    if person is not None and person not in blocked:
+        if pulling and not hook and capture_ok and person_records:
+            ar = auto_restore_person(source, user, person, allow_dirty=True, out=out)
+            needs.extend(ar["needs"])
+        else:
+            pending = _unapplied(source, user)
+            if pending:
+                shown = "; ".join(pending[:4]) + (f"; … {len(pending) - 4} more" if len(pending) > 4 else "")
+                say(f"NOTE    {person} has changes not yet applied on this machine ({shown}); "
+                    f"run `{restore_command(user, person)}`")
 
     # 3. records (the pre-push hook exports the env repo's user part and the central repo's parts
     # before pushing them; the project repos' own parts are written by the other runs)
@@ -1861,11 +1953,15 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
             if r in conflicted_repos:
                 say(f"{r}: not pushed (resolve record conflicts first)")
                 continue
+            head_before_push = git(r, "rev-parse", "HEAD").stdout.strip() if r == person else None
             done, note = push(r, central=True) if r == central_sync else push(r)
             say(f"{'pushed ' if done else ''}{r}: {note}")
             if done and r == person:
                 now_ts = time.time()
                 write_records_sync_state(user, last_pull_at=now_ts, last_push_at=now_ts, last_error=None)
+                if not hook and capture_ok and git(r, "rev-parse", "HEAD").stdout.strip() != head_before_push:
+                    ar = auto_restore_person(source, user, person, allow_dirty=True, out=out)
+                    needs.extend(ar["needs"])
             if not done and note.startswith("push to "):
                 is_central = r == central_sync
                 part = "user" if r == person else "project"

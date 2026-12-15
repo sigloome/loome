@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +36,19 @@ def is_distinctive_quote(text: str) -> bool:
     return len(norm(text)) >= MIN_DISTINCTIVE_QUOTE
 
 
+def _quote_values(value: object) -> Iterator[str]:
+    """Read legacy quote containers without matching their keys or joining separate replies."""
+    if isinstance(value, str):
+        if value.strip():
+            yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _quote_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _quote_values(item)
+
+
 def audit_loome_decisions(store_decisions: list[dict]) -> dict:
     """Audit decided decision records of project `loome` by structural metadata.
 
@@ -56,11 +70,10 @@ def audit_loome_decisions(store_decisions: list[dict]) -> dict:
         title = d.get("legacy_heading") or d.get("title") or ""
         text = "\n".join(str(d[k]) for k in ("question", "recommendation", "decision") if d.get(k))
         by_agent = str(d.get("decided_by") or "").startswith("agent:")
-        has_verbatim = bool((d.get("user_words") or "").strip())
         if by_agent:
             excerpt = " ".join(text.split())[:200]
             deferrals.append({"ref": ref, "heading": title, "reason": "agent_decided", "excerpt": excerpt})
-        elif not has_verbatim:
+        elif not any(_quote_values(d.get("user_words"))):
             missing_verbatim.append({"ref": ref, "heading": title})
     return {"checked": checked, "deferrals": deferrals, "missing_verbatim": missing_verbatim}
 
@@ -117,8 +130,8 @@ def dedupe_pair(pair: dict, store_decisions: list[dict]) -> dict:
     matches = []
     for rec in store_decisions:
         d = rec.get("data", {})
-        uw = norm(d.get("user_words") or d.get("words") or "")
-        if uw and (ut_norm in uw or probe in uw):
+        quotes = _quote_values(d.get("user_words") or d.get("words"))
+        if any(probe in norm(quote) for quote in quotes):
             matches.append({"target": "store", "ref": rec.get("number") or rec.get("alias") or rec["id"],
                             "title": d.get("title", "")})
     if matches:

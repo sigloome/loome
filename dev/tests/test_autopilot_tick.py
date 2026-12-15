@@ -280,6 +280,115 @@ class LivenessTests(Base):
 
 
 class ResumeTests(Base):
+    def without_session(self, **extra):
+        wt = self.make_worktree(self.make_repo())
+        prompt = self.tmp / "task.md"
+        prompt.write_text("original task", encoding="utf-8")
+        sa = {"cwd": str(wt), "task_type": "implement", "prompt_file": str(prompt), **extra}
+        self.mk("i", "interrupted", host="h", worktree=str(wt), branch="autopilot/x", start_args=sa)
+        return wt
+
+    def test_crash_without_session_restarts_in_place(self):
+        """[IN-06c86386.AC1] [D-4d7eef74.AC1] Keep the partial work, prompt, messages and crash count."""
+        wt = self.without_session(write_access=False)
+        (wt / "partial").write_text("keep")
+        autopilot.send(self.sr, "i", "new instruction")
+        self.tick()
+        args, _ = self.launched[0]
+        self.assertEqual(args[:4], ["run", "start", "--run-id", "i"])
+        self.assertIn("--no-write", args)
+        self.assertEqual(Path(args[args.index("--cwd") + 1]), wt)
+        prompt = Path(args[args.index("--prompt-file") + 1]).read_text()
+        self.assertTrue(prompt.startswith(autopilot.RESUME_PREAMBLE))
+        self.assertIn("original task", prompt)
+        self.assertIn("new instruction", prompt)
+        self.assertEqual((wt / "partial").read_text(), "keep")
+        self.assertEqual((self.tmp / "task.md").read_text(), "original task")
+        ap = self.row("i")["start_args"]["autopilot"]
+        self.assertEqual((ap["crash_attempts"], len(ap["delivering"])), (1, 1))
+
+    def test_sessionless_restart_needs_original_prompt(self):
+        """[IN-06c86386.AC2] [D-4d7eef74.AC2] Never run a stale or missing task."""
+        self.without_session()
+        (self.tmp / "task.md").unlink()
+        self.tick()
+        self.assertEqual(self.row("i")["error_code"], "no_start_args")
+        self.assertEqual(self.launched, [])
+
+    def test_another_crash_before_delivery_keeps_one_copy_of_each_message(self):
+        self.without_session()
+        autopilot.send(self.sr, "i", "earlier change")
+        self.tick()
+        self.store().transition("i", ["running"], "interrupted", pid=None)
+        autopilot.send(self.sr, "i", "later change")
+        self.tick()
+        args, _ = self.launched[1]
+        prompt = Path(args[args.index("--prompt-file") + 1]).read_text()
+        for part in (autopilot.RESUME_PREAMBLE, "original task", "earlier change", "later change"):
+            self.assertEqual(prompt.count(part), 1, part)
+        self.assertEqual(self.row("i")["start_args"]["autopilot"]["crash_attempts"], 2)
+
+    def test_sessionless_failure_keeps_inbox_until_retry(self):
+        self.without_session()
+        autopilot.send(self.sr, "i", "pending change")
+        (self.tmp / "task.md").unlink()
+        self.tick()
+        self.tick()
+        self.assertEqual(self.row("i")["status"], "manual")
+        self.assertEqual(self.launched, [])
+        self.assertEqual(len(autopilot._queued_messages(self.sr, "i")), 1)
+
+    def test_restart_pinned_pool_keeps_tools_and_timeout(self):
+        self.without_session(pool="fixed", pinned_pool=True, tools=["Read"], timeout=42)
+        self.tick()
+        args = self.launched[0][0]
+        for option, value in (("--pool", "fixed"), ("--tools", "Read"), ("--timeout", "42")):
+            self.assertEqual(args[args.index(option) + 1], value)
+
+    def test_restart_unpinned_does_not_force_last_pool(self):
+        self.without_session(pool="prior", pinned_pool=False)
+        self.tick()
+        self.assertNotIn("--pool", self.launched[0][0])
+
+    def test_no_fresh_start_for_scheduled_or_waiting_quota(self):
+        wt = self.without_session()
+        self.store().transition("i", ["interrupted"], "waiting", wait_reason="quota")
+        self.mk("timer", "interrupted", kind="scheduled", host="h", worktree=str(wt),
+                branch="autopilot/x", start_args={"cwd": str(wt), "prompt_file": str(self.tmp / "task.md"),
+                                                  "directory_id": autopilot._directory_id(str(wt))})
+        self.tick()
+        self.assertEqual(self.row("i")["status"], "waiting")
+        self.assertFalse(any(args[:2] == ["run", "start"] for args, _ in self.launched))
+
+    def test_sessionless_restart_checks_cwd(self):
+        self.without_session(cwd=str(self.tmp))
+        self.tick()
+        self.assertEqual(self.row("i")["error_code"], "head_moved")
+        self.assertEqual(self.launched, [])
+
+    def test_sessionless_restart_rechecks_head_after_admission_delay(self):
+        wt = self.without_session()
+        self.reader.pressure = "critical"
+        self.tick()
+        self.assertEqual(self.row("i")["status"], "queued")
+        git("checkout", "-q", "-b", "other", cwd=wt)
+        self.reader.pressure = "normal"
+        self.tick()
+        self.assertEqual(self.row("i")["error_code"], "head_moved")
+        self.assertEqual(self.launched, [])
+
+    def test_sessionless_restart_obeys_crash_cap(self):
+        """[IN-06c86386.AC3] [D-4d7eef74.AC3] No new crash budget for a fresh launch."""
+        self.without_session(autopilot={"crash_attempts": 3})
+        self.tick()
+        self.assertEqual(self.row("i")["error_code"], "resume_attempts")
+        self.assertEqual(self.launched, [])
+
+    def test_preassigned_session_still_resumes(self):
+        self.without_session(session_id="assigned-before-start")
+        self.tick()
+        self.assertEqual(self.launched[0][0][:2], ["run", "resume"])
+
     def interrupted(self, run_id="r1", attempts=0, branch="autopilot/x", checkout=None):
         repo = self.make_repo()
         wt = self.make_worktree(repo)
@@ -418,6 +527,28 @@ class StartTests(Base):
     def start_hook(self, item_id, key):
         self.started_items.append((item_id, key))
 
+    def _alias_launch(self, *, repro=False):
+        # IT-5c37d79f: adoption validates both the canonical path and the original directory.
+        repo = self.make_repo()
+        alias = self.tmp / "state-alias"
+        alias.symlink_to(self.sr, target_is_directory=True)
+        self.sr = alias
+        inputs = ({"intake_repro_pending": lambda: self.items(1)} if repro else
+                  {"intake_ready": lambda: self.items(1), "intake_start": self.start_hook})
+        self.tick(resolve_repo=lambda _: repo, **inputs)
+        (argv, rid), = self.launched
+        row = self.row(rid)
+        path = Path(argv[argv.index("--cwd") + 1])
+        self.assertEqual(Path(row["worktree"]), path.resolve())
+        self.assertEqual(row["start_args"]["cwd"], str(path.resolve()))
+        self.assertEqual(row["start_args"]["directory_id"], autopilot._directory_id(path))
+
+    def test_canonical_item_workspace_on_aliased_state_root(self):
+        self._alias_launch()
+
+    def test_canonical_repro_workspace_on_aliased_state_root(self):
+        self._alias_launch(repro=True)
+
     def test_ap_tick_ac9_admission_pause_starts_nothing_and_status_shows_reasons(self):
         """[AP-TICK.AC9] a paused admission skips every start and resume; status names the reasons."""
         self.reader.pressure = "critical"
@@ -466,6 +597,35 @@ class StartTests(Base):
         out = self.tick(intake_ready=lambda: items, intake_start=self.start_hook, resolve_repo=lambda n: repo)
         self.assertEqual(out["skipped"], [{"item": "i0", "reason": "needs_exactly_one_repo"}])
         self.assertEqual(self.started_items, [("i1", "IN-1")])
+
+    def test_queued_launch_keeps_pin_and_review_constraint(self):
+        """[IT-5c37d79f] Queueing behind a busy slot must not change routing."""
+        args = {"cwd": str(self.tmp), "prompt_file": "p", "task_type": "review",
+                "pinned_pool": True, "pool": "other", "impl_host": "source"}
+        self.mk("rev", "queued", start_args=args)
+        self.tick()
+        argv = self.launched[0][0]
+        self.assertEqual(argv[argv.index("--pool") + 1], "other")
+        self.assertEqual(argv[argv.index("--impl-host") + 1], "source")
+
+    def test_timer_quota_reservation_leaves_the_development_slot_free(self):
+        self.mk("due", "waiting", kind="scheduled", wait_reason="quota", resume_after="2000-01-01T00:00:00Z")
+        for rid, kind in (("timer", "scheduled"), ("dev", "background")):
+            self.mk(rid, "queued", kind=kind, start_args={"cwd": str(self.tmp), "prompt_file": "p",
+                                                         "task_type": "chore"})
+        self.tick()
+        self.assertEqual([name for _, name in self.launched], ["resume-due", "dev"])
+        self.assertEqual(self.row("timer")["status"], "queued")
+
+    def test_timer_queue_is_drained_separately_from_development(self):
+        for rid, kind in (("t1", "scheduled"), ("t2", "scheduled"), ("d1", "background")):
+            self.mk(rid, "queued", kind=kind, start_args={"cwd": str(self.tmp), "prompt_file": "p",
+                                                         "task_type": "chore", "write_access": True})
+        self.tick()
+        self.assertEqual(self.store().count("scheduled"), 1)
+        self.assertEqual(self.store().count("background"), 1)
+        self.assertEqual(len(self.launched), 2)
+        self.assertTrue(all(self.row(rid)["start_args"]["dev_run"] for _, rid in self.launched))
 
     def test_ap_tick_ac11_queued_chat_rows_are_left_alone(self):
         """[AP-TICK.AC11] a chat row is the bot's: the tick never starts, resumes or reports it.

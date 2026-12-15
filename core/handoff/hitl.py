@@ -71,7 +71,6 @@ QUICK_LABEL_MAX = 40
 QUICK_TEXT_MAX = 500
 _ID_RE = re.compile(r"^H-[A-Za-z0-9]{4,32}$")
 _OUTLET_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class HitlError(HandoffError):
@@ -149,14 +148,12 @@ def redact(text: Any, limit: int = MAX_BODY) -> str:
     for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
         s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
     m = signals_mod
-    s = m._HOME_UNIX_RE.sub("~", s)
     s = m._PEM_BLOCK_RE.sub("<private-key>", s)
-    s = m._AUTH_HEADER_RE.sub(r"\1<redacted>", s)
-    s = m._SECRET_RE.sub(r"\1<redacted>", s)
+    s = m.redact_credentials(s)
+    s = m._HOME_UNIX_RE.sub("~", s)
     s = m._KNOWN_TOKEN_RE.sub("<token>", s)
     s = m._EMAIL_RE.sub("<email>", s)
-    s = m._PHONE_RE.sub("<phone>", s)
-    s = m._LONG_SECRET_RE.sub(lambda g: g.group(0) if _HEX_SHA_RE.match(g.group(0)) else "<id>", s)
+    s = m.redact_phones_and_ids(s, preserve_git_sha=True)
     return s[:limit]
 
 

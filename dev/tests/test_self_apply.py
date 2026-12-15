@@ -490,6 +490,14 @@ class ReviewTests(Base):
             self.refused("review_unavailable")
         self.assertEqual(writable.launches(), [])
 
+    def test_failed_probe_does_not_launch_a_reviewer(self):
+        """IT-5c37d79f.AC1 Do not start a reviewer whose quota probe failed."""
+        self.branch()
+        self.cfg["balancing"]["enabled"] = True
+        with mock.patch.object(quota_runs, "ensure_snapshot", return_value={"errors": {"stub": "failed"}}):
+            self.refused("review_quota")
+        self.assertEqual(self.stub.launches(), [])
+
     def test_self_apply_ac11_exhausted_pools_are_reported_as_quota(self):
         """[SELF-APPLY.AC11] balancing finds every reviewer pool capped: no launch, no merge."""
         self.branch()

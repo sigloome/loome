@@ -61,7 +61,7 @@ _PEM_BLOCK_RE = re.compile(
 )
 _REDACTED_ASSIGN_RE = re.compile(
     r"(?i)(?:authorization[\s:=]+(?:(?:bearer|basic|token)\s+)|"
-    r"(?:token|secret|password|passwd|cookie|authorization|api[_-]?key|bearer|private[_-]?key)[\s=:\"']+)<redacted>"
+    rf"{signals_mod._SECRET_KEY}{signals_mod._SECRET_SEP})<redacted>"
 )
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -106,20 +106,11 @@ def redact_text(text: str | None, *, max_len: int = MAX_SUMMARY, preserve_git_sh
     homes = {str(Path.home()), str(Path.home().resolve())}
     for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
         s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
+    s = signals_mod.redact_credentials(s)
     s = signals_mod._HOME_UNIX_RE.sub("~", s)
-    s = signals_mod._AUTH_HEADER_RE.sub(r"\1<redacted>", s)
-    s = signals_mod._SECRET_RE.sub(r"\1<redacted>", s)
     s = signals_mod._KNOWN_TOKEN_RE.sub("<token>", s)
     s = signals_mod._EMAIL_RE.sub("<email>", s)
-    s = signals_mod._PHONE_RE.sub("<phone>", s)
-
-    def _replace_long_secret(match: re.Match) -> str:
-        tok = match.group(0)
-        if preserve_git_sha and signals_mod._HEX_SHA_RE.match(tok):
-            return tok
-        return "<id>"
-
-    s = signals_mod._LONG_SECRET_RE.sub(_replace_long_secret, s)
+    s = signals_mod.redact_phones_and_ids(s, preserve_git_sha=preserve_git_sha)
     s = " ".join(s.split())
     if max_len >= 0:
         s = s[:max_len]

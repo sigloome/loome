@@ -10,7 +10,9 @@ import copy
 import datetime
 import json
 import os
+import plistlib
 import random
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -197,6 +199,9 @@ class Base(unittest.TestCase):
     def calls(self):
         return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
 
+    def init_timer_repo(self):
+        subprocess.run(["git", "init", "-q", "-b", "timer", str(self.work)], check=True)
+
     def start(self, **kw):
         kw.setdefault("task_type", "implement")
         return quota_runs.start_run(self.state, self.cfg, cwd=str(self.work), prompt_file=str(self.prompt),
@@ -213,6 +218,404 @@ class Base(unittest.TestCase):
         self.set_plan([{"out": {"status": "quota", "session_id": session, "text": "limit",
                                 "resume_after": iso(NOW + datetime.timedelta(hours=hours)), "window": "5h"}}])
         return self.start()
+
+
+class MidRunSwitch(Base):
+    """IT-5c37d79f: continue a quota stop on a different eligible local pool."""
+
+    def stopped(self, **kw):
+        outcome = RunnerResult(status="quota", text="checked part one", session_id="old-id",
+                               tool_calls=("read",), resume_after=iso(NOW + datetime.timedelta(hours=2)), **kw)
+        with mock.patch.object(quota_runs, "_execute", return_value=outcome):
+            return self.start()["run"]["run_id"]
+
+    def test_multi_value_headers_stay_out_of_quota_storage_and_handoff(self):
+        report = ('Cookie: theme=light\r\n ; session=PrivateFolded\n'
+                  'Authorization:\r\n \r\n Digest username="PrivateUser", response="PrivateCode"\n'
+                  'Cookie:\r\n theme=light; session=PrivateCookie\n'
+                  'Authorization:\n Digest username="PrivateUser", response="PrivateCode"\n'
+                  'progress done\nCookie: theme=light; session=PrivateValue\n'
+                  'Authorization: Digest username="PrivateName", realm="demo", response="PrivateDigest"\n'
+                  'next step')
+        result = RunnerResult(status="quota", text=report, session_id="before",
+                              resume_after=iso(NOW + datetime.timedelta(hours=2)))
+        with mock.patch.object(quota_runs, "_execute", return_value=result):
+            rid = self.start()["run"]["run_id"]
+        stored = self.store().get_run(rid)["start_args"]["quota_progress"]
+        self.resume(NOW)
+        call, = self.calls()
+        for output in (stored, call["prompt"]):
+            with self.subTest(output=output):
+                self.assertIn("next step", output)
+                self.assertNotIn("Private", output)
+
+    def test_stored_progress_is_redacted_again_before_handoff(self):
+        rid = self.stopped()
+        args = self.store().get_run(rid)["start_args"]
+        args["quota_progress"] = "checked item, password=syntheticValue"
+        self.store().set_fields(rid, start_args=args)
+        self.resume(NOW)
+        call, = self.calls()
+        self.assertIn("checked item", call["prompt"])
+        self.assertNotIn("syntheticValue", call["prompt"])
+
+    def test_switch_uses_same_row_and_worktree_without_foreign_session(self):
+        rid = self.stopped()
+        self.assertEqual(self.resume(NOW, dry_run=True)["due"], [rid])
+        self.assertEqual(self.store().get_run(rid)["attempts"], 0)
+        self.set_plan([{"out": {"text": "done", "session_id": "new-id"}}])
+        self.assertTrue(self.resume(NOW)["resumed"]["started"])
+        call, = self.calls()
+        self.assertEqual((call["host"], call["model"], call["resume"]), ("hostb", "m-b", "-"))
+        for text in ("git status", "do the thing", "checked part one"):
+            self.assertIn(text, call["prompt"])
+        row = self.store().get_run(rid)
+        self.assertEqual((row["session_id"], row["pool"], row["status"], row["attempts"]),
+                         ("new-id", "pb", "ready", 1))
+        self.assertEqual(row["worktree"], str(self.work.resolve()))
+        self.assertNotIn("do the thing", json.dumps(row))
+        self.assertIsNone(self.resume(NOW)["resumed"])
+
+    def _check_rejected_switch(self, rejection, code):
+        rid = self.stopped()
+        before = self.store().get_run(rid)
+        with mock.patch.object(quota_runs, "_execute", side_effect=[rejection]) as attempt:
+            result = self.resume(NOW)["resumed"]
+            self.assertIsNone(self.resume(NOW)["resumed"])
+            self.assertEqual(attempt.call_count, 1)
+        after = self.store().get_run(rid)
+        for key in ("status", "host", "pool", "model", "session_id", "wait_reason", "resume_after", "attempts"):
+            self.assertEqual(after[key], before[key], key)
+        for key in ("quota_progress", "session_id", "prompt_file", "quota_tried"):
+            self.assertEqual(after["start_args"].get(key), before["start_args"].get(key), key)
+        self.assertEqual(after["start_args"]["startup_failures"][-1], {"pool": "pb", "error": code})
+        self.assertFalse(result["started"])
+        self.resume(NOW + datetime.timedelta(hours=2))
+        call, = self.calls()
+        self.assertEqual((call["host"], call["resume"]), ("hosta", "old-id"))
+        self.assertNotIn(self.prompt.read_text(), call["prompt"])
+
+    def _check_tool_constraint(self, early):
+        # IT-5c37d79f: the CLI tool list remains mandatory on fallback and mid-run handoff.
+        runners = quota_runs.discover_runners(REPO / "adapters")
+        self.cfg["pools"]["pa"]["host"] = "claude-code"
+        self.cfg["pools"]["pb"]["host"] = "codex"
+        first = (RunnerResult("", status="failed", error_code="billing_error") if early else
+                 RunnerResult("partial", status="quota", session_id="s1",
+                              resume_after=iso(NOW + datetime.timedelta(hours=1))))
+        with mock.patch.object(quota_runs, "discover_runners", return_value=runners), \
+                mock.patch.object(quota_runs, "_execute", side_effect=[first, RunnerResult("done")]) as run:
+            rid = self.start(tools=("Read",), write_access=early)["run"]["run_id"]
+            if not early:
+                self.resume(NOW)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0].host, "claude-code")
+        row = self.store().get_run(rid)
+        if early:
+            self.assertEqual((row["status"], row["error_code"]), ("manual", "unsupported_request"))
+        else:
+            self.assertEqual((row["status"], row["pool"], row["session_id"]), ("waiting", "pa", "s1"))
+
+    def test_initial_switch_cannot_drop_explicit_tools(self):
+        self._check_tool_constraint(True)
+
+    def test_midrun_switch_cannot_drop_explicit_tools(self):
+        self._check_tool_constraint(False)
+
+    def test_existing_session_needs_no_copy_of_a_deleted_start_prompt(self):
+        rid = self.stop_for_quota()["run"]["run_id"]
+        self.cfg["pools"]["pb"]["enabled"] = False
+        self.prompt.unlink()
+        self.resume(NOW + datetime.timedelta(hours=3))
+        row = self.store().get_run(rid)
+        self.assertEqual(row["status"], "ready")
+        self.assertEqual(self.calls()[-1]["resume"], "sess-1")
+
+    def test_handoff_unsupported_request_preserves_old_session(self):
+        self._check_rejected_switch(quota_runs.ExecFailure("unsupported_request"), "unsupported_request")
+
+    def test_handoff_spawn_failure_restores_old_session(self):
+        self._check_rejected_switch(quota_runs.ExecFailure("spawn_failed"), "spawn_failed")
+
+    def test_handoff_unavailable_before_work_restores_old_session(self):
+        self._check_rejected_switch(RunnerResult("", status="failed", is_error=True,
+                                                 error_code="service_unavailable"), "service_unavailable")
+
+    def test_handoff_quota_before_work_restores_old_session(self):
+        self._check_rejected_switch(RunnerResult("", status="quota"), "quota")
+
+    def test_handoff_with_tool_evidence_cannot_restore_old_session(self):
+        rid = self.stopped()
+        result = RunnerResult("", status="failed", is_error=True, error_code="service_unavailable",
+                              tool_calls=("write",))
+        with mock.patch.object(quota_runs, "_execute", return_value=result):
+            self.resume(NOW)
+        row = self.store().get_run(rid)
+        self.assertEqual((row["host"], row["status"], row["attempts"]), ("hostb", "manual", 1))
+
+    def test_superseded_handoff_cannot_restore_old_session(self):
+        rid = self.stopped()
+        store = self.store()
+
+        def supersede(*_):
+            current = store.get_run(rid)
+            args = current["start_args"]
+            args["autopilot"]["nonce"] = "new-owner"
+            store.set_fields(rid, start_args=args, session_id="replacement")
+            raise quota_runs.ExecFailure("spawn_failed")
+
+        with mock.patch.object(quota_runs, "_execute", side_effect=supersede):
+            self.resume(NOW)
+        row = store.get_run(rid)
+        self.assertEqual((row["host"], row["status"], row["session_id"]), ("hostb", "running", "replacement"))
+
+    def test_retry_recovered_candidate_only_after_reset(self):
+        rid = self.stopped()
+        with mock.patch.object(quota_runs, "_execute", side_effect=quota_runs.ExecFailure("spawn_failed")):
+            self.resume(NOW)
+        self.cfg["pools"]["pa"]["enabled"] = False
+        with mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("done", session_id="new")) as run:
+            self.assertIsNone(self.resume(NOW + datetime.timedelta(hours=1))["resumed"])
+            for hours in range(2, 20, 2):
+                self.resume(NOW + datetime.timedelta(hours=hours))
+            self.assertEqual(run.call_count, 1)
+            runner, request, _ = run.call_args.args
+            self.assertEqual(runner.host, "hostb")
+            self.assertIn("checked part one", request.prompt)
+            self.assertIsNone(request.resume_session_id)
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["session_id"], row["attempts"]), ("ready", "new", 1))
+
+    def test_retry_repeated_candidate_failures_are_bounded(self):
+        rid = self.stopped()
+        self.cfg["pools"]["pa"]["enabled"] = False
+        self.cfg["auto_continue"]["max_attempts"] = 2
+        with mock.patch.object(quota_runs, "_execute", side_effect=quota_runs.ExecFailure("spawn_failed")) as run:
+            for hours in (0, 0, 2, 2, 4, 6, 8):
+                self.resume(NOW + datetime.timedelta(hours=hours))
+            self.assertEqual(run.call_count, 2)
+        row = self.store().get_run(rid)
+        self.assertEqual((row["session_id"], row["host"], row["attempts"]), ("old-id", "hosta", 0))
+        self.assertEqual(row["start_args"]["quota_progress"], "checked part one")
+        self.cfg["pools"]["pa"]["enabled"] = True
+        self.resume(NOW + datetime.timedelta(hours=10))
+        self.assertEqual(self.calls()[-1]["resume"], "old-id")
+
+    def _check_reset_wait(self, *, failed_probe=False, pinned=False):
+        if pinned:
+            self.set_plan([{"out": {"status": "quota", "session_id": "old-id", "text": "partial",
+                                    "resume_after": iso(NOW + datetime.timedelta(hours=2))}}])
+            rid = self.start(pool="pa")["run"]["run_id"]
+        else:
+            rid = self.stopped()
+            self.cfg["pools"]["pb"]["enabled"] = False
+        before = self.store().get_run(rid)
+        later = NOW + datetime.timedelta(hours=2)
+        # The pinned pool's weekly reserve is itself a hard cap, even if another pool is healthy.
+        window, left = ("weekly", 0.1) if pinned else ("5h", 0)
+        self.set_quota({"fail": True} if failed_probe else [
+            bucket("pa", window, left, datetime.timedelta(hours=5), read_at=later, base=later)])
+        with mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("done")) as run:
+            self.resume(later)
+            self.resume(later)
+            run.assert_not_called()
+        row = self.store().get_run(rid)
+        for key in ("pool", "host", "session_id", "status", "wait_reason", "attempts"):
+            self.assertEqual(row[key], before[key], key)
+        self.assertEqual(row["start_args"].get("quota_progress"), before["start_args"].get("quota_progress"))
+        delay = datetime.timedelta(minutes=30) if failed_probe else datetime.timedelta(hours=5)
+        self.assertEqual(row["resume_after"], iso(later + delay))
+        self.set_quota(HEALTHY)
+        self.resume(later + delay + datetime.timedelta(minutes=1))
+        self.assertEqual(self.calls()[-1]["resume"], "old-id")
+
+    def test_reset_still_exhausted_waits_for_new_reset(self):
+        self._check_reset_wait()
+
+    def test_reset_probe_failure_preserves_session(self):
+        self._check_reset_wait(failed_probe=True)
+
+    def test_reset_pinned_exhausted_never_uses_other_pool(self):
+        self._check_reset_wait(pinned=True)
+
+    def test_reset_capped_original_can_handoff(self):
+        rid = self.stopped()
+        later = NOW + datetime.timedelta(hours=2)
+        self.set_quota([bucket("pa", "weekly", 0.05, datetime.timedelta(days=2), read_at=later, base=later),
+                        bucket("pb", "weekly", 0.9, datetime.timedelta(days=2), read_at=later, base=later)])
+        self.resume(later)
+        call, = self.calls()
+        self.assertEqual((call["host"], call["resume"]), ("hostb", "-"))
+        self.assertIn("checked part one", call["prompt"])
+        self.assertEqual(self.store().get_run(rid)["attempts"], 1)
+
+    def test_second_quota_does_not_bounce_to_previous_pool(self):
+        rid = self.stopped()
+        self.set_plan([{"out": {"status": "quota", "text": "partial", "session_id": "new-id",
+                                "resume_after": iso(NOW + datetime.timedelta(hours=1))}}])
+        self.resume(NOW)
+        self.assertIsNone(self.resume(NOW)["resumed"])
+        row = self.store().get_run(rid)
+        self.assertEqual((row["attempts"], row["pool"], row["status"]), (1, "pb", "waiting"))
+        self.resume(NOW + datetime.timedelta(hours=1))
+        self.assertEqual(self.calls()[-1]["resume"], "new-id")
+
+    def test_restricted_to_one_pool_preserves_wait_and_attempts(self):
+        self.cfg["pools"]["pb"]["enabled"] = False
+        rid = self.stopped()
+        before = self.store().get_run(rid)
+        self.assertIsNone(self.resume(NOW)["resumed"])
+        self.assertEqual(self.store().get_run(rid), before)
+        self.resume(NOW + datetime.timedelta(hours=2))
+        self.assertEqual(self.calls()[-1]["resume"], "old-id")
+
+    def test_pool_disabled_after_stop_is_not_started_again(self):
+        rid = self.stopped()
+        self.cfg["pools"]["pa"]["enabled"] = False
+        self.resume(NOW + datetime.timedelta(hours=2))
+        self.assertEqual(self.store().get_run(rid)["pool"], "pb")
+        self.assertEqual([c["host"] for c in self.calls()], ["hostb"])
+
+    def test_hard_gate_never_runs_on_another_pool(self):
+        rid = self.stopped(denials=({"source": "user", "class": "SKIP"},))
+        self.assertEqual(self.store().get_run(rid)["status"], "manual")
+        self.assertIsNone(self.resume(NOW + datetime.timedelta(hours=3))["resumed"])
+        self.assertFalse(self.calls())
+
+    def test_result_file_is_not_replayed_or_lost(self):
+        rid = self.stopped()
+        result = self.work / ".loome-result.json"
+        result.write_text('{"outcome":"needs_decision","summary":"pending"}')
+        self.resume(NOW)
+        self.assertEqual(self.store().get_run(rid)["status"], "manual")
+        self.assertTrue(result.is_file())
+        self.assertFalse(self.calls())
+
+    def test_switch_cannot_resume_a_moved_branch(self):
+        rid = self.stopped()
+        self.store().set_fields(rid, branch="original")
+        with mock.patch("autopilot._git_branch", return_value="different"):
+            self.resume(NOW)
+        self.assertEqual(self.store().get_run(rid)["error_code"], "head_moved")
+        self.assertFalse(self.calls())
+
+    def test_no_slot_keeps_original_session_and_attempt_budget(self):
+        rid = self.stopped()
+        with mock.patch.object(quota_runs.slots, "claim", return_value=False):
+            self.assertTrue(self.resume(NOW)["no_slot"])
+        row = self.store().get_run(rid)
+        self.assertEqual((row["session_id"], row["attempts"], row["pool"]), ("old-id", 0, "pa"))
+
+    def test_missing_runner_keeps_original_wait(self):
+        rid = self.stopped()
+        before = self.store().get_run(rid)
+        with mock.patch.object(quota_runs, "discover_runners", return_value={}):
+            self.resume(NOW)
+        after = self.store().get_run(rid)
+        for key in ("pool", "host", "session_id", "attempts", "status", "resume_after"):
+            self.assertEqual(after[key], before[key], key)
+        self.assertFalse(self.calls())
+
+    def test_missing_runner_does_not_starve_the_next_quota_waiter(self):
+        first, second = self.stopped(), self.stopped()
+        store = self.store()
+        store.set_fields(first, resume_after=iso(NOW + datetime.timedelta(hours=1)))
+        store.set_fields(second, pool="pb", host="hostb", resume_after=iso(NOW + datetime.timedelta(hours=2)))
+        before = store.get_run(first)
+        with mock.patch.object(quota_runs, "discover_runners", return_value={"hosta": object()}), \
+             mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("ok")) as launch:
+            planned = self.resume(NOW, dry_run=True)
+            actual = self.resume(NOW)
+            self.assertEqual((planned["due"], actual["due"]), ([second], [second]))
+            self.assertEqual(launch.call_count, 1)
+            self.assertEqual(store.get_run(first), before)
+            self.assertEqual(store.get_run(second)["status"], "ready")
+
+    def test_followup_prompts_survive_pruning_in_order_once(self):
+        import autopilot
+        rid = self.stopped()
+        store = self.store()
+        notes = ["owner answer one", "owner answer two"]
+        for note in notes:
+            path = autopilot._prompt_file(self.state, f"{rid}-answer", note)
+            row = store.get_run(rid)
+            self.assertTrue(store.claim_resume(rid))
+            store.set_fields(rid, pid=None)
+            result = RunnerResult("busy", status="quota", session_id="old-id",
+                                  resume_after=iso(NOW + datetime.timedelta(hours=1)))
+            with mock.patch.object(quota_runs, "_execute", return_value=result):
+                quota_runs.resume_run(self.state, self.cfg, rid, path, root=self.adapters, now=NOW,
+                                      nonce=quota_runs._nonce_of(row))
+            os.utime(path, (1, 1))
+            self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+        stored = store.get_run(rid)
+        for note in notes:
+            self.assertNotIn(note, json.dumps(stored))
+        autopilot._prune(self.state, store, NOW)
+        with mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("done")) as launch:
+            self.resume(NOW)
+            self.assertEqual(launch.call_count, 1)
+            text = launch.call_args.args[1].prompt
+            self.assertEqual([text.count(n) for n in notes], [1, 1])
+            self.assertLess(text.index(notes[0]), text.index(notes[1]))
+        store.set_fields(rid, status="done")
+        autopilot._prune(self.state, store, NOW)
+        self.assertFalse(any(Path(x).exists() for x in stored["start_args"]["continuation_prompts"]))
+
+    def test_repeated_message_names_do_not_overwrite_an_earlier_brief(self):
+        import autopilot
+        first = Path(autopilot._prompt_file(self.state, "same-run-message", "initial note"))
+        second = Path(autopilot._prompt_file(self.state, "same-run-message", "next note"))
+        self.assertNotEqual(first, second)
+        self.assertEqual((first.read_text(), second.read_text()), ("initial note", "next note"))
+
+    def test_last_owner_answer_travels_with_the_original_brief(self):
+        rid = self.stopped()
+        store = self.store()
+        row = store.get_run(rid)
+        self.assertTrue(store.claim_resume(rid))
+        store.set_fields(rid, pid=None)
+        reply = self.tmp / "reply.md"
+        reply.write_text("only validate the existing changes")
+        result = RunnerResult(status="quota", text="checked part two", session_id="old-id",
+                              resume_after=iso(NOW + datetime.timedelta(hours=2)))
+        with mock.patch.object(quota_runs, "_execute", return_value=result):
+            quota_runs.resume_run(self.state, self.cfg, rid, str(reply), root=self.adapters,
+                                  now=NOW, nonce=quota_runs._nonce_of(row))
+        self.resume(NOW)
+        call, = self.calls()
+        self.assertIn("do the thing", call["prompt"])
+        self.assertIn(reply.read_text(), call["prompt"])
+        self.assertNotIn(reply.read_text(), json.dumps(store.get_run(rid)))
+
+    def test_no_handoff_to_a_task_directory_that_changed(self):
+        rid = self.stopped()
+        self.store().set_fields(rid, worktree=str(self.tmp))
+        self.resume(NOW)
+        self.assertEqual(self.store().get_run(rid)["status"], "manual")
+        self.assertFalse(self.calls())
+
+    def test_snapshot_changed_between_plan_and_launch_restores_wait(self):
+        rid = self.stopped()
+        before = self.store().get_run(rid)
+        with mock.patch.object(quota_runs, "ensure_snapshot", return_value={"errors": {"pb": "probe failed"}}):
+            self.resume(NOW)
+        after = self.store().get_run(rid)
+        for key in ("pool", "host", "session_id", "attempts", "status", "resume_after"):
+            self.assertEqual(after[key], before[key], key)
+        self.assertFalse(self.calls())
+
+    def test_simultaneous_ticks_claim_one_switch(self):
+        self.stopped()
+        self.set_plan([{"sleep": 0.25, "out": {"text": "done"}}])
+        results = []
+        workers = [threading.Thread(target=lambda: results.append(self.resume(NOW))) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(self.calls()), 1)
 
 
 class MigrationTest(Base):
@@ -533,10 +936,12 @@ class RunTest(Base):
         self.assertTrue(datetime.timedelta(minutes=1) <= delta <= datetime.timedelta(minutes=5))
 
     def test_resume_due_resumes_once_with_pinned_args_and_session(self):
-        out = self.stop_for_quota(hours=2)
+        self.set_plan([{"out": {"status": "quota", "session_id": "sess-1", "text": "partial",
+                                "resume_after": iso(NOW + datetime.timedelta(hours=2))}}])
+        out = self.start(pool="pa")
         rid = out["run"]["run_id"]
         self.assertIsNone(self.resume(NOW + datetime.timedelta(hours=1))["resumed"])  # not due yet
-        self.set_quota([bucket("pa", "weekly", 0.1, datetime.timedelta(days=6)),  # pb now clearly better
+        self.set_quota([bucket("pa", "weekly", 0.2, datetime.timedelta(days=6)),  # eligible but pb scores higher
                         bucket("pb", "weekly", 0.99, datetime.timedelta(days=1))])
         self.set_plan([{"out": {"text": "finished", "session_id": "sess-1"}}])
         res = self.resume(NOW + datetime.timedelta(hours=3))
@@ -640,6 +1045,169 @@ class RunTest(Base):
         self.assertEqual((out["run"]["status"], out["run"]["error_detail"]), ("manual", "exit_0"))
 
 
+class DeferredLaunchTest(Base):
+    """IT-5c37d79f.AC4 The first execution after waiting is a launch, not a retry."""
+
+    def wait_for_pool(self, **kw):
+        self.set_quota([bucket(p, "5h", 0, datetime.timedelta(hours=1)) for p in ("pa", "pb")])
+        return self.start(**kw)["run"]["run_id"]
+
+    def test_deferred_first_launch_uses_same_startup_fallback(self):
+        rid = self.wait_for_pool()
+        self.set_quota(HEALTHY)
+        with mock.patch.object(quota_runs, "_execute", side_effect=[
+                RunnerResult("", status="failed", error_code="billing_error", is_error=True),
+                RunnerResult("done", session_id="second")]) as run:
+            result = self.resume(NOW + datetime.timedelta(hours=2))
+        self.assertEqual([c.args[0].host for c in run.call_args_list], ["hosta", "hostb"])
+        self.assertEqual([c.args[1].prompt for c in run.call_args_list], ["do the thing"] * 2)
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["pool"], row["session_id"], row["attempts"]),
+                         ("ready", "pb", "second", 0))
+        self.assertEqual(result["resumed"]["run"]["run_id"], rid)
+        self.assertEqual(len(self.store().list_runs()), 1)
+
+    def test_empty_refreshes_do_not_consume_attempts_or_prevent_later_launch(self):
+        self.init_timer_repo()
+        rid = self.wait_for_pool(scheduled=True, task_type="chore")
+        with mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("done")) as run:
+            for hour in (2, 4, 6, 8):
+                self.set_quota([bucket("pb", "5h", 0, datetime.timedelta(hours=hour+1))])
+                self.resume(NOW + datetime.timedelta(hours=hour))
+            row = self.store().get_run(rid)
+            self.assertEqual((run.call_count, row["attempts"], row["status"]), (0, 0, "waiting"))
+            self.set_quota(HEALTHY)
+            self.resume(NOW + datetime.timedelta(hours=10))
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual(self.store().get_run(rid)["status"], "ready")
+
+
+class StartupRoutingTest(Base):
+    """IT-5c37d79f.AC2 Only a rejection before work may move this launch to another pool."""
+
+    def test_runner_without_required_boundary_cannot_run_or_weaken_it(self):
+        runners = quota_runs.discover_runners(self.adapters)
+        seen = []
+
+        def locked(request):
+            seen.append(request)
+            from core.runner.port import UnsupportedRequest
+            raise UnsupportedRequest("cannot enforce required access")
+
+        with mock.patch.object(runners["hosta"], "build_argv", side_effect=locked), \
+                mock.patch.object(runners["hostb"], "build_argv", wraps=runners["hostb"].build_argv) as target, \
+                mock.patch.object(quota_runs, "discover_runners", return_value=runners):
+            result = self.start(write_access=False)
+            pinned = self.start(write_access=False, pool="pa")
+        self.assertEqual([r.write_access for r in seen], [False, False])
+        target.assert_called_once()
+        target_request = target.call_args.args[0]
+        self.assertIs(target_request.write_access, False)
+        self.assertEqual(target_request.tools, seen[0].tools)
+        self.assertEqual([x["host"] for x in self.calls()], ["hostb"])
+        self.assertEqual(result["run"]["pool"], "pb")
+        self.assertEqual(pinned["error"], "unsupported_request")
+        self.assertEqual(pinned["run"]["status"], "manual")
+
+    def test_read_only_request_cannot_add_write_tools(self):
+        runners = quota_runs.discover_runners(REPO / "adapters")
+        self.cfg["pools"]["pa"]["host"] = "claude-code"
+        with mock.patch.object(quota_runs, "discover_runners", return_value=runners), \
+                mock.patch.object(quota_runs, "_execute") as launch:
+            result = self.start(pool="pa", write_access=False, tools=("Edit",))
+            launch.assert_not_called()
+        self.assertEqual(result["error"], "unsupported_request")
+        self.assertEqual(result["run"]["status"], "manual")
+
+    def test_invalid_output_cannot_strand_a_claimed_slot(self):
+        result = self.start(out=str(self.work))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(result["run"]["status"], "manual")
+        self.assertEqual(result["error"], "start_failed")
+
+    def test_probe_error_is_excluded_in_pick_and_launch(self):
+        with mock.patch.object(quota_runs, "_call_read", side_effect=RuntimeError("offline")):
+            quota_runs.refresh_quota(self.state, self.cfg, root=self.adapters, now=NOW)
+        self.assertIsNone(quota_runs.quota_pick(self.state, self.cfg, "implement", now=NOW)["pool"])
+        self.assertFalse(self.start()["started"])
+        self.assertEqual(self.calls(), [])
+
+    def test_first_rejection_switches_once_on_same_row_without_reusing_session(self):
+        self.set_plan([{"out": {"status": "quota"}}, {"out": {"text": "done"}}])
+        result = self.start()
+        self.assertEqual([x["host"] for x in self.calls()], ["hosta", "hostb"])
+        self.assertEqual(len(self.store().list_runs()), 1)
+        row = self.store().get_run(result["run"]["run_id"])
+        self.assertEqual((row["status"], row["pool"], row["model"]), ("ready", "pb", "m-b"))
+        self.assertIsNone(row["session_id"])
+        self.assertEqual(result["pool"], "pb")
+        self.assertEqual(row["start_args"]["startup_failures"], [{"pool": "pa", "error": "quota"}])
+
+    def test_codex_structured_rejection_switches_only_before_tool_activity(self):
+        """[IT-5c37d79f] Exercise real JSONL parsing and dispatch with an offline subprocess."""
+        runners = quota_runs.discover_runners(self.adapters)
+        codex = quota_runs.discover_runners(REPO / "adapters")["codex"]
+        self.cfg["pools"]["pa"]["host"] = "codex"
+        runners["codex"] = codex
+        event = {"type": "item.started", "item": {"type": "command_execution", "id": "tool-1"}}
+        for error in ("service_unavailable", "insufficient_quota"):
+            for active in (False, True):
+                with self.subTest(error=error, active=active):
+                    events = ([event] if active else []) + [{"type": "turn.failed", "error": {"code": error}}]
+                    stdout = "\n".join(json.dumps(e) for e in events)
+                    argv = [sys.executable, "-c", "import sys; print(sys.argv[1]); sys.exit(1)", stdout]
+                    before = len(self.calls())
+                    with mock.patch.object(quota_runs, "discover_runners", return_value=runners), \
+                            mock.patch.object(codex, "build_argv", return_value=argv):
+                        row = self.start()["run"]
+                    self.assertEqual((row["pool"], row["status"]), ("pa", "manual") if active else ("pb", "ready"))
+                    self.assertEqual([c["host"] for c in self.calls()[before:]], [] if active else ["hostb"])
+
+    def test_billing_and_unavailable_switch_but_never_cycle(self):
+        with mock.patch.object(quota_runs, "_execute", side_effect=[
+                RunnerResult("", status="failed", error_code="billing_error"),
+                RunnerResult("", status="quota")]) as run:
+            result = self.start()
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(result["run"]["status"], "waiting")
+        with mock.patch.object(quota_runs, "_execute", side_effect=[
+                quota_runs.ExecFailure("spawn_failed"), RunnerResult("ok")]) as run:
+            self.assertEqual(self.start()["run"]["pool"], "pb")
+            self.assertEqual(run.call_count, 2)
+
+    def test_no_replay_after_work_or_other_errors(self):
+        for res in (RunnerResult("partial", status="quota"), RunnerResult("", status="quota", tool_calls=("Read",)),
+                    RunnerResult("", status="quota", session_id="session-with-unknown-progress"),
+                    RunnerResult("", status="quota", usage={"output_tokens": 23}),
+                    RunnerResult("", status="quota", cost_usd=0.001),
+                    RunnerResult("", status="quota", denials=({"tool": "write"},)),
+                    RunnerResult("", status="failed", error_message="billing_error"),
+                    RunnerResult("", status="failed", error_code="model_not_found")):
+            with mock.patch.object(quota_runs, "_execute", return_value=res) as run:
+                self.start()
+                self.assertEqual(run.call_count, 1)
+
+    def test_repro_result_blocks_automatic_replay(self):
+        """[IT-5c37d79f] Even an empty quota response can accompany a finished repro."""
+        def finish(*_):
+            (self.work / ".loome-repro.json").write_text("{}")
+            return RunnerResult("", status="quota")
+
+        with mock.patch.object(quota_runs, "_execute", side_effect=finish) as run:
+            out = self.start()
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(out["run"]["status"], "manual")
+        self.assertEqual(out["run"]["error_detail"], "quota_gate")
+
+    def test_no_fallback_when_pinned_or_disabled(self):
+        for kw in ({"pool": "pa"}, {}):
+            if not kw:
+                self.cfg["balancing"]["enabled"] = False
+            with mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("", status="quota")) as run:
+                self.start(**kw)
+                self.assertEqual(run.call_count, 1)
+
+
 class PickAndStatusTest(Base):
     def test_cross_host_review_and_reserve(self):
         quota_runs.refresh_quota(self.state, self.cfg, root=self.adapters, now=NOW)
@@ -719,6 +1287,70 @@ class CliTest(Base):
         self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)  # still unmigrated
         conn.close()
 
+    def test_timer_template_round_trip(self):
+        """[IT-5c37d79f] Only an explicit model task is dispatched from the two OS templates."""
+        self.init_timer_repo()
+        doc = (Path(__file__).resolve().parents[2] / "core/delivery-workflow/README.md").read_text()
+        doc = doc.split("## Scheduled model tasks", 1)[1]
+        job = plistlib.loads(doc.split("```xml\n", 1)[1].split("```")[0].encode())
+        cron = shlex.split(doc.split("```cron\n", 1)[1].split("```")[0].split(" ", 5)[5])
+        self.assertEqual(cron[:3], ["cd", job["WorkingDirectory"], "&&"])
+        self.assertEqual(job["ProgramArguments"], cron[3:])
+        paths = {"/path/to/python3": sys.executable, "/path/to/delivery.py": str(DELIVERY),
+                 "/path/to/project": str(self.work), "/path/to/prompt.txt": str(self.prompt)}
+        args = [paths.get(a, a) for a in cron[3:]]
+        self.assertEqual(args[:5], [sys.executable, "-B", str(DELIVERY), "run", "start"])
+        proc = subprocess.run(args, capture_output=True, text=True, env=self.env, cwd=self.work)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(self.calls()[0]["prompt"], self.prompt.read_text())
+        self.assertEqual(self.calls()[0]["host"], "hostb")
+        timer = self.store().get_run(json.loads(proc.stdout)["data"]["run"]["run_id"])
+        self.assertEqual(timer["kind"], "scheduled")
+
+    def test_timer_results_are_private_bounded_and_visible_from_run_list(self):
+        self.init_timer_repo()
+        text = "Tests did not run. mail a@example.invalid token=bogus-secret /Users/fixture/a " + "abc " * 2000
+        self.set_plan([{"out": {"text": text}}])
+        args = ("run", "start", "--scheduled", "--task-type", "chore", "--cwd", str(self.work),
+                "--prompt-file", str(self.prompt))
+        code, result = self.cli(*args)
+        self.assertEqual(code, 0, result)
+        summary = result["data"]["run"]["last_result"]["text"]
+        self.assertIn("Tests did not run", summary)
+        self.assertLessEqual(len(summary), 4000)
+        saved = self.store().get_run(result["data"]["run"]["run_id"])
+        self.assertEqual(saved["branch"], "timer")
+        self.assertEqual(self.cli("run", "list")[1]["data"]["runs"][0]["last_result"]["text"], summary)
+        for private in ("a@example.invalid", "bogus-secret", "/Users/fixture"):
+            self.assertNotIn(private, json.dumps(saved))
+        output = self.work / "results"
+        output.write_text("original")
+        self.assertNotEqual(self.cli(*args, "--out", str(output))[0], 0)
+        self.assertEqual(output.read_text(), "original")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_timer_cli_uses_the_chore_pool_and_an_independent_slot(self):
+        self.init_timer_repo()
+        self.store().open_background("busy", "implement")
+        args = ("run", "start", "--scheduled", "--task-type", "chore", "--cwd", str(self.work),
+                "--prompt-file", str(self.prompt))
+        before = self.tree()
+        code, reply = self.cli(*args, "--dry-run")
+        self.assertEqual(code, 0, reply)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(reply["data"]["pool"], "pb")
+        code, reply = self.cli(*args)
+        self.assertEqual(code, 0, reply)
+        self.assertTrue(reply["data"]["started"])
+        row = self.store().get_run(reply["data"]["run"]["run_id"])
+        self.assertEqual((row["kind"], row["status"]), ("scheduled", "ready"))
+        self.assertEqual(self.store().count("background"), 1)
+        self.assertTrue(row["start_args"]["dev_run"])
+        self.assertEqual(len(self.calls()), 1)
+        for conflict in (("--task-type", "implement"), ("--intake", "IN-fixture")):
+            self.assertNotEqual(self.cli(*args, *conflict)[0], 0)
+        self.assertEqual(len(self.calls()), 1)
+
     def test_run_start_accepts_impl_host_and_write_flags(self):
         code, env = self.cli("run", "start", "--task-type", "review", "--impl-host", "hosta", "--cwd",
                              str(self.work), "--prompt-file", str(self.prompt), "--dry-run")
@@ -756,6 +1388,61 @@ class SlotLimitTest(Base):
 
     def occupy(self):
         self.store().open_background("busy", "implement", status="running")
+
+    def test_timer_wrong_directory_or_changed_branch_refuses_to_launch(self):
+        with self.assertRaises(quota_runs.QuotaRunsError):
+            self.start(task_type="chore", scheduled=True)
+        self.init_timer_repo()
+        self.set_quota([bucket("pb", "5h", 0.0, datetime.timedelta(hours=1))])
+        rid = self.start(task_type="chore", scheduled=True)["run"]["run_id"]
+        subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/other"], cwd=self.work, check=True)
+        self.set_quota(HEALTHY)
+        self.resume(NOW + datetime.timedelta(hours=2))
+        self.assertEqual(self.store().get_run(rid)["error_code"], "head_moved")
+        self.assertEqual(self.calls(), [])
+
+    def test_timer_replaced_directory_same_branch_refuses_to_resume(self):
+        self.init_timer_repo()
+        self.set_plan([{"out": {"status": "quota", "session_id": "fake", "text": "limit",
+                                "resume_after": iso(NOW + datetime.timedelta(hours=1))}}])
+        rid = self.start(task_type="chore", scheduled=True)["run"]["run_id"]
+        self.work.rename(self.tmp / "old")
+        self.init_timer_repo()
+        self.resume(NOW + datetime.timedelta(hours=2))
+        self.assertEqual(self.store().get_run(rid)["status"], "manual")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_timer_resume_keeps_only_the_final_report(self):
+        self.init_timer_repo()
+        self.set_plan([{"out": {"status": "quota", "session_id": "fake", "text": "partial",
+                                "resume_after": iso(NOW + datetime.timedelta(hours=1))}},
+                       {"out": {"text": "Tests failed"}}])
+        self.start(task_type="chore", scheduled=True)
+        self.resume(NOW + datetime.timedelta(hours=2))
+        row = quota_runs.list_runs(self.state)["runs"][0]
+        self.assertEqual(row["last_result"]["text"], "Tests failed")
+        self.assertEqual(row["status"], "ready")
+
+    def test_timer_quota_resume_skips_a_blocked_development_queue(self):
+        self.init_timer_repo()
+        self.set_quota([bucket(pool, "5h", 0.0, datetime.timedelta(hours=1)) for pool in ("pa", "pb")])
+        development = self.start()["run"]["run_id"]
+        timer = self.start(task_type="chore", scheduled=True)["run"]["run_id"]
+        self.occupy()
+        self.set_quota(HEALTHY)
+        self.resume(NOW + datetime.timedelta(hours=2))
+        self.assertEqual(self.store().get_run(development)["status"], "waiting")
+        self.assertEqual(self.store().get_run(timer)["status"], "ready")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_timer_slots_are_bounded_and_do_not_block_development(self):
+        self.init_timer_repo()
+        self.store().open_background("other", "chore", scheduled=True)
+        timer = self.start(task_type="chore", scheduled=True)
+        self.assertEqual(timer["queue_reason"], "no_slot")
+        self.assertEqual(self.store().get_run(timer["run"]["run_id"])["kind"], "scheduled")
+        self.assertTrue(self.start()["started"])
+        self.assertEqual(len(self.calls()), 1)
 
     def test_ap_tick_ac20_run_start_stays_queued_without_a_free_slot(self):
         """[AP-TICK.AC20] no free slot: the row stays queued, nothing runs, then it starts once freed."""
@@ -826,6 +1513,207 @@ class SlotLimitTest(Base):
         self.assertFalse(chat.sandbox)
 
 
+class BackgroundWorkspaceTest(Base):
+    """IT-5c37d79f: a delayed launch or a replacement host must still target the original directory."""
+
+    def move_branch(self):
+        subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/other"], cwd=self.work, check=True)
+
+    def wait(self):
+        self.set_quota([bucket(p, "5h", 0, datetime.timedelta(hours=1)) for p in ("pa", "pb")])
+        rid = self.start()["run"]["run_id"]
+        self.set_quota(HEALTHY)
+        return rid
+
+    def assert_blocked(self, rid, code):
+        with mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("done")) as launch:
+            self.resume(NOW + datetime.timedelta(hours=2))
+            launch.assert_not_called()
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["error_code"]), ("manual", code))
+
+    def _change_during_probe(self, *, scheduled=False, deferred=False):
+        self.init_timer_repo()
+        self.cfg["task_types"]["chore"] = ["pa", "pb"]
+        if deferred:
+            self.set_quota([bucket(p, "5h", 0, datetime.timedelta(hours=1)) for p in ("pa", "pb")])
+            rid = self.start(scheduled=scheduled, task_type="chore")["run"]["run_id"]
+            self.set_quota(HEALTHY)
+        refresh = quota_runs.ensure_snapshot
+
+        def mutate(*args, **kwargs):
+            self.move_branch()
+            return refresh(*args, **kwargs)
+
+        with mock.patch.object(quota_runs, "ensure_snapshot", side_effect=mutate), \
+                mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("done")) as launch:
+            if deferred:
+                self.resume(NOW + datetime.timedelta(hours=2))
+            else:
+                rid = self.start(scheduled=scheduled, task_type="chore")["run"]["run_id"]
+            launch.assert_not_called()
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["error_code"]), ("manual", "head_moved"))
+
+    def test_unmanaged_timer_never_offers_to_remove_the_project(self):
+        import autopilot
+        self.init_timer_repo()
+        self.set_plan([{"out": {"status": "failed"}}])
+        rid = self.start(task_type="chore", scheduled=True)["run"]["run_id"]
+        row = self.store().get_run(rid)
+        items = autopilot._Items(self.state, {}, NOW)
+        with mock.patch.object(items, "open", side_effect=lambda **kw: kw):
+            notice = items.h6(row, row["error_code"])
+        self.assertEqual(notice["choices"], [autopilot.KEEP_FOLDER])
+        self.assertEqual(notice["recommended"], autopilot.KEEP_FOLDER)
+        self.assertNotIn(autopilot.SAVE_AND_REMOVE, notice["body"])
+
+    def test_new_background_checks_branch_after_probe(self):
+        self._change_during_probe()
+
+    def test_new_timer_checks_branch_after_probe(self):
+        self._change_during_probe(scheduled=True)
+
+    def test_deferred_timer_checks_branch_after_probe(self):
+        self._change_during_probe(scheduled=True, deferred=True)
+
+    def test_timer_rechecks_branch_after_rejection(self):
+        self.init_timer_repo()
+        self.cfg["task_types"]["chore"] = ["pa", "pb"]
+
+        def reject(*args):
+            self.move_branch()
+            return RunnerResult("", status="failed", error_code="billing_error")
+
+        with mock.patch.object(quota_runs, "_execute", side_effect=reject) as launch:
+            result = self.start(scheduled=True, task_type="chore")
+        self.assertEqual(launch.call_count, 1)
+        self.assertEqual(result["run"]["status"], "manual")
+        self.assertEqual(result["run"]["pool"], "pa")
+
+    def test_quota_refresh_cannot_hide_a_branch_change(self):
+        self.init_timer_repo()
+        rid = self.wait()
+        refresh = quota_runs.ensure_snapshot
+
+        def mutate(*args, **kw):
+            self.move_branch()
+            return refresh(*args, **kw)
+
+        with mock.patch.object(quota_runs, "ensure_snapshot", side_effect=mutate):
+            self.assert_blocked(rid, "head_moved")
+
+    def test_legacy_checkout_without_branch_cannot_auto_launch(self):
+        self.init_timer_repo()
+        rid = self.wait()
+        args = self.store().get_run(rid)["start_args"]
+        args.pop("directory_id", None)
+        self.store().set_fields(rid, branch=None, start_args=args)
+        self.assert_blocked(rid, "head_unreadable")
+
+    def test_deferred_launch_rechecks_branch(self):
+        self.init_timer_repo()
+        rid = self.wait()
+        self.move_branch()
+        self.assert_blocked(rid, "head_moved")
+
+    def test_restart_in_replacement_repo_on_same_branch_is_blocked(self):
+        self.init_timer_repo()
+        rid = self.wait()
+        self.work.rename(self.tmp / "old")
+        self.init_timer_repo()
+        self.assert_blocked(rid, "head_unreadable")
+
+    def test_replacement_even_outside_git_is_blocked(self):
+        rid = self.wait()
+        self.work.rename(self.tmp / "old")
+        self.work.mkdir()
+        self.assert_blocked(rid, "head_unreadable")
+
+    def test_previously_plain_directory_cannot_become_a_checkout(self):
+        rid = self.wait()
+        self.init_timer_repo()
+        self.assert_blocked(rid, "head_unreadable")
+
+    def detach(self):
+        self.init_timer_repo()
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "-q", "--allow-empty", "-m", "test"], cwd=self.work, check=True)
+        subprocess.run(["git", "checkout", "-q", "--detach"], cwd=self.work, check=True)
+
+    def test_only_the_initial_direct_read_can_use_a_stable_detached_head(self):
+        self.detach()
+        result = self.start(task_type="review", write_access=False)
+        self.assertEqual(result["run"]["status"], "ready")
+        with mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("", status="quota")) as run:
+            rejected = self.start(task_type="review", write_access=False)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(rejected["run"]["status"], "manual")
+
+    def test_detached_direct_write_requires_a_fresh_standalone_launch(self):
+        self.detach()
+        result = self.start(pool="pa")
+        self.assertEqual(result["run"]["status"], "ready")
+        self.assertEqual(self.start(intake="IN-1")["run"]["status"], "manual")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_detached_launch_must_still_target_the_same_commit(self):
+        self.detach()
+        refresh = quota_runs.ensure_snapshot
+
+        def change_revision(*args, **kwargs):
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "commit", "-q", "--allow-empty", "-m", "other"], cwd=self.work, check=True)
+            return refresh(*args, **kwargs)
+
+        with mock.patch.object(quota_runs, "ensure_snapshot", side_effect=change_revision):
+            for task in ("review", "implement"):
+                result = self.start(task_type=task)
+                self.assertEqual((result["run"]["status"], self.calls()), ("manual", []))
+
+    def test_detached_head_is_not_a_plain_directory(self):
+        self.detach()
+        self.assert_blocked(self.wait(), "head_unreadable")
+
+    def test_quota_switch_rechecks_real_branch(self):
+        self.init_timer_repo()
+        rid = self.stop_for_quota()["run"]["run_id"]
+        self.move_branch()
+        self.resume(NOW)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.store().get_run(rid)["error_code"], "head_moved")
+
+    def test_startup_switch_refuses_new_branch(self):
+        self.init_timer_repo()
+
+        def reject(*args):
+            self.move_branch()
+            return RunnerResult("", status="failed", error_code="billing_error")
+
+        with mock.patch.object(quota_runs, "_execute", side_effect=reject) as launch:
+            result = self.start()
+        self.assertEqual(launch.call_count, 1)
+        self.assertEqual(result["run"]["status"], "manual")
+        self.assertEqual(result["run"]["pool"], "pa")
+
+    def test_queued_launch_rechecks_branch_before_adoption(self):
+        self.init_timer_repo()
+        with mock.patch.object(quota_runs.slots, "claim", return_value=False):
+            rid = self.start()["run"]["run_id"]
+        store = self.store()
+        row = store.get_run(rid)
+        store.transition(rid, ["queued"], "running", pid=None)
+        self.move_branch()
+        with self.assertRaises(quota_runs.QuotaRunsError):
+            self.start(run_id=rid, nonce=quota_runs._nonce_of(row))
+        self.assertEqual((store.get_run(rid)["status"], self.calls()), ("manual", []))
+
+    def test_plain_directory_still_launches_after_wait(self):
+        rid = self.wait()
+        self.resume(NOW + datetime.timedelta(hours=2))
+        self.assertEqual((self.store().get_run(rid)["status"], len(self.calls())), ("ready", 1))
+
+
 class AdoptionTest(Base):
     """[AP-TICK.AC24-28] the tick claims a row and launches `run start|resume` with a nonce."""
 
@@ -836,6 +1724,22 @@ class AdoptionTest(Base):
         if session:
             self.store().record_session(run_id, session_id=session)
         return run_id
+
+    def test_unpinned_crash_restarts_on_eligible_pool_in_fresh_session(self):
+        """[IN-06c86386.AC1] A sessionless crash can move to the available host."""
+        self.init_timer_repo()
+        self.work = self.work.resolve()
+        rid = self.claimed(host="hosta", pool="pa", model="m-a", worktree=str(self.work),
+                           branch="timer")
+        self.cfg["pools"]["pa"]["enabled"] = False
+        self.set_plan([{"out": {"text": "recovered", "session_id": "new-session"}}])
+        out = self.start(run_id=rid, nonce="n1", write_access=False)
+        self.assertTrue(out["started"])
+        call, = self.calls()
+        self.assertEqual((call["host"], call["resume"]), ("hostb", "-"))
+        row = self.store().get_run(rid)
+        self.assertEqual((row["session_id"], row["pool"], row["status"]), ("new-session", "pb", "ready"))
+        self.assertFalse(row["start_args"]["write_access"])
 
     def test_ap_tick_ac24_start_run_adopts_a_claimed_row_once(self):
         """[AP-TICK.AC24] a matching nonce adopts the row, records the launcher, runs it and ends it `ready`."""
@@ -894,6 +1798,24 @@ class AdoptionTest(Base):
         self.assertTrue(out["resumed"]["started"], out)
         self.assertEqual(self.store().get_run(rid)["status"], "ready")
         self.assertIn("carry on", json.dumps(self.calls()))
+
+    def test_late_quota_failure_does_not_overwrite_a_stopped_run(self):
+        """[IT-5c37d79f] A late result must not replace a terminal decision."""
+        rid = self.claimed()
+        self.store().transition(rid, ["running"], "manual", error_code="stopped")
+        quota_runs._manual(self.store(), rid, "quota_gate", "n1")
+        self.assertEqual(self.store().get_run(rid)["error_code"], "stopped")
+
+    def test_resume_message_never_runs_disabled_host(self):
+        """[IT-5c37d79f] A reply to an old run must respect the current allowlist."""
+        rid = self.claimed(session="saved", host="hosta", pool="pa")
+        self.cfg["pools"]["pa"]["enabled"] = False
+        with mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("should not run")) as run:
+            result = quota_runs.resume_run(self.state, self.cfg, rid, str(self.prompt), nonce="n1",
+                                           now=NOW, root=self.adapters)
+        run.assert_not_called()
+        self.assertEqual(result["resumed"]["error"], "pool_disabled")
+        self.assertEqual(self.store().get_run(rid)["status"], "manual")
 
     def test_ap_tick_ac27_cli_run_id_and_nonce_flow_through_delivery(self):
         """[AP-TICK.AC27] `run start --run-id --nonce` and `run resume` parse and reject a bad claim with a usage error."""

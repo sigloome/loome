@@ -7,9 +7,9 @@ metadata:
 
 # Managing a user's own extensions
 
-Every loome user, not only the owner, can plug in their own add-ons. They live in that user's env repo (the person layer), never in a project repo, so colleagues never get them. The design and its reasons are in loome `docs/decisions.md` under "2026-11-28 (user extensions …)"; the format is in `install/README.md`, "User extensions".
+Every loome user, not only the owner, can plug in their own add-ons. They live in that user's env repo (the person layer), never in a project repo, so colleagues never get them. Design: `docs/decisions.md` ("2026-11-28 (user extensions …)"); format: `install/README.md` ("User extensions").
 
-`<loome>` below is the user install, `~/.loome/`; `<src>` is a loome source checkout. `list` and `check` also run from `<loome>/install/loome.py`. The other commands need `<src>`, like restore.
+`<loome>` below is the user install, `~/.loome/`; `<src>` is a loome source checkout. `list` and `check` run from `<loome>/install/loome.py`. Mutating commands (`add`, `enable`, `disable`, `remove`) run from `<src>`, like `restore`.
 
 ## Pick the kind
 
@@ -22,30 +22,17 @@ Every loome user, not only the owner, can plug in their own add-ons. They live i
 | Any of the above maintained in someone else's git repo | `external` | `ext add external NAME --git URL --ref COMMIT [--path SUBDIR] [--of skill\|rule]` |
 
 - Events: `session_start`, `pre_tool_use`, `post_tool_use`, `user_prompt_submit`, `stop`, `session_end`.
-- `--hosts claude-code,codex` limits where it shows up. Leave it out for all hosts.
-- Secrets are names only. In a connector, write `{"secret": "NAME"}`. The value goes in `~/.loome/secrets.env` or a configured store, never in the env repo.
-- A hook keeps its state in `$LOOME_EXT_STATE`, never next to its script. Restore replaces `~/.loome/user/` as a whole.
+- `--hosts claude-code,codex` limits where a skill or hook shows up (omit for all hosts).
+- Hook runtime state goes in `$LOOME_EXT_STATE`, never next to the script (restore replaces `~/.loome/user/` as a whole).
 
-## Steps
+## Rubric
 
-1. Run `python3 <loome>/install/loome.py ext list` to see what exists. For an existing extension, use `enable`, `disable` or `remove` instead of adding it again.
-2. Choose a lower-case name that is not a loome skill or hook. `ext add` refuses a clash.
-3. Run the `ext add …` command from `<src>`.
-   - Pass `--person <env repo checkout>` the first time. Later runs reuse the one the last restore used.
-   - The command writes the content and the `extensions.json` entry into the env repo, then lands and renders them on this machine (a restore of the last environment).
-   - Exit 3 means only that a secret is missing. Tell the user its name.
-4. Commit and push the env repo: that is what makes the change portable. Ask before pushing if the repo is shared.
-5. Run `python3 <loome>/install/loome.py ext check` (add `--repo <clone>` for a project) and fix the problems it reports.
-
-## External extensions
-
-loome records an external but does not install it. When `ext check` or doctor says `not recovered`, run the `git clone … && git … checkout --detach <ref>` command it prints. Then run `python3 <src>/install/loome.py install` to link it. To update one, re-add it with the new `--ref` after `ext remove`.
-
-## Things that look wrong but are expected
-
-- A project can deny extensions in its `.loome/config/loome.json` (`user_extensions.deny`, by name or `kind:<kind>`).
-  - Hooks and rules switch off by themselves there.
-  - Skills and connectors are still loaded by the host, and doctor warns about them. Disable them while working in that project if the user agrees.
-- If a project has a skill with the same name, the host picks one. Rename the user's extension.
-- The `bot` environment leaves every personal extension out.
-- If restore refuses because `~/.loome/user/` "was changed after the last restore", someone edited the landed copy. Copy those files into the env repo (or use `ext add --from`), then run restore again.
+| ID | Check | What passes | When it applies | Level |
+| --- | --- | --- | --- | --- |
+| `EXT-1` | Inspect before mutating | Run `python3 <loome>/install/loome.py ext list` first; for an existing extension use `enable`, `disable`, or `remove` instead of re-adding | Every extension change | Must |
+| `EXT-2` | Valid, clash-free name | Use a lower-case name (`a-z`, `0-9`, `.`, `_`, `-`) that does not clash with a loome skill or hook; if a project skill shares the name, rename the user's extension | Adding or renaming an extension | Must |
+| `EXT-3` | Secrets by name only | Connectors reference secrets as `{"secret": "NAME"}` and never store raw values in the env repo; on exit `3` tell the user which secret name to set in `~/.loome/secrets.env` or their secret store | Adding or updating a connector | Must |
+| `EXT-4` | Auto-sync env repo on mutation | Run `python3 <src>/install/loome.py ext add\|enable\|disable\|remove …` (`--person <env repo>` on first run; later runs reuse the recorded one). By default it updates the env repo, restores this machine, commits only the paths changed by this extension action (leaving other uncommitted work in the env repo untouched), and pushes to the env repo's upstream. Pass `--no-push` to keep the commit local; with no upstream or `sync.push=false` it commits locally without pushing | Every `ext add`, `enable`, `disable`, or `remove` | Must |
+| `EXT-5` | Multi-device pull and conflict safety | Other machines pulling the env repo via `loome sync` or the background stop hook automatically restore unapplied person-layer config (`extensions.json`, `skills/`, `rules/`, `hooks/`, `connectors.json`, `environments/`) and refresh host pointers when there are no conflicts. When `~/.loome/user/` has local hand-edits or a host file conflicts, auto-restore refuses without overwriting and reports the `restore` command; copy hand-edits into the env repo before restoring. `bot` environments never auto-apply personal extensions | Syncing personal extensions across machines | Must |
+| `EXT-6` | Recover external checkouts explicitly | `ext add external` records the manifest entry only; when `ext check` or `doctor` reports `not recovered`, run the quoted `git clone … && git … checkout --detach <ref>` command it prints, then run `python3 <src>/install/loome.py install`. Update an external by removing and re-adding with the new `--ref` | Managing `external` extensions | Must |
+| `EXT-7` | Verify after change | Run `python3 <loome>/install/loome.py ext check` (with `--repo <clone>` in a project) and fix any reported problems; note that project `user_extensions.deny` turns hooks/rules off automatically and warns for globally loaded skills/connectors | After every extension change | Must |

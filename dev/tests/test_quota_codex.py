@@ -58,6 +58,59 @@ class CodexResumeTest(unittest.TestCase):
 
 
 class CodexParseTest(unittest.TestCase):
+    def test_transient_error_before_terminal_success(self):
+        """[IT-5c37d79f] Retry diagnostics are not a terminal error after recovery."""
+        error = {"type": "error", "message": "temporary transport error"}
+        completed = {"type": "turn.completed", "usage": {"output_tokens": 2}}
+        message = {"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}
+        parse = codex_runner.CodexRunner().parse_output
+        result = parse(_lines(error, message, completed))
+        self.assertEqual((result.status, result.error_message, result.text), ("done", "", "ok"))
+        self.assertFalse(parse(_lines(error, message, {"type": "turn.completed"})).is_error)
+        self.assertFalse(parse(_lines(dict(error, code="ECONNRESET"), message, completed)).is_error)
+        self.assertTrue(parse(_lines(error, message, completed), exit_code=1).is_error)
+        self.assertTrue(parse(_lines(error, message)).is_error)
+        self.assertTrue(parse(_lines(completed, error)).is_error)
+        self.assertTrue(parse(_lines({"type": "turn.failed"}, completed)).is_error)
+        self.assertEqual(parse(_lines({"type": "error", "code": "usage_limit_reached"},
+                                      completed)).status, "quota")
+
+    def test_tool_work_without_thread_start_prevents_replaying_the_prompt(self):
+        """[IT-5c37d79f] A tool may already have side effects even if only its start survived."""
+        for event in ("item.started", "item.updated", "item.completed"):
+            for kind in ("command_execution", "file_change", "mcp_tool_call", "web_search",
+                         "collab_tool_call", "dynamic_tool_call", "function_call", "custom_tool_call"):
+                with self.subTest(event=event, kind=kind):
+                    out = _lines({"type": event, "item": {"type": kind, "command": "private"}},
+                                 {"type": "turn.failed", "error": {"code": "rate_limit_exceeded"}})
+                    res = codex_runner.CodexRunner().parse_output(out, exit_code=1)
+                    self.assertEqual((res.status, res.session_id, res.text), ("quota", None, ""))
+                    self.assertEqual(res.tool_calls, (kind,))
+
+    def test_tool_lifecycle_is_counted_once_and_never_copies_arguments(self):
+        """[IT-5c37d79f] Keep only structural tool types in the run evidence."""
+        item = {"id": "item_1", "type": "command_execution", "command": "private"}
+        out = _lines({"type": "item.started", "item": item},
+                     {"type": "item.completed", "item": item},
+                     {"type": "item.completed", "item": {**item, "id": "item_2"}},
+                     {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}})
+        res = codex_runner.CodexRunner().parse_output(out)
+        self.assertEqual(res.tool_calls, ("command_execution", "command_execution"))
+        self.assertEqual((res.status, res.text), ("done", "done"))
+
+    def test_service_codes_without_messages_survive_but_prose_is_not_a_code(self):
+        """[IT-5c37d79f] Only structured rejections can trigger a startup fallback."""
+        for code in ("service_unavailable", "overloaded_error", "billing_error",
+                     "billing_hard_limit_reached", "insufficient_quota"):
+            for key in ("code", "type"):
+                with self.subTest(code=code, key=key):
+                    out = _lines({"type": "turn.failed", "error": {key: code}})
+                    res = codex_runner.CodexRunner().parse_output(out, exit_code=1)
+                    self.assertEqual((res.error_code, res.status, res.tool_calls), (code, "failed", ()))
+        out = _lines({"type": "error", "message": "service_unavailable"})
+        self.assertEqual(codex_runner.CodexRunner().parse_output(out, exit_code=1).error_code, "")
+
+
     def test_session_id_captured(self):
         res = codex_runner.parse_jsonl(_lines({"type": "thread.started", "thread_id": "thr-9"}).splitlines())
         self.assertEqual(res.session_id, "thr-9")

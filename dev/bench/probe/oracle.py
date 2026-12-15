@@ -136,8 +136,10 @@ class Oracle:
         self.post_setup = post_setup
         self.secrets_env = secrets_env
         # Grader env, as run_matrix.py passes it (real HOME, bench code on LOOME_BENCH_CODE).
+        # Oracle always runs in offline stub judge mode for zero-quota deterministic checks.
         self.genv = env or {"PATH": os.environ.get("PATH", ""), "LOOME_BENCH_CODE": str(BENCH),
-                            "HOME": str(Path.home()), "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+                            "HOME": str(Path.home()), "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+                            "LOOME_BENCH_JUDGE_MODE": "stub"}
 
     def build_argv(self, arm, task_dir, out):
         argv = [sys.executable, str(BUILD), "--arm", arm, "--task", str(task_dir), "--out", str(out),

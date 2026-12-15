@@ -97,6 +97,14 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(strip(m), strip(m2))
         self.assertEqual(fm.drift(m, self.tds(), LOOME_SRC, self.ws), ([], []))
 
+    def test_manifest_pins_judge(self):
+        m = fm.load_manifest(self.freeze())
+        self.assertIn("judge_fingerprint", m["run"])
+        p = self.run_matrix("--manifest", str(Path(self.tmp.name) / "m.json"), "--judge-model", "different")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("judge", p.stderr)
+        self.assertFalse((Path(self.tmp.name) / "arms").exists())
+
     def test_refuses_overwrite_and_edited_manifest(self):
         out = self.freeze()
         self.assertEqual(fm.main(["--tasks", "*", "--k", "5", "--model", "x", "--out", str(out), "--workspace-src", str(self.ws)]), 2)

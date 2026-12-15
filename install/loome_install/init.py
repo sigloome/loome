@@ -896,15 +896,19 @@ def _reconcile_trigger_note(mode: str, project_slug: str, target: Path) -> str:
                 "(change with --reconcile-trigger)")
     if mode == "launchd":
         return (f"reconcile trigger (launchd, print only — not installed): save "
-                f"~/Library/LaunchAgents/com.loome.reconcile.plist running "
+                f"~/Library/LaunchAgents/com.loome.reconcile.plist with WorkingDirectory {target.resolve()} running "
                 f"`python3 -B ~/.loome/core/delivery-workflow/delivery.py --config {shlex.quote(str(cfg_path))} "
                 "feedback reconcile` and load with "
                 "`launchctl load -w ~/Library/LaunchAgents/com.loome.reconcile.plist` "
                 "(plist template in reconciling-feedback skill)")
     if mode == "cron":
+        command = (f"cd {shlex.quote(str(target.resolve()))} && "
+                   '/usr/bin/python3 -B "$HOME/.loome/core/delivery-workflow/delivery.py" '
+                   f"--config {shlex.quote(str(cfg_path))} feedback reconcile >/dev/null 2>&1")
+        if "\n" in command or "\r" in command:
+            return "Cannot print a crontab entry for paths containing CR or LF."
         return ("reconcile trigger (cron, print only — not installed): add to `crontab -e`: "
-                '0 9 * * * /usr/bin/python3 -B "$HOME/.loome/core/delivery-workflow/delivery.py" '
-                f"--config {shlex.quote(str(cfg_path))} feedback reconcile >/dev/null 2>&1")
+                "0 9 * * * " + command.replace("%", r"\%"))
     return ("reconcile trigger (manual): run the reconciling-feedback skill on demand "
             "(reconcile is idempotent; change with --reconcile-trigger)")
 

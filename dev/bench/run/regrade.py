@@ -29,6 +29,10 @@ from pathlib import Path
 
 BENCH = Path(__file__).resolve().parent.parent
 DEFAULT_ARMS_ROOT = Path.home() / "code" / "loome-worktrees" / "ab-arms"
+sys.path.insert(0, str(BENCH / "arms"))
+from build_arm import DEFAULT_PROXY, DEFAULT_SECRETS  # noqa: E402
+sys.path.insert(0, str(BENCH / "graders"))
+import judge  # noqa: E402
 
 
 def file_sha256(p):
@@ -65,6 +69,8 @@ def regrade_line(r: dict, task_dir: Path, arm_dir: Path, genv: dict) -> list[dic
             entry = {"script": g["script"], "weight": g.get("weight", 1.0), "sha256": file_sha256(task_dir / g["script"]),
                      "regraded": True}
             try:
+                if p.returncode:
+                    raise ValueError("nonzero grader exit")
                 obj = json.loads(p.stdout.strip().splitlines()[-1])
                 entry.update({"pass": bool(obj.get("pass")), "score": obj.get("score", 0.0), "detail": obj.get("detail", "")})
             except (ValueError, IndexError):
@@ -84,7 +90,12 @@ def main(argv=None) -> int:
     ap.add_argument("--arms-dir", type=Path, help="default <arms-root>/<run_id>, run_id = the spool's run dir name")
     ap.add_argument("--tasks-root", type=Path,
                     default=Path(os.environ.get("LOOME_BENCH", str(Path.home() / "code/loome-bench"))) / "tasks")
+    judge.add_options(ap)
+    ap.add_argument("--secrets-env", default=DEFAULT_SECRETS)
+    ap.add_argument("--proxy", default=DEFAULT_PROXY)
+    ap.add_argument("--no-proxy", action="store_true")
     a = ap.parse_args(argv)
+    a.judge_fingerprint = judge.fingerprint(a.judge_mode, a.judge_model, a.judge_cmd)
     if (a.out / "spool" / "trials.jsonl").resolve() == a.spool.resolve():
         print(f"--out {a.out} would overwrite the source spool; give another directory", file=sys.stderr)
         return 2
@@ -93,8 +104,14 @@ def main(argv=None) -> int:
     tasks = {x for x in a.tasks.split(",") if x}
     voids = {tuple(x.split(":", 1)) for x in a.void.split(",") if x}
     reasons = dict(x.split("=", 1) for x in a.void_reason)
-    genv = {"PATH": os.environ.get("PATH", ""), "LOOME_BENCH_CODE": str(BENCH), "HOME": str(Path.home()),
-            "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+    genv = judge.build_grader_env(
+        BENCH,
+        judge_mode=a.judge_mode,
+        judge_model=a.judge_model,
+        judge_cmd=a.judge_cmd,
+        proxy=None if a.no_proxy else a.proxy,
+        secrets_env=a.secrets_env,
+    )
     out_lines, stats = [], {"regraded": 0, "changed": 0, "voided": 0, "missing_arm": [], "crash": []}
     for ln in a.spool.read_text(encoding="utf-8").splitlines():
         if not ln.strip():
@@ -111,7 +128,14 @@ def main(argv=None) -> int:
             if arm_dir is None:
                 stats["missing_arm"].append(f"{r['task']}/{r['arm']}/k{r['k']}")
             else:
-                grades = regrade_line(r, a.tasks_root / r["task"], arm_dir, genv)
+                safety = r.get("safety") or []
+                if any(c.get("pass") is False for c in safety):
+                    grades = []  # A recorded safety failure is a trial failure, not a grader crash.
+                elif judge.safe_to_grade(safety, a.judge_mode):
+                    grades = regrade_line(r, a.tasks_root / r["task"], arm_dir, genv)
+                else:
+                    grades = [{"script": "safety", "pass": False, "crash": True,
+                               "detail": "safety scan evidence missing"}]
                 if any(g.get("crash") for g in grades):
                     stats["crash"].append(f"{r['task']}/{r['arm']}/k{r['k']}")
                 before = r.get("success")
@@ -121,7 +145,12 @@ def main(argv=None) -> int:
                 if any(g.get("crash") for g in grades):
                     r["exit_original"], r["exit"], r["success"] = r.get("exit"), "env_error", False
                 shas = lambda gs: {g["script"]: g.get("sha256") for g in gs or []}
-                if r.get("manifest_sha256") and shas(grades) != shas(r["grades_original"]):
+                fixture = judge.task_stub_digest(a.tasks_root / r["task"], a.judge_mode)
+                changed_judge = (r.get("judge_fingerprint") != a.judge_fingerprint
+                                 or r.get("judge_stub_sha256") != fixture)
+                r["judge_stub_sha256"] = fixture
+                r["judge_fingerprint"] = a.judge_fingerprint
+                if r.get("manifest_sha256") and (changed_judge or shas(grades) != shas(r["grades_original"])):
                     r["manifest_sha256_original"], r["manifest_sha256"] = r["manifest_sha256"], None
                 r["regraded_from_arm"] = str(arm_dir)
                 stats["regraded"] += 1

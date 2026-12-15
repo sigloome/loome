@@ -119,3 +119,33 @@ Links: intake `led_to` iteration; intake `derived_from` intake/iteration/task/de
 ## Data access
 
 `data.py` runs `core/store/loome_data.py` from the same loome tree, or the CLI named by `LOOME_DATA_CLI`. The database is the store's default (`<state-root>/data/loome.db`), or `--db` / `LOOME_DATA_DB`.
+
+## Scheduled model tasks
+
+These examples are for explicit local chores that need an agent. Replace the absolute paths, give the scheduler a PATH that includes the configured runners, and keep the prompt in a private persistent file. Use one label per job. First add `--dry-run` to the command to check the quota pool without starting a run. Both examples run at 09:00. Install at most one for a given job.
+
+```cron
+0 9 * * * cd /path/to/project && /path/to/python3 -B /path/to/delivery.py run start --scheduled --task-type chore --cwd /path/to/project --prompt-file /path/to/prompt.txt
+```
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.loome.scheduled.chore</string>
+  <key>WorkingDirectory</key><string>/path/to/project</string>
+  <key>ProgramArguments</key><array>
+    <string>/path/to/python3</string><string>-B</string><string>/path/to/delivery.py</string>
+    <string>run</string><string>start</string><string>--scheduled</string>
+    <string>--task-type</string><string>chore</string>
+    <string>--cwd</string><string>/path/to/project</string>
+    <string>--prompt-file</string><string>/path/to/prompt.txt</string>
+  </array>
+  <key>StartCalendarInterval</key><dict>
+    <key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer>
+  </dict>
+</dict></plist>
+```
+
+The project must be a Git working directory on a branch. The launcher and the runner use that same project so repository-local state resolution works. A queued or interrupted run checks the original directory and branch again. Preserve the prompt while a job is queued or waiting. Timer chores share `slots.scheduled` (default one). Each `run start` creates a separate occurrence, even when a previous occurrence is still waiting. For an existing quota wait, use the tick or `run resume-due` so the original run keeps its identity. Keep the autopilot tick enabled to drain queued jobs and quota waits. A host's built-in recurring task remains under that host's control.
+
+Read `last_result` in `delivery.py run list` for the bounded, redacted agent report. A `ready` row means the runner finished. Check the report for the task's actual outcome. Scheduled runs reject `--out`. These examples do not replace the existing local full-suite or feedback reconciliation commands. Both deterministic tasks still run directly under the OS scheduler, with no transcript or test output sent to a model.

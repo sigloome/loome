@@ -351,5 +351,233 @@ class PortabilityTests(ExtensionsTestCase):
         self.assertFalse((self.home / ".claude/skills/bob-notes").exists())
 
 
+class ExtAutoSyncTests(ExtensionsTestCase):
+    """[IT-5d48a84c.AC1] `loome ext` auto-commits only its own files and pushes to loome-env."""
+
+    def setUp(self):
+        super().setUp()
+        self.remote = self.tmp / "bob-env.git"
+        self.remote.mkdir()
+        sh(self.remote, "git", "init", "-q", "--bare", "-b", "main", env=self.env)
+        sh(self.person, "git", "init", "-q", "-b", "main", env=self.env)
+        sh(self.person, "git", "config", "user.email", "bob@example.invalid", env=self.env)
+        sh(self.person, "git", "config", "user.name", "bob", env=self.env)
+        (self.person / "README.md").write_text("# bob-env\n")
+        sh(self.person, "git", "add", "README.md", env=self.env)
+        sh(self.person, "git", "commit", "-qm", "init", env=self.env)
+        sh(self.person, "git", "remote", "add", "origin", str(self.remote), env=self.env)
+        sh(self.person, "git", "push", "-q", "-u", "origin", "main", env=self.env)
+        self.ok(self.loome("restore", "--env", "local", "--person", str(self.person)))
+
+    def _head(self, repo: Path, ref: str = "HEAD") -> str:
+        return sh(repo, "git", "rev-parse", ref, env=self.env).stdout.strip()
+
+    def _commit_files(self, repo: Path) -> set[str]:
+        out = sh(repo, "git", "show", "--pretty=", "--name-only", "HEAD", env=self.env).stdout
+        return {line.strip() for line in out.splitlines() if line.strip()}
+
+    def test_add_skill_excludes_source_ignored_files_from_commit_and_push(self):
+        """[IT-5d48a84c.AC1] Apply the original repository's excludes before copying."""
+        sh(self.src, "git", "init", "-q", env=self.env)
+        (self.src / ".gitignore").write_text(".env\nprivate/\n*.local\n!keep.local\n")
+        src = self.skill_src("clean")
+        (src / "docs/private").mkdir(parents=True)
+        for rel in (".env", "docs/.env", "docs/private/notes", "docs/other name.local"):
+            (src / rel).write_text("synthetic-private-test-value")
+        sh(self.src, "git", "add", "-f", "clean/docs/.env", env=self.env)
+        (src / "docs/keep.local").write_text("public")
+        self.ok(self.ext("add", "skill", "clean", "--from", str(src)))
+        expected = {"extensions.json", "skills/clean/SKILL.md", "skills/clean/docs/keep.local"}
+        for repo in (self.person, self.remote):
+            self.assertEqual(self._commit_files(repo), expected)
+        for root in (self.person, self.home / ".loome/user"):
+            self.assertEqual({str(p.relative_to(root)) for p in (root / "skills/clean").rglob("*")
+                              if p.is_file()}, expected - {"extensions.json"})
+
+    def test_add_skill_refuses_ignored_manifest_and_symlinks_before_copy(self):
+        sh(self.src, "git", "init", "-q", env=self.env)
+        (self.src / ".gitignore").write_text("hidden/SKILL.md\n")
+        before = self._head(self.remote)
+        for name in ("hidden", "linked", "root-link", "nested-repo"):
+            src = self.skill_src(name)
+            if name == "linked":
+                (src / "nested").mkdir()
+                (src / "nested/link").symlink_to(src / "SKILL.md")
+            elif name == "root-link":
+                link = self.tmp / "skill-link"
+                link.symlink_to(src, target_is_directory=True)
+                src = link
+            elif name == "nested-repo":
+                sh(src, "git", "init", "-q", "other", env=self.env)
+            proc = self.ext("add", "skill", name, "--from", str(src))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse((self.person / "skills" / name).exists())
+            self.assertEqual(self._head(self.person), before)
+            self.assertEqual(self._head(self.remote), before)
+
+    def test_ext_mutations_commit_only_own_files_and_push_to_remote(self):
+        # Unrelated unstaged and staged edits in loome-env must never leak into ext commits.
+        (self.person / "README.md").write_text("# dirty unstaged\n")
+        (self.person / "rules").mkdir(exist_ok=True)
+        (self.person / "rules/unrelated.md").write_text("- staged wip\n")
+        sh(self.person, "git", "add", "rules/unrelated.md", env=self.env)
+
+        # add skill
+        p = self.ok(self.ext("add", "skill", "bob-notes", "--from", str(self.skill_src("bob-notes"))))
+        self.assertIn("pushed", p.stdout)
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+        self.assertEqual(self._commit_files(self.person),
+                         {"extensions.json", "skills/bob-notes/SKILL.md"})
+        status = sh(self.person, "git", "status", "--porcelain", env=self.env).stdout
+        self.assertIn(" M README.md", status)
+        self.assertIn("A  rules/unrelated.md", status)
+
+        # disable skill
+        self.ok(self.ext("disable", "bob-notes"))
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+        self.assertEqual(self._commit_files(self.person), {"extensions.json"})
+
+        # enable skill
+        self.ok(self.ext("enable", "bob-notes"))
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+        self.assertEqual(self._commit_files(self.person), {"extensions.json"})
+
+        # remove skill
+        self.ok(self.ext("remove", "bob-notes"))
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+        self.assertEqual(self._commit_files(self.person),
+                         {"extensions.json", "skills/bob-notes/SKILL.md"})
+
+        # add rule & hook
+        rule = self.src / "hi.md"
+        rule.write_text("- Always greet Bob.\n")
+        self.ok(self.ext("add", "rule", "bob-hi", "--from", str(rule)))
+        self.assertEqual(self._commit_files(self.person), {"extensions.json", "rules/bob-hi.md"})
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+        script = self.src / "guard.py"
+        script.write_text(HOOK)
+        self.ok(self.ext("add", "hook", "bob-guard", "--from", str(script),
+                         "--event", "pre_tool_use", "--matcher", "Bash"))
+        self.assertEqual(self._commit_files(self.person),
+                         {"extensions.json", "hooks/bob-guard/guard.py"})
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+        # add connector with missing secret still commits & pushes and preserves exit 3
+        server = {"command": "npx", "args": ["bob-mcp"],
+                  "env": {"BOB_TOKEN": {"secret": "BOB_TOKEN"}}}
+        pc = self.ext("add", "connector", "bob-mcp", "--server", json.dumps(server))
+        self.assertEqual(pc.returncode, 3, pc.stdout + pc.stderr)
+        self.assertEqual(self._commit_files(self.person), {"extensions.json", "connectors.json"})
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+        # Unrelated dirty & staged files are still untouched after all actions.
+        status_after = sh(self.person, "git", "status", "--porcelain", env=self.env).stdout
+        self.assertIn(" M README.md", status_after)
+        self.assertIn("A  rules/unrelated.md", status_after)
+
+    def test_ext_refuses_to_publish_unrelated_edits_in_a_shared_manifest(self):
+        """[IT-5d48a84c.AC1] A partially staged manifest must stay exactly as the user left it."""
+        self.ok(self.ext("add", "skill", "bob-notes", "--from", str(self.skill_src("bob-notes"))))
+        manifest = self.person / "extensions.json"
+        data = json.loads(manifest.read_text())
+        data["extensions"]["bob-notes"]["description"] = "draft"
+        manifest.write_text(json.dumps(data))
+        sh(self.person, "git", "add", "extensions.json", env=self.env)
+        staged = manifest.read_text()
+        data["extensions"]["bob-notes"]["description"] = "more work"
+        manifest.write_text(json.dumps(data))
+        before = self._head(self.remote, "main")
+        result = self.ext("disable", "bob-notes")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("overlapping edits", result.stdout + result.stderr)
+        self.assertEqual(self._head(self.remote, "main"), before)
+        self.assertEqual(self._head(self.person), before)
+        self.assertEqual(manifest.read_text(), json.dumps(data))
+        self.assertEqual(sh(self.person, "git", "show", ":extensions.json", env=self.env).stdout, staged)
+        self.assertTrue((self.home / ".agents/skills/bob-notes").is_symlink())
+
+    def test_no_push_sync_push_false_and_no_upstream_commit_locally_only(self):
+        remote_before = self._head(self.remote, "main")
+        p1 = self.ok(self.ext("add", "skill", "local-only",
+                              "--from", str(self.skill_src("local-only")), "--no-push"))
+        self.assertIn("not pushed (--no-push)", p1.stdout)
+        self.assertEqual(self._head(self.remote, "main"), remote_before)
+        self.assertNotEqual(self._head(self.person), remote_before)
+
+        # sync.push=false commits locally without pushing.
+        cfg = self.home / ".loome/config/loome.json"
+        data = json.loads(cfg.read_text())
+        data["sync"] = {"push": False}
+        cfg.write_text(json.dumps(data))
+        head_mid = self._head(self.person)
+        p2 = self.ok(self.ext("disable", "local-only"))
+        self.assertIn("not pushed (sync.push is false)", p2.stdout)
+        self.assertNotEqual(self._head(self.person), head_mid)
+        self.assertEqual(self._head(self.remote, "main"), remote_before)
+
+        # No upstream: commits locally without error.
+        data["sync"] = {"push": True}
+        cfg.write_text(json.dumps(data))
+        sh(self.person, "git", "branch", "--unset-upstream", env=self.env)
+        head_mid2 = self._head(self.person)
+        p3 = self.ok(self.ext("enable", "local-only"))
+        self.assertIn("no upstream", p3.stdout)
+        self.assertNotEqual(self._head(self.person), head_mid2)
+        self.assertEqual(self._head(self.remote, "main"), remote_before)
+
+    def test_ext_rebase_host_conflict_reports_incomplete_restore(self):
+        """[IT-5d48a84c.AC3] A successful retry must surface a blocked local refresh."""
+        other = self.tmp / "upstream"
+        sh(self.tmp, "git", "clone", "-q", str(self.remote), str(other), env=self.env)
+        sh(other, "git", "config", "user.email", "bob@example.invalid", env=self.env)
+        sh(other, "git", "config", "user.name", "bob", env=self.env)
+        skill = other / "skills/conflict/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: conflict\ndescription: upstream\n---\n")
+        sh(other, "git", "add", "skills", env=self.env)
+        sh(other, "git", "commit", "-qm", "incoming", env=self.env)
+        sh(other, "git", "push", "-q", env=self.env)
+        blocker = self.home / ".agents/skills/conflict"
+        blocker.mkdir()
+        (blocker / "keep").write_text("local")
+        p = self.ext("add", "skill", "my-skill", "--from", str(self.skill_src("my-skill")))
+        self.assertIn("NEEDS YOU", p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertEqual((blocker / "keep").read_text(), "local")
+        self.assertEqual(self._head(self.person), self._head(self.remote))
+
+    def test_ext_push_rejection_preserves_local_commit(self):
+        """[IT-5d48a84c.AC2] A rejecting upstream is reported and the change is recoverable."""
+        before = self._head(self.remote)
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        p = self.ext("add", "skill", "local-only", "--from", str(self.skill_src("local-only")))
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("PROBLEM", p.stdout)
+        self.assertEqual(self._head(self.remote), before)
+        self.assertNotEqual(self._head(self.person), before)
+        self.assertEqual(self._commit_files(self.person), {"extensions.json", "skills/local-only/SKILL.md"})
+
+    def test_ext_push_rebase_auto_restores_remote_rule(self):
+        # Another machine pushes a new rule directly to the remote.
+        other = self.tmp / "other-clone"
+        sh(self.tmp, "git", "clone", "-q", str(self.remote), str(other), env=self.env)
+        sh(other, "git", "config", "user.email", "bob@example.invalid", env=self.env)
+        sh(other, "git", "config", "user.name", "bob", env=self.env)
+        (other / "rules").mkdir()
+        (other / "rules/from-other.md").write_text("- From another machine.\n")
+        sh(other, "git", "add", "rules/from-other.md", env=self.env)
+        sh(other, "git", "commit", "-qm", "other rule", env=self.env)
+        sh(other, "git", "push", "-q", "origin", "main", env=self.env)
+
+        p = self.ok(self.ext("add", "skill", "my-skill", "--from", str(self.skill_src("my-skill"))))
+        self.assertIn("pushed", p.stdout)
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+        self.assertTrue((self.home / ".loome/user/rules/from-other.md").is_file())
+        self.assertIn("From another machine.", self.session_context(self.outside))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -45,19 +45,46 @@ FINGERPRINT_KEYS = ("tool", "error_class", "command_head", "rule_id", "check_id"
 NO_SESSION_ENVS = ("bot", "cloud")
 
 # Redaction patterns (PV-2): secrets, auth headers, tokens, emails, phone numbers, home paths.
-_AUTH_HEADER_RE = re.compile(
-    r"(?i)(authorization[\s:=]+(?:(?:bearer|basic|token)\s+))[^\s\"',;]+"
+_SECRET_KEY = r"(?:token|secret|password|passwd|cookie|authorization|api[_-]?key|bearer|private[_-]?key)"
+# Multi-part HTTP credentials cannot be cropped at the first token. Mask the
+# entire field, including folded continuations and partially redacted old reports.
+_MULTI_FIELD_RE = re.compile(
+    r"""(?i)(\bcookie[ \t]*:|\bauthorization[ \t]*:(?=\s*(?:digest\b|<redacted>["',;])))"""
+    r"""\s*[^\r\n]*(?:\r?\n[ \t][^\r\n]*)*"""
 )
+# Identify quoted values before a token rule can consume the first word.
+# With no ':' or '=', avoid starting inside a value such as password=mysecret.
+_KEY_SEP = r"""(?:\\?["'])?[\s=:]+"""
+_QUOTED_VALUE_RE = re.compile(
+    rf"""(?i)(?:authorization{_KEY_SEP}[a-z][a-z0-9.!#$%&'*+^_~|-]*\s+"""
+    rf"""|{_SECRET_KEY}(?:\\?["'])?\s*[:=][\s=:]*"""
+    rf"""|(?<![\w.=-])[\w.-]*{_SECRET_KEY}\s+|bearer\s+)"""
+    # A quoted key after a scheme belongs to the next assignment.
+    rf"""(\\?["'])(?![\w.-]*{_SECRET_KEY}\1\s*[:=])"""
+)
+# Leave the next assignment for _SECRET_RE, even after a folded scheme.
+# Trailing '=' padding is part of the credential unless followed by a value.
+_ASSIGNMENT = rf"""[\w.-]*{_SECRET_KEY}["']?\s*[:=][\s"']+[^\s"',;:=]"""
+_AUTH_VALUE = (
+    r"""(?:\\?["']<redacted>\\?["']|"""
+    rf"""(?:["']\s*)?(?!{_ASSIGNMENT})"""
+    rf"""(?:[\w.-]*{_SECRET_KEY}\s+(?:["']\s*)?"""
+    rf"""(?![\w.-]*{_SECRET_KEY}[\s:="']|[\w.-]+:))?[^\s"',;]+)"""
+)
+_AUTH_HEADER_RE = re.compile(
+    rf"(?i)(authorization[\s:=\"']+)[a-z][a-z0-9.!#$%&'*+^_~|-]*\s+{_AUTH_VALUE}"
+)
+_SECRET_SEP = r"""(?:[\s=:"']|\\["'])+"""
 _SECRET_RE = re.compile(
-    r"(?i)((?:token|secret|password|passwd|cookie|authorization|api[_-]?key|bearer|private[_-]?key)"
-    r"[\s=:\"']+)[^\s\"',;]+"
+    rf"(?i)({_SECRET_KEY}{_SECRET_SEP})(?:bearer\s+{_AUTH_VALUE}|<redacted>(?=\\[\"'])|[^\s\"',;]+)"
 )
 _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{25,}|xox[baprs]-[A-Za-z0-9-]{16,})\b"
 )
 _LONG_SECRET_RE = re.compile(
-    r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{32,}\b"
+    r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)"
+    r"[A-Za-z0-9_-]{32,}(?![A-Za-z0-9_-])"
 )
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:1[3-9]\d{9}|\d{3}[-.\s]\d{3}[-.\s]\d{4})(?!\d)")
@@ -93,6 +120,45 @@ def parse_iso(value: str) -> dt.datetime:
     return parsed.astimezone(dt.timezone.utc)
 
 
+def redact_credentials(text: str) -> str:
+    """Mask complete quoted values, including truncated output, before bare tokens."""
+    text = _MULTI_FIELD_RE.sub(r"\1 <redacted>", text)
+    parts = []
+    start = 0
+    in_string = False
+    while match := _QUOTED_VALUE_RE.search(text, start):
+        opener = match[1]
+        quote = opener[-1]
+        prefix = text[start:match.end()]
+        parts.extend((prefix, "<redacted>"))
+        # JSON string wrappers double backslashes but leave single quotes literal.
+        for token in re.finditer(r'\\.|"', prefix, re.DOTALL):
+            if token[0] == '"':
+                in_string = not in_string
+        escaped = len(opener) == 2 or (quote == "'" and in_string)
+        pos = match.end()
+        while True:
+            end = text.find(quote, pos)
+            if end < 0:
+                start = len(text)
+                break
+            # A literal quote closes after an even run of backslashes. In
+            # JSON-escaped text a closing delimiter has 1 mod 4 backslashes.
+            i = end
+            while i > pos and text[i - 1] == "\\":
+                i -= 1
+            if (end - i) % (4 if escaped else 2) == len(opener) - 1:
+                if opener == '"':
+                    in_string = not in_string
+                parts.append(opener)
+                start = end + 1
+                break
+            pos = end + 1
+    parts.append(text[start:])
+    text = _AUTH_HEADER_RE.sub(r"\1<redacted>", "".join(parts))
+    return _SECRET_RE.sub(r"\1<redacted>", text)
+
+
 def redact(text: str | None, max_len: int = MAX_DETAIL) -> str:
     """Redact secrets, tokens, emails, phone numbers, and home paths; cap at <= 200 chars (PV-2)."""
     if not text:
@@ -101,13 +167,11 @@ def redact(text: str | None, max_len: int = MAX_DETAIL) -> str:
     homes = {str(Path.home()), str(Path.home().resolve())}
     for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
         s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
+    s = redact_credentials(s)
     s = _HOME_UNIX_RE.sub("~", s)
-    s = _AUTH_HEADER_RE.sub(r"\1<redacted>", s)
-    s = _SECRET_RE.sub(r"\1<redacted>", s)
     s = _KNOWN_TOKEN_RE.sub("<token>", s)
     s = _EMAIL_RE.sub("<email>", s)
-    s = _PHONE_RE.sub("<phone>", s)
-    s = _LONG_SECRET_RE.sub("<id>", s)
+    s = redact_phones_and_ids(s)
     s = " ".join(s.split())
     limit = max(0, min(max_len, MAX_DETAIL))
     return s[:limit]
@@ -116,7 +180,17 @@ def redact(text: str | None, max_len: int = MAX_DETAIL) -> str:
 _PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 # The whole key: up to its end line, or to the end of the text when that was cut off.
 _PEM_BLOCK_RE = re.compile(_PEM_RE.pattern + r".*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.DOTALL)
-_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_GIT_SHA_RE = re.compile(r"(?<![A-Za-z0-9_-])([0-9a-f]{40})(?![A-Za-z0-9_-])")
+
+
+def redact_phones_and_ids(text: str, *, preserve_git_sha: bool = False) -> str:
+    """Run after credential and email redaction. Keep phone matches out of commit IDs."""
+    # Captured SHAs occupy odd positions. A phone's optional prefix could otherwise
+    # consume the last digits of a SHA immediately before a real phone number.
+    parts = _GIT_SHA_RE.split(text) if preserve_git_sha else [text]
+    for i in range(0, len(parts), 2):
+        parts[i] = _PHONE_RE.sub("<phone>", _LONG_SECRET_RE.sub("<id>", parts[i]))
+    return "".join(parts)
 
 
 def find_sensitive_data(text: str) -> str | None:
@@ -137,17 +211,17 @@ def find_sensitive_data(text: str) -> str | None:
         return "private key"
     if _AUTH_HEADER_RE.search(text):
         return "authorization header"
-    if _SECRET_RE.search(text):
+    if _QUOTED_VALUE_RE.search(text) or _SECRET_RE.search(text):
         return "secret assignment"
     if _KNOWN_TOKEN_RE.search(text):
         return "token"
     if _EMAIL_RE.search(text):
         return "email address"
+    text = _GIT_SHA_RE.sub("<sha>", text)
+    if _LONG_SECRET_RE.search(text):
+        return "long credential-like string"
     if _PHONE_RE.search(text):
         return "phone number"
-    for m in _LONG_SECRET_RE.finditer(text):
-        if not _HEX_SHA_RE.match(m.group(0)):
-            return "long credential-like string"
     return None
 
 

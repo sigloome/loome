@@ -127,9 +127,8 @@ def _redact_long(text: str | None, limit: int) -> str:
     homes = {str(Path.home()), str(Path.home().resolve())}
     for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
         s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
+    s = signals_mod.redact_credentials(s)
     s = signals_mod._HOME_UNIX_RE.sub("~", s)
-    s = signals_mod._AUTH_HEADER_RE.sub(r"\1<redacted>", s)
-    s = signals_mod._SECRET_RE.sub(r"\1<redacted>", s)
     s = signals_mod._KNOWN_TOKEN_RE.sub("<token>", s)
     s = signals_mod._EMAIL_RE.sub("<email>", s)
     s = signals_mod._PHONE_RE.sub("<phone>", s)

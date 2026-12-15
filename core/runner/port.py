@@ -7,6 +7,10 @@ from pathlib import Path
 from typing import Any, Protocol
 
 
+class UnsupportedRequest(ValueError):
+    """The runner cannot enforce a required constraint. No process was started."""
+
+
 @dataclass(frozen=True)
 class RunnerRequest:
     """Host-neutral specification of a single headless agent invocation."""

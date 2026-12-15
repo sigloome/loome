@@ -240,13 +240,14 @@ def _ap(sa: dict) -> dict:
 
 
 def _rows(store: RunStore, status: str) -> list[dict]:
-    """The tick's rows with `status`: background rows only (chat rows belong to the bot)."""
+    """The tick manages development and timer runs. Chat rows belong to the bot."""
     rows = store.list_runs(status=status, kind="background", limit=BIG)
+    rows.extend(store.list_runs(status=status, kind="scheduled", limit=BIG))
     return sorted(rows, key=lambda r: (r.get("created_at") or "", r["run_id"]))
 
 
 def _slot_kind(row: dict) -> str:
-    return "chat" if row.get("kind") == "chat" else "background"
+    return row.get("kind") or "background"
 
 
 def _item_origin(run_id: str, mode: str = "question") -> dict:
@@ -306,16 +307,20 @@ class _Items:
                 f"Worktree: {row.get('worktree') or '-'}; branch: {row.get('branch') or '-'}.")
         choices, recommended = ["keep waiting"], "keep waiting"
         if not _ap(_sa(row)).get("repro"):
-            report = _work_report(row, _ap(_sa(row)))
-            state = ("unknown (the folder could not be read)" if report is None else
-                     f"{report['commits']} commit(s) not in the repository, {report['files']} uncommitted or "
-                     "untracked file(s)")
-            ignored = f" Ignored top-level paths: {', '.join(report['ignored'])}." if report and report["ignored"] else ""
-            head += (f" Unsaved work in the folder: {state}. `{SAVE_AND_REMOVE}` stores them under a private ref in "
-                     "the repository (nothing is pushed), checks the copy, then removes the folder; if that fails "
-                     f"the folder stays. `{KEEP_FOLDER}` removes nothing. Ignored files are never saved. Also not saved: earlier staged "
-                     f"versions of files changed again, commits no branch or tag points to, and submodule contents.{ignored}")
-            choices, recommended = [SAVE_AND_REMOVE, KEEP_FOLDER], SAVE_AND_REMOVE
+            if row.get("kind") == "scheduled":
+                head += " This job uses a project directory. It stays in place."
+                choices, recommended = [KEEP_FOLDER], KEEP_FOLDER
+            else:
+                report = _work_report(row, _ap(_sa(row)))
+                state = ("unknown (the folder could not be read)" if report is None else
+                         f"{report['commits']} commit(s) not in the repository, {report['files']} uncommitted or "
+                         "untracked file(s)")
+                ignored = f" Ignored top-level paths: {', '.join(report['ignored'])}." if report and report["ignored"] else ""
+                head += (f" Unsaved work in the folder: {state}. `{SAVE_AND_REMOVE}` stores them under a private ref in "
+                         "the repository (nothing is pushed), checks the copy, then removes the folder; if that fails "
+                         f"the folder stays. `{KEEP_FOLDER}` removes nothing. Ignored files are never saved. Also not saved: earlier staged "
+                         f"versions of files changed again, commits no branch or tag points to, and submodule contents.{ignored}")
+                choices, recommended = [SAVE_AND_REMOVE, KEEP_FOLDER], SAVE_AND_REMOVE
             if undelivered:
                 outcome = {**outcome, "needs": []}  # answered already
             elif (run_outcome.asks(outcome) or outcome["message"]) and _session(row) and _head_code(row) is None:
@@ -488,11 +493,24 @@ def _git_branch(worktree: str | None) -> str | None:
     return out if proc is not None and proc.returncode == 0 and out else None
 
 
+def _directory_id(worktree: str | Path) -> list[int] | None:
+    """Compare directory identity across queued launches and resumes, including a replacement at the same path."""
+    try:
+        info = Path(worktree).stat()
+    except OSError:
+        return None
+    return [info.st_dev, info.st_ino]
+
+
 def _head_code(row: dict) -> str | None:
     """None when the worktree's HEAD is on the row's branch; else why a resume is not safe."""
     current = _git_branch(row.get("worktree"))
     if current is None or not row.get("branch"):
         return "head_unreadable"
+    if row.get("kind") == "scheduled":
+        saved = _sa(row).get("directory_id")
+        if not saved or saved != _directory_id(row["worktree"]) or _sa(row).get("cwd") != row["worktree"]:
+            return "head_unreadable"
     return None if current == row["branch"] else "head_moved"
 
 
@@ -522,7 +540,8 @@ def _branch_ready(row: dict, ap: dict) -> str | None:
 
 
 def _prompt_file(sr: Path, name: str, text: str) -> str:
-    return str(_write_private(ap_dir(sr) / "prompts" / f"{name}.md", text))
+    # Each answer or message remains part of the handoff brief even after a later turn.
+    return str(_write_private(ap_dir(sr) / "prompts" / f"{name}-{uuid.uuid4().hex}.md", text))
 
 
 def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
@@ -531,8 +550,10 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
     sa = _sa(row)
     ap = _ap(sa)
     ap["processed"] = "manual"
-    if any(p.name.startswith(ANSWER_FILE) for p, _t in _queued_messages(items.sr, row["run_id"])):
-        ap["hold_messages"] = True  # an answer kept after a crash is no new message: it waits for `run retry`
+    # An inbox is not authorization to bypass a failed fresh-start check.
+    if ((row["kind"] == "background" and row.get("host") and not _session(row))
+            or any(p.name.startswith(ANSWER_FILE) for p, _t in _queued_messages(items.sr, row["run_id"]))):
+        ap["hold_messages"] = True
     if store.transition(row["run_id"], [from_status], "manual", error_code=code, error_detail=code,
                         wait_reason=None, resume_after=None, start_args=sa):
         item = items.h6(row, code)
@@ -637,10 +658,28 @@ def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict)
             continue
         ap["crash_attempts"] = n + 1
         msgs = _queued_messages(sr, row["run_id"])  # a hold does not apply: the attempt cap bounds this path
+        # A row without a host still goes through the normal first-time pool selection on resume.
+        restart = row["kind"] == "background" and row.get("host") is not None and not _session(row)
+        if restart:
+            # There is no conversation to carry the original task. A previous fresh start already
+            # includes its preamble and any messages still in the inbox after a second crash.
+            try:
+                source = Path(sa["prompt_file"])
+                task = source.read_text(encoding="utf-8") if source.is_file() and not source.is_symlink() else ""
+            except (KeyError, TypeError, OSError, ValueError):
+                task = ""
+            if not task.strip() or not sa.get("cwd"):
+                _escalate(store, items, row, "no_start_args", out)
+                continue
+            seen = set(ap.get("restart_messages", []))
+            parts = [task] if "restart_messages" in ap else [RESUME_PREAMBLE, task]
+            text = "\n\n".join([*parts, *(t for p, t in msgs if str(p) not in seen)])
+        else:
+            text = _resume_text(ap, RESUME_PREAMBLE, *(t for _p, t in msgs))
         ap.pop("hold_messages", None)
-        ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-resume{n + 1}",
-                                                    _resume_text(ap, RESUME_PREAMBLE, *(t for _p, t in msgs))),
-                        "reason": "crash", **({"messages": [str(p) for p, _t in msgs]} if msgs else {})}
+        ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-resume{n + 1}", text),
+                        "reason": "restart" if restart else "crash",
+                        **({"messages": [str(p) for p, _t in msgs]} if msgs else {})}
         ap.pop("processed", None)
         if store.transition(row["run_id"], ["interrupted"], "queued", start_args=sa):
             out["requeued"].append({"run_id": row["run_id"], "attempt": n + 1})
@@ -1305,7 +1344,7 @@ class _Ctx:
         self.intake_ready, self.sched_cfg, self.now, self.out = intake_ready, sched_cfg, now, out
         self.intake_repro_pending = intake_repro_pending
         self.intake_only = intake_only
-        self.reserved = {"background": 0, "chat": 0}
+        self.reserved = dict.fromkeys(autopilot_config.DEFAULTS["slots"], 0)
 
     def limit(self, kind: str) -> int:
         default = autopilot_config.DEFAULTS["slots"].get(kind, 1)
@@ -1327,8 +1366,11 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
         raise AutopilotError("repo not resolvable", "no_repo")
     key = _slug(str(item.get("alias") or item["id"]))
     branch = f"autopilot/{key}"
-    path = ap_dir(c.sr) / "worktrees" / f"{_slug(item['repos'][0])}-{key}-{row['run_id'][-6:]}"
+    path = (ap_dir(c.sr) / "worktrees").resolve() / f"{_slug(item['repos'][0])}-{key}-{row['run_id'][-6:]}"
     ap["base"] = _clone_run_dir(repo, path, branch)
+    sa["directory_id"] = _directory_id(path)
+    if not sa["directory_id"]:
+        raise AutopilotError("cannot identify the new run directory", "head_unreadable")
     ap["repo"], ap["clone"] = str(repo), str(path)
     if c.intake_start is None:
         shutil.rmtree(path, ignore_errors=True)
@@ -1367,8 +1409,11 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
         raise AutopilotError("repo not resolvable", "no_repo")
     key = _slug(str(item.get("alias") or item["id"]))
     branch = f"autopilot/repro-{key}"
-    path = ap_dir(c.sr) / "worktrees" / f"{_slug(item['repos'][0])}-repro-{key}-{row['run_id'][-6:]}"
+    path = (ap_dir(c.sr) / "worktrees").resolve() / f"{_slug(item['repos'][0])}-repro-{key}-{row['run_id'][-6:]}"
     ap["base"] = _clone_run_dir(repo, path, branch)
+    sa["directory_id"] = _directory_id(path)
+    if not sa["directory_id"]:
+        raise AutopilotError("cannot identify the new run directory", "head_unreadable")
     ap["repo"], ap["clone"] = str(repo), str(path)
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
@@ -1390,6 +1435,10 @@ def _start_args_for(row: dict, sa: dict, nonce: str) -> list[str]:
         argv += ["--kind", sa["kind"]]
     else:
         argv += ["--task-type", str(sa.get("task_type") or "implement")]
+    if sa.get("pinned_pool") and sa.get("pool"):
+        argv += ["--pool", sa["pool"]]
+    if sa.get("impl_host"):
+        argv += ["--impl-host", sa["impl_host"]]
     if row.get("intake_ref"):
         argv += ["--intake", row["intake_ref"]]
     if sa.get("write_access") is not None:
@@ -1415,15 +1464,25 @@ def _launch_row(c: _Ctx, row: dict) -> str:
     sa = _sa(row)
     ap = _ap(sa)
     resume = ap.get("resume")
+    restart = resume and resume.get("reason") == "restart"
     if resume:  # re-check before every resume: the worktree HEAD must still be on the branch
         code = _head_code(row)
+        if restart and not code:
+            try:
+                if not Path(sa["cwd"]).samefile(row["worktree"]):
+                    code = "head_moved"
+            except (KeyError, TypeError, OSError, ValueError):
+                code = "head_unreadable"
         if code:
             _escalate(c.store, c.items, row, code, c.out, from_status="queued")
             return "manual"
+        if restart:
+            sa["prompt_file"] = resume["prompt_file"]
+            ap["restart_messages"] = resume.get("messages", [])
     elif not sa.get("cwd") and not ap.get("item") and not ap.get("repro"):
         _fail_row(c, row, "no_start_args")
         return "manual"
-    if sa.get("write_access") and row.get("kind") == "background":
+    if sa.get("write_access") and row.get("kind") in ("background", "scheduled"):
         sa.setdefault("dev_run", True)  # a never-started resume must build the same sandboxed request
     nonce = uuid.uuid4().hex
     ap["nonce"] = nonce
@@ -1440,7 +1499,7 @@ def _launch_row(c: _Ctx, row: dict) -> str:
                          pid_started_at=None, boot_time=None, error_code=None, error_detail=None):
         return "no_slot"
     try:
-        if resume:
+        if resume and not restart:
             if ap.get("item"):
                 _ignore_own_result(c.sr, row)
             pid = c.launcher(["run", "resume", "--run-id", row["run_id"], "--nonce", nonce,
@@ -1559,16 +1618,19 @@ def _quota_resume(c: _Ctx) -> None:
     except Exception as exc:  # noqa: BLE001
         c.out["warnings"].append(f"quota resume check failed: {type(exc).__name__}: {exc}")
         return
-    free = c.limit("background") - c.store.count("background")
-    if due.get("escalated") or (due.get("due") and free > 0):
+    # Reserve the same kind that resume_due would claim, skipping full kinds.
+    available = {k for k in ("background", "scheduled") if c.limit(k) > c.store.count(k)}
+    slot = next((row["kind"] for rid in due["due"] if (row := c.store.get_run(rid))
+                 and row["kind"] in available), None)
+    if due.get("escalated") or slot:
         try:
             c.launcher(["run", "resume-due"], "resume-due")
         except OSError as exc:
             c.out["warnings"].append(f"resume-due not started: {exc}")
             return
         c.out["quota_resume"] = {"due": due["due"], "escalated": due["escalated"]}
-        if due["due"]:
-            c.reserved["background"] += 1
+        if slot:
+            c.reserved[slot] += 1
 
 
 def _busy(store: RunStore) -> set:
@@ -2078,7 +2140,7 @@ def _prune(sr: Path, store: RunStore, now: dt.datetime, out: dict | None = None)
     """Remove prompt, answer and log files older than KEEP_DAYS, except prompts a live row needs.
     Queued messages of a finished (`done` or `failed`) run and messages older than KEEP_DAYS go too."""
     for status in ("done", "failed"):
-        for row in store.list_runs(status=status, kind="background", limit=BIG):
+        for row in _rows(store, status):
             for path, _t in _queued_messages(sr, row["run_id"]):
                 try:
                     path.unlink()
@@ -2091,6 +2153,7 @@ def _prune(sr: Path, store: RunStore, now: dt.datetime, out: dict | None = None)
         for row in _rows(store, status):
             sa = _sa(row)
             keep.update(str(x) for x in (sa.get("prompt_file"), (_ap(sa).get("resume") or {}).get("prompt_file")) if x)
+            keep.update(sa.get("continuation_prompts") or ())
     cutoff = now.timestamp() - KEEP_DAYS * 86400
     for sub in ("prompts", "answers", "logs", *(f"inbox/{d.name}" for d in _dirs(ap_dir(sr) / "inbox"))):
         d = ap_dir(sr) / sub
@@ -2098,7 +2161,8 @@ def _prune(sr: Path, store: RunStore, now: dt.datetime, out: dict | None = None)
             continue
         for f in d.iterdir():
             try:
-                if f.is_file() and not f.is_symlink() and f.stat().st_mtime < cutoff and str(f) not in keep:
+                if (f.is_file() and not f.is_symlink() and f.stat().st_mtime < cutoff
+                        and str(f) not in keep and str(f.resolve()) not in keep):
                     f.unlink()
             except OSError:
                 continue
@@ -2234,8 +2298,8 @@ def _control_row(sr: Path, run_id: str) -> tuple[RunStore, dict]:
     row = RunStore(db, read_only=True).get_run(run_id) if db.is_file() else None
     if row is None:
         raise AutopilotError(f"no run {run_id}", "usage")
-    if row.get("kind") != "background":
-        raise AutopilotError(f"{run_id} is a {row.get('kind')} run; only background runs are controlled here",
+    if row.get("kind") not in ("background", "scheduled"):
+        raise AutopilotError(f"{run_id} is a {row.get('kind')} run; only background and scheduled runs are controlled here",
                              "usage")
     return RunStore(db), row
 
@@ -2459,7 +2523,7 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
              "save": _save_line(r), "outcome": _ap(_sa(r)).get("outcome"),
              **({"accepted": ap["accepted"]} if (ap := _ap(_sa(r))).get("accepted")
                  and r["status"] == "ready" else {})})
-    used = {k: sum(1 for r in rows if r["status"] == "running" and _slot_kind(r) == k) for k in ("background", "chat")}
+    used = {k: sum(1 for r in rows if r["status"] == "running" and _slot_kind(r) == k) for k in autopilot_config.DEFAULTS["slots"]}
     open_items = hitl.list_items(sr, status="open")
     out = {
         "enabled": bool(cfg.get("enabled")),

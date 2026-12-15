@@ -243,6 +243,7 @@ class RunStore:
         error_code: str,
         detail: str = "",
         retryable: bool = False,
+        *, fail_run: bool = True,
     ) -> None:
         now = _now()
         with self._connect() as conn:
@@ -250,6 +251,8 @@ class RunStore:
                 "UPDATE run_steps SET status = 'failed', detail = ?, finished_at = ? WHERE id = ?",
                 (detail or error_code, now, step_row_id),
             )
+            if not fail_run:
+                return
             conn.execute(
                 """
                 UPDATE runs
@@ -378,6 +381,7 @@ class RunStore:
         start_args: dict[str, Any] | None = None,
         wait_reason: str | None = None,
         resume_after: str | None = None,
+        *, scheduled: bool = False, branch: str | None = None,
     ) -> None:
         now = _now()
         with self._connect() as conn:
@@ -385,11 +389,12 @@ class RunStore:
                 """
                 INSERT INTO runs (run_id, channel, mode, model, status, current_step, created_at,
                                   updated_at, kind, intake_ref, worktree, wait_reason, resume_after,
-                                  start_args, host, pool, task_type)
-                VALUES (?, 'scheduler', 'background', ?, ?, 'start', ?, ?, 'background', ?, ?, ?, ?, ?, ?, ?, ?)
+                                  start_args, host, pool, task_type, branch)
+                VALUES (?, 'scheduler', 'background', ?, ?, 'start', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (run_id, model, status, now, now, intake_ref, worktree, wait_reason, resume_after,
-                 json.dumps(start_args) if start_args is not None else None, host, pool, task_type),
+                (run_id, model, status, now, now, "scheduled" if scheduled else "background",
+                 intake_ref, worktree, wait_reason, resume_after,
+                 json.dumps(start_args) if start_args is not None else None, host, pool, task_type, branch),
             )
 
     def set_fields(self, run_id: str, **fields: Any) -> None:
@@ -412,7 +417,7 @@ class RunStore:
         with self._connect() as conn:
             try:
                 rows = conn.execute(
-                    "SELECT * FROM runs WHERE kind = 'background' AND status = 'waiting' "
+                    "SELECT * FROM runs WHERE kind IN ('background', 'scheduled') AND status = 'waiting' "
                     "AND wait_reason = 'quota' ORDER BY resume_after, created_at"
                 ).fetchall()
             except sqlite3.OperationalError:
@@ -422,11 +427,11 @@ class RunStore:
         return [_decode(row) for row in rows]
 
     def claim_resume(self, run_id: str) -> bool:
-        """Conditionally take a quota-waiting run: `waiting` -> `running`, attempts + 1."""
+        """Take a quota wait. A run still waiting for its first host has no attempt to charge."""
         with self._connect() as conn:
             cur = conn.execute(
                 "UPDATE runs SET status = 'running', wait_reason = NULL, resume_after = NULL, "
-                "attempts = attempts + 1, updated_at = ? "
+                "attempts = attempts + CASE WHEN host IS NULL THEN 0 ELSE 1 END, updated_at = ? "
                 "WHERE run_id = ? AND status = 'waiting' AND wait_reason = 'quota'",
                 (_now(), run_id),
             )
@@ -445,8 +450,8 @@ class RunStore:
 
     def create_run(self, run_id: str, *, kind: str, status: str = "queued", **fields: Any) -> None:
         """Insert a run row (default status `queued`); raises if run_id exists."""
-        if kind not in ("chat", "background"):
-            raise ValueError(f"run kind must be 'chat' or 'background', got {kind!r}")
+        if kind not in ("chat", "background", "scheduled"):
+            raise ValueError(f"run kind must be 'chat', 'background' or 'scheduled', got {kind!r}")
         cols, vals = self._plain(fields, CREATE_FIELDS)
         now = _now()
         names = ["run_id", "kind", "status", "created_at", "updated_at", *cols]

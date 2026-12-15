@@ -56,6 +56,15 @@ class RecordsSyncHookTests(unittest.TestCase):
         return hook.handle(payload if payload is not None else {}, user=self.user,
                            spawn=lambda u, s: self.spawned.append(u))
 
+    def test_stop_worker_requests_person_restore(self):
+        """[IT-5d48a84c.AC4] Only the stop worker requests automatic config landing."""
+        sync = mock.Mock()
+        with mock.patch.object(hook.subprocess, "Popen") as spawn:
+            hook._spawn(self.user, sync)
+        self.assertEqual(spawn.call_args.args[0][3:],
+                         ["sync", "--records-only", "--debounce", str(hook.DEBOUNCE_SECONDS),
+                          "--restore-person"])
+
     def test_rs_1_changed_store_starts_a_background_sync(self):
         self.assertEqual(self.run_hook(), "started")
         self.assertEqual(self.spawned, [self.user])

@@ -66,6 +66,13 @@ class ResumeArgvTest(unittest.TestCase):
 
 
 class ParseQuotaTest(unittest.TestCase):
+    def test_startup_billing_error_is_structural(self):
+        """IT-5c37d79f.AC3 Preserve a billing rejection without interpreting human messages."""
+        out = _stream({"type": "assistant", "error": "billing_error"},
+                      {"type": "result", "is_error": True})
+        res = claude_runner.parse_stream(out.splitlines(), exit_code=1)
+        self.assertEqual((res.status, res.error_code), ("failed", "billing_error"))
+
     def test_rate_limit_event_with_error_result(self):
         out = _stream(
             {"type": "rate_limit_event", "session_id": "s1", "rate_limit_info": {

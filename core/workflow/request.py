@@ -69,6 +69,15 @@ class RequestWorkflow:
             projects=ctx.projects,
             model=ctx.model,
         )
+        self._execute_steps(ctx, start_from, owns_run=True)
+        self.store.finish_run(ctx.run_id, "done")
+        return ctx
+
+    def execute_steps(self, ctx: WorkflowContext, start_from: str) -> None:
+        """Run handlers inside an existing admission. Its caller owns opening and closing the run."""
+        self._execute_steps(ctx, start_from, owns_run=False)
+
+    def _execute_steps(self, ctx: WorkflowContext, start_from: str, *, owns_run: bool) -> None:
         start_idx = STEPS.index(start_from)
         for step in STEPS[start_idx:]:
             handler = self.handlers.get(step)
@@ -80,7 +89,8 @@ class RequestWorkflow:
             except Exception as exc:
                 retryable = bool(getattr(exc, "retryable", False))
                 code = str(getattr(exc, "code", type(exc).__name__))
-                self.store.fail_step(ctx.run_id, row_id, code, str(exc), retryable=retryable)
+                self.store.fail_step(ctx.run_id, row_id, code, str(exc), retryable=retryable,
+                                     fail_run=owns_run)
                 raise
             if ctx.mode or ctx.projects or ctx.model:
                 self.store.update_metadata(
@@ -97,5 +107,3 @@ class RequestWorkflow:
                     cost_usd=ctx.cost_usd,
                 )
             self.store.finish_step(row_id)
-        self.store.finish_run(ctx.run_id, "done")
-        return ctx

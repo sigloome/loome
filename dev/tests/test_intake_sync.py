@@ -297,6 +297,40 @@ class IntakeSyncTestCase(SyncTestCase):
         self.assertEqual(full_exp.returncode, 0, full_exp.stderr)
         self.assertIn(raw_tel["id"], full_exp.stdout)
 
+    def test_intake_does_not_restore_pending_person_config(self):
+        """[IT-5d48a84c.AC4] Records reads and claims must not alter the installed person layer."""
+        home, env, target, repo = self.setup_machine("records-boundary")
+        self.set_sync_cfg(home, {"auto": True, "push": True, "intake_auto": True, "pull_ttl_seconds": 0})
+        item = self.delivery(self.target, self.env, "intake", "--no-sync", "add", "--source", "manual",
+                             "--ref", "records-only", "--title", "Claimable")["data"]
+        self.delivery(self.target, self.env, "intake", "--no-sync", "decide", item["alias"],
+                      "--decision", "accept", "--priority", "P1", "--auto-start", "--by", "alice")
+        self.ok(self.loome("sync", "--records-only"))
+        skill = self.tmp / "pending-skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("---\nname: pending-skill\ndescription: pending\n---\n")
+        self.ok(self.loome("ext", "add", "skill", "pending-skill", "--from", str(skill)))
+        meta = home / ".loome/local/person-landed.json"
+        policy = home / ".loome/local/environment.json"
+        before = (meta.read_bytes(), policy.read_bytes())
+        items = self.delivery(target, env, "intake", "list")["data"]
+        self.assertIn(item["id"], {i["id"] for i in items})
+        self.assertTrue((repo / "skills/pending-skill/SKILL.md").exists())
+
+        def unchanged():
+            self.assertFalse((home / ".loome/user/skills/pending-skill").exists())
+            self.assertFalse((home / ".agents/skills/pending-skill").is_symlink())
+            self.assertEqual((meta.read_bytes(), policy.read_bytes()), before)
+
+        unchanged()
+        claim = self.delivery(target, env, "intake", "start", item["alias"],
+                              "--key", "records-only", "--by", "bob")["data"]
+        self.assertTrue(claim["claim"]["pushed"])
+        unchanged()
+        for flags in (("--pull-only",), ("--debounce", "0"), ("--no-push",)):
+            self.ok(self.loome("sync", "--records-only", *flags, env=env))
+            unchanged()
+
     def test_read_ttl_pull_and_offline_degradation(self):
         """[IT-fec9040a.AC5] Read commands auto-pull when stale, skip within TTL, and degrade gracefully offline."""
         home_b, env_b, target_b, env_repo_b = self.setup_machine("home-ac5")

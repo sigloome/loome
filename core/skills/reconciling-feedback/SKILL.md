@@ -98,6 +98,7 @@ Users can set or change their trigger during `loome init` (`--reconcile-trigger 
    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
    <plist version="1.0"><dict>
      <key>Label</key><string>com.loome.reconcile</string>
+     <key>WorkingDirectory</key><string>/path/to/project</string>
      <key>ProgramArguments</key><array>
        <string>/usr/bin/python3</string><string>-B</string>
        <string>/Users/YOU/.loome/core/delivery-workflow/delivery.py</string>
@@ -109,7 +110,7 @@ Users can set or change their trigger during `loome init` (`--reconcile-trigger 
    ```
 3. **`cron` (optional — `crontab -e`, deterministic daily reconcile at 09:00):**
    ```cron
-   0 9 * * * /usr/bin/python3 -B "$HOME/.loome/core/delivery-workflow/delivery.py" --config /path/to/project/.loome/config/project.json feedback reconcile >/dev/null 2>&1
+   0 9 * * * cd /path/to/project && /usr/bin/python3 -B "$HOME/.loome/core/delivery-workflow/delivery.py" --config /path/to/project/.loome/config/project.json feedback reconcile >/dev/null 2>&1
    ```
 4. **On demand (optional):**
    Ask the agent `"run reconciling-feedback"` whenever convenient; reconcile is idempotent, so running it late loses nothing.

@@ -137,7 +137,8 @@ def _pick(state_root: Path, now: dt.datetime) -> tuple[object, str, str]:
         if pool.get("host") not in runners:
             pool["enabled"] = False
     snap = quota_runs.ensure_snapshot(state_root, cfg, now, refresh=quota_runs._balancing_on(cfg))
-    sel = scheduling.select_pool("review", (snap or {}).get("buckets") or [], cfg, None, now)
+    sel = scheduling.select_pool("review", (snap or {}).get("buckets") or [], cfg, None, now,
+                                 errors=(snap or {}).get("errors"))
     if sel["pool"] is None:
         if sel.get("rejected"):
             raise _Stop("quota", f"no reviewer pool has quota left (earliest reset: {sel.get('earliest_reset') or 'unknown'})")

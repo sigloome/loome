@@ -478,6 +478,26 @@ class AutopilotTranslationTests(unittest.TestCase):
         self.assertIn("no_commits", h6["body"])
         self.assertIn("feat/x", h6["body"])
 
+    def test_scheduled_notice_keeps_the_project_and_translates_the_reason(self):
+        """[IT-5c37d79f] A scheduled task runs in a project directory, never a disposable clone."""
+        ap = self.ap
+
+        class Items(ap._Items):
+            def open(self, **kw):
+                return {"id": "H-0a1b2c3d", "deadline": None, "quick_replies": [], **kw}
+
+        items = Items(self.sr, {}, __import__("datetime").datetime(2026, 12, 8))
+        for code in ("pool_disabled", "quota_gate", "unsupported_request"):
+            with self.subTest(code=code):
+                it = items.h6({"run_id": "r-1", "kind": "scheduled", "worktree": "/w", "branch": "feat/x"}, code)
+                spec = card.item_card(it)
+                self.assertEqual(it["choices"], ["keep folder"])
+                self.assertEqual(it["recommended"], "keep folder")
+                self.assertNotIn(code, spec["summary"])
+                self.assertIn("保留项目目录", spec["body"])
+                self.assertNotIn("This job", spec["body"])
+                self.assertNotIn("删除目录", json.dumps(spec, ensure_ascii=False))
+
     def test_reason_codes_read_in_chinese(self):
         # Codes autopilot.py hands to the manual-run notice (IN-cc00a1a1): the owner reads a phrase, the code stays in the body.
         codes = ("no_commits", "head_moved", "head_unreadable", "branch_pushed", "branch_exists", "fetch_back_failed",

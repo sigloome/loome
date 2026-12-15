@@ -464,6 +464,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--kind", help="intake kind, mapped by kind_task_type")
     s.add_argument("--cwd", required=True, help="working directory (the run's worktree)")
     s.add_argument("--prompt-file", required=True, help="file holding the prompt")
+    s.add_argument("--scheduled", action="store_true",
+                   help="run a standalone timer chore in its own bounded slot, outside development")
     s.add_argument("--intake", help="intake reference the run belongs to")
     s.add_argument("--pool", help="use this pool instead of selecting one")
     s.add_argument("--impl-host", help="host of the implementer, for cross-host review")

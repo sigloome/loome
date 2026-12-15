@@ -295,7 +295,7 @@ def pool_summary(name: str, buckets, cfg: dict, now: datetime.datetime | None = 
 
 
 def select_pool(task_type: str, buckets, cfg: dict, impl_host: str | None = None,
-                now: datetime.datetime | None = None) -> dict:
+                now: datetime.datetime | None = None, *, errors=None, exclude=()) -> dict:
     """Pick a pool at task start. Pure: returns pool, host, reason, rejected, scores.
 
     With `balancing.enabled` false (the default) nothing is scored: the pool marked `primary`
@@ -354,7 +354,12 @@ def select_pool(task_type: str, buckets, cfg: dict, impl_host: str | None = None
                 "rejected": rejected, "capped": capped, "scores": {}}
 
     eligible: list[str] = []
+    known: set[str] = set()
     for name in candidates:
+        if name in exclude or name in (errors or {}):
+            reason = "already attempted" if name in exclude else "quota probe failed"
+            rejected.append({"pool": name, "reason": reason})
+            continue
         reserve = float(pools[name].get("reserve_weekly", 0) or 0)
         reasons, blocking, wk = caps(name)
         if reasons:
@@ -362,16 +367,22 @@ def select_pool(task_type: str, buckets, cfg: dict, impl_host: str | None = None
             if all(r is not None for r in blocking):
                 pool_resets.append(max(blocking))
             continue
+        h5 = _view(_bucket(buckets, name, "5h"), now, stale_s)
+        if any(v and (v["fresh"] or v["reset"] or v["refreshed"]) for v in (wk, h5)):
+            known.add(name)
         score = _pace(wk, reserve, now)
         scores[name] = round(score or 0.0, 6)
         eligible.append(name)
 
     if not eligible:
         er = min(pool_resets).isoformat().replace("+00:00", "Z") if pool_resets else None
-        return {"pool": None, "host": None, "reason": "no eligible pool; wait for earliest reset",
+        reason = "no eligible pool; wait for earliest reset" if er else "no eligible pool; reset time unknown"
+        return {"pool": None, "host": None, "reason": reason,
                 "rejected": rejected, "scores": scores, "earliest_reset": er}
-    best = max(eligible, key=lambda n: (scores[n], -eligible.index(n)))
+    best = max(eligible, key=lambda n: (n in known, scores[n]))
     reason = f"highest weekly pace surplus ({scores[best]:+.3f})" if len(eligible) > 1 else "only eligible pool"
+    if known and len(known) < len(eligible):
+        reason = "known quota preferred; " + reason
     if notes:
         reason += "; " + "; ".join(notes)
     return {"pool": best, "host": pools[best].get("host"), "reason": reason,

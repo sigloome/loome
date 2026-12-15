@@ -52,12 +52,23 @@ class CodexRunner:
         return parse_jsonl(stdout.splitlines(), exit_code=exit_code)
 
 
+# A partial JSONL stream may have no thread id, usage or final message. A tool start
+# alone is enough evidence to prevent replaying the initial prompt on another host.
+_TOOL_ITEMS = frozenset({
+    "command_execution", "file_change", "mcp_tool_call", "dynamic_tool_call", "collab_tool_call",
+    "web_search", "image_generation", "function_call", "custom_tool_call",
+})
+
+
 def parse_jsonl(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
     """Parse `codex exec --json` JSONL events into a RunnerResult."""
     session_id = None
     messages: list[str] = []
+    tool_calls: list[str] = []
+    seen_tools: set[str] = set()
     usage: dict = {}
     errors: list[str] = []
+    terminal_failure = False
     error_code = ""
     quota_info: tuple[str | None, str | None] | None = None
     for line in lines:
@@ -70,13 +81,29 @@ def parse_jsonl(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
         kind = event.get("type")
         if kind == "thread.started" and isinstance(event.get("thread_id"), str):
             session_id = event["thread_id"]
-        elif kind == "item.completed":
-            item = event.get("item") or {}
-            if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+        elif kind in ("item.started", "item.updated", "item.completed"):
+            item = event.get("item")
+            if not isinstance(item, dict):
+                continue
+            name, uid = item.get("type"), item.get("id")
+            if isinstance(name, str) and name in _TOOL_ITEMS:
+                if isinstance(uid, str) and uid:
+                    if uid in seen_tools:
+                        continue
+                    seen_tools.add(uid)
+                tool_calls.append(name)
+            elif kind == "item.completed" and name == "agent_message" and isinstance(item.get("text"), str):
                 messages.append(item["text"])
-        elif kind == "turn.completed" and isinstance(event.get("usage"), dict):
-            usage = event["usage"]
+        elif kind == "turn.completed":
+            if isinstance(event.get("usage"), dict):
+                usage = event["usage"]
+            # A transport retry can emit a diagnostic before the same turn succeeds.
+            # Keep explicit failures, quota signals and nonzero exits authoritative.
+            if not exit_code and not terminal_failure and quota_info is None:
+                error_code = ""
+                errors.clear()
         elif kind in ("error", "turn.failed"):
+            terminal_failure |= kind == "turn.failed"
             err = event.get("error")
             err_msg = err.get("message") if isinstance(err, dict) else (err if isinstance(err, str) else None)
             msg, code = _service_error(event)
@@ -100,6 +127,7 @@ def parse_jsonl(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
         exit_code=exit_code,
         is_error=is_error,
         usage=usage,
+        tool_calls=tuple(tool_calls),
         error_message="; ".join(errors),
         error_code=error_code,
         status=status,
@@ -145,11 +173,17 @@ def _error_objects(event: dict) -> list[dict]:
 
 def _service_error(event: dict) -> tuple[str, str]:
     """(sentence, machine code) of the service error Codex embeds as a JSON string; empty when there is none."""
+    fallback = ""
     for obj in _error_objects(event):
         msg, code = obj.get("message"), obj.get("code")
-        if isinstance(code, str) and code and isinstance(msg, str) and not msg.lstrip().startswith("{"):
-            return msg, code
-    return "", ""
+        if not code and obj.get("type") in ("billing_error", "billing_hard_limit_reached",
+                                            "insufficient_quota", "service_unavailable", "overloaded_error"):
+            code = obj["type"]
+        if isinstance(code, str) and code:
+            if isinstance(msg, str) and msg and not msg.lstrip().startswith("{"):
+                return msg, code
+            fallback = fallback or code
+    return "", fallback
 
 
 def _quota_stop(event: dict, now: datetime | None = None) -> tuple[str | None, str | None] | None:

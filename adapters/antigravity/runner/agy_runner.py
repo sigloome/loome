@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from core.runner.port import RunnerRequest, RunnerResult
+from core.runner.port import RunnerRequest, RunnerResult, UnsupportedRequest
 
 # Structural quota signals: exact status / error-code enum values or HTTP-style
 # numeric codes, never free text. NOTE: not yet observed from a real exhausted
@@ -30,6 +30,9 @@ class AgyRunner:
     host = "antigravity"
 
     def build_argv(self, request: RunnerRequest, binary: Path | str | None = None) -> list[str]:
+        # Terminal confinement cannot enforce read-only file tools or an explicit tool list.
+        if request.write_access is False or request.tools or request.allowed_tools:
+            raise UnsupportedRequest("cannot enforce read-only access or a tool list")
         exe = str(binary) if binary is not None else "agy"
         prompt = request.prompt
         if request.slash_command:
@@ -45,8 +48,12 @@ class AgyRunner:
             argv.extend(["--conversation", request.resume_session_id])
         for directory in request.add_dirs:
             argv.extend(["--add-dir", str(directory)])
-        if request.settings:
-            argv.extend(["--settings", json.dumps(request.settings)])
+        settings = dict(request.settings or {})
+        if request.sandbox:
+            argv.append("--sandbox")
+            settings.update(enableTerminalSandbox=True, toolPermission="request-review")
+        if settings:
+            argv.extend(["--settings", json.dumps(settings)])
         # A Go duration: a bare number is rejected ("missing unit in duration").
         argv.extend(["--print-timeout", f"{int(request.timeout)}s"])
         return argv
@@ -115,7 +122,13 @@ def parse_json(stdout: str, exit_code: int = 0) -> RunnerResult:
             error_message=err_msg, status="quota",
             resume_after=reset if isinstance(reset, str) else None,
         )
+    code = obj.get("error_code") or obj.get("code")
+    if isinstance(err, dict):
+        code = err.get("status") or err.get("code") or code
+    service_codes = {"UNAVAILABLE": "service_unavailable", "503": "service_unavailable",
+                     "BILLING_ERROR": "billing_error"}
     return RunnerResult(
         text=text, session_id=session_id, exit_code=exit_code, is_error=not ok, usage=usage,
+        error_code="" if ok else service_codes.get(str(code or status_field).upper(), ""),
         error_message="" if ok else err_msg, status="done" if ok else "failed",
     )

@@ -43,6 +43,131 @@ class Cli(Base):
         self.mk(run_id, status, host="h", session_id="s1", worktree=str(wt), branch=f"autopilot/{run_id}", **fields)
 
 
+class ScheduledControlTests(Cli):
+    """[IT-5c37d79f] Real control CLI, synthetic rows, local outlet and no agent process."""
+
+    def setUp(self):
+        super().setUp()
+        self.config(enabled=True, outlets=["local"], slots={"background": 0})
+        self.project = self.make_repo("project", remote=False)
+        # Keep admission closed in the real CLI. Base.tick uses its recording launcher and fake reader.
+        reader = self.tmp / "reader.py"
+        reader.write_text("def read(): return {'pressure': 'critical'}\ndef boot_time(): return 'boot-1'\n")
+        env = mock.patch.dict(os.environ, {
+            "LOOME_ADMISSION_READER": str(reader),
+            "LOOME_DATA_DB": str(self.tmp / "fixture.db"),
+            "LOOME_DATA_CLI": str(REPO / "core" / "store" / "loome_data.py"),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.result("data", "init")
+
+    def timer(self, rid, status="manual", session=None, report="Which local fixture should I use?"):
+        prompt = self.tmp / f"{rid}.txt"
+        prompt.write_text("Summarize the local fixture.")
+        info = self.project.stat()
+        sa = {"cwd": str(self.project), "directory_id": [info.st_dev, info.st_ino],
+              "prompt_file": str(prompt), "task_type": "chore",
+              "last_result": {"text": report, "error": None}}
+        self.store().open_background(rid, "chore", status=status, host="stub", branch="main",
+                                     worktree=str(self.project), start_args=sa, scheduled=True)
+        if status == "manual":
+            self.store().set_fields(rid, error_code="runner")
+        if session:
+            self.store().record_session(rid, session_id=session)
+
+    def result(self, *args):
+        code, out = self.cli(*args)
+        self.assertEqual(code, 0, out)
+        return out["data"]
+
+    def questions(self):
+        tick = self.result("autopilot", "tick")
+        self.assertFalse(tick["admission"]["admit"])
+        self.assertEqual(tick["errors"], [])
+        self.assertEqual(tick["started"], [])
+        return {i["origin"]["run_id"]: self.result("hitl", "show", i["id"])
+                for i in self.open_items("H6")}
+
+    def test_timer_status_stop_send_retry(self):
+        """[IT-5c37d79f] A stopped timer uses its own slot and carries a follow-up into retry."""
+        self.timer("sample", "running", session="stub-session", report="")
+        status = self.result("autopilot", "status")
+        self.assertEqual(status["slots"]["scheduled"], {"used": 1, "limit": 1})
+        self.assertEqual(status["slots"]["background"]["used"], 0)
+        self.assertEqual(status["runs"]["running"][0]["kind"], "scheduled")
+        stop = self.result("run", "stop", "sample")
+        self.assertTrue(stop["stopped"])
+        self.assertEqual(stop["signalled"], [])
+        self.assertFalse(self.result("run", "stop", "sample")["stopped"])
+        self.assertEqual(self.questions(), {})
+        self.assertEqual(self.result("run", "list")["runs"][0]["status"], "manual")
+        note = "Include the local summary."
+        for duplicate in (False, True):
+            self.assertEqual(self.result("run", "send", "sample", "--text", note)["duplicate"], duplicate)
+        retry = self.result("run", "retry", "sample")
+        self.assertEqual((retry["status"], retry["resume"]), ("queued", True))
+        self.tick()
+        self.assertEqual(len(self.launched), 1)
+        args, name = self.launched[0]
+        self.assertEqual((name, args[:2]), ("sample", ["run", "resume"]))
+        self.assertEqual(Path(args[args.index("--prompt-file") + 1]).read_text().count(note), 1)
+
+    def test_timer_h6_offers_only_supported_actions(self):
+        """[IT-5c37d79f] Only a resumable question offers a reply. The project never offers deletion."""
+        self.timer("fresh")
+        self.timer("reply", session="stub-session")
+        self.timer("empty", session="stub-empty", report="")
+        questions = self.questions()
+        self.assertEqual(set(questions), {"fresh", "reply", "empty"})
+        for rid, item in questions.items():
+            expected = ["answer and continue", "keep folder"] if rid == "reply" else ["keep folder"]
+            self.assertEqual(item["choices"], expected)
+            self.assertNotIn("save and remove", item["body"])
+            self.assertIn("It stays in place", item["body"])
+            self.assertLessEqual(set(item["sent"]), {"local"})
+        self.assertEqual(questions["fresh"]["recommended"], "keep folder")
+        rows = {r["run_id"]: r for r in self.result("run", "list")["runs"]}
+        self.assertIn("local fixture", rows["fresh"]["last_result"]["text"])
+        self.result("hitl", "answer", questions["reply"]["id"], "answer and continue",
+                    "--text", "Use the sample fixture.", "--by", "test")
+        self.tick()
+        self.assertEqual(len(self.launched), 1)
+        args, name = self.launched[0]
+        self.assertEqual((name, args[:2]), ("reply", ["run", "resume"]))
+        self.assertIn("Use the sample fixture.", Path(args[args.index("--prompt-file") + 1]).read_text())
+        self.assertFalse(self.result("run", "retry", "fresh")["resume"])
+        self.assertTrue((self.project / "a.txt").exists())
+
+    def test_timer_retry_rechecks_directory_before_launch(self):
+        """[IT-5c37d79f] A directory swapped after retry is queued must never receive the session."""
+        self.timer("retry", session="stub-session")
+        self.assertTrue(self.result("run", "retry", "retry")["resume"])
+        self.project.rename(self.tmp / "original")
+        self.make_repo("project", remote=False)
+        self.tick()
+        self.assertEqual(self.launched, [])
+        self.assertEqual(self.row("retry")["status"], "manual")
+        self.assertEqual(self.row("retry")["error_code"], "head_unreadable")
+        self.assertEqual(self.open_items("H6")[0]["choices"], ["keep folder"])
+
+    def test_timer_replaced_directory_refuses_queued_reply(self):
+        """[IT-5c37d79f] A replacement on the same branch invalidates even an already offered reply."""
+        self.timer("moved", session="stub-session")
+        item = self.questions()["moved"]
+        self.assertIn("answer and continue", item["choices"])
+        self.project.rename(self.tmp / "original")
+        self.make_repo("project", remote=False)
+        for args in (("run", "send", "moved", "--text", "continue"),
+                     ("hitl", "answer", item["id"], "answer and continue", "--text", "fixture", "--by", "test")):
+            code, out = self.cli(*args)
+            self.assertNotEqual(code, 0, args)
+            self.assertIn("head_unreadable", out["error"]["message"])
+        self.assertEqual(self.result("hitl", "show", item["id"])["status"], "open")
+        self.assertEqual(self.row("moved")["status"], "manual")
+        self.assertFalse(list(autopilot._inbox(self.sr, "moved").glob("*.msg")))
+
+
 class SendTests(Cli):
     def test_runctl_ac1_send_waits_for_a_stopped_run_then_resumes_with_the_text(self):
         """[RUNCTL.AC1] a message to a running run is queued; once it stops the tick resumes it with the text."""

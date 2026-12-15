@@ -8,26 +8,29 @@
     loome.py ext add connector NAME --server JSON
     loome.py ext add external NAME --git URL --ref COMMIT [--path SUBDIR] [--of skill|rule]
     loome.py ext enable|disable|remove NAME
-    common: [--person DIR] [--env ENV]; add also [--hosts a,b] [--description T]
+    common: [--person DIR] [--env ENV] [--no-push]; add also [--hosts a,b] [--description T]
             [--version V] [--requires-command C ...] [--requires-secret NAME ...]
 
 The env repo checkout is --person, or the one the last restore used. Changes
-are written there (committing it is up to the user or agent), then landed and
-rendered by a restore of the last environment (default `local`) without clones.
-`remove` moves the extension's files to <state root>/ext-removed/ instead of
-deleting them. list and check work from an installed copy; the rest need a
-loome source checkout, like restore.
+are written there, landed and rendered by a restore of the last environment
+(default `local`) without clones, and then committed (only the paths this
+action changed) and pushed to the env repo's upstream (skipped with --no-push,
+sync.push=false, or no upstream). `remove` moves the extension's files to
+<state root>/ext-removed/ instead of deleting them. list and check work from
+an installed copy; the rest need a loome source checkout, like restore.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
 import time
 from pathlib import Path
 
-from . import extensions, installer, mcp_config, pointers, restore
-from .common import LoomeError, dump_json, resolve_state_root, user_scope
+from . import extensions, installer, mcp_config, pointers, restore, sync
+from .common import SAFE_GIT_CONFIG, LoomeError, dump_json, resolve_state_root, user_scope
 
 EXIT_OK, EXIT_PROBLEMS = 0, 1
 
@@ -73,6 +76,43 @@ def _connectors(person: Path) -> dict:
     return data
 
 
+def _ext_paths(kind: str | None, name: str) -> list[str]:
+    """Relative paths in the env repo owned by a single extension action."""
+    paths = [extensions.MANIFEST]
+    if kind == "skill":
+        paths.append(f"skills/{name}")
+    elif kind == "hook":
+        paths.append(f"hooks/{name}")
+    elif kind == "rule":
+        paths.append(f"rules/{name}.md")
+    elif kind == "connector":
+        paths.append("connectors.json")
+    return paths
+
+
+def _skill_files(src: Path) -> set[str]:
+    """Select files before copying them out of the source repository's ignore context."""
+    files = set()
+    for directory, dirs, names in os.walk(src):
+        folder = Path(directory)
+        if folder != src and ".git" in dirs + names:
+            raise LoomeError(f"--from {src}: nested repository; import its skill separately")
+        dirs[:] = [d for d in dirs if d != ".git"]
+        if any((folder / n).is_symlink() for n in dirs + names):
+            raise LoomeError(f"--from {src}: holds symlinks; copy their targets in instead")
+        files.update(str((folder / n).relative_to(src)) for n in names if n != ".git")
+    if any((p / ".git").exists() for p in (src, *src.parents)):
+        proc = subprocess.run(["git", "-C", str(src), *SAFE_GIT_CONFIG, "check-ignore", "--no-index",
+                               "-z", "--stdin"], input=b"".join(os.fsencode(f) + b"\0" for f in files),
+                              capture_output=True, env=sync._clean_env())
+        if proc.returncode not in (0, 1):
+            raise LoomeError(f"--from {src}: cannot check source git ignores")
+        files.difference_update(os.fsdecode(proc.stdout).split("\0"))
+    if "SKILL.md" not in files:
+        raise LoomeError(f"--from {src}: missing or ignored SKILL.md")
+    return files
+
+
 def add(source: Path, person: Path, kind: str, name: str, args) -> str:
     if not extensions.NAME_RE.match(name):
         raise LoomeError(f"{name!r}: names are lower-case letters, digits, '.', '_' or '-'")
@@ -114,13 +154,16 @@ def add(source: Path, person: Path, kind: str, name: str, args) -> str:
 
     # Copy content (checked first, then written).
     if kind == "skill":
-        if not (src / "SKILL.md").is_file():
-            raise LoomeError(f"--from {src}: no SKILL.md")
+        if Path(args.from_).expanduser().is_symlink():
+            raise LoomeError(f"--from {src}: expected a directory, not a symlink")
+        files = _skill_files(src)
         if pointers._frontmatter_name(src / "SKILL.md") != name:
             raise LoomeError(f"--from {src}: SKILL.md frontmatter name must be {name!r}")
-        if any(p.is_symlink() for p in src.rglob("*")):
-            raise LoomeError(f"--from {src}: holds symlinks; copy their targets in instead")
-        shutil.copytree(src, person / "skills" / name, ignore=shutil.ignore_patterns(".git"))
+        dest = person / "skills" / name
+        dest.mkdir(parents=True)
+        for rel in files:
+            (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src / rel, dest / rel, follow_symlinks=False)
     elif kind in ("hook", "rule"):
         if not src.is_file():
             raise LoomeError(f"--from {src}: not a file")
@@ -186,6 +229,44 @@ def remove(person: Path, name: str) -> str:
     return f"removed {kind} {name}" + (f" (moved to {', '.join(moved)})" if moved else "")
 
 
+def _sync_change(scope, person: Path, paths: list[str], message: str, *,
+                 no_push: bool, out) -> int:
+    """Commit only the paths changed by this extension action and push to the env repo upstream."""
+    committed, err = sync.commit(person, paths, message)
+    if err:
+        print(f"PROBLEM {person}: commit failed: {err}", file=out)
+        return EXIT_PROBLEMS
+    if committed:
+        print(f"loome ext: committed in {person}", file=out)
+    cfg = sync.settings(scope.root)
+    if no_push:
+        print("loome ext: not pushed (--no-push)", file=out)
+        return EXIT_OK
+    if not cfg["push"]:
+        print("loome ext: not pushed (sync.push is false)", file=out)
+        return EXIT_OK
+    if not sync.upstream(person):
+        print(f"loome ext: no upstream for {person}; committed locally "
+              "(set one with `git push -u <remote> <branch>`)", file=out)
+        return EXIT_OK
+    head_before = sync.git(person, "rev-parse", "HEAD").stdout.strip()
+    done, note = sync.push(person)
+    if done:
+        print(f"loome ext: pushed {person}: {note}", file=out)
+        if sync.git(person, "rev-parse", "HEAD").stdout.strip() != head_before:
+            ar = sync.auto_restore_person(scope.root, scope, person, allow_dirty=True, out=out)
+            for n in ar["needs"]:
+                print(f"NEEDS YOU {n}", file=out)
+            if ar["needs"]:
+                return restore.EXIT_BLOCKED
+        return EXIT_OK
+    if note.startswith("in step with"):
+        print(f"loome ext: {person}: {note}", file=out)
+        return EXIT_OK
+    print(f"PROBLEM {person}: {note}", file=out)
+    return EXIT_PROBLEMS
+
+
 def listing(root: Path, as_json: bool, out) -> int:
     layer = extensions.person_dir(root)
     exts = extensions.collect(layer, root) if layer.is_dir() else {}
@@ -231,22 +312,49 @@ def run(source: Path, args, out) -> int:
         return EXIT_PROBLEMS if problems else EXIT_OK
     installer.check_source(source, scope)
     person = _person(args.person, scope.root)
+    with sync.sync_lock(scope):
+        return _mutate(source, scope, person, args, out)
+
+
+def _mutate(source: Path, scope, person: Path, args, out) -> int:
     # Refuse before editing the env repo, not after (restore makes the same check).
     changed = restore.landed_changes(scope, person)
     if changed:
         raise LoomeError(f"{scope.root / 'user'} was changed after the last restore ("
                          + ", ".join(changed[:10]) + "); copy those changes into the env repo first")
+    kind = getattr(args, "kind", None)
+    if args.action == "remove":
+        kind = extensions.collect(person).get(args.name, {}).get("kind")
+    paths = _ext_paths(kind, args.name)
+    if (person / ".git").exists():
+        if sync._busy(person):
+            raise LoomeError(f"{person}: resolve the pending Git operation before editing extensions")
+        # An extension's manifest and connector file can hold unrelated work on the same path.
+        status = sync.git(person, "status", "--porcelain", "--untracked-files=all", "--", *paths)
+        if status.returncode:
+            raise LoomeError(f"{person}: unable to check the extension paths before editing")
+        if status.stdout:
+            raise LoomeError(f"{person}: commit or stash the overlapping edits first: "
+                             + status.stdout.strip())
     if args.action == "add":
         msg = add(source, person, args.kind, args.name, args)
+        commit_msg = f"loome ext: add {args.kind} {args.name}"
     elif args.action in ("enable", "disable"):
         msg = set_enabled(person, args.name, args.action == "enable")
+        commit_msg = f"loome ext: {args.action} {args.name}"
     else:
         msg = remove(person, args.name)
+        commit_msg = f"loome ext: remove {args.name}"
     print(f"loome ext: {msg}", file=out)
     env = args.env or extensions.environment(scope.root).get("env") or "local"
     code = restore.run(source, env, person, [], None, out)
-    print(f"loome ext: commit the env repo at {person} to keep this change", file=out)
-    return code
+    if code not in (restore.EXIT_OK, restore.EXIT_MISSING):
+        return code
+    if not (person / ".git").exists():
+        return code
+    sync_code = _sync_change(scope, person, paths, commit_msg,
+                             no_push=bool(getattr(args, "no_push", False)), out=out)
+    return sync_code if sync_code != EXIT_OK else code
 
 
 def add_parser(sub) -> None:
@@ -280,3 +388,5 @@ def add_parser(sub) -> None:
         if q.prog.split()[-1] not in ("list", "check"):
             q.add_argument("--person", type=Path, help="the env repo checkout")
             q.add_argument("--env", help="environment to restore (default: the last one)")
+            q.add_argument("--no-push", action="store_true",
+                           help="commit in the env repo without pushing")

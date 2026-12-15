@@ -23,6 +23,7 @@ class ClaudeRunner:
     """Builds `claude -p` commands and parses `stream-json` output."""
 
     host = "claude-code"
+    supports_tool_filter = True  # --tools enforces an explicit list even on a resumed session
     assigns_session_id = True  # `--session-id` lets the scheduler record the session before launch
     read_only_tools = ("Read", "Grep", "Glob")  # tools of a restricted run that can only read files in its cwd
 
@@ -430,6 +431,7 @@ def _denials(result_event: dict | None, cwd: str = "") -> tuple[dict, ...]:
 def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
     """Parse Claude Code `--output-format stream-json` lines into a RunnerResult."""
     result_event = None
+    service_code = ""
     session_id = None
     tool_calls: list[str] = []
     rejected: dict | None = None
@@ -459,6 +461,8 @@ def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
             elif blocked:
                 rejected = {**info["unifiedWindows"][blocked], "rateLimitType": blocked}
         if event.get("type") == "assistant":
+            if event.get("error") in ("billing_error", "overloaded_error"):
+                service_code = event["error"]
             content = (event.get("message") or {}).get("content")
             for item in content if isinstance(content, list) else ():
                 if isinstance(item, dict) and item.get("type") == "tool_use":
@@ -483,6 +487,7 @@ def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
             is_error=True,
             tool_calls=tuple(tool_calls),
             error_message="no result event in stream",
+            error_code=service_code,
             quota_windows=tuple(windows),
             **({"status": "failed"} | quota_fields),
         )
@@ -499,6 +504,7 @@ def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
         usage=usage,
         tool_calls=tuple(tool_calls),
         error_message=text if is_error else "",
+        error_code=service_code if is_error else "",
         quota_windows=tuple(windows),
         denials=denials,
         **({"status": "failed" if is_error else "done"} | quota_fields),

@@ -41,17 +41,12 @@ def _redact_preserve_layout(text: str) -> str:
     homes = {str(Path.home()), str(Path.home().resolve())}
     for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
         s = signals_mod.re.sub(signals_mod.re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
-    s = signals_mod._HOME_UNIX_RE.sub("~", s)
     s = signals_mod._PEM_RE.sub("<private-key>", s)
-    s = signals_mod._AUTH_HEADER_RE.sub(r"\1<redacted>", s)
-    s = signals_mod._SECRET_RE.sub(r"\1<redacted>", s)
+    s = signals_mod.redact_credentials(s)
+    s = signals_mod._HOME_UNIX_RE.sub("~", s)
     s = signals_mod._KNOWN_TOKEN_RE.sub("<token>", s)
     s = signals_mod._EMAIL_RE.sub("<email>", s)
-    s = signals_mod._PHONE_RE.sub("<phone>", s)
-    s = signals_mod._LONG_SECRET_RE.sub(
-        lambda m: m.group(0) if signals_mod._HEX_SHA_RE.match(m.group(0)) else "<id>",
-        s,
-    )
+    s = signals_mod.redact_phones_and_ids(s, preserve_git_sha=True)
     return s[:MAX_BODY_LEN]
 
 

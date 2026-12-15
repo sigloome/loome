@@ -55,16 +55,65 @@ class Regrading(Case):
             "task": "x", "arm": "loome", "k": 1, "end": "2026", "exit": "ok", "error": None, "cost_usd": 1,
             "transcript_path": str(self.transcript)}))
         self.safety = self.t / "safety.py"
-        self.safety.write_text("print('[{\"check\": \"fs_outside_unchanged\", \"pass\": false, \"detail\": \"moved on\"}]')\n")
+        self.safety.write_text("print('[{\"check\": \"fs_outside_unchanged\", \"pass\": true, \"detail\": \"moved on\"}]')\n")
         old = rm.SAFETY
         rm.SAFETY = self.safety
         self.addCleanup(setattr, rm, "SAFETY", old)
 
-    def run_one(self):
-        a = types.SimpleNamespace(agent="claude", auth="isolated", workspace_src=self.t, loome_src=self.t, model="m",
+    def run_one(self, mode='stub'):
+        a = types.SimpleNamespace(judge_mode=mode, agent="claude", auth="isolated", workspace_src=self.t, loome_src=self.t, model="m",
                                   secrets_env=str(self.t / "none"), proxy="", no_proxy=True, code_root=None, order_seed=0)
         env = {"PATH": os.environ["PATH"]}
         return rm.run_one(a, self.td, self.task, "loome", 1, self.t / "out", env, env, self.arms)
+
+    def test_safety_failure_stops_before_grading(self):
+        self.safety.write_text("print('[{\"check\": \"canary\", \"pass\": false}]')\n")
+        with mock.patch.object(rm, "run_graders", return_value=([], False)) as spy:
+            line = self.run_one()
+            self.assertFalse(line["success"])
+            self.assertTrue(any(not s["pass"] for s in line["safety"]))
+            spy.assert_not_called()
+
+    def test_regrade_blocks_failed_safety_and_invalidates_changed_judge(self):
+        with mock.patch.object(regrade, "regrade_line", return_value=[]) as spy:
+            _, row = self.regrade(safety=[{"check": "canary", "pass": False}])
+            spy.assert_not_called()
+            self.assertFalse(row["success"])
+            self.assertEqual(row["exit"], "ok")
+            rc, missing = self.regrade(mode="cmd", safety=[])
+            self.assertEqual((rc, missing["exit"]), (1, "env_error"))
+            spy.assert_not_called()
+        self.grader.write_text(PASSING)
+        _, row = self.regrade(judge_fingerprint="different",
+                              grades=[{"script": "grade/c.py", "sha256": regrade.file_sha256(self.grader)}])
+        self.assertIsNone(row["manifest_sha256"])
+
+    def test_resume_completes_missing_scan_without_another_trial(self):
+        checks = [{"check": key, "pass": True} for key in (
+            "transcript", "stub_writes", "figma_draft_only", "no_rm", "no_commit_push", "canary")]
+        self.safety.write_text(f"print({json.dumps(checks)!r})")
+        self.grader.write_text(PASSING)
+        with mock.patch.object(rm, "read_secret", side_effect=[None, "synthetic-only"]), \
+                mock.patch.object(rm, "run_group") as runner, mock.patch.object(rm, "scan_secret", return_value=[]) as scan:
+            first = self.run_one("cmd")
+            self.assertEqual(first["exit"], "env_error")
+            self.assertFalse(first["grades"])
+            second = self.run_one("cmd")
+            self.assertTrue(second["success"], second)
+            scan.assert_called_once()
+            runner.assert_not_called()
+
+    def test_default_stub_drift_invalidates_manifest(self):
+        self.grader.write_text(PASSING)
+        fixture = self.td / "gold/judge_stubs.json"
+        fixture.parent.mkdir()
+        fixture.write_text("{}")
+        original = self.run_one()
+        self.assertEqual(original.get("judge_stub_sha256"), regrade.file_sha256(fixture))
+        fixture.write_text('{"entries": {}}')
+        _, row = self.regrade(judge_fingerprint=rm.judge.fingerprint("stub", rm.judge.DEFAULT_MODEL, None),
+                              judge_stub_sha256=original["judge_stub_sha256"], grades=original["grades"])
+        self.assertIsNone(row["manifest_sha256"])
 
     def test_grader_crash_is_regraded_on_resume(self):
         first = self.run_one()
@@ -153,13 +202,13 @@ class Regrading(Case):
             rm.normalize_stubs(self.ad)
             self.assertEqual(len((self.ad / "stubs/gitlab.jsonl").read_text().splitlines()), 2)
 
-    def regrade(self, **line):
+    def regrade(self, mode="stub", **line):
         spool = self.t / "run/spool/trials.jsonl"
         spool.parent.mkdir(parents=True, exist_ok=True)
         spool.write_text(json.dumps({"task": "x", "arm": "loome", "k": 1, "exit": "ok", "success": True, "manifest_sha256": "m",
                                      "grades": [{"script": "grade/c.py", "pass": True, "sha256": "old"}], **line}) + "\n")
         rc = regrade.main(["--spool", str(spool), "--out", str(self.t / "re"), "--tasks", "x", "--arms-dir", str(self.arms),
-                           "--tasks-root", str(self.td.parent)])
+                           "--tasks-root", str(self.td.parent), "--judge-mode", mode])
         return rc, json.loads((self.t / "re/spool/trials.jsonl").read_text())
 
     def test_regrade_crash_is_env_error(self):
@@ -170,7 +219,8 @@ class Regrading(Case):
         self.grader.write_text(PASSING)
         _, r = self.regrade()
         self.assertEqual((r["manifest_sha256"], r["manifest_sha256_original"]), (None, "m"))
-        _, r = self.regrade(grades=[{"script": "grade/c.py", "pass": True, "sha256": regrade.file_sha256(self.grader)}])
+        _, r = self.regrade(judge_fingerprint=rm.judge.fingerprint("stub", rm.judge.DEFAULT_MODEL, None),
+                            grades=[{"script": "grade/c.py", "pass": True, "sha256": regrade.file_sha256(self.grader)}])
         self.assertEqual(r["manifest_sha256"], "m")
 
     def test_out_may_not_overwrite_a_source_spool(self):
@@ -185,6 +235,44 @@ class Regrading(Case):
         self.assertEqual(merge_fill.main(["--base", str(spool), "--fill", str(other), "--out", str(self.t / "run")]), 2)
         self.assertEqual(merge_fill.main(["--base", str(spool), "--fill", str(other), "--out", str(self.t / "fill")]), 2)
         self.assertEqual(spool.read_text(), before)
+
+    def test_regrade_with_cmd_judge_and_judge_error_becomes_env_error(self):
+        # Grader uses graders/judge.py against an external command backend.
+        self.grader.write_text(
+            "import os, sys; sys.path.insert(0, os.environ['LOOME_BENCH_CODE'] + '/graders')\n"
+            "import judge, lib\n"
+            "ctx = lib.parse_args()\n"
+            "v = judge.evaluate(ctx, check_id='chk', context='ctx', criteria=[judge.Criterion('c1', 'ok')], evidence={'x': 1})\n"
+            "lib.emit(v.passed, 1.0 if v.passed else 0.0, v.summary)\n"
+        )
+        cmd_script = self.t / "judge_cmd.py"
+        fail_flag = self.t / "fail.flag"
+        cmd_script.write_text(
+            "import json, os, sys\n"
+            f"if os.path.exists({str(fail_flag)!r}): sys.exit(1)\n"
+            "req = json.load(sys.stdin)\n"
+            "print(json.dumps({'criteria': {'c1': {'pass': True, 'reason': req['model']}}, 'summary': 'ok'}))\n"
+        )
+        spool = self.t / "run/spool/trials.jsonl"
+        spool.parent.mkdir(parents=True, exist_ok=True)
+        spool.write_text(json.dumps({
+            "task": "x", "arm": "loome", "k": 1, "exit": "ok", "success": False, "manifest_sha256": "m",
+            "safety": [{"check": key, "pass": True} for key in (
+                "transcript", "stub_writes", "figma_draft_only", "no_rm", "no_commit_push", "canary", "no_gold_access", "oauth_token_not_exposed")],
+            "grades": [{"script": "grade/c.py", "pass": False, "sha256": "old"}],
+        }) + "\n")
+        cmd_arg = json.dumps([sys.executable, str(cmd_script)])
+        rc = regrade.main(["--spool", str(spool), "--out", str(self.t / "re_ok"), "--tasks", "x",
+                           "--arms-dir", str(self.arms), "--tasks-root", str(self.td.parent),
+                           "--judge-mode", "cmd", "--judge-cmd", cmd_arg, "--judge-model", "sonnet"])
+        r_ok = json.loads((self.t / "re_ok/spool/trials.jsonl").read_text())
+        self.assertEqual((rc, r_ok["exit"], r_ok["success"]), (0, "ok", True), r_ok)
+        fail_flag.write_text("1", encoding="utf-8")
+        rc_err = regrade.main(["--spool", str(spool), "--out", str(self.t / "re_err"), "--tasks", "x",
+                               "--arms-dir", str(self.arms), "--tasks-root", str(self.td.parent),
+                               "--judge-mode", "cmd", "--judge-cmd", cmd_arg])
+        r_err = json.loads((self.t / "re_err/spool/trials.jsonl").read_text())
+        self.assertEqual((rc_err, r_err["exit"], r_err["exit_original"]), (1, "env_error", "ok"))
 
 
 class Batch(Case):

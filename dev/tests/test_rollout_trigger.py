@@ -16,6 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_install import LoomeTestCase, sh  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "install"))
+from loome_install.init import _reconcile_trigger_note  # noqa: E402
+
 DELIVERY_DIR = REPO / "core" / "delivery-workflow"
 DELIVERY_CLI = DELIVERY_DIR / "delivery.py"
 
@@ -146,6 +149,17 @@ class RolloutAndTriggerTests(LoomeTestCase):
         self.assertNotIn("reconcile trigger", p3.stdout)
         self.ok(self.loome("doctor", "--user"))
 
+    def test_cron_print_only_escapes_percent_and_refuses_multiline_paths(self):
+        """[IT-5c37d79f] A literal percent or newline must not start a second command."""
+        line = _reconcile_trigger_note("cron", "safe-name", self.code / "team 80%")
+        self.assertIn(r"team 80\%", line)
+        self.assertIn("0 9 * * * cd ", line)
+        for name in ("team\nother", "team\rother"):
+            with self.subTest(name=name):
+                note = _reconcile_trigger_note("cron", "safe-name", self.code / name)
+                self.assertIn("Cannot print a crontab entry", note)
+                self.assertNotIn("0 9 * * * cd ", note)
+
     def test_init_reconcile_trigger_modes_override_and_answers_file(self):
         proj = self._make_project("flag-proj", {"delivery": {"project": "flag-proj"}})
 
@@ -163,6 +177,9 @@ class RolloutAndTriggerTests(LoomeTestCase):
         self.assertIn("reconcile trigger (launchd, print only", p_launchd.stdout)
         self.assertIn("launchctl load -w ~/Library/LaunchAgents/com.loome.reconcile.plist", p_launchd.stdout)
         self.assertIn("feedback reconcile", p_launchd.stdout)
+        self.assertIn(f"WorkingDirectory {proj.resolve()}", p_launchd.stdout)
+        # IT-5c37d79f: fixed local checks stay outside the model-task scheduler.
+        self.assertNotIn("run start", p_launchd.stdout)
         self.assertFalse((self.home / "Library" / "LaunchAgents").exists())
         self.assertEqual(json.loads(ans_path.read_text(encoding="utf-8"))["reconcile_trigger"], "launchd")
 
@@ -173,6 +190,9 @@ class RolloutAndTriggerTests(LoomeTestCase):
         self.assertEqual(p_cron.returncode, 0, p_cron.stdout + p_cron.stderr)
         self.assertIn("reconcile trigger (cron, print only", p_cron.stdout)
         self.assertIn("crontab -e", p_cron.stdout)
+        self.assertIn("0 9 * * * cd ", p_cron.stdout)
+        self.assertIn("feedback reconcile", p_cron.stdout)
+        self.assertNotIn("run start", p_cron.stdout)
         self.assertEqual(json.loads(ans_path.read_text(encoding="utf-8"))["reconcile_trigger"], "cron")
 
         # Invalid reconcile_trigger in --answers JSON exits 2 via _validate_answers.

@@ -1343,6 +1343,8 @@ def blocker(scope: Scope, rec: dict, freed: set) -> str | None:
             cur = cur / part
             if cur.is_symlink():
                 return f"{rec['path']}: parent {cur.relative_to(host)} is a symlink"
+            if cur.exists() and not cur.is_dir():
+                return f"{rec['path']}: parent {cur.relative_to(host)} is not a directory"
         path = host / rec["path"]
         if (path.is_symlink() or path.exists()) and ("symlink", rec["path"]) not in freed:
             what = f"symlink to {os.readlink(path)}" if path.is_symlink() else "a file or directory"

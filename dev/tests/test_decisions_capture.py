@@ -539,6 +539,38 @@ class CaptureLoopTests(LoomeTestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return json.loads(proc.stdout)["data"]["record"]["alias"]
 
+    def test_review_audits_structured_words_without_rewriting_history(self):
+        db = self.state_root / "data" / "loome.db"
+        subprocess.run([sys.executable, str(DATA_CLI), "--db", str(db), "init"], check=True,
+                       capture_output=True, text=True, env=self.env, cwd=self.proj)
+        words = {"first": ["  Keep the example as written.  ", {"followup": "Agreed"}]}
+        for title, value in (("quoted", words), ("missing", [{"label": ["  ", None, 42, False]}])):
+            self._data_add(db, "decision", {"project": "loome", "title": title, "status": "decided",
+                                            "decision": "Keep the example.", "user_words": value})
+        before = db.read_bytes()
+        review = self.decisions("review")["data"]
+        self.assertEqual(review["stats"]["loome_decisions_checked"], 2)
+        self.assertEqual([item["heading"] for item in review["doc_audit"]["missing_verbatim"]], ["missing"])
+        self.assertEqual(db.read_bytes(), before)
+
+    def test_review_matches_individual_quote_values_never_keys_or_joined_fragments(self):
+        db = self.state_root / "data" / "loome.db"
+        subprocess.run([sys.executable, str(DATA_CLI), "--db", str(db), "init"], check=True,
+                       capture_output=True, text=True, env=self.env, cwd=self.proj)
+        label = "This long dictionary key is not a user reply"
+        quote = "Display the sample in a separate window"
+        self._data_add(db, "decision", {"project": "demo", "title": "Sample view", "status": "decided",
+                                       "decision": "Open a window.",
+                                       "user_words": {label: ["Two separate", "quote fragments",
+                                                              {"reply": quote.upper()}, quote]}})
+        for sid, text in enumerate((label, quote, "Two separate quote fragments")):
+            self.prompt(str(sid), text)
+        hints = {p["user_text"]: p["dedupe"] for p in self.decisions("review")["data"]["pending_pairs"]}
+        self.assertEqual(hints[quote]["status"], "likely_recorded")
+        self.assertEqual(len(hints[quote]["matches"]), 1)
+        self.assertEqual(hints[label]["status"], "unmatched")
+        self.assertEqual(hints["Two separate quote fragments"]["status"], "unmatched")
+
     def test_loome_record_notes_label_guards_and_superseded_audit(self):
         db = self.state_root / "data" / "loome.db"
         subprocess.run([sys.executable, str(DATA_CLI), "--db", str(db), "init"], check=True,

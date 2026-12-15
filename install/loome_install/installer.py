@@ -193,9 +193,17 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
             p.user_creates.append((rel, src))
         new_files[rel] = {"owner": "user"}
 
+    _plan_pointers(source, scope, p, uninstall=uninstall)
+    return p
+
+
+def _plan_pointers(source: Path, scope: Scope, p: Plan, *, uninstall: bool = False) -> None:
+    """Plan host pointer removals, writes, and conflicts for `scope` using `source` declarations."""
+    root = scope.root
+    trees = [source] if source.resolve() == root.resolve() else [source, root]
     # Pointers: find what is ours (declared by the source or the installed
     # copy), delete all of it, write the desired set.
-    found = pointers.discover(scope, [source, root])
+    found = pointers.discover(scope, trees)
     want = (pointers.kept_user_trust(source, scope) if uninstall
             else pointers.desired(source, scope, found))
     if uninstall:
@@ -275,7 +283,24 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
         written = {pointers.key(r) for r in p.ptr_write}
         p.skipped = [r for r in want if pointers.key(r) not in written
                      and pointers.key(r) not in unchanged]
+
+
+def plan_pointers(code_root: Path, scope: Scope) -> Plan:
+    """Plan host pointer updates from an installed tree without touching managed files."""
+    p = Plan()
+    _plan_pointers(code_root, scope, p, uninstall=False)
     return p
+
+
+def apply_pointers(scope: Scope, p: Plan, *, uninstall: bool = False) -> None:
+    """Apply planned host pointer updates without modifying managed files or the ledger."""
+    for rec in p.ptr_remove:
+        pointers.remove(scope, rec)
+    for rec in p.ptr_write:
+        pointers.apply(scope, rec)
+    if not uninstall:
+        scope.local.mkdir(parents=True, exist_ok=True)
+        _record_skipped(scope, p.skipped)
 
 
 def _drop_toml(p: Plan, file: str, path) -> None:
@@ -300,10 +325,7 @@ def apply_plan(source: Path, scope: Scope, p: Plan, uninstall: bool = False) -> 
     for rel in p.deletes:
         (root / rel).unlink()
         rmdir_empty((root / rel).parent, root)
-    for rec in p.ptr_remove:
-        pointers.remove(scope, rec)
-    for rec in p.ptr_write:
-        pointers.apply(scope, rec)
+    apply_pointers(scope, p, uninstall=uninstall)
 
     record = scope.local / SOURCE_RECORD
     if uninstall:
@@ -318,9 +340,7 @@ def apply_plan(source: Path, scope: Scope, p: Plan, uninstall: bool = False) -> 
             rmdir_empty(root, scope.host)
             return
     else:
-        scope.local.mkdir(parents=True, exist_ok=True)
         write_atomic(record, dump_json({"path": str(source.resolve())}))
-        _record_skipped(scope, p.skipped)
     ledger_mod.save(scope, p.ledger)
 
 

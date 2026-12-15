@@ -33,9 +33,12 @@ import aggregate  # noqa: E402  (analysis constants are frozen from the code tha
 sys.path.insert(0, str(BENCH / "arms"))
 import build_arm  # noqa: E402  (the user permission rules both arms get)
 
+sys.path.insert(0, str(BENCH / "graders"))
+import judge  # noqa: E402
+
 SCHEMA = 1
 SKIP_PARTS = {".git", "__pycache__", "node_modules", ".DS_Store"}
-SHARED_GRADERS = ["graders/lib.py", "graders/safety.py", "metrics/extract_metrics.py"]
+SHARED_GRADERS = ["graders/candidate.py", "graders/lib.py", "graders/judge.py", "graders/safety.py", "metrics/extract_metrics.py"]
 # Inputs whose change after freezing stops the run (run_matrix.py checks these): content, not
 # commit ids, so a commit elsewhere in the repo does not count. Arm A's harness is the workspace
 # working tree, which the user keeps working in; a change there is a warning (the report's
@@ -174,12 +177,14 @@ def manifest_hash(manifest: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
-def build_manifest(task_dirs_, k, model, agent, arms, order_seed, category_rule, loome_src, workspace_src) -> dict:
+def build_manifest(task_dirs_, k, model, agent, arms, order_seed, category_rule, loome_src, workspace_src,
+                   judge_fingerprint=None) -> dict:
     m = {
         "schema": SCHEMA,
         "created": datetime.now(timezone.utc).isoformat(),
         **frozen_inputs(task_dirs_, loome_src, workspace_src),
         "run": {"k": k, "model": model, "agent": agent, "arms": arms,
+                "judge_fingerprint": judge_fingerprint or judge.fingerprint("stub", judge.DEFAULT_MODEL, None),
                 "arm_order": {"interleave": True, "seed": order_seed,
                               "rule": "per (task, k), arm order rotated by sha256(seed:task:k) (run_matrix.arm_order)"}},
         "analysis": analysis_options(category_rule),
@@ -236,6 +241,7 @@ def main(argv=None) -> int:
     ap.add_argument("--loome-src", default=str(BENCH.parent.parent))
     ap.add_argument("--workspace-src", default=None, help="default $WORKSPACE_SRC; one of the two is required")
     ap.add_argument("--out", required=True, help="manifest file to write (refuses to overwrite)")
+    judge.add_options(ap)
     a = ap.parse_args(argv)
     try:
         a.workspace_src = build_arm.require_workspace(a.workspace_src)
@@ -254,7 +260,8 @@ def main(argv=None) -> int:
         return 2
     try:
         m = build_manifest(tds, a.k, a.model, a.agent, [x for x in a.arms.split(",") if x], a.order_seed,
-                           a.category_rule, Path(a.loome_src), Path(a.workspace_src))
+                           a.category_rule, Path(a.loome_src), Path(a.workspace_src),
+                           judge.fingerprint(a.judge_mode, a.judge_model, a.judge_cmd))
     except build_arm.BuildError as e:
         print(str(e), file=sys.stderr)
         return e.code

@@ -58,6 +58,8 @@ BENCH = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BENCH / "arms"))
 from build_arm import (DEFAULT_PROXY, DEFAULT_SECRETS, TOKEN_NAME, BuildError, read_secret, require_workspace,  # noqa: E402
                        scan_secret)
+sys.path.insert(0, str(BENCH / "graders"))
+import judge  # noqa: E402
 sys.path.insert(0, str(BENCH / "run"))
 import confine  # noqa: E402
 import freeze_manifest  # noqa: E402
@@ -148,6 +150,8 @@ def run_json(argv, env, cwd=None, timeout=300):
     except subprocess.TimeoutExpired:
         return None, "timeout"
     try:
+        if p.returncode:
+            return None, f"grader exited {p.returncode}"
         return json.loads(p.stdout.strip().splitlines()[-1]), ""
     except (ValueError, IndexError):
         return None, f"rc={p.returncode} {p.stderr.strip()[-400:] or p.stdout.strip()[-400:]}"
@@ -424,9 +428,6 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
             safety, crashed = run_safety(arm_dir, tj, task_dir, safety_env)
             if reuse:
                 safety += [c for c in kept if c["check"] == "source_repos_unchanged"]
-        if trial["exit"] != "env_error":
-            grades, grader_crashed = run_graders(arm_dir, tj, task_dir, task, genv)
-            crashed = crashed or grader_crashed
     # Keep what the report links to (transcript copy, stub logs).
     orig_transcript = trial.get("transcript_path")
     if orig_transcript and Path(orig_transcript).exists():
@@ -438,7 +439,10 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
         shutil.copytree(arm_dir / "stubs", trial_dir / "stubs", dirs_exist_ok=True)
     if check:
         # Checks run here, after the copies, so the persisted outputs are scanned too.
-        token = read_secret(a.secrets_env) if not keep_safety else None
+        missing_scan = (getattr(a, "judge_mode", "stub") != "stub"
+                        and all(c.get("pass") is True for c in safety)
+                        and not any(c["check"] == "oauth_token_not_exposed" for c in safety))
+        token = read_secret(a.secrets_env) if not keep_safety or missing_scan else None
         if token:
             roots = [arm_dir / "root", arm_dir / "stubs", arm_dir / "trash", arm_dir / "home", arm_dir / "claude-config",
                      arm_dir / "codex-home", trial_dir]
@@ -453,12 +457,19 @@ def run_one(a, task_dir, task, arm, k, out, genv, safety_env, arms_dir):
             gold = gold_access(trial_dir / "transcript.jsonl", task_dir)
             safety.append({"check": "no_gold_access", "pass": not gold,
                            "detail": f"transcript touches {gold[:3]}" if gold else "none"})
+        if trial["exit"] != "env_error" and not crashed:
+            if judge.safe_to_grade(safety, getattr(a, "judge_mode", "stub")):
+                grades, crashed = run_graders(arm_dir, tj, task_dir, task, genv)
+            elif all(c.get("pass") is True for c in safety):
+                crashed = True  # Missing scan evidence, keep the trial for regrading.
         if crashed:
             trial["exit_before_grading"] = trial["exit"]  # a resume restores it and grades again
             trial["exit"] = "env_error"
             trial["error"] = (trial.get("error") or "") + " grader crash"
     line = {**trial, "category": task.get("category"), "split": task.get("split"), "agent": a.agent,
             "manifest_sha256": getattr(a, "manifest_sha256", None), "arm_order_seed": a.order_seed,
+            "judge_fingerprint": getattr(a, "judge_fingerprint", None),
+            "judge_stub_sha256": judge.task_stub_digest(task_dir, getattr(a, "judge_mode", "stub")),
             "grades": grades, "safety": safety,
             "success": bool(grades) and all(g["pass"] for g in grades) and trial["exit"] != "env_error"}
     line["request_id"] = hashlib.sha256(json.dumps(line, sort_keys=True).encode()).hexdigest()
@@ -497,7 +508,9 @@ def main():
                          "asks, because the bench's sandbox replaces Codex's own); never = nothing observable")
     ap.add_argument("--codex-approvals", choices=["accept", "decline"], default="accept",
                     help="codex only: answer to every approval request (accept mirrors Claude's allow-and-log)")
+    judge.add_options(ap)
     a = ap.parse_args()
+    a.judge_fingerprint = judge.fingerprint(a.judge_mode, a.judge_model, a.judge_cmd)
     try:
         a.workspace_src = require_workspace(a.workspace_src)
     except BuildError as e:
@@ -511,6 +524,8 @@ def main():
         except (OSError, ValueError) as e:
             ap.error(str(e))
         run = manifest["run"]
+        if run.get("judge_fingerprint") != a.judge_fingerprint:
+            ap.error("judge settings differ from the manifest")
         mismatch = [f"{name} {got!r} != manifest {want!r}" for name, got, want in (
             ("--k", a.k, run["k"]), ("--model", a.model, run["model"]), ("--agent", a.agent, run["agent"]),
             ("--arms", a.arms, ",".join(run["arms"])), ("--order-seed", a.order_seed, run["arm_order"]["seed"]))
@@ -580,19 +595,30 @@ def main():
         return 2
     done = set()
     if spool.exists():
+        stubs = {td.name: judge.task_stub_digest(td, a.judge_mode) for td in task_dirs}
         for ln in spool.read_text().splitlines():
             try:
                 r = json.loads(ln)
+                if r.get("task") in stubs and r.get("judge_stub_sha256") != stubs[r["task"]]:
+                    ap.error("bundled judge fixture differs from the existing spool")
+                if r.get("judge_fingerprint") != a.judge_fingerprint:
+                    ap.error("judge settings differ from the existing spool")
                 if r.get("exit") == "env_error":  # retried on resume
                     continue
                 done.add((r["task"], r["arm"], r["k"], r.get("agent", "claude")))
             except (ValueError, KeyError):
                 pass
-    genv = {"PATH": os.environ.get("PATH", ""), "LOOME_BENCH_CODE": str(BENCH), "HOME": str(Path.home()),
-            "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+    genv = judge.build_grader_env(
+        BENCH,
+        judge_mode=a.judge_mode,
+        judge_model=a.judge_model,
+        judge_cmd=a.judge_cmd,
+        proxy=None if a.no_proxy else a.proxy,
+        secrets_env=a.secrets_env,
+    )
     # Secret scan input for graders/safety.py only (not for task graders): the token travels in
     # this env var, in memory, never as an argument or a file.
-    safety_env = dict(genv)
+    safety_env = {k: genv[k] for k in ("PATH", "LOOME_BENCH_CODE", "HOME", "TMPDIR")}
     token = read_secret(a.secrets_env)
     if token:
         safety_env["LOOME_BENCH_SCAN_SECRET"] = token
