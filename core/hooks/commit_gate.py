@@ -11,7 +11,8 @@ For every repository a commit runs in:
    The file whose "branches" lists the current branch is checked by the installed delivery
    workflow's gate checker (`scripts/check_gate.py --evidence <file>`: exit 0 pass, 1 block with
    the reason on stdout). A failing gate blocks (exit 2). Two or more files claiming the branch
-   block, since the owner is ambiguous. No matching file: allowed, with a hint. Commits in the
+   block, since the owner is ambiguous. No matching file: allowed, with a hint except in the
+   recorded personal environment repository and its worktrees outside projects. Commits in the
    repository that holds the state root (and, for a repo install, its own repository) are not
    gate-checked, like the workspace's own commits before.
 2. Retention (loome_install.retention): in a clone loome restored, a
@@ -45,7 +46,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(INSTALL_ROOT / 'install'))
 import doc_size  # noqa: E402
 import pre_push_check  # noqa: E402
-from loome_install.common import Scope, resolve_state_root  # noqa: E402
+from loome_install import projectcfg, repos  # noqa: E402
+from loome_install.common import Scope, resolve_state_root, user_scope  # noqa: E402
 
 CHECKER_GLOBS = ("*/skills/*/scripts/check_gate.py", "*/*/skills/*/scripts/check_gate.py")
 
@@ -354,6 +356,33 @@ def common_dir(path):
     return Path(out).resolve() if out else None
 
 
+def is_person_repo(target, common):
+    """Only suppress the no-evidence hint for a known personal checkout or its worktrees."""
+    install = user_scope().root
+    raw = projectcfg.environment(install).get('person_dir')
+    if not isinstance(raw, str) or not Path(raw).is_absolute():
+        return False
+    person = Path(raw)
+    try:
+        # A person layer can be a subdirectory. Never silence its enclosing repository.
+        if projectcfg.common_dir(person) != common or not repos.is_repo_root(person):
+            return False
+        top = projectcfg.toplevel(target)
+        if top is None:
+            return False
+        roots = {person.resolve(), top}
+        if common.name == '.git':  # Both checkouts may be linked worktrees.
+            roots.add(common.parent)
+        if any(projectcfg.has_config(root, install) for root in roots):
+            return False
+        # A project mapping still counts when its central config is unavailable.
+        paths = {str(root) for root in roots}
+        return all(project not in paths and paths.isdisjoint(members)
+                   for project, members in repos.load(install, strict=True).items())
+    except (OSError, ValueError):
+        return False  # Unusable paths or a damaged registry leave the ordinary hint intact.
+
+
 def exempt_dirs(scope, root):
     """Git common dirs whose commits skip the gate: the repo holding the state root, and a repo install's own repo."""
     out = set()
@@ -451,7 +480,7 @@ def retention_block(target):
     """
     try:
         from loome_install import restore  # imported late: it loads the adapters
-        from loome_install.common import repo_root, user_scope
+        from loome_install.common import repo_root
         root = repo_root(target)
         found = restore.retention_problems(INSTALL_ROOT, user_scope(), root)
     except Exception:  # noqa: BLE001 - a broken check must not block every commit
@@ -496,6 +525,8 @@ def decide(command, cwd):
                        'Each branch must belong to exactly one file: give each direction its own sub-branch.')
         evidence = matches[0] if matches else None
         if not evidence:
+            if is_person_repo(target, common):
+                continue
             label = 'detached HEAD' if branch in ('', 'HEAD') else f'branch {branch!r}'
             notes.append(f'commit-gate: no gate-evidence.json lists {label}; allowed. '
                          'If this belongs to a requirement, add the branch to the gate-evidence.json of its direction or integration branch.')

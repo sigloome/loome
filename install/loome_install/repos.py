@@ -10,7 +10,7 @@ turns that into a machine-level map in the user install, `<install>/local/repos.
 The session-start hook (core/hooks/session_rules.py) and the delivery config lookup
 (core/delivery-workflow/config.py) read it: a repo without its own `.loome/config/` that the map
 lists gets that project's rules and project config. Nothing is written into the business repos.
-Standard library only; the hook imports this module, so it never raises on bad state.
+Standard library only. The default reader tolerates bad state for session hooks.
 """
 
 from __future__ import annotations
@@ -258,16 +258,26 @@ def register(project: Path, entries: list[dict]) -> tuple[Path, list[dict]]:
     return path, added
 
 
-def load(install_root: Path) -> dict:
+def load(install_root: Path, *, strict: bool = False) -> dict:
+    """Read registered projects. An absent map is empty. Strict callers need to detect damaged maps."""
     try:
         data = json.loads((install_root / MAP_REL).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
+        if strict:
+            raise
         return {}
     projects = data.get("projects") if isinstance(data, dict) else None
     if not isinstance(projects, dict):
+        if strict:
+            raise ValueError("invalid projects map")
         return {}
-    return {str(k): [str(r) for r in v if isinstance(r, str)]
-            for k, v in projects.items() if isinstance(v, list)}
+    valid = {str(k): [str(r) for r in v if isinstance(r, str)]
+             for k, v in projects.items() if isinstance(v, list)}
+    if strict and valid != projects:
+        raise ValueError("invalid project members")
+    return valid
 
 
 def project_for(install_root: Path, repo_root: Path) -> Path | None:

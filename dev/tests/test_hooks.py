@@ -29,6 +29,7 @@ import doc_size  # noqa: E402
 import hook_timing  # noqa: E402
 import signal_hook  # noqa: E402
 import rm_guard  # noqa: E402
+from loome_install import repos  # noqa: E402
 
 GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
@@ -333,6 +334,55 @@ class RegistrationTests(LoomeTestCase):
         r = self.run_hook(rm_cmd, payload, self.repo)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
 
+    def test_codex_personal_commits_do_not_prompt_for_requirement_evidence(self):
+        # D-5b3a5391 / CK-5d428f20: a personal skill edit via git -C raised a spurious Codex notice.
+        person = self.git_init(self.tmp / "profile")
+        sh(person, "git", "commit", "--allow-empty", "-m", "base", env=self.env)
+        self.ok(self.loome("restore", "--env", "local", "--person", str(person)))
+        hooks = json.loads((self.codex_home / "hooks.json").read_text())["hooks"]
+        gate = self.commands(hooks["PreToolUse"])[0]
+        linked, business = self.tmp / "linked profile", self.tmp / "linked business"
+        sh(person, "git", "worktree", "add", "-b", "topic/edit", str(linked), env=self.env)
+        self.git("commit", "--allow-empty", "-m", "base")
+        self.git("worktree", "add", "-b", "topic/edit", str(business))
+
+        def run(command, cwd):
+            return self.run_hook(gate, {"tool_name": "Bash", "cwd": str(cwd),
+                                        "tool_input": {"command": command}}, cwd)
+
+        def assert_business_hint(r):
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(r.stdout, "missing business branch hint")
+            message = json.loads(r.stdout)["systemMessage"]
+            self.assertEqual(message.count("no gate-evidence.json"), 1)
+            self.assertIn("topic/edit", message)
+
+        for cmd, cwd in [("git commit -m edit", person), (f'git -C "{linked}" commit -m edit', self.repo)]:
+            with self.subTest(command=cmd):
+                r = run(cmd, cwd)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        # Same branch name in another repo: its hint must survive a mixed command.
+        assert_business_hint(run(f'git commit -m edit && git -C "{business}" commit -m edit', person))
+        # A mapping on either checkout is enough, even when committing in a subdirectory.
+        (self.repo / ".loome/config").mkdir(parents=True)
+        local = self.home / ".loome/local"
+        (linked / "skills").mkdir()
+        for project, member in ((self.repo, person), (self.repo, linked), (person, business)):
+            with self.subTest(project=project, mapped=member):
+                (local / "repos.json").write_text(json.dumps({"projects": {str(project): [str(member)]}}))
+                assert_business_hint(run(f'git -C "{linked}/skills" commit -m edit', self.repo))
+        (local / "repos.json").write_text('{"projects": {}}')
+        # An explicit claim still reaches the installed checker in either repository.
+        req = local / "requirements/R1"
+        req.mkdir(parents=True)
+        (req / "gate-evidence.json").write_text(json.dumps({
+            "phase": "verified", "branches": ["topic/edit"], "evidence": {}}))
+        for target in (linked, business):
+            with self.subTest(target=target):
+                r = run("git commit -m edit", target)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("BLOCK verified", r.stderr)
+
     def test_repo_pre_commit_enforces_doc_budget(self):
         self.ok(self.install_repo())
         cfg = self.repo / ".loome/config/doc-budget.conf"
@@ -599,6 +649,11 @@ print(f"PASS {data['phase']}: tests, review")
 class CommitGateTests(TempDirCase):
     def setUp(self):
         super().setUp()
+        home = mock.patch.dict(os.environ, {"HOME": str(self.tmp), "CODEX_HOME": str(self.tmp / ".codex")})
+        home.start()
+        self.addCleanup(home.stop)
+        self.local = self.tmp / ".loome/local"
+        self.local.mkdir(parents=True)
         self.ws = make_repo(self.tmp / "ws", "master")
         self.reqs = self.ws / "local/requirements"
         (self.reqs / "R1").mkdir(parents=True)
@@ -624,6 +679,75 @@ class CommitGateTests(TempDirCase):
         code, message = commit_gate.decide(f'cd {self.repo} && git commit -m x', str(self.ws))
         self.assertEqual(code, 0)
         self.assertIn('no gate-evidence.json', message)
+
+    def test_unproven_personal_repo_does_not_silence_business_hint(self):
+        nested = self.repo / "profile"
+        nested.mkdir()
+        # Git can still resolve to the enclosing business repo through an empty .git directory.
+        incomplete = self.repo / "partial"
+        (incomplete / ".git").mkdir(parents=True)
+        broken = self.tmp / "broken"
+        broken.mkdir()
+        (broken / ".git").write_text("gitdir: missing\n")
+        for path in (None, 1, ".", str(nested), str(incomplete), str(broken), str(self.tmp / "gone"),
+                     "/bad\0path", "/" + "x" * 4096):
+            with self.subTest(person_dir=path):
+                (self.local / "environment.json").write_text(json.dumps({"person_dir": path}))
+                code, message = commit_gate.decide("git commit", self.repo)
+                self.assertEqual(code, 0)
+                self.assertIn("no gate-evidence.json", message)
+
+    def test_personal_repo_with_missing_central_worktree_keeps_business_hint(self):
+        cfg = self.ws / ".loome/config"
+        cfg.mkdir(parents=True)
+        (cfg / "project.json").write_text('{"delivery": {"project": "example"}}')
+        (self.local / "repos.json").write_text(json.dumps({"projects": {str(self.ws): [str(self.repo)]}}))
+        (self.local / "environment.json").write_text(json.dumps({
+            "person_dir": str(self.repo), "central_dir": str(self.tmp / "missing" / "example")}))
+        code, message = commit_gate.decide("git commit", self.repo)
+        self.assertEqual(code, 0)
+        self.assertIn("no gate-evidence.json", message)
+
+    def test_personal_repo_distinguishes_unreadable_map_from_empty_map(self):
+        (self.local / "environment.json").write_text(json.dumps({"person_dir": str(self.repo)}))
+        registry = self.local / "repos.json"
+        self.assertEqual(commit_gate.decide("git commit", self.repo), (0, ""))
+        registry.write_text('{"projects": {}}')
+        self.assertEqual(commit_gate.decide("git commit", self.repo), (0, ""))
+        for bad in ('{"projects":', '[]', '{"projects": []}', '{"projects": {"p": [1]}}',
+                    '{"projects": {"p": "bad"}}'):
+            with self.subTest(registry=bad):
+                registry.write_text(bad)
+                code, message = commit_gate.decide("git commit", self.repo)
+                self.assertEqual(code, 0)
+                self.assertIn("no gate-evidence.json", message)
+        # Existing non-strict callers still receive usable entries from a partial map.
+        registry.write_text('{"projects": {"p": [1, "repo"], "other": "bad"}}')
+        self.assertEqual(repos.load(self.local.parent), {"p": ["repo"]})
+        registry.rename(self.local / "broken-map")
+        registry.mkdir()
+        self.assertEqual(repos.load(self.local.parent), {})
+        code, message = commit_gate.decide("git commit", self.repo)
+        self.assertEqual(code, 0)
+        self.assertIn("no gate-evidence.json", message)
+
+    def test_personal_and_target_worktrees_respect_the_primary_project(self):
+        git(self.repo, "commit", "--allow-empty", "-m", "base")
+        profile, target = self.tmp / "profile", self.tmp / "target"
+        for tree in (profile, target):
+            git(self.repo, "worktree", "add", "-b", tree.name, str(tree))
+        (self.local / "environment.json").write_text(json.dumps({"person_dir": str(profile)}))
+        self.assertEqual(commit_gate.decide("git commit", target), (0, ""))
+        registry = self.local / "repos.json"
+        registry.write_text(json.dumps({"projects": {str(self.ws): [str(profile)]}}))
+        code, message = commit_gate.decide("git commit", target)
+        self.assertEqual(code, 0)
+        self.assertIn("no gate-evidence.json", message)
+        registry.write_text('{"projects": {}}')
+        (self.repo / ".loome/config").mkdir(parents=True)
+        code, message = commit_gate.decide("git commit", target)
+        self.assertEqual(code, 0)
+        self.assertIn("no gate-evidence.json", message)
 
     def test_business_commit_blocked_on_missing_evidence(self):
         self.write_evidence({})
