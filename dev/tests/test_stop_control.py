@@ -359,6 +359,182 @@ class SessionFlowTests(Case):
         self.assertEqual(self.step(ref, "fixed", "--case", "panel")["pending"], {"panel": "retest"})
         self.assertEqual(len(self.cli("report")["work"]), 1)
 
+    def test_cancelled_parent_or_child_cannot_resume_after_refresh(self):
+        """[IT-5088f73b.AC4] A closed release retires its tracked children without erasing evidence."""
+        self.enforce()
+        self.delivery("data", "init")
+        for session in ("parent", "child"):
+            parent = self.delivery("data", "add", "iteration", "--title", session)["record"]["alias"]
+            ref = self.cli("track", "--parent", parent, "--session", session, "--title", "Panel",
+                           "--criterion", "Retest")["ref"]
+            self.step(ref, "failed", session=session)
+            self.delivery("data", "update", parent if session == "parent" else ref, "--status", "cancelled")
+            self.cli("index")
+            self.assertIn("closed", self.step(ref, "fixed", session=session, ok=False)["message"])
+            self.assertIsNone(self.judge("stop", self.stop(session=session, hook_event_name="Stop")))
+            self.assertEqual(self.cli("watchdog", "--session", session + "=idle")["resume"], [])
+            self.assertEqual(self.delivery("status")["session_issues"], [])
+            self.assertIn("failed", self.cli("report", "--issue", ref)["work"][0]["evidence"]["default"])
+
+    def test_numbering_and_passive_reader_do_not_split_work_or_remove_gates(self):
+        """[IT-5088f73b.AC2] [IT-5088f73b.AC4] Preserve controls and aliases across numbering."""
+        self.enforce()
+        ref = self.track()["ref"]
+        self.step(ref, "failed")
+        gate = stops_cli.ask(self.sr, ref, gate="credentials", title="Test access")
+        self.delivery("data", "update", ref, "--set", 'legacy=["2.3.4"]')
+        self.cli("index")
+        self.judge("prompt", {"session_id": "reader", "prompt": "Status " + ref, "hook_event_name": "UserPromptSubmit"})
+        self.assertEqual(self.cli("lookup", "--session", "reader")["issue"], "2.3.4")
+        self.assertEqual(self.cli("track", "--issue", ref, "--session", "owner")["ref"], "2.3.4")
+        self.assertIsNone(self.judge("stop", self.stop(session="owner", hook_event_name="Stop")))
+        self.assertEqual(self.cli("watchdog", "--session", "owner=idle")["skipped"][0]["reason"], "open_hitl_item")
+        hitl.close_item(self.sr, gate["item"], reason="test")
+        self.assertEqual(self.step(ref, "fixed")["pending"], {"default": "retest"})
+        self.assertEqual(len(self.cli("report")["work"]), 1)
+        by_alias = self.cli("report", "--issue", ref)
+        self.assertEqual(by_alias["work"][0]["ref"], "2.3.4")
+        self.assertEqual(by_alias["issues"]["2.3.4"]["hitl"], 1)
+
+    def test_renumber_keeps_prior_stop_and_resume_history(self):
+        """[IT-5088f73b.AC4] Re-labelling cannot reset a terminal Stop or the resume cap."""
+        for n, session in enumerate(("gated", "capped"), 1):
+            ref = self.track(session)["ref"]
+            self.delivery("data", "update", ref, "--set", f'legacy=["1.1.{n}"]')
+            self.cli("track", "--issue", ref, "--session", session)
+            if session == "gated":
+                self.judge("stop", self.stop("[hitl:credentials] Waiting.", session=session, hook_event_name="Stop"))
+            else:
+                for _ in range(stops_cli.RESUME_CAP):
+                    self.assertEqual(len(stops_cli.watchdog(self.sr, [session + "=idle"], mark=True)["resume"]), 1)
+            self.delivery("data", "update", ref, "--set", f'legacy=["1.2.{n}"]')
+            self.cli("track", "--issue", ref, "--session", session)
+            watch = stops_cli.watchdog(self.sr, [session + "=idle"])
+            self.assertEqual(watch["resume"], [])
+            reason = "waiting_on_user" if session == "gated" else "resume_cap"
+            self.assertIn({"issue": f"1.2.{n}", "session": session, "reason": reason}, watch["skipped"])
+            if session == "gated":
+                self.assertEqual(self.cli("report", "--issue", "1.2.1")["issues"]["1.2.1"]["hitl"], 1)
+                self.assertEqual(self.cli("report", "--issue", "1.1.1")["issues"]["1.2.1"]["hitl"], 1)
+
+    def test_removed_record_criteria_do_not_become_local_checks(self):
+        """[IT-5088f73b.AC3] Checks removed from a shared record cannot authorize completion."""
+        ref = self.track()["ref"]
+        self.step(ref, "passed", "--met", "AC1")
+        for value in ("[]", "null"):
+            self.delivery("data", "update", ref, "--set", "acceptance=" + value)
+            self.assertIn("criteria", self.cli("track", "--issue", ref, "--session", "owner", ok=False)["message"])
+            self.assertIn("criteria", self.step(ref, "done", ok=False)["message"])
+            self.assertEqual(self.delivery("data", "get", ref)["data"]["session_progress"]["stage"], "passed")
+            self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["stage"], "passed")
+
+    def test_exported_worker_cannot_claim_owner_progress(self):
+        """[IT-5088f73b.AC4] An explicit ID must not substitute for a worker's host identity."""
+        ref = self.track()["ref"]
+        self.env["CODEX_THREAD_ID"] = "worker"
+        self.cli("track", "--issue", ref, "--role", "worker")
+        self.step(ref, "failed", session="worker")
+        self.assertIn("session", self.cli("track", "--issue", ref, "--session", "owner", ok=False)["message"])
+        self.assertIn("session", self.step(ref, "fixed", ok=False)["message"])
+        self.env["CLAUDE_CODE_SESSION_ID"] = "owner"
+        err = self.cli("progress", ref, "--stage", "fixed", "--evidence", "proof", ok=False)
+        self.assertIn("session", err["message"])
+        self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["pending"], {"default": "fix"})
+        # A nested host can inherit unrelated IDs in its shell. Its own hook identifies its session.
+        prompt = {"session_id": "nested", "hook_event_name": "UserPromptSubmit", "prompt": MARK}
+        self.assertIn("--session nested", self.hook("prompt", prompt).stdout)
+        self.cli("track", "--session", "nested", "--issue", ref, "--role", "worker")
+        self.step(ref, "failed", "--case", "secondary", session="nested")
+        self.assertIn("session", self.step(ref, "fixed", ok=False)["message"])
+
+    def test_terminal_gate_survives_same_turn_idle_replay(self):
+        """[IT-5088f73b.AC4] A replay cannot erase a terminal gate. A fresh work prompt can renew."""
+        self.enforce()
+        prompt = {"session_id": "owner", "hook_event_name": "UserPromptSubmit", "prompt": MARK, "turn_id": "a"}
+        self.judge("prompt", prompt)
+        ref = self.track()["ref"]
+        event = self.stop(session="owner", hook_event_name="Stop", turn_id="a")
+        self.assertIsNone(self.judge("stop", {**event, "last_assistant_message": "[hitl:credentials] Waiting."}))
+        self.assertIsNone(self.judge("stop", event))
+        self.assertEqual(self.records()[-1]["class"], "hitl:credentials")
+        self.assertEqual(self.cli("watchdog", "--session", "owner=idle")["resume"], [])
+        self.judge("prompt", {**prompt, "turn_id": "b"})
+        self.cli("track", "--session", "owner", "--issue", ref)
+        self.assertEqual(self.judge("stop", {**event, "turn_id": "b"})["decision"], "block")
+
+    def test_inherited_id_alone_cannot_implicitly_advance_a_parent(self):
+        """[IT-5088f73b.AC4] A nested tool must name its own session, even with just one export."""
+        ref = self.track()["ref"]
+        self.env["CODEX_THREAD_ID"] = "owner"
+        prompt = {"session_id": "nested", "hook_event_name": "UserPromptSubmit", "prompt": MARK}
+        self.assertIn("--session nested", self.hook("prompt", prompt).stdout)
+        self.cli("track", "--session", "nested", "--issue", ref, "--role", "worker")
+        self.step(ref, "failed", session="nested")
+        err = self.cli("progress", ref, "--stage", "fixed", "--evidence", "copied", ok=False)
+        self.assertIn("session", err["message"])
+        self.assertEqual(self.step(ref, "fixed")["pending"], {"default": "retest"})
+
+    def test_private_work_state_uses_data_root_preserving_legacy_bindings(self):
+        """[IT-5088f73b.AC1] [IT-5088f73b.AC5] No broader sandbox writes for interactive work."""
+        self.delivery("data", "init")
+        ref = self.delivery("data", "add", "iteration", "--title", "Panel")["record"]["alias"]
+        old = self.sr / "stops"
+        old.mkdir(parents=True, exist_ok=True)
+        row = {"ref": ref, "status": "ready", "criteria": stops.normalize_criteria(["Retest"]),
+               "paused": False, "sessions": [{"ids": ["owner"]}], "updated_at": stops.now_iso()}
+        (old / "issues.json").write_text(json.dumps({"schema": 1, "issues": {ref: row}}))
+        (old / "turns.json").write_text(json.dumps({"owner": {"at": stops.now_iso(), "awaiting_work": True}}))
+        before = tree(old)
+        self.assertEqual(self.cli("lookup", "--session", "owner")["issue"], ref)
+        self.assertTrue(stops.awaiting_work(self.sr, "owner"))
+        self.cli("track", "--session", "owner", "--issue", ref)
+        self.step(ref, "failed")
+        self.assertFalse(stops.awaiting_work(self.sr, "owner"))
+        self.assertEqual(tree(old), before)
+        private = self.sr / "data" / "stops"
+        self.assertTrue({".lock", "turns.json", "issues.json"}.issubset(p.name for p in private.iterdir()))
+        self.assertEqual(stops.load_issues(self.sr)[ref]["work"]["pending"], {"default": "fix"})
+        (private / "issues.json").write_text("broken")
+        self.assertIn("state", self.step(ref, "fixed", ok=False)["message"])
+
+    def test_corrupt_new_turns_never_grant_inherited_authority(self):
+        """[IT-5088f73b.AC4] An unreadable turn cannot become implicit authority to act on a parent."""
+        ref = self.track()["ref"]
+        self.env["CODEX_THREAD_ID"] = "owner"
+        prompt = {"session_id": "nested", "hook_event_name": "UserPromptSubmit", "prompt": MARK}
+        self.assertIn("--session nested", self.hook("prompt", prompt).stdout)
+        self.cli("track", "--session", "nested", "--issue", ref, "--role", "worker")
+        self.step(ref, "failed", session="nested")
+        legacy = self.sr / "stops" / "turns.json"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text("{}")
+        path = self.sr / "data" / "stops" / "turns.json"
+        invalid_ids = json.dumps({"nested": {"at": stops.now_iso(), "inherited": "bad"}})
+        for bad in ("{", "[]", '{"nested":null}', '{"nested":{"at":"bad"}}', invalid_ids):
+            path.write_text(bad)
+            err = self.cli("progress", ref, "--stage", "fixed", "--evidence", "copied", ok=False)
+            self.assertIn("state", err["message"])
+            self.assertEqual(self.hook("prompt", prompt).stdout, "")
+            self.assertEqual(self.hook("stop", self.stop(session="owner", hook_event_name="Stop")).stdout, "")
+            self.assertIn("state", self.cli("watchdog", "--session", "owner=idle", ok=False)["message"])
+            self.assertEqual(path.read_text(), bad)
+            self.assertEqual(stops.load_issues(self.sr)[ref]["work"]["pending"], {"default": "fix"})
+            self.assertEqual(self.delivery("data", "get", ref)["data"]["session_progress"]["needs_fix"], 1)
+
+    def test_repeated_title_after_done_creates_new_work_with_stable_retries(self):
+        """[IT-5088f73b.AC2] Two separate regression cycles may use the same name."""
+        refs = set()
+        for title in ("Panel", "Panel", "Other", "Panel"):
+            args = ("track", "--session", "owner", "--title", title, "--criterion", "Retest")
+            self.assertEqual(self.cli(*args, "--dry-run")["create"], "iteration")
+            ref = self.cli(*args)["ref"]
+            self.assertNotIn(ref, refs)
+            refs.add(ref)
+            self.assertEqual(self.cli(*args)["ref"], ref)
+            self.step(ref, "passed", "--met", "AC1")
+            self.step(ref, "done")
+        self.assertEqual(len(self.delivery("data", "q", "--kind", "iteration")), 4)
+
     def test_shared_summary_and_changed_criteria_constrain_later_progress(self):
         """[IT-5088f73b.AC3] A restored or stale session cannot erase an unmet case or pass stale checks."""
         ref = self.track()["ref"]
@@ -402,7 +578,7 @@ class SessionFlowTests(Case):
         self.assertFalse((self.tmp / "test.db").exists())
         ref = self.track()["ref"]
         self.step(ref, "failed")
-        file = self.sr / "stops" / "issues.json"
+        file = self.sr / "data" / "stops" / "issues.json"
         for damaged in ("{", '{"issues":[]}', '{"schema":1,"issues":{"bad":null}}'):
             file.write_text(damaged)
             self.assertIn("state", self.cli("track", "--session", "owner", "--issue", ref, ok=False)["message"])
@@ -971,7 +1147,7 @@ class FailOpenTests(Case):
                               capture_output=True, text=True, env=env, cwd=self.work)
         self.assertEqual((proc.returncode, proc.stdout), (0, ""))
         # A corrupt issues file is "no binding", not a crash or a block.
-        (self.sr / "stops" / "issues.json").write_text("{broken")
+        (self.sr / "data" / "stops" / "issues.json").write_text("{broken")
         proc = self.hook("stop", self.stop())
         self.assertEqual((proc.returncode, proc.stdout), (0, ""))
         self.assertEqual(self.records()[-1]["class"], "uncertain:unbound")
@@ -1054,7 +1230,7 @@ class ReportTests(Case):
         raw = (self.sr / "stops" / "records.jsonl").read_text()
         self.assertNotIn(MARK, raw)
         self.assertNotIn(MARK, json.dumps(out))
-        self.assertNotIn(MARK, (self.sr / "stops" / "issues.json").read_text())
+        self.assertNotIn(MARK, (self.sr / "data" / "stops" / "issues.json").read_text())
 
 
 AUDIT = {"schema": 2, "records": [
@@ -1236,11 +1412,13 @@ class PrivacyTests(Case):
         self.hook("ask", self.wrap_up("Continue?"))
         self.cli("watchdog", "--session", "local_a=idle", "--mark")
         files = [p for p in (self.sr / "stops").iterdir()] + [self.sr / "config" / "stop-control.json"]
+        files.extend((self.sr / "data" / "stops").iterdir())
         self.assertGreaterEqual({p.name for p in files}, {"issues.json", "records.jsonl", "turns.json",
                                                          "stop-control.json"})
         for p in files:
             self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600, p.name)
         self.assertEqual(stat.S_IMODE((self.sr / "stops").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.sr / "data" / "stops").stat().st_mode), 0o700)
         self.assertEqual(tree(self.home), {})
         self.assertEqual(tree(self.work), {})
 
@@ -1638,7 +1816,8 @@ class CoverageTests(AutoBindCase):
         self.assertEqual(child["desktop_session"], "local_child")
         self.enforce()
         self.assertEqual(self.judge("stop", self.stop(session="s-child"))["decision"], "block")
-        self.assertNotIn(MARK, (self.sr / "stops" / "records.jsonl").read_text() + (self.sr / "stops" / "issues.json").read_text())
+        self.assertNotIn(MARK, (self.sr / "stops" / "records.jsonl").read_text()
+                         + (self.sr / "data" / "stops" / "issues.json").read_text())
 
     def test_ac17_an_unplaced_session_is_told_once_how_to_declare_and_a_declaration_is_checked(self):
         """[stop-control-phase1.AC17] [IT-59bb0e3a.AC17] session start gives an unplaced session one line of
@@ -1729,7 +1908,7 @@ class CoverageTests(AutoBindCase):
         started = time.monotonic()  # a huge pasted prompt does not slow the hook down
         stops.prompt_key(self.sr, "log line 1.1.2 search-filters/ \n" * 50000)
         self.assertLess(time.monotonic() - started, 0.5)
-        for f in (self.sr / "stops").iterdir():
+        for f in [*(self.sr / "stops").iterdir(), *(self.sr / "data" / "stops").iterdir()]:
             if f.is_file():
                 self.assertNotIn(MARK, f.read_text(), f.name)
         self.assertEqual(self.hook("prompt", {"session_id": "p-bad"}, raw="{not json").returncode, 0)

@@ -115,7 +115,7 @@ The user approved the four blocks together, hooks in observe mode, the hard-gate
 
 | Block | Built | Where |
 | --- | --- | --- |
-| Binding and acceptance criteria | `stops bind / lookup / ready / criteria / done / pause`; `ready` refuses an issue without criteria (default source: the item record's `acceptance`); autopilot runs resolve through the run store | `core/workflow/stops.py`, `<state-root>/stops/issues.json` |
+| Binding and acceptance criteria | `stops bind / lookup / ready / criteria / done / pause`; `ready` refuses an issue without criteria (default source: the item record's `acceptance`); autopilot runs resolve through the run store | `core/workflow/stops.py`, `<state-root>/data/stops/issues.json` |
 | Stop-judgement hooks | `stop-judge` (Stop) and `stop-judge-ask` (PreToolUse on the question, next-step and cross-session send tools); per-cause mode `observe` (default) or `enforce`; one bounce per turn; `stops report` | `core/hooks/stop_judge.py`, `<state-root>/stops/records.jsonl` |
 | Permission-rule proposals | `stops proposals --audit <dir>`: one proposal per fixable (A/B) kind and host, spelling or narrowest rule, count; prints only | `core/delivery-workflow/stops.py` |
 | Desktop watchdog | `stops watchdog --session ID=STATE … [--mark]` and the scheduled-task prompts (`stops task --print watchdog\|audit`) | `adapters/claude-code/stops/` |
@@ -131,5 +131,11 @@ Differences from the proposal, and why:
 
 **Automatic binding (same day, the user: "所有的都应该自动应用").** Binding is no longer a per-issue step. The `stop-bind` session-start hook, and the stop hooks for a still-unbound session, place a session from records: the run store (worktree, branch), then an index of the record store's iterations (work folder; the issue's key as a whole token of the branch or linked-worktree name). `intake start` refreshes the index; `stops backfill` binds existing sessions. Ambiguous or no match stays unbound and is never bounced. Criteria come from the iteration's own `acceptance`; an issue without them is bound, flagged `no criteria` in the report and not judged. A session its own directory and branch cannot place (a shared main checkout, a branch without an issue key) is bound by inheritance from the session that started it, by its agent declaring the issue (`stops bind <issue>`, told in one line at session start), or by the one issue key in its first prompt; `stops report` shows the coverage by source.
 
-Not built: enforce by default, model judging, the computer-use fallback, Codex and Antigravity turn-end blocking, creating the scheduled tasks or installing the hooks into a host (the user's steps), a precision figure in the report (it needs the user's replies joined in; the capture ledger has them).
+Phase 1 left out default enforcement, model judging, the computer-use fallback, Codex and Antigravity turn-end blocking, scheduled task creation and precision reporting.
+
+## Interactive work sessions
+
+Codex, Antigravity and Claude Code now register session, prompt and Stop hooks. A prompt asks the agent to identify development and test work and use `stops track` to renew the exact issue, create a child task, or register standalone work. A passive match can answer a status question without authorizing work. Existing enforcement settings still govern each cause.
+
+The owner collects failures from workers and records each repair and retest on the same case. An outstanding case prevents completion. The issue stores the progress summary. Private binding and turn files use the existing writable data directory, with read-through for older installs. See [Stop control](../../core/hooks/README.md#stop-control) for host limits and [session ownership](../../core/skills/following-development-process/references/development-process.md#session-ownership) for the commands and verification steps.
 

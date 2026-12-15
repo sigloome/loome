@@ -1,8 +1,9 @@
 """Stop control: issue bindings, stop records and the stop classifier (docs/design/stop-control.md).
 
 Standard library only, no network, no model call: the stop-judgement hook imports this on every
-turn end, so it stays small and lazy. Everything is machine-local under `<state-root>/stops/`
-(directories 0700, files 0600) and the mode file `<state-root>/config/stop-control.json`.
+turn end, so it stays small and lazy. Bindings and turn state live under `<state-root>/data/stops/`,
+hook logs and indexes under `<state-root>/stops/` (directories 0700, files 0600), and modes in
+`<state-root>/config/stop-control.json`.
 
 An issue run may stop for two reasons only: `done` (its acceptance criteria hold) or
 `hitl:<gate>` (a hard gate of core/rules/asking-the-user.md). Every other stop is
@@ -108,6 +109,28 @@ def stops_dir(sr: Path | str) -> Path:
     return Path(sr) / DIRNAME
 
 
+def _work_dir(sr: Path | str) -> Path:
+    """State written by sandboxed project commands shares the existing local data root."""
+    return Path(sr) / "data" / DIRNAME
+
+
+def _read_work(sr: Path | str, name: str, default: dict) -> dict:
+    """Read the previous location until the first write of each file. Never mask a broken upgrade."""
+    for path in (_work_dir(sr) / name, stops_dir(sr) / name):
+        try:
+            if path.is_symlink():
+                raise StopsError(f"unexpected link in stop state {path}; check the file before writing")
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            raise StopsError(f"cannot read stop state {path}; recover the file before writing") from exc
+        if not isinstance(data, dict):
+            raise StopsError(f"invalid stop state {path}; recover the file before writing")
+        return data
+    return default
+
+
 def config_path(sr: Path | str) -> Path:
     return Path(sr).joinpath(*CONFIG_REL)
 
@@ -141,7 +164,7 @@ def _read_json(path: Path, default: Any) -> Any:
 
 class _Lock:
     def __init__(self, sr: Path | str):
-        self.path = _private_dir(stops_dir(sr)) / ".lock"
+        self.path = _private_dir(_work_dir(sr)) / ".lock"
 
     def __enter__(self):
         self.fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -195,24 +218,18 @@ def set_mode(sr: Path | str, cause: str, mode: str) -> dict[str, str]:
 
 def load_issues(sr: Path | str) -> dict[str, dict]:
     """Never turn a read error into an empty store that the next writer can overwrite."""
-    path = stops_dir(sr) / ISSUES_FILE
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
-        raise StopsError(f"cannot read stop state {path}; recover the file before writing") from exc
-    issues = data.get("issues") if isinstance(data, dict) and data.get("schema") == 1 else None
+    data = _read_work(sr, ISSUES_FILE, {"schema": 1, "issues": {}})
+    issues = data.get("issues") if data.get("schema") == 1 else None
     if not isinstance(issues, dict) or any(
             not isinstance(i, dict) or i.get("ref") != ref or i.get("status") not in ISSUE_STATUSES
             or not isinstance(i.get("sessions"), list) or not isinstance(i.get("criteria"), list)
             for ref, i in issues.items()):
-        raise StopsError(f"invalid stop state {path}; recover it before writing")
+        raise StopsError(f"invalid stop state in {ISSUES_FILE}; recover it before writing")
     return issues
 
 
 def _save_issues(sr: Path | str, issues: dict[str, dict]) -> None:
-    _write_private(stops_dir(sr) / ISSUES_FILE, json.dumps({"schema": 1, "issues": issues}, ensure_ascii=False, indent=1))
+    _write_private(_work_dir(sr) / ISSUES_FILE, json.dumps({"schema": 1, "issues": issues}, ensure_ascii=False, indent=1))
 
 
 def _issue(issues: dict, ref: str, create: bool = False) -> dict:
@@ -250,6 +267,31 @@ def safe_session(session) -> bool:
     return isinstance(session, str) and session != "unknown" and bool(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._:-]{0,191}", session))
 
 
+def host_values(name: str, adapters_root: Path | None = None, env: dict | None = None) -> list[str]:
+    """IDs exported by installed adapters. A nested host can inherit more than one."""
+    root = adapters_root or Path(os.environ.get("LOOME_ADAPTERS_ROOT") or Path(__file__).resolve().parents[2] / "adapters")
+    env = os.environ if env is None else env
+    values = []
+    for path in sorted(Path(root).glob("*/stops/shapes.json")):
+        var = _read_json(path, {}).get(name)
+        if isinstance(var, str) and var and env.get(var):
+            values.append(env[var])
+    return values
+
+
+def work_session(sr, explicit):
+    """A worker must not accidentally act on a different session by copying its command."""
+    exported = set(host_values("session_id_env"))
+    session = explicit or (next(iter(exported)) if len(exported) == 1 else None)
+    turns = _turns(sr)
+    if not safe_session(session) or (not explicit and any(session in t.get("inherited", []) for t in turns.values())):
+        raise StopsError("pass --session with the ID from the current session hook", "usage")
+    inherited = exported - {session}
+    if inherited and inherited != set(turns.get(session, {}).get("inherited", [])):
+        raise StopsError("the supplied session does not match this host's current session", "usage")
+    return session
+
+
 def managed_run(sr, session, found):
     binding = (found or {}).get("binding") or {}
     ids = dict.fromkeys([session, binding.get("desktop_session"), *binding.get("ids", [])])
@@ -260,7 +302,8 @@ def managed_run(sr, session, found):
 def owns_work(issue, binding):
     """An issue match alone never turns a reporting worker into the delivery owner."""
     work = issue.get("work")
-    return not work or (work["role"] == "owner" and work["owner"] in (binding or {}).get("ids", []))
+    return not work or (not work.get("closed") and work["role"] == "owner"
+                        and work["owner"] in (binding or {}).get("ids", []))
 
 
 def work_rows(sr, *, ref=None, project=None, include_done=False):
@@ -270,7 +313,7 @@ def work_rows(sr, *, ref=None, project=None, include_done=False):
         work = issue.get("work")
         if not work or (ref and key != ref) or (project and work.get("project") != project):
             continue
-        if not include_done and is_done(issue):
+        if not include_done and (is_done(issue) or work.get("closed")):
             continue
         row = {k: work.get(k) for k in ("title", "parent", "stage", "pending", "gate", "role")}
         row.update(ref=key, paused=issue["paused"], updated_at=issue["updated_at"],
@@ -278,6 +321,8 @@ def work_rows(sr, *, ref=None, project=None, include_done=False):
         if ref:
             row.update(evidence=work.get("evidence", {}), criteria=issue["criteria"],
                        owner=work["owner"], bindings=issue["sessions"])
+        if work.get("closed"):
+            row["closed"] = work["closed"]
         rows.append(row)
     return sorted(rows, key=lambda row: row["updated_at"], reverse=True)
 
@@ -292,7 +337,7 @@ def edit_work(sr, session, *, dry_run):
             _save_issues(sr, issues)
             turns = _turns(sr)
             if turns.get(session, {}).pop("awaiting_work", None):
-                _write_private(stops_dir(sr) / TURNS_FILE, json.dumps(turns))
+                _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns))
 
 
 def track(issues, ref, item, parent, session, role, criteria, *, project=None, dry_run=False):
@@ -325,6 +370,7 @@ def track(issues, ref, item, parent, session, role, criteria, *, project=None, d
                 other["sessions"].remove(b)
     if not work:
         issue["work"] = work = {"id": item["id"], "parent": parent, "title": item["data"]["title"],
+                                "alias": item["alias"], "local_checks": not item["data"].get("acceptance"),
                                 "project": item["data"].get("project") or project, "role": role, "owner": session,
                                 "stage": "working", "pending": {}, "evidence": {}}
     issue.update(status="ready", criteria=issue["criteria"] or criteria, updated_at=now_iso())
@@ -508,10 +554,40 @@ def load_index(sr: Path | str) -> dict:
     return data if isinstance(data, dict) and isinstance(data.get("issues"), list) else {"at": None, "issues": []}
 
 
+def move_work(issues, previous, ref):
+    """Move an identified record to its new display number without dropping earlier gate keys."""
+    if ref in issues:
+        raise StopsError(f"{ref} is already bound; reconcile its old number {previous} before resuming")
+    issue = issues[ref] = issues.pop(previous)
+    issue["ref"] = ref
+    history = issue["work"].setdefault("previous_refs", [])
+    if previous not in history:
+        history.append(previous)
+
+
 def save_index(sr: Path | str, entries: list[dict]) -> dict:
     """Replace the index. Each entry: {ref, keys: [...], workdir, acceptance: [...], status}."""
     data = {"schema": 1, "at": now_iso(), "issues": entries}
     with _Lock(sr):
+        # Move known work before the new number becomes available for passive prompt matching.
+        by_id = {e["id"]: e for e in entries if e.get("id")}
+        issues = load_issues(sr)
+        changed = False
+        for key, issue in list(issues.items()):
+            work = issue.get("work")
+            entry = by_id.get(work["id"]) if work else None
+            if not entry:
+                continue
+            ref = entry["ref"]
+            if key != ref and ref not in issues:
+                move_work(issues, key, ref)
+                changed = True
+            closed = entry.get("status") if entry.get("status") in CLOSED_STATUSES else None
+            if closed != work.get("closed"):
+                work["closed"] = closed
+                changed = True
+        if changed:
+            _save_issues(sr, issues)
         _write_private(stops_dir(sr) / INDEX_FILE, json.dumps(data, ensure_ascii=False))
     return data
 
@@ -942,10 +1018,16 @@ def is_done(issue: dict) -> bool:
 def should_run(issue: dict) -> bool:
     """Ready to run, not finished, not paused."""
     return (issue.get("status") == "ready" and not is_done(issue) and not issue.get("paused")
-            and not issue.get("work", {}).get("gate"))
+            and not issue.get("work", {}).get("gate") and not issue.get("work", {}).get("closed"))
 
 
-def open_items_for(sr: Path | str, ref: str) -> list[dict]:
+def issue_refs(issue: dict) -> set[str]:
+    """HITL items and stop history may predate the current issue number."""
+    work = issue.get("work") or {}
+    return {r for r in (issue["ref"], work.get("alias"), work.get("id"), *work.get("previous_refs", [])) if r}
+
+
+def open_items_for(sr: Path | str, issue: dict | str) -> list[dict]:
     """Open HITL items whose origin names this issue (core/handoff/hitl.py; folded read-only)."""
     path = Path(sr) / "hitl" / "items.jsonl"
     if not path.is_file():
@@ -956,9 +1038,10 @@ def open_items_for(sr: Path | str, ref: str) -> list[dict]:
         sys.path.insert(0, root)
     from core.handoff import hitl  # noqa: PLC0415 - only when a HITL store exists
     out = []
+    refs = issue_refs(issue) if isinstance(issue, dict) else {issue}
     for item in hitl.list_items(Path(sr), status="open"):
         origin = item.get("origin") or {}
-        if origin.get("ref") == ref or origin.get("issue") == ref:
+        if origin.get("ref") in refs or origin.get("issue") in refs:
             out.append(item)
     return out
 
@@ -1068,9 +1151,12 @@ def classify(event: dict, *, issue: dict | None, open_items: list[dict] | None =
 def _turns(sr: Path | str, now: dt.datetime | None = None) -> dict[str, dict]:
     """{session: {bounce: ts, asked: class, at: ts}}, without entries older than the TTL."""
     out = {}
-    for k, v in _read_json(stops_dir(sr) / TURNS_FILE, {}).items():
+    for k, v in _read_work(sr, TURNS_FILE, {}).items():
         age = _age_s(v.get("at"), now) if isinstance(v, dict) else None
-        if age is not None and age < BOUNCE_TTL_S:
+        if age is None or any(not isinstance(v.get(f, []), list) or not all(map(safe_session, v.get(f, [])))
+                              for f in ("recent", "inherited")):
+            raise StopsError(f"invalid stop state in {TURNS_FILE}; recover it before writing")
+        if age < BOUNCE_TTL_S:
             out[k] = v
     return out
 
@@ -1089,7 +1175,10 @@ def begin_prompt(sr, session, turn_id):
             return False
         turns[session] = {"at": now_iso(), "awaiting_work": True, "turn_id": turn_id,
                           "recent": (seen + [turn_id])[-8:] if turn_id else []}
-        _write_private(stops_dir(sr) / TURNS_FILE, json.dumps(turns))
+        inherited = {value for value in host_values("session_id_env") if safe_session(value) and value != session}
+        if inherited:
+            turns[session]["inherited"] = sorted(inherited)
+        _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns))
         return True
 
 
@@ -1108,30 +1197,31 @@ def record_judgement(sr: Path | str, record: dict, turn_id: str | None) -> bool:
     with _Lock(sr):
         data = _turns(sr)
         turn = data.get(session, {})
-        if turn_id and turn.get("turn_id") and turn["turn_id"] != turn_id:
+        if turn.get("terminal_gate") or (turn_id and turn.get("turn_id") and turn["turn_id"] != turn_id):
             return False
         if record["decision"] == "bounce" and (turn.get("bounce") or turn.get("awaiting_work")):
             record.update(decision="pass", would="pass", guard="one_bounce_per_turn")
         bounce = record["decision"] == "bounce"
         # Relayed questions and next-step boxes wait for a later turn. In-turn tools return an answer.
-        if bounce or record["channel"] not in ("stop", "ask"):
+        terminal = record["channel"] == "stop" and record["class"].startswith("hitl:")
+        if terminal or bounce or record["channel"] not in ("stop", "ask"):
             now = now_iso()
-            fields = {"bounce": now} if bounce else {"asked": record["class"]}
+            key = "terminal_gate" if terminal else "asked"
+            fields = {"bounce": now} if bounce else {key: record["class"]}
             data[session] = {**turn, **fields, "at": now}
-            _write_private(stops_dir(sr) / TURNS_FILE, json.dumps(data))
+            _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(data))
         append_record(sr, record)
         return bounce
 
 
 def end_turn(sr: Path | str, session: str) -> None:
     """A turn really ended (a Stop that was not blocked): the next turn starts clean."""
-    path = stops_dir(sr) / TURNS_FILE
-    if session not in _read_json(path, {}):
+    if session not in _turns(sr):
         return
     with _Lock(sr):
         data = _turns(sr)
         data.pop(session, None)
-        _write_private(path, json.dumps(data))
+        _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(data))
 
 
 def decide(sr: Path | str, cls: str, *, session: str, bound: bool, stop_hook_active: bool = False,

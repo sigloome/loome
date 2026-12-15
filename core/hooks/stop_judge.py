@@ -304,7 +304,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
         if listed:
             stops.note_listed_id(sr, issue["ref"], session, listed)
     is_stop = event["channel"] == "stop"
-    items = stops.open_items_for(sr, issue["ref"]) if issue and is_stop else []
+    items = stops.open_items_for(sr, issue) if issue and is_stop else []
     asked = stops.asked_this_turn(sr, session) if is_stop else None
     verdict = stops.classify(event, issue=issue, open_items=items, shapes=load_shapes(), asked=asked)
     if verdict is None:

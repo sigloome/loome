@@ -72,6 +72,9 @@ def _family(cls: str) -> str:
 def report(sr: Path, *, days: int | None = None, issue: str | None = None, now: dt.datetime | None = None) -> dict:
     """Counts per issue and per cause from the stop records. Never prints message text (none is stored)."""
     now = now or dt.datetime.now(dt.timezone.utc)
+    known = store.load_issues(sr)
+    labels = {alias: ref for ref, row in known.items() for alias in store.issue_refs(row) if alias not in known}
+    issue = labels.get(issue, issue)
     per_issue: dict[str, dict[str, Any]] = {}
     per_cause: Counter = Counter()
     total = 0
@@ -85,7 +88,7 @@ def report(sr: Path, *, days: int | None = None, issue: str | None = None, now: 
             age = store._age_s(rec.get("ts"), now)
             if age is None or age > days * 86400:
                 continue
-        ref = rec.get("issue") or "(unbound)"
+        ref = labels.get(rec.get("issue"), rec.get("issue")) or "(unbound)"
         if issue and ref != issue:
             continue
         total += 1
@@ -99,7 +102,6 @@ def report(sr: Path, *, days: int | None = None, issue: str | None = None, now: 
             row["would_bounce"] += 1
         if rec.get("decision") == "bounce":
             row["bounced"] += 1
-    known = store.load_issues(sr)
     for ref, known_issue in known.items():  # a bound issue without criteria is listed even with no stop yet
         if not known_issue.get("criteria") and known_issue.get("sessions") and (not issue or ref == issue):
             per_issue.setdefault(ref, {"done": 0, "hitl": 0, "avoidable": 0, "uncertain": 0,
@@ -346,8 +348,9 @@ def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root
                     skip("scheduler_unknown")
                     continue
                 if open_items is None:
-                    open_items = store.open_items_for(sr, ref)
-                mine = [r for r in records if r.get("issue") == ref and r.get("session") in ids]
+                    open_items = store.open_items_for(sr, issue)
+                refs = store.issue_refs(issue)
+                mine = [r for r in records if r.get("issue") in refs and r.get("session") in ids]
                 last_stop = next((r for r in reversed(mine) if r.get("channel") not in ("resume", "bind")), None)
                 last_cls = str((last_stop or {}).get("class") or "")
                 streak = 0
@@ -384,6 +387,9 @@ def index_entries(records: list[dict]) -> list[dict]:
     """Index entries from the record store's iteration records: the keys a branch or worktree can
     carry (number, alias, requirement ids), the work folder, the record's own acceptance criteria."""
     merged: dict[str, dict] = {}
+    closed = {r["id"]: r["data"]["status"] for r in records or []
+              if r.get("id") and r.get("kind") == "iteration"
+              and (r.get("data") or {}).get("status") in store.CLOSED_STATUSES}
     for rec in records or []:
         data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
         ref = rec.get("full_number") or rec.get("number") or rec.get("alias")
@@ -392,8 +398,11 @@ def index_entries(records: list[dict]) -> list[dict]:
         data = {**{k: rec[k] for k in ("status", "workdir", "acceptance", "legacy") if k in rec}, **data}
         keys = [k for k in [ref, rec.get("alias"), *(data.get("legacy") or [])]
                 if isinstance(k, str) and k]
-        entry = {"ref": ref, "keys": sorted(set(keys)), "workdir": data.get("workdir"),
-                 "acceptance": data.get("acceptance") or [], "status": data.get("status"), "kind": rec.get("kind")}
+        status = data.get("status")
+        if rec.get("kind") == "task" and status not in store.CLOSED_STATUSES:
+            status = closed.get(data.get("parent"), status)
+        entry = {"ref": ref, "id": rec.get("id"), "keys": sorted(set(keys)), "workdir": data.get("workdir"),
+                 "acceptance": data.get("acceptance") or [], "status": status, "kind": rec.get("kind")}
         first = merged.get(ref)
         if first is None:
             merged[ref] = entry
@@ -462,16 +471,7 @@ def _session_ports(adapters_root: Path | None = None) -> list:
 def host_env(name: str, adapters_root: Path | None = None, env: dict | None = None) -> str | None:
     """The value of the environment variable an adapter names in `stops/shapes.json` under `name`
     (`session_id_env`, `session_list_id_env`): how a command learns which session calls it."""
-    root = Path(adapters_root) if adapters_root else Path(os.environ.get(ADAPTERS_ENV) or LOOME_ROOT / "adapters")
-    env = os.environ if env is None else env
-    for path in sorted(root.glob("*/stops/shapes.json")):
-        try:
-            var = json.loads(path.read_text(encoding="utf-8")).get(name)
-        except (OSError, ValueError, AttributeError):
-            continue
-        if isinstance(var, str) and var and env.get(var):
-            return env[var]
-    return None
+    return next(iter(store.host_values(name, adapters_root, env)), None)
 
 
 def declare(sr: Path, key: str, *, adapters_root: Path | None = None, env: dict | None = None) -> dict:
@@ -509,10 +509,7 @@ def _reconcile(issues, item, project):
     ref = label(item)
     previous = next((key for key, row in issues.items() if row.get("work", {}).get("id") == item["id"]), None)
     if previous and previous != ref:
-        if ref in issues:
-            raise StopsError(f"{ref} is already bound; reconcile its old number {previous} before resuming")
-        issues[ref] = issues.pop(previous)
-        issues[ref]["ref"] = ref
+        store.move_work(issues, previous, ref)
     issue = issues.get(ref) or {}
     work = issue.get("work")
     if work and (work["id"] != item["id"] or (project and work.get("project") not in (None, project))):
@@ -520,8 +517,12 @@ def _reconcile(issues, item, project):
     if item["data"].get("session_progress") != (_summary(issue) if work else None):
         raise StopsError(f"{ref} progress differs from this machine; restore the original state before resuming")
     acceptance = item["data"].get("acceptance")
-    if work and acceptance and store.normalize_criteria(acceptance) != store.normalize_criteria(issue["criteria"]):
-        raise StopsError(f"{ref} acceptance criteria changed; reconcile the current checks before continuing")
+    if work and (acceptance or not work.get("local_checks")):
+        if store.normalize_criteria(acceptance) != store.normalize_criteria(issue["criteria"]):
+            raise StopsError(f"{ref} acceptance criteria changed; reconcile the current checks before continuing")
+        work["local_checks"] = False
+    if work:
+        work.pop("closed", None)  # The caller has checked the current record and checks its parent before saving.
     return issue.get("criteria")
 
 
@@ -539,9 +540,7 @@ def _next_step(work, role):
 
 def session_work(sr, db, project, args):
     """Use the record store for identity, and the existing private stop store for session state."""
-    session = args.session or host_env("session_id_env")
-    if not store.safe_session(session):
-        raise StopsError("pass --session with the ID from the current session hook", "usage")
+    session = store.work_session(sr, args.session)
     with store.edit_work(sr, session, dry_run=args.dry_run) as issues:
         held = store.lookup(sr, session, learn=False)
         if store.managed_run(sr, session, held):
@@ -607,7 +606,10 @@ def _register(db, project, session, held, issues, args):
         if args.dry_run:
             return None, {"dry_run": True, "create": kind, "data": fields}
         # Deterministic on retry, without exporting a raw session ID to the project.
-        identity = json.dumps([session, project, fields.get("parent"), title], ensure_ascii=False)
+        # A new cycle can repeat a completed title. Preserve the key across retries of this cycle.
+        completed = [w["id"] for i in issues.values() if (w := i.get("work")) and w["owner"] == session
+                     and (store.is_done(i) or w.get("closed"))]
+        identity = json.dumps([session, project, fields.get("parent"), title, sorted(completed)], ensure_ascii=False)
         key = "session-work-" + hashlib.sha256(identity.encode()).hexdigest()
         db.ensure()
         rec = db.add(kind, fields, op_id=key, key=key)["record"]
