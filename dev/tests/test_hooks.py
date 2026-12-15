@@ -749,6 +749,135 @@ class CommitGateTests(TempDirCase):
         self.assertEqual(code, 0)
         self.assertIn("no gate-evidence.json", message)
 
+    def test_deep_personal_metadata_keeps_checking_later_business_commits(self):
+        # D-5dcb640a / CK-9d220a9a: the optional hint must not interrupt later commit checks.
+        profile = make_repo(self.tmp / "profile", "personal/edit")
+        self.write_evidence({})
+        first = f'git -C "{profile}" commit -m edit'
+        both = f'{first} && git -C "{self.repo}" commit -m next'
+        # The JSON decoder's recursion limit can exceed sys.getrecursionlimit().
+        deep = "[" * 20_000 + "0" + "]" * 20_000
+
+        def run(command):
+            payload = {"tool_name": "Bash", "cwd": str(self.ws), "tool_input": {"command": command}}
+            return subprocess.run([sys.executable, commit_gate.__file__], input=json.dumps(payload),
+                                  capture_output=True, text=True)
+
+        for name in ("environment.json", "repos.json"):
+            (self.local / "environment.json").write_text(json.dumps({"person_dir": str(profile)}))
+            (self.local / name).write_text(deep)
+            with self.subTest(source=name, command=first):
+                r = run(first)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                message = json.loads(r.stdout)["systemMessage"]
+                self.assertIn("no gate-evidence.json lists branch 'personal/edit'", message)
+            with self.subTest(source=name, command=both):
+                r = run(both)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("feature/x", r.stderr)
+                self.assertIn("BLOCK verified", r.stderr)
+
+    def separate_worktrees(self, metadata):
+        primary = self.tmp / "primary"
+        primary.mkdir()
+        git(primary, "init", "-q", "-b", "main", "--separate-git-dir", str(metadata))
+        git(primary, "commit", "--allow-empty", "-m", "base")
+        profile, target = self.tmp / "profile", self.tmp / "target"
+        for tree in (profile, target):
+            git(primary, "worktree", "add", "-b", tree.name, str(tree))
+        return primary, profile, target
+
+    def test_separate_git_dir_needs_a_known_primary_checkout(self):
+        # D-5dcb640a / CK-3d1bbace: a separate Git directory does not identify its checkout.
+        primary, profile, target = self.separate_worktrees(self.tmp / "metadata")
+        env = self.local / "environment.json"
+        env.write_text(json.dumps({"person_dir": str(primary)}))
+        self.assertEqual(commit_gate.decide("git commit", target), (0, ""))
+        env.write_text(json.dumps({"person_dir": str(profile)}))
+        self.assertEqual(commit_gate.decide("git commit", primary), (0, ""))
+        registry = self.local / "repos.json"
+        for source in ("unknown", "registered", "configured"):
+            with self.subTest(primary=source):
+                if source == "registered":
+                    registry.write_text(json.dumps({"projects": {str(self.ws): [str(primary)]}}))
+                elif source == "configured":
+                    registry.write_text('{"projects": {}}')
+                    (primary / ".loome/config").mkdir(parents=True)
+                code, message = commit_gate.decide("git commit", target)
+                self.assertEqual(code, 0)
+                self.assertIn("no gate-evidence.json lists branch 'target'", message)
+
+    def test_separate_git_dir_named_dot_git_respects_primary_business_identity(self):
+        # D-5dcb640a / CK-3d1bbace: the primary's gitfile can point at another directory's .git.
+        storage = self.tmp / "metadata"
+        storage.mkdir()
+        primary, profile, target = self.separate_worktrees(storage / ".git")
+        (self.local / "environment.json").write_text(json.dumps({"person_dir": str(profile)}))
+        registry = self.local / "repos.json"
+        for projects in ({str(self.ws): [str(primary)]}, {str(primary): []}):
+            with self.subTest(projects=projects):
+                registry.write_text(json.dumps({"projects": projects}))
+                code, message = commit_gate.decide("git commit", target)
+                self.assertEqual(code, 0)
+                self.assertIn("no gate-evidence.json lists branch 'target'", message)
+        registry.write_text('{"projects": {}}')
+        config = primary / ".loome/config/project.json"
+        config.parent.mkdir(parents=True)
+        config.write_text("{}")
+        git(primary, "add", ".loome/config/project.json")
+        git(primary, "commit", "-m", "main project only")
+        code, message = commit_gate.decide("git commit", target)
+        self.assertEqual(code, 0)
+        self.assertIn("no gate-evidence.json lists branch 'target'", message)
+        (primary / ".loome/projects/example").mkdir(parents=True)
+        git(primary, "mv", ".loome/config", ".loome/projects/example/config")
+        git(primary, "commit", "-m", "move project config")
+        code, message = commit_gate.decide("git commit", target)
+        self.assertEqual(code, 0)
+        self.assertIn("no gate-evidence.json lists branch 'target'", message)
+        # Damage only the temporary primary index. The linked target still has its own.
+        (storage / ".git/index").write_bytes(b"invalid index")
+        with self.assertRaises(subprocess.CalledProcessError):
+            git(primary, "ls-files")
+        code, message = commit_gate.decide("git commit", target)
+        self.assertEqual(code, 0)
+        self.assertIn("no gate-evidence.json lists branch 'target'", message)
+
+    def test_separate_git_dir_uses_explicit_primary_worktree_for_local_config(self):
+        # D-5dcb640a / CK-3d1bbace: core.worktree can point outside the metadata directory.
+        storage = self.tmp / "metadata"
+        storage.mkdir()
+        primary, profile, target = self.separate_worktrees(storage / ".git")
+        git(primary, "config", "core.worktree", str(primary))
+        (self.local / "environment.json").write_text(json.dumps({
+            "person_dir": str(profile), "central_dir": str(self.tmp / "missing/example")}))
+        (self.local / "repos.json").write_text(json.dumps({"projects": {str(self.ws): [str(self.repo)]}}))
+        self.assertEqual(commit_gate.decide("git commit", target), (0, ""))
+        config = primary / ".loome/config/project.json"
+        config.parent.mkdir(parents=True)
+        config.write_text('{"delivery": {"project": "example"}}')
+        with mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            code, message = commit_gate.decide("git commit", target)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(code, 0)
+        self.assertIn("no gate-evidence.json lists branch 'target'", message)
+
+    def test_dangling_registry_link_keeps_the_personal_hint(self):
+        # D-5dcb640a / CK-1dd3b18b: only strict readers distinguish a missing map from a dangling link.
+        (self.local / "environment.json").write_text(json.dumps({"person_dir": str(self.repo)}))
+        registry = self.local / "repos.json"
+        target = self.local / "map"
+        registry.symlink_to(target)
+        self.assertEqual(repos.load(self.local.parent), {})
+        code, message = commit_gate.decide("git commit", self.repo)
+        self.assertEqual(code, 0)
+        self.assertIn("no gate-evidence.json", message)
+        with self.assertRaises(FileNotFoundError):
+            repos.load(self.local.parent, strict=True)
+        target.write_text('{"projects": {}}')
+        self.assertEqual(repos.load(self.local.parent, strict=True), {})
+        self.assertEqual(commit_gate.decide("git commit", self.repo), (0, ""))
+
     def test_business_commit_blocked_on_missing_evidence(self):
         self.write_evidence({})
         code, message = commit_gate.decide(f'git -C {self.repo} commit -m x', str(self.ws))

@@ -260,9 +260,12 @@ def register(project: Path, entries: list[dict]) -> tuple[Path, list[dict]]:
 
 def load(install_root: Path, *, strict: bool = False) -> dict:
     """Read registered projects. An absent map is empty. Strict callers need to detect damaged maps."""
+    path = install_root / MAP_REL
     try:
-        data = json.loads((install_root / MAP_REL).read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
+        if strict and path.is_symlink():
+            raise
         return {}
     except (OSError, ValueError):
         if strict:

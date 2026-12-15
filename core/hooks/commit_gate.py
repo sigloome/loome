@@ -47,7 +47,7 @@ sys.path.insert(0, str(INSTALL_ROOT / 'install'))
 import doc_size  # noqa: E402
 import pre_push_check  # noqa: E402
 from loome_install import projectcfg, repos  # noqa: E402
-from loome_install.common import Scope, resolve_state_root, user_scope  # noqa: E402
+from loome_install.common import Scope, resolve_state_root, safe_git, user_scope  # noqa: E402
 
 CHECKER_GLOBS = ("*/skills/*/scripts/check_gate.py", "*/*/skills/*/scripts/check_gate.py")
 
@@ -358,29 +358,48 @@ def common_dir(path):
 
 def is_person_repo(target, common):
     """Only suppress the no-evidence hint for a known personal checkout or its worktrees."""
-    install = user_scope().root
-    raw = projectcfg.environment(install).get('person_dir')
-    if not isinstance(raw, str) or not Path(raw).is_absolute():
-        return False
-    person = Path(raw)
     try:
+        install = user_scope().root
+        raw = projectcfg.environment(install).get('person_dir')
+        if not isinstance(raw, str) or not Path(raw).is_absolute():
+            return False
+        person = Path(raw)
         # A person layer can be a subdirectory. Never silence its enclosing repository.
         if projectcfg.common_dir(person) != common or not repos.is_repo_root(person):
             return False
         top = projectcfg.toplevel(target)
         if top is None:
             return False
+
+        def is_primary(root):
+            result = safe_git(root, 'rev-parse', '--absolute-git-dir', check=False)
+            return result.returncode == 0 and result.stdout.strip() == str(common)
+
         roots = {person.resolve(), top}
-        if common.name == '.git':  # Both checkouts may be linked worktrees.
-            roots.add(common.parent)
-        if any(projectcfg.has_config(root, install) for root in roots):
+        if common.name != '.git' and not any(is_primary(root) for root in roots):
+            # A separate Git directory gives linked worktrees no path back to the primary.
             return False
-        # A project mapping still counts when its central config is unavailable.
-        paths = {str(root) for root in roots}
-        return all(project not in paths and paths.isdisjoint(members)
-                   for project, members in repos.load(install, strict=True).items())
-    except (OSError, ValueError):
-        return False  # Unusable paths or a damaged registry leave the ordinary hint intact.
+        projects = repos.load(install, strict=True)
+        registered = set(projects)
+        for members in projects.values():
+            registered.update(members)
+        if common.name == '.git' and common.parent not in roots:
+            # A separate Git directory can itself be named .git. Check Git's primary
+            # worktree and index, and any registered gitfile pointing to the same directory.
+            primary = projectcfg.toplevel(common.parent)
+            if primary is None or not is_primary(primary):
+                return False
+            indexed = safe_git(primary, 'ls-files', '--', projectcfg.LEGACY_REL.as_posix(),
+                               f':(glob){projectcfg.CENTRAL_BASE.as_posix()}/*/config/**', check=False)
+            if indexed.returncode or indexed.stdout:
+                return False
+            if any(root.is_absolute() and (root / '.git').is_file() and is_primary(root)
+                   for root in map(Path, registered)):
+                return False
+            roots.add(primary)
+        return not any(str(root) in registered or projectcfg.has_config(root, install) for root in roots)
+    except (OSError, ValueError, RecursionError):
+        return False  # Unreadable or deeply nested metadata must not interrupt later checks.
 
 
 def exempt_dirs(scope, root):
