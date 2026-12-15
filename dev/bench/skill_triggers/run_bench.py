@@ -104,11 +104,12 @@ def main() -> int:
     mode.add_argument("--run", action="store_true")
     mode.add_argument("--results")
     ap.add_argument("--out", help="where --run writes the results")
+    ap.add_argument("--corpus", type=Path, default=CORPUS, help="task file (default: corpus.json)")
     ap.add_argument("--model", default="sonnet")
     args = ap.parse_args()
     if args.run and not args.out:
         ap.error("--run needs --out")
-    corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+    corpus = json.loads(args.corpus.read_text(encoding="utf-8"))
     if args.run:
         results = run(corpus, args.model)
         Path(args.out).write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

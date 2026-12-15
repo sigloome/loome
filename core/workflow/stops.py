@@ -21,8 +21,12 @@ import fcntl
 import json
 import os
 import re
+import sqlite3
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
+
+from .run_store import RunStore, default_db_path
 
 DIRNAME = "stops"
 ISSUES_FILE = "issues.json"
@@ -42,6 +46,7 @@ CONFIG_REL = ("config", "stop-control.json")
 MODES = ("observe", "enforce")
 CAUSES = ("continue", "adopt_recommendation", "idle")  # the avoidable causes; each has a mode
 ISSUE_STATUSES = ("draft", "ready", "done")
+WORK_STAGES = ("working", "failed", "fixed", "passed", "blocked", "done")
 BOUNCE_TTL_S = 6 * 3600  # a bounce mark older than this belongs to a turn that never ended
 MAX_RECORDS_BYTES = 8 * 1024 * 1024
 
@@ -189,8 +194,21 @@ def set_mode(sr: Path | str, cause: str, mode: str) -> dict[str, str]:
 
 
 def load_issues(sr: Path | str) -> dict[str, dict]:
-    data = _read_json(stops_dir(sr) / ISSUES_FILE, {}).get("issues")
-    return data if isinstance(data, dict) else {}
+    """Never turn a read error into an empty store that the next writer can overwrite."""
+    path = stops_dir(sr) / ISSUES_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise StopsError(f"cannot read stop state {path}; recover the file before writing") from exc
+    issues = data.get("issues") if isinstance(data, dict) and data.get("schema") == 1 else None
+    if not isinstance(issues, dict) or any(
+            not isinstance(i, dict) or i.get("ref") != ref or i.get("status") not in ISSUE_STATUSES
+            or not isinstance(i.get("sessions"), list) or not isinstance(i.get("criteria"), list)
+            for ref, i in issues.items()):
+        raise StopsError(f"invalid stop state {path}; recover it before writing")
+    return issues
 
 
 def _save_issues(sr: Path | str, issues: dict[str, dict]) -> None:
@@ -227,6 +245,144 @@ def normalize_criteria(items: Any) -> list[dict]:
     return out
 
 
+def safe_session(session) -> bool:
+    """Only tokens safe to insert into the registration command in trusted hook context."""
+    return isinstance(session, str) and session != "unknown" and bool(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._:-]{0,191}", session))
+
+
+def managed_run(sr, session, found):
+    binding = (found or {}).get("binding") or {}
+    ids = dict.fromkeys([session, binding.get("desktop_session"), *binding.get("ids", [])])
+    return bool((found or {}).get("via") == "run_store" or str(binding.get("auto", "")).startswith("run_")
+                or any(_session_run(sr, sid) for sid in ids if sid))
+
+
+def owns_work(issue, binding):
+    """An issue match alone never turns a reporting worker into the delivery owner."""
+    work = issue.get("work")
+    return not work or (work["role"] == "owner" and work["owner"] in (binding or {}).get("ids", []))
+
+
+def work_rows(sr, *, ref=None, project=None, include_done=False):
+    """Local progress view. Detailed evidence is available only on an explicit issue lookup."""
+    rows = []
+    for key, issue in load_issues(sr).items():
+        work = issue.get("work")
+        if not work or (ref and key != ref) or (project and work.get("project") != project):
+            continue
+        if not include_done and is_done(issue):
+            continue
+        row = {k: work.get(k) for k in ("title", "parent", "stage", "pending", "gate", "role")}
+        row.update(ref=key, paused=issue["paused"], updated_at=issue["updated_at"],
+                   remaining=[c["id"] for c in unmet(issue)], sessions=sum(len(b["ids"]) for b in issue["sessions"]))
+        if ref:
+            row.update(evidence=work.get("evidence", {}), criteria=issue["criteria"],
+                       owner=work["owner"], bindings=issue["sessions"])
+        rows.append(row)
+    return sorted(rows, key=lambda row: row["updated_at"], reverse=True)
+
+
+@contextmanager
+def edit_work(sr, session, *, dry_run):
+    """Serialize owner checks and changes across CLI calls. Dry runs never create the lock file."""
+    with (_Lock(sr) if not dry_run else nullcontext()):
+        issues = load_issues(sr)
+        yield issues
+        if not dry_run:
+            _save_issues(sr, issues)
+            turns = _turns(sr)
+            if turns.get(session, {}).pop("awaiting_work", None):
+                _write_private(stops_dir(sr) / TURNS_FILE, json.dumps(turns))
+
+
+def track(issues, ref, item, parent, session, role, criteria, *, project=None, dry_run=False):
+    """Register one delivery owner. Other sessions may contribute evidence without taking ownership."""
+    issue = _issue(issues, ref, create=True)
+    work = issue.get("work")
+    if issue["status"] == "done" or issue["paused"]:
+        raise StopsError(f"{ref} is done or paused; check the task before resuming")
+    if work and work["id"] != item["id"]:
+        raise StopsError(f"ambiguous issue number {ref}; check the task identity")
+    if issue["criteria"] and normalize_criteria(issue["criteria"]) != criteria:
+        raise StopsError(f"the acceptance checks for {ref} differ; review the issue before changing them")
+    if role == "worker":
+        if not work or work["owner"] == session or work["role"] != "owner":
+            raise StopsError("a worker needs a separate owner already tracking this issue")
+    elif work and (work["owner"] != session or work["role"] != role):
+        raise StopsError("another session or scope owns this issue; use --role worker or a separate child task")
+    for other in issues.values():
+        for b in list(other["sessions"]):
+            if session not in b["ids"]:
+                continue
+            if other is not issue and (binding_source(b) == "hand" or
+                    (other.get("work", {}).get("owner") == session and other["status"] != "done")):
+                raise StopsError(f"session already bound to {other['ref']}")
+            if other is issue and b.get("role") == role:
+                return {"ref": ref, "role": role, "criteria": issue["criteria"], "stage": work["stage"],
+                        "dry_run": dry_run}
+            b["ids"].remove(session)
+            if not b["ids"] and not b.get("cwd"):
+                other["sessions"].remove(b)
+    if not work:
+        issue["work"] = work = {"id": item["id"], "parent": parent, "title": item["data"]["title"],
+                                "project": item["data"].get("project") or project, "role": role, "owner": session,
+                                "stage": "working", "pending": {}, "evidence": {}}
+    issue.update(status="ready", criteria=issue["criteria"] or criteria, updated_at=now_iso())
+    issue["sessions"].append({"ids": [session], "declared": True, "cwd": None, "role": role,
+                              "bound_at": issue["updated_at"]})
+    return {"ref": ref, "role": role, "criteria": issue["criteria"], "stage": work["stage"], "dry_run": dry_run}
+
+
+def progress(issues, ref, record_id, session, args):
+    """Advance only this issue's local checks. No business iteration or release is closed here."""
+    stage, case, proof = args.stage, args.case, args.evidence.strip()
+    if not proof or len(proof) > 500 or not re.fullmatch(r"[\w.-]{1,96}", case):
+        raise StopsError("provide a short proof (1-500 characters) and a case ID (1-96 letters, digits, _ . -)", "usage")
+    if (stage == "blocked") != bool(args.gate):
+        raise StopsError("use --gate exactly when --stage blocked", "usage")
+    issue = _issue(issues, ref)
+    work = issue.get("work")
+    if not work or work["id"] != record_id or issue["paused"]:
+        raise StopsError(f"check the binding for {ref}; work is paused or not tracked")
+    binding = next((b for b in issue["sessions"] if session in b["ids"]), None)
+    owner = session == work["owner"]
+    if not binding or (not owner and (binding.get("role") != "worker" or stage != "failed" or args.met)):
+        raise StopsError("only a registered worker may report a failure; other updates need the owner")
+    if issue["status"] == "done" and (stage != "done" or work["evidence"].get(case, {}).get(stage) != proof):
+        raise StopsError("finished issue; track new work on a new task")
+    if work.get("gate") and stage not in ("working", "blocked"):
+        raise StopsError("resolve the gate first and record --stage working with its evidence")
+    if work["role"] == "report" and stage in ("failed", "fixed", "passed"):
+        raise StopsError("report scope only; document findings without starting repairs")
+    pending = work["pending"]
+    met = {cid.upper() for cid in args.met}
+    if met - {c["id"] for c in issue["criteria"]} or (met and stage not in ("passed", "done")):
+        raise StopsError("only mark known criteria on a pass or completion", "usage")
+    for c in issue["criteria"]:
+        if c["id"] in met:
+            c["met"] = True
+    if stage == "failed":
+        pending[case] = "fix"
+    elif stage == "fixed":
+        if case not in pending:
+            raise StopsError("record the failing case before the fix")
+        pending[case] = "retest"
+    elif stage == "passed":
+        if pending.get(case) == "fix":
+            raise StopsError("record the fix before claiming the retest")
+        pending.pop(case, None)
+    elif stage == "done":
+        tested = any("passed" in stages for stages in work["evidence"].values())
+        if pending or unmet(issue) or (work["role"] != "report" and not tested):
+            raise StopsError("finish repairs, retest the same cases and verify all criteria before completion")
+        issue["status"] = "done"
+    work.update(stage=stage, gate=args.gate)
+    work["evidence"].setdefault(case, {})[stage] = proof
+    issue["updated_at"] = now_iso()
+    return {"ref": ref, "stage": stage, "pending": pending, "remaining": [c["id"] for c in unmet(issue)],
+            "dry_run": args.dry_run}
+
+
 def bind(sr: Path | str, ref: str, *, session: str | None = None, cwd: str | None = None,
          desktop_session: str | None = None, auto: str | None = None, branch: str | None = None,
          declared: bool = False) -> dict:
@@ -239,6 +395,8 @@ def bind(sr: Path | str, ref: str, *, session: str | None = None, cwd: str | Non
         for other in issues.values():  # one issue per session id and per directory
             kept = []
             for b in other.get("sessions", []):
+                if session and session in b["ids"] and b.get("role") and not is_done(other):
+                    raise StopsError(f"session already tracking {other['ref']}; finish the active task first")
                 if cwd and b.get("cwd") == cwd:
                     continue
                 if session and session in b.get("ids", []):
@@ -272,22 +430,18 @@ def unbind(sr: Path | str, ref: str) -> dict:
         return issue
 
 
-def _run_store_issue(sr: Path | str, session: str) -> str | None:
-    """The intake item of an autopilot run with this session id (read-only; None when unreadable)."""
-    db = Path(sr) / "workflow" / "runs.db"
-    if not session or not db.is_file():
+def _session_run(sr: Path | str, session: str) -> dict | None:
+    """A missing scheduler is different from an unreadable scheduler."""
+    if not session:
         return None
     try:
-        import sqlite3
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.2)
-        try:
-            row = conn.execute("SELECT intake_ref FROM runs WHERE session_id = ? AND intake_ref IS NOT NULL "
-                               "ORDER BY created_at DESC LIMIT 1", (session,)).fetchone()
-        finally:
-            conn.close()
-    except Exception:  # noqa: BLE001 - an unreadable run store is "no binding"
+        db = default_db_path(sr)
+        db.stat()
+        return RunStore(db, read_only=True).session_run(session)
+    except FileNotFoundError:
         return None
-    return row[0] if row and row[0] else None
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise StopsError("cannot verify scheduler ownership; retry after the run store is readable") from exc
 
 
 def lookup(sr: Path | str, session: str | None, cwd: str | None = None, *, learn: bool = True,
@@ -334,7 +488,7 @@ def lookup(sr: Path | str, session: str | None, cwd: str | None = None, *, learn
                 except Exception:  # noqa: BLE001 - remembering the id is an optimisation
                     pass
             return {"issue": best[0], "via": "cwd", "binding": best[1]}
-    ref = _run_store_issue(sr, session or "")
+    ref = (_session_run(sr, session or "") or {}).get("intake_ref")
     if ref:
         return {"issue": issues.get(ref) or {"ref": ref, "status": "draft", "criteria": [], "sessions": []},
                 "via": "run_store", "binding": None}
@@ -645,7 +799,7 @@ def _prompt_has(text: str, key: str) -> bool:
     """`key` stands in `text` as a whole token: not inside a longer word or number, a path, a URL
     or a file name. A key must look like an identifier (letters and at least one digit or
     separator), so a bare number, a version or a date in a prompt is never an issue key."""
-    if (not isinstance(key, str) or len(key) < MIN_KEY_LEN or not re.search(r"[A-Za-z]", key)
+    if (not isinstance(key, str) or len(key) < MIN_KEY_LEN or key not in text or not re.search(r"[A-Za-z]", key)
             or not re.search(r"[^A-Za-z]", key)):
         return False
     return re.search(r"(?<![A-Za-z0-9._/-])" + re.escape(key) + r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])", text) is not None
@@ -700,6 +854,8 @@ def set_criteria(sr: Path | str, ref: str, criteria: list[dict]) -> dict:
     with _Lock(sr):
         issues = load_issues(sr)
         issue = _issue(issues, ref, create=True)
+        if issue.get("work"):
+            raise StopsError("tracked criteria belong to the registered task")
         met = {c["id"] for c in issue.get("criteria", []) if c.get("met")}
         issue["criteria"] = [{**c, "met": c["id"] in met} for c in criteria]
         issue["updated_at"] = now_iso()
@@ -712,6 +868,8 @@ def mark_ready(sr: Path | str, ref: str, criteria: list[dict] | None = None) -> 
     with _Lock(sr):
         issues = load_issues(sr)
         issue = _issue(issues, ref, create=True)
+        if issue.get("work"):
+            raise StopsError("a registered task must resume with its existing criteria")
         if criteria:
             met = {c["id"] for c in issue.get("criteria", []) if c.get("met")}
             issue["criteria"] = [{**c, "met": c["id"] in met} for c in criteria]
@@ -729,6 +887,8 @@ def mark_criteria(sr: Path | str, ref: str, met: list[str] = (), unmet: list[str
     with _Lock(sr):
         issues = load_issues(sr)
         issue = _issue(issues, ref)
+        if issue.get("work"):
+            raise StopsError("a registered task requires evidence to change criteria")
         known = {c["id"] for c in issue.get("criteria", [])}
         want = {str(x).upper() for x in (*met, *unmet)}
         if want - known:
@@ -747,6 +907,8 @@ def mark_done(sr: Path | str, ref: str) -> dict:
     with _Lock(sr):
         issues = load_issues(sr)
         issue = _issue(issues, ref)
+        if issue.get("work"):
+            raise StopsError("completion requires the registered owner's evidence")
         left = unmet(issue)
         if left or not issue.get("criteria"):
             raise StopsError(f"issue {ref} is not done: unmet criteria {', '.join(c['id'] for c in left) or '(none defined)'}",
@@ -772,12 +934,15 @@ def unmet(issue: dict) -> list[dict]:
 
 
 def is_done(issue: dict) -> bool:
+    if issue.get("work"):
+        return issue["status"] == "done"
     return issue.get("status") == "done" or (bool(issue.get("criteria")) and not unmet(issue))
 
 
 def should_run(issue: dict) -> bool:
     """Ready to run, not finished, not paused."""
-    return issue.get("status") == "ready" and not is_done(issue) and not issue.get("paused")
+    return (issue.get("status") == "ready" and not is_done(issue) and not issue.get("paused")
+            and not issue.get("work", {}).get("gate"))
 
 
 def open_items_for(sr: Path | str, ref: str) -> list[dict]:
@@ -843,6 +1008,8 @@ def classify(event: dict, *, issue: dict | None, open_items: list[dict] | None =
         return None  # a message to another session that asks nothing is not a stop
     if issue and issue.get("paused"):
         return {"class": "hitl:user_pause", "rule": "pause_flag"}
+    if issue and issue.get("work", {}).get("gate"):
+        return {"class": "hitl:" + issue["work"]["gate"], "rule": "work_gate"}
     scan = text if channel != "stop" else _tail(text)
     scan = "\n".join([scan, *(str(a.get("label") or "") for a in actions)])
     found = gate_of_text(text) if DECLARED_RE.search(text) else gate_of_text(scan)
@@ -908,15 +1075,26 @@ def _turns(sr: Path | str, now: dt.datetime | None = None) -> dict[str, dict]:
     return out
 
 
-def _set_turn(sr: Path | str, session: str, now: dt.datetime | None = None, **fields: Any) -> None:
-    with _Lock(sr):
-        data = _turns(sr, now)
-        data[session] = {**data.get(session, {}), **fields, "at": now_iso(now)}
-        _write_private(stops_dir(sr) / TURNS_FILE, json.dumps(data))
-
-
 def bounced_this_turn(sr: Path | str, session: str, now: dt.datetime | None = None) -> bool:
     return bool(_turns(sr, now).get(session, {}).get("bounce"))
+
+
+def begin_prompt(sr, session, turn_id):
+    """A fresh user turn may be unrelated. The owner renews work by tracking or reporting progress."""
+    with _Lock(sr):
+        turns = _turns(sr)
+        prior = turns.get(session, {})
+        seen = prior.get("recent", [])
+        if turn_id and turn_id in seen:
+            return False
+        turns[session] = {"at": now_iso(), "awaiting_work": True, "turn_id": turn_id,
+                          "recent": (seen + [turn_id])[-8:] if turn_id else []}
+        _write_private(stops_dir(sr) / TURNS_FILE, json.dumps(turns))
+        return True
+
+
+def awaiting_work(sr, session):
+    return bool(_turns(sr).get(session, {}).get("awaiting_work"))
 
 
 def asked_this_turn(sr: Path | str, session: str, now: dt.datetime | None = None) -> str | None:
@@ -924,12 +1102,25 @@ def asked_this_turn(sr: Path | str, session: str, now: dt.datetime | None = None
     return _turns(sr, now).get(session, {}).get("asked")
 
 
-def mark_bounce(sr: Path | str, session: str, now: dt.datetime | None = None) -> None:
-    _set_turn(sr, session, now, bounce=now_iso(now))
-
-
-def mark_asked(sr: Path | str, session: str, cls: str, now: dt.datetime | None = None) -> None:
-    _set_turn(sr, session, now, asked=cls)
+def record_judgement(sr: Path | str, record: dict, turn_id: str | None) -> bool:
+    """Serialize the turn check, record and bounce. Late callbacks must not displace a newer gate."""
+    session = record["session"]
+    with _Lock(sr):
+        data = _turns(sr)
+        turn = data.get(session, {})
+        if turn_id and turn.get("turn_id") and turn["turn_id"] != turn_id:
+            return False
+        if record["decision"] == "bounce" and (turn.get("bounce") or turn.get("awaiting_work")):
+            record.update(decision="pass", would="pass", guard="one_bounce_per_turn")
+        bounce = record["decision"] == "bounce"
+        # Relayed questions and next-step boxes wait for a later turn. In-turn tools return an answer.
+        if bounce or record["channel"] not in ("stop", "ask"):
+            now = now_iso()
+            fields = {"bounce": now} if bounce else {"asked": record["class"]}
+            data[session] = {**turn, **fields, "at": now}
+            _write_private(stops_dir(sr) / TURNS_FILE, json.dumps(data))
+        append_record(sr, record)
+        return bounce
 
 
 def end_turn(sr: Path | str, session: str) -> None:
@@ -976,8 +1167,13 @@ def reason_for(cls: str, issue: dict | None) -> str:
                  f"question (gates: {', '.join(g for g in GATES if g not in ('open_item', 'other'))}); "
                  "a declared gate always reaches the user.")
     ref = (issue or {}).get("ref") or "this issue"
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,191}", ref):
+        ref = "this issue"
     if cause == "idle":
-        left = ", ".join(c["id"] for c in unmet(issue or {})) or "none recorded as met"
+        left = ", ".join(c["id"] for c in unmet(issue or {})) or "none outstanding"
+        if issue and issue.get("work"):
+            return (f"loome stop control ({rule}): local checks for {ref} are still open. "
+                    f"Unmet criteria: {left}. Respect the original scope and authorization. " + gate_hint)
         return (f"loome stop control ({rule}): {ref} is not done (unmet criteria: {left}) and no HITL item is open. "
                 "Continue with the next ready step; keep independent work going on a partial block. Stop only when "
                 "the criteria are met or at a hard gate. " + gate_hint)

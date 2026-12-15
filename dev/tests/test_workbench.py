@@ -231,6 +231,40 @@ def snapshot_fixture() -> dict:
 
 
 class RendererTests(unittest.TestCase):
+    def test_session_issues_are_visible_and_escaped(self):
+        """[IT-5088f73b.AC2] Each tracked regression and its next step appear on the read-only page."""
+        snap = snapshot_fixture()
+        snap["session_issues"] = [{"ref": "T-f00dbabe", "parent": "1.2.3", "title": "Panel | <bad>",
+                                   "stage": "failed", "pending": {"tablet": "fix"}, "remaining": ["AC2"]}]
+        page = load(RENDERER).render(snap)
+        self.assertIn("T-f00dbabe", page)
+        self.assertIn("tablet", page)
+        self.assertIn("fix", page)
+        self.assertNotIn("Panel | <bad>", page)
+        snap["session_issues"] *= self.mod.TABLE_CAP + 1
+        more = next(line for line in self.mod.render(snap).splitlines() if "more session issues" in line)
+        self.assertEqual(more.count("|"), 7)
+
+    def test_session_gate_appears_once_even_beyond_the_first_page(self):
+        """[IT-5088f73b.AC2] Do not hide a gated session behind the display cap or an empty waiting list."""
+        row = {"ref": "IT-f00dbabe", "parent": None, "title": "Panel", "stage": "working",
+               "pending": {"t" * 96: "retest"}, "remaining": ["AC1"]}
+        gate = {**row, "ref": "2.4/T-01", "gate": "permission", "stage": "blocked"}
+        snap = {"session_issues": [row] * self.mod.TABLE_CAP + [gate]}
+        page = self.mod.render(snap)
+        waiting, active = page.split("## Session issues")
+        self.assertIn("permission", waiting)
+        self.assertNotIn("Nothing is waiting", waiting)
+        self.assertIn("stops report --issue 2.4/T-01", waiting)
+        for token in ("AC1", "retest", "stops report --issue IT-f00dbabe"):
+            self.assertIn(token, active)
+        for extra in ({"paused": True}, {"gate": "user_pause"}):
+            self.assertIn("Nothing is waiting", self.mod.render({"session_issues": [{**gate, **extra}]}))
+        snap["hitl"] = [{"id": "question", "origin": {"ref": gate["ref"]}, "title": "Allow?"}]
+        waiting = self.mod.render(snap).split("## Session issues")[0]
+        self.assertIn("hitl show question", waiting)
+        self.assertNotIn("stops report", waiting)
+
     @classmethod
     def setUpClass(cls):
         cls.mod = load(RENDERER)

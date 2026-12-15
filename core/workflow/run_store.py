@@ -325,6 +325,15 @@ class RunStore:
                     (status, now, run_id),
                 )
 
+    def session_run(self, session_id: str) -> dict[str, Any] | None:
+        """Look up scheduler ownership, including runs without an intake. Hooks must not wait on writers."""
+        with self._connect() as conn:
+            conn.execute("PRAGMA busy_timeout=200")
+            row = conn.execute(
+                "SELECT intake_ref FROM runs WHERE session_id = ? "
+                "ORDER BY intake_ref IS NULL, created_at DESC LIMIT 1", (session_id,)).fetchone()
+            return dict(row) if row else None
+
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()

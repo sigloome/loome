@@ -1,12 +1,14 @@
 ---
 name: following-development-process
-description: Use when starting, continuing or handing off implementation of a requirement, preparing a test deployment, merge or release, or reporting whether work is built, tested, deployed or verified.
+description: Use for development, test or regression requests and delegated sessions, including device and UI tests, test-only reports, repairs, retesting, test deployment, merge and release. For status alone use controlling-flows.
 metadata:
   loome-kind: loome
   source: workspace modules/dev-handbook @ 037ffd8
 ---
 
 # Advancing a requirement by the development process
+
+**SF-1 (must for development and testing).** Before work or delegation, [register the task and its owner](references/development-process.md#session-ownership) with `stops track`. Follow SF-2 through SF-5 for failures, retesting, evidence and hard gates. Skip ordinary questions and status checks.
 
 Read the full rules in [references/development-process.md](references/development-process.md) before starting. Key points:
 

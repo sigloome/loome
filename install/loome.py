@@ -281,6 +281,11 @@ def main(argv: list[str] | None = None) -> int:
                         ("uninstall", "remove an install and its host pointers")):
         p = sub.add_parser(name, help=help_)
         _scope_args(p)
+        if name == "install":
+            p.add_argument("--hooks-only", action="store_true",
+                           help="with --user, upgrade existing managed code and ledger, updating only "
+                                "hooks and trust in host settings. Incompatible with --skip-conflicts")
+            p.epilog = "Exit 0 on success, 1 on conflict, 2 for invalid input, 3 for a partial --skip-conflicts install."
         p.add_argument("--skip-conflicts", action="store_true",
                        help="apply what is safe and leave conflicting items in place")
         p.add_argument("--dry-run", action="store_true", help="show the plan only")
@@ -451,6 +456,9 @@ def main(argv: list[str] | None = None) -> int:
     out = sys.stdout
     try:
         if args.command in ("install", "uninstall"):
+            hooks_only = args.command == "install" and args.hooks_only
+            if hooks_only and not args.user:
+                raise LoomeError("--hooks-only requires an explicit install --user --hooks-only")
             scope = _pick_scope(args, default_active=False)
             if args.command == "uninstall" and scope.kind == "user" and not args.dry_run:
                 installer.check_source(SOURCE_ROOT, scope)
@@ -460,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
                     return installer.EXIT_BLOCKED
             return installer.run(SOURCE_ROOT, scope, skip_conflicts=args.skip_conflicts,
                                  dry_run=args.dry_run, uninstall=args.command == "uninstall",
-                                 out=out)
+                                 out=out, hooks_only=hooks_only)
         if args.command == "restore":
             installer.check_source(SOURCE_ROOT, user_scope())
             return restore.run(SOURCE_ROOT, args.env, args.person, args.repo,

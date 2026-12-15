@@ -106,11 +106,15 @@ def _open_cell(links: list[dict]) -> str:
     return "<br>".join(parts)
 
 
-def _more(total: int, shown: int, noun: str) -> list[str]:
-    return [f"| | _+{total - shown} more {noun} not shown_ | | |"] if total > shown else []
+def _more(total: int, shown: int, noun: str, columns: int = 4) -> list[str]:
+    return [f"| | _+{total - shown} more {noun} not shown_ |" + " |" * (columns - 2)] if total > shown else []
 
 
 # -- (a) waiting on me ---------------------------------------------------------------------
+
+
+def _issue_command(ref: str) -> str:
+    return code(f"{DELIVERY} stops report --issue {shlex.quote(ref)}")
 
 
 def _waiting_rows(snap: dict) -> list[str]:
@@ -142,6 +146,11 @@ def _waiting_rows(snap: dict) -> list[str]:
     open_hitl = sorted(snap.get("hitl") or [],
                        key=lambda h: (URGENCY_ORDER.get(h.get("urgency"), 9), h.get("created_at") or ""))
     group(open_hitl, hitl_row)
+    represented = {(h.get("origin") or {}).get("ref") for h in open_hitl}
+    waiting = [r for r in snap.get("session_issues") or [] if r.get("gate") and r["gate"] != "user_pause"
+               and not r.get("paused") and r["ref"] not in represented]
+    group(waiting, lambda r: f"| Issue {cell(r['ref'])} | {cell(r['title'])} | {cell(r['gate'])} "
+                             f"| {_issue_command(r['ref'])} |")
 
     def run_row(label: str):
         def build(r: dict) -> str:
@@ -391,6 +400,18 @@ def render(snapshot: dict) -> str:
         out += ["| Item | What | Why | Open with |", "| --- | --- | --- | --- |", *rows]
     else:
         out.append("Nothing is waiting on you.")
+    tracked = snap.get("session_issues") or []
+    if tracked:
+        out += ["", "## Session issues", "", "| Issue | Iteration | Task | Stage | Open checks | Open with |",
+                "| --- | --- | --- | --- | --- | --- |"]
+        for row in tracked[:TABLE_CAP]:
+            stage = "paused" if row.get("paused") else row.get("gate") or row["stage"]
+            pending = [f"{step} {_flat(case, 36)}" for case, step in row["pending"].items()]
+            checks = ", ".join(pending + row["remaining"]) or "—"
+            out.append("| " + " | ".join(cell(value) for value in (
+                row["ref"], row.get("parent") or "—", row["title"], stage, checks))
+                + f" | {_issue_command(row['ref'])} |")
+        out += _more(len(tracked), TABLE_CAP, "session issues", columns=6)
     views = [
         ("Hierarchy", "Iteration, intake, run (host) and branch; open decisions hang on their node. Only items with a "
                       "link to a run, decision or iteration are drawn; done runs are not.", _hierarchy(snap)),

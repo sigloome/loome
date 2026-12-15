@@ -514,6 +514,29 @@ def build_parser() -> argparse.ArgumentParser:
     stp = sub.add_parser("stops", help="stop control: an issue stops only at a hard HITL gate or when done "
                                        "(docs/design/stop-control.md)")
     stsub = stp.add_subparsers(dest="stcmd", required=True)
+    for action, description in (
+        ("track", "Bind authorized work to an open issue, or create an iteration or child task."),
+        ("progress", "Record evidence and the next step for a tracked session. No merge or release."),
+    ):
+        s = stsub.add_parser(action, help=description, description=description,
+                             epilog="Exit 0 success, 1 blocked or invalid state, 2 usage, 3 record conflict.")
+        s.add_argument("--session", help="session ID from the hook (default: host environment)")
+        s.add_argument("--dry-run", action="store_true", help="preview without writing records or bindings")
+        if action == "track":
+            target = s.add_mutually_exclusive_group(required=True)
+            target.add_argument("--issue", help="reuse an iteration or task ref, including a qualified number")
+            target.add_argument("--title", help="new issue title, sanitized for the project store")
+            s.add_argument("--parent", help="create a task under this iteration instead of a standalone iteration")
+            s.add_argument("--criterion", action="append", default=[], help="acceptance criterion (repeatable)")
+            s.add_argument("--role", choices=("owner", "worker", "report"), default="owner",
+                           help="owner (default), delegated worker on an owner's issue, or user-limited report")
+        else:
+            s.add_argument("issue", help="the tracked issue ref")
+            s.add_argument("--stage", choices=stops_mod.store.WORK_STAGES, required=True)
+            s.add_argument("--case", default="default", help="stable case ID for failure, fix and retest")
+            s.add_argument("--evidence", required=True, help="short sanitized result or proof reference")
+            s.add_argument("--gate", choices=stops_mod.store.GATES, help="required when blocked")
+            s.add_argument("--met", action="append", default=[], help="verified criterion ID, repeatable")
     s = stsub.add_parser("bind", help="bind a session to an issue: with no option, the calling session declares "
                                       "its own issue (an open iteration or intake item); --session/--cwd bind by hand")
     s.add_argument("issue")
@@ -2175,6 +2198,8 @@ def run_stops(a):
     if sr is None:
         raise stops_mod.StopsError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
     st = stops_mod.store
+    if a.stcmd in ("track", "progress"):
+        return stops_mod.session_work(sr, data_mod.Data(a.db), cfg.load(a.config).project, a)
     if a.stcmd == "bind":
         if not (a.session or a.cwd):  # the calling session names its own issue
             return stops_mod.declare(sr, a.issue)

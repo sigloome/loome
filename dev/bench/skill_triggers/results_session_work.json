@@ -1,0 +1,47 @@
+{
+  "bench": "bench-session-work-v1",
+  "skill": "following-development-process",
+  "digest": {
+    "descriptions": "9cc277403fbd7efe",
+    "router": "c6db571de3a6c947"
+  },
+  "model": "claude-opus-5-5-hc",
+  "answers": {
+    "descriptions": {
+      "owner": [
+        "following-development-process",
+        "following-development-process"
+      ],
+      "worker": [
+        "following-development-process",
+        "following-development-process"
+      ],
+      "report": [
+        "following-development-process",
+        "following-development-process"
+      ],
+      "status": [
+        "requirements-management",
+        "triaging-intake"
+      ]
+    },
+    "router": {
+      "owner": [
+        "following-development-process",
+        "following-development-process"
+      ],
+      "worker": [
+        "following-development-process",
+        "following-development-process"
+      ],
+      "report": [
+        "following-development-process",
+        "following-development-process"
+      ],
+      "status": [
+        "controlling-flows",
+        "controlling-flows"
+      ]
+    }
+  }
+}

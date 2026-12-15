@@ -63,6 +63,10 @@ Whenever several tasks or sessions write to the same repository at the same time
 
 ## Delegation requirements
 
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| SF-2 | The delegating owner registers the task first, passes its exact issue ref and the user's limits, and stays responsible for collecting findings, repair, review and repeat verification under `following-development-process`. A report-only brief leaves an active repair owner unless the user limited the entire scope to a report. | Development and test delegates, including separate sessions | Must-fix |
+
 - State the goal, scope, decisions already made, directions already ruled out and what to return, so the subagent does not re-derive them. Prepare the context for an independent review as the project's review process says (the `reviewing-changes` skill).
 - Coding delegations (implementation, bug fixes, adding tests) specify the `sonnet` model by default, both for subagents and for sessions the user asked for; when the user specifies otherwise, follow the user. Other kinds of delegation are not bound by this.
 - Return only conclusions, key locations (`file:line`) and evidence paths, not raw output; aim for 1,000–2,000 tokens. When there is more, write it to a file and return the path and a summary.

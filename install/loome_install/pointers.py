@@ -625,10 +625,29 @@ def _trust_context(spec: dict, specs: list[dict], scope: Scope):
                   else str(scope.host / host_file(host, scope)))
     config = mod.trust_config(ctx)
     try:
-        state = ((toml_load(Path(config)).get("hooks") or {}).get("state") or {})
+        hooks = toml_load(Path(config)).get("hooks", {})
+        state = hooks.get("state", {}) if isinstance(hooks, dict) else None
+        if not isinstance(state, dict):
+            state = None
     except ValueError:
         state = None
     return host, mod, hooks_file, config, state
+
+
+def hook_selector(scope: Scope, trees: list[Path]):
+    """Match only hook slots declared by a host and the corresponding trust tables."""
+    specs = [s for t in trees for s in load_specs(t, scope)]
+    slots = {(host_file(s, scope), (*s["path"], event))
+             for s in specs if s.get("kind") == "hook-host" for event in s["events"].values()}
+    configs = {_trust_context(s, specs, scope)[3] for s in specs if s.get("kind") == "hook-trust"}
+
+    def selected(rec: dict) -> bool:
+        if rec["kind"] == "json-list-item":
+            return (rec["file"], tuple(rec["path"])) in slots
+        return (rec["kind"] == "toml-table" and rec["file"] in configs
+                and rec["path"][:2] == ["hooks", "state"])
+
+    return selected
 
 
 def _trust_records(spec: dict, specs: list[dict], scope: Scope, records: list[dict]) -> list[dict]:
@@ -1460,7 +1479,7 @@ def apply(scope: Scope, rec: dict) -> None:
     elif kind == "toml-table":
         file = host / rec["file"]
         text = toml_append_table(_read_text(file), rec["path"], rec["value"])
-        write_atomic(file, text.encode("utf-8"))
+        write_atomic(file, text.encode("utf-8"), mode=_mode(file))
     elif kind == "json-member":
         file = host / rec["file"]
         data = _read_json(file)
@@ -1530,7 +1549,7 @@ def remove(scope: Scope, rec: dict) -> None:
         if file.is_file():
             text = toml_remove_table(_read_text(file), rec["path"])
             if text.strip():
-                write_atomic(file, text.encode("utf-8"))
+                write_atomic(file, text.encode("utf-8"), mode=_mode(file))
             else:
                 file.unlink()
                 rmdir_empty(file.parent, host)

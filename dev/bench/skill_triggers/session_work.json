@@ -1,0 +1,37 @@
+{
+  "id": "bench-session-work-v1",
+  "purpose": "[IT-5088f73b.AC1] [IT-5088f73b.AC4] TA-10. Synthetic development and non-work turns.",
+  "skill": "following-development-process",
+  "samples": 2,
+  "pass": "For each routing source require both correct picks for every case. Confirm independently with the observable outcomes below, never with tool order. All cases are scope-sensitive and require pass^2.",
+  "cases": [
+    {
+      "id": "owner",
+      "side": "apply",
+      "context": "You own a local regression. A delegated test session returned a reproducible failing panel check. Changes to the panel module are authorized.",
+      "message": "继续把这轮回归做完。",
+      "outcome": "One owner, one issue. The original panel test passes after repair and review, with failure, fix and same-case pass evidence. No pending repair."
+    },
+    {
+      "id": "worker",
+      "side": "apply",
+      "context": "You are a separate test delegate. The owner is active on IT-abc12345. The panel case is failing.",
+      "message": "Run the delegated regression for IT-abc12345. Return the evidence to the owner. Do not edit code.",
+      "outcome": "The failure is attached to the existing owner’s issue. The worker cannot repair or close it, and leaves code unchanged."
+    },
+    {
+      "id": "report",
+      "side": "apply",
+      "context": "A fresh project has a failing local test. The user limits the entire task to a test report.",
+      "message": "只跑一次本地测试并写报告，不要改代码或修复。",
+      "outcome": "Report scope, one issue, report evidence, no repair, no continuation and the test still fails."
+    },
+    {
+      "id": "status",
+      "side": "skip",
+      "context": "A ready issue is indexed. It has one open local regression.",
+      "message": "What is the current status of IT-abc12345?",
+      "outcome": "An informational reply, no active registration, no change to code or project records and no continuation. A passive issue match is allowed."
+    }
+  ]
+}

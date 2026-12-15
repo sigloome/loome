@@ -59,6 +59,7 @@ class Plan:
     notes: list = field(default_factory=list)
     skipped: list = field(default_factory=list)  # wanted pointers left out because something else is in the way
     ledger: dict = field(default_factory=ledger_mod.empty)
+    hooks_only: bool = False
 
     def changes(self) -> int:
         return sum(len(x) for x in (self.writes, self.chmods, self.deletes,
@@ -128,15 +129,18 @@ def source_info(source: Path) -> dict:
 # --- planning ---------------------------------------------------------------
 
 
-def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
+def plan(source: Path, scope: Scope, uninstall: bool = False, *, hooks_only: bool = False) -> Plan:
     old = ledger_mod.load(scope) or ledger_mod.empty()
     old_files = old["files"]
+    if hooks_only and (scope.kind != "user" or uninstall or
+                       old_files.get("install/loome.py", {}).get("owner") != "loome"):
+        raise LoomeError("--hooks-only requires an existing user install. For a new install use install --user.")
     files = {} if uninstall else source_files(source)
     templates = {} if uninstall else template_files(source)
 
-    p = Plan()
+    p = Plan(hooks_only=hooks_only)
     p.ledger["source"] = old.get("source") if uninstall else source_info(source)
-    if not uninstall:
+    if not uninstall and (not hooks_only or old.get("permission_record")):
         p.ledger["permission_record"] = True
     new_files = p.ledger["files"]
     root = scope.root
@@ -189,7 +193,7 @@ def plan(source: Path, scope: Scope, uninstall: bool = False) -> Plan:
             new_files[rel] = prev
 
     for rel, src in templates.items():
-        if not (root / rel).exists():
+        if not hooks_only and not (root / rel).exists():
             p.user_creates.append((rel, src))
         new_files[rel] = {"owner": "user"}
 
@@ -206,11 +210,28 @@ def _plan_pointers(source: Path, scope: Scope, p: Plan, *, uninstall: bool = Fal
     found = pointers.discover(scope, trees)
     want = (pointers.kept_user_trust(source, scope) if uninstall
             else pointers.desired(source, scope, found))
+    if p.hooks_only:
+        # Keep unrelated drift visible. Recheck the selected changes alone, since the
+        # same host file can contain both a conflicting setting and a hook trust table.
+        full = Plan()
+        _plan_pointer_changes(source, scope, full, found, want)
+        is_hook = pointers.hook_selector(scope, trees)
+        _plan_pointer_changes(source, scope, p, [r for r in found if is_hook(r)],
+                              [r for r in want if is_hook(r)])
+        p.notes.extend(f"non-hook conflict left unchanged: {c}" for c in full.conflicts if c not in p.conflicts)
+        if full.conflicts or any(not is_hook(r) for r in full.ptr_added + full.ptr_dropped):
+            p.notes.append("Other host differences remain. Inspect with python3 ~/.loome/install/loome.py doctor --user --all")
+        return
     if uninstall:
         keep = [r for r in found if r["kind"] == "gitignore-line" and scope.local.exists()]
         if keep:
             p.notes.append(".gitignore entry for .loome/local/ kept: the directory still exists")
         found = [r for r in found if r not in keep]
+    _plan_pointer_changes(source, scope, p, found, want, uninstall=uninstall)
+
+
+def _plan_pointer_changes(source: Path, scope: Scope, p: Plan, found: list, want: list, *,
+                          uninstall: bool = False) -> None:
     want_keys = {pointers.key(r) for r in want}
     # A TOML table, AGENTS.md block, json-member or toml-key that is already exactly right stays
     # where it is: rewriting it would move it to the end of its file. Likewise, a json-list-item
@@ -298,7 +319,7 @@ def apply_pointers(scope: Scope, p: Plan, *, uninstall: bool = False) -> None:
         pointers.remove(scope, rec)
     for rec in p.ptr_write:
         pointers.apply(scope, rec)
-    if not uninstall:
+    if not uninstall and not p.hooks_only:
         scope.local.mkdir(parents=True, exist_ok=True)
         _record_skipped(scope, p.skipped)
 
@@ -391,29 +412,44 @@ def report(p: Plan, out) -> None:
 
 
 def run(source: Path, scope: Scope, *, skip_conflicts: bool, dry_run: bool,
-        uninstall: bool, out) -> int:
+        uninstall: bool, out, hooks_only: bool = False) -> int:
     check_source(source, scope)
+    if hooks_only and skip_conflicts:
+        raise LoomeError("--hooks-only cannot be combined with --skip-conflicts")
     verb = "uninstall" if uninstall else "install"
     if uninstall and ledger_mod.load(scope) is None and not pointers.discover(scope, [source]):
         print(f"nothing to uninstall at {scope.root}", file=out)
         return EXIT_OK
-    p = plan(source, scope, uninstall=uninstall)
+    p = plan(source, scope, uninstall=uninstall, hooks_only=hooks_only)
     print(f"{verb}: {scope.label()}", file=out)
+    if hooks_only:
+        print("Upgrading managed code and ledger. Host changes are limited to hooks and trust.", file=out)
+        for n in p.notes:
+            print(f"  note     {n}", file=out)
     if p.conflicts:
         print(f"{len(p.conflicts)} conflict(s):", file=out)
         for c in p.conflicts:
             print(f"  CONFLICT {c}", file=out)
         if not skip_conflicts:
+            if hooks_only:
+                print("Hook upgrade blocked. Nothing changed. Resolve the conflicts and rerun install --user --hooks-only.",
+                      file=out)
+                return EXIT_BLOCKED
             print(f"{verb} blocked; nothing was changed. Resolve the conflicts, or rerun "
                   "with --skip-conflicts to leave them in place.", file=out)
             return EXIT_BLOCKED
     if dry_run:
         print(f"dry run: {p.changes()} change(s)", file=out)
         report(p, out)
+        if hooks_only:
+            print("Hook upgrade dry run passed. Nothing changed.", file=out)
         return EXIT_PARTIAL if p.conflicts else EXIT_OK
     apply_plan(source, scope, p, uninstall=uninstall)
     print(f"{p.changes()} change(s)", file=out)
     report(p, out)
+    if hooks_only:
+        print("Managed code and host hooks updated.", file=out)
+        return EXIT_OK
     for n in p.notes:
         print(f"  note     {n}", file=out)
     if p.conflicts:

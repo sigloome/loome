@@ -12,7 +12,7 @@ both directions so core/hooks/ stays free of Antigravity-specific code. Standard
 only.
 
 Usage:
-    python3 hook_bridge.py <event> -- <shell command>
+    python3 hook_bridge.py <event|stop-judge> -- <shell command>
 """
 
 from __future__ import annotations
@@ -100,7 +100,7 @@ def _extract_prompt(payload: dict) -> str:
 
 
 def _read_transcript_last_assistant(path_str: str) -> str:
-    """Read the last non-empty PLANNER_RESPONSE content from an Antigravity transcript JSONL."""
+    """Read the current reply only. An older reply must never trigger a continuation."""
     if not isinstance(path_str, str) or not path_str.strip():
         return ""
     path = Path(path_str.strip()).expanduser()
@@ -123,22 +123,22 @@ def _read_transcript_last_assistant(path_str: str) -> str:
     lines = text.splitlines()
     if start > 0 and lines:
         lines = lines[1:]
-    last = ""
-    for line in lines:
+    for line in reversed(lines):
         line = line.strip()
         if not line:
             continue
         try:
             rec = json.loads(line)
         except ValueError:
-            continue
-        if isinstance(rec, dict) and rec.get("type") == "PLANNER_RESPONSE":
+            return ""
+        if not isinstance(rec, dict) or rec.get("type") == "USER_INPUT":
+            return ""
+        if rec.get("type") == "PLANNER_RESPONSE":
+            if rec.get("source") != "MODEL" or rec.get("tool_calls"):
+                return ""
             content = rec.get("content")
-            if isinstance(content, str) and content.strip():
-                last = content.strip()
-    if len(last) > _MAX_ASSISTANT_TAIL:
-        return last[-_MAX_ASSISTANT_TAIL:]
-    return last
+            return content.strip()[-_MAX_ASSISTANT_TAIL:] if isinstance(content, str) else ""
+    return ""
 
 
 def _base_cwd(payload: dict) -> str:
@@ -239,13 +239,25 @@ def to_loome_input(event: str, payload: dict) -> tuple[dict, str]:
     if turn_id:
         out["turn_id"] = turn_id
 
+    if event in ("session_start", "user_prompt_submit", "stop"):
+        # Older versions omit the root ID even on subagents. They may still
+        # capture turns, but cannot safely drive the parent issue.
+        root = payload.get("rootConversationId")
+        if not (isinstance(root, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", root)
+                and root == payload.get("conversationId")):
+            out["stop_ineligible"] = True
+        # Zero/false are omitted by some protobuf JSON encoders.
+        execution = payload.get("executionNum", 0)
+        active = payload.get("continuationActive", payload.get("stop_hook_active", False))
+        if type(execution) is not int or execution < 0 or not isinstance(active, bool):
+            out["stop_ineligible"] = True
+
     if event == "user_prompt_submit":
-        inv = payload.get("invocationNum")
-        if inv is None:
-            inv = payload.get("invocation_num")
-        # PreInvocation fires before every model call in a turn; only forward the first
-        # invocation (or payloads without invocationNum) so user turns are not duplicated.
-        if not (isinstance(inv, int) and not isinstance(inv, bool) and inv > 1):
+        inv = payload.get("invocationNum", payload.get("invocation_num", 0))
+        # PreInvocation runs before every model call, starting at zero.
+        # Keep legacy capture of invocation 1 on hosts without root IDs.
+        if (type(inv) is int and (inv == 0 or (inv == 1 and not root))
+                and active is False and type(execution) is int and execution == 0):
             prompt = _extract_prompt(payload)
             if prompt:
                 out["prompt"] = prompt
@@ -253,6 +265,7 @@ def to_loome_input(event: str, payload: dict) -> tuple[dict, str]:
             init_steps = payload.get("initialNumSteps")
             if isinstance(init_steps, int) and not isinstance(init_steps, bool):
                 out["turn_id"] = f"steps-{init_steps}"
+                out["synthetic_turn_id"] = True
     elif event == "stop":
         assistant = _first_str(
             payload, "lastAssistantMessage", "last_assistant_message",
@@ -266,15 +279,15 @@ def to_loome_input(event: str, payload: dict) -> tuple[dict, str]:
             out["last_assistant_message"] = (
                 assistant[-_MAX_ASSISTANT_TAIL:] if len(assistant) > _MAX_ASSISTANT_TAIL else assistant
             )
-        cont = payload.get("continuationActive")
-        if isinstance(cont, bool):
-            out["stop_hook_active"] = cont
-        elif isinstance(payload.get("stop_hook_active"), bool):
-            out["stop_hook_active"] = payload["stop_hook_active"]
+        if (payload.get("terminationReason") != "NO_TOOL_CALL" or payload.get("fullyIdle") is not True
+                or payload.get("error", "") != ""):
+            out["stop_ineligible"] = True
+        out["stop_hook_active"] = active is True or (type(execution) is int and execution > 0)
         if "turn_id" not in out:
             exec_num = payload.get("executionNum")
             if isinstance(exec_num, int) and not isinstance(exec_num, bool):
                 out["turn_id"] = f"exec-{exec_num}"
+                out["synthetic_turn_id"] = True
     elif event in ("pre_tool_use", "post_tool_use"):
         call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         raw_name = call.get("name") if isinstance(call.get("name"), str) else ""
@@ -383,6 +396,9 @@ def to_antigravity_output(event: str, returncode: int, stdout: str, stderr: str)
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     event = argv[0] if argv else ""
+    judge = event == "stop-judge"
+    if judge:
+        event = "stop"
     if len(argv) < 3 or argv[1] != "--":
         print(json.dumps(_FALLBACK.get(event, {})), flush=True)
         return 0
@@ -413,6 +429,11 @@ def main(argv: list[str] | None = None) -> int:
             env=env,
         )
         result = to_antigravity_output(event, proc.returncode, proc.stdout, proc.stderr)
+        # Never inject a command error as a system instruction. Capture and user
+        # extensions keep their own exit-code contract.
+        if judge and (proc.returncode != 0 or not result.get("reason", "").strip()
+                      or inner_payload.get("stop_ineligible") or inner_payload.get("stop_hook_active")):
+            result = _FALLBACK["stop"]
     except OSError:
         result = _FALLBACK.get(event, {})
     print(json.dumps(result, ensure_ascii=False))

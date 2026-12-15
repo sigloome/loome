@@ -35,7 +35,9 @@ Adapter for Google Antigravity (Antigravity App and the `agy` CLI). Tested again
 | `stop` | `Stop` | Flat handler list under `loome.Stop` (forwards assistant tail text or reads `transcriptPath`) |
 | `session_end` | *(not mapped)* | Antigravity has no `SessionEnd` event |
 
-Of `core/hooks/`, Antigravity registers `session-rules` (`SessionStart`), `commit-gate` / `rm-guard` / `secret-guard` (`PreToolUse`), `capture-ask` (`PostToolUse`, `ask_question` -> `AskUserQuestion`), `signal-post-tool` (`PostToolUse`, `*`), `capture-prompt` (`PreInvocation`, deduplicated to the first model invocation per turn), and `capture-stop` (`Stop`). It skips the stop-control hooks `stop-judge`, `stop-judge-ask`, `stop-bind` and `stop-bind-prompt` (no turn-end block is known on Antigravity). It skips `doc-size` (`PostToolUse` expects `{}` and cannot surface warnings back to the agent; `commit-gate` still enforces doc-size BLOCK budgets at commit time). Unmapped events (`signal-tool-failure`, `signal-permission`) fall back to the transcript reader at reconcile.
+Both hosts register `stop-bind` at `SessionStart`, `stop-bind-prompt` at `PreInvocation` and `stop-judge` at `Stop`. The bridge translates a [stop-control](../../core/hooks/README.md#stop-control) block to Antigravity's [native continuation](https://antigravity.google/docs/hooks/#stop). Only a fully idle top-level conversation ending normally (`NO_TOOL_CALL`) can continue. The host must identify it with matching `conversationId` and `rootConversationId`. A missing root ID, cancellation, error, budget limit, active background work or previous continuation lets the turn end. The adapter skips `stop-judge-ask` so questions reach the user.
+
+The adapter also registers `session-rules`, `commit-gate`, `rm-guard`, `secret-guard`, `capture-ask`, `signal-post-tool`, `capture-prompt` and `capture-stop`. It skips `doc-size` on `PostToolUse` and enforces blocking budgets at commit time. Unmapped events (`signal-tool-failure`, `signal-permission`) fall back to the transcript reader at reconcile.
 
 ## Transcripts
 

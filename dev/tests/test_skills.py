@@ -132,11 +132,14 @@ class SkillTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(proc.stdout)["winners"], ["R2_split_by_evidence"])
 
-    def _assert_ta10_bench_passes(self, bench_dir: str, results_file: str, stale_msg: str) -> None:
+    def _assert_ta10_bench_passes(self, bench_dir: str, results_file: str, stale_msg: str,
+                                 corpus: str | None = None) -> None:
         import json, subprocess, sys
         bench = REPO / "dev/bench" / bench_dir
-        proc = subprocess.run([sys.executable, "-B", str(bench / "run_bench.py"), "--results",
-                               str(bench / results_file)], capture_output=True, text=True)
+        cmd = [sys.executable, "-B", str(bench / "run_bench.py"), "--results", str(bench / results_file)]
+        if corpus:
+            cmd.extend(["--corpus", str(bench / corpus)])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
         report = json.loads(proc.stdout)
         self.assertEqual(report["failures"], [])
         self.assertTrue(report["current"], stale_msg)
@@ -146,6 +149,12 @@ class SkillTests(unittest.TestCase):
         # TA-10: run dev/bench/skill_triggers again when the description or the router row changes.
         self._assert_ta10_bench_passes("skill_triggers", "results_20261210.json",
                                        "the description or router row changed: run the bench again")
+
+    def test_session_work_trigger_bench(self):
+        """[IT-5088f73b.AC1] [IT-5088f73b.AC4] Development and report scopes versus a status turn."""
+        self._assert_ta10_bench_passes("skill_triggers", "results_session_work.json",
+                                       "the session task skill or routing changed: rerun the bench",
+                                       corpus="session_work.json")
 
     def test_db_write_gate_bench_passes_for_the_current_texts(self):
         # TA-10: run dev/bench/db_write_gate again when the always-on rules or the DD section changes.

@@ -30,6 +30,70 @@ def _load_hook_bridge():
 
 
 class AntigravityCaptureBridgeUnitTests(AntigravityTestCase):
+    def test_only_first_invocation_of_a_root_turn_can_request_binding(self):
+        """[IT-5088f73b.AC4] Repeated model calls and subagents must not reset stop control."""
+        bridge = _load_hook_bridge()
+        root = {"conversationId": "conv-a", "rootConversationId": "conv-a", "lastUserInput": "Fix IT-123abc"}
+        for fields in ({}, {"invocationNum": 0}):
+            inner, _ = bridge.to_loome_input("user_prompt_submit", {**root, **fields})
+            self.assertEqual(inner["prompt"], root["lastUserInput"])
+            self.assertFalse(inner.get("stop_ineligible"))
+        for fields in ({"invocationNum": 1}, {"invocationNum": 2}, {"invocationNum": "0"},
+                       {"continuationActive": True}, {"executionNum": 1}):
+            with self.subTest(fields=fields):
+                inner, _ = bridge.to_loome_input("user_prompt_submit", {**root, **fields})
+                self.assertNotIn("prompt", inner)
+        for event in ("session_start", "user_prompt_submit", "stop"):
+            inner, _ = bridge.to_loome_input(event, {**root, "conversationId": "child"})
+            self.assertTrue(inner.get("stop_ineligible"), event)
+
+    def test_only_clean_idle_root_stops_are_eligible(self):
+        """[IT-5088f73b.AC4] Cancellation, quotas, child and background work never request continuation."""
+        bridge = _load_hook_bridge()
+        root = {"conversationId": "conv-a", "rootConversationId": "conv-a",
+                "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "lastAssistantMessage": "Ran tests."}
+        for fields in ({}, {"error": "", "executionNum": 0, "continuationActive": False}):
+            inner, _ = bridge.to_loome_input("stop", {**root, **fields})
+            self.assertFalse(inner.get("stop_ineligible"))
+            self.assertFalse(inner.get("stop_hook_active"))
+        for fields in ({"continuationActive": True}, {"executionNum": 1}):
+            inner, _ = bridge.to_loome_input("stop", {**root, **fields})
+            self.assertTrue(inner.get("stop_hook_active"))
+        for length in (127, 128, 129):
+            key = "a" * length
+            inner, _ = bridge.to_loome_input("stop", {**root, "conversationId": key, "rootConversationId": key})
+            self.assertEqual(bool(inner.get("stop_ineligible")), length > 128)
+        invalid = [
+            {"error": "unavailable"}, {"fullyIdle": False}, {"fullyIdle": 1}, {"fullyIdle": None},
+            {"conversationId": "child"}, {"rootConversationId": None}, {"rootConversationId": ""},
+            {"executionNum": "0"}, {"executionNum": False}, {"continuationActive": "false"},
+            {"conversationId": "", "rootConversationId": ""}, {"terminationReason": None},
+        ]
+        invalid.extend({"terminationReason": reason} for reason in (
+            "USER_CANCELED", "ERROR", "MAX_TOKEN_BUDGET_EXCEEDED", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS",
+            "TERMINAL_STEP_TYPE", "TERMINAL_CUSTOM_HOOK", "INJECTED_RESPONSE", "UNKNOWN"))
+        for fields in invalid:
+            with self.subTest(fields=fields):
+                inner, _ = bridge.to_loome_input("stop", {**root, **fields})
+                self.assertTrue(inner.get("stop_ineligible"))
+        # Earlier hosts cannot prove the conversation is a root rather than a subagent.
+        legacy, _ = bridge.to_loome_input("stop", {"conversationId": "conv-a", "terminationReason": "model_stop",
+                                                   "executionNum": 1, "fullyIdle": True})
+        self.assertTrue(legacy.get("stop_ineligible"))
+
+    def test_transcript_fallback_does_not_reuse_an_earlier_turn_or_tool_call(self):
+        """[IT-5088f73b.AC4] An earlier assistant reply is never proof the current turn went idle."""
+        bridge = _load_hook_bridge()
+        path = self.tmp / "transcript.jsonl"
+        previous = {"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "Earlier answer"}
+        for last in ({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Wait"},
+                     {**previous, "content": "Running tests", "tool_calls": [{"name": "run_command"}]},
+                     {**previous, "content": ""}, {**previous, "source": "USER_EXPLICIT"}):
+            with self.subTest(last=last):
+                path.write_text(json.dumps(previous) + "\n" + json.dumps(last) + "\n")
+                inner, _ = bridge.to_loome_input("stop", {"transcriptPath": str(path)})
+                self.assertNotIn("last_assistant_message", inner)
+
     def test_pre_invocation_translation_and_dedup_guard(self):
         bridge = _load_hook_bridge()
 
@@ -138,7 +202,7 @@ class AntigravityCaptureBridgeUnitTests(AntigravityTestCase):
             "lastAssistantMessage": long_msg,
         })
         self.assertEqual(inner_direct["turn_id"], "exec-1")
-        self.assertIs(inner_direct["stop_hook_active"], False)
+        self.assertIs(inner_direct["stop_hook_active"], True)  # executionNum > 0 independently guards repeats
         self.assertEqual(len(inner_direct["last_assistant_message"]), 4000)
         self.assertTrue(inner_direct["last_assistant_message"].endswith("FINAL_QUESTION?"))
 
@@ -189,6 +253,80 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
             }),
             encoding="utf-8",
         )
+
+    def test_app_and_cli_bind_then_continue_incomplete_regression(self):
+        """[IT-5088f73b.AC1] Installed hook chain, with App/CLI payloads in place of live model calls."""
+        sys.path.insert(0, str(REPO_ROOT))
+        try:
+            from core.workflow import stops
+        finally:
+            sys.path.pop(0)
+        hooks = json.loads((self.gemini_cfg / "hooks.json").read_text())["loome"]
+        commands = {}
+        for event in ("SessionStart", "PreInvocation", "Stop"):
+            judged = [h["command"] for h in hooks[event] if "stop_judge.py" in h["command"]]
+            self.assertEqual(len(judged), 1, event)
+            commands[event] = judged[0]
+        self.assertNotIn("stop_judge.py", json.dumps(hooks["PreToolUse"]))
+        def delivery(*args):
+            cmd = [sys.executable, "-B", str(self.root / "core/delivery-workflow/delivery.py"), *args]
+            proc = subprocess.run(cmd, cwd=self.proj, env=self.env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)["data"]
+
+        delivery("data", "init")
+        stops.set_mode(self.state_root, "idle", "enforce")
+        for host in ("antigravity", "antigravity-cli"):
+            with self.subTest(host=host):
+                session = "conv-" + host
+                item = delivery("data", "add", "iteration", "--title", host, "--status", "in_progress",
+                                "--set", 'acceptance=["Regression passes"]')["record"]["alias"]
+                delivery("stops", "index")
+                path = self.home / ".gemini" / host / "brain" / session / ".system_generated/logs/transcript.jsonl"
+                path.parent.mkdir(parents=True)
+                base = {"conversationId": session, "rootConversationId": session, "cwd": str(self.proj),
+                        "transcriptPath": str(path), "lastUserInput": f"Test and repair {item}"}
+
+                def invoke(event, **fields):
+                    proc = self.run_hook(commands[event], {**base, "hookEventName": event, **fields})
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    return json.loads(proc.stdout)
+
+                self.assertIn("injectSteps", invoke("SessionStart"))
+                context = invoke("PreInvocation", invocationNum=0, initialNumSteps=1)
+                self.assertIn(f"stops track --session {session}", json.dumps(context))
+                self.assertEqual(stops.lookup(self.state_root, session)["issue"]["ref"], item)
+                delivery("stops", "track", "--session", session, "--issue", item)
+                delivery("stops", "progress", item, "--session", session, "--stage", "failed", "--evidence", "red")
+                path.write_text(json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL",
+                                            "content": "One regression failed.", "tool_calls": []}) + "\n")
+                fields = {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True}
+                result = invoke("Stop", **fields, executionNum=0)
+                self.assertEqual(result["decision"], "continue")
+                self.assertIn(item, result["reason"])
+                self.assertNotIn("One regression failed.", result["reason"])
+                self.assertEqual(invoke("Stop", **fields, executionNum=1, continuationActive=True)["decision"], "stop")
+
+    def test_installed_judge_only_continues_on_a_valid_successful_decision(self):
+        """[IT-5088f73b.AC4] A failing judge or unsafe event cannot inject errors as a continuation."""
+        hooks = json.loads((self.gemini_cfg / "hooks.json").read_text())["loome"]
+        command = next(h["command"] for h in hooks["Stop"] if "stop_judge.py" in h["command"])
+        judge = self.root / "core/hooks/stop_judge.py"
+        payload = {"hookEventName": "Stop", "conversationId": "root", "rootConversationId": "root",
+                   "cwd": str(self.proj), "terminationReason": "NO_TOOL_CALL", "fullyIdle": True,
+                   "lastAssistantMessage": "Ran tests."}
+        block = 'print(\'{"decision":"block","reason":"continue repair"}\')'
+        for script, extra in (
+            ("import sys; print('private error', file=sys.stderr); sys.exit(2)", {}),
+            ("print('invalid JSON')", {}), ('print(\'{"decision":"block"}\')', {}),
+            ('print(\'{"decision":"block","reason":"  "}\')', {}),
+            (block, {"terminationReason": "USER_CANCELED"}), (block, {"conversationId": "child"}),
+            (block, {"fullyIdle": False}), (block, {"executionNum": 1}),
+        ):
+            with self.subTest(script=script, extra=extra):
+                judge.write_text(script + "\n")
+                result = self.run_hook(command, {**payload, **extra})
+                self.assertEqual((result.returncode, json.loads(result.stdout)), (0, {"decision": "stop"}))
 
     def test_installed_hooks_register_capture_and_signal_hooks_with_correct_shapes(self):
         hooks = json.loads((self.gemini_cfg / "hooks.json").read_text())["loome"]

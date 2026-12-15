@@ -27,6 +27,7 @@ import intake
 import leases
 import quota_runs
 from core.handoff import hitl
+from core.workflow import stops
 from core.workflow.run_store import RunStore, default_db_path
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
@@ -81,6 +82,7 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
         "intake": (section("intake", lambda: _intake(db, project, full, keep), empty_intake)
                    if db else empty_intake),
         "iterations": section("iterations", lambda: _iterations(db, project), []) if db else [],
+        "session_issues": section("session_issues", lambda: stops.work_rows(sr, project=project), []),
         "lease_dir": str(lease_dir) if lease_dir and lease_dir != sr / "runtime" / "leases" else None,
         "leases": section("leases", lambda: _leases(lease_dir), []),
         "quota": section("quota", lambda: _quota(sr, now), None),

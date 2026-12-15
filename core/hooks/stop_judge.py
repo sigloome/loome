@@ -11,8 +11,8 @@ Modes (argv[1]):
           from; judges nothing. `stop` and `ask` do the same for a session that is still
           unbound, at most once every few minutes. A session nothing can place gets one line of
           context saying how its agent declares the issue (`stops bind <issue>`).
-  prompt - user_prompt_submit hook: a still-unbound session's first prompt binds it to the one
-          open issue whose key (number, alias) the prompt contains.
+  prompt - user_prompt_submit hook: look for an issue key on the first prompt. Give the
+          agent its own session ID and the registration rules on user turns.
 
 Every stop becomes one line in `<state-root>/stops/records.jsonl` (private, no message text)
 with the class and what enforce mode would do. Each avoidable cause has a mode in
@@ -188,9 +188,9 @@ def _bound(stops, sr: Path, session: str, cwd: str, payload: dict, *, force: boo
 
 
 # One line of context for a session nothing could place: how its agent names the issue itself.
-DECLARE_HINT = ("Stop control: this session is not bound to an issue. Once you know which iteration or intake "
-                "item this work belongs to, run `python3 -B {cli} stops bind <issue>` once (its number or "
-                "alias); skip it for work that belongs to no issue.")
+DECLARE_HINT = ("Stop control: this session is not bound to an issue. For development and testing use "
+                "following-development-process and stops track. To identify an existing issue without owning "
+                "work use `python3 -B {cli} stops bind <issue>`. Skip this if the request belongs to no issue.")
 
 
 def _cli() -> str:
@@ -199,6 +199,38 @@ def _cli() -> str:
         return "~/" + str(path.relative_to(Path.home()))
     except ValueError:
         return str(path)
+
+
+def _work_context(stops, sr, session, payload):
+    """Classifying a request belongs to the agent. Only a validated opaque ID enters this prompt."""
+    event = payload.get("hook_event_name")
+    if not event or not stops.safe_session(session) or not _str(payload, "prompt", "user_prompt"):
+        return None
+    # A transient scheduler failure must not let Stop reuse the previous prompt's authority.
+    if not stops.begin_prompt(sr, session, _turn_id(stops, payload)):
+        return None
+    held = stops.lookup(sr, session, learn=False)
+    if stops.managed_run(sr, session, held):
+        return None
+    hint = (f"SF-1 (must, development and testing only): before work, read following-development-process "
+            f"and run `python3 -B {_cli()} stops track --session {session} "
+            "--issue REF` on each work turn. If new, replace --issue REF with --title TITLE "
+            "[--parent ITERATION] --criterion CHECK. Reuse the same task on resume. "
+            "SF-2 (must): own regression through repair, same-surface retest and review by default. "
+            "Use --role worker for delegated tests on an owner's issue, --role report only when the user "
+            "limits the whole task to a report. Respect explicit limits, pauses and hard gates. "
+            "SF-3 (must, owner and worker): for each confirmed failure including one handed to you, before "
+            f"editing code or returning results, run `stops progress REF --session {session} "
+            "--stage failed --case ID --evidence PROOF` via the same CLI. A worker then returns evidence. "
+            "The owner records fixed and passed separately for that ID, then done with verified --met ACn. "
+            "Do not register ordinary questions or status checks.")
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": hint}}
+
+
+def _turn_id(stops, payload):
+    """Only native identifiers can match a prompt with its Stop."""
+    key = _str(payload, "turn_id")
+    return key if not payload.get("synthetic_turn_id") and stops.safe_session(key) else None
 
 
 def _first_prompt(stops, sr: Path, session: str, cwd: str, payload: dict) -> None:
@@ -223,6 +255,11 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
     """Judge one hook payload. Returns the hook output to print (a bounce) or None (pass)."""
     if not isinstance(payload, dict):
         return None
+    if payload.get("stop_ineligible") or payload.get("agent_id"):
+        return None
+    if mode == "stop" and (payload.get("hook_event_name") not in (None, "Stop")
+                           or payload.get("background_tasks") or payload.get("session_crons")):
+        return None
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
     if mode in ("bind", "prompt"):  # session start or a prompt: bind the session to its issue, judge nothing
         if state_root is None:
@@ -233,8 +270,13 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
         sr = Path(state_root) if state_root is not None else _state_root()
         session = _str(payload, "session_id", "sessionId") or "unknown"
         if mode == "prompt":
-            return _first_prompt(stops, sr, session, cwd, payload)
+            context = _work_context(stops, sr, session, payload)
+            if context or not payload.get("hook_event_name"):
+                _first_prompt(stops, sr, session, cwd, payload)
+            return context
         if _bound(stops, sr, session, cwd, payload, force=True):
+            return None
+        if stops.managed_run(sr, session, None):
             return None
         if payload.get("source") not in (None, "startup"):
             return None  # the line is said once, at the start; not again after a resume or a compaction
@@ -251,7 +293,10 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
     stops = _stops()
     sr = Path(state_root) if state_root is not None else _state_root()
     session = _str(payload, "session_id", "sessionId") or "unknown"
-    found = _bound(stops, sr, session, cwd, payload)
+    try:
+        found = _bound(stops, sr, session, cwd, payload)
+    except stops.StopsError:
+        found = None  # Unknown ownership never authorizes a continuation.
     issue = found["issue"] if found else None
     binding = found.get("binding") if found else None
     if binding and not binding.get("desktop_session"):
@@ -265,27 +310,28 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
     if verdict is None:
         return None
     cls = verdict["class"]
-    by_run = bool(found) and (found["via"] == "run_store"
-                              or str((found.get("binding") or {}).get("auto") or "").startswith("run_"))
-    bound = bool(found) and not by_run
+    if issue and cls.startswith("avoidable:") and stops.awaiting_work(sr, session):
+        cls = "uncertain:other_turn"
+        verdict["rule"] = "work_not_renewed"
+    bound = (bool(found) and stops.safe_session(session) and not stops.managed_run(sr, session, found)
+             and stops.owns_work(issue, binding))
     d = stops.decide(sr, cls, session=session, bound=bound, stop_hook_active=bool(event.get("stop_hook_active")),
                      asked=verdict["rule"] == "asked_this_turn")
-    stops.append_record(sr, {
+    bounce = stops.record_judgement(sr, {
         "ts": stops.now_iso(), "host": _str(payload, "host") or os.environ.get("LOOME_HOST") or "unknown",
         "session": session, "issue": issue["ref"] if issue else None, "bound_via": found["via"] if found else None,
         "channel": event["channel"], "class": cls, "rule": verdict["rule"], "would": d["would"],
-        "decision": d["decision"], "mode": d["mode"], "guard": d["guard"]})
-    if d["decision"] != "bounce":
-        if is_stop:
+        "decision": d["decision"], "mode": d["mode"], "guard": d["guard"]}, _turn_id(stops, payload))
+    if not bounce:
+        # Native hooks keep their mark until the next prompt, including across replays.
+        if is_stop and not payload.get("hook_event_name") and not payload.get("turn_id"):
             stops.end_turn(sr, session)
-        elif event["channel"] != "ask":
-            # A next-step box or a relayed question is answered in a later turn: the turn's Stop is
-            # this stop. A question tool returns its answer inside the turn, so the Stop that
-            # follows it is judged on its own.
-            stops.mark_asked(sr, session, cls)
         return None
-    stops.mark_bounce(sr, session)
     reason = stops.reason_for(cls, issue)
+    if cls == "avoidable:idle" and issue and issue.get("work"):
+        reason += (" SC-1 (required): inspect stops report --issue for this task. Reproduce and fix in-scope "
+                   "failures, retest each under the same conditions, review, and record stops progress with evidence. "
+                   "Do not override a pause, report-only scope or safety boundary.")
     if event["channel"] == "stop":
         return {"decision": "block", "reason": reason}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",

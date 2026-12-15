@@ -62,7 +62,7 @@ class PointerAndHookTests(AntigravityTestCase):
         # Hooks live under top-level "loome" with flat SessionStart/PreInvocation/Stop and grouped PreToolUse/PostToolUse.
         hooks = json.loads((self.gemini_cfg / "hooks.json").read_text())["loome"]
         self.assertEqual(sorted(hooks), ["PostToolUse", "PreInvocation", "PreToolUse", "SessionStart", "Stop"])
-        self.assertEqual(len(hooks["SessionStart"]), 1)
+        self.assertEqual(len(hooks["SessionStart"]), 2)  # [IT-5088f73b.AC1] rules and issue binding
         self.assertIn("command", hooks["SessionStart"][0])
         self.assertNotIn("hooks", hooks["SessionStart"][0])  # flat handler
         self.assertEqual(

@@ -23,6 +23,7 @@ Run in the loome source repository (install and uninstall run only from source):
 
 ```bash
 python3 install/loome.py install [--user | --repo <repo root>] [--dry-run] [--skip-conflicts]
+python3 install/loome.py install --user --hooks-only [--dry-run]
 python3 install/loome.py uninstall [--user | --repo <repo root>] [--dry-run] [--skip-conflicts]
 ```
 
@@ -71,6 +72,12 @@ python3 ~/.loome/install/loome.py status [--user | --repo <repo root>]
 4. Write the ledger `<install directory>/install-ledger.json` (a repo install commits it with the result).
 
 Make the full plan first. If there is any conflict, block as a whole; act only when there is none.
+
+### Upgrading session hooks while keeping host settings
+
+For an existing user install, preview with `python3 install/loome.py install --user --hooks-only --dry-run`. Run the same command without `--dry-run` to apply it. This upgrades **all managed source files and the ledger** so hook dependencies stay in sync. In host files it updates only registered hooks and their trust records. It leaves approvals, sandbox settings, profiles, permission rules, connectors, skill links, user templates and prior skipped-pointer records alone.
+
+Conflicts in managed files, hooks or trust block the upgrade before any writes. Other pointer conflicts remain visible in the plan and in `python3 ~/.loome/install/loome.py doctor --user --all`. A successful hook upgrade can therefore leave existing host differences to resolve separately. This mode requires an explicit `--user` and rejects `--skip-conflicts`.
 
 ### File ownership (by hash, no three-way merge)
 

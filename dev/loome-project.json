@@ -87,8 +87,9 @@
           {"from": "core/hooks/stop_judge\\.py", "to": "dev/tests/test_stop_control.py"},
           {"from": "core/hooks/pointers\\.json", "to": "dev/tests/test_stop_control.py"},
           {"from": "core/hooks/README\\.md", "to": "dev/tests/test_stop_control.py"},
-          {"from": "core/workflow/stops\\.py", "to": "dev/tests/test_stop_control.py"},
+          {"from": "core/workflow/(stops|run_store)\\.py", "to": "dev/tests/test_stop_control.py"},
           {"from": "core/delivery-workflow/(stops|delivery)\\.py", "to": "dev/tests/test_stop_control.py"},
+          {"from": "install/(loome\\.py|loome_install/(installer|pointers)\\.py)", "to": "dev/tests/test_install_hooks_only.py"},
           {"from": "adapters/(claude-code/stops|codex|antigravity)/.*", "to": "dev/tests/test_stop_control.py"},
           {"from": "dev/tests/test_stop_control\\.py", "to": "dev/tests/test_stop_control.py"},
 
@@ -255,6 +256,7 @@
 
           {"from": "dev/bench/test_selection/.*", "to": "dev/tests/test_testing.py"},
           {"from": "dev/bench/test_coverage_rubric/.*", "to": "dev/tests/test_skills.py"},
+          {"from": "dev/bench/skill_triggers/.*", "to": "dev/tests/test_skills.py"},
           {"from": "dev/bench/hitl_no_piggyback/.*", "to": "dev/tests/test_skills.py"},
           {"from": "dev/bench/gate_bench\\.py", "to": "dev/tests/test_skills.py"},
           {"from": "dev/bench/.*", "to": "dev/tests/test_bench.py"},

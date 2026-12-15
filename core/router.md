@@ -34,7 +34,7 @@ Read this before starting a task in an environment that uses loome. It holds the
 
 | Use it when | Skill |
 | --- | --- |
-| Starting, continuing or handing off implementation; preparing a test deployment, merge or release; reporting whether work is built, tested, deployed or verified | `following-development-process` |
+| Starting, continuing or handing off development, testing or regression, including delegated test runs and test-only reports. For status alone use controlling-flows | `following-development-process` |
 | Reviewing code or a merge request, self-checking before committing, or the change touches frontend, UI layout, dialogs, pages with designs, or code comments | `reviewing-changes` |
 | Pending captured user turns need batched review, collecting missed decisions, flagging agent deferrals or missing `用户原话`, or labelling decisions | `reviewing-decisions` |
 | Reconciling feedback signals, derived checks, regressions, probation proposals, or harness issue drafts, or setting up a reconcile trigger | `reconciling-feedback` |

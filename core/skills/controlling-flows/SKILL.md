@@ -18,6 +18,8 @@ Read commands are safe to run any time. Write commands change shared state.
 | Goal | Command | Writes |
 | --- | --- | --- |
 | Whole picture (intake, iterations, runs, HITL, leases, quota, admission) | `status` | no |
+| Interactive work by issue, remaining checks, failure or retest, gate and session | `status` under `session_issues`, `stops lookup --session ID`, `stops report --issue REF` | no |
+| Register authorized work and record evidence | `stops track` and `stops progress` (`following-development-process` SF-1 through SF-5) | yes, except with `--dry-run` |
 | Admission, slots, runs by status, open HITL | `autopilot status` | no |
 | Intake queue / one item / next ready auto-start item | `intake list [--view ready\|decide\|triage] [--status …] [--no-sync]`, `intake show <ref>`, `intake next` | local store sync only; add `--no-sync` for a pure read |
 | Bugs declined automatically because they could not be reproduced, with what was tried | `intake list --reason-code cannot_reproduce` (each row has `repro_attempt` and `reopen`, the command that reopens it for one more attempt) | as above |

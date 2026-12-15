@@ -72,8 +72,10 @@ def render_hook(hook: dict, event: str, ctx: dict) -> dict:
     inner = hook["command"].replace("{loome}", "$LOOME_ROOT").replace("{host}", ctx.get("host_name", "antigravity"))
     bridge = f"{ref}/adapters/antigravity/hook_bridge.py"
     fallback = _FALLBACK_OUTPUT.get(event, "{}")
+    # The built-in judge only blocks via JSON. User Stop hooks may also use exit 2.
+    mode = "stop-judge" if hook.get("id") == "stop-judge" else hook["event"]
     command = (f'f="{bridge}"; [ -f "$f" ] || {{ printf \'{fallback}\\n\'; exit 0; }}; '
-               f'exec python3 "$f" {hook["event"]} -- {shlex.quote(inner)}')
+               f'exec python3 "$f" {mode} -- {shlex.quote(inner)}')
     handler: dict = {"type": "command", "command": command}
     if "timeout" in hook:
         handler["timeout"] = hook["timeout"]

@@ -119,14 +119,14 @@ class RegistrationTests(LoomeTestCase):
         self.assertEqual(self.commands(codex["PreToolUse"]),
                          [self.commands(claude["PreToolUse"])[0], self.commands(claude["PreToolUse"])[2]])
         codex_rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f" --host codex'
-        self.assertEqual(self.commands(codex["SessionStart"]), [codex_rules_cmd])
-        # Codex skips the stop-control hooks (stop-judge, stop-judge-ask, stop-bind, stop-bind-prompt).
+        self.assertEqual(self.commands(codex["SessionStart"]), [codex_rules_cmd, bind_cmd])
+        # [IT-5088f73b.AC1] The same issue lifecycle, without the host-specific question tool.
         self.assertIn('stop_judge.py"; [ -f "$f" ] || exit 0; exec python3 "$f" prompt',
                       self.commands(claude["UserPromptSubmit"])[-1])
-        self.assertEqual(self.commands(codex["UserPromptSubmit"]), self.commands(claude["UserPromptSubmit"])[:-1])
+        self.assertEqual(self.commands(codex["UserPromptSubmit"]), self.commands(claude["UserPromptSubmit"]))
         self.assertIn('exec python3 "$f" stop', self.commands(claude["Stop"])[-1])
         self.assertIn("stop_judge.py", self.commands(claude["Stop"])[-1])
-        self.assertEqual(self.commands(codex["Stop"]), self.commands(claude["Stop"])[:-1])
+        self.assertEqual(self.commands(codex["Stop"]), self.commands(claude["Stop"]))
         self.assertIn('signal_hook.py', self.commands(codex["PostToolUse"])[0])
         self.assertIn('signal_hook.py', self.commands(codex["PermissionRequest"])[0])
         # Codex runs only trusted hooks: install trusts commit gate, secret guard, rules, capture and signal hooks.
