@@ -75,7 +75,13 @@ def spec(kind: str, config: dict[str, Any]) -> dict[str, Any]:
 
 def any_auto(config: dict[str, Any]) -> bool:
     """True when at least one slot kind is in auto mode (otherwise the tick has nothing to size or measure)."""
-    return any(spec(kind, config)["mode"] == "auto" for kind in autopilot_config.DEFAULTS["slots"])
+    for kind in autopilot_config.DEFAULTS["slots"]:
+        try:
+            if spec(kind, config)["mode"] == "auto":
+                return True
+        except autopilot_config.AutopilotConfigError:
+            continue  # an unreadable kind fails where it is used, not here
+    return False
 
 
 def is_enabled(kind: str, config: dict[str, Any]) -> bool:
@@ -284,6 +290,11 @@ def limit(kind: str, *, state_root: Path | str, config: dict[str, Any] | None = 
         except (TypeError, ValueError):
             window_s = 15 * 60
         demand = running is None or running + int(waiting) > entry["level"]
+        # Only the feedback level may be the reason runs are held back: while the device or the quota
+        # allows no more than the level, growing it would just store a jump for later.
+        others = [v for v in (_device(kind, s, readings, state_root)["limit"],
+                              quota_cap if kind == "background" else None) if v is not None]
+        demand = demand and (not others or min(others) > entry["level"])
         state["levels"][kind] = _feedback_step(entry, s, good=admitted is not False and not signs, demand=demand,
                                                t_now=admission.epoch(now), window_s=window_s)
         try:

@@ -865,7 +865,9 @@ def resume_due(state_root: Path, cfg: dict, *, dry_run: bool = False,
     store = RunStore(db_path(state_root))
     d = sched_dir(state_root)
     d.mkdir(parents=True, exist_ok=True)
-    limits = slot_limits(state_root, ("background", "scheduled"))  # reads the machine: before the lock
+    # Size only the kinds that have a due-eligible waiting row, as the claim below needs; this reads the
+    # machine, so it happens before the lock.
+    limits = slot_limits(state_root, tuple(sorted({r["kind"] for r in store.waiting_quota_runs()})))
     with leases.Lock(d):  # claim only; the agent runs outside the lock
         ready, over = _due_rows(store.waiting_quota_runs(), now, max_attempts, eligible, load_snapshot(state_root))
         for r in over:

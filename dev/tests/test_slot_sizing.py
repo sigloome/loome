@@ -385,6 +385,21 @@ class ReviewFixTests(Case):
         self.tick_n(1, c, running=2, waiting=1)
         self.assertEqual(self.lim(config=c), 3)
 
+    def test_slot_ac49_level_does_not_climb_while_another_layer_binds(self):
+        """[SLOT.AC49] growth needs device and quota to allow more than the level; halving is unchanged."""
+        c = cfg(background=auto(min=1, max=8, grow_after_ticks=1))
+        busy = {"running": 9, "waiting": 9}
+        self.tick_n(5, c, quota_cap=0, **busy)
+        self.assertEqual(self.level(), 1)
+        self.tick_n(2, c, **busy)  # the cap cleared: one step per counted tick
+        self.assertEqual(self.level(), 3)
+        slot_sizing.state_path(self.sr).unlink()
+        small = {**HEALTHY, "ram": 40 * GIB}  # (40 - 16) / 6 = 4
+        self.tick_n(10, c, readings=small, **busy)
+        self.assertEqual(self.level(), 4)
+        self.tick_n(1, c, readings={**small, "pressure": "warning"}, **busy)
+        self.assertEqual(self.level(), 2)
+
     def test_slot_ac27_growth_is_rate_limited_by_the_swap_window(self):
         """[SLOT.AC27] at most one healthy tick per swap_window_min; halving is not rate limited."""
         c = cfg(background=auto(min=1, max=8, grow_after_ticks=1))
@@ -517,11 +532,28 @@ class QuotaRunsTests(Case):
             seen.append((kind, bool(held)))
             return 1
 
+        self.waiting_row("w1", "background")
         with self.mock.patch.object(self.qr.leases, "Lock", Lock), \
-                self.mock.patch.object(self.qr, "slot_limit", fake_limit):
+                self.mock.patch.object(self.qr, "slot_limit", fake_limit), \
+                self.mock.patch.object(self.qr, "_resume_claimed", return_value={}):
             self.qr.resume_due(self.sr, {"auto_continue": {"enabled": True}})
         self.assertTrue(seen)
         self.assertFalse(any(h for _kind, h in seen))
+
+    def waiting_row(self, run_id, kind):
+        from core.workflow.run_store import RunStore, default_db_path
+        RunStore(default_db_path(self.sr)).create_run(
+            run_id, kind=kind, status="waiting", wait_reason="quota", resume_after="2020-01-01T00:00:00Z",
+            start_args={"autopilot": {}})
+
+    def test_slot_ac47_resume_due_sizes_only_the_kinds_it_needs(self):
+        """[SLOT.AC47] an unreadable `scheduled` value does not stop a background resume."""
+        path = autopilot_config.config_path(self.sr)
+        path.write_text(json.dumps({"slots": {"background": 2, "scheduled": "many"}}))
+        self.waiting_row("w1", "background")
+        with self.mock.patch.object(self.qr, "_resume_claimed", return_value={"ok": True}):
+            out = self.qr.resume_due(self.sr, {"auto_continue": {"enabled": True}})
+        self.assertEqual(out["resumed"], {"ok": True})
 
 
 class MeasurableRowsTests(unittest.TestCase):
@@ -601,7 +633,7 @@ class TickTests(unittest.TestCase):
     def test_slot_ac20_tick_halves_on_pressure_and_never_stops_runs(self):
         """[SLOT.AC20] a pressure warning halves the level; a running run keeps running."""
         b = self.base
-        b.config(enabled=True, slots={"background": auto(min=1, max=4, grow_after_ticks=1)})
+        b.config(enabled=True, slots={"background": auto(min=1, max=4, grow_after_ticks=1, reserve_gib=0)})
         for i in range(4):
             self.running(f"r{i}")  # demand at every level up to 4
         for i in range(3):
@@ -647,6 +679,58 @@ class TickTests(unittest.TestCase):
                 b.store().create_run(f"c{i}", kind="chat", status="running")
             self.tick_at(i)
             self.assertEqual(json.loads(slot_sizing.state_path(b.sr).read_text())["levels"]["chat"]["level"], expected)
+
+    def tick_survives(self, slots, background_starts=True):
+        """A full tick with these `slots` returns, writes last_tick and (when asked) starts nothing."""
+        b = self.base
+        b.config(enabled=True, slots=slots)
+        out = self.tick_at(0, **self.work(self.ONE_REPO))
+        self.assertTrue(self.autopilot.last_tick_path(b.sr).exists())
+        return out
+
+    def test_slot_ac44_unreadable_background_value_is_a_phase_error_not_a_crash(self):
+        """[SLOT.AC44] "many" or [2] under slots.background: errors recorded, nothing started, last_tick written."""
+        for bad in ("many", [2]):
+            with self.subTest(bad=bad):
+                b = self.base
+                b.launched.clear()
+                out = self.tick_survives({"background": bad})
+                self.assertTrue(out["errors"])
+                self.assertEqual(b.launched, [])
+                self.assertEqual(out["started"], [])
+
+    def test_slot_ac45_unreadable_chat_or_scheduled_does_not_stop_background_sizing(self):
+        """[SLOT.AC45] a bad chat or scheduled value never stops the tick or background sizing."""
+        for kind in ("chat", "scheduled"):
+            with self.subTest(kind=kind):
+                self.tick_survives({"background": auto(min=1, max=4), kind: "many"})
+                self.assertIn("background", json.loads(slot_sizing.state_path(self.base.sr).read_text())["levels"])
+                slot_sizing.state_path(self.base.sr).unlink()
+
+    def test_slot_ac46_queued_chat_rows_are_not_demand(self):
+        """[SLOT.AC46] stale queued chat rows do not raise chat; only the one assumed request counts."""
+        b = self.base
+        b.config(enabled=True, slots={"chat": auto(min=2, max=6, grow_after_ticks=1)})
+        for i in range(5):
+            b.store().create_run(f"q{i}", kind="chat", status="queued")
+        for i in range(3):
+            self.tick_at(i)
+        self.assertEqual(json.loads(slot_sizing.state_path(b.sr).read_text())["levels"]["chat"]["level"], 2)
+
+    def test_slot_ac48_tick_does_not_grow_while_quota_holds_runs_back(self):
+        """[SLOT.AC48] with the quota cap active the level stays; it then grows one step per tick."""
+        import quota_runs
+        b = self.base
+        b.config(enabled=True, slots={"background": auto(min=1, max=8, grow_after_ticks=1, reserve_gib=0)})
+        self.running()
+        items = [dict(self.ONE_REPO, id=f"i{n}") for n in range(10)]
+        with self.mock.patch.object(quota_runs, "quota_cap", return_value=0):
+            for i in range(4):
+                self.tick_at(i, **self.work(*items))
+        self.assertEqual(self.level(), 1)
+        for i, want in ((4, 2), (5, 3)):
+            self.tick_at(i, **self.work(*items))
+            self.assertEqual(self.level(), want)
 
     def test_slot_ac40_intake_is_read_for_demand_only_when_background_is_auto(self):
         """[SLOT.AC40] with background fixed, sizing never reads the intake."""

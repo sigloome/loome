@@ -2236,9 +2236,18 @@ def _measurable_rows(rows: list[dict]) -> list[dict]:
     return out
 
 
+def _background_quota_cap(sr: Path, cfg: dict, sched_cfg: dict | None, now: dt.datetime) -> int | None:
+    """The quota cap for auto background slots (None when background is fixed or quota unknown)."""
+    if slot_sizing.spec("background", cfg)["mode"] != "auto":
+        return None
+    import quota_runs
+    return quota_runs.quota_cap(sr, sched_cfg, now)
+
+
 def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now: dt.datetime,
                         reader: Any, intake_ready: Callable[[], list[dict]] | None = None,
-                        resolve_repo: Callable[[str], Path | None] | None = None) -> None:
+                        resolve_repo: Callable[[str], Path | None] | None = None,
+                        quota_cap: int | None = None) -> None:
     """Once per tick: feed the admission result into the auto slot levels and measure running runs.
 
     Does nothing while every slot kind is a fixed integer: no sampling, no files."""
@@ -2259,11 +2268,16 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
         except Exception:  # noqa: BLE001 - unknown demand counts as none
             startable = 0
     for kind in autopilot_config.DEFAULTS["slots"]:
-        waiting = queued[kind] + (startable if kind == "background" else 0)
         if kind == "chat":  # a full chat slot denies instead of queueing: assume one more request would come
-            waiting += 1
-        slot_sizing.limit(kind, state_root=sr, config=cfg, readings=readings, record=True, now=now,
-                          admitted=admitted, running=sum(1 for r in running if r["kind"] == kind), waiting=waiting)
+            waiting = 1
+        else:
+            waiting = queued[kind] + (startable if kind == "background" else 0)
+        try:
+            slot_sizing.limit(kind, state_root=sr, config=cfg, readings=readings, record=True, now=now,
+                              admitted=admitted, running=sum(1 for r in running if r["kind"] == kind),
+                              waiting=waiting, quota_cap=quota_cap)
+        except autopilot_config.AutopilotConfigError:
+            continue  # an unreadable value of one kind does not stop the others
     slot_sizing.sample_runs(sr, _measurable_rows(running), reader=reader, now=now)
 
 
@@ -2306,21 +2320,21 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
         if decision is not None:
             out["admission"] = {"admit": decision.admit, "reasons": decision.reasons}
+        if decision is not None and decision.admit and sched_cfg is None:
+            try:
+                import quota_runs
+                sched_cfg = quota_runs.load_config()
+            except Exception as exc:  # noqa: BLE001 - quota resumes are skipped, the rest goes on
+                out["warnings"].append(f"scheduling config unusable: {exc}")
+        quota_cap = (_phase(out, sr, "quota_cap", _background_quota_cap, sr, cfg, sched_cfg, now)
+                     if decision is not None and decision.admit else None)
         _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader, intake_ready,
-               resolve_repo)
+               resolve_repo, quota_cap)
         if decision is not None and decision.admit:
-            if sched_cfg is None:
-                try:
-                    import quota_runs
-                    sched_cfg = quota_runs.load_config()
-                except Exception as exc:  # noqa: BLE001 - quota resumes are skipped, the rest goes on
-                    out["warnings"].append(f"scheduling config unusable: {exc}")
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
                      intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only)
             c.readings = decision.readings
-            if slot_sizing.spec("background", cfg)["mode"] == "auto":
-                import quota_runs
-                c.quota_cap = quota_runs.quota_cap(sr, sched_cfg, now)
+            c.quota_cap = quota_cap
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
             _phase(out, sr, "new_work", _new_background, c)
