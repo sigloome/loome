@@ -1732,8 +1732,12 @@ class SandboxExcludedCommandsTests(SyncTestCase):
         self.assertEqual(self.excluded(), ["mine *"])
         self.ok(self.loome("sync", "--no-push"))
         self.assertEqual(self.captured(), ["mine *"])
+        before = self.settings_file.read_text()
+        self.ok(self.loome("restore", "--env", "local"))
+        self.assertEqual(self.settings_file.read_text(), before)
         doc = self.ok(self.loome("doctor", "--user"))
         self.assertNotIn("excludedCommands", doc.stdout)
+        self.assertNotIn("differ", doc.stdout)
         self.ok(self.loome("uninstall", "--user"))
         self.assertEqual(self.excluded(), ["mine *"])
 
@@ -1746,6 +1750,9 @@ class SandboxExcludedCommandsTests(SyncTestCase):
         self.assertEqual(self.excluded(home_b / ".claude/settings.json"), ["mine *"])
         self.ok(self.loome("sync", "--no-push", env=env_b))
         self.assertEqual(self.captured(home_b / "code/env"), ["mine *"])
+        self.assertNotIn("differ", self.ok(self.loome("doctor", "--user", env=env_b)).stdout)
+        self.ok(self.loome("restore", "--env", "bot", env=env_b))
+        self.assertNotIn("mine *", (home_b / ".claude/settings.json").read_text())
 
     def test_se_3_what_an_older_loome_added_is_not_captured_and_goes_on_install(self):
         self.start("mine *")
@@ -1756,9 +1763,33 @@ class SandboxExcludedCommandsTests(SyncTestCase):
         self.assertEqual(self.excluded(), ["mine *"])
         self.ok(self.loome("doctor", "--user"))
 
+    def test_se_3b_uninstall_takes_the_old_items_and_leaves_the_users_sync_command(self):
+        self.start("mine *", self.LOOME[0])
+        cur = json.loads(self.settings_file.read_text())
+        cur["sandbox"]["excludedCommands"].append(self.LOOME[1])
+        self.settings_file.write_text(json.dumps(cur))
+        record = self.home / ".loome/permission-rules.json"
+        doc = json.loads(record.read_text())
+        doc["rules"] = [r for r in doc["rules"] if r[1] != self.PATH] + [
+            [".claude/settings.json", self.PATH, self.LOOME[1]]]
+        record.write_text(json.dumps(doc))
+        self.ok(self.loome("uninstall", "--user"))
+        self.assertEqual(self.excluded(), sorted(["mine *", self.LOOME[0]]))
+
+    def test_se_3c_the_same_text_elsewhere_in_the_users_settings_is_not_their_choice_here(self):
+        self.start("mine *")
+        self.older_loome_wrote_its_items()
+        record = self.home / ".loome/local/environment.json"
+        env = json.loads(record.read_text())
+        env.setdefault("hosts", {}).setdefault("claude-code", {})["hooks"] = [
+            {"event": "Stop", "group": {"hooks": [{"type": "command", "command": self.LOOME[0]}]}}]
+        record.write_text(json.dumps(env))
+        self.ok(self.loome("sync", "--no-push"))
+        self.assertEqual(self.captured(), ["mine *"])
+
     def test_se_4_the_users_own_choice_of_the_sync_command_is_kept_everywhere(self):
         self.start("mine *", self.LOOME[0])
-        for _ in range(2):  # restore then owns the item, and capture must still see it as the user's
+        for _ in range(2):
             self.ok(self.loome("sync", "--no-push"))
             self.assertEqual(self.captured(), sorted(["mine *", self.LOOME[0]]))
             self.ok(self.loome("restore", "--env", "local"))
@@ -1768,6 +1799,7 @@ class SandboxExcludedCommandsTests(SyncTestCase):
         p = self.loome("init", "--to", str(home_b / "code/project-repo"), "--clone", str(self.project_remote),
                        "--person", f"file://{self.env_remote}", env=env_b)
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        # On this machine restore wrote, and so owns, the item: capture still sees it as the user's.
         self.ok(self.loome("sync", "--no-push", env=env_b))
         self.assertEqual(self.captured(home_b / "code/env"), sorted(["mine *", self.LOOME[0]]))
         self.assertEqual(self.excluded(home_b / ".claude/settings.json"), sorted(["mine *", self.LOOME[0]]))

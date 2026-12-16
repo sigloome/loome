@@ -557,7 +557,10 @@ def migrate_read_user(ctx: dict) -> dict:
             # excludedCommands items an older loome added by itself (until 2026-12-16).
             rest = {k: v for k, v in sorted(sandbox.items()) if k != "enabled"}
             sync = f"python3 {ctx['ref']}/install/loome.py sync"
-            loome_excluded = {sync, f"{sync} *"} & ctx["loome_added"].get(str(path.resolve()), set())
+            loome_excluded = {sync, f"{sync} *"} & ctx["loome_rules"].get(str(path.resolve()), set())
+            # Restore also owns the items it rendered from the user's own list: those stay theirs.
+            theirs = ((ctx["hosts"].get("claude-code") or {}).get("settings") or {}).get("sandbox") or {}
+            loome_excluded -= {c for c in theirs.get(EXCLUDED[1]) or [] if isinstance(c, str)}
             if isinstance(rest.get(EXCLUDED[1]), list) and loome_excluded:
                 rest[EXCLUDED[1]] = [
                     c for c in rest[EXCLUDED[1]] if not (isinstance(c, str) and c in loome_excluded)

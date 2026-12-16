@@ -555,10 +555,7 @@ def collect_user(source: Path) -> list[dict]:
         if isinstance(value, str):
             loome_rules.setdefault(str((scope.host / f).resolve()), set()).add(value)
     ctx["loome_rules"] = loome_rules
-    # The same without what restore rendered from the user's own `hosts` settings.
-    hosts = json.dumps(extensions.environment(scope.root).get("hosts") or {}, ensure_ascii=False)
-    ctx["loome_added"] = {f: {v for v in values if json.dumps(v, ensure_ascii=False) not in hosts}
-                          for f, values in loome_rules.items()}
+    ctx["hosts"] = extensions.environment(scope.root).get("hosts") or {}  # the user's, as restored
     found = []
     for pkg, mod in pointers.adapter_modules(source, scope):
         if mod is not None and hasattr(mod, "migrate_read_user"):
