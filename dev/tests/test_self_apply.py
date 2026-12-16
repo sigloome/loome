@@ -58,6 +58,7 @@ class Base(unittest.TestCase):
         self.calls: list[list[str]] = []
         self.fail_step: str | None = None
         self.during_check = lambda: None
+        self.installer = None
         self.repo = self.make_loome()
 
     def make_loome(self) -> Path:
@@ -94,6 +95,8 @@ class Base(unittest.TestCase):
     def run_cmd(self, argv, timeout):
         """Real git and sh; the reinstall commands (python) are recorded and succeed unless told not to."""
         self.calls.append(argv)
+        if argv[0] == sys.executable and "loome.py" in argv[1] and self.installer:
+            return self.installer(argv)
         if argv[0] == sys.executable:
             step = "install" if argv[-1] == "--user" else argv[-1]
             return subprocess.CompletedProcess(argv, 3 if step == self.fail_step else 0, "", "")
@@ -242,6 +245,48 @@ class ApplyTests(Base):
         self.assertEqual(out["code"], "sync_failed", out)
         self.assertEqual(out["sha"], git(self.repo, "rev-parse", "main"))
         self.assertEqual(self.origin_main(), out["sha"])
+
+    def foreign_setting(self, *, hooks_rc=0, before=("PROBLEM old",), after=("PROBLEM old",), full_rc=1):
+        """An installer whose full install stops on a host setting that is not loome's."""
+        done = []
+
+        def run(argv):
+            done.append(argv[2:])
+            if argv[2:] == ["install", "--user"]:
+                return subprocess.CompletedProcess(argv, full_rc, "  CONFLICT .codex/config.toml: not loome's\n", "")
+            if argv[2] == "install":
+                return subprocess.CompletedProcess(argv, hooks_rc, f"  note     {self_apply.KEPT}x: not loome's\n", "")
+            if argv[2] == "doctor":
+                lines = after if ["install", "--user", "--hooks-only"] in done else before
+                return subprocess.CompletedProcess(argv, 1 if lines else 0, "\n".join(lines), "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        self.installer, self.done = run, done
+
+    def test_foreign_host_setting_does_not_stop_the_install(self):
+        """[IT-2e6c51a1] The setting stays, the rest is installed, and the result names it once."""
+        self.branch()
+        self.foreign_setting()
+        out = self.apply()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["host_settings_kept"], ["x: not loome's"])
+        self.assertIn(self_apply.KEPT, (REPO / "install/loome_install/installer.py").read_text(encoding="utf-8"))
+        self.assertIn(["install", "--user", "--hooks-only"], self.done)
+        self.assertEqual(self.done[-1], ["sync"])
+        self.assertFalse([c for c in self.done if {"--skip-conflicts", "--force", "--replace"} & set(c)])
+
+    def test_install_still_stops_on_loomes_own_conflicts_and_new_problems(self):
+        """[IT-2e6c51a1] Managed files, hooks and trust (hooks-only blocks), errors and new doctor problems."""
+        for name, opts, code in (("managed", {"hooks_rc": 1}, "install_failed"),
+                                 ("invalid", {"full_rc": 2}, "install_failed"),
+                                 ("doctor", {"after": ("PROBLEM old", "PROBLEM new")}, "doctor_failed")):
+            with self.subTest(name):
+                self.branch(f"autopilot/{name}", ((f"{name}.txt", "y\n"),))
+                self.foreign_setting(**opts)
+                out = self.apply(f"autopilot/{name}")
+                self.assertEqual((out["ok"], out["code"]), (False, code), out)
+                self.assertEqual(out["sha"], self.origin_main())
+                self.assertNotIn(["sync"], self.done)
+                self.assertEqual(["install", "--user", "--hooks-only"] in self.done, name != "invalid")
 
     def test_self_apply_ac7_only_loome_checkouts_are_applied(self):
         """[SELF-APPLY.AC7] the tick hook returns None for any other repository (its owner accepts it)."""

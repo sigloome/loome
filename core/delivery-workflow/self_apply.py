@@ -5,6 +5,7 @@ waiting for the owner's acceptance (H4): rebase onto `main` in a temporary workt
 `dev/check.sh --changed <main>` (must print PASS), have a fresh agent review exactly those commits
 (apply_review.py, no must-fix item), fast-forward `main`, push `origin main`, then reinstall
 (`install --user` from the checkout, `doctor`, `sync`), as AGENTS.md "Apply after merge" describes.
+A host setting that is not loome's is kept and named in the result (`install`).
 `main` must be checked out, clean and equal to `origin/main`, also after the check and after the
 review. A branch that changes a safety-relevant path (`SAFETY_PATHS`) is never applied. Every failure
 returns a code and detail; the tick then opens H4 with that reason. `delivery.py self-apply <branch>`
@@ -29,6 +30,7 @@ from apply_review import review as review_gate
 CHECK_TIMEOUT = 1800
 STEP_TIMEOUT = 600
 PASS_LINE = "dev/check.sh: PASS"
+KEPT = "non-hook conflict left unchanged: "  # the installer's note for a host setting it does not own
 
 # Paths (fnmatch, `*` also crosses `/`) whose change keeps the owner's acceptance question.
 SAFETY_PATHS = (
@@ -113,6 +115,34 @@ def _fail(code: str, detail: str = "", **extra) -> dict:
     return {"ok": False, "code": code, "detail": detail, **extra}
 
 
+def install(repo: Path, installed: Path, run: Runner) -> dict:
+    """Install and check. `{"ok": True}`, with `host_settings_kept` when a host setting that is not loome's
+    blocked the full install. `--hooks-only` then installs the rest and leaves that setting alone. It
+    stops by itself on a conflict in managed files, hooks or trust."""
+    full = [sys.executable, str(repo / "install" / "loome.py"), "install", "--user"]
+    doctor = [sys.executable, str(installed), "doctor"]
+
+    def problems(proc: subprocess.CompletedProcess) -> set[str]:
+        return {ln for ln in (proc.stdout or "").splitlines() if ln.startswith("PROBLEM")}
+
+    proc = run(full, STEP_TIMEOUT)
+    if proc.returncode == 0:
+        checked = run(doctor, STEP_TIMEOUT)
+        return {"ok": True} if checked.returncode == 0 else _fail("doctor_failed", _tail(checked))
+    if proc.returncode != 1:  # only 1 is a conflict, and a conflict changed nothing
+        return _fail("install_failed", _tail(proc))
+    known = problems(run([*doctor, "--all"], STEP_TIMEOUT))
+    proc = run([*full, "--hooks-only"], STEP_TIMEOUT)
+    if proc.returncode != 0:
+        return _fail("install_failed", _tail(proc))
+    kept = [ln.split(KEPT, 1)[1].strip() for ln in (proc.stdout or "").splitlines() if KEPT in ln]
+    checked = run([*doctor, "--all"], STEP_TIMEOUT)
+    new = problems(checked) - known
+    if new or (checked.returncode != 0 and not problems(checked)):
+        return _fail("doctor_failed", "\n".join(sorted(new)) or _tail(checked), host_settings_kept=kept)
+    return {"ok": True, "host_settings_kept": kept}
+
+
 def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | None = None) -> dict:
     """Rebase, check, review, fast-forward, push and reinstall. `{"ok": True, "sha": ...}` or a failure
     (`code`, `detail`; `sha` once `main` moved; `review`, the kept verdict; `check`, the check's PASS line;
@@ -191,13 +221,14 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
     pushed = git("push", "origin", f"{sha}:refs/heads/main", timeout=STEP_TIMEOUT)  # only what was reviewed
     if pushed.returncode != 0:
         return _fail("push_failed", _tail(pushed), sha=sha, **kept)
-    py, installed = sys.executable, home / ".loome" / "install" / "loome.py"
-    for step, argv in (("install", [py, str(repo / "install" / "loome.py"), "install", "--user"]),
-                       ("doctor", [py, str(installed), "doctor"]),
-                       ("sync", [py, str(installed), "sync"])):
-        proc = run(argv, STEP_TIMEOUT)
-        if proc.returncode != 0:
-            return _fail(f"{step}_failed", _tail(proc), sha=sha, **kept)
+    installed = home / ".loome" / "install" / "loome.py"
+    done = install(repo, installed, run)
+    if not done.pop("ok"):
+        return _fail(done.pop("code"), done.pop("detail"), sha=sha, **done, **kept)
+    kept.update(done)
+    synced = run([sys.executable, str(installed), "sync"], STEP_TIMEOUT)
+    if synced.returncode != 0:
+        return _fail("sync_failed", _tail(synced), sha=sha, **kept)
     return {"ok": True, "sha": sha, **kept}
 
 

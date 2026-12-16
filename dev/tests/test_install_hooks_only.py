@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tomllib
+from pathlib import Path
 
 from test_install import LoomeTestCase
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "core" / "delivery-workflow"))
+import self_apply  # noqa: E402
 
 
 class HooksOnlyTests(LoomeTestCase):
@@ -28,6 +34,30 @@ class HooksOnlyTests(LoomeTestCase):
 
     def upgrade(self, *extra):
         return self.install_user("--user", "--hooks-only", *extra)
+
+    def test_self_apply_installs_past_a_foreign_setting_only(self):
+        """[IT-2e6c51a1] The real installer: approval_policy stays, the rest lands, a changed managed file stops it."""
+        person = self.tmp / "person"
+        (person / "environments").mkdir(parents=True)
+        (person / "environments/local.json").write_text(json.dumps({
+            "posture": {"permission_mode": "bypass", "sandbox": True, "network": True}}))
+        self.ok(self.loome("restore", "--env", "local", "--person", str(person)))
+        self.config.write_text(self.config.read_text().replace('"never"', '"on-request"'))
+        self.add_hook()
+
+        def run(argv, timeout):
+            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=self.env, cwd=self.home)
+
+        out = self_apply.install(self.source, self.root / "install/loome.py", run)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(len(out["host_settings_kept"]), 1, out)
+        self.assertIn("approval_policy", out["host_settings_kept"][0])
+        self.assertEqual(tomllib.loads(self.config.read_text())["approval_policy"], "on-request")
+        self.assertTrue((self.root / "practices/session-test/check.py").is_file())
+        (self.root / "core/router.md").write_text("edited by hand")
+        out = self_apply.install(self.source, self.root / "install/loome.py", run)
+        self.assertEqual((out["ok"], out["code"]), (False, "install_failed"), out)
+        self.assertEqual((self.root / "core/router.md").read_text(), "edited by hand")
 
     def test_upgrade_keeps_manual_settings_and_prior_skips(self):
         person = self.tmp / "person"
