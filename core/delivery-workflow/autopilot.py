@@ -2087,7 +2087,10 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             folder = f"the run directory was kept ({ap['save']['reason']})."
                     if applied is not None and applied.get("ok"):
                         ap["applied"] = applied["sha"]
-                        out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"]})
+                        notes = {k: applied[k] for k in ("host_settings_kept", "doctor_problems") if applied.get(k)}
+                        if notes:  # what the install left alone in the host's settings
+                            ap["install"] = notes
+                        out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"], **notes})
                     elif accepted is not None and accepted.get("ok"):
                         ap["accepted"] = "agent"
                         out["accepted"].append({"run_id": row["run_id"], "review": accepted.get("review")})

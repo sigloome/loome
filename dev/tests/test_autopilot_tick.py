@@ -898,6 +898,14 @@ class FinishedTests(Base):
         self.assertEqual(self.row("r1")["start_args"]["autopilot"]["review"], "autopilot/reviews/r.json")
         self.assertFalse(path.exists())
 
+    def test_ap_tick_reports_the_host_settings_an_install_kept(self):
+        """[IT-2e6c51a1] What the install left alone is in the tick's result and on the row."""
+        self.item_row("r1", "ready")
+        notes = {"host_settings_kept": ["approval_policy"], "doctor_problems": ["PROBLEM old"]}
+        out = self.tick(self_apply=lambda _r, _b: {"ok": True, "sha": "a" * 40, **notes})
+        self.assertEqual({k: out["applied"][0].get(k) for k in notes}, notes)
+        self.assertEqual(self.row("r1")["start_args"]["autopilot"]["install"], notes)
+
     def test_ap_tick_self_apply_failure_or_guard_opens_h4_saying_why(self):
         """[SELF-APPLY.AC8] a failed apply, a tripped guard or a raising hook falls back to H4, whose body says why."""
         self.item_row("r1", "ready", branch="autopilot/a")

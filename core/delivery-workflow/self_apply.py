@@ -30,6 +30,7 @@ from apply_review import review as review_gate
 CHECK_TIMEOUT = 1800
 STEP_TIMEOUT = 600
 PASS_LINE = "dev/check.sh: PASS"
+BLOCKED = "install blocked; nothing was changed"  # the installer's word that a conflict stopped it unwritten
 KEPT = "non-hook conflict left unchanged: "  # the installer's note for a host setting it does not own
 
 # Paths (fnmatch, `*` also crosses `/`) whose change keeps the owner's acceptance question.
@@ -116,9 +117,10 @@ def _fail(code: str, detail: str = "", **extra) -> dict:
 
 
 def install(repo: Path, installed: Path, run: Runner) -> dict:
-    """Install and check. `{"ok": True}`, with `host_settings_kept` when a host setting that is not loome's
-    blocked the full install. `--hooks-only` then installs the rest and leaves that setting alone. It
-    stops by itself on a conflict in managed files, hooks or trust."""
+    """Install and check. `{"ok": True}`, with `host_settings_kept` and `doctor_problems` when a host setting
+    blocked the full install. `--hooks-only` then updates managed files, hooks and trust and leaves every
+    other host entry alone, so `doctor_problems` names what is still missing, on every run. It stops by
+    itself on a conflict in managed files, hooks or trust."""
     full = [sys.executable, str(repo / "install" / "loome.py"), "install", "--user"]
     doctor = [sys.executable, str(installed), "doctor"]
 
@@ -129,18 +131,21 @@ def install(repo: Path, installed: Path, run: Runner) -> dict:
     if proc.returncode == 0:
         checked = run(doctor, STEP_TIMEOUT)
         return {"ok": True} if checked.returncode == 0 else _fail("doctor_failed", _tail(checked))
-    if proc.returncode != 1:  # only 1 is a conflict, and a conflict changed nothing
+    if proc.returncode != 1 or BLOCKED not in (proc.stdout or ""):  # a crash or timeout may have written
         return _fail("install_failed", _tail(proc))
     known = problems(run([*doctor, "--all"], STEP_TIMEOUT))
     proc = run([*full, "--hooks-only"], STEP_TIMEOUT)
     if proc.returncode != 0:
         return _fail("install_failed", _tail(proc))
     kept = [ln.split(KEPT, 1)[1].strip() for ln in (proc.stdout or "").splitlines() if KEPT in ln]
+    if not kept:
+        return _fail("install_failed", "the full install was blocked, but no kept host setting explains it")
     checked = run([*doctor, "--all"], STEP_TIMEOUT)
-    new = problems(checked) - known
-    if new or (checked.returncode != 0 and not problems(checked)):
-        return _fail("doctor_failed", "\n".join(sorted(new)) or _tail(checked), host_settings_kept=kept)
-    return {"ok": True, "host_settings_kept": kept}
+    found = problems(checked)
+    notes = {"host_settings_kept": kept, "doctor_problems": sorted(found)}
+    if found - known or (checked.returncode != 0 and not found):
+        return _fail("doctor_failed", "\n".join(sorted(found - known)) or _tail(checked), **notes)
+    return {"ok": True, **notes}
 
 
 def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | None = None) -> dict:

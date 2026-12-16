@@ -246,16 +246,17 @@ class ApplyTests(Base):
         self.assertEqual(out["sha"], git(self.repo, "rev-parse", "main"))
         self.assertEqual(self.origin_main(), out["sha"])
 
-    def foreign_setting(self, *, hooks_rc=0, before=("PROBLEM old",), after=("PROBLEM old",), full_rc=1):
+    def foreign_setting(self, *, hooks_rc=0, before=("PROBLEM old",), after=("PROBLEM old",), full_rc=1,
+                        blocked="install blocked; nothing was changed. Resolve", note="x: not loome's"):
         """An installer whose full install stops on a host setting that is not loome's."""
         done = []
 
         def run(argv):
             done.append(argv[2:])
             if argv[2:] == ["install", "--user"]:
-                return subprocess.CompletedProcess(argv, full_rc, "  CONFLICT .codex/config.toml: not loome's\n", "")
+                return subprocess.CompletedProcess(argv, full_rc, f"  CONFLICT .codex/config.toml\n{blocked}\n", "")
             if argv[2] == "install":
-                return subprocess.CompletedProcess(argv, hooks_rc, f"  note     {self_apply.KEPT}x: not loome's\n", "")
+                return subprocess.CompletedProcess(argv, hooks_rc, f"  note     {self_apply.KEPT}{note}\n" if note else "", "")
             if argv[2] == "doctor":
                 lines = after if ["install", "--user", "--hooks-only"] in done else before
                 return subprocess.CompletedProcess(argv, 1 if lines else 0, "\n".join(lines), "")
@@ -269,6 +270,7 @@ class ApplyTests(Base):
         out = self.apply()
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["host_settings_kept"], ["x: not loome's"])
+        self.assertEqual(out["doctor_problems"], ["PROBLEM old"])  # named on every run, so none is hidden later
         self.assertIn(self_apply.KEPT, (REPO / "install/loome_install/installer.py").read_text(encoding="utf-8"))
         self.assertIn(["install", "--user", "--hooks-only"], self.done)
         self.assertEqual(self.done[-1], ["sync"])
@@ -278,6 +280,8 @@ class ApplyTests(Base):
         """[IT-2e6c51a1] Managed files, hooks and trust (hooks-only blocks), errors and new doctor problems."""
         for name, opts, code in (("managed", {"hooks_rc": 1}, "install_failed"),
                                  ("invalid", {"full_rc": 2}, "install_failed"),
+                                 ("crash", {"blocked": "Traceback"}, "install_failed"),
+                                 ("unnamed", {"note": ""}, "install_failed"),
                                  ("doctor", {"after": ("PROBLEM old", "PROBLEM new")}, "doctor_failed")):
             with self.subTest(name):
                 self.branch(f"autopilot/{name}", ((f"{name}.txt", "y\n"),))
@@ -286,7 +290,7 @@ class ApplyTests(Base):
                 self.assertEqual((out["ok"], out["code"]), (False, code), out)
                 self.assertEqual(out["sha"], self.origin_main())
                 self.assertNotIn(["sync"], self.done)
-                self.assertEqual(["install", "--user", "--hooks-only"] in self.done, name != "invalid")
+                self.assertEqual(["install", "--user", "--hooks-only"] in self.done, name not in ("invalid", "crash"))
 
     def test_self_apply_ac7_only_loome_checkouts_are_applied(self):
         """[SELF-APPLY.AC7] the tick hook returns None for any other repository (its owner accepts it)."""
