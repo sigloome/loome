@@ -607,6 +607,98 @@ class ItemHandling(tick_tests.Base):
         self.assertEqual(row["start_args"].get("autopilot", {}).get("crash_attempts", 0), 0)
 
 
+class MessagesAndRestarts(tick_tests.Base):
+    """PF15: a message that rode on a rejected resume is not lost."""
+
+    def setUp(self):
+        super().setUp()
+        self.wt = self.make_worktree(self.make_repo())
+        self.sched = {"preflight": {"backoff_min": [5, 20]}, "pools": {"pa": {"host": "h"}}}
+
+    def interrupted(self, rid="i", **extra):
+        sa = {"cwd": str(self.wt), "task_type": "implement", "prompt_file": "p"}
+        self.mk(rid, "interrupted", host="h", pool="pa", session_id="s", worktree=str(self.wt), branch="autopilot/x",
+                start_args=sa, **extra)
+        env_health.report(self.sr, "pool:pa", "transient", "model_not_found", "run", NOW, self.sched)
+
+    def inbox_messages(self, rid="i"):
+        inbox = autopilot._inbox(self.sr, rid)
+        return {"plain message": lambda: autopilot._write_private(inbox / "note.msg", "plain note"),
+                "owner answer": lambda: autopilot._write_private(inbox / f"{autopilot.ANSWER_FILE}H-1.msg", "the owner answers")}
+
+    def test_pf15_a_crash_resume_that_carries_a_message_is_not_held_and_has_no_pool_check(self):
+        for name in self.inbox_messages():
+            with self.subTest(name):
+                rid = f"c-{name[:3]}"
+                self.interrupted(rid)
+                self.inbox_messages(rid)[name]()
+                self.tick(now=NOW + MIN, sched_cfg=self.sched)
+                self.assertEqual(self.row(rid)["status"], "running")
+                args = next(a for a, n in self.launched if rid in a)
+                self.assertEqual(args[:3], ["run", "resume", "--run-id"])
+                self.assertNotIn("--reason", args)  # only a resume without messages is checked against the pool
+
+    def test_pf15_a_resume_without_messages_still_names_its_reason(self):
+        self.interrupted()
+        env_health.clear(self.sr, "pool:pa")
+        self.tick(now=NOW + MIN, sched_cfg=self.sched)
+        args, _ = self.launched[-1]
+        self.assertEqual(args[args.index("--reason") + 1], "crash")
+
+    def test_pf15_a_rejection_without_work_keeps_the_messages_for_the_next_launch(self):
+        for name in self.inbox_messages():
+            with self.subTest(name):
+                rid = f"w-{name[:3]}"
+                self.inbox_messages(rid)[name]()
+                paths = [str(p) for p, _t in autopilot._queued_messages(self.sr, rid)]
+                self.mk(f"w-{name[:3]}", "waiting", wait_reason="environment", host="h", pool="pa",
+                        start_args={"autopilot": {"delivering": paths, "launcher": {"pid": 1}}})
+                self.store().set_fields(rid, pid=4242)  # the agent was spawned, then the host turned it down
+                autopilot._settle_messages(self.sr, self.store(), {"held_messages": []})
+                ap = self.row(rid)["start_args"]["autopilot"]
+                self.assertTrue(all(Path(p).exists() for p in paths))
+                self.assertEqual((ap.get("delivering"), ap.get("hold_messages")), (None, None))
+                for p in paths:
+                    Path(p).unlink()
+
+    def test_pf15_a_message_stays_in_the_inbox_when_the_rejected_resume_ends_manual(self):
+        for name in self.inbox_messages():
+            with self.subTest(name):
+                rid = f"m-{name[:3]}"
+                self.inbox_messages(rid)[name]()
+                paths = [str(p) for p, _t in autopilot._queued_messages(self.sr, rid)]
+                self.mk(rid, "manual", host="h", pool="pa", error_code="model_not_found",
+                        start_args={"autopilot": {"delivering": paths, "launcher": {"pid": 1}}})
+                self.store().set_fields(rid, pid=4242)
+                autopilot._settle_messages(self.sr, self.store(), {"held_messages": []})
+                self.assertTrue(all(Path(p).exists() for p in paths))
+                for p in paths:
+                    Path(p).unlink()
+
+    def test_a_restart_gives_its_crash_attempt_back_when_the_pool_fails_at_launch(self):
+        wt = self.wt
+        prompt = self.tmp / "task.md"
+        prompt.write_text("original task", encoding="utf-8")
+        sa = {"cwd": str(wt), "task_type": "implement", "prompt_file": str(prompt)}
+        self.mk("r", "interrupted", host="h", worktree=str(wt), branch="autopilot/x", start_args=sa)
+        self.tick(now=NOW)
+        ap = self.row("r")["start_args"]["autopilot"]
+        self.assertEqual((ap["crash_attempts"], ap.get("restart_attempt")), (1, True))
+
+
+class FetchGuards(FetchFailureTest):
+    def test_a_health_store_error_never_fails_the_repository_work(self):
+        repo = self.make_repo()
+        with mock.patch.object(env_health, "blocked", side_effect=OSError("lock")), \
+                mock.patch.object(env_health, "clear", side_effect=OSError("lock")):
+            out = self.go(repo, NOW)
+        self.assertEqual(len(self.launched), 1, out)
+        bad = self.broken_repo()
+        with mock.patch.object(env_health, "report", side_effect=OSError("lock")):
+            out = self.go(bad, NOW + MIN)
+        self.assertEqual(out["skipped"], [{"item": "i1", "reason": "fetch_failed"}])
+
+
 class RepoFetch(FetchFailureTest):
     def pending(self, repos):
         return [{"id": f"b{n}", "alias": f"IN-{n}", "title": "t", "kind": "bug", "summary": "s", "repos": [r],
@@ -743,6 +835,28 @@ class RoundThree(PreflightBase):
             row = self.row(self.start(pool="pa"))
         self.assertEqual(row["status"], "ready")
 
+        rid = self.mk_claimed()
+        row = self.store().get_run(rid)
+        sa = dict(row["start_args"])
+        sa["autopilot"] = {**sa["autopilot"], "restart_attempt": True}
+        self.store().set_fields(rid, start_args=sa, session_id=None)
+        self.checks["hosta"] = NET_FAIL
+        self.start(run_id=rid, nonce="n1", pool="pa")
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["start_args"]["autopilot"]["crash_attempts"]), ("waiting", 0))
+
+
+    def test_a_restart_launch_into_a_failing_pool_gives_the_crash_attempt_back(self):
+        rid = self.mk_claimed()
+        row = self.store().get_run(rid)
+        sa = dict(row["start_args"])
+        sa["autopilot"] = {**sa["autopilot"], "restart_attempt": True}
+        self.store().set_fields(rid, start_args=sa, session_id=None)
+        self.checks["hosta"] = NET_FAIL
+        self.start(run_id=rid, nonce="n1", pool="pa")
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["start_args"]["autopilot"]["crash_attempts"]), ("waiting", 0))
+
 
 class LastedAndDisabled(tick_tests.Base):
     def phase(self, cfg, at):
@@ -756,6 +870,15 @@ class LastedAndDisabled(tick_tests.Base):
         env_health.report(self.sr, "pool:codex", "transient", "model_not_found", "run", NOW + 70 * MIN, cfg)
         self.phase(cfg, NOW + 71 * MIN)
         self.assertEqual(len(self.open_items("H6")), 1)
+
+    def test_pf16_disabled_preflight_still_tells_the_owner_about_a_failing_fetch(self):
+        env_health.report(self.sr, "pool:codex", "config", "logged_out", "check", NOW, {})
+        env_health.report(self.sr, "fetch:/r/app", "transient", "fetch_failed", "check", NOW, {})
+        env_health.report(self.sr, "fetch:/r/app", "transient", "fetch_failed", "check", NOW + 70 * MIN, {})
+        self.phase({"preflight": {"enabled": False, "owner_after_min": 60}}, NOW + 71 * MIN)
+        titles = [i["title"] for i in self.open_items("H6")]
+        self.assertEqual(len(titles), 1)
+        self.assertIn("app", titles[0])
 
     def test_disabled_preflight_opens_no_items_from_leftover_records(self):
         env_health.report(self.sr, "pool:codex", "config", "logged_out", "check", NOW, {})
@@ -788,6 +911,24 @@ class BaseChoice(FetchFailureTest):
         subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin"], check=True)
         subprocess.run(["git", "-C", str(repo), "remote", "set-head", "origin", "dev"], check=True)
         self.assertEqual(autopilot._remote_base(repo), shas["dev"])
+
+    def test_pf14_a_deleted_branch_of_the_local_origin_head_falls_back_to_the_remote_default(self):
+        repo = self.make_repo()
+        shas = self.remote_with(repo, trunk=1, dev=1)
+        subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin"], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "set-head", "origin", "dev"], check=True)
+        subprocess.run(["git", "-C", str(self.tmp / "remote.git"), "branch", "-q", "-D", "dev"], check=True)
+        self.assertEqual(autopilot._remote_base(repo), shas["trunk"])
+
+    def test_pf14_an_unreachable_remote_is_still_fetch_failed_with_a_local_origin_head(self):
+        repo = self.make_repo()
+        self.remote_with(repo, trunk=1, dev=1)
+        subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin"], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "set-head", "origin", "dev"], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", str(self.tmp / "gone.git")], check=True)
+        with self.assertRaises(autopilot.AutopilotError) as caught:
+            autopilot._remote_base(repo)
+        self.assertEqual(caught.exception.code, "fetch_failed")
 
     def test_pf14_a_remote_with_an_unborn_head_and_one_branch_works_as_before(self):
         repo = self.make_repo()
