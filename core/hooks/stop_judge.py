@@ -12,7 +12,8 @@ Modes (argv[1]):
           unbound, at most once every few minutes. A session nothing can place gets one line of
           context saying how its agent declares the issue (`stops bind <issue>`).
   prompt - user_prompt_submit hook: look for an issue key on the first prompt. Give the
-          agent its own session ID and the registration rules on user turns.
+          agent its own session ID and the registration rules on user turns. The scheduled
+          watchdog's prompt is blocked first when no bound session could be resumed.
 
 Every stop becomes one line in `<state-root>/stops/records.jsonl` (private, no message text)
 with the class and what enforce mode would do. Each avoidable cause has a mode in
@@ -21,7 +22,8 @@ the stop once per turn (Stop: `decision: block`; PreToolUse: `permissionDecision
 A hard gate, an unbound session and anything the rules cannot classify always pass.
 
 No network, no model call, standard library only (one local `git rev-parse` through
-`session_rules`, to leave a repo install's sessions to that install's own hook). Fails open: malformed input, a missing
+`session_rules`, to leave a repo install's sessions to that install's own hook; the watchdog
+pre-check also reads the local record store when the issue index is stale). Fails open: malformed input, a missing
 store or any exception exits 0 with no output.
 """
 
@@ -227,6 +229,39 @@ def _work_context(stops, sr, session, payload):
     return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": hint}}
 
 
+def _precheck_marked(prompt: str) -> bool:
+    """Whether the prompt starts with the prefix an adapter names for its scheduled watchdog
+    (`precheck_prompt_prefix` in `stops/watchdog.json`)."""
+    root = Path(os.environ.get("LOOME_ADAPTERS_ROOT") or INSTALL_ROOT / "adapters")
+    for path in root.glob("*/stops/watchdog.json"):
+        try:
+            prefix = json.loads(path.read_text(encoding="utf-8")).get("precheck_prompt_prefix")
+        except Exception:  # noqa: BLE001 - an unreadable adapter file marks nothing
+            continue
+        if isinstance(prefix, str) and prefix and prompt.startswith(prefix):
+            return True
+    return False
+
+
+def _precheck(sr: Path, payload: dict) -> dict | None:
+    """A block when the scheduled watchdog has nothing it could resume, so no model call is made.
+    Anything uncertain, an error included, lets the prompt through."""
+    if not _precheck_marked(_str(payload, "prompt", "user_prompt")):
+        return None
+    try:
+        sys.path.insert(0, str(CORE / "delivery-workflow"))
+        import stops as commands  # noqa: PLC0415 - only for the watchdog's own prompt
+        res = commands.precheck(sr)
+    except Exception:  # noqa: BLE001 - a missed resume is worse than an unneeded run
+        return None
+    if not res["blocked"]:
+        return None
+    reason = "loome watchdog pre-check: no bound session can be resumed, so no model run was started."
+    if res["resume_cap"]:
+        reason += " Stopped at the resume cap and waiting for you: " + ", ".join(res["resume_cap"]) + "."
+    return {"decision": "block", "reason": reason}
+
+
 def _turn_id(stops, payload):
     """Only native identifiers can match a prompt with its Stop."""
     key = _str(payload, "turn_id")
@@ -270,6 +305,9 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
         sr = Path(state_root) if state_root is not None else _state_root()
         session = _str(payload, "session_id", "sessionId") or "unknown"
         if mode == "prompt":
+            blocked = _precheck(sr, payload)  # before any turn state: a blocked run leaves none
+            if blocked:
+                return blocked
             context = _work_context(stops, sr, session, payload)
             if context or not payload.get("hook_event_name"):
                 _first_prompt(stops, sr, session, cwd, payload)

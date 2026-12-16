@@ -28,7 +28,7 @@ if str(LOOME_ROOT) not in sys.path:
 
 from core.handoff import hitl  # noqa: E402
 from core.workflow import stops as store  # noqa: E402
-from data import label  # noqa: E402
+from data import Data, label  # noqa: E402
 
 StopsError = store.StopsError
 RESUME_CAP = 3           # consecutive resume messages for one session without a criterion newly met
@@ -386,6 +386,21 @@ def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root
                                                  "issue": ref, "session": target, "met": met})
     out["note"] = "listed only: the scheduled task sends each message to its session"
     return out
+
+
+def precheck(sr: Path, *, db: str | None = None, adapters_root: Path | None = None) -> dict:
+    """{blocked, resume_cap}: `blocked` only when a watchdog run could not resume anything, whatever
+    state the host's session list reports, so every bound session counts as resumable. Records no
+    resume. Raises when that cannot be told; the caller then lets the run start."""
+    if store.index_stale(sr):  # the run being skipped would refresh it, which can give an issue its criteria
+        refresh_index(sr, index_records(Data(db)))
+    state = sorted(resumable_states(adapters_root))[0]
+    ids = [i for issue in store.load_issues(sr).values() for b in issue["sessions"]
+           for i in (b.get("desktop_session"), *(b.get("ids") or [])) if i]
+    out = watchdog(sr, [f"{i}={state}" for i in ids], adapters_root=adapters_root)
+    unsure = any(s["reason"] in ("state_unknown", "scheduler_unknown") for s in out["skipped"])
+    return {"blocked": not out["resume"] and not unsure,
+            "resume_cap": sorted({s["issue"] for s in out["skipped"] if s["reason"] == "resume_cap"})}
 
 
 # -- automatic binding: the issue index and the backfill ---------------------------------------------

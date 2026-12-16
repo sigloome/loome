@@ -1489,6 +1489,124 @@ class WatchdogTests(Case):
         self.assertIn(str(DELIVERY), prompt)
 
 
+class WatchdogPrecheckTests(Case):
+    """[IT-1f658571.AC1] the scheduled watchdog prompt is blocked, with no model call, only when nothing
+    could be resumed. The prefix is the one Desktop scheduled runs send."""
+
+    PROMPT = ('<scheduled-task name="loome-stop-control-watchdog" file="/x/SKILL.md">\n'
+              "This is an automated run of a scheduled task.\n</scheduled-task>")
+
+    def setUp(self):
+        super().setUp()
+        self.store_cli("init")
+
+    def store_cli(self, *args):
+        proc = subprocess.run([sys.executable, "-B", str(REPO / "core/store/loome_data.py"), *args],
+                              capture_output=True, text=True, env=self.env, cwd=self.work)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])["data"]
+
+    def submit(self, prompt=None, env=None):
+        payload = {"session_id": "s-dog", "cwd": str(self.work), "hook_event_name": "UserPromptSubmit",
+                   "prompt": self.PROMPT if prompt is None else prompt}
+        proc = subprocess.run([sys.executable, "-B", str(HOOK), "prompt"], input=json.dumps(payload),
+                              capture_output=True, text=True, env=env or self.env, cwd=self.work)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout) if proc.stdout else {}
+
+    def assert_passes(self, **kw):
+        self.assertNotIn("decision", self.submit(**kw))
+
+    def assert_blocked(self, **kw):
+        out = self.submit(**kw)
+        self.assertEqual(out.get("decision"), "block", out)
+        return out["reason"]
+
+    def nothing_to_resume(self):
+        self.issue("IT-done", session="s-done", desktop="local_done")
+        stops.mark_criteria(self.sr, "IT-done", met=["AC1", "AC2"])
+        self.issue("IT-hitl", session="s-hitl", desktop="local_hitl")
+        stops_cli.ask(self.sr, "IT-hitl", gate="acceptance", title="Accept IT-hitl", choices=["accept", "rework"])
+        self.issue("IT-off", session="s-off", desktop="local_off")
+        stops.set_paused(self.sr, "IT-off", True)
+
+    def test_no_bound_session_and_nothing_resumable_block(self):
+        self.assert_blocked()
+        self.nothing_to_resume()
+        self.assert_blocked()
+
+    def test_one_possible_resume_passes_unchanged(self):
+        self.nothing_to_resume()
+        self.issue("IT-run", session="s-run", desktop="local_run")
+        out = self.submit()
+        self.assertEqual(list(out), ["hookSpecificOutput"])  # the ordinary prompt output, no decision
+
+    def test_session_known_by_several_ids(self):
+        """Every id of a binding counts: a later id decides both ways."""
+        self.issue("IT-many", session="s-first", desktop="local_many")
+        issues = stops.load_issues(self.sr)
+        issues["IT-many"]["sessions"][0]["ids"].append("s-second")
+        stops._save_issues(self.sr, issues)
+        self.assert_passes()
+        self.judge("stop", self.stop("Which contract applies?", session="s-second"))
+        self.assert_blocked()
+
+    def test_session_without_a_desktop_id_passes(self):
+        self.issue("IT-cli", session="s-cli", desktop=None)
+        self.assert_passes()
+
+    def test_resume_cap_sessions_are_named_in_the_reason(self):
+        self.issue("IT-capped", session="s-cap", desktop="local_cap")
+        for _ in range(stops_cli.RESUME_CAP):
+            self.assertEqual(len(stops_cli.watchdog(self.sr, ["local_cap=idle"], mark=True)["resume"]), 1)
+        self.assertIn("IT-capped", self.assert_blocked())
+        self.issue("IT-run", session="s-run", desktop="local_run")
+        self.assert_passes()
+
+    def test_only_the_scheduled_prompt_prefix_is_checked(self):
+        self.nothing_to_resume()
+        self.assert_passes(prompt="Fix the failing test.")
+        self.assert_passes(prompt="Why is this blocked? " + self.PROMPT)
+        self.assert_passes(prompt=self.PROMPT.replace("control-watchdog", "control-audit"))
+
+    def test_a_blocked_prompt_leaves_no_record_and_no_turn_state(self):
+        self.nothing_to_resume()
+        before = self.records()
+        self.assert_blocked()
+        self.assertEqual(self.records(), before)
+        for name in ("data/stops/turns.json", "stops/prompted.json"):
+            self.assertFalse((self.sr / name).exists(), name)
+
+    def test_an_error_passes(self):
+        """[IT-1f658571.AC1] risk:fail-open an unreadable store, a record store that cannot refresh a stale
+        index, a missing adapter key or an exception never blocks."""
+        self.nothing_to_resume()
+        self.assert_passes(env={**self.env, "LOOME_DATA_CLI": str(self.tmp / "missing.py")})
+        adapters = self.tmp / "adapters"
+        (adapters / "x" / "stops").mkdir(parents=True)
+        for text in ('{"resumable_states": ["idle"]}', '{"precheck_prompt_prefix": ""}', "{broken"):
+            (adapters / "x" / "stops" / "watchdog.json").write_text(text)
+            self.assert_passes(env={**self.env, "LOOME_ADAPTERS_ROOT": str(adapters)})
+        stops.save_index(self.sr, [])
+        payload = {"session_id": "s-dog", "prompt": self.PROMPT}
+        self.assertEqual(self.judge("prompt", payload)["decision"], "block")
+        with mock.patch.object(stops_cli, "watchdog", side_effect=RuntimeError("boom")):
+            self.assertIsNone(self.judge("prompt", payload))
+        (self.sr / "data" / "stops" / "issues.json").write_text("{broken")
+        self.assert_passes()
+
+    def test_a_stale_index_is_refreshed_before_the_check(self):
+        """The blocked run was the periodic index refresh: criteria a record gained still count."""
+        ref = self.store_cli("add", "iteration", "--data", json.dumps(
+            {"title": "Gained criteria", "status": "in_progress", "acceptance": CRITERIA}))["record"]["alias"]
+        stops.bind(self.sr, ref, session="s-new", desktop_session="local_new", auto="prompt_key")
+        self.judge("stop", self.stop(session="s-new"))  # seen stopping: the watchdog may wake it
+        self.assertEqual(stops.load_issues(self.sr)[ref]["status"], "draft")
+        (self.sr / "stops" / "index.json").unlink(missing_ok=True)  # stale: nothing refreshed it lately
+        self.assert_passes()
+        self.assertEqual(stops.load_issues(self.sr)[ref]["status"], "ready")
+
+
 class PrivacyTests(Case):
     def test_ac12_private_files_under_the_state_root(self):
         """[stop-control-phase1.AC12] [IT-59bb0e3a.AC12] risk:privacy every stop-control file is 0600 in a 0700
