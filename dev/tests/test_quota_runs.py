@@ -159,6 +159,7 @@ def sched_config():
         "cross_host_review": True,
         "auto_continue": {"enabled": True, "jitter_min": [0, 0], "max_attempts": 3},
         "stale_after_min": 30,
+        "preflight": {"enabled": False},  # test_preflight.py covers it; real adapters must not run CLIs here
     }
 
 
@@ -1181,8 +1182,7 @@ class StartupRoutingTest(Base):
                     RunnerResult("", status="quota", usage={"output_tokens": 23}),
                     RunnerResult("", status="quota", cost_usd=0.001),
                     RunnerResult("", status="quota", denials=({"tool": "write"},)),
-                    RunnerResult("", status="failed", error_message="billing_error"),
-                    RunnerResult("", status="failed", error_code="model_not_found")):
+                    RunnerResult("", status="failed", error_message="billing_error")):
             with mock.patch.object(quota_runs, "_execute", return_value=res) as run:
                 self.start()
                 self.assertEqual(run.call_count, 1)

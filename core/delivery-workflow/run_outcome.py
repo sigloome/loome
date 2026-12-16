@@ -55,6 +55,7 @@ REASONS = {
     "resume_usage": "Resuming the run failed: its prompt file is gone.",
     "no_runner": "No runner is installed for the run's host.",
     "pool_disabled": "The original host is no longer enabled for this task.",
+    "environment": "The agent host cannot be used right now; the run waits and starts again by itself.",
     "quota_gate": "Check the previous result or permission decision before resuming.",
     "unsupported_request": "The host cannot enforce this task's access restrictions.",
     "no_session": "The run cannot be resumed: no session was recorded.",

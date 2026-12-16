@@ -21,10 +21,11 @@ from core.runner.quota import discover_default_pools_with_errors  # noqa: E402
 LOOME_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PATH = Path(__file__).resolve().parent / "config" / "scheduling.default.json"
 KNOWN_KEYS = {"balancing", "pools", "task_types", "kind_task_type", "cross_host_review",
-              "auto_continue", "stale_after_min"}
+              "auto_continue", "stale_after_min", "preflight"}
 POOL_KEYS = {"host", "primary", "reserve_weekly", "group", "enabled", "model", "probe", "probe_model"}
 BALANCING_KEYS = {"enabled"}
 AUTO_CONTINUE_KEYS = {"enabled", "jitter_min", "max_attempts"}
+PREFLIGHT_KEYS = {"enabled", "backoff_min", "owner_after_min"}
 WEEK_S = 7 * 24 * 3600.0
 EPSILON = 1e-6
 
@@ -182,6 +183,21 @@ def validate_config(cfg: dict) -> list[str]:
                 or any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in j)
                 or not 0 <= j[0] <= j[1]):
             errors.append("auto_continue.jitter_min must be [low, high] minutes with 0 <= low <= high")
+    pf = cfg.get("preflight", {})
+    if not isinstance(pf, dict):
+        errors.append("preflight must be an object")
+    else:
+        for k in sorted(set(pf) - PREFLIGHT_KEYS):
+            errors.append(f"preflight: unknown key {k!r}")
+        if not isinstance(pf.get("enabled", True), bool):
+            errors.append("preflight.enabled must be true or false")
+        b = pf.get("backoff_min", [5, 60])
+        if (not isinstance(b, list) or len(b) != 2 or any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in b)
+                or not 0 < b[0] <= b[1]):
+            errors.append("preflight.backoff_min must be [first, longest] minutes with 0 < first <= longest")
+        o = pf.get("owner_after_min", 60)
+        if isinstance(o, bool) or not isinstance(o, (int, float)) or o < 0:
+            errors.append("preflight.owner_after_min must be a non-negative number")
     s = cfg.get("stale_after_min", 30)
     if isinstance(s, bool) or not isinstance(s, (int, float)) or s < 0:
         errors.append("stale_after_min must be a non-negative number")

@@ -64,6 +64,18 @@ class RunnerResult:
     denials: tuple[dict[str, Any], ...] = ()
 
 
+@dataclass(frozen=True)
+class Preflight:
+    """What a host's cheap, read-only check says before a run starts (no model quota is spent).
+
+    `kind` of a failure: "config" (waiting does not fix it: unsupported model, logged out, unpaid) or
+    "transient" (it may clear by itself: network). `cause` is a structural code, never account data."""
+
+    ok: bool = True
+    kind: str = "config"
+    cause: str = ""
+
+
 class HeadlessRunner(Protocol):
     """Protocol implemented by host adapters under adapters/<host>/runner/."""
 
@@ -72,6 +84,12 @@ class HeadlessRunner(Protocol):
     def build_argv(self, request: RunnerRequest, binary: Path | str | None = None) -> list[str]: ...
 
     def parse_output(self, stdout: str, exit_code: int = 0) -> RunnerResult: ...
+
+
+class PreflightRunner(HeadlessRunner, Protocol):
+    """Optional: a runner without `preflight` is never checked. A check that raises counts as passed."""
+
+    def preflight(self, request: RunnerRequest) -> Preflight: ...
 
 
 class ResumableRunner(HeadlessRunner, Protocol):

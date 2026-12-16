@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
-from core.runner.port import RunnerRequest, RunnerResult
+from core.runner.port import Preflight, RunnerRequest, RunnerResult
 
 
 class CodexRunner:
@@ -50,6 +52,29 @@ class CodexRunner:
 
     def parse_output(self, stdout: str, exit_code: int = 0) -> RunnerResult:
         return parse_jsonl(stdout.splitlines(), exit_code=exit_code)
+
+    def preflight(self, request: RunnerRequest) -> Preflight:
+        """Two read-only commands that spend no model quota: `codex login status` (exit code) and, when a model
+        is configured, `codex debug models` (the account's model catalog; only the `slug` fields are read).
+        A catalog that cannot be read passes. The billing state and the network have no status command."""
+        exe = shutil.which("codex") or "codex"
+        try:
+            login = subprocess.run([exe, "login", "status"], capture_output=True, text=True, timeout=20,
+                                   stdin=subprocess.DEVNULL)
+            if login.returncode != 0:
+                return Preflight(False, "config", "logged_out")
+            if not request.model:
+                return Preflight()
+            catalog = subprocess.run([exe, "debug", "models"], capture_output=True, text=True, timeout=30,
+                                     stdin=subprocess.DEVNULL)
+            models = json.loads(catalog.stdout).get("models")
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            return Preflight()
+        slugs = {m.get("slug") for m in models if isinstance(m, dict)} if isinstance(models, list) else set()
+        slugs.discard(None)
+        if catalog.returncode == 0 and slugs and request.model not in slugs:
+            return Preflight(False, "config", "model_unsupported")
+        return Preflight()
 
 
 # A partial JSONL stream may have no thread id, usage or final message. A tool start

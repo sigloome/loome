@@ -60,11 +60,12 @@ for _path in (str(HERE), str(LOOME_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+import env_health  # noqa: E402
 import run_outcome  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 from core.workflow import admission, autopilot_config, liveness, slot_sizing, slots, wake  # noqa: E402
 from core.runner.registry import discover_runners  # noqa: E402
-from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
+from core.workflow.run_store import TIMED_WAITS, RunStore, default_db_path  # noqa: E402
 
 BIG = 100000
 DEV_TIMEOUT = 3600              # seconds an item run may take; the same value on every resume
@@ -768,6 +769,40 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict) -> 
         hitl.mark_consumed(sr, item["id"])
 
 
+def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.datetime, out: dict) -> None:
+    """One owner item per scope and cause of `env_health`, never one per run. A `config` cause (waiting cannot
+    fix it) raises it at once; a `transient` one only once it has lasted `preflight.owner_after_min`. It is
+    closed, with the record, when the problem is cleared, and replaced when the cause changes. An item the
+    owner closed is not opened again for the same cause."""
+    limit = env_health.settings(sched_cfg)["owner_after_min"]
+    for scope, rec in env_health.entries(sr).items():
+        held = rec.get("item") or {}
+        cleared = bool(rec.get("cleared"))
+        if held and (cleared or held.get("cause") != rec.get("cause")):
+            try:
+                hitl.close_item(sr, held["id"], reason="environment_ok" if cleared else "cause_changed", by="autopilot")
+            except hitl.HitlError:  # answered or closed in this very moment
+                pass
+            env_health.set_item(sr, scope, None)
+            held = {}
+        if cleared or held:
+            continue
+        if rec["kind"] == "config" or env_health.lasted_min(rec, now) >= limit:
+            what, _, name = scope.partition(":")
+            label = f"Repository {Path(name).name}" if what == "fetch" else f"Pool {name}"
+            item = items.open(
+                hitl_type="permission_admin", title=f"{label} cannot be used ({rec['cause']})",
+                body=(f"{label} has not been usable since {rec['since']} ({rec['cause']}; seen {rec['failures']} time(s), "
+                      f"source: {rec['source']}). Runs that need it wait and try again by themselves with a growing "
+                      "delay, and no attempt is charged to them. "
+                      + ("Waiting does not fix this: change the pool's model, sign in again or settle the billing state. "
+                         if rec["kind"] == "config" else "It may clear by itself. ")
+                      + "This item closes by itself once the check passes."),
+                choices=["keep waiting"], recommended="keep waiting", urgency="normal",
+                origin={"kind": "record", "record_kind": "environment", "ref": scope}, gate="H6")
+            env_health.set_item(sr, scope, {"id": item["id"], "cause": rec["cause"]})
+
+
 def _close_obsolete(sr: Path, store: RunStore, out: dict) -> None:
     """Close the open H6 items that no longer ask anything: every one of a run that left `manual`, and all
     but the newest of a manual run. Closed without an answer, so `_cleanup` never reads a removal into it.
@@ -815,7 +850,7 @@ def _messages(sr: Path, store: RunStore, out: dict) -> None:
     """
     for status in ("waiting", "ready", "manual"):
         for row in _rows(store, status):
-            if status == "waiting" and row.get("wait_reason") in ("quota", "human"):
+            if status == "waiting" and row.get("wait_reason") in (*TIMED_WAITS, "human"):
                 continue
             sa = _sa(row)
             ap = _ap(sa)
@@ -898,12 +933,32 @@ def _slug(text: str) -> str:
 def _remote_base(repo: Path) -> str:
     """The commit of the remote default branch after a fetch: origin/HEAD, else origin/main, else
     origin/master. The local branches of the real repository are never the base."""
-    _git(repo, "fetch", "--quiet", "origin", timeout=120)  # best effort; a stale remote ref is still a ref
+    fetched = _git(repo, "fetch", "--quiet", "origin", timeout=120)
+    if fetched is None or fetched.returncode != 0:
+        has_origin = _git(repo, "remote", "get-url", "origin")
+        if has_origin is not None and has_origin.returncode == 0:  # a stale remote ref is a wrong base
+            raise AutopilotError("git fetch failed; the remote ref may be stale", "fetch_failed")
     for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"):
         proc = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
         if proc is not None and proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
     raise AutopilotError("the repository has no resolvable remote default branch", "no_remote_branch")
+
+
+def _clone_checked(c: "_Ctx", repo: Path, path: Path, branch: str) -> str:
+    """`_clone_run_dir`, but a repository whose fetch failed is not tried again before its back-off ends
+    (`env_health`, scope `fetch:<repo>`), and a working fetch clears the record."""
+    scope = f"fetch:{repo}"
+    if env_health.blocked(c.sr, scope, c.now):
+        raise AutopilotError("git fetch failed lately; backing off", "fetch_failed")
+    try:
+        base = _clone_run_dir(repo, path, branch)
+    except AutopilotError as exc:
+        if exc.code == "fetch_failed":
+            env_health.report(c.sr, scope, "transient", "fetch_failed", "check", c.now, c.sched_cfg)
+        raise
+    env_health.clear(c.sr, scope)
+    return base
 
 
 def _clone_run_dir(repo: Path, path: Path, branch: str) -> str:
@@ -1372,7 +1427,7 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     key = _slug(str(item.get("alias") or item["id"]))
     branch = f"autopilot/{key}"
     path = (ap_dir(c.sr) / "worktrees").resolve() / f"{_slug(item['repos'][0])}-{key}-{row['run_id'][-6:]}"
-    ap["base"] = _clone_run_dir(repo, path, branch)
+    ap["base"] = _clone_checked(c, repo, path, branch)
     sa["directory_id"] = _directory_id(path)
     if not sa["directory_id"]:
         raise AutopilotError("cannot identify the new run directory", "head_unreadable")
@@ -1415,7 +1470,7 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     key = _slug(str(item.get("alias") or item["id"]))
     branch = f"autopilot/repro-{key}"
     path = (ap_dir(c.sr) / "worktrees").resolve() / f"{_slug(item['repos'][0])}-repro-{key}-{row['run_id'][-6:]}"
-    ap["base"] = _clone_run_dir(repo, path, branch)
+    ap["base"] = _clone_checked(c, repo, path, branch)
     sa["directory_id"] = _directory_id(path)
     if not sa["directory_id"]:
         raise AutopilotError("cannot identify the new run directory", "head_unreadable")
@@ -1524,8 +1579,11 @@ def _launch_row(c: _Ctx, row: dict) -> str:
                 _prepared_ok(c, ap)
             c.out["started"].append({"run_id": row["run_id"], "mode": "start"})
     except AutopilotError as exc:
+        if exc.code == "fetch_failed" and "repro" in ap:  # nothing happened: the caller gives the attempt back
+            c.store.delete_run(row["run_id"], ("running",))
+            return "no_slot"
         if "item" in ap and exc.code in ("item_not_ready", "no_repo", "no_remote_branch", "clone_failed",
-                                         "intake_start_failed"):
+                                         "intake_start_failed", "fetch_failed"):
             c.store.delete_run(row["run_id"], ("running",))
             c.out["skipped"].append({"item": ap["item"]["id"], "reason": exc.code})
             _prepare_failed(c, row, ap["item"]["id"], exc.code)
@@ -1573,7 +1631,7 @@ def _prepared_ok(c: _Ctx, ap: dict) -> None:
 def _prepare_failed(c: _Ctx, row: dict, item_id: str, code: str) -> None:
     """Count a clone or prepare failure; the third in a row asks the owner once and stops retrying
     the item until that item is closed. A readiness or repository problem is not counted."""
-    if code in ("item_not_ready", "no_repo"):
+    if code in ("item_not_ready", "no_repo", "fetch_failed"):  # fetch_failed backs off in `env_health`
         return
     data = _load_failures(c.sr)
     rec = data.setdefault(item_id, {"count": 0})
@@ -2039,7 +2097,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
     rows are `quota_runs`' and never touched here."""
     for status in ("ready", "manual", "waiting"):
         for row in _rows(store, status):
-            if status == "waiting" and row.get("wait_reason") == "quota":
+            if status == "waiting" and row.get("wait_reason") in TIMED_WAITS:
                 continue
             sa = _sa(row)
             ap = _ap(sa)
@@ -2355,6 +2413,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
         _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept)
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
+        _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
         _phase(out, sr, "obsolete", _close_obsolete, sr, store, out)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)

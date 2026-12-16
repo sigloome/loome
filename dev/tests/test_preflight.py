@@ -39,8 +39,8 @@ NET_FAIL = Preflight(False, "transient", "network")
 
 def rejected(code="model_not_found", **kw):
     """A run the host turned down before it did anything (session id only)."""
-    kw.setdefault("session_id", "s-rej")
-    return RunnerResult("", status="failed", is_error=True, exit_code=1, error_code=code,
+    kw = {"text": "", "session_id": "s-rej", **kw}
+    return RunnerResult(status="failed", is_error=True, exit_code=1, error_code=code,
                         error_message="rejected", **kw)
 
 
