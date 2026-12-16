@@ -2250,6 +2250,7 @@ def run_landscape(a):
         warnings.extend(more)
     except Exception as exc:  # noqa: BLE001 - one unreadable source must not hide the page
         snap["warnings"].append(f"branches: {type(exc).__name__}: {exc}")
+        warnings.append(snap["warnings"][-1])
     out = Path(a.out).expanduser() if a.out else landscape.default_page_path(sr)
     return landscape.render_page(snap, out, warnings), warnings
 

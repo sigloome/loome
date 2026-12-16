@@ -598,6 +598,30 @@ class ReviewFindingTests(BranchesCase):
         for name in files:
             self.reviewed(name, "ignored_files")
 
+    def test_only_known_build_files_in_output_folders_go(self):
+        """Names are free text, so the kind of file decides: what no build tool is known to write is shown to a person."""
+        odd = {"o1": "dist/invoice.png", "o2": "dist/backup.tar.gz", "o3": "dist/data", "o4": "dist/target/hand.xml"}
+        fine = {"f1": "dist/a/app.js.map", "f2": "dist/target/classes/ReportMapper.xml", "f3": "dist/.cache/x/report.json"}
+        for name, f in {**odd, **fine}.items():
+            p = self.worktree(name) / f
+            p.parent.mkdir(parents=True)
+            p.write_text("x")
+        self.plan()
+        for name in odd:
+            self.reviewed(name, "ignored_files")
+        for name in fine:
+            self.assertEqual(self.verdict(name), "cleanable", self.items[name]["reasons"])
+
+    def test_a_broken_record_line_does_not_stop_a_restore(self):
+        self.worktree("done")
+        self.plan()
+        out = self.clean()["data"]
+        with open(out["record"], "a", encoding="utf-8") as fh:
+            fh.write('{"repo": "ap')
+        back = self.cli("branches", "restore", out["record_id"])
+        self.assertEqual(back["data"]["results"][0]["result"], "restored")
+        self.assertIn("1", " ".join(back["warnings"]))
+
     def test_a_folder_git_left_behind_is_reported_as_such(self):
         stuck = self.worktree("done") / "node_modules/pkg"
         stuck.mkdir(parents=True)

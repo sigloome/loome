@@ -61,19 +61,16 @@ RECORD_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
 # Ignored files that a build or an install makes again. Anything else that git ignores is shown to a person.
 DEPENDENCY_DIRS = {"node_modules", ".pnpm-store", ".venv", "venv", "__pycache__", ".gradle", "Pods",
                    ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-OUTPUT_DIRS = {"dist", "build", "target", "out", "coverage", ".nyc_output", ".next", ".nuxt", ".vite", ".turbo",
-               ".cache", ".parcel-cache", ".swc", ".expo", "DerivedData"}
 REBUILT_FILES = (".DS_Store", "*.pyc", "*.class", "*.tsbuildinfo", ".eslintcache", ".stylelintcache")
-# Output folders are made again as a whole, except what looks like a document, evidence or a secret in them.
-TEST_REPORT_DIRS = {"surefire-reports", "failsafe-reports"}
-PRECIOUS_WORDS = ("report", "screenshot", "secret", "credential", "证据", "报告", "截图", "验收")
-KEY_FILES = (".pem", ".key", ".p12", ".jks", ".keystore")
-KEY_NAMES = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", ".npmrc", ".pgpass", "credentials")
-PERSONAL_FILES = (".md", ".doc", ".docx", ".xls", ".xlsx", ".pptx", ".mp4", ".mov", ".webm", ".har", ".db", ".sqlite",
-                  ".sqlite3")  # builds rarely write these
-DOCUMENTS = (".md", ".html", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".pptx", ".csv", ".png", ".jpg", ".jpeg", ".gif",
-             ".webp", ".json", ".jsonl", ".yaml", ".yml", ".txt", ".log", ".xml", ".har", ".zip", ".mp4", ".mov", ".webm")
-EVIDENCE_DIRS = {"report", "reports", "screenshots", "playwright-report", "test-results", "证据", "报告", "截图"}
+# In an output folder only the kinds of file that compilers and bundlers write count as made again. A document, picture,
+# archive or file of an unknown kind is shown to a person, whatever its name; `rebuilt` can name more.
+BUILD_FILES = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".map", ".css", ".scss", ".less", ".wxss", ".wxml", ".wxs",
+               ".class", ".jar", ".war", ".jar.original", ".war.original", ".o", ".a", ".so", ".dylib", ".wasm", ".woff",
+               ".woff2", ".ttf", ".otf", ".eot", ".tsbuildinfo", ".pyc")
+TOOL_DIRS = {".nyc_output", ".next", ".nuxt", ".vite", ".turbo", ".cache", ".parcel-cache", ".swc", ".expo", "DerivedData"}
+MAVEN_DIRS = {"classes", "test-classes", "generated-sources", "generated-test-sources", "maven-status", "maven-archiver",
+              "surefire-reports", "failsafe-reports"}  # under `target`
+OUTPUT_DIRS = {"dist", "build", "target", "out", "coverage", *TOOL_DIRS}
 
 TEXT = {
     "protected": "主干、集成分支、受保护分支或当前检出的分支", "excluded": "本次指定排除", "process": "有进程正在使用",
@@ -480,16 +477,17 @@ def _why(code: str, detail: str = "") -> dict:
 # -- one worktree --------------------------------------------------------------------------------
 
 
-def _precious(parts: list[str]) -> bool:
-    """A file in an output folder (path parts below the worktree) that looks put there by a person or a check."""
-    *above, name = [p.lower() for p in parts]
-    if name.startswith(".env") or name in KEY_NAMES or name.endswith(KEY_FILES) or any("evidence" in p for p in (*above, name)):
-        return True
-    if not name.endswith((*DOCUMENTS, *PERSONAL_FILES)) or set(above) & TEST_REPORT_DIRS:
+def _made_again(parts: list[str]) -> bool:
+    """Whether a build writes this file (path parts below the worktree) of an output folder."""
+    *above, name = parts
+    if name.lower().startswith(".env"):
         return False
-    if any(a == "target" and b in ("classes", "test-classes") for a, b in zip(above, above[1:])):  # copied sources
-        return False
-    return name.endswith(PERSONAL_FILES) or any(w in name for w in PRECIOUS_WORDS) or bool(set(above) & EVIDENCE_DIRS)
+    return (name.lower().endswith(BUILD_FILES) or any(fnmatch.fnmatchcase(name, g) for g in REBUILT_FILES)
+            or bool(set(above) & TOOL_DIRS) or any(a == "target" and b in MAVEN_DIRS for a, b in zip(above, above[1:])))
+
+
+def _is_rebuilt(rel: str, rebuilt: Iterable[str]) -> bool:
+    return any(fnmatch.fnmatchcase(rel, p) for g in rebuilt for p in (g, g + "/*", "*/" + g))
 
 
 def _raise(exc: OSError) -> None:
@@ -505,8 +503,7 @@ def _ignored_odd(root: Path, rel: str, rebuilt: Iterable[str]) -> list[str]:
         return []
     if name.lower().startswith(".env"):
         return [rel]
-    if any(fnmatch.fnmatchcase(rel, g) or fnmatch.fnmatchcase(rel, g + "/*") or fnmatch.fnmatchcase(rel, "*/" + g)
-           for g in rebuilt) or any(fnmatch.fnmatchcase(name, g) for g in REBUILT_FILES):
+    if _is_rebuilt(rel, rebuilt) or any(fnmatch.fnmatchcase(name, g) for g in REBUILT_FILES):
         return []
     folder = top.is_dir() and not top.is_symlink()
     if not any(p in OUTPUT_DIRS for p in parts):
@@ -514,12 +511,12 @@ def _ignored_odd(root: Path, rel: str, rebuilt: Iterable[str]) -> list[str]:
         return [x for e in sorted(os.scandir(top), key=lambda e: e.name)
                 for x in _ignored_odd(root, f"{rel}/{e.name}", rebuilt)] if folder else [rel]
     if not folder:
-        return [rel] if _precious(parts) else []
+        return [] if _made_again(parts) else [rel]
     for here, dirs, files in os.walk(top, onerror=_raise):
         dirs[:] = [d for d in dirs if d not in DEPENDENCY_DIRS]
         at = Path(here).relative_to(root)
         for n in files:
-            if _precious([*at.parts, n]):
+            if not _made_again([*at.parts, n]) and not (_is_rebuilt(str(at / n), rebuilt) and not n.lower().startswith(".env")):
                 return [str(at / n)]
     return []
 
@@ -566,7 +563,7 @@ def worktree_reasons(wt: dict, rebuilt: Iterable[str] = ()) -> list[dict]:
                 os.path.lexists(path / m) and ((path / m).is_symlink() or os.listdir(path / m)) for m in modules):
             return [_why("submodule")]
         odd = sorted({o for x in ignored.stdout.split("\0") if x for o in _ignored_odd(path, x, rebuilt)})
-        inner = None if odd else next(filter(None, (_inner_repo(path, x) for x in ignored.stdout.split("\0") if x)), None)
+        inner = next(filter(None, (_inner_repo(path, x) for x in ignored.stdout.split("\0") if x)), None)
     except OSError as exc:
         return [_why("unreadable", str(exc)[:200])]
     if inner:
@@ -1039,9 +1036,13 @@ def restore(sr: Path, record_id: str, branches: list[str] | None = None) -> tupl
     if not path.is_file():
         raise BranchesError(f"no cleanup record {path}", "usage")
     rows: dict[str, dict] = {}
+    broken = 0
     for line in path.read_text(encoding="utf-8").splitlines():
-        row = json.loads(line)
-        rows[row["common"] + "\0" + row["saved_ref"]] = row
+        try:
+            row = json.loads(line)
+            rows[row["common"] + "\0" + row["saved_ref"]] = row
+        except (ValueError, KeyError, TypeError):  # cut off by a crash; the item's earlier line still counts
+            broken += 1
     chosen = [r for r in rows.values() if not branches or r["branch"] in branches]
     if not chosen:
         raise BranchesError("the record has no such branch", "usage")
@@ -1052,7 +1053,7 @@ def restore(sr: Path, record_id: str, branches: list[str] | None = None) -> tupl
     out = {"record_id": record_id, "results": results}
     if any(r["result"] == "failed" for r in results):
         raise BranchesError("some items could not be restored", "partial", **out)
-    return out, []
+    return out, [f"{broken} unreadable line(s) in {path} were skipped"] if broken else []
 
 
 def _bring_back(row: dict) -> dict:
