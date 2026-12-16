@@ -78,12 +78,14 @@ class GateRunTestCase(TestsTestCase):
         return subprocess.run(["git", *args], cwd=self.repo, env=self.env, check=True,
                               capture_output=True, text=True).stdout.strip()
 
-    def blocked(self, items, **kw):
-        err = self.fails("gate", "check", "--evidence", self.evidence(items, **kw), code=1, error="gate")
+    def blocked(self, items, roots=(), **kw):
+        extra = [a for r in roots for a in ("--root", r)]
+        err = self.fails("gate", "check", "--evidence", self.evidence(items, **kw), *extra, code=1, error="gate")
         return err["message"]
 
-    def passes(self, items, **kw):
-        return self.ok("gate", "check", "--evidence", self.evidence(items, **kw))["message"]
+    def passes(self, items, roots=(), **kw):
+        extra = [a for r in roots for a in ("--root", r)]
+        return self.ok("gate", "check", "--evidence", self.evidence(items, **kw), *extra)["message"]
 
 
 class TestsGateTests(GateRunTestCase):
@@ -308,27 +310,70 @@ class CommitTimeTests(GateRunTestCase):
                         f"print({verdict!r}); sys.exit({0 if verdict.startswith('PASS') else 1})\n")
         return path
 
-    def test_a_checker_that_does_not_know_the_flag_gives_its_own_verdict(self):
-        """A project's older check_gate.py must neither block every commit nor let every commit pass."""
-        self.put_evidence("TR-00000000")
-        for verdict, expected in (("PASS verified: x", 0), ("BLOCK verified: older checker says no", 2)):
-            with mock.patch.object(self.hook, "gate_checker", return_value=self.old_checker(verdict)):
-                code, msg = self.hook_says()
-            self.assertEqual(code, expected, msg)
-        crash = self.tmp / "crash.py"
-        crash.write_text("raise SystemExit(5)\n")
-        with mock.patch.object(self.hook, "gate_checker", return_value=crash):
-            self.assertEqual(self.hook_says()[0], 0)  # a crashing checker is still allowed, as before
+    def spy(self, name, first, second=None, log=None):
+        """A checker that records its arguments and exits as told on the first call (and the second)."""
+        path = self.tmp / name
+        log = log or self.tmp / f"{name}.log"
+        path.write_text("import os, sys\n"
+                        f"open({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + ' @' + os.getcwd() + '\\n')\n"
+                        f"calls = len(open({str(log)!r}).read().splitlines())\n"
+                        f"code, out, err = ({first!r} if calls == 1 else {(second or first)!r})\n"
+                        "print(out); sys.stderr.write(err); sys.exit(code)\n")
+        return path, log
 
-    def test_the_checker_runs_in_the_commits_repository(self):
-        """TG12: `git -C <repo> commit` from another directory is judged as it is inside <repo>."""
+    def test_old_checkers_are_rerun_without_the_new_arguments(self):
+        """TG14: after any exit that is not a verdict (exit 1 with a BLOCK line, or 0), run it as on main."""
         self.put_evidence("TR-00000000")
-        probe = self.tmp / "probe.py"
-        probe.write_text("import os, sys\n"
-                         f"ok = os.path.realpath(os.getcwd()) == os.path.realpath({str(self.repo)!r})\n"
-                         "print('PASS x' if ok else 'BLOCK wrong cwd ' + os.getcwd()); sys.exit(0 if ok else 1)\n")
-        with mock.patch.object(self.hook, "gate_checker", return_value=probe):
-            code, msg = self.hook_says()
+        cases = {
+            "usage": ((2, "", "usage: x\nerror: unrecognized arguments: --commit-time --root"), (0, "PASS verified: x", ""), 0),
+            "other wording": ((2, "", "bad option"), (1, "BLOCK verified: older says no", ""), 2),
+            "exit 1 on unknown arguments": ((1, "", "no such option"), (0, "PASS verified: x", ""), 0),
+            "a verdict is not rerun": ((1, "BLOCK verified: no", ""), (0, "PASS verified: x", ""), 2),
+            "a crash stays allowed": ((5, "", "boom"), (5, "", "boom"), 0),
+        }
+        for name, (first, second, expected) in cases.items():
+            checker, log = self.spy(name.replace(" ", "_") + ".py", first, second)
+            with mock.patch.object(self.hook, "gate_checker", return_value=checker):
+                code, msg = self.hook_says()
+            calls = log.read_text().splitlines()
+            self.assertEqual(code, expected, f"{name}: {msg}")
+            self.assertIn("--commit-time", calls[0], name)
+            self.assertIn(f"--root {self.repo}", calls[0], name)
+            if name == "a verdict is not rerun":
+                self.assertEqual(len(calls), 1)
+            else:
+                self.assertEqual(len(calls), 2, name)
+                self.assertNotIn("--commit-time", calls[1], name)
+                self.assertNotIn("--root", calls[1], name)
+
+    def test_the_checker_keeps_the_working_directory_and_gets_the_repository_as_an_argument(self):
+        self.put_evidence("TR-00000000")
+        checker, log = self.spy("cwd.py", (0, "PASS verified: x", ""))
+        with mock.patch.object(self.hook, "gate_checker", return_value=checker):
+            self.assertEqual(self.hook_says()[0], 0)
+        line = log.read_text().splitlines()[0]
+        self.assertNotIn(f"@{self.repo}", line)
+        self.assertIn(f"--root {self.repo}", line)
+
+    def test_a_commit_from_outside_uses_the_exception_and_a_removed_worktree(self):
+        """TG12 still holds: `git -C <repo> commit` from elsewhere, judged by the target repository."""
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.tmp)
+        path = self.repo / ".loome" / "config" / "project.json"
+        conf = json.loads(path.read_text(encoding="utf-8"))
+        conf["delivery"]["tests"] = {}
+        write_json(path, conf)
+        body = {"requirement_id": self.it["alias"], "phase": "verified", "branches": ["feat/r1"],
+                "evidence": {"tests": self.passed(repo="docs-site", exception=ExceptionTests.EXC),
+                             "review": self.passed(), "render": self.passed(no_ui_reason="none")}}
+        write_json(self.state / "requirements" / "R1" / "gate-evidence.json", body)
+        self.assertEqual(self.hook_says()[0], 0)
+        tree = self.tmp / "wt"
+        self.git("worktree", "add", "-q", "--detach", str(tree))
+        alias = self.forge(root=str(tree))
+        self.git("worktree", "remove", "--force", str(tree))
+        self.put_evidence(alias)
+        code, msg = self.hook_says()
         self.assertEqual(code, 0, msg)
 
     def test_commits_without_evidence_and_other_commands_behave_as_before(self):
@@ -376,9 +421,11 @@ class FailClosedAndMultiRepoTests(GateRunTestCase):
         self.assertIn("web", msg)
         self.assertIn("fingerprints", msg)
         exc = {**self.EXC, "repo": "web"}
-        self.assertIn("PASS", self.passes({"tests": self.repos("app", "web", runs=[app], exception=exc)}))
+        self.assertIn("PASS", self.passes({"tests": self.repos("app", "web", runs=[app], exception=exc)},
+                                          roots=(f"app={self.repo}",)))
         web = self.forge(repo="web")
-        self.assertIn("PASS", self.passes({"tests": self.repos("app", "web", runs=[app, web])}))
+        roots = (f"app={self.repo}", f"web={self.repo}")
+        self.assertIn("PASS", self.passes({"tests": self.repos("app", "web", runs=[app, web])}, roots=roots))
         # An exception for a repo that has a registered command is refused (app is registered).
         bad = {**self.EXC, "repo": "app"}
         self.assertIn("registered", self.blocked({"tests": self.repos("app", "web", runs=[web], exception=bad)}))
@@ -536,9 +583,9 @@ class OtherCheckoutTests(GateRunTestCase):
         err = self.fails("gate", "check", "--evidence", path, code=1, error="gate")
         self.assertIn("another checkout", err["message"])
 
-    def test_an_unrelated_directory_and_a_worktree_still_work(self):
+    def test_an_unrelated_directory_with_root_and_a_worktree_still_work(self):
         path = self.evidence({"tests": self.passed(runs=[self.alias])})
-        rc, env = self.run_cli("gate", "check", "--evidence", path, cwd=self.tmp)
+        rc, env = self.run_cli("gate", "check", "--evidence", path, "--root", str(self.repo), cwd=self.tmp)
         self.assertEqual(rc, 0, env)
         tree = self.tmp / "wt"
         self.git("worktree", "add", "-q", "--detach", str(tree))
@@ -570,22 +617,28 @@ class OtherCheckoutTests(GateRunTestCase):
         path = self.evidence({"tests": self.passed(runs=[alias])})
         self.assertIn("another checkout", self.fails("gate", "check", "--evidence", path, code=1)["message"])
 
-    def test_nothing_to_compare_is_shown_for_check_and_blocks_advance(self):
+    def test_a_run_compared_with_nothing_blocks_in_every_strict_check(self):
         path = self.evidence({"tests": self.passed(runs=[self.alias])})
         rc, env = self.run_cli("gate", "check", "--evidence", path, cwd=self.tmp)
-        self.assertEqual(rc, 0, env)
-        self.assertIn("could not be compared", env["data"]["message"])
-        self.assertEqual(self.run_cli("gate", "check", "--evidence", path, cwd=self.tmp, )[0], 0)
-        rc, env = self.run_cli("gate", "check", "--evidence", path, "--root", str(self.repo), cwd=self.tmp)
-        self.assertNotIn("could not be compared", env["data"]["message"])
-        self.data_cli("update", self.it["alias"], "--data", json.dumps({"phase": "implementing"}))
-        advance = ("gate", "advance", self.it["alias"], "--phase", "verified", "--evidence", path, "--by", "agent")
-        rc, env = self.run_cli(*advance, cwd=self.tmp)
         self.assertEqual(rc, 1, env)
         self.assertIn("--root", env["error"]["message"])
+        self.assertEqual(self.run_cli("gate", "check", "--evidence", path, "--root", str(self.repo), cwd=self.tmp)[0], 0)
+        self.data_cli("update", self.it["alias"], "--data", json.dumps({"phase": "implementing"}))
+        advance = ("gate", "advance", self.it["alias"], "--phase", "verified", "--evidence", path, "--by", "agent")
+        self.assertEqual(self.run_cli(*advance, cwd=self.tmp)[0], 1)
         self.assertEqual(self.run_cli(*advance, "--root", str(self.repo), cwd=self.tmp)[0], 0)
 
-    def test_several_repos_skip_the_comparison_when_the_checkout_is_another_repo(self):
+    def test_check_gate_py_takes_the_same_root_option(self):
+        path = self.evidence({"tests": self.passed(runs=[self.alias])})
+        run = lambda *a: subprocess.run([sys.executable, "-B", str(CHECKER), "--evidence", path, *a], cwd=self.tmp,
+                                        env=self.env, capture_output=True, text=True)
+        out = run()
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertIn("--root", out.stdout)
+        self.assertEqual(run("--root", str(self.repo)).returncode, 0)
+        self.assertEqual(run("--commit-time").returncode, 0)  # the hook's mode compares nothing it cannot reach
+
+    def test_several_repos_each_need_a_checkout_given_or_registered(self):
         other = self.tmp / "other"
         other.mkdir()
         for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
@@ -594,8 +647,17 @@ class OtherCheckoutTests(GateRunTestCase):
         app, web = self.forge(repo="app", root=str(self.repo)), self.forge(repo="web", root=str(self.repo))
         path = self.evidence({"tests": self.passed(fingerprints={"app": "f" * 8, "web": "f" * 8}, runs=[app, web])})
         rc, env = self.run_cli("gate", "check", "--evidence", path, cwd=other)
-        self.assertEqual(rc, 0, env)
-        self.assertNotIn("could not be compared", env["data"]["message"])
+        self.assertEqual(rc, 1, env)
+        self.assertIn("<repo>=<checkout>", env["error"]["message"])
+        both = ("--root", f"app={self.repo}", "--root", f"web={self.repo}")
+        self.assertEqual(self.run_cli("gate", "check", "--evidence", path, *both, cwd=other)[0], 0)
+        conf = self.repo / ".loome" / "config" / "project.json"
+        data = json.loads(conf.read_text(encoding="utf-8"))
+        data["delivery"]["tests"]["web"] = {"checkout": "."}
+        data["delivery"]["tests"]["app"]["checkout"] = "."
+        write_json(conf, data)
+        self.env["LOOME_PROJECT_CONFIG"] = str(conf)
+        self.assertEqual(self.run_cli("gate", "check", "--evidence", path, cwd=other)[0], 0)
 
     def test_a_deleted_checkout_is_judged_against_the_current_one_or_named(self):
         gone = self.tmp / "gone"
@@ -703,6 +765,24 @@ class LatePhaseTests(GateRunTestCase):
         self.no_(self.run_work, landed)
         self.ok_(self.forge(commit=landed), landed)
 
+    def test_a_follow_up_commit_names_the_implementing_route(self):
+        self.write("src/late.py", "y = 1\n")
+        self.commit("after the run")
+        late = self.sha()
+        self.ff()
+        rc, env = self.gate(self.run_work, late)
+        self.assertIn("implementing", env["error"]["message"])
+
+    def test_a_leftover_branch_after_a_squash_names_the_step(self):
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--squash", "feat/r1")
+        self.commit("squashed")
+        squash = self.sha()
+        rc, env = self.gate(self.forge(commit=squash), squash)
+        self.assertEqual(rc, 1, env)
+        self.assertIn("git branch -D feat/r1", env["error"]["message"])
+        self.assertNotIn("not complete", env["error"]["message"])
+
     def test_a_feature_branch_that_still_exists_must_be_in_the_target(self):
         self.no_(self.forge(commit=self.base), self.base, "feat/r1")
 
@@ -713,6 +793,121 @@ class LatePhaseTests(GateRunTestCase):
                                self.evidence({"tests": self.passed(runs=[self.run_work])}))
         self.assertEqual(rc, 1)
         self.assertIn("feat/r1", env["error"]["message"])
+
+
+class TwoReposTestCase(GateRunTestCase):
+    """Repo `app` is self.repo; repo `web` is another repository with its own branch of the same name."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(".gitignore", "local/\n")
+        self.commit("ignore state")
+        self.git("branch", "main")
+        self.write("src/work.py", "x = 1\n")
+        self.commit("work")
+        self.app_work = self.git_out("rev-parse", "HEAD")
+        self.web = self.tmp / "web"
+        self.web.mkdir()
+        self.wg("init", "-q", "-b", "main")
+        self.wg("commit", "-q", "--allow-empty", "-m", "base")
+        self.wg("checkout", "-q", "-b", "feat/r1")
+        (self.web / "w.py").write_text("w = 1\n")
+        self.wg("add", "-A")
+        self.wg("commit", "-q", "-m", "web work")
+        self.web_work = self.wg("rev-parse", "HEAD").stdout.strip()
+
+    def wg(self, *args, repo=None):
+        return subprocess.run(["git", "-C", str(repo or self.web), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               *args], env=self.env, check=True, capture_output=True, text=True)
+
+    def tests(self, *runs):
+        return self.passed(fingerprints={"app": "f" * 8, "web": "f" * 8}, runs=list(runs))
+
+
+class MultiRepoLateTests(TwoReposTestCase):
+    """TG13: with several repos `merge.repos.<repo>` carries each repo's landed commit (and target)."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_app = self.forge(repo="app", commit=self.app_work)
+        self.run_web = self.forge(repo="web", root=str(self.web), commit=self.web_work)
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "feat/r1")
+        self.git("branch", "-D", "feat/r1")
+
+    def land_web(self, target="main"):
+        if target != "main":
+            self.wg("checkout", "-q", "-b", target, "main")
+        else:
+            self.wg("checkout", "-q", "main")
+        self.wg("merge", "-q", "--ff-only", "feat/r1")
+        self.wg("branch", "-D", "feat/r1")
+
+    def gate(self, merge):
+        ok = self.passed()
+        items = {"review": ok, "specs": ok, "render": self.passed(no_ui_reason="x"),
+                 "design_check": self.passed(no_ui_reason="x"), "proposals": self.passed(no_ui_reason="x"),
+                 "test_deploy": ok, "human_acceptance": {**ok, "person": "alice", "confirmed_at": "2026-12-16"},
+                 "merge": self.passed(**merge), "tests": self.tests(self.run_app, self.run_web)}
+        return self.run_cli("gate", "check", "--evidence", self.evidence(items, phase="merged"))
+
+    def test_the_per_repo_form_passes_and_judges_each_run_by_its_own_entry(self):
+        self.land_web()
+        rc, env = self.gate({"repos": {"app": {"commit": self.app_work}, "web": {"commit": self.web_work}}})
+        self.assertEqual(rc, 0, env)
+        rc, env = self.gate({"repos": {"app": {"commit": self.web_work}, "web": {"commit": self.web_work}}})
+        self.assertEqual(rc, 1, env)  # app's entry names a commit that is not in app
+
+    def test_the_message_prints_the_missing_shape(self):
+        self.land_web()
+        rc, env = self.gate({"commit": self.app_work})
+        self.assertEqual(rc, 1, env)
+        self.assertIn("merge.repos.<repo>.commit", env["error"]["message"])
+        rc, env = self.gate({"repos": {"app": {"commit": self.app_work}}})
+        self.assertEqual(rc, 1, env)
+        self.assertIn("web", env["error"]["message"])
+        self.assertIn("merge.repos.web", env["error"]["message"])
+
+    def test_a_repo_that_merged_into_another_target_names_it(self):
+        self.land_web("release")
+        both = {"app": {"commit": self.app_work}, "web": {"commit": self.web_work}}
+        self.assertEqual(self.gate({"repos": both})[0], 1)
+        both["web"]["target"] = "release"
+        rc, env = self.gate({"repos": both})
+        self.assertEqual(rc, 0, env)
+
+
+class PerRepoCheckoutTests(TwoReposTestCase):
+    """TG7: every repo is compared with its own checkout (`--root <repo>=<checkout>`), never guessed."""
+
+    def setUp(self):
+        super().setUp()
+        self.clone = self.tmp / "webclone"
+        subprocess.run(["git", "clone", "-q", str(self.web), str(self.clone)], env=self.env, check=True,
+                       capture_output=True)
+        self.run_app = self.forge(repo="app", commit=self.app_work)
+        self.run_web = self.forge(repo="web", root=str(self.clone), commit=self.web_work)
+        self.roots = (f"app={self.repo}", f"web={self.web}")
+
+    def test_a_run_stale_against_its_repos_own_checkout_blocks(self):
+        items = {"tests": self.tests(self.run_app, self.run_web)}
+        self.assertIn("PASS", self.passes(items, roots=self.roots))
+        (self.web / "w2.py").write_text("w = 2\n")
+        self.wg("add", "-A")
+        self.wg("commit", "-q", "-m", "more web work")
+        self.assertIn("another checkout", self.blocked(items, roots=self.roots))
+
+    def test_forks_sharing_a_root_and_a_branch_name_do_not_block_each_other(self):
+        fork = self.tmp / "webfork"
+        subprocess.run(["git", "clone", "-q", str(self.web), str(fork)], env=self.env, check=True, capture_output=True)
+        (fork / "f.py").write_text("f = 1\n")
+        self.wg("add", "-A", repo=fork)
+        self.wg("commit", "-q", "-m", "fork work", repo=fork)
+        fork_tip = self.wg("rev-parse", "HEAD", repo=fork).stdout.strip()
+        app2 = self.forge(repo="app", root=str(fork), commit=fork_tip)  # the fork is "app" here, web is the other
+        items = {"tests": self.tests(app2, self.run_web)}
+        roots = (f"app={fork}", f"web={self.web}")
+        self.assertIn("PASS", self.passes(items, roots=roots))
 
 
 class NotApplicableTests(GateRunTestCase):
@@ -805,6 +1000,69 @@ class WalkTests(GateRunTestCase):
         self.assertEqual(self.adv("merged", later)[0], 0)
         later["production"] = ok
         rc, env = self.adv("released", later)
+        self.assertEqual(rc, 0, env)
+
+
+class TwoRepoWalkTests(TwoReposTestCase):
+    """A two-repo requirement from verified to released, using what the messages print."""
+
+    def test_walk(self):
+        conf = self.repo / ".loome" / "config" / "project.json"
+        data = json.loads(conf.read_text(encoding="utf-8"))
+        data["delivery"]["tests"]["app"]["checkout"] = "."
+        data["delivery"]["tests"]["web"] = {**data["delivery"]["tests"]["app"], "checkout": "../web"}
+        write_json(conf, data)
+        self.env["LOOME_PROJECT_CONFIG"] = str(conf)
+        (self.web / "tests").mkdir()
+        (self.web / "tests" / "test_w.py").write_text(
+            "import unittest\n\nclass T(unittest.TestCase):\n    def test_w(self):\n        self.assertTrue(True)\n")
+        self.wg("add", "-A")
+        self.wg("commit", "-q", "-m", "web tests")
+        self.data_cli("update", self.it["alias"], "--data", json.dumps({"phase": "implementing"}))
+        ev = self.tmp / "ev" / "gate-evidence.json"
+        ok = self.passed()
+
+        def adv(phase, items):
+            write_json(ev, {"requirement_id": self.it["alias"], "phase": phase, "branches": ["feat/r1"],
+                            "evidence": {k: (v if isinstance(v, dict) else ok) for k, v in items.items()}})
+            return self.run_cli("gate", "advance", self.it["alias"], "--phase", phase, "--evidence", str(ev),
+                                "--by", "agent")
+        base = {"review": ok, "render": self.passed(no_ui_reason="x")}
+        fp = {"app": "f" * 8, "web": "f" * 8}
+        rc, env = adv("verified", {"tests": self.passed(fingerprints=fp), **base})
+        self.assertEqual(rc, 1)
+        aliases = []
+        for command in re.findall(r"Run `([^`]+)`", env["error"]["message"]):
+            repo = re.search(r"--repo (\w+)", command).group(1)
+            cwd = self.repo if repo == "app" else self.web
+            proc = subprocess.run(shlex.split(command), cwd=cwd, env=self.env, capture_output=True, text=True)
+            run = json.loads(proc.stdout.strip().splitlines()[-1])["data"]
+            self.assertEqual(run["outcome"], "passed", proc.stdout)
+            aliases.append(run["alias"])
+        self.assertEqual(len(aliases), 2)
+        later = {"tests": self.passed(fingerprints=fp, runs=aliases), **base, "specs": ok,
+                 "design_check": self.passed(no_ui_reason="x"), "proposals": self.passed(no_ui_reason="x"),
+                 "test_deploy": ok}
+        for phase in ("verified", "mr_ready", "test_deployed"):
+            rc, env = adv(phase, later)
+            self.assertEqual(rc, 0, (phase, env))
+        later["human_acceptance"] = {**ok, "person": "alice", "confirmed_at": "2026-12-16"}
+        self.assertEqual(adv("accepted", later)[0], 0)
+        app_tip, web_tip = self.git_out("rev-parse", "HEAD"), self.wg("rev-parse", "HEAD").stdout.strip()
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "feat/r1")
+        self.git("branch", "-D", "feat/r1")
+        self.wg("checkout", "-q", "main")
+        self.wg("merge", "-q", "--ff-only", "feat/r1")
+        self.wg("branch", "-D", "feat/r1")
+        later["merge"] = self.passed()
+        rc, env = adv("merged", later)
+        self.assertEqual(rc, 1)
+        self.assertIn("merge.repos.<repo>.commit", env["error"]["message"])
+        later["merge"] = self.passed(repos={"app": {"commit": app_tip}, "web": {"commit": web_tip}})
+        self.assertEqual(adv("merged", later)[0], 0)
+        later["production"] = ok
+        rc, env = adv("released", later)
         self.assertEqual(rc, 0, env)
 
 
