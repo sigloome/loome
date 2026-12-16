@@ -189,7 +189,7 @@ def environment(source: Path, name: str, person: Path | None) -> dict:
     if prof.get("permissions") is not None:
         permissions.check(prof["permissions"], f"environment {name} permissions")
     prof["posture"] = posture.check(prof.get("posture"), name)
-    check_hosts(prof.get("hosts"), name)
+    check_hosts(prof.get("hosts"), name, source)
     enabled = prof.get("enabled")
     if enabled is not None and not (isinstance(enabled, list)
                                     and all(isinstance(n, str) for n in enabled)):
@@ -213,16 +213,17 @@ def _check_person_pipeline(source: Path, pipe, name: str) -> None:
         raise LoomeError(f"environment {name}: {'; '.join(errs)}")
 
 
-def check_hosts(hosts, name: str) -> None:
+def check_hosts(hosts, name: str, source: Path) -> None:
     """`hosts`: the user's own host settings and hooks, per adapter, as `migrate user` recorded
-    them ({"<adapter>": {"hooks": [{"event", "group"}], "settings": {...}}}); `local` only."""
+    them ({"<adapter>": {"hooks": [{"event", "group"}], "settings": {...}}}), and `permission_mode`, this host's own
+    value for the posture's shared one; `local` only."""
     if hosts is None:
         return
     if name != posture.LOOSEN_ENV:
         raise LoomeError(f"environment {name}: 'hosts' (the user's own host settings and hooks) "
                          f"is only for {posture.LOOSEN_ENV!r}")
     ok = isinstance(hosts, dict) and all(
-        isinstance(h, dict) and set(h) <= {"hooks", "settings"}
+        isinstance(h, dict) and set(h) <= {"hooks", "settings", "permission_mode"}
         and isinstance(h.get("settings", {}), dict)
         and isinstance(h.get("hooks", []), list)
         and all(isinstance(k, dict) and isinstance(k.get("event"), str)
@@ -230,7 +231,14 @@ def check_hosts(hosts, name: str) -> None:
         for h in hosts.values())
     if not ok:
         raise LoomeError(f"environment {name}: 'hosts' must be {{\"<adapter>\": {{\"hooks\": "
-                         "[{\"event\": …, \"group\": {…}}], \"settings\": {…}}}}")
+                         "[{\"event\": …, \"group\": {…}}], \"settings\": {…}, \"permission_mode\": …}}}")
+    modes = {h: v["permission_mode"] for h, v in hosts.items() if "permission_mode" in v}
+    known = {Path(s["declared_by"]).name for s in pointers.load_specs(source, user_scope())
+             if s["kind"] == "posture-host"} if modes else set()
+    for host, mode in modes.items():
+        if host not in known or mode not in posture.MODES:
+            raise LoomeError(f"environment {name}: hosts.{host}.permission_mode must be one of "
+                             f"{', '.join(posture.MODES)}, for one of {', '.join(sorted(known))}")
 
 
 _PERSON_RANK = {False: 0, "owner": 1, True: 2}  # how much of the person layer a run gets
