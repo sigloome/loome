@@ -773,15 +773,37 @@ class LatePhaseTests(GateRunTestCase):
         rc, env = self.gate(self.run_work, late)
         self.assertIn("implementing", env["error"]["message"])
 
-    def test_a_leftover_branch_after_a_squash_names_the_step(self):
+    def follow_the_message(self, landed, in_worktree=False):
+        """The branch is left behind: the block must hold no forced delete, say first that the branch has
+        commits outside the target, and then offer the recoverable rename; doing it lets the check go on."""
+        rc, env = self.gate(self.forge(commit=landed), landed)
+        self.assertEqual(rc, 1, env)
+        msg = env["error"]["message"]
+        self.assertNotIn("branch -D", msg)
+        self.assertNotIn("not complete", msg)
+        self.assertIn("git log main..feat/r1", msg)  # a real branch name, not "main, master"
+        rename = "git branch -m feat/r1 merged/feat/r1"
+        self.assertIn(rename, msg)
+        self.assertLess(msg.index("git log main..feat/r1"), msg.index(rename))
+        self.assertLess(msg.index("not in main"), msg.index(rename))
+        if in_worktree:
+            self.git("worktree", "add", "-q", str(self.tmp / "wt-feat"), "feat/r1")
+        self.git(*rename.split()[1:])
+        self.ok_(self.forge(commit=landed), landed)
+
+    def test_a_leftover_branch_after_a_squash_names_the_conditions_then_a_rename(self):
         self.git("checkout", "-q", "main")
         self.git("merge", "-q", "--squash", "feat/r1")
         self.commit("squashed")
-        squash = self.sha()
-        rc, env = self.gate(self.forge(commit=squash), squash)
-        self.assertEqual(rc, 1, env)
-        self.assertIn("git branch -D feat/r1", env["error"]["message"])
-        self.assertNotIn("not complete", env["error"]["message"])
+        self.follow_the_message(self.sha())
+
+    def test_a_leftover_branch_after_a_rebase_merge_and_in_a_worktree(self):
+        self.git("checkout", "-q", "-b", "rebased", self.base)
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "cherry-pick", "-x", self.work)
+        landed = self.sha()
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "rebased")
+        self.follow_the_message(landed, in_worktree=True)
 
     def test_a_feature_branch_that_still_exists_must_be_in_the_target(self):
         self.no_(self.forge(commit=self.base), self.base, "feat/r1")
