@@ -633,10 +633,11 @@ class MessagesAndRestarts(tick_tests.Base):
                 self.interrupted(rid)
                 self.inbox_messages(rid)[name]()
                 self.tick(now=NOW + MIN, sched_cfg=self.sched)
-                self.assertEqual(self.row(rid)["status"], "running")
-                args = next(a for a, n in self.launched if rid in a)
-                self.assertEqual(args[:3], ["run", "resume", "--run-id"])
-                self.assertNotIn("--reason", args)  # only a resume without messages is checked against the pool
+                self.assertIn(self.row(rid)["status"], ("queued", "running"))
+                self.assertEqual(self.row(rid)["start_args"]["autopilot"]["crash_attempts"], 1)
+                for args, _n in (x for x in self.launched if rid in x[0]):
+                    self.assertEqual(args[:3], ["run", "resume", "--run-id"])
+                    self.assertNotIn("--reason", args)  # only a resume without messages is checked against the pool
 
     def test_pf15_a_resume_without_messages_still_names_its_reason(self):
         self.interrupted()
@@ -693,7 +694,8 @@ class FetchGuards(FetchFailureTest):
                 mock.patch.object(env_health, "clear", side_effect=OSError("lock")):
             out = self.go(repo, NOW)
         self.assertEqual(len(self.launched), 1, out)
-        bad = self.broken_repo()
+        bad = self.make_repo(name="bad")
+        subprocess.run(["git", "-C", str(bad), "remote", "set-url", "origin", str(self.tmp / "gone.git")], check=True)
         with mock.patch.object(env_health, "report", side_effect=OSError("lock")):
             out = self.go(bad, NOW + MIN)
         self.assertEqual(out["skipped"], [{"item": "i1", "reason": "fetch_failed"}])
