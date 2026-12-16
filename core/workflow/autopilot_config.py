@@ -63,11 +63,12 @@ def parse_slot(kind: str, value: Any) -> dict[str, Any]:
     `min` defaults to the kind's default limit. Raises AutopilotConfigError with the reason.
     """
     where = f"slots.{kind}"
-    if isinstance(value, bool) or not isinstance(value, (int, dict)):
-        raise AutopilotConfigError(f"{where} must be an integer or an object with mode \"auto\", "
-                                   f"got {type(value).__name__}")
-    if isinstance(value, int):
-        return {"mode": "fixed", "n": value}
+    if not isinstance(value, dict):
+        try:  # the fixed form keeps exactly what `int()` accepted before auto existed ("2", 2.0, true)
+            return {"mode": "fixed", "n": int(value)}
+        except (TypeError, ValueError, OverflowError):
+            raise AutopilotConfigError(f"{where} must be an integer or an object with mode \"auto\", "
+                                       f"got {value!r}") from None
     for key, item in value.items():
         want = SLOT_AUTO_KEYS.get(key)
         if want is None:

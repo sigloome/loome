@@ -135,12 +135,25 @@ def _fmt_gib(value: float) -> str:
     return f"{value / GIB:.1f} GiB"
 
 
-def _epoch(now: Any) -> float:
+def epoch(now: Any) -> float:
+    """Seconds since the epoch for a datetime, a number or None (now)."""
     if now is None:
         return time.time()
     if isinstance(now, datetime):
         return now.timestamp()
     return float(now)
+
+
+_epoch = epoch
+
+
+def swap_window_samples(samples: list[dict[str, Any]], t_now: float, window_s: float) -> list[dict[str, Any]]:
+    """Baseline candidates for swap growth: the newest sample older than the window (so sparse ticks
+    still have a reference) plus every sample inside it."""
+    cutoff = t_now - window_s
+    inside = [s for s in samples if cutoff <= s["t"] <= t_now]
+    before = [s for s in samples if s["t"] < cutoff]
+    return ([max(before, key=lambda s: s["t"])] if before else []) + inside
 
 
 def _num(value: Any, name: str) -> float:
@@ -209,10 +222,7 @@ def _evaluate(
                 samples = []
             else:
                 samples = _load_samples(path)
-            cutoff = t_now - window
-            inside = [s for s in samples if cutoff <= s["t"] <= t_now]
-            before = [s for s in samples if s["t"] < cutoff]
-            kept = ([max(before, key=lambda s: s["t"])] if before else []) + inside
+            kept = swap_window_samples(samples, t_now, window)
             if kept:
                 base = min(kept, key=lambda s: s["swap_used"])
                 growth = swap - base["swap_used"]
@@ -305,7 +315,7 @@ def early_pressure(
     signs: list[str] = []
     try:
         pressure = readings.get("pressure")
-        if pressure in _PRESSURE_RANK and _PRESSURE_RANK[pressure] >= _PRESSURE_RANK["warning"]:
+        if cfg.get("pause_on_pressure") not in (None, "off") and pressure in _PRESSURE_RANK and _PRESSURE_RANK[pressure] >= _PRESSURE_RANK["warning"]:
             signs.append(f"memory pressure is {pressure}")
         comp_pct, compressed, ram = cfg.get("compressed_max_pct_of_ram"), readings.get("compressed"), readings.get("ram")
         if comp_pct is not None and compressed is not None and ram:
@@ -315,11 +325,8 @@ def early_pressure(
         if growth_gib is not None and swap is not None:
             path = _samples_path(Path(state_root))
             samples = [] if path.is_symlink() else _load_samples(path)
-            t_now = _epoch(now)
-            cutoff = t_now - _num(cfg.get("swap_window_min"), "swap_window_min") * 60
-            before = [s for s in samples if s["t"] < cutoff]
-            kept = ([max(before, key=lambda s: s["t"])] if before else []) + [
-                s for s in samples if cutoff <= s["t"] <= t_now]
+            kept = swap_window_samples(samples, epoch(now),
+                                       _num(cfg.get("swap_window_min"), "swap_window_min") * 60)
             if kept:
                 growth = int(_num(swap, "swap_used")) - min(s["swap_used"] for s in kept)
                 if growth >= 0.5 * _num(growth_gib, "swap_growth_gib") * GIB:

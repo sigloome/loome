@@ -11,16 +11,21 @@ needed:
   `default_run_gib` estimate until `min_samples` runs were measured. RAM comes from the admission
   readings (`ram`); without it the layer does not bind.
 - feedback: an additive-increase, multiplicative-decrease level kept in `slot-sizing.json`. It starts
-  at `min`; every tick that admits with no early pressure sign counts as healthy, and
-  `grow_after_ticks` healthy ticks in a row raise it by one (up to `max`). An early sign
-  (`admission.early_pressure`) or a denied admission halves it (down to `min`) and resets the count.
+  at `min`. A tick counts as healthy only when it admits with no early pressure sign, the kind had
+  demand (its running count has reached the level, or work is waiting for it) and at least
+  `admission.swap_window_min` passed since the last counted healthy tick; idle ticks and wake bursts
+  neither count nor reset. `grow_after_ticks` healthy ticks in a row raise the level by one (up to
+  `max`). An early sign (`admission.early_pressure`) or a denied admission halves it (down to `min`)
+  and resets the count.
 - quota: the caller's cap (core must not know the scheduler); any value at or below `min` means "stay
   at `min`". Background only. `None` means no cap.
 
 Running runs are never stopped: this only gates new starts. Reads never write; only
 `limit(..., record=True)` (the autopilot tick) and `sample_runs` write, atomically, mode `0600`,
 and refuse symlinks. The OS read of a run's memory belongs to the platform adapter's optional
-`process_rss(pids)`; without it nothing is measured and the estimates apply.
+`process_rss(pids)`; without it nothing is measured and the estimates apply. Peaks are sampled once
+per tick, so they are lower bounds of the true peak; samples of a run that leaves `running` and
+comes back (wait, resume) merge into one record holding the largest peak.
 """
 
 from __future__ import annotations
@@ -36,7 +41,7 @@ from . import admission, autopilot_config
 
 STATE_NAME = "slot-sizing.json"
 USAGE_NAME = "run-usage.jsonl"
-USAGE_KEEP = 200  # lines kept in run-usage.jsonl
+USAGE_KEEP = 200  # records kept per kind in run-usage.jsonl
 GIB = 1024 ** 3
 BOUNDS = ("max", "device", "feedback", "quota")  # tie-break order when naming the binding layer
 
@@ -65,6 +70,11 @@ def spec(kind: str, config: dict[str, Any]) -> dict[str, Any]:
     """The normalised `slots.<kind>` setting (`autopilot_config.parse_slot`); the default when unset."""
     default = autopilot_config.DEFAULTS["slots"].get(kind, 1)
     return autopilot_config.parse_slot(kind, (config.get("slots") or {}).get(kind, default))
+
+
+def any_auto(config: dict[str, Any]) -> bool:
+    """True when at least one slot kind is in auto mode (otherwise the tick has nothing to size or measure)."""
+    return any(spec(kind, config)["mode"] == "auto" for kind in autopilot_config.DEFAULTS["slots"])
 
 
 def is_enabled(kind: str, config: dict[str, Any]) -> bool:
@@ -104,16 +114,33 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _load_state(state_root: Path | str) -> dict[str, Any]:
     data = _read_json(state_path(state_root))
-    for key in ("levels", "peaks"):
-        if not isinstance(data.get(key), dict):
-            data[key] = {}
+    levels, peaks = data.get("levels"), data.get("peaks")
+    data["levels"] = {k: v for k, v in (levels if isinstance(levels, dict) else {}).items()
+                      if isinstance(v, dict) and _is_int(v.get("level")) and _is_int(v.get("healthy"))}
+    data["peaks"] = {k: v for k, v in (peaks if isinstance(peaks, dict) else {}).items()
+                     if isinstance(v, dict) and isinstance(v.get("kind"), str) and _is_int(v.get("peak_bytes"))}
     return data
 
 
 def _save_state(state_root: Path | str, state: dict[str, Any]) -> None:
     _atomic_write(state_path(state_root), json.dumps(state, sort_keys=True) + "\n")
+
+
+def _cap_per_kind(usage: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The newest USAGE_KEEP records of each kind, in file order (one busy kind cannot evict another)."""
+    seen: dict[str, int] = {}
+    keep: list[dict[str, Any]] = []
+    for u in reversed(usage):
+        seen[u["kind"]] = seen.get(u["kind"], 0) + 1
+        if seen[u["kind"]] <= USAGE_KEEP:
+            keep.append(u)
+    return keep[::-1]
 
 
 def _usage(state_root: Path | str) -> list[dict[str, Any]]:
@@ -165,22 +192,32 @@ def _device(kind: str, s: dict[str, Any], readings: dict[str, Any], state_root: 
 # -- feedback ---------------------------------------------------------------------------------
 
 
+def _entry(state: dict[str, Any], kind: str, s: dict[str, Any]) -> dict[str, Any]:
+    """The kind's feedback entry, its level clamped to the configured range (a new kind starts at min)."""
+    raw = state["levels"].get(kind) or {"level": int(s["min"]), "healthy": 0}
+    last = raw.get("last_healthy")
+    return {"level": max(int(s["min"]), min(int(s["max"]), raw["level"])), "healthy": max(0, raw["healthy"]),
+            "last_healthy": last if isinstance(last, (int, float)) and not isinstance(last, bool) else None}
+
+
 def _level(state: dict[str, Any], kind: str, s: dict[str, Any]) -> tuple[int, int]:
-    entry = state["levels"].get(kind)
-    try:
-        level, healthy = int(entry["level"]), int(entry["healthy"])
-    except (KeyError, TypeError, ValueError):
-        level, healthy = int(s["min"]), 0
-    return max(int(s["min"]), min(int(s["max"]), level)), max(0, healthy)
+    entry = _entry(state, kind, s)
+    return entry["level"], entry["healthy"]
 
 
-def _feedback_step(level: int, healthy: int, s: dict[str, Any], good: bool) -> tuple[int, int]:
+def _feedback_step(entry: dict[str, Any], s: dict[str, Any], *, good: bool, demand: bool, t_now: float,
+                   window_s: float) -> dict[str, Any]:
+    """One tick of the AIMD level. A bad tick halves; a good tick counts only with demand and not
+    within `window_s` of the last counted one."""
+    level, healthy, last = entry["level"], entry["healthy"], entry.get("last_healthy")
     if not good:
-        return max(int(s["min"]), level // 2), 0
+        return {"level": max(int(s["min"]), level // 2), "healthy": 0, "last_healthy": last}
+    if not demand or (last is not None and 0 <= t_now - last < window_s):
+        return entry
     healthy += 1
     if healthy >= int(s["grow_after_ticks"]):
-        return min(int(s["max"]), level + 1), 0
-    return level, healthy
+        level, healthy = min(int(s["max"]), level + 1), 0
+    return {"level": level, "healthy": healthy, "last_healthy": t_now}
 
 
 # -- the limit --------------------------------------------------------------------------------
@@ -218,13 +255,15 @@ def explain(kind: str, *, state_root: Path | str, config: dict[str, Any] | None 
 
 def limit(kind: str, *, state_root: Path | str, config: dict[str, Any] | None = None,
           readings: dict[str, Any] | None = None, quota_cap: int | None = None, record: bool = False,
-          now: Any = None, admitted: bool | None = None) -> int:
+          now: Any = None, admitted: bool | None = None, running: int | None = None,
+          waiting: bool = False) -> int:
     """The effective slot limit for `kind`.
 
     An integer config returns the integer, with no readings and no state. With `record=True` (the
     autopilot tick only) the feedback level is updated first from `readings` and `admitted` (the
-    admission decision of this tick; `None` counts as admitted). `readings` default to a fresh
-    admission reading when an auto limit needs them.
+    admission decision of this tick; `None` counts as admitted), `running` (runs of this kind
+    running now; `None` means unknown, so demand is assumed) and `waiting` (work is queued for this
+    kind). `readings` default to a fresh admission reading when an auto limit needs them.
     """
     cfg = _config(state_root, config)
     s = spec(kind, cfg)
@@ -236,9 +275,15 @@ def limit(kind: str, *, state_root: Path | str, config: dict[str, Any] | None = 
     if record:
         signs = admission.early_pressure(cfg.get("admission") or autopilot_config.DEFAULTS["admission"],
                                          readings, state_root, now)
-        level, healthy = _level(state, kind, s)
-        level, healthy = _feedback_step(level, healthy, s, admitted is not False and not signs)
-        state["levels"][kind] = {"level": level, "healthy": healthy}
+        entry = _entry(state, kind, s)
+        adm = cfg.get("admission") or autopilot_config.DEFAULTS["admission"]
+        try:
+            window_s = float(adm.get("swap_window_min") or 15) * 60
+        except (TypeError, ValueError):
+            window_s = 15 * 60
+        demand = running is None or waiting or running >= entry["level"]
+        state["levels"][kind] = _feedback_step(entry, s, good=admitted is not False and not signs, demand=demand,
+                                               t_now=admission.epoch(now), window_s=window_s)
         try:
             _save_state(state_root, state)
         except OSError:
@@ -250,6 +295,8 @@ def label(info: dict[str, Any]) -> str:
     """One status fragment, e.g. `auto: bound by device`; `fixed` for an integer config."""
     if info["mode"] == "fixed":
         return "fixed"
+    if info["bound"] == "min":  # the floor applies because a lower layer wanted less: say which
+        return f"auto: bound by min ({info['lowest']})"
     return f"auto: bound by {info['bound']}"
 
 
@@ -287,15 +334,18 @@ def sample_runs(state_root: Path | str, running: list[dict[str, Any]], *, reader
             sampled += 1
     live = {r["run_id"] for r in running}
     ended = [(run_id, p) for run_id, p in peaks.items() if run_id not in live]
-    ended_at = admission._epoch(now)
+    ended_at = admission.epoch(now)
     if ended:
-        lines = [json.dumps(u, sort_keys=True) for u in _usage(state_root)[-USAGE_KEEP:]]
+        usage = _usage(state_root)
         for run_id, p in ended:
-            lines.append(json.dumps({"kind": p["kind"], "run_id": run_id, "peak_bytes": p["peak_bytes"],
-                                     "ended_at": ended_at}, sort_keys=True))
+            earlier = [u["peak_bytes"] for u in usage if u["run_id"] == run_id]  # the run came back after a wait
+            usage = [u for u in usage if u["run_id"] != run_id] + [
+                {"kind": p["kind"], "run_id": run_id, "peak_bytes": max([p["peak_bytes"], *earlier]),
+                 "ended_at": ended_at}]
             del peaks[run_id]
         try:
-            _atomic_write(usage_path(state_root), "\n".join(lines[-USAGE_KEEP:]) + "\n")
+            _atomic_write(usage_path(state_root), "".join(
+                json.dumps(u, sort_keys=True) + "\n" for u in _cap_per_kind(usage)))
         except OSError:
             return {"sampled": sampled, "settled": 0}
     if sampled or ended:

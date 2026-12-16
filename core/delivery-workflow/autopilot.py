@@ -36,6 +36,7 @@ text yet), so the tick never starts them (known gap, design section 9).
 
 from __future__ import annotations
 
+from collections import Counter
 import datetime as dt
 import fcntl
 import hashlib
@@ -2214,36 +2215,46 @@ def _phase(out: dict, sr: Path, name: str, fn: Callable[..., Any], *args: Any) -
         return None
 
 
-def _quota_cap(sr: Path, sched_cfg: dict | None, now: dt.datetime) -> int | None:
-    """Cap for auto background slots: 0 (stay at the minimum) while the pool the tick would use spends
-    its weekly quota ahead of the reset (negative pace score), else None. Unknown quota never caps."""
-    if not sched_cfg:
-        return None
-    try:
-        import quota_runs
-        import scheduling
-        pool = quota_runs.quota_pick(sr, sched_cfg, "implement", now=now).get("pool")
-        if not pool:
-            return None
-        buckets = (quota_runs.load_snapshot(sr) or {}).get("buckets") or []
-        surplus = scheduling.pool_summary(pool, buckets, sched_cfg, now)["pace_surplus"]
-    except Exception:  # noqa: BLE001 - quota information is optional here
-        return None
-    return 0 if surplus is not None and surplus < 0 else None
+def _measurable_rows(rows: list[dict]) -> list[dict]:
+    """The running rows whose process can be measured as that run's own: a pid shared with another
+    running row (the long-lived bot serves every chat row) or one whose recorded start time is missing
+    or no longer matches the live process (pid reuse) would give a wrong peak, so the row is left out
+    of the pid sampling. Rows without a pid stay in: they only keep their peak settled."""
+    shared = {pid for pid, n in Counter(r["pid"] for r in rows if r.get("pid")).items() if n > 1}
+    out = []
+    for r in rows:
+        pid = r.get("pid")
+        if pid and (pid in shared or not r.get("pid_started_at") or not liveness.same_process(pid, r["pid_started_at"])):
+            pid = None
+        out.append({"run_id": r["run_id"], "kind": r["kind"], "pid": pid})
+    return out
 
 
 def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now: dt.datetime,
-                        reader: Any) -> None:
-    """Once per tick: feed the admission result into the auto slot levels and measure running runs."""
+                        reader: Any, intake_ready: Callable[[], list[dict]] | None = None) -> None:
+    """Once per tick: feed the admission result into the auto slot levels and measure running runs.
+
+    Does nothing while every slot kind is a fixed integer: no sampling, no files."""
+    if not slot_sizing.any_auto(cfg):
+        return
     readings = decision.readings if decision is not None else {}
     admitted = bool(decision is not None and decision.admit)
-    for kind in ("background", "chat"):
-        slot_sizing.limit(kind, state_root=sr, config=cfg, readings=readings, record=True, now=now,
-                          admitted=admitted)
     boot = liveness.boot_time(reader)
-    here = [{"run_id": r["run_id"], "kind": _slot_kind(r), "pid": r.get("pid")}
-            for r in store.list_runs(status="running", limit=BIG) if not boot or not r.get("boot_time") or r["boot_time"] == boot]
-    slot_sizing.sample_runs(sr, here, reader=reader, now=now)
+    running = [{"run_id": r["run_id"], "kind": _slot_kind(r), "pid": r.get("pid"), "pid_started_at": r.get("pid_started_at")}
+               for r in store.list_runs(status="running", limit=BIG)
+               if not boot or not r.get("boot_time") or r["boot_time"] == boot]
+    queued = {_slot_kind(r) for r in store.list_runs(status="queued", limit=BIG)}
+    for kind in autopilot_config.DEFAULTS["slots"]:
+        waiting = kind in queued
+        if not waiting and kind == "background" and admitted and intake_ready is not None:
+            try:  # ready, not yet started items are demand for background slots
+                busy = _busy(store)
+                waiting = any(i["id"] not in busy for i in intake_ready())
+            except Exception:  # noqa: BLE001 - unknown demand counts as none
+                waiting = False
+        slot_sizing.limit(kind, state_root=sr, config=cfg, readings=readings, record=True, now=now,
+                          admitted=admitted, running=sum(1 for r in running if r["kind"] == kind), waiting=waiting)
+    slot_sizing.sample_runs(sr, _measurable_rows(running), reader=reader, now=now)
 
 
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
@@ -2285,7 +2296,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
         if decision is not None:
             out["admission"] = {"admit": decision.admit, "reasons": decision.reasons}
-        _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader)
+        _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader, intake_ready)
         if decision is not None and decision.admit:
             if sched_cfg is None:
                 try:
@@ -2297,7 +2308,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                      intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only)
             c.readings = decision.readings
             if slot_sizing.spec("background", cfg)["mode"] == "auto":
-                c.quota_cap = _quota_cap(sr, sched_cfg, now)
+                import quota_runs
+                c.quota_cap = quota_runs.quota_cap(sr, sched_cfg, now)
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
             _phase(out, sr, "new_work", _new_background, c)
@@ -2566,7 +2578,7 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
     if slot_sizing.spec("background", cfg)["mode"] == "auto":
         try:
             import quota_runs
-            quota_cap = _quota_cap(sr, quota_runs.load_config(), now or _utcnow())
+            quota_cap = quota_runs.quota_cap(sr, quota_runs.load_config(), now or _utcnow())
         except Exception:  # noqa: BLE001 - status never fails on the optional quota cap
             pass
     sizing = {k: slot_sizing.explain(k, state_root=sr, config=cfg, readings=decision.readings,

@@ -26,7 +26,7 @@ import scheduling
 from core.runner.port import RunnerRequest, RunnerResult, UnsupportedRequest
 from core.runner.quota import discover_readers_with_errors
 from core.runner.registry import discover_runners
-from core.workflow import autopilot_config, liveness, slot_sizing, slots, wake
+from core.workflow import admission, autopilot_config, liveness, slot_sizing, slots, wake
 from core.workflow.run_store import RunStore, default_db_path
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
@@ -76,13 +76,58 @@ def snapshot_path(state_root: Path) -> Path:
 db_path = default_db_path
 
 
-def slot_limit(state_root: Path, kind: str) -> int:
-    """Slots for `kind` from the autopilot config (defaults when the file is missing or unusable)."""
+def quota_cap(state_root: Path, sched_cfg: dict | None, now: datetime.datetime | None = None,
+              task_type: str = "implement") -> int | None:
+    """Cap for auto background slots: 0 (stay at the minimum) while the pool new work of `task_type`
+    would use spends its weekly quota ahead of the reset (negative pace score), or while no pool is
+    eligible at all (all exhausted). None (no cap) when quota is unknown or cannot be read.
+
+    The tick starts implementation work, hence the default task type; a caller that sizes slots for
+    another kind of work passes its own."""
+    if not sched_cfg:
+        return None
+    now = _clock(now)
+    try:
+        pick = quota_pick(state_root, sched_cfg, task_type, now=now)
+        pool = pick.get("pool")
+        if not pool:
+            return 0 if pick.get("rejected") else None
+        buckets = (load_snapshot(state_root) or {}).get("buckets") or []
+        surplus = scheduling.pool_summary(pool, buckets, sched_cfg, now)["pace_surplus"]
+    except Exception:  # noqa: BLE001 - quota information is optional here
+        return None
+    return 0 if surplus is not None and surplus < 0 else None
+
+
+def slot_limit(state_root: Path, kind: str, *, readings: dict | None = None) -> int:
+    """Slots for `kind` from the autopilot config (defaults when the file is missing or unusable).
+
+    An auto background limit honours the quota cap, like the tick does. `readings` are admission
+    readings to reuse (an auto limit reads the machine otherwise)."""
     try:
         cfg = autopilot_config.load(state_root)
     except autopilot_config.AutopilotConfigError:
         cfg = autopilot_config.DEFAULTS
-    return slot_sizing.limit(kind, state_root=state_root, config=cfg)
+    cap = None
+    if kind == "background" and slot_sizing.spec(kind, cfg)["mode"] == "auto":
+        try:
+            sched = load_config()
+        except Exception:  # noqa: BLE001 - no usable scheduling config: quota is unknown
+            sched = None
+        cap = quota_cap(state_root, sched)
+    return slot_sizing.limit(kind, state_root=state_root, config=cfg, readings=readings, quota_cap=cap)
+
+
+def slot_limits(state_root: Path, kinds: tuple[str, ...]) -> dict[str, int]:
+    """`slot_limit` for several kinds with one machine reading, so a caller can size slots before it
+    takes the scheduling lock (an auto limit reads the machine) and hold the lock only for the claim."""
+    try:
+        cfg = autopilot_config.load(state_root)
+    except autopilot_config.AutopilotConfigError:
+        cfg = autopilot_config.DEFAULTS
+    readings = admission.read_readings(state_root) if any(
+        slot_sizing.spec(k, cfg)["mode"] == "auto" for k in kinds) else None
+    return {k: slot_limit(state_root, k, readings=readings) for k in kinds}
 
 
 def _identity() -> dict:
@@ -816,6 +861,7 @@ def resume_due(state_root: Path, cfg: dict, *, dry_run: bool = False,
     store = RunStore(db_path(state_root))
     d = sched_dir(state_root)
     d.mkdir(parents=True, exist_ok=True)
+    limits = slot_limits(state_root, ("background", "scheduled"))  # reads the machine: before the lock
     with leases.Lock(d):  # claim only; the agent runs outside the lock
         ready, over = _due_rows(store.waiting_quota_runs(), now, max_attempts, eligible, load_snapshot(state_root))
         for r in over:
@@ -831,7 +877,7 @@ def resume_due(state_root: Path, cfg: dict, *, dry_run: bool = False,
             slot = row["kind"]
             if slot in blocked:
                 continue
-            if slots.claim(store, slot, slot_limit(state_root, slot),
+            if slots.claim(store, slot, limits[slot] if slot in limits else slot_limit(state_root, slot),
                            lambda: store.claim_resume(row["run_id"])):
                 break
             blocked.add(slot)

@@ -44,13 +44,16 @@ class Case(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.sr = Path(tmp.name)
+        self.clock = 1_000_000.0
 
     def lim(self, kind="background", config=None, readings=HEALTHY, **kw):
         return slot_sizing.limit(kind, state_root=self.sr, config=config, readings=readings, **kw)
 
-    def tick_n(self, n, config, readings=HEALTHY, admitted=True, kind="background"):
+    def tick_n(self, n, config, readings=HEALTHY, admitted=True, kind="background", step=1200, **kw):
+        """`n` recorded ticks, `step` seconds apart (the default is past the 15 min swap window)."""
         for _ in range(n):
-            out = self.lim(kind, config, readings, record=True, admitted=admitted)
+            self.clock += step
+            out = self.lim(kind, config, readings, record=True, admitted=admitted, now=self.clock, **kw)
         return out
 
     def level(self, kind="background"):
@@ -139,10 +142,9 @@ class FeedbackTests(Case):
                 (self.sr / "workflow" / "admission-samples.jsonl").unlink(missing_ok=True)
                 self.tick_n(3 * 7, c)  # 1 -> 8
                 self.assertEqual(self.level(), 8)
-                import time
                 (self.sr / "workflow").mkdir(parents=True, exist_ok=True)
                 (self.sr / "workflow" / "admission-samples.jsonl").write_text(
-                    json.dumps({"t": time.time() - 60, "swap_used": 0}) + "\n")
+                    json.dumps({"t": self.clock + 1200 - 60, "swap_used": 0}) + "\n")
                 self.tick_n(1, c, readings={**HEALTHY, **bad})
                 self.assertEqual(self.level(), 4)
                 self.tick_n(1, c, readings={**HEALTHY, **bad})
@@ -242,17 +244,25 @@ class ConfigTests(Case):
 
     def test_slot_ac12_valid_shapes(self):
         """[SLOT.AC12] integers and auto objects load; defaults stay integers."""
-        self.assertEqual(autopilot_config.DEFAULTS["slots"], {"background": 1, "chat": 2})
+        self.assertEqual(autopilot_config.DEFAULTS["slots"], {"background": 1, "chat": 2, "scheduled": 1})
         got = self.load({"background": auto(max=4, reserve_gib=8), "chat": 3})
         self.assertEqual(got["slots"]["chat"], 3)
         self.assertEqual(slot_sizing.spec("background", got)["reserve_gib"], 8)
         self.assertEqual(slot_sizing.spec("chat", {"slots": {"chat": {"mode": "auto", "max": 4}}})["min"], 2)
 
+    def test_slot_ac24_fixed_form_accepts_what_int_accepted(self):
+        """[SLOT.AC24] non-object values keep the old int() semantics ("2", 2.0, true)."""
+        got = self.load({"background": "2", "chat": 3.0, "scheduled": True})
+        self.assertEqual([slot_sizing.limit(k, state_root=self.sr, config=got)
+                          for k in ("background", "chat", "scheduled")], [2, 3, 1])
+        self.assertTrue(slot_sizing.is_enabled("background", got))
+
     def test_slot_ac13_bad_values_raise_clear_errors(self):
         """[SLOT.AC13] bad slots values give an AutopilotConfigError naming the key."""
         bad = [
-            ({"background": "3"}, "slots.background must be an integer"),
-            ({"background": True}, "slots.background must be an integer"),
+            ({"background": "many"}, "slots.background must be an integer"),
+            ({"background": None}, "slots.background must be an integer"),
+            ({"background": [2]}, "slots.background must be an integer"),
             ({"background": {"mode": "auto"}}, "slots.background.max is required"),
             ({"background": {"mode": "manual", "max": 2}}, "slots.background.mode"),
             ({"background": {"max": 2}}, "slots.background.mode"),
@@ -338,6 +348,178 @@ class NeutralityTests(unittest.TestCase):
             self.assertNotIn(word, text)
 
 
+class ReviewFixTests(Case):
+    """Review round: demand and rate of healthy ticks, robust state, labels, shared helpers."""
+
+    def test_slot_ac26_growth_needs_demand(self):
+        """[SLOT.AC26] only ticks with running >= level, or work waiting, count as healthy."""
+        c = cfg(background=auto(min=1, max=4, grow_after_ticks=1))
+        self.tick_n(3, c, running=0, waiting=False)
+        self.assertEqual(self.lim(config=c), 1)
+        self.tick_n(1, c, running=1, waiting=False)
+        self.assertEqual(self.lim(config=c), 2)
+        self.tick_n(2, c, running=1, waiting=False)  # below the level: idle capacity
+        self.assertEqual(self.lim(config=c), 2)
+        self.tick_n(1, c, running=0, waiting=True)
+        self.assertEqual(self.lim(config=c), 3)
+
+    def test_slot_ac27_growth_is_rate_limited_by_the_swap_window(self):
+        """[SLOT.AC27] at most one healthy tick per swap_window_min; halving is not rate limited."""
+        c = cfg(background=auto(min=1, max=8, grow_after_ticks=1))
+        self.tick_n(5, c, step=60)  # a wake burst: one minute apart
+        self.assertEqual(self.lim(config=c), 2)
+        self.tick_n(1, c, step=15 * 60)
+        self.assertEqual(self.lim(config=c), 3)
+        self.tick_n(1, c, step=60, admitted=False)
+        self.assertEqual(self.level(), 1)
+
+    def test_slot_ac28_malformed_state_entries_are_dropped(self):
+        """[SLOT.AC28] junk in slot-sizing.json never raises; sampling carries on."""
+        path = slot_sizing.state_path(self.sr)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"levels": {"background": "x", "chat": {"level": "a"}},
+                                    "peaks": {"r1": 5, "r2": {"kind": "background", "peak_bytes": "abc"},
+                                              "r3": {"kind": "chat", "peak_bytes": GIB}}}))
+        c = cfg(background=auto())
+        self.assertEqual(self.lim(config=c, record=True, now=self.clock), 1)
+        reader = MeasuringTests.Reader({7: 2 * GIB})
+        slot_sizing.sample_runs(self.sr, [{"run_id": "r2", "kind": "background", "pid": 7}], reader=reader)
+        peaks = json.loads(path.read_text())["peaks"]
+        self.assertEqual(peaks, {"r2": {"kind": "background", "peak_bytes": 2 * GIB}})
+
+    def test_slot_ac29_label_names_the_cause_when_min_applies(self):
+        """[SLOT.AC29] min because of quota or a zero device capacity says so."""
+        c = cfg(background=auto(min=1, max=8))
+        q = slot_sizing.explain("background", state_root=self.sr, config=c, readings=HEALTHY, quota_cap=0)
+        self.assertEqual(slot_sizing.label(q), "auto: bound by min (quota)")
+        tiny = slot_sizing.explain("background", state_root=self.sr, config=c, readings={**HEALTHY, "ram": 8 * GIB})
+        self.assertEqual(slot_sizing.label(tiny), "auto: bound by min (device)")
+
+    def test_slot_ac30_early_pressure_respects_a_disabled_pressure_rule(self):
+        """[SLOT.AC30] pause_on_pressure null/"off" means a pressure warning is no early sign."""
+        from core.workflow import admission
+        adm = autopilot_config.DEFAULTS["admission"]
+        warn = {**HEALTHY, "pressure": "warning"}
+        self.assertTrue(admission.early_pressure(adm, warn, self.sr, 1e6))
+        for off in (None, "off"):
+            self.assertEqual(admission.early_pressure({**adm, "pause_on_pressure": off}, warn, self.sr, 1e6), [])
+
+    def test_slot_ac31_swap_window_helper_is_shared(self):
+        """[SLOT.AC31] one helper picks the baseline samples: the newest before the window plus those inside."""
+        from core.workflow import admission
+        samples = [{"t": 10.0, "swap_used": 5}, {"t": 50.0, "swap_used": 7}, {"t": 900.0, "swap_used": 9},
+                   {"t": 2000.0, "swap_used": 1}]
+        kept = admission.swap_window_samples(samples, 1000.0, 600.0)
+        self.assertEqual([x["t"] for x in kept], [50.0, 900.0])
+        self.assertEqual(admission.swap_window_samples([], 1000.0, 600.0), [])
+        self.assertTrue(callable(admission.epoch))
+        self.assertEqual(admission.epoch(12.5), 12.5)
+
+    def test_slot_ac32_same_run_peaks_merge_across_resumes(self):
+        """[SLOT.AC32] a run that leaves running and returns keeps one usage line with the larger peak."""
+        row = [{"run_id": "a", "kind": "background", "pid": 10}]
+        for gib, ended in ((3, 100.0), (5, 200.0), (4, 300.0)):
+            slot_sizing.sample_runs(self.sr, row, reader=MeasuringTests.Reader({10: gib * GIB}))
+            slot_sizing.sample_runs(self.sr, [], reader=MeasuringTests.Reader({}), now=ended)
+        lines = [json.loads(x) for x in slot_sizing.usage_path(self.sr).read_text().splitlines()]
+        self.assertEqual([(u["run_id"], u["peak_bytes"]) for u in lines], [("a", 5 * GIB)])
+
+    def test_slot_ac33_usage_history_is_capped_per_kind(self):
+        """[SLOT.AC33] a busy kind cannot push another kind's history out of the file."""
+        path = slot_sizing.usage_path(self.sr)
+        path.parent.mkdir(parents=True)
+        path.write_text("".join(json.dumps({"kind": "chat", "run_id": f"c{i}", "peak_bytes": GIB, "ended_at": i})
+                                + "\n" for i in range(5)))
+        for i in range(slot_sizing.USAGE_KEEP + 5):
+            slot_sizing.sample_runs(self.sr, [{"run_id": f"b{i}", "kind": "background", "pid": 1}],
+                                    reader=MeasuringTests.Reader({1: GIB}))
+        slot_sizing.sample_runs(self.sr, [], reader=MeasuringTests.Reader({}))
+        kinds = [json.loads(x)["kind"] for x in path.read_text().splitlines()]
+        self.assertEqual((kinds.count("chat"), kinds.count("background")), (5, slot_sizing.USAGE_KEEP))
+
+    def test_slot_ac34_no_private_admission_calls(self):
+        """[SLOT.AC34] slot_sizing uses admission's public helpers only."""
+        text = (REPO / "core" / "workflow" / "slot_sizing.py").read_text(encoding="utf-8")
+        self.assertNotIn("admission._", text)
+
+    def test_slot_ac35_any_auto(self):
+        """[SLOT.AC35] any_auto tells the tick whether sizing has anything to do."""
+        self.assertFalse(slot_sizing.any_auto(cfg()))
+        self.assertTrue(slot_sizing.any_auto(cfg(chat={"mode": "auto", "max": 3})))
+
+
+class QuotaRunsTests(Case):
+    """Run start and resume-due honour the quota cap and read the machine outside the scheduling lock."""
+
+    def setUp(self):
+        super().setUp()
+        import quota_runs
+        from unittest import mock
+        self.qr, self.mock = quota_runs, mock
+        path = autopilot_config.config_path(self.sr)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"slots": {"background": auto(min=1, max=8, grow_after_ticks=1)}}))
+        # level 8 and plenty of RAM, so only the quota can hold the limit down
+        slot_sizing.state_path(self.sr).parent.mkdir(parents=True, exist_ok=True)
+        slot_sizing.state_path(self.sr).write_text(json.dumps({"levels": {"background": {"level": 8, "healthy": 0}}}))
+        patcher = mock.patch.object(slot_sizing.admission, "read_readings", return_value=HEALTHY)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_slot_ac37_slot_limit_applies_the_quota_cap(self):
+        """[SLOT.AC37] slot_limit holds auto background at min while quota is capped; scheduled is never capped."""
+        with self.mock.patch.object(self.qr, "quota_cap", return_value=None), \
+                self.mock.patch.object(self.qr, "load_config", return_value={"pools": {}}):
+            self.assertEqual(self.qr.slot_limit(self.sr, "background"), 8)
+        with self.mock.patch.object(self.qr, "quota_cap", return_value=0), \
+                self.mock.patch.object(self.qr, "load_config", return_value={"pools": {}}):
+            self.assertEqual(self.qr.slot_limit(self.sr, "background"), 1)
+            self.assertEqual(self.qr.slot_limit(self.sr, "scheduled"), 1)
+
+    def test_slot_ac38_resume_due_sizes_slots_before_taking_the_scheduling_lock(self):
+        """[SLOT.AC38] no slot_limit (reader calls) while leases.Lock is held in resume_due."""
+        held, seen = [], []
+
+        class Lock:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                held.append(1)
+
+            def __exit__(self, *a):
+                held.pop()
+
+        def fake_limit(state_root, kind, **kw):
+            seen.append((kind, bool(held)))
+            return 1
+
+        with self.mock.patch.object(self.qr.leases, "Lock", Lock), \
+                self.mock.patch.object(self.qr, "slot_limit", fake_limit):
+            self.qr.resume_due(self.sr, {"auto_continue": {"enabled": True}})
+        self.assertTrue(seen)
+        self.assertFalse(any(h for _kind, h in seen))
+
+
+class MeasurableRowsTests(unittest.TestCase):
+    def test_slot_ac36_only_unshared_verified_pids_are_sampled(self):
+        """[SLOT.AC36] a pid shared by rows (the bot's), without a start time or not matching is skipped."""
+        import autopilot
+        from core.workflow import liveness
+        me, started = os.getpid(), liveness.process_started_at(os.getpid())
+        rows = [
+            {"run_id": "ok", "kind": "background", "pid": me, "pid_started_at": started},
+            {"run_id": "s1", "kind": "chat", "pid": 4242, "pid_started_at": "x"},
+            {"run_id": "s2", "kind": "chat", "pid": 4242, "pid_started_at": "x"},
+            {"run_id": "reused", "kind": "background", "pid": os.getppid(), "pid_started_at": "Thu Jan  1 00:00:00 1970"},
+            {"run_id": "unknown", "kind": "background", "pid": os.getppid(), "pid_started_at": None},
+            {"run_id": "nopid", "kind": "background", "pid": None},
+        ]
+        got = {r["run_id"]: r["pid"] for r in autopilot._measurable_rows(rows)}
+        # every row stays listed (its peak is still settled); only "ok" keeps a pid to measure
+        self.assertEqual(got, {"ok": me, "s1": None, "s2": None, "reused": None, "unknown": None, "nopid": None})
+
+
 class TickTests(unittest.TestCase):
     """The autopilot tick feeds the feedback level, measures runs and reports the auto limit."""
 
@@ -364,18 +546,24 @@ class TickTests(unittest.TestCase):
     def level(self):
         return json.loads(slot_sizing.state_path(self.base.sr).read_text())["levels"]["background"]["level"]
 
+    def tick_at(self, i, **kw):
+        """A tick `i` x 20 min after the first: past the swap window, so each counts as its own sample."""
+        import datetime as dt
+        return self.base.tick(now=dt.datetime(2026, 6, 1, tzinfo=dt.timezone.utc) + dt.timedelta(minutes=20 * i), **kw)
+
     def test_slot_ac19_tick_grows_the_level_and_status_shows_the_bound(self):
         """[SLOT.AC19] healthy ticks raise the level; status prints `auto: bound by ...` and writes nothing."""
         b = self.base
         b.config(enabled=True, slots={"background": auto(min=1, max=4, grow_after_ticks=2, reserve_gib=0)})
-        b.tick()
-        self.assertEqual(json.loads(slot_sizing.state_path(b.sr).read_text())["levels"]["background"],
-                         {"level": 1, "healthy": 1})
-        b.tick()
+        self.running()  # demand: the running count has reached the level
+        self.tick_at(0)
+        entry = json.loads(slot_sizing.state_path(b.sr).read_text())["levels"]["background"]
+        self.assertEqual((entry["level"], entry["healthy"]), (1, 1))
+        self.tick_at(1)
         st = self.autopilot.status(b.sr, reader=b.reader)
         self.assertEqual(st["slots"]["background"]["limit"], 2)
         self.assertEqual(st["slots"]["background"]["bound"], "feedback")
-        self.assertIn("background 0/2 (auto: bound by feedback)", st["text"])
+        self.assertIn("background 1/2 (auto: bound by feedback)", st["text"])
         self.assertEqual(st["slots"]["chat"], {"used": 0, "limit": 2})
         before = {p: p.read_bytes() for p in b.sr.rglob("*") if p.is_file()}
         self.autopilot.status(b.sr, reader=b.reader)
@@ -385,15 +573,24 @@ class TickTests(unittest.TestCase):
         """[SLOT.AC20] a pressure warning halves the level; a running run keeps running."""
         b = self.base
         b.config(enabled=True, slots={"background": auto(min=1, max=4, grow_after_ticks=1)})
-        for _ in range(3):
-            b.tick()
+        for i in range(4):
+            self.running(f"r{i}")  # demand at every level up to 4
+        for i in range(3):
+            self.tick_at(i)
         self.assertEqual(self.level(), 4)
-        self.running()
         b.reader.pressure = "warning"
-        out = b.tick()
+        out = self.tick_at(3)
         self.assertTrue(out["admission"]["admit"])
         self.assertEqual(self.level(), 2)
         self.assertEqual(b.row("r1")["status"], "running")
+
+    def test_slot_ac25_idle_ticks_do_not_grow_the_level(self):
+        """[SLOT.AC25] a tick with nothing running and nothing waiting is not counted as healthy."""
+        b = self.base
+        b.config(enabled=True, slots={"background": auto(min=1, max=4, grow_after_ticks=1)})
+        for i in range(3):
+            self.tick_at(i)
+        self.assertEqual(self.level(), 1)
 
     def test_slot_ac21_tick_measures_running_runs_and_settles_peaks(self):
         """[SLOT.AC21] the tick samples running rows through the reader and settles a finished run."""
@@ -401,11 +598,11 @@ class TickTests(unittest.TestCase):
         b.config(enabled=True, slots={"background": auto(min=1, max=4)})
         self.rss_reader({os.getpid(): 7 * GIB})
         self.running()
-        b.tick()
+        self.tick_at(0)
         state = json.loads(slot_sizing.state_path(b.sr).read_text())
         self.assertEqual(state["peaks"]["r1"], {"kind": "background", "peak_bytes": 7 * GIB})
         b.store().transition("r1", ["running"], "done")
-        b.tick()
+        self.tick_at(1)
         usage = [json.loads(x) for x in slot_sizing.usage_path(b.sr).read_text().splitlines()]
         self.assertEqual([(u["run_id"], u["peak_bytes"]) for u in usage], [("r1", 7 * GIB)])
 
@@ -413,9 +610,13 @@ class TickTests(unittest.TestCase):
         """[SLOT.AC22] integer slots: a tick leaves no slot-sizing file."""
         b = self.base
         b.config(enabled=True, slots={"background": 2})
+        calls = []
+        b.reader.process_rss = lambda pids: calls.append(pids) or {p: GIB for p in pids}
         self.running()
         b.tick()
+        self.assertEqual(calls, [])
         self.assertFalse(slot_sizing.state_path(b.sr).exists())
+        self.assertFalse(slot_sizing.usage_path(b.sr).exists())
 
     def test_slot_ac23_quota_cap_follows_the_pace_score(self):
         """[SLOT.AC23] negative pace of the pool the tick would use caps background; unknown quota does not."""
@@ -424,13 +625,24 @@ class TickTests(unittest.TestCase):
         from datetime import datetime, timezone
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         sr = self.base.sr
-        self.assertIsNone(self.autopilot._quota_cap(sr, None, now))
+        cap = quota_runs.quota_cap
+        self.assertIsNone(cap(sr, None, now))
         pick = self.mock.patch.object(quota_runs, "quota_pick", return_value={"pool": "p"})
         for surplus, want in ((-0.1, 0), (0.2, None), (None, None)):
             with pick, self.mock.patch.object(scheduling, "pool_summary", return_value={"pace_surplus": surplus}):
-                self.assertEqual(self.autopilot._quota_cap(sr, {"pools": {}}, now), want)
+                self.assertEqual(cap(sr, {"pools": {}}, now), want)
         with self.mock.patch.object(quota_runs, "quota_pick", side_effect=RuntimeError("no snapshot")):
-            self.assertIsNone(self.autopilot._quota_cap(sr, {"pools": {}}, now))
+            self.assertIsNone(cap(sr, {"pools": {}}, now))
+        # every pool exhausted (rejected, none eligible): cap; no pools configured: unknown, no cap
+        with self.mock.patch.object(quota_runs, "quota_pick",
+                                    return_value={"pool": None, "rejected": [{"pool": "p", "reason": "5h"}]}):
+            self.assertEqual(cap(sr, {"pools": {}}, now), 0)
+        with self.mock.patch.object(quota_runs, "quota_pick", return_value={"pool": None, "rejected": []}):
+            self.assertIsNone(cap(sr, {"pools": {}}, now))
+        # the task type is the caller's choice
+        with self.mock.patch.object(quota_runs, "quota_pick", return_value={"pool": None}) as pick2:
+            cap(sr, {"pools": {}}, now, task_type="repro")
+            self.assertEqual(pick2.call_args.args[2], "repro")
 
 
 if __name__ == "__main__":
