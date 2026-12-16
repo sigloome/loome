@@ -261,6 +261,8 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
             from core.workflow import stops
         finally:
             sys.path.pop(0)
+        for name in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+            self.env.pop(name, None)  # the session that runs the tests is not the session under test
         hooks = json.loads((self.gemini_cfg / "hooks.json").read_text())["loome"]
         commands = {}
         for event in ("SessionStart", "PreInvocation", "Stop"):
