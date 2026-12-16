@@ -322,9 +322,11 @@ def _late_problems(root, here, commit, branches, ctx) -> list[str]:
         tips = list(branch_heads(repo, ctx.targets).values())
         if not any(is_ancestor(repo, landed, t) for t in tips):
             return [f"merge.commit {landed[:12]} is not in the history of {targets}"]
-        problems = [f"branch {b} is at {h[:12]}, which is not in the history of {targets}: after a squash or "
-                    f"rebase merge it is only a leftover local branch, so delete it (`git branch -D {b}`) and run "
-                    "the check again; if it holds commits that were not merged, merge them first"
+        goal = next(iter(branch_heads(repo, ctx.targets)), ctx.targets[0])
+        problems = [f"branch {b} is at {h[:12]}, so it has commits that are not in {goal} (see them with "
+                    f"`git log {goal}..{b}`). If that work has not landed, merge it first. If it landed by squash "
+                    f"or rebase, this is a leftover local branch: rename it, which can be undone, with "
+                    f"`git branch -m {b} merged/{b}`, then run the check again"
                     for b, h in branch_heads(repo, branches).items()
                     if not any(is_ancestor(repo, h, t) for t in tips)]
         parents = _git(repo, "rev-list", "--parents", "-n", "1", landed).stdout.split()[1:]
