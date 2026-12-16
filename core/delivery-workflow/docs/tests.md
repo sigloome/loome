@@ -52,7 +52,7 @@ flowchart TD
 | After merging parallel sub-branches | the full suite of the integration branch, under the same policy | the main agent | integration |
 | Release verification | acceptance tests (E2E or manual) on the test environment, recorded with `--env` | the agent; the person accepting | `test_deployed` → `accepted` |
 
-The `tests` gate evidence keeps its current check (`test_count > 0`). Also list the run aliases there (`"runs": ["TR-…"]`), so the evidence points at records instead of retyped numbers.
+The `tests` gate evidence (and a bug's `regression_test`) must list the run aliases (`"runs": ["TR-…"]`), and the gate accepts only a `test run` record that passed with executed tests on a clean tree at the branch's current commit ([stages.md](stages.md#test-runs-the-tests-and-regression_test-gates)). A repo with no test command, or tests that run only elsewhere, uses the named `exception` described there.
 
 ## Naming tests after work items
 
@@ -112,14 +112,14 @@ Each repo sets `full_suite` in its test config:
 The record holds:
 - repo, mode, items, base, files, command;
 - exit code, counts (from the repo's `count` pattern), outcome (`passed`, `failed`, `no_tests`, `error`) and `expect` (`pass`, or `fail` for a red run);
-- commit and dirty flag, duration, the last 30 lines of output, the full log under `<requirements workdir>/test-runs/`;
+- `source: "run"` (`test record` writes `recorded`), the checkout `root` and `branch`, commit and dirty flag, `started_at`, `ended_at` and duration, the last 30 lines of output, the full log under `<requirements workdir>/test-runs/`. The record holds no environment variables;
 - `trigger`, `by`, and `transcript` (the session or transcript reference).
 
 A run passes only with exit code 0 and at least one non-skipped test. A run whose count can't be read is `no_tests`, which doesn't pass. A non-zero exit is `failed` when the count shows failing tests (or, with no failure count, any counted tests). It is `error` when no test failure was counted, such as a crash before the tests, a timeout, or only errored tests. A red run (`--expect fail`) meets its expectation only as `failed`, and, when the count has a failure figure, only with failures. `test record` stores a `passed` run with no counted tests as `no_tests`.
 
 `test run` exits 0 whenever the run was recorded, including when the tests failed. Read `outcome` and `met_expectation` in the envelope; a missed expectation also adds a warning.
 
-`delivery.py test record` records a run made elsewhere: CI, an E2E suite on the test environment, or a manual check. Pass `--env` and `--log` (a path or URL).
+`delivery.py test record` records a run made elsewhere: CI, an E2E suite on the test environment, or a manual check. Pass `--env` and `--log` (a path or URL), and `--root` when the checkout holding `--commit` is not the current one. Its record says `source: "recorded"`: the program did not run it, so the `tests` gate takes it only under the `remote_only` exception.
 
 `delivery.py test status <item> --repo <r>` reports:
 - the item's test files;

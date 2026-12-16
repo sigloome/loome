@@ -26,7 +26,7 @@ flowchart TD
 | `prepared` | `readiness`: repos, toolchain, isolated worktree and interface boundaries checked | `in_progress` |
 | `planned` | `plan`: task graph, acceptance, owned files and dependencies settled; needed design and plan confirmations obtained. `ui_basis`: each page's design basis. after a prototype handoff, `gate advance` also refuses while a `technical` decision linked to the iteration is still `proposed` | `in_progress` |
 | `implementing` | `plan`; actual work sessions are recorded per task | `in_progress` |
-| `verified` | `tests` (`test_count > 0`), `review`, `render` (automated functional rendering); actual changes, cross-repo scenarios, commands and limits | `verifying` (testing) |
+| `verified` | `tests` (a valid loome test run, see [Test runs](#test-runs-the-tests-and-regression_test-gates)), `review`, `render` (automated functional rendering); actual changes, cross-repo scenarios, commands and limits | `verifying` (testing) |
 | `mr_ready` | `tests`, `review`, `specs`, `render`; each repo's check report and semantic review, in the repo's format | `verifying` (testing) |
 | `test_deployed` | the above plus `design_check`, `proposals`, `test_deploy`: actual test version, entry, pipeline, business scenario | `verifying` (testing) |
 | `accepted` | the above plus the acceptance the [review gate](#review-gate-who-accepts) asks for: `human_acceptance` (`person`, `confirmed_at`, the version) or `agent_acceptance` (`verifier`, `confirmed_at`, the version) | `verifying` (awaiting release) |
@@ -34,7 +34,7 @@ flowchart TD
 | `released` | `production`: actual production version, release authorization and check | `released` |
 | `completed` | `production`, `documents_delivered`, `requirements_synced`; nothing unsynced may be reported as done | `done` |
 
-The `tests` evidence is the item's own tests passing ([tests.md](tests.md)): list the passing runs' `TR-…` aliases in its `runs`. Before a merge into a main branch, the repo's full-suite policy applies. The reviewer applies [test-rubric.md](test-rubric.md).
+The `tests` evidence is the item's own tests passing ([tests.md](tests.md)): list the passing runs' `TR-…` aliases in its `runs`; the gate reads those records and accepts nothing typed by hand. Before a merge into a main branch, the repo's full-suite policy applies. The reviewer applies [test-rubric.md](test-rubric.md).
 
 Plan the [speed matrix](speed-rubric.md) with scope and budgets. Link it from `tests` at verification and MR review. Recheck on the deployed build for both acceptance modes and for authorized production verification. A stage checker PASS or branch-only review does not certify speed. Route long tests and all fixes found during testing per [IS-1..4](../../rules/delegation.md).
 
@@ -79,7 +79,25 @@ A requirement that isn't split uses one file at the workdir root. Directions adv
 
 ### Evidence items
 
-Every item has `status: "passed"`, `evidence` (a reviewable path or result summary), `scope_revision`, and `fingerprints` (repo id → full fingerprint from `delivery.py snapshot`). `specs.reports` holds each participating repo's `status` and `fingerprint`; read-only or runtime repos pass the mechanical check with an explicit not-applicable reason. When the run's repos or scope change, old evidence no longer counts; going back to `implementing` needs a rework reason. Never hand-write `passed` instead of running the tool or the review.
+Every item has `status: "passed"`, `evidence` (a reviewable path or result summary), `scope_revision`, and `fingerprints` (repo id → full fingerprint from `delivery.py snapshot`). `specs.reports` holds each participating repo's `status` and `fingerprint`; read-only or runtime repos pass the mechanical check with an explicit not-applicable reason. When the run's repos or scope change, old evidence no longer counts; going back to `implementing` needs a rework reason. Never hand-write `passed` instead of running the tool or the review; the test gates refuse it.
+
+### Test runs: the `tests` and `regression_test` gates
+
+A typed `status: "passed"` does not pass these two gates. The item must carry `runs`, a list of `TR-…` aliases, and at least one of them must be a record that `delivery.py test run` made, because the program ran the registered command itself ([tests.md](tests.md), "Recording runs"). The gate reads the record and requires all of:
+
+- `source: "run"` (a `test record` is `source: "recorded"`, and a record added by hand has neither), `expect` not `fail`;
+- `outcome: "passed"` with `exit_code` 0;
+- at least one executed test (`counts.total` minus `counts.skipped` above 0), and `counts.failed` and `counts.errors` at 0;
+- `dirty: false` and a `log`;
+- `commit` equal to the current tip of an evidence-file `branches` entry in the checkout the run recorded (`root`). Without `branches`, it is that checkout's HEAD.
+
+The match is strict: any later commit, including one that changes only documents, makes the run stale and the tests are run again. A run on uncommitted changes never counts. The block message names the exact `delivery.py test run …` command. `regression_test` (bugs) follows the same rule, and may cite the same run when it covers the regression test.
+
+**Exception, visible and named.** When the repo has no registered test command (`delivery.tests.<repo>` is missing or unusable), or its tests can only run elsewhere (for example remote CI), the item carries `exception`: `{"kind": "no_registered_command" | "remote_only", "reason", "approved_by", "approved_at"}`. `approved_by` is the person who agreed, taken from the user's own words and never filled in by the agent for itself. `no_registered_command` also needs the item's `repo`, and is refused while `delivery.tests.<repo>` has a command. `remote_only` still needs a recorded run in `runs` (`delivery.py test record --env <where> --commit <HEAD> …`) that passed with executed tests, no failures and the current commit. A pass with an exception prints it (`PASS … [tests exception …]`), so a reviewer sees it in the gate output.
+
+**Limit.** This stops a typed claim, not a forgery: an agent running as the same OS user can write a record into the store, or edit the evidence file, without running anything. The gate raises the cost of a careless or optimistic claim and makes it checkable; the reviewer's check of the run (`TD-8`, `test status`) stays. No signature or tamper-proofing is claimed.
+
+**Existing evidence.** Evidence files written before this rule keep their `tests` item without `runs`. Phases that do not need `tests` (`prototype` to `implementing`) check as before. From `verified` on, such a file now blocks at `gate check`, `gate advance` and the commit-gate hook until the item lists a valid run or an exception. Phases already advanced stay recorded.
 
 UI evidence fields (checked):
 - `ui_basis.pages`: page → design node / UI chapter node. When it has pages, each names a design or PRD node, `task_cards` are required (see [frontend-task-card.md](frontend-task-card.md)), and `render`, `design_check`, `proposals` can't use `no_ui_reason`.
