@@ -804,8 +804,12 @@ class BaseChoice(FetchFailureTest):
             return real(repo_, *args, **kw)
 
         clock = iter([0, 0, 100, 100, 100])
-        with mock.patch.object(autopilot, "_git", side_effect=spy), \
-                mock.patch.object(autopilot.time, "monotonic", side_effect=lambda: next(clock)):
+
+        class Clock:  # only the module `autopilot` sees it, not subprocess
+            monotonic = staticmethod(lambda: next(clock))
+            __getattr__ = staticmethod(lambda name: getattr(time, name))
+
+        with mock.patch.object(autopilot, "_git", side_effect=spy), mock.patch.object(autopilot, "time", Clock):
             autopilot._remote_base(repo)
         self.assertLessEqual(timeouts["ls-remote"] + timeouts["fetch"], 120 + 1)
 
