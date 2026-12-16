@@ -791,6 +791,28 @@ class MinorFour(tick_tests.Base):
         self.assertEqual(self.open_items("H6"), [])
 
 
+class AdmissionFlips(tick_tests.Base):
+    """PF18: with admission closed the scheduling config is unknown; an open pool item must survive that."""
+
+    def test_an_open_pool_item_survives_a_closed_admission_and_closes_on_recovery(self):
+        import quota_runs as qruns
+        pool = sorted(qruns.load_config()["pools"])[0]
+        env_health.report(self.sr, f"pool:{pool}", "config", "logged_out", "check", NOW, {})
+        self.tick(now=NOW + MIN, sched_cfg=None)
+        opened = self.open_items("H6")
+        self.assertEqual(len(opened), 1)
+        self.reader.pressure = "critical"  # admission closed: the tick cannot know the pools
+        out = self.tick(now=NOW + 2 * MIN, sched_cfg=None)
+        self.assertFalse(out["admission"]["admit"])
+        self.assertEqual([i["id"] for i in self.open_items("H6")], [opened[0]["id"]])
+        self.reader.pressure = "normal"
+        self.tick(now=NOW + 3 * MIN, sched_cfg=None)
+        self.assertEqual([i["id"] for i in self.open_items("H6")], [opened[0]["id"]])
+        env_health.clear(self.sr, f"pool:{pool}")  # the pool really recovered
+        self.tick(now=NOW + 4 * MIN, sched_cfg=None)
+        self.assertEqual(self.open_items("H6"), [])
+
+
 class FetchGuards(FetchFailureTest):
     def test_a_health_store_error_never_fails_the_repository_work(self):
         repo = self.make_repo()
