@@ -399,7 +399,9 @@ def precheck(sr: Path, *, db: str | None = None, adapters_root: Path | None = No
     if store.index_stale(sr):  # the run being skipped would refresh it, which can give an issue its criteria
         refresh_index(sr, index_records(Data(db)))
     state = sorted(resumable_states(adapters_root))[0]
-    prefix = str(_watchdog_config(adapters_root).get("listed_id_prefix") or "")
+    prefix = _watchdog_config(adapters_root).get("listed_id_prefix", "")
+    if not isinstance(prefix, str):
+        raise StopsError("stops/watchdog.json `listed_id_prefix` must be a string", "invalid")
     ids = [i for issue in store.load_issues(sr).values() for b in issue["sessions"]
            for i in (b.get("desktop_session"), *(b.get("ids") or [])) if i and i.startswith(prefix)]
     out = watchdog(sr, [f"{i}={state}" for i in ids], adapters_root=adapters_root)

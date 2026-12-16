@@ -1596,7 +1596,9 @@ class WatchdogPrecheckTests(Case):
         self.assert_passes(env={**self.env, "LOOME_DATA_CLI": str(self.tmp / "missing.py")})
         adapters = self.tmp / "adapters"
         (adapters / "x" / "stops").mkdir(parents=True)
-        for text in ('{"resumable_states": ["idle"]}', '{"precheck_prompt_prefix": ""}', "{broken"):
+        marked = json.loads((REPO / "adapters/claude-code/stops/watchdog.json").read_text())
+        for text in ('{"resumable_states": ["idle"]}', '{"precheck_prompt_prefix": ""}', "{broken",
+                     json.dumps({**marked, "listed_id_prefix": ["local_"]})):
             (adapters / "x" / "stops" / "watchdog.json").write_text(text)
             self.assert_passes(env={**self.env, "LOOME_ADAPTERS_ROOT": str(adapters)})
         stops.save_index(self.sr, [])
