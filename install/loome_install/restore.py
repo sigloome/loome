@@ -215,15 +215,15 @@ def _check_person_pipeline(source: Path, pipe, name: str) -> None:
 
 def check_hosts(hosts, name: str, source: Path) -> None:
     """`hosts`: the user's own host settings and hooks, per adapter, as `migrate user` recorded
-    them ({"<adapter>": {"hooks": [{"event", "group"}], "settings": {...}}}), and `permission_mode`, this host's own
-    value for the posture's shared one; `local` only."""
+    them ({"<adapter>": {"hooks": [{"event", "group"}], "settings": {...}}}), and this host's own
+    `permission_mode` and `sandbox` in place of the shared posture's; `local` only."""
     if hosts is None:
         return
     if name != posture.LOOSEN_ENV:
         raise LoomeError(f"environment {name}: 'hosts' (the user's own host settings and hooks) "
                          f"is only for {posture.LOOSEN_ENV!r}")
     ok = isinstance(hosts, dict) and all(
-        isinstance(h, dict) and set(h) <= {"hooks", "settings", "permission_mode"}
+        isinstance(h, dict) and set(h) <= {"hooks", "settings", *posture.HOST_KEYS}
         and isinstance(h.get("settings", {}), dict)
         and isinstance(h.get("hooks", []), list)
         and all(isinstance(k, dict) and isinstance(k.get("event"), str)
@@ -231,14 +231,14 @@ def check_hosts(hosts, name: str, source: Path) -> None:
         for h in hosts.values())
     if not ok:
         raise LoomeError(f"environment {name}: 'hosts' must be {{\"<adapter>\": {{\"hooks\": "
-                         "[{\"event\": …, \"group\": {…}}], \"settings\": {…}, \"permission_mode\": …}}}")
-    modes = {h: v["permission_mode"] for h, v in hosts.items() if "permission_mode" in v}
+                         "[{\"event\": …, \"group\": {…}}], \"settings\": {…}, \"permission_mode\": …, \"sandbox\": …}}}")
+    own = {h: posture.host_values(v, f"environment {name}: hosts.{h}") for h, v in hosts.items()}
     known = {Path(s["declared_by"]).name for s in pointers.load_specs(source, user_scope())
-             if s["kind"] == "posture-host"} if modes else set()
-    for host, mode in modes.items():
-        if host not in known or mode not in posture.MODES:
-            raise LoomeError(f"environment {name}: hosts.{host}.permission_mode must be one of "
-                             f"{', '.join(posture.MODES)}, for one of {', '.join(sorted(known))}")
+             if s["kind"] == "posture-host"} if any(own.values()) else set()
+    for host, values in own.items():
+        if values and host not in known:
+            raise LoomeError(f"environment {name}: hosts.{host} sets {', '.join(values)}, but only "
+                             f"{', '.join(sorted(known))} can have their own")
 
 
 _PERSON_RANK = {False: 0, "owner": 1, True: 2}  # how much of the person layer a run gets

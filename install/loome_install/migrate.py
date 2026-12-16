@@ -653,14 +653,18 @@ def _hosts(m: Migration, reads: list[dict]) -> dict:
     return out
 
 
-def _own_modes(repo: Path | None) -> set[str]:
-    """Adapters with their own permission mode, on this machine or in the env repo: sync captures
-    before it restores, so an override may be in the repo only."""
+def _own_posture(repo: Path | None) -> dict[str, set]:
+    """{adapter: posture keys it has its own value for}, on this machine or in the env repo: sync
+    captures before it restores, so an override may be in the repo only."""
     from . import extensions  # noqa: PLC0415
     envs = [extensions.environment(user_scope().root)]
     if repo is not None:
         envs.append({**(_load_json(repo / LOCAL_ENV) or {}), "env": posture_mod.LOOSEN_ENV})
-    return {name for env in envs for name in env.get("hosts") or {} if posture_mod.host_mode(env, name)}
+    own: dict[str, set] = {}
+    for env in envs:
+        for name in env.get("hosts") or {}:
+            own.setdefault(name, set()).update(posture_mod.host_posture(env, name))
+    return own
 
 
 def build_user(source: Path, repo: Path | None = None) -> tuple[Migration, dict]:
@@ -670,10 +674,10 @@ def build_user(source: Path, repo: Path | None = None) -> tuple[Migration, dict]
     reads = collect_user(source)
     servers, first = _declare_servers(m, reads, user=True)
     pol, _ = _sort_rules(m, reads, servers, source, user=True, rendered=loome_rendered())
-    own = _own_modes(repo)
+    own = _own_posture(repo)
     for r in reads:
-        if Path(r["adapter"]).name in own:  # says nothing about the shared mode
-            r["posture"] = {k: v for k, v in (r.get("posture") or {}).items() if k != "permission_mode"}
+        mine = own.get(Path(r["adapter"]).name, ())  # a host's own value says nothing about the shared one
+        r["posture"] = {k: v for k, v in (r.get("posture") or {}).items() if k not in mine}
     posture = _posture(m, reads)
     hosts = _hosts(m, reads)
     for key, value in posture.items():
@@ -686,13 +690,14 @@ def build_user(source: Path, repo: Path | None = None) -> tuple[Migration, dict]
         body: dict = {"generated_by": GENERATED}
         if posture:
             body["posture"] = posture
-        if own and repo is not None and "permission_mode" not in posture:
-            # No host here speaks for the shared mode. Repeat what this machine wrote last, so the
-            # merge sees no change; leaving it out would read as a removal.
+        unsaid = set().union(*own.values()) - set(posture)
+        if unsaid and repo is not None:
+            # No host here speaks for these shared keys. Repeat what this machine wrote last, so the
+            # merge sees no change; leaving them out would read as a removal.
             base = base_dir(repo)
             was = ((_load_json(base / LOCAL_ENV) if base else None) or {}).get("posture") or {}
-            if "permission_mode" in was:
-                body["posture"] = {**posture, "permission_mode": was["permission_mode"]}
+            if said := {**posture, **{k: was[k] for k in unsaid if k in was}}:
+                body["posture"] = said
         if hosts:
             body["hosts"] = hosts
         if _has_rules(pol):

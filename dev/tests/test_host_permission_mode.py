@@ -1,4 +1,4 @@
-"""[IT-2e6c51a1] One host's permission mode, set apart from the shared posture. Temporary homes only."""
+"""[IT-2e6c51a1] One host's permission mode and sandbox, set apart from the shared posture. Temporary homes only."""
 
 import json
 import sys
@@ -123,6 +123,81 @@ class HostPermissionModeTests(ProfileTestCase):
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual([v[0] for v in self.codex_values()], ["on-request"] * 2)
+
+    def machine(self, shared, claude, codex, hosts):
+        """The user set every value by hand (claude: mode, sandbox; codex: approval, sandbox), the
+        shared posture was captured from them, then `hosts` and the shared mode came in the env repo."""
+        base = self.files[0]
+        base.parent.mkdir(parents=True, exist_ok=True)
+        plain = base.read_text() if base.is_file() else ""
+        base.write_text(f'approval_policy = "{codex[0]}"\nsandbox_mode = "{codex[1]}"\n' + plain
+                        + "\n[sandbox_workspace_write]\nnetwork_access = true\n")
+        settings = self.settings()
+        settings.setdefault("permissions", {})["defaultMode"] = claude[0]
+        settings["skipDangerousModePermissionPrompt"] = True
+        settings["sandbox"] = {"enabled": claude[1]}
+        self.claude.parent.mkdir(parents=True, exist_ok=True)
+        self.claude.write_text(json.dumps(settings))
+        self.profile("local", {})
+        self.ok(self.restore("local"))
+        self.ok(self.loome("migrate", "user", "--to", str(self.person)))
+        data = json.loads(self.env_file.read_text())
+        data["posture"] = shared
+        for name, own in hosts.items():
+            data.setdefault("hosts", {}).setdefault(name, {}).update(own)
+        self.env_file.write_text(json.dumps(data))
+
+    def test_each_host_keeps_its_own_mode_and_sandbox_through_full_installs_and_capture(self):
+        """The owner's machine: Claude bypasses without a sandbox, codex asks inside one."""
+        hosts = {"claude-code": {"sandbox": False}, "codex": {"permission_mode": "ask"}}
+        self.machine(BYPASS, ("bypassPermissions", False), ("on-request", "workspace-write"), hosts)
+        agy = self.home / ".gemini/antigravity-cli/settings.json"
+        for step in (lambda: self.restore("local"), self.install_user,
+                     lambda: self.loome("migrate", "user", "--to", str(self.person)),
+                     lambda: self.restore("local"), lambda: self.loome("doctor", "--user")):
+            self.ok(step())
+            settings = self.settings()
+            self.assertEqual(settings["permissions"]["defaultMode"], "bypassPermissions")
+            self.assertIs(settings["sandbox"]["enabled"], False)
+            self.assertEqual(self.codex_values(), [("on-request", "workspace-write", True)] * 2)
+            self.assertIs(json.loads(agy.read_text())["enableTerminalSandbox"], True)
+            data = json.loads(self.env_file.read_text())
+            self.assertEqual(data["posture"], BYPASS)
+            self.assertIs(data["hosts"]["claude-code"]["sandbox"], False)
+            self.assertEqual(data["hosts"]["codex"], {"permission_mode": "ask"})
+
+    def test_a_new_machine_renders_each_hosts_own_sandbox(self):
+        self.ok(self.configure({"claude-code": {"sandbox": False}, "codex": {"permission_mode": "ask"}}))
+        self.assertIs(self.settings()["sandbox"]["enabled"], False)
+        self.assertEqual(self.codex_values(), [("on-request", "workspace-write", True)] * 2)
+
+    def test_capture_never_turns_one_hosts_sandbox_into_the_shared_one(self):
+        """Both directions, with the override only in the env repo and after its restore."""
+        for shared, own in ((True, False), (False, True)):
+            for restore_first in (False, True):
+                with self.subTest(shared=shared, restore_first=restore_first):
+                    self.tearDown()
+                    self.setUp()
+                    mode = "workspace-write" if shared else "danger-full-access"
+                    self.machine({**BYPASS, "sandbox": shared}, ("bypassPermissions", own), ("never", mode),
+                                 {"claude-code": {"sandbox": own}})
+                    if restore_first:
+                        self.ok(self.restore("local"))
+                    for _ in range(2):
+                        self.ok(self.loome("migrate", "user", "--to", str(self.person)))
+                        self.assertIs(json.loads(self.env_file.read_text())["posture"]["sandbox"], shared)
+                    self.ok(self.restore("local"))
+                    self.assertIs(self.settings()["sandbox"]["enabled"], own)
+
+    def test_a_host_sandbox_is_a_boolean_for_a_known_host(self):
+        for hosts in ({"codex": {"sandbox": "off"}}, {"codex": {"sandbox": None}}, {"codex": {"sandbox": 0}},
+                      {"nope": {"sandbox": True}}):
+            with self.subTest(hosts=hosts):
+                result = self.configure(hosts)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("sandbox", result.stdout + result.stderr)
+        self.profile("bot", {"hosts": {"claude-code": {"sandbox": False}}})
+        self.assertNotEqual(self.restore("bot").returncode, 0)
 
     def test_only_known_modes_hosts_and_the_local_environment(self):
         for hosts in ({"codex": {"permission_mode": "never"}}, {"codex": {"permission_mode": None}},

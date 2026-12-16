@@ -22,6 +22,7 @@ from .common import LoomeError
 
 MODES = ("ask", "accept-edits", "bypass")
 KEYS = ("permission_mode", "sandbox", "network")
+HOST_KEYS = ("permission_mode", "sandbox")  # one host may have its own (hosts.<adapter>)
 LOOSEN_ENV = "local"
 
 
@@ -47,18 +48,27 @@ def stricter(key: str, a, b):
     return a if rank.get(a, 0) <= rank.get(b, 0) else b
 
 
-def host_mode(env: dict, adapter: str) -> str | None:
-    """The permission mode the restored environment gives this host alone (`hosts.<adapter>.permission_mode`),
-    or None: the shared one applies. A malformed record is an error, never the shared mode in silence."""
+def host_values(host, where: str) -> dict:
+    """The posture keys one `hosts.<adapter>` entry sets for that host alone."""
+    if not isinstance(host, dict):
+        raise LoomeError(f"{where} must be an object")
+    out = {k: host[k] for k in HOST_KEYS if k in host}
+    if "permission_mode" in out and out["permission_mode"] not in MODES:
+        raise LoomeError(f"{where}: permission_mode must be one of {', '.join(MODES)}")
+    if "sandbox" in out and not isinstance(out["sandbox"], bool):
+        raise LoomeError(f"{where}: sandbox must be true or false")
+    return out
+
+
+def host_posture(env: dict, adapter: str) -> dict:
+    """What the restored environment sets for this host alone; the shared posture gives the rest.
+    A malformed record is an error, never the shared value in silence."""
     hosts = env.get("hosts") or {}
     if not isinstance(hosts, dict):
         raise LoomeError("'hosts' must be an object, one entry per adapter")
     if env.get("env") != LOOSEN_ENV or adapter not in hosts:
-        return None
-    host = hosts[adapter]
-    if not isinstance(host, dict) or host.get("permission_mode", MODES[0]) not in MODES:
-        raise LoomeError(f"hosts.{adapter}: permission_mode must be one of {', '.join(MODES)}")
-    return host.get("permission_mode")
+        return {}
+    return host_values(hosts[adapter], f"hosts.{adapter}")
 
 
 def check(data, env: str) -> dict:

@@ -914,9 +914,7 @@ def posture_records(tree: Path, spec: dict, scope: Scope) -> list[dict]:
     loosen = env["env"] == posture_mod.LOOSEN_ENV
     ctx = dict(adapter_context(scope, spec), may_loosen=loosen,
                state_dir=str(resolve_state_root(scope)[0]))
-    mode = posture_mod.host_mode(env, Path(spec["declared_by"]).name)
-    if mode:  # this host's own; sandbox and network stay shared
-        posture["permission_mode"] = mode
+    posture.update(posture_mod.host_posture(env, Path(spec["declared_by"]).name))
     rendered = mod.render_posture(dict(posture), env["env"], ctx)
     file = host_file(spec, scope).replace("{env}", env["env"])
     if file.endswith(".json"):
