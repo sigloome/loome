@@ -30,6 +30,8 @@ import testing  # noqa: E402
 from test_delivery import write_json  # noqa: E402
 from test_testing import TestsTestCase  # noqa: E402
 
+CHECKER = REPO_ROOT / "core" / "skills" / "development-workflow" / "scripts" / "check_gate.py"
+
 EMPTY_SUITE = "import unittest\n"  # names the item but defines no test: `Ran 0 tests`
 
 
@@ -42,10 +44,14 @@ class GateRunTestCase(TestsTestCase):
         self.commit("tests")
         self.n = 0
 
-    def evidence(self, items, phase="verified", kind=None, branches=("feat/r1",)):
+    def evidence(self, items, phase="verified", kind=None, branches=("feat/r1",), requirement=True):
         self.n += 1
         body = {"requirement_id": self.it["alias"], "phase": phase, "branches": list(branches),
                 "evidence": {"review": self.passed(), "render": self.passed(no_ui_reason="none"), **items}}
+        if not requirement:
+            del body["requirement_id"]
+        if not branches:
+            del body["branches"]
         if kind:
             body["kind"] = kind
         path = self.repo / "local" / "requirements" / f"e{self.n}" / "gate-evidence.json"
@@ -269,17 +275,68 @@ class CommitTimeTests(GateRunTestCase):
         self.assertEqual(code, 2, msg)
         self.assertIn("history", msg)
 
-    def test_only_the_commit_entry_point_relaxes_freshness(self):
-        """Claiming a phase (delivery.py gate) and the merge or push checks never pass `fresh`."""
-        callers = [p for p in (REPO_ROOT / "core").rglob("*.py") if "gates.check(" in p.read_text(encoding="utf-8")
-                   or "check_gate.py" in p.read_text(encoding="utf-8")]
-        relaxed = sorted(p.name for p in callers if "fresh=" in p.read_text(encoding="utf-8")
-                         and p.name != "gates.py")
-        self.assertEqual(relaxed, ["check_gate.py"])
+    def test_only_the_hook_asks_for_the_relaxed_mode(self):
+        """TG4: the checker is strict by default; `--commit-time` appears only in it and in the hook."""
+        callers = sorted(p.name for p in (REPO_ROOT / "core").rglob("*.py")
+                         if "--commit-time" in p.read_text(encoding="utf-8"))
+        self.assertEqual(callers, ["check_gate.py", "commit_gate.py"])
         for name in ("pre_push_check.py", "checks.py", "self_apply.py"):
             text = next((REPO_ROOT / "core").rglob(name)).read_text(encoding="utf-8")
             self.assertNotIn("gates.check", text)
             self.assertNotIn("check_gate", text)
+
+    def checker(self, *flags):
+        proc = subprocess.run([sys.executable, "-B", str(CHECKER), "--evidence", self.evidence_path, *flags],
+                              cwd=self.repo, env=self.env, capture_output=True, text=True)
+        return proc.returncode, proc.stdout
+
+    def test_the_checker_is_strict_by_default_and_relaxed_only_on_request(self):
+        run = self.run_tests()
+        self.evidence_path = self.put_evidence(run["alias"])
+        self.write("src/after.py", "x = 1\n")
+        self.commit("after the run")
+        code, out = self.checker()
+        self.assertEqual(code, 1, out)
+        self.assertIn("rerun", out)
+        self.assertEqual(self.checker("--commit-time")[0], 0)
+
+    def old_checker(self, verdict):
+        path = self.tmp / "old_check_gate.py"
+        path.write_text("import argparse, sys\n"
+                        "p = argparse.ArgumentParser(); p.add_argument('--evidence', required=True); p.add_argument('--phase')\n"
+                        "p.parse_args()\n"
+                        f"print({verdict!r}); sys.exit({0 if verdict.startswith('PASS') else 1})\n")
+        return path
+
+    def test_a_checker_that_does_not_know_the_flag_gives_its_own_verdict(self):
+        """A project's older check_gate.py must neither block every commit nor let every commit pass."""
+        self.put_evidence("TR-00000000")
+        for verdict, expected in (("PASS verified: x", 0), ("BLOCK verified: older checker says no", 2)):
+            with mock.patch.object(self.hook, "gate_checker", return_value=self.old_checker(verdict)):
+                code, msg = self.hook_says()
+            self.assertEqual(code, expected, msg)
+        crash = self.tmp / "crash.py"
+        crash.write_text("raise SystemExit(5)\n")
+        with mock.patch.object(self.hook, "gate_checker", return_value=crash):
+            self.assertEqual(self.hook_says()[0], 0)  # a crashing checker is still allowed, as before
+
+    def test_the_checker_runs_in_the_commits_repository(self):
+        """TG12: `git -C <repo> commit` from another directory is judged as it is inside <repo>."""
+        self.put_evidence("TR-00000000")
+        probe = self.tmp / "probe.py"
+        probe.write_text("import os, sys\n"
+                         f"ok = os.path.realpath(os.getcwd()) == os.path.realpath({str(self.repo)!r})\n"
+                         "print('PASS x' if ok else 'BLOCK wrong cwd ' + os.getcwd()); sys.exit(0 if ok else 1)\n")
+        with mock.patch.object(self.hook, "gate_checker", return_value=probe):
+            code, msg = self.hook_says()
+        self.assertEqual(code, 0, msg)
+
+    def test_commits_without_evidence_and_other_commands_behave_as_before(self):
+        (self.state / "requirements" / "R1" / "gate-evidence.json").unlink(missing_ok=True)
+        code, msg = self.hook_says()
+        self.assertEqual(code, 0)
+        self.assertIn("no gate-evidence.json", msg)
+        self.assertEqual(self.hook.decide("git status", str(self.repo)), (0, ""))
 
     def test_a_run_lost_by_an_amend_names_the_way_out(self):
         run = self.run_tests()
@@ -408,17 +465,26 @@ DOCS = {"core/skills/following-development-process/SKILL.md": "check_gate.py",
 
 
 class DocsTests(unittest.TestCase):
-    def test_docs_that_mean_claiming_a_phase_point_to_the_strict_check(self):
-        """TG4: `check_gate.py` without --strict is the commit hook's relaxed entry."""
-        for rel, word in DOCS.items():
-            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            for m in re.finditer(re.escape(word), text):
-                self.assertIn("--strict", text[m.start():m.start() + 80], f"{rel} sends agents to the relaxed entry")
+    def test_docs_describe_the_modes_and_drop_the_old_claims(self):
         hooks = (REPO_ROOT / "core/hooks/README.md").read_text(encoding="utf-8")
-        self.assertIn("gate check", hooks)
+        self.assertIn("--commit-time", hooks)
         stages = (REPO_ROOT / "core/delivery-workflow/docs/stages.md").read_text(encoding="utf-8")
-        self.assertNotIn("is never blocked", stages)
-        self.assertNotIn("missing or unusable", stages)
+        for old in ("is never blocked", "missing or unusable", "--strict", "any run in the history"):
+            self.assertNotIn(old, stages)
+        for needed in ("merge.commit", "--commit-time", "`--root`", "cannot be told apart"):
+            self.assertIn(needed, stages)
+
+
+class EvidenceShapeTests(GateRunTestCase):
+    def test_branches_are_required_from_verified_on(self):
+        alias = self.forge()
+        path = self.evidence({"tests": self.passed(runs=[alias])}, branches=())
+        self.assertIn("branches", self.fails("gate", "check", "--evidence", path, code=1)["message"])
+
+    def test_a_missing_requirement_id_blocks(self):
+        alias = self.forge()
+        path = self.evidence({"tests": self.passed(runs=[alias])}, requirement=False)
+        self.assertIn("requirement_id", self.fails("gate", "check", "--evidence", path, code=1)["message"])
 
 
 class VerifiesTests(GateRunTestCase):
@@ -479,6 +545,58 @@ class OtherCheckoutTests(GateRunTestCase):
         rc, env = self.run_cli("gate", "check", "--evidence", path, cwd=tree)
         self.assertEqual(rc, 0, env)
 
+    def test_a_shallow_clone_is_still_compared(self):
+        shallow = self.tmp / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{self.repo}", str(shallow)], env=self.env,
+                       check=True, capture_output=True)
+        alias = self.forge(root=str(shallow))
+        path = self.evidence({"tests": self.passed(runs=[alias])})
+        self.ok("gate", "check", "--evidence", path)
+        self.write("src/more.py", "x = 1\n")
+        self.commit("more")
+        self.assertIn("another checkout", self.fails("gate", "check", "--evidence", path, code=1)["message"])
+
+    def test_a_clone_with_a_second_merged_root_is_still_compared(self):
+        self.git("-C", str(self.clone), "checkout", "-q", "--orphan", "other") if False else None
+        c = lambda *a: subprocess.run(["git", "-C", str(self.clone), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a],
+                                      env=self.env, check=True, capture_output=True)
+        c("checkout", "-q", "--orphan", "other")
+        c("commit", "-q", "--allow-empty", "-m", "second root")
+        c("checkout", "-q", "feat/r1")
+        c("merge", "-q", "--allow-unrelated-histories", "-m", "join", "other")
+        tip = subprocess.run(["git", "-C", str(self.clone), "rev-parse", "HEAD"], capture_output=True, text=True,
+                             env=self.env).stdout.strip()
+        alias = self.forge(root=str(self.clone), commit=tip)
+        path = self.evidence({"tests": self.passed(runs=[alias])})
+        self.assertIn("another checkout", self.fails("gate", "check", "--evidence", path, code=1)["message"])
+
+    def test_nothing_to_compare_is_shown_for_check_and_blocks_advance(self):
+        path = self.evidence({"tests": self.passed(runs=[self.alias])})
+        rc, env = self.run_cli("gate", "check", "--evidence", path, cwd=self.tmp)
+        self.assertEqual(rc, 0, env)
+        self.assertIn("could not be compared", env["data"]["message"])
+        self.assertEqual(self.run_cli("gate", "check", "--evidence", path, cwd=self.tmp, )[0], 0)
+        rc, env = self.run_cli("gate", "check", "--evidence", path, "--root", str(self.repo), cwd=self.tmp)
+        self.assertNotIn("could not be compared", env["data"]["message"])
+        self.data_cli("update", self.it["alias"], "--data", json.dumps({"phase": "implementing"}))
+        advance = ("gate", "advance", self.it["alias"], "--phase", "verified", "--evidence", path, "--by", "agent")
+        rc, env = self.run_cli(*advance, cwd=self.tmp)
+        self.assertEqual(rc, 1, env)
+        self.assertIn("--root", env["error"]["message"])
+        self.assertEqual(self.run_cli(*advance, "--root", str(self.repo), cwd=self.tmp)[0], 0)
+
+    def test_several_repos_skip_the_comparison_when_the_checkout_is_another_repo(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
+                                      "--allow-empty", "-m", "x"]):
+            subprocess.run(["git", "-C", str(other), *args], env=self.env, check=True, capture_output=True)
+        app, web = self.forge(repo="app", root=str(self.repo)), self.forge(repo="web", root=str(self.repo))
+        path = self.evidence({"tests": self.passed(fingerprints={"app": "f" * 8, "web": "f" * 8}, runs=[app, web])})
+        rc, env = self.run_cli("gate", "check", "--evidence", path, cwd=other)
+        self.assertEqual(rc, 0, env)
+        self.assertNotIn("could not be compared", env["data"]["message"])
+
     def test_a_deleted_checkout_is_judged_against_the_current_one_or_named(self):
         gone = self.tmp / "gone"
         alias = self.forge(root=str(gone))
@@ -490,48 +608,111 @@ class OtherCheckoutTests(GateRunTestCase):
 
 
 class LatePhaseTests(GateRunTestCase):
-    """TG8: after the merge the feature branch is gone; the run must be in the merge target's history."""
+    """TG11: from `merged` on, `merge.commit` says what landed; only a run on it (or tied to it) counts."""
 
     def setUp(self):
         super().setUp()
         self.write(".gitignore", "local/\n")  # run logs land there; they must not make the tree dirty
         self.commit("ignore state")
+        self.base = self.git_out("rev-parse", "HEAD")
+        self.git("branch", "main")
+        self.write("src/work.py", "x = 1\n")
+        self.commit("work")
+        self.work = self.git_out("rev-parse", "HEAD")
+        self.run_work = self.forge()
 
-    def items(self):
+    def sha(self, rev="HEAD"):
+        return self.git_out("rev-parse", rev)
+
+    def gate(self, run, merge_commit, **merge):
         ok = self.passed()
-        return {"review": ok, "specs": ok, "render": self.passed(no_ui_reason="x"),
-                "design_check": self.passed(no_ui_reason="x"), "proposals": self.passed(no_ui_reason="x"),
-                "test_deploy": ok, "human_acceptance": {**ok, "person": "alice", "confirmed_at": "2026-12-16"},
-                "merge": ok}
+        items = {"review": ok, "specs": ok, "render": self.passed(no_ui_reason="x"),
+                 "design_check": self.passed(no_ui_reason="x"), "proposals": self.passed(no_ui_reason="x"),
+                 "test_deploy": ok, "human_acceptance": {**ok, "person": "alice", "confirmed_at": "2026-12-16"},
+                 "merge": self.passed(**({"commit": merge_commit} if merge_commit else {}), **merge),
+                 "tests": self.passed(runs=[run])}
+        return self.run_cli("gate", "check", "--evidence", self.evidence(items, phase="merged"))
 
-    def merged(self, run, squash=False):
-        if squash:  # the work lands as a new commit that does not descend from the branch's
-            self.git("checkout", "-q", "--orphan", "main")
-            self.commit("squash")
-        else:
-            self.git("branch", "main")
-            self.git("checkout", "-q", "main")
+    def ok_(self, run, mc):
+        rc, env = self.gate(run, mc)
+        self.assertEqual(rc, 0, env)
+
+    def no_(self, run, mc, word=None):
+        rc, env = self.gate(run, mc)
+        self.assertEqual(rc, 1, env)
+        if word:
+            self.assertIn(word, env["error"]["message"])
+
+    def ff(self):
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "feat/r1")
         self.git("branch", "-D", "feat/r1")
-        return self.evidence({**self.items(), "tests": self.passed(runs=[run])}, phase="merged")
 
-    def test_a_fast_forward_merge_keeps_the_run_valid(self):
-        path = self.merged(self.forge())
-        self.assertIn("PASS merged", self.ok("gate", "check", "--evidence", path)["message"])
+    def test_fast_forward_needs_the_run_on_the_merged_tip(self):
+        self.ff()
+        self.ok_(self.run_work, self.work)
 
-    def test_a_squash_merge_needs_a_clean_rerun_on_the_target(self):
-        path = self.merged(self.forge(), squash=True)
-        self.fails("gate", "check", "--evidence", path, code=1, error="gate")
-        run = self.run_tests()
-        self.assertEqual(run["outcome"], "passed")
-        path = self.evidence({**self.items(), "tests": self.passed(runs=[run["alias"]])}, phase="merged")
-        self.assertIn("PASS merged", self.ok("gate", "check", "--evidence", path)["message"])
+    def test_work_committed_after_the_run_does_not_pass_untested(self):
+        self.write("src/late.py", "y = 1\n")
+        self.commit("after the run")
+        late = self.sha()
+        self.ff()
+        self.no_(self.run_work, late, "merge")
+        self.ok_(self.forge(commit=late), late)
+
+    def test_a_run_on_the_base_commit_does_not_pass(self):
+        self.ff()
+        self.no_(self.forge(commit=self.base), self.work)
+
+    def test_merge_commit_is_required_and_must_be_in_the_target(self):
+        self.ff()
+        self.no_(self.run_work, None, "merge.commit")
+        self.no_(self.run_work, "f" * 40, "merge.commit")
+
+    def test_a_true_merge_accepts_the_merged_in_parent_not_the_first_parent(self):
+        self.git("checkout", "-q", "main")
+        self.write("src/main_only.py", "z = 1\n")
+        self.commit("on main")
+        first = self.sha()
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "-q", "--no-ff", "-m", "m", "feat/r1")
+        merge = self.sha()
+        self.git("branch", "-D", "feat/r1")
+        self.ok_(self.run_work, merge)
+        self.no_(self.forge(commit=first), merge)
+        self.ok_(self.forge(commit=merge), merge)
+
+    def test_squash_and_rebase_need_a_run_on_the_landed_commit(self):
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--squash", "feat/r1")
+        self.commit("squashed")
+        squash = self.sha()
+        self.git("branch", "-D", "feat/r1")
+        self.no_(self.run_work, squash)
+        self.ok_(self.forge(commit=squash), squash)
+        self.write("src/next.py", "n = 1\n")  # a later commit of the target contains the merge commit
+        self.commit("later")
+        self.ok_(self.forge(commit=self.sha()), squash)
+
+    def test_rebase_lands_a_new_commit(self):
+        self.git("checkout", "-q", "-b", "rebased", self.base)
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "cherry-pick", self.work)
+        landed = self.sha()
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "rebased")
+        self.git("branch", "-D", "feat/r1")
+        self.no_(self.run_work, landed)
+        self.ok_(self.forge(commit=landed), landed)
+
+    def test_a_feature_branch_that_still_exists_must_be_in_the_target(self):
+        self.no_(self.forge(commit=self.base), self.base, "feat/r1")
 
     def test_before_the_merge_a_deleted_branch_still_blocks(self):
-        run = self.forge()
-        self.git("branch", "main")
         self.git("checkout", "-q", "main")
         self.git("branch", "-D", "feat/r1")
-        self.assertIn("feat/r1", self.blocked({"tests": self.passed(runs=[run])}))
+        rc, env = self.run_cli("gate", "check", "--evidence",
+                               self.evidence({"tests": self.passed(runs=[self.run_work])}))
+        self.assertEqual(rc, 1)
+        self.assertIn("feat/r1", env["error"]["message"])
 
 
 class NotApplicableTests(GateRunTestCase):
@@ -575,6 +756,12 @@ class WalkTests(GateRunTestCase):
                             "--evidence", str(self.ev / "gate-evidence.json"), "--by", "agent")
 
     def test_walk(self):
+        self.walk(breaks=False)
+
+    def test_walk_with_a_failing_commit_after_the_run(self):
+        self.walk(breaks=True)
+
+    def walk(self, breaks):
         ok = self.passed()
         base = {"review": ok, "render": self.passed(no_ui_reason="x")}
         for phase, items in (("prepared", {"readiness": ok}),
@@ -595,11 +782,26 @@ class WalkTests(GateRunTestCase):
             self.assertEqual(self.adv(phase, later)[0], 0, phase)
         later["human_acceptance"] = {**ok, "person": "alice", "confirmed_at": "2026-12-16"}
         self.assertEqual(self.adv("accepted", later)[0], 0)
-        # Merge into main and delete the branch; the same run stays valid through its history.
+        if breaks:
+            # A failing commit lands after the run; merging it and deleting the branch must not get through.
+            self.write("tests/test_mall.py", f"# [{self.it['alias']}.AC1]\nimport unittest\n\nclass T(unittest.TestCase):\n"
+                       "    def test_x(self):\n        self.assertTrue(False)\n")
+            self.commit("breaks the tests after the run")
         self.git("branch", "main")
         self.git("checkout", "-q", "main")
         self.git("branch", "-D", "feat/r1")
-        later["merge"] = ok
+        later["merge"] = self.passed(commit=self.git_out("rev-parse", "HEAD"))
+        if breaks:
+            rc, env = self.adv("merged", later)
+            self.assertEqual(rc, 1, env)
+            self.assertIn("merge", env["error"]["message"])
+            self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "revert", "--no-edit", "HEAD")
+            later["merge"] = self.passed(commit=self.git_out("rev-parse", "HEAD"))
+            command = re.search(r"Run `([^`]+)`", env["error"]["message"]).group(1)
+            proc = subprocess.run(shlex.split(command), cwd=self.repo, env=self.env, capture_output=True, text=True)
+            rerun = json.loads(proc.stdout.strip().splitlines()[-1])["data"]
+            self.assertEqual(rerun["outcome"], "passed", proc.stdout)
+            later["tests"] = self.passed(runs=[rerun["alias"]])
         self.assertEqual(self.adv("merged", later)[0], 0)
         later["production"] = ok
         rc, env = self.adv("released", later)
