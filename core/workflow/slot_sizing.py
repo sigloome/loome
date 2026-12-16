@@ -12,7 +12,7 @@ needed:
   readings (`ram`); without it the layer does not bind.
 - feedback: an additive-increase, multiplicative-decrease level kept in `slot-sizing.json`. It starts
   at `min`. A tick counts as healthy only when it admits with no early pressure sign, the kind had
-  demand (its running count has reached the level, or work is waiting for it) and at least
+  demand (its running plus startable waiting count exceeds the level) and at least
   `admission.swap_window_min` passed since the last counted healthy tick; idle ticks and wake bursts
   neither count nor reset. `grow_after_ticks` healthy ticks in a row raise the level by one (up to
   `max`). An early sign (`admission.early_pressure`) or a denied admission halves it (down to `min`)
@@ -69,7 +69,8 @@ def _config(state_root: Path | str, config: dict[str, Any] | None) -> dict[str, 
 def spec(kind: str, config: dict[str, Any]) -> dict[str, Any]:
     """The normalised `slots.<kind>` setting (`autopilot_config.parse_slot`); the default when unset."""
     default = autopilot_config.DEFAULTS["slots"].get(kind, 1)
-    return autopilot_config.parse_slot(kind, (config.get("slots") or {}).get(kind, default))
+    value = (config.get("slots") or {}).get(kind)
+    return autopilot_config.parse_slot(kind, default if value is None else value)  # null means unset
 
 
 def any_auto(config: dict[str, Any]) -> bool:
@@ -256,14 +257,15 @@ def explain(kind: str, *, state_root: Path | str, config: dict[str, Any] | None 
 def limit(kind: str, *, state_root: Path | str, config: dict[str, Any] | None = None,
           readings: dict[str, Any] | None = None, quota_cap: int | None = None, record: bool = False,
           now: Any = None, admitted: bool | None = None, running: int | None = None,
-          waiting: bool = False) -> int:
+          waiting: int = 0) -> int:
     """The effective slot limit for `kind`.
 
     An integer config returns the integer, with no readings and no state. With `record=True` (the
     autopilot tick only) the feedback level is updated first from `readings` and `admitted` (the
     admission decision of this tick; `None` counts as admitted), `running` (runs of this kind
-    running now; `None` means unknown, so demand is assumed) and `waiting` (work is queued for this
-    kind). `readings` default to a fresh admission reading when an auto limit needs them.
+    running now; `None` means unknown, so demand is assumed) and `waiting` (how many startable
+    items or queued runs wait for this kind). The tick has demand only when `running + waiting`
+    exceeds the current level. `readings` default to a fresh admission reading when an auto limit needs them.
     """
     cfg = _config(state_root, config)
     s = spec(kind, cfg)
@@ -281,7 +283,7 @@ def limit(kind: str, *, state_root: Path | str, config: dict[str, Any] | None = 
             window_s = float(adm.get("swap_window_min") or 15) * 60
         except (TypeError, ValueError):
             window_s = 15 * 60
-        demand = running is None or waiting or running >= entry["level"]
+        demand = running is None or running + int(waiting) > entry["level"]
         state["levels"][kind] = _feedback_step(entry, s, good=admitted is not False and not signs, demand=demand,
                                                t_now=admission.epoch(now), window_s=window_s)
         try:

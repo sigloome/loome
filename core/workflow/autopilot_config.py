@@ -53,7 +53,8 @@ SLOT_AUTO_KEYS = {
 SLOT_AUTO_DEFAULTS: dict[str, Any] = {
     "reserve_gib": 16, "grow_after_ticks": 3, "history": 20, "min_samples": 3,
 }
-SLOT_DEFAULT_RUN_GIB = {"background": 6, "chat": 2}
+# One explicit estimate per default slot kind (GiB of peak resident memory per run).
+SLOT_DEFAULT_RUN_GIB = {"background": 6, "chat": 2, "scheduled": 4}
 
 
 def parse_slot(kind: str, value: Any) -> dict[str, Any]:
@@ -124,6 +125,8 @@ def load(state_root: Path | str) -> dict[str, Any]:
                 f"autopilot config {path}: {key!r} must be {want.__name__}, got {type(data[key]).__name__}"
             )
     for kind, value in (data.get("slots") or {}).items():
+        if kind not in DEFAULTS["slots"] or not isinstance(value, dict):
+            continue  # unknown keys and non-object values load as they always did; use-time code copes
         try:
             parse_slot(kind, value)
         except AutopilotConfigError as exc:

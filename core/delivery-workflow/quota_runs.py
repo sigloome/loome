@@ -79,8 +79,8 @@ db_path = default_db_path
 def quota_cap(state_root: Path, sched_cfg: dict | None, now: datetime.datetime | None = None,
               task_type: str = "implement") -> int | None:
     """Cap for auto background slots: 0 (stay at the minimum) while the pool new work of `task_type`
-    would use spends its weekly quota ahead of the reset (negative pace score), or while no pool is
-    eligible at all (all exhausted). None (no cap) when quota is unknown or cannot be read.
+    would use spends its weekly quota ahead of the reset (negative pace score), or while every pool is
+    exhausted. None (no cap) when quota is unknown: unreadable, or a pool whose probe failed.
 
     The tick starts implementation work, hence the default task type; a caller that sizes slots for
     another kind of work passes its own."""
@@ -91,7 +91,11 @@ def quota_cap(state_root: Path, sched_cfg: dict | None, now: datetime.datetime |
         pick = quota_pick(state_root, sched_cfg, task_type, now=now)
         pool = pick.get("pool")
         if not pool:
-            return 0 if pick.get("rejected") else None
+            # Exhausted only when every pool was turned down for its quota; a pool whose probe failed
+            # is unknown, not exhausted.
+            failed = (load_snapshot(state_root) or {}).get("errors") or {}
+            rejected = pick.get("rejected") or []
+            return 0 if rejected and not any(r.get("pool") in failed for r in rejected) else None
         buckets = (load_snapshot(state_root) or {}).get("buckets") or []
         surplus = scheduling.pool_summary(pool, buckets, sched_cfg, now)["pace_surplus"]
     except Exception:  # noqa: BLE001 - quota information is optional here

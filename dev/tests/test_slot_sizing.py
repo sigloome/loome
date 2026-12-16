@@ -219,6 +219,15 @@ class QuotaAndChatTests(Case):
         self.assertEqual(self.lim("chat", c, readings={}, quota_cap=0), 2)
 
 
+class DefaultsTests(Case):
+    def test_slot_ac42_every_kind_has_an_explicit_run_estimate(self):
+        """[SLOT.AC42] the estimate table covers every default slot kind; scheduled is 4 GiB."""
+        self.assertEqual(set(autopilot_config.SLOT_DEFAULT_RUN_GIB), set(autopilot_config.DEFAULTS["slots"]))
+        self.assertEqual(autopilot_config.SLOT_DEFAULT_RUN_GIB["scheduled"], 4)
+        doc = (REPO / "docs" / "design" / "autopilot-and-hitl-loop.md").read_text(encoding="utf-8")
+        self.assertIn("Defaults: background 1, chat 2, scheduled 1", doc)
+
+
 class ExplainTests(Case):
     def test_slot_ac11_explain_names_the_binding_layer(self):
         """[SLOT.AC11] explain reports mode, effective limit, layers and the label status shows."""
@@ -257,12 +266,23 @@ class ConfigTests(Case):
                           for k in ("background", "chat", "scheduled")], [2, 3, 1])
         self.assertTrue(slot_sizing.is_enabled("background", got))
 
+    def test_slot_ac41_unknown_keys_and_null_load_as_on_main(self):
+        """[SLOT.AC41] only object values of known kinds are validated; `_note` and null never disable autopilot."""
+        got = self.load({"background": 2, "_note": "why", "_x": {"mode": "nonsense"}, "chat": None})
+        self.assertEqual(got["slots"]["background"], 2)
+        self.assertFalse(slot_sizing.any_auto(got))
+        self.assertEqual(slot_sizing.limit("chat", state_root=self.sr, config=got), 2)  # null: the kind's default
+        self.assertEqual(slot_sizing.limit("background", state_root=self.sr, config=got), 2)
+        self.assertTrue(slot_sizing.is_enabled("chat", got))
+        # a value `int()` cannot read loads (as on main) and fails where it is used, like main's `int()` did
+        got = self.load({"background": "many"})
+        with self.assertRaises(autopilot_config.AutopilotConfigError):
+            slot_sizing.limit("background", state_root=self.sr, config=got)
+
     def test_slot_ac13_bad_values_raise_clear_errors(self):
         """[SLOT.AC13] bad slots values give an AutopilotConfigError naming the key."""
         bad = [
-            ({"background": "many"}, "slots.background must be an integer"),
-            ({"background": None}, "slots.background must be an integer"),
-            ({"background": [2]}, "slots.background must be an integer"),
+            ({"scheduled": {"max": 2}}, "slots.scheduled.mode"),
             ({"background": {"mode": "auto"}}, "slots.background.max is required"),
             ({"background": {"mode": "manual", "max": 2}}, "slots.background.mode"),
             ({"background": {"max": 2}}, "slots.background.mode"),
@@ -352,23 +372,26 @@ class ReviewFixTests(Case):
     """Review round: demand and rate of healthy ticks, robust state, labels, shared helpers."""
 
     def test_slot_ac26_growth_needs_demand(self):
-        """[SLOT.AC26] only ticks with running >= level, or work waiting, count as healthy."""
-        c = cfg(background=auto(min=1, max=4, grow_after_ticks=1))
-        self.tick_n(3, c, running=0, waiting=False)
+        """[SLOT.AC26] a tick has demand only when running + waiting exceeds the level."""
+        c = cfg(background=auto(min=1, max=8, grow_after_ticks=1))
+        self.tick_n(3, c, running=0, waiting=0)
+        self.tick_n(3, c, running=0, waiting=1)  # one waiting item fits the free slot
+        self.tick_n(3, c, running=1, waiting=0)  # the slot is busy, nobody waits
         self.assertEqual(self.lim(config=c), 1)
-        self.tick_n(1, c, running=1, waiting=False)
+        self.tick_n(1, c, running=1, waiting=1)  # one running and one more waiting: a second slot would be used
         self.assertEqual(self.lim(config=c), 2)
-        self.tick_n(2, c, running=1, waiting=False)  # below the level: idle capacity
+        self.tick_n(1, c, running=1, waiting=1)  # level 2 has room for both
         self.assertEqual(self.lim(config=c), 2)
-        self.tick_n(1, c, running=0, waiting=True)
+        self.tick_n(1, c, running=2, waiting=1)
         self.assertEqual(self.lim(config=c), 3)
 
     def test_slot_ac27_growth_is_rate_limited_by_the_swap_window(self):
         """[SLOT.AC27] at most one healthy tick per swap_window_min; halving is not rate limited."""
         c = cfg(background=auto(min=1, max=8, grow_after_ticks=1))
-        self.tick_n(5, c, step=60)  # a wake burst: one minute apart
+        busy = {"running": 3, "waiting": 5}
+        self.tick_n(5, c, step=60, **busy)  # a wake burst: one minute apart
         self.assertEqual(self.lim(config=c), 2)
-        self.tick_n(1, c, step=15 * 60)
+        self.tick_n(1, c, step=15 * 60, **busy)
         self.assertEqual(self.lim(config=c), 3)
         self.tick_n(1, c, step=60, admitted=False)
         self.assertEqual(self.level(), 1)
@@ -546,6 +569,12 @@ class TickTests(unittest.TestCase):
     def level(self):
         return json.loads(slot_sizing.state_path(self.base.sr).read_text())["levels"]["background"]["level"]
 
+    ONE_REPO = {"id": "i1", "repos": ["repo"], "title": "t"}
+
+    def work(self, *items):
+        """tick() keywords: ready intake items, all repos resolvable."""
+        return {"intake_ready": lambda: [dict(i) for i in items], "resolve_repo": lambda name: Path("/nonexistent")}
+
     def tick_at(self, i, **kw):
         """A tick `i` x 20 min after the first: past the swap window, so each counts as its own sample."""
         import datetime as dt
@@ -555,11 +584,11 @@ class TickTests(unittest.TestCase):
         """[SLOT.AC19] healthy ticks raise the level; status prints `auto: bound by ...` and writes nothing."""
         b = self.base
         b.config(enabled=True, slots={"background": auto(min=1, max=4, grow_after_ticks=2, reserve_gib=0)})
-        self.running()  # demand: the running count has reached the level
-        self.tick_at(0)
+        self.running()  # demand: one running and one startable item waiting beyond level 1
+        self.tick_at(0, **self.work(self.ONE_REPO))
         entry = json.loads(slot_sizing.state_path(b.sr).read_text())["levels"]["background"]
         self.assertEqual((entry["level"], entry["healthy"]), (1, 1))
-        self.tick_at(1)
+        self.tick_at(1, **self.work(self.ONE_REPO))
         st = self.autopilot.status(b.sr, reader=b.reader)
         self.assertEqual(st["slots"]["background"]["limit"], 2)
         self.assertEqual(st["slots"]["background"]["bound"], "feedback")
@@ -576,10 +605,10 @@ class TickTests(unittest.TestCase):
         for i in range(4):
             self.running(f"r{i}")  # demand at every level up to 4
         for i in range(3):
-            self.tick_at(i)
+            self.tick_at(i, **self.work(self.ONE_REPO))
         self.assertEqual(self.level(), 4)
         b.reader.pressure = "warning"
-        out = self.tick_at(3)
+        out = self.tick_at(3, **self.work(self.ONE_REPO))
         self.assertTrue(out["admission"]["admit"])
         self.assertEqual(self.level(), 2)
         self.assertEqual(b.row("r1")["status"], "running")
@@ -591,6 +620,31 @@ class TickTests(unittest.TestCase):
         for i in range(3):
             self.tick_at(i)
         self.assertEqual(self.level(), 1)
+
+    def test_slot_ac39_unstartable_or_unmoved_work_is_not_demand(self):
+        """[SLOT.AC39] an item naming two repos, or one startable item with a free slot, never raises the level."""
+        b = self.base
+        b.config(enabled=True, slots={"background": auto(min=1, max=8, grow_after_ticks=1)})
+        two = {"id": "i2", "repos": ["a", "b"], "title": "two repos"}
+        for i in range(4):
+            self.tick_at(i, **self.work(two))
+        self.assertEqual(self.level(), 1)
+        for i in range(4, 8):  # one startable item, nothing running: the free slot takes it, no more is needed
+            self.tick_at(i, **self.work(self.ONE_REPO))
+        self.assertEqual(self.level(), 1)
+        unresolved = {"intake_ready": lambda: [dict(self.ONE_REPO)], "resolve_repo": lambda name: None}
+        self.running()
+        for i in range(8, 12):
+            self.tick_at(i, **unresolved)
+        self.assertEqual(self.level(), 1)
+
+    def test_slot_ac40_intake_is_read_for_demand_only_when_background_is_auto(self):
+        """[SLOT.AC40] with background fixed, sizing never reads the intake."""
+        b = self.base
+        b.config(enabled=True, slots={"background": 0, "chat": {"mode": "auto", "max": 4}})
+        calls = []
+        self.tick_at(0, intake_ready=lambda: calls.append(1) or [], resolve_repo=lambda n: None)
+        self.assertEqual(calls, [])
 
     def test_slot_ac21_tick_measures_running_runs_and_settles_peaks(self):
         """[SLOT.AC21] the tick samples running rows through the reader and settles a finished run."""
@@ -618,6 +672,19 @@ class TickTests(unittest.TestCase):
         self.assertFalse(slot_sizing.state_path(b.sr).exists())
         self.assertFalse(slot_sizing.usage_path(b.sr).exists())
 
+    def real_cap(self, snap):
+        """quota_cap against a real snapshot file, balancing on, one pool `p`."""
+        import quota_runs
+        from datetime import datetime, timezone
+        sr = Path(tempfile.mkdtemp(dir=self.base.tmp))
+        if snap is not None:
+            d = quota_runs.sched_dir(sr)
+            d.mkdir(parents=True)
+            (d / "quota.json").write_text(json.dumps({"refreshed_at": "2026-06-01T00:00:00Z", **snap}))
+        sched = {"pools": {"p": {"host": "h", "enabled": True, "primary": True}},
+                 "task_types": {"implement": ["p"]}, "balancing": {"enabled": True}}
+        return quota_runs.quota_cap(sr, sched, datetime(2026, 6, 1, 0, 5, tzinfo=timezone.utc))
+
     def test_slot_ac23_quota_cap_follows_the_pace_score(self):
         """[SLOT.AC23] negative pace of the pool the tick would use caps background; unknown quota does not."""
         import quota_runs
@@ -639,6 +706,11 @@ class TickTests(unittest.TestCase):
             self.assertEqual(cap(sr, {"pools": {}}, now), 0)
         with self.mock.patch.object(quota_runs, "quota_pick", return_value={"pool": None, "rejected": []}):
             self.assertIsNone(cap(sr, {"pools": {}}, now))
+        self.assertIsNone(self.real_cap({"errors": {"p": "boom"}, "buckets": []}))  # failed probe: unknown
+        exhausted = {"errors": {}, "buckets": [{"pool": "p", "window": "5h", "remaining_fraction": 0.0,
+                                                "reset_at": "2026-06-01T03:00:00Z", "read_at": "2026-06-01T00:00:00Z"}]}
+        self.assertEqual(self.real_cap(exhausted), 0)  # a known exhausted pool
+        self.assertIsNone(self.real_cap(None))  # no snapshot
         # the task type is the caller's choice
         with self.mock.patch.object(quota_runs, "quota_pick", return_value={"pool": None}) as pick2:
             cap(sr, {"pools": {}}, now, task_type="repro")

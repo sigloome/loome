@@ -1642,19 +1642,25 @@ def _busy(store: RunStore) -> set:
             if not _ap(_sa(r)).get("repro_done")}
 
 
+def _unstartable(resolve_repo: Callable[[str], Path | None] | None, item: dict) -> str | None:
+    """Why the tick can never start `item` (a skip reason), None when it names exactly one resolvable repo."""
+    repos = item.get("repos") or []
+    if len(repos) != 1:
+        return "needs_exactly_one_repo"
+    if resolve_repo is None or resolve_repo(repos[0]) is None:
+        return "repo_not_resolvable"
+    return None
+
+
 def _pick(c: _Ctx, candidates: list[dict], busy: set, tried: set[str]) -> dict | None:
     """The first candidate not busy or tried that names exactly one resolvable repo; the others are
     skipped with a reason and added to `tried`."""
     for item in candidates:
         if item["id"] in busy or item["id"] in tried:
             continue
-        repos = item.get("repos") or []
-        if len(repos) != 1:
-            c.out["skipped"].append({"item": item["id"], "reason": "needs_exactly_one_repo"})
-            tried.add(item["id"])
-            continue
-        if c.resolve_repo is None or c.resolve_repo(repos[0]) is None:
-            c.out["skipped"].append({"item": item["id"], "reason": "repo_not_resolvable"})
+        reason = _unstartable(c.resolve_repo, item)
+        if reason:
+            c.out["skipped"].append({"item": item["id"], "reason": reason})
             tried.add(item["id"])
             continue
         return item
@@ -2231,7 +2237,8 @@ def _measurable_rows(rows: list[dict]) -> list[dict]:
 
 
 def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now: dt.datetime,
-                        reader: Any, intake_ready: Callable[[], list[dict]] | None = None) -> None:
+                        reader: Any, intake_ready: Callable[[], list[dict]] | None = None,
+                        resolve_repo: Callable[[str], Path | None] | None = None) -> None:
     """Once per tick: feed the admission result into the auto slot levels and measure running runs.
 
     Does nothing while every slot kind is a fixed integer: no sampling, no files."""
@@ -2243,15 +2250,16 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
     running = [{"run_id": r["run_id"], "kind": _slot_kind(r), "pid": r.get("pid"), "pid_started_at": r.get("pid_started_at")}
                for r in store.list_runs(status="running", limit=BIG)
                if not boot or not r.get("boot_time") or r["boot_time"] == boot]
-    queued = {_slot_kind(r) for r in store.list_runs(status="queued", limit=BIG)}
+    queued = Counter(_slot_kind(r) for r in store.list_runs(status="queued", limit=BIG))
+    startable = 0
+    if admitted and intake_ready is not None and slot_sizing.spec("background", cfg)["mode"] == "auto":
+        try:  # items the tick could start (the same checks as `_pick`) are demand for background slots
+            skip = _busy(store) | _blocked_items(sr)
+            startable = sum(1 for i in intake_ready() if i["id"] not in skip and not _unstartable(resolve_repo, i))
+        except Exception:  # noqa: BLE001 - unknown demand counts as none
+            startable = 0
     for kind in autopilot_config.DEFAULTS["slots"]:
-        waiting = kind in queued
-        if not waiting and kind == "background" and admitted and intake_ready is not None:
-            try:  # ready, not yet started items are demand for background slots
-                busy = _busy(store)
-                waiting = any(i["id"] not in busy for i in intake_ready())
-            except Exception:  # noqa: BLE001 - unknown demand counts as none
-                waiting = False
+        waiting = queued[kind] + (startable if kind == "background" else 0)
         slot_sizing.limit(kind, state_root=sr, config=cfg, readings=readings, record=True, now=now,
                           admitted=admitted, running=sum(1 for r in running if r["kind"] == kind), waiting=waiting)
     slot_sizing.sample_runs(sr, _measurable_rows(running), reader=reader, now=now)
@@ -2296,7 +2304,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
         if decision is not None:
             out["admission"] = {"admit": decision.admit, "reasons": decision.reasons}
-        _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader, intake_ready)
+        _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader, intake_ready,
+               resolve_repo)
         if decision is not None and decision.admit:
             if sched_cfg is None:
                 try:
