@@ -908,11 +908,16 @@ def _need_answer(sr: Path, full: dict, plan_path: Path, wanted: list[tuple[dict,
         per_repo: dict[str, int] = {}
         for r, _ in wanted:
             per_repo[r["repo"]] = per_repo.get(r["repo"], 0) + 1
+        names, shown = [f"- {r['repo']}：{i['branch'] or '（无分支）'}，提交保留在 {i['kept_by']['ref'].removeprefix('refs/')}"
+                        for r, i in wanted], []
+        while names and sum(map(len, shown)) + len(names[0]) < 2500:  # an item's body is bounded
+            shown.append(names.pop(0))
+        listed = "\n".join([*shown, *([f"- 另有 {len(names)} 项，见完整清单"] if names else [])])
         item = hitl.open_item(
             sr, hitl_type="permission_admin", gate="delete", hard_gate=True, origin=origin, choices=[CONFIRM, DECLINE],
             title=f"清理 {branches} 个分支和 {trees} 个工作树？清单编号 {full['id']}",
             body="，".join(f"{k} {v} 项" for k, v in per_repo.items()) + f"。\n完整清单：{plan_path.resolve().parent}\n"
-                 "分支提交会先保存，可以恢复；被忽略的文件（如已安装的依赖）不保存。执行时逐项复核，已变化或在用的会跳过。")
+                 "分支提交会先保存，可以恢复；被忽略的文件（如已安装的依赖）不保存。执行时逐项复核，已变化或在用的会跳过。\n" + listed)
     raise BranchesError(f"the owner has not confirmed this list yet; nothing was removed. Once {item['id']} is answered, "
                         "run the same command again", "unconfirmed", hitl=item["id"], choices=item["choices"])
 

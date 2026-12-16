@@ -659,6 +659,7 @@ class ConfirmationTests(BranchesCase):
         item = item.get("item", item)
         self.assertEqual((item["gate"], item["hard_gate"], item["recommended"]), ("delete", True, None))
         self.assertIn("1 个分支", item["title"] + item["body"])
+        self.assertIn("app：done，提交保留在 remotes/origin/master", item["body"])  # what is approved, not only how much
         self.assertTrue(wt.is_dir())
         self.assertIn("done", self.heads())
         self.assertNotIn("refs/loome/saved", self.refs())
