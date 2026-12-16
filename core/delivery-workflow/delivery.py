@@ -380,16 +380,18 @@ def build_parser() -> argparse.ArgumentParser:
     s = gsub.add_parser("check", help="check a phase's gates; writes nothing")
     s.add_argument("--evidence", required=True)
     s.add_argument("--phase", help="phase to enter (default: the file's phase)")
-    s.add_argument("--root", help="checkout of the repository the tests ran in, to compare the test run "
-                                  "with (default: the current directory)")
+    s.add_argument("--root", action="append", help="checkout of the repository the tests ran in, to compare "
+                                  "the test run with (default: the current directory); `<repo>=<checkout>` per "
+                                  "repo, repeatable")
     s = gsub.add_parser("advance", help="check, then record the phase and status on the iteration")
     s.add_argument("iteration")
     s.add_argument("--phase", required=True, choices=gates.PHASES)
     s.add_argument("--evidence", help="gate-evidence.json (not needed for rework)")
     s.add_argument("--by", required=True)
     s.add_argument("--rework-reason")
-    s.add_argument("--root", help="checkout of the repository the tests ran in, to compare the test run "
-                                  "with (default: the current directory)")
+    s.add_argument("--root", action="append", help="checkout of the repository the tests ran in, to compare "
+                                  "the test run with (default: the current directory); `<repo>=<checkout>` per "
+                                  "repo, repeatable")
 
     s = sub.add_parser("tasks", help="the tasks of an iteration (records whose parent is it)")
     s.add_argument("iteration")
@@ -905,7 +907,7 @@ def advance(conf, db, a):
                                      f"(legacy {d.get('legacy', [])})", "invalid")
         ok, message, _ = gates.check(a.evidence, a.phase, d.get("work_type"),
                                      lambda _rid: acceptance.of_iteration(conf.delivery.get("policies") or {}, db, store),
-                                     runs=testing.RunLookup(db, conf), here=a.root, advancing=True)
+                                     runs=testing.RunLookup(db, conf), here=a.root)
         if not ok:
             raise gates.GateError("gate", message)
         if a.phase == "selected":  # the prototype handoff (docs/prototype-flow.md)

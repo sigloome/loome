@@ -746,11 +746,15 @@ class RunLookup:
         self.db, self.conf = db, conf
 
     @classmethod
-    def open(cls, config: str | None = None, db: str | None = None) -> "RunLookup":
+    def open(cls, config: str | None = None, db: str | None = None, cwd=None) -> "RunLookup":
+        """The current store and config; `cwd` (a checkout) supplies the config only when the working
+        directory gives none."""
         import config as cfg
         import data as data_mod
         try:
             conf = cfg.load(config)
+            if conf.path is None and cwd:
+                conf = cfg.load(config, cwd=Path(cwd))
         except cfg.ConfigError:
             conf = None
         return cls(data_mod.Data(db), conf)
@@ -782,6 +786,12 @@ class RunLookup:
         except TestsError:
             return None
         return True
+
+    def checkout(self, repo: str) -> Path | None:
+        """The checkout `delivery.tests.<repo>.checkout` registers (relative to the project root), if any."""
+        tests = self.conf.delivery.get("tests") if self.conf is not None else None
+        path = tests[repo].get("checkout") if isinstance(tests, dict) and isinstance(tests.get(repo), dict) else None
+        return (self.conf.root / path).resolve() if isinstance(path, str) and path else None
 
     def default_repo(self) -> str | None:
         """The one repo `delivery.tests` registers, for a command that can be run as printed."""

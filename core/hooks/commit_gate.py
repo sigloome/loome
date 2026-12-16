@@ -433,19 +433,20 @@ def gate_checker():
     return found[0] if found else None
 
 
-def run_checker(checker, evidence, cwd=None):
+def run_checker(checker, evidence, root=None):
     """(ok, or None when the checker itself failed, message).
 
     Exit 1 is a verdict only without a traceback: a checker that crashes (e.g. a missing
-    import) must not block every commit on the branch. The checker runs in `cwd`, the commit's
-    repository, and asks for `--commit-time`; one from before that flag exits 2 on it, and is run
-    again without it so that its own verdict counts.
+    import) must not block every commit on the branch. It runs in the hook's own working directory and is
+    given the commit's repository as `--root` and `--commit-time`. A checker from before those arguments
+    may exit non-zero without a verdict (a verdict is exit 1 with a BLOCK line): it is run again without
+    them, so its result is what it was.
     """
     def call(*extra):
         return subprocess.run([sys.executable, str(checker), '--evidence', str(evidence), *extra],
-                              capture_output=True, text=True, cwd=cwd)
-    proc = call('--commit-time')
-    if proc.returncode == 2 and 'unrecognized arguments' in proc.stderr and '--commit-time' in proc.stderr:
+                              capture_output=True, text=True)
+    proc = call('--commit-time', *(('--root', str(root)) if root else ()))
+    if proc.returncode not in (0, 1) or (proc.returncode == 1 and 'BLOCK' not in proc.stdout + proc.stderr):
         proc = call()
     message = (proc.stdout.strip() or proc.stderr.strip()).splitlines()
     message = message[-1] if message else ''
@@ -561,7 +562,7 @@ def decide(command, cwd):
             notes.append(f'commit-gate: {evidence.relative_to(root)} lists {branch!r}, but no gate checker '
                          '(scripts/check_gate.py of the delivery workflow skill) is installed; allowed.')
             continue
-        ok, message = run_checker(checker, evidence, cwd=target)
+        ok, message = run_checker(checker, evidence, root=target)
         if ok is None:
             notes.append(f'commit-gate: the gate checker failed on {evidence.relative_to(root)} ({message}); allowed.')
         elif not ok:

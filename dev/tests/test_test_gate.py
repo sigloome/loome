@@ -1012,6 +1012,7 @@ class TwoRepoWalkTests(TwoReposTestCase):
         data["delivery"]["tests"]["app"]["checkout"] = "."
         data["delivery"]["tests"]["web"] = {**data["delivery"]["tests"]["app"], "checkout": "../web"}
         write_json(conf, data)
+        self.commit("register checkouts")
         self.env["LOOME_PROJECT_CONFIG"] = str(conf)
         (self.web / "tests").mkdir()
         (self.web / "tests" / "test_w.py").write_text(
@@ -1033,7 +1034,10 @@ class TwoRepoWalkTests(TwoReposTestCase):
         self.assertEqual(rc, 1)
         aliases = []
         for command in re.findall(r"Run `([^`]+)`", env["error"]["message"]):
-            repo = re.search(r"--repo (\w+)", command).group(1)
+            found = re.search(r"--repo (\w+)", command)
+            if not found:
+                continue  # the branch line: the per-repo commands already cover it
+            repo = found.group(1)
             cwd = self.repo if repo == "app" else self.web
             proc = subprocess.run(shlex.split(command), cwd=cwd, env=self.env, capture_output=True, text=True)
             run = json.loads(proc.stdout.strip().splitlines()[-1])["data"]

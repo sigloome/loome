@@ -128,11 +128,14 @@ def check_gate_contents(phase: str, combined: dict, base_dir=None, work_type: st
             merge = combined.get("merge") if isinstance(combined.get("merge"), dict) else {}
             target = merge.get("target")
             landed = merge.get("commit")
+            default, per = parse_roots(here)
             ctx = RunCtx(gate, item, runs, [b for b in (branches or []) if isinstance(b, str) and b], requirement_id,
                          notes, fresh, phase in LATE_PHASES,
                          [target] if isinstance(target, str) and target else list(DEFAULT_TARGETS),
-                         Path(here) if here else Path.cwd(),
+                         default or Path.cwd(),
                          landed if isinstance(landed, str) and landed else None, advancing)
+            ctx.roots = per
+            ctx.merges = merge.get("repos") if isinstance(merge.get("repos"), dict) else {}
             check_test_runs(ctx, *evidence_repos(combined))
         if gate == "human_acceptance":
             require(item.get("person") and item.get("confirmed_at"), "Human acceptance must identify person and time")
@@ -176,10 +179,38 @@ class RunCtx:
         self.merge_commit, self.advancing, self.several = merge_commit, advancing, several
         self.compared = True      # set by commit_problems: was the run compared with the current checkout?
         self.uncompared = []      # aliases of accepted runs that could not be
+        self.roots, self.merges, self.repo = {}, {}, None
+        self.base = (self.here, self.targets, self.merge_commit)
+
+    def scope(self, repo) -> None:
+        """Aim the judgement at one run's repository: its own checkout and, with several repositories, its own
+        `merge.repos.<repo>` entry (commit, and target where it differs)."""
+        self.repo = repo
+        here, targets, commit = self.base
+        found = getattr(self.runs, "checkout", lambda _r: None)(repo)
+        self.here = self.roots.get(repo) or found or here
+        if self.several:
+            entry = self.merges.get(repo) if isinstance(self.merges.get(repo), dict) else {}
+            target, commit = entry.get("target"), entry.get("commit")
+            targets = [target] if isinstance(target, str) and target else targets
+            commit = commit if isinstance(commit, str) and commit else None
+        self.targets, self.merge_commit = targets, commit
 
     def hint(self, repo) -> str:
         repo = repo or getattr(self.runs, "default_repo", lambda: None)() or "<repo>"
         return (f"python3 -B {DELIVERY} test run --repo {repo} --full --for {self.requirement_id or '<requirement>'}")
+
+
+def parse_roots(values):
+    """`--root` values: a plain checkout and/or `<repo>=<checkout>`; returns (plain or None, {repo: checkout})."""
+    plain, per = None, {}
+    for value in [values] if isinstance(values, (str, Path)) else values or []:
+        name, sep, path = str(value).partition("=")
+        if sep and name and "/" not in name:
+            per[name] = Path(path).expanduser()
+        else:
+            plain = Path(str(value)).expanduser()
+    return plain, per
 
 
 def _git(root, *args):
@@ -277,6 +308,10 @@ def _late_problems(root, here, commit, branches, ctx) -> list[str]:
     still exists must be in the target."""
     targets = ", ".join(ctx.targets)
     if not ctx.merge_commit:
+        if ctx.several:
+            return [f"with several repositories `merged` needs merge.repos.<repo>.commit, the commit that landed "
+                    f"on {targets} (and .target where it is not {targets}), for each repo; missing "
+                    f"merge.repos.{ctx.repo}.commit (docs/stages.md)"]
         return [f"from `merged` on the evidence needs merge.commit, the commit that landed on {targets} "
                 "(docs/stages.md)"]
     for repo in dict.fromkeys(r for r in (root, here) if r):
@@ -287,7 +322,9 @@ def _late_problems(root, here, commit, branches, ctx) -> list[str]:
         tips = list(branch_heads(repo, ctx.targets).values())
         if not any(is_ancestor(repo, landed, t) for t in tips):
             return [f"merge.commit {landed[:12]} is not in the history of {targets}"]
-        problems = [f"branch {b} is at {h[:12]}, which is not in the history of {targets}: the merge is not complete"
+        problems = [f"branch {b} is at {h[:12]}, which is not in the history of {targets}: after a squash or "
+                    f"rebase merge it is only a leftover local branch, so delete it (`git branch -D {b}`) and run "
+                    "the check again; if it holds commits that were not merged, merge them first"
                     for b, h in branch_heads(repo, branches).items()
                     if not any(is_ancestor(repo, h, t) for t in tips)]
         parents = _git(repo, "rev-list", "--parents", "-n", "1", landed).stdout.split()[1:]
@@ -296,7 +333,9 @@ def _late_problems(root, here, commit, branches, ctx) -> list[str]:
         if not tied:
             problems.append(f"the run is on {commit[:12]}, not on merge.commit {landed[:12]}, a later commit of "
                             f"{targets} that contains it, or (for a true merge) its merged-in parent; work after "
-                            f"the run is untested: rerun the tests in a checkout of {targets} at merge.commit")
+                            f"the run is untested: rerun the tests in a checkout of {targets} at merge.commit (a "
+                            "follow-up commit after the merge: set the evidence phase back to `implementing`, "
+                            "commit, rerun the tests, then advance again)")
         return problems
     return [f"merge.commit {ctx.merge_commit[:12]} is not in the run's checkout or this one: rerun the tests in "
             f"a checkout of {targets}"]
@@ -412,13 +451,12 @@ def check_test_runs(ctx, repos=(), skipped=None) -> None:
                  "specs.reports: each needs its own run, whose `repo` is that id, or its own exception with `repo`]"
                  if len(repos) >= 2 else "")
         raise GateError("gate", f"{gate}: " + " | ".join(dict.fromkeys(errors)) + multi)
-    if ctx.uncompared and not several and not ctx.late:
-        why = (f"{gate}: the run could not be compared with this checkout (the gate ran outside the repository, or "
-               "this checkout lacks the branch): run it from the repository or pass --root <checkout>")
-        if ctx.advancing:
-            raise GateError("gate", why)
-        if ctx.notes is not None:
-            ctx.notes.append(why)
+    if ctx.uncompared and ctx.fresh == "strict" and not ctx.late:
+        how = ("--root <repo>=<checkout> for each repo (or `checkout` in delivery.tests.<repo>)" if several
+               else "--root <checkout>")
+        raise GateError("gate", f"{gate}: {', '.join(ctx.uncompared)} could not be compared with any checkout of its "
+                                f"repository (the gate ran outside it, or the checkout lacks the branch): run it "
+                                f"from the repository or pass {how}")
     if ctx.notes is not None:
         ctx.notes.extend(f"{gate} skipped {r}: not applicable ({why})" for r, why in (skipped or {}).items())
 
@@ -456,6 +494,7 @@ def _match(ctx, repo, branch, multi):
         if repo and isinstance(data, dict) and data.get("repo") != repo:
             found.append(f"{alias}: is a run of repo {data.get('repo')!r}, not {repo!r}")
             continue
+        ctx.scope(data.get("repo") if isinstance(data, dict) and data.get("repo") else repo)
         problems = run_problems(data, ctx, bs)
         if not problems:
             if not ctx.compared:
@@ -615,7 +654,7 @@ def check(evidence_path, phase=None, work_type=None, resolve=None, runs=None,
     try:
         if runs is None and any(g in TEST_RUN_GATES for g in gates_for(phase, work_type)):
             import testing  # only when a test gate applies: it reads the store and the project config
-            runs = testing.RunLookup.open()
+            runs = testing.RunLookup.open(cwd=parse_roots(here)[0])
         # A person's acceptance is enough under either gate.
         if (resolve and "human_acceptance" in GATES.get(phase, ())
                 and evidence.get("human_acceptance", {}).get("status") != "passed"):
