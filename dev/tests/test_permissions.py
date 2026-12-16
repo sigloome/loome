@@ -179,10 +179,7 @@ class UserRulesTests(PermissionTestCase):
         self.assertEqual([r for r in ASKS if not covered(r, new["permissions"]["ask"])], [])
         self.assertIn(str(other / ".othertool/bin/entry.mjs"), json.dumps(new["hooks"]["SessionStart"]))
         self.assertEqual(new["sandbox"], {"enabled": True, "autoAllowBashIfSandboxed": True,
-                                          "filesystem": {"allowWrite": ["/private/tmp"]},
-                                          # loome's own: the catch-up of a sync a hook deferred
-                                          "excludedCommands": ["python3 ~/.loome/install/loome.py sync",
-                                                               "python3 ~/.loome/install/loome.py sync *"]})
+                                          "filesystem": {"allowWrite": ["/private/tmp"]}})
         self.assertEqual(new["permissions"]["defaultMode"], "bypassPermissions")
         # Its hook and settings are loome's there: another environment takes them out again.
         self.ok(self.loome("restore", "--env", "bot", env=env2))

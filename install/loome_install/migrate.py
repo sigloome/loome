@@ -541,6 +541,7 @@ USER_FILES = ("connectors.json", LOCAL_ENV)
 
 def collect_user(source: Path) -> list[dict]:
     """Every adapter's migrate_read_user(ctx) result, in adapter order."""
+    from . import extensions  # noqa: PLC0415
     scope = user_scope()
     ctx = pointers.adapter_context(scope)
     # Posture and parallelism values loome itself wrote into host files are not the
@@ -554,6 +555,10 @@ def collect_user(source: Path) -> list[dict]:
         if isinstance(value, str):
             loome_rules.setdefault(str((scope.host / f).resolve()), set()).add(value)
     ctx["loome_rules"] = loome_rules
+    # The same without what restore rendered from the user's own `hosts` settings.
+    hosts = json.dumps(extensions.environment(scope.root).get("hosts") or {}, ensure_ascii=False)
+    ctx["loome_added"] = {f: {v for v in values if json.dumps(v, ensure_ascii=False) not in hosts}
+                          for f, values in loome_rules.items()}
     found = []
     for pkg, mod in pointers.adapter_modules(source, scope):
         if mod is not None and hasattr(mod, "migrate_read_user"):

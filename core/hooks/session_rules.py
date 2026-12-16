@@ -412,7 +412,7 @@ def deferred_sync_notice(core: Path = CORE) -> str | None:
         if sys.path and sys.path[0] == inst_str:
             sys.path.pop(0)
     return (f"Records sync deferred: a git hook could not write {blocked or 'its targets'}. "
-            f"Run `{cmd}` once, as one plain command (it runs outside the sandbox); "
+            f"Run `{cmd}` once, as one plain command; if the sandbox blocks it, ask the user to run it; "
             "a clean run clears this notice.\n")
 
 

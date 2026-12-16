@@ -172,11 +172,6 @@ EXCLUDED = ["sandbox", "excludedCommands"]  # commands Claude runs outside its s
 def render_posture(posture: dict, env: str, ctx: dict) -> list:
     """(path, value) pairs for settings.json, and ("list", path, item) for list items."""
     out = []
-    if ctx["kind"] == "user":
-        # A git hook inside the sandbox defers the records sync (install/loome_install/sync.py);
-        # the catch-up command the agent then runs must leave the sandbox, or it fails the same way.
-        sync = f"python3 {ctx['ref']}/install/loome.py sync"
-        out += [("list", EXCLUDED, c) for c in (sync, f"{sync} *")]
     mode = posture.get("permission_mode")
     if mode:
         out.append((["permissions", "defaultMode"], _MODE[mode]))
@@ -268,7 +263,7 @@ def render_host(host: dict, ctx: dict) -> list:
             if isinstance(v, dict) and v:
                 leaves(v, path + [k])
             elif path + [k] == EXCLUDED and isinstance(v, list):
-                # render_posture() adds loome's own items to this list: the user's go in item by item.
+                # Item by item, so it merges with what the user's list already holds.
                 out.extend(("list", EXCLUDED, item) for item in _home_values(v, False))
             else:
                 val = _home_values(v, False)
@@ -559,10 +554,10 @@ def migrate_read_user(ctx: dict) -> dict:
                     not loome_wrote(["sandbox", "enabled"], sandbox["enabled"]):
                 out["posture"]["sandbox"] = sandbox["enabled"]
             # The rest of the sandbox settings are the user's own, kept as they are, except the
-            # excludedCommands items loome rendered (render_posture).
+            # excludedCommands items an older loome added by itself (until 2026-12-16).
             rest = {k: v for k, v in sorted(sandbox.items()) if k != "enabled"}
-            loome_excluded = {r[2] for r in render_posture({}, "", dict(ctx, kind="user"))
-                              if len(r) == 3 and r[0] == "list" and r[1] == EXCLUDED and isinstance(r[2], str)}
+            sync = f"python3 {ctx['ref']}/install/loome.py sync"
+            loome_excluded = {sync, f"{sync} *"} & ctx["loome_added"].get(str(path.resolve()), set())
             if isinstance(rest.get(EXCLUDED[1]), list) and loome_excluded:
                 rest[EXCLUDED[1]] = [
                     c for c in rest[EXCLUDED[1]] if not (isinstance(c, str) and c in loome_excluded)

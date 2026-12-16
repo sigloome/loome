@@ -1697,128 +1697,110 @@ class SandboxDeferralTests(SyncTestCase):
 
 
 class SandboxExcludedCommandsTests(SyncTestCase):
-    """The Claude Code adapter renders the catch-up sync into sandbox.excludedCommands as loome's
-    own items: the user's items stay theirs and never mix with loome's in the env repo."""
+    """loome never takes a command out of Claude's sandbox: that is the user's choice. The items an
+    older loome added are removed and not taken for the user's; the user's own stay."""
 
     LOOME = sorted(f"python3 ~/.loome/install/loome.py sync{tail}" for tail in ("", " *"))
+    PATH = ["sandbox", "excludedCommands"]
 
     def excluded(self, settings_path: Path | None = None) -> list:
         path = settings_path or self.settings_file
-        return sorted(json.loads(path.read_text())["sandbox"]["excludedCommands"])
+        return sorted(json.loads(path.read_text())["sandbox"].get("excludedCommands", []))
 
-    def test_se_1_rendered_next_to_the_users_items_and_not_captured_and_uninstalled(self):
+    def captured(self, env_repo: Path | None = None) -> list:
+        prof = json.loads(((env_repo or self.env_repo) / "environments/local.json").read_text())
+        return sorted(prof["hosts"]["claude-code"]["settings"]["sandbox"].get("excludedCommands", []))
+
+    def start(self, *items: str) -> None:
         settings = json.loads(self.settings_file.read_text())
-        settings["sandbox"] = {"enabled": True, "excludedCommands": ["mine *"]}
+        settings["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": True,
+                               **({"excludedCommands": list(items)} if items else {})}
         self.settings_file.write_text(json.dumps(settings))
         self.first_machine()
-        self.assertEqual(self.excluded(), sorted(["mine *", *self.LOOME]))
-        owned = json.loads((self.home / ".loome/permission-rules.json").read_text())["rules"]
-        self.assertEqual(sorted(v for _f, path, v in owned if path == ["sandbox", "excludedCommands"]),
-                         self.LOOME)
-        self.ok(self.loome("sync", "--no-push"))  # captures the host settings into the env repo
-        prof = json.loads((self.env_repo / "environments/local.json").read_text())
-        self.assertEqual(prof["hosts"]["claude-code"]["settings"]["sandbox"]["excludedCommands"], ["mine *"])
-        before = self.settings_file.read_text()
-        self.ok(self.loome("restore", "--env", "local"))
-        self.assertEqual(self.settings_file.read_text(), before)
+
+    def older_loome_wrote_its_items(self) -> None:
+        cur = json.loads(self.settings_file.read_text())
+        cur["sandbox"].setdefault("excludedCommands", []).extend(self.LOOME)
+        self.settings_file.write_text(json.dumps(cur))
+        record = self.home / ".loome/permission-rules.json"
+        doc = json.loads(record.read_text())
+        doc["rules"] += [[".claude/settings.json", self.PATH, c] for c in self.LOOME]
+        record.write_text(json.dumps(doc))
+
+    def test_se_1_nothing_is_added_and_the_users_items_stay(self):
+        self.start("mine *")
+        self.assertEqual(self.excluded(), ["mine *"])
+        self.ok(self.loome("sync", "--no-push"))
+        self.assertEqual(self.captured(), ["mine *"])
         doc = self.ok(self.loome("doctor", "--user"))
-        self.assertNotIn("differ", doc.stdout)
+        self.assertNotIn("excludedCommands", doc.stdout)
         self.ok(self.loome("uninstall", "--user"))
         self.assertEqual(self.excluded(), ["mine *"])
 
-    def test_se_2_second_machine_and_legacy_whole_list_upgrade_preserve_user_items(self):
-        settings = json.loads(self.settings_file.read_text())
-        settings["sandbox"] = {"enabled": True, "excludedCommands": ["mine *"]}
-        self.settings_file.write_text(json.dumps(settings))
-        self.first_machine()
-
-        # Second machine: restore owns user items from hosts.claude-code, yet sync must preserve them.
+    def test_se_2_a_second_machine_gets_only_the_users_items(self):
+        self.start("mine *")
         home_b, env_b = self.home_env("home-b-excl")
-        target_b = home_b / "code/project-repo"
-        p = self.loome("init", "--to", str(target_b), "--clone", str(self.project_remote),
+        p = self.loome("init", "--to", str(home_b / "code/project-repo"), "--clone", str(self.project_remote),
                        "--person", f"file://{self.env_remote}", env=env_b)
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
-        self.assertEqual(self.excluded(home_b / ".claude/settings.json"), sorted(["mine *", *self.LOOME]))
+        self.assertEqual(self.excluded(home_b / ".claude/settings.json"), ["mine *"])
         self.ok(self.loome("sync", "--no-push", env=env_b))
-        prof_b = json.loads((home_b / "code/env/environments/local.json").read_text())
-        self.assertEqual(prof_b["hosts"]["claude-code"]["settings"]["sandbox"]["excludedCommands"], ["mine *"])
-        self.assertNotIn("differ", self.ok(self.loome("doctor", "--user", env=env_b)).stdout)
-        self.ok(self.loome("restore", "--env", "bot", env=env_b))
-        self.assertNotIn("mine *", json.dumps(json.loads((home_b / ".claude/settings.json").read_text())))
+        self.assertEqual(self.captured(home_b / "code/env"), ["mine *"])
 
-        # Legacy whole-list posture-values.json upgrade: main's disk state holds ["mine *"] only.
-        cur = json.loads(self.settings_file.read_text())
-        cur["sandbox"]["excludedCommands"] = ["mine *"]
-        self.settings_file.write_text(json.dumps(cur))
-        posture_path = self.home / ".loome/posture-values.json"
-        posture_doc = json.loads(posture_path.read_text())
-        posture_doc["rules"].append([".claude/settings.json", ["sandbox", "excludedCommands"], ["mine *"]])
-        posture_path.write_text(json.dumps(posture_doc))
-        perm_path = self.home / ".loome/permission-rules.json"
-        perm_doc = json.loads(perm_path.read_text())
-        perm_doc["rules"] = [r for r in perm_doc["rules"] if r[1] != ["sandbox", "excludedCommands"]]
-        perm_path.write_text(json.dumps(perm_doc))
-        self.ok(self.loome("restore", "--env", "local"))
-        new_posture = json.loads(posture_path.read_text())["rules"]
-        self.assertFalse(any(r[1] == ["sandbox", "excludedCommands"] for r in new_posture))
+    def test_se_3_what_an_older_loome_added_is_not_captured_and_goes_on_install(self):
+        self.start("mine *")
+        self.older_loome_wrote_its_items()
         self.ok(self.loome("sync", "--no-push"))
-        prof_a = json.loads((self.env_repo / "environments/local.json").read_text())
-        self.assertEqual(prof_a["hosts"]["claude-code"]["settings"]["sandbox"]["excludedCommands"], ["mine *"])
-
-    def test_se_3_duplicate_hosts_and_preexisting_user_loome_command_do_not_clash(self):
-        settings = json.loads(self.settings_file.read_text())
-        settings["sandbox"] = {"enabled": True, "excludedCommands": ["mine *"]}
-        self.settings_file.write_text(json.dumps(settings))
-        self.first_machine()
-        # Manually adding loome's sync command under hosts must not crash pointer deduplication.
-        local_path = self.env_repo / "environments/local.json"
-        prof = json.loads(local_path.read_text())
-        prof["hosts"]["claude-code"]["settings"]["sandbox"]["excludedCommands"].append(self.LOOME[0])
-        local_path.write_text(json.dumps(prof, indent=2) + "\n")
-        self.g(self.env_repo, "commit", "-qam", "duplicate excludedCommand in hosts")
-        self.g(self.env_repo, "push", "-q")
-        self.ok(self.loome("restore", "--env", "local"))
+        self.assertEqual(self.captured(), ["mine *"])
+        self.ok(self.loome("install", "--user"))
+        self.assertEqual(self.excluded(), ["mine *"])
         self.ok(self.loome("doctor", "--user"))
 
-        # A user who already had one of loome's sync commands before install keeps it on uninstall.
-        clean_person = self.tmp / "clean-person"
-        (clean_person / "environments").mkdir(parents=True)
-        (clean_person / "environments/local.json").write_text(json.dumps({"posture": {"permission_mode": "accept-edits"}}))
-        home_c, env_c = self.home_env("home-c-pre")
-        (home_c / ".claude").mkdir(parents=True)
-        (home_c / ".claude/settings.json").write_text(json.dumps({
-            "permissions": {"allow": []},
-            "sandbox": {"enabled": True, "excludedCommands": [self.LOOME[0]]},
-        }))
-        self.ok(self.loome("install", env=env_c))
-        self.ok(self.loome("restore", "--env", "local", "--person", str(clean_person), env=env_c))
-        raw_list = json.loads((home_c / ".claude/settings.json").read_text())["sandbox"]["excludedCommands"]
-        self.assertEqual(sorted(raw_list), self.LOOME)
-        owned_c = json.loads((home_c / ".loome/permission-rules.json").read_text())["rules"]
-        owned_excl = sorted(v for _f, path, v in owned_c if path == ["sandbox", "excludedCommands"])
-        self.assertEqual(owned_excl, [self.LOOME[1]])
-        self.ok(self.loome("uninstall", "--user", env=env_c))
-        self.assertEqual(json.loads((home_c / ".claude/settings.json").read_text())["sandbox"]["excludedCommands"],
-                         [self.LOOME[0]])
+    def test_se_4_the_users_own_choice_of_the_sync_command_is_kept_everywhere(self):
+        self.start("mine *", self.LOOME[0])
+        for _ in range(2):  # restore then owns the item, and capture must still see it as the user's
+            self.ok(self.loome("sync", "--no-push"))
+            self.assertEqual(self.captured(), sorted(["mine *", self.LOOME[0]]))
+            self.ok(self.loome("restore", "--env", "local"))
+            self.assertEqual(self.excluded(), sorted(["mine *", self.LOOME[0]]))
+        home_b, env_b = self.home_env("home-b-own")
+        self.g(self.env_repo, "push", "-q")
+        p = self.loome("init", "--to", str(home_b / "code/project-repo"), "--clone", str(self.project_remote),
+                       "--person", f"file://{self.env_remote}", env=env_b)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.ok(self.loome("sync", "--no-push", env=env_b))
+        self.assertEqual(self.captured(home_b / "code/env"), sorted(["mine *", self.LOOME[0]]))
+        self.assertEqual(self.excluded(home_b / ".claude/settings.json"), sorted(["mine *", self.LOOME[0]]))
 
-    def test_se_4_migrate_empties_loome_only_excluded_commands_and_ignores_non_strings(self):
-        settings = json.loads(self.settings_file.read_text())
-        settings["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": True}
-        self.settings_file.write_text(json.dumps(settings))
-        self.first_machine()
-        prof = json.loads((self.env_repo / "environments/local.json").read_text())
-        self.assertEqual(prof["hosts"]["claude-code"]["settings"]["sandbox"], {"autoAllowBashIfSandboxed": True})
+    def test_se_5_capture_drops_a_list_with_only_old_loome_items_and_keeps_non_strings(self):
+        self.start()
+        self.older_loome_wrote_its_items()
+        out_dir = self.tmp / "migrated"
+        for extra, want in ((None, {"autoAllowBashIfSandboxed": True}),
+                            ({"cmd": "user-obj"}, {"autoAllowBashIfSandboxed": True,
+                                                   "excludedCommands": [{"cmd": "user-obj"}]})):
+            if extra:
+                cur = json.loads(self.settings_file.read_text())
+                cur["sandbox"]["excludedCommands"].append(extra)
+                self.settings_file.write_text(json.dumps(cur))
+            target = out_dir / str(bool(extra))
+            target.mkdir(parents=True)
+            p = self.loome("migrate", "user", "--to", str(target))
+            self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
+            migrated = json.loads((target / "environments/local.json").read_text())
+            self.assertEqual(migrated["hosts"]["claude-code"]["settings"]["sandbox"], want)
 
-        cur = json.loads(self.settings_file.read_text())
-        cur["sandbox"]["excludedCommands"].append({"cmd": "user-obj"})
-        self.settings_file.write_text(json.dumps(cur))
-        out_dir = self.tmp / "migrated-non-str"
-        out_dir.mkdir()
-        p = self.loome("migrate", "user", "--to", str(out_dir))
-        self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
-        migrated = json.loads((out_dir / "environments/local.json").read_text())
-        self.assertEqual(migrated["hosts"]["claude-code"]["settings"]["sandbox"]["excludedCommands"],
-                         [{"cmd": "user-obj"}])
+    def test_se_6_a_legacy_whole_list_record_is_upgraded(self):
+        self.start("mine *")
+        posture_path = self.home / ".loome/posture-values.json"
+        doc = json.loads(posture_path.read_text()) if posture_path.is_file() else {"rules": []}
+        doc["rules"].append([".claude/settings.json", self.PATH, ["mine *"]])
+        posture_path.write_text(json.dumps(doc))
+        self.ok(self.loome("restore", "--env", "local"))
+        left = json.loads(posture_path.read_text())["rules"] if posture_path.is_file() else []
+        self.assertFalse(any(r[1] == self.PATH for r in left))
+        self.ok(self.loome("sync", "--no-push"))
+        self.assertEqual(self.captured(), ["mine *"])
 
 
 if __name__ == "__main__":
