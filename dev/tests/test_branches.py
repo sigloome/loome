@@ -113,9 +113,20 @@ class BranchesCase(unittest.TestCase):
     def reasons(self, name):
         return {r["code"] for r in self.items[name]["reasons"]}
 
-    def clean(self, rc=0, *extra):
+    def apply(self, rc, *extra):
         pid = json.loads((self.tmp / "out/plan.json").read_text())["id"]
         return self.cli("branches", "clean", "--plan", str(self.tmp / "out/plan.json"), "--apply", pid, *extra, rc=rc)
+
+    def confirm(self, answer="清理"):
+        """The first apply only asks; the owner answers."""
+        asked = self.apply(1)["error"]
+        self.assertEqual(asked["code"], "unconfirmed")
+        self.cli("hitl", "answer", asked["hitl"], answer, "--by", "owner")
+        return asked
+
+    def clean(self, rc=0, *extra):
+        self.confirm()
+        return self.apply(rc, *extra)
 
     def refs(self):
         return self.git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)")
@@ -449,6 +460,7 @@ class ReviewFindingTests(BranchesCase):
         self.plan()
         leases = self.state / "runtime/leases"
         leases.mkdir(parents=True)
+        self.confirm()
         real, env = mod._delete_branch, dict(os.environ)
 
         def late(common, branch, keeper):  # somebody takes r2 while r1 goes
@@ -528,7 +540,7 @@ class ReviewFindingTests(BranchesCase):
         full = json.loads(path.read_text())
         full["options"]["exclude_branch"] = []
         path.write_text(json.dumps(full))
-        self.clean(rc=2)
+        self.apply(2)
         self.assertIn("done", self.heads())
 
     def test_home_paths_and_links_with_spaces_in_a_lease_count(self):
@@ -633,6 +645,53 @@ class ReviewFindingTests(BranchesCase):
         finally:
             stuck.chmod(0o700)
         self.assertIn("只删了一部分", json.dumps(out, ensure_ascii=False))
+
+
+class ConfirmationTests(BranchesCase):
+    """The plan id is printed to whoever made the plan, so it proves nothing: an answered question does."""
+
+    def test_nothing_goes_before_the_owner_answered(self):
+        wt = self.worktree("done")
+        self.plan()
+        first, again = self.apply(1)["error"], self.apply(1)["error"]
+        self.assertEqual(first["hitl"], again["hitl"])  # asked once
+        item = self.cli("hitl", "show", first["hitl"])["data"]
+        item = item.get("item", item)
+        self.assertEqual((item["gate"], item["hard_gate"], item["recommended"]), ("delete", True, None))
+        self.assertIn("1 个分支", item["title"] + item["body"])
+        self.assertTrue(wt.is_dir())
+        self.assertIn("done", self.heads())
+        self.assertNotIn("refs/loome/saved", self.refs())
+
+    def test_a_refusal_holds_and_one_answer_counts_once(self):
+        self.worktree("done")
+        self.plan()
+        self.confirm("不清理")
+        self.assertEqual(self.apply(1)["error"]["code"], "declined")
+        self.assertIn("done", self.heads())
+        out = self.clean()["data"]  # asked again, and confirmed
+        self.cli("branches", "restore", out["record_id"])
+        self.assertEqual(self.apply(1)["error"]["code"], "unconfirmed")
+        self.assertIn("done", self.heads())
+
+    def test_a_confirmation_is_for_one_list_only(self):
+        self.worktree("one")
+        self.plan()
+        self.confirm()
+        self.worktree("two")
+        self.plan()
+        self.assertEqual(self.apply(1)["error"]["code"], "unconfirmed")
+        self.assertLessEqual({"one", "two"}, self.heads())
+
+    def test_an_item_closed_without_an_answer_confirms_nothing(self):
+        self.worktree("done")
+        self.plan()
+        hid = self.apply(1)["error"]["hitl"]
+        sys.path.insert(0, str(DELIVERY.parents[1].parent))
+        from core.handoff import hitl
+        hitl.close_item(self.state, hid, reason="expired", answer="清理")
+        self.assertEqual(self.apply(1)["error"]["code"], "unconfirmed")
+        self.assertIn("done", self.heads())
 
 
 class OverviewTests(BranchesCase):

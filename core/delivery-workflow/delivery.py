@@ -847,7 +847,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-push", action="store_true", help="rebuild locally without pushing to remote")
     s.add_argument("--archive", action="store_true", help="tag previous personal main tip under archive/<user>/master/<UTC>-<sha7>")
 
-    br_epilog = "Exit codes: 0 ok, 1 error/state, 2 usage, 3 some items failed (error.results)."
+    br_epilog = "Exit codes: 0 ok, 1 error/state or not confirmed yet (error.hitl), 2 usage, 3 some items failed (error.results)."
     brsub = sub.add_parser(
         "branches", help="local branches and worktrees: overview per requirement, safe cleanup, restore", epilog=br_epilog,
     ).add_subparsers(dest="brcmd", required=True)
@@ -874,7 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = brsub.add_parser("clean", help="preview a plan; with --apply PLAN-ID remove what still passes every check",
                          epilog=br_epilog)
     s.add_argument("--plan", required=True, metavar="FILE", help="plan.json written by `branches plan --out`")
-    s.add_argument("--apply", metavar="PLAN-ID", help="remove: the id of the plan the user confirmed")
+    s.add_argument("--apply", metavar="PLAN-ID", help="ask the owner to confirm this plan (exit 1, error.hitl); once answered, remove")
     _br_exclude(s)
     s = brsub.add_parser("restore", help="bring back what a cleanup removed; overwrites nothing", epilog=br_epilog)
     s.add_argument("record_id", help="record_id printed by `branches clean --apply`")

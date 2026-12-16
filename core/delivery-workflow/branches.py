@@ -4,8 +4,9 @@
 - `overview` (read-only): one row per requirement. A branch is placed by records only (project config, runs,
   bindings, record keys in its name, one TAPD story in its commits); anything else is "unregistered".
 - `plan` (read-only): sorts every branch and worktree into cleanable, review or keep, with reasons.
-- `clean --plan FILE` previews; with `--apply <plan id>` it removes exactly the listed items that still pass
-  every check at that moment. Each tip is saved under SAVED_PREFIX and in a record first, and only unforced
+- `clean --plan FILE` previews. `--apply <plan id>` first asks the owner (a HITL item, gate "delete") and stops;
+  once that item is answered with "清理", the same command removes exactly the listed items that still pass every
+  check at that moment. An answer counts once, for that list only. Each tip is saved under SAVED_PREFIX and in a record first, and only unforced
   git commands run.
 - `restore <record id>` brings branches and worktrees back.
 
@@ -52,6 +53,7 @@ from core.workflow.run_store import RunStore, default_db_path
 store = stops_mod.store
 SAVED_PREFIX = "refs/loome/saved/branches/"  # same private namespace as saved run folders: never pushed
 IDLE_DAYS = 3.0
+CLEANUP_KIND, CONFIRM, DECLINE = "branch_cleanup", "清理", "不清理"
 ANY_AGE_DAYS = 3650
 WORKERS = 8
 CLOSED_RUNS = ("done", "cancelled")
@@ -91,7 +93,7 @@ GATES = {"acceptance": "验收", "permission": "授权", "decision": "决定", "
 
 
 class BranchesError(Exception):
-    """`code`: "usage", "state" or "partial" (some items failed; `extra` has the results)."""
+    """`code`: "usage", "state", "unconfirmed", "declined" or "partial" (some items failed; `extra` has the results)."""
 
     def __init__(self, message: str, code: str = "state", **extra: Any):
         super().__init__(message)
@@ -887,6 +889,34 @@ def load_plan(path: Path) -> dict:
     return full
 
 
+def _need_answer(sr: Path, full: dict, plan_path: Path, wanted: list[tuple[dict, dict]]) -> None:
+    """Return only when the owner confirmed this very list and the answer was not used yet; ask otherwise."""
+    if not wanted:
+        raise BranchesError("the plan has nothing to clean", "usage")
+    origin = {"kind": hitl.ORIGIN_RECORD, "record_kind": CLEANUP_KIND, "ref": full["id"]}
+    items = [i for i in hitl.list_items(sr, status=None) if i.get("origin") == origin and not i.get("consumed")]
+    item = items[-1] if items else None
+    if item and item["status"] == "closed":
+        hitl.mark_consumed(sr, item["id"])
+        if item["close_reason"] == "answered" and item.get("answered_by"):
+            if item["answer"] == CONFIRM:
+                return
+            raise BranchesError(f"the owner declined this cleanup ({item['id']}); nothing was removed", "declined", hitl=item["id"])
+        item = None  # closed without an answer: ask again
+    if item is None:
+        branches, trees = sum(bool(i["branch"]) for _, i in wanted), sum(bool(i["worktree"]) for _, i in wanted)
+        per_repo: dict[str, int] = {}
+        for r, _ in wanted:
+            per_repo[r["repo"]] = per_repo.get(r["repo"], 0) + 1
+        item = hitl.open_item(
+            sr, hitl_type="permission_admin", gate="delete", hard_gate=True, origin=origin, choices=[CONFIRM, DECLINE],
+            title=f"清理 {branches} 个分支和 {trees} 个工作树？清单编号 {full['id']}",
+            body="，".join(f"{k} {v} 项" for k, v in per_repo.items()) + f"。\n完整清单：{plan_path.resolve().parent}\n"
+                 "分支提交会先保存，可以恢复；被忽略的文件（如已安装的依赖）不保存。执行时逐项复核，已变化或在用的会跳过。")
+    raise BranchesError(f"the owner has not confirmed this list yet; nothing was removed. Once {item['id']} is answered, "
+                        "run the same command again", "unconfirmed", hitl=item["id"], choices=item["choices"])
+
+
 def clean(conf: Any, sr: Path, db: Any, lease_dir: Path | None, *, plan_path: Path, apply: str | None,
           exclude_branch=(), exclude_path=()) -> tuple[dict, list[str]]:
     """Preview, or with the plan's own id remove its cleanable items that still pass every check."""
@@ -903,6 +933,7 @@ def clean(conf: Any, sr: Path, db: Any, lease_dir: Path | None, *, plan_path: Pa
                    exclude_path=[*kept["exclude_path"], *(exclude_path or ())], idle_days=kept["idle_days"])
     results: list[dict] = []
     with _lock(sr):
+        _need_answer(sr, full, plan_path, wanted)
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + os.urandom(4).hex()
         record = _record_dir(sr) / f"{stamp}.jsonl"
         everything = [Path(r["common"]) for r in full["repos"] if Path(r["common"]).is_dir()]
