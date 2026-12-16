@@ -97,7 +97,7 @@ class GateCliTests(DeliveryTestCase):
 
     def evidence(self, rid, **extra):
         ok = {"status": "passed", "evidence": "x"}
-        items = {"tests": {**ok, "runs": [self.green_run()]}, "review": ok, "specs": ok, "test_deploy": ok,
+        items = {"tests": {**ok, "runs": [self.green_run(requirement=rid)]}, "review": ok, "specs": ok, "test_deploy": ok,
                  "render": {**ok, "no_ui_reason": "backend"}, "design_check": {**ok, "no_ui_reason": "backend"},
                  "proposals": {**ok, "no_ui_reason": "backend"}, **{k: {**ok, **v} for k, v in extra.items()}}
         path = self.repo / "local" / "requirements" / rid / "gate-evidence.json"
@@ -129,6 +129,8 @@ class GateCliTests(DeliveryTestCase):
 
     def test_review_gate_ac4_an_unknown_requirement_keeps_the_person(self):
         """[REVIEW-GATE.AC4] a requirement id the store does not know is not assumed to be small."""
+        self.data_cli("add", "task", "--title", "elsewhere", "--data",
+                      json.dumps({"legacy": ["1199999001000012345"]}))  # known, not an iteration
         f = self.evidence("1199999001000012345", agent_acceptance=self.AGENT)
         self.assertIn("human_acceptance", self.fails("gate", "check", "--evidence", f, error="gate")["message"])
 

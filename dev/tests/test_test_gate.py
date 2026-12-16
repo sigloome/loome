@@ -304,9 +304,11 @@ class FailClosedAndMultiRepoTests(GateRunTestCase):
             def registered(self, repo):
                 return None
         for runs in (None, Unreadable()):
-            with self.assertRaises(gates.GateError) as ctx:
-                gates.check_test_runs("tests", {"repo": "docs-site", "exception": self.EXC}, runs, ["feat/r1"], "r1")
-            self.assertIn("cannot be read", str(ctx.exception))
+            ctx = gates.RunCtx("tests", {"repo": "docs-site", "exception": self.EXC}, runs, ["feat/r1"], "r1",
+                               None, "strict", False, ["main"], None)
+            with self.assertRaises(gates.GateError) as caught:
+                gates.check_test_runs(ctx)
+            self.assertIn("cannot be accepted", str(caught.exception))
 
     def repos(self, *ids, **item):
         return self.passed(fingerprints={i: "f" * 8 for i in ids}, **item)
@@ -491,6 +493,11 @@ class OtherCheckoutTests(GateRunTestCase):
 class LatePhaseTests(GateRunTestCase):
     """TG8: after the merge the feature branch is gone; the run must be in the merge target's history."""
 
+    def setUp(self):
+        super().setUp()
+        self.write(".gitignore", "local/\n")  # run logs land there; they must not make the tree dirty
+        self.commit("ignore state")
+
     def items(self):
         ok = self.passed()
         return {"review": ok, "specs": ok, "render": self.passed(no_ui_reason="x"),
@@ -499,11 +506,12 @@ class LatePhaseTests(GateRunTestCase):
                 "merge": ok}
 
     def merged(self, run, squash=False):
-        self.git("branch", "main")
-        self.git("checkout", "-q", "main")
-        if squash:
-            self.write("src/squashed.py", "x = 1\n")
+        if squash:  # the work lands as a new commit that does not descend from the branch's
+            self.git("checkout", "-q", "--orphan", "main")
             self.commit("squash")
+        else:
+            self.git("branch", "main")
+            self.git("checkout", "-q", "main")
         self.git("branch", "-D", "feat/r1")
         return self.evidence({**self.items(), "tests": self.passed(runs=[run])}, phase="merged")
 

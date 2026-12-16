@@ -323,6 +323,16 @@ def tracked_state(root: Path) -> tuple:
         return (None, "", "")
 
 
+def resolve_commit(root: Path, commit: str) -> str:
+    """A short or symbolic commit as the full SHA; a full SHA the checkout lacks (CI) stays as given."""
+    try:
+        return git(root, "rev-parse", "--verify", f"{commit}^{{commit}}").strip()
+    except TestsError:
+        if re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+            return commit
+        raise TestsError(f"commit {commit!r} is not in {root}; pass the full SHA or --root", "usage")
+
+
 def head_commit(root: Path) -> tuple[str | None, bool]:
     try:
         commit = git(root, "rev-parse", "HEAD").strip()
@@ -757,14 +767,37 @@ class RunLookup:
         return rec["data"] if rec.get("kind") == "testrun" else None
 
     def registered(self, repo: str) -> bool | None:
-        """Does `delivery.tests.<repo>` give a runnable command? None when the config cannot be read."""
-        if self.conf is None:
+        """Does the project config give `repo` a runnable test command? False only when a project config file
+        was loaded and `delivery.tests` is absent or an object without that repo. A usable entry is True;
+        no config file, a `tests` that is not an object, or an entry that cannot run is None (unknown)."""
+        if self.conf is None or self.conf.path is None:
             return None
+        tests = self.conf.delivery.get("tests")
+        if tests is None:
+            return False
+        if not isinstance(tests, dict):
+            return None
+        if repo not in tests:
+            return False
         try:
             repo_config(self.conf, repo)
         except TestsError:
-            return False
+            return None
         return True
+
+    def default_repo(self) -> str | None:
+        """The one repo `delivery.tests` registers, for a command that can be run as printed."""
+        tests = self.conf.delivery.get("tests") if self.conf is not None else None
+        return next(iter(tests)) if isinstance(tests, dict) and len(tests) == 1 else None
+
+    def verifies(self, data: dict, requirement_id: str) -> bool | None:
+        """Does the run verify the requirement or an item under it (its tasks)? None: not in the store."""
+        from data import DataError
+        try:
+            _, tokens = item_tokens(self.db, requirement_id)
+        except (DataError, TestsError):
+            return None
+        return bool({str(a).upper() for a in data.get("verifies") or []} & set(tokens))
 
 
 # -- status: the rubric's mechanical part

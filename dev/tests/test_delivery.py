@@ -91,7 +91,7 @@ class DeliveryTestCase(unittest.TestCase):
     def data_cli(self, *args, stdin=None):
         return self.ok(*args, stdin=stdin, script=Path(DATA_CLI))
 
-    def green_run(self, branch="feat/r1"):
+    def green_run(self, branch="feat/r1", requirement="r1"):
         """The alias of a passing `test run` record for the tip of `branch` in self.repo (docs/stages.md).
 
         Written through the store: the tests that use it are about the gate, not the runner
@@ -105,7 +105,10 @@ class DeliveryTestCase(unittest.TestCase):
             git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "c")
         commit = git("rev-parse", branch).stdout.strip()
         self.data_cli("init")  # idempotent: an existing store is left as it is
-        data = {"title": "green run", "repo": "app", "mode": "full", "command": "make test", "exit_code": 0,
+        code, env = self.run_cli("get", requirement, script=Path(DATA_CLI))
+        alias = env["data"]["alias"] if code == 0 else self.data_cli(
+            "add", "iteration", "--title", requirement, "--data", json.dumps({"legacy": [requirement]}))["record"]["alias"]
+        data = {"verifies": [alias], "title": "green run", "repo": "app", "mode": "full", "command": "make test", "exit_code": 0,
                 "outcome": "passed", "counts": {"total": 3, "passed": 3}, "expect": "pass", "source": "run",
                 "dirty": False, "commit": commit, "root": str(self.repo), "log": "/tmp/x.log"}
         return self.data_cli("add", "testrun", "--data", json.dumps(data))["record"]["alias"]

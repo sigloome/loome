@@ -997,6 +997,8 @@ def test_command(conf, db, a):
             data["root"] = str(checkout(a))  # where the commit is looked up when the gate compares it
         except testing.TestsError:
             pass
+        if a.commit and data.get("root"):
+            data["commit"] = testing.resolve_commit(Path(data["root"]), a.commit)
         return testing.record(conf, db, data, verifies=a.verifies, by=a.by, transcript=a.transcript,
                               trigger=a.trigger, env=a.env)
     sel = testing.select(conf, db, a.repo, checkout(a), a.item, a.diff, a.full)
@@ -1441,6 +1443,9 @@ def run(a):
         return advance(conf, db, a), warnings
     if a.cmd == "test":
         out = test_command(conf, db, a)
+        if a.tcmd == "run" and not out.get("counts"):
+            warnings.append(f"{out['alias']}: the output gave no test counts, so the tests gate cannot accept it; "
+                            f"set delivery.tests.{a.repo}.count (docs/tests.md)")
         if a.tcmd in ("run", "record") and not out.get("met_expectation"):
             want = "fail on its tests" if out.get("expect") == "fail" else "pass"
             warnings.append(f"{out['alias']}: expected the tests to {want}, got {out['outcome']}")

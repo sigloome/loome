@@ -125,7 +125,12 @@ def check_gate_contents(phase: str, combined: dict, base_dir=None, work_type: st
         item = combined.get(gate, {})
         require(item.get("status") == "passed" and bool(item.get("evidence")), f"Missing evidence: {gate}")
         if gate in TEST_RUN_GATES:
-            check_test_runs(gate, item, runs, branches, requirement_id, notes, fresh, evidence_repos(combined))
+            merge = combined.get("merge") if isinstance(combined.get("merge"), dict) else {}
+            target = merge.get("target")
+            ctx = RunCtx(gate, item, runs, [b for b in (branches or []) if isinstance(b, str) and b], requirement_id,
+                         notes, fresh, phase in LATE_PHASES,
+                         [target] if isinstance(target, str) and target else list(DEFAULT_TARGETS), Path.cwd())
+            check_test_runs(ctx, *evidence_repos(combined))
         if gate == "human_acceptance":
             require(item.get("person") and item.get("confirmed_at"), "Human acceptance must identify person and time")
         if gate == "agent_acceptance":
@@ -150,38 +155,121 @@ def check_gate_contents(phase: str, combined: dict, base_dir=None, work_type: st
 
 TEST_RUN_GATES = ("tests", "regression_test")
 EXCEPTION_KINDS = ("no_registered_command", "remote_only")
+LATE_PHASES = ("merged", "released", "completed")  # the feature branch may be gone: the merge target counts
+DEFAULT_TARGETS = ("main", "master")
 DELIVERY = Path(__file__).resolve().parent / "delivery.py"
+AMEND_WAY_OUT = ("after an amend or rebase the commit is gone from the history: set the evidence phase back to "
+                 "`implementing`, commit, then rerun the tests")
 
 
-def run_command_hint(item: dict, requirement_id) -> str:
-    repo = item.get("repo") if isinstance(item.get("repo"), str) and item.get("repo") else "<repo>"
-    return (f"python3 -B {DELIVERY} test run --repo {repo} --full --for {requirement_id or '<requirement>'}"
-            " (or --item <ref> / --diff <base> instead of --full)")
+class RunCtx:
+    """What judging a run needs: the lookup, the evidence's branches and requirement, how fresh, where we are."""
+
+    def __init__(self, gate, item, runs, branches, requirement_id, notes, fresh, late, targets, here):
+        self.gate, self.item, self.runs, self.branches = gate, item, runs, branches
+        self.requirement_id, self.notes, self.fresh = requirement_id, notes, fresh
+        self.late, self.targets, self.here = late, targets, here
+
+    def hint(self, repo) -> str:
+        repo = repo or getattr(self.runs, "default_repo", lambda: None)() or "<repo>"
+        return (f"python3 -B {DELIVERY} test run --repo {repo} --full --for {self.requirement_id or '<requirement>'}")
+
+
+def _git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
 
 
 def branch_heads(root, branches) -> dict:
-    """Branch name -> commit for the evidence branches that exist in the checkout at `root`."""
+    """Branch name -> commit for the branches that exist in the checkout at `root`."""
     heads = {}
     for name in branches:
-        proc = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "-q",
-                               f"refs/heads/{name}^{{commit}}"], capture_output=True, text=True)
+        proc = _git(root, "rev-parse", "--verify", "-q", f"refs/heads/{name}^{{commit}}")
         if proc.returncode == 0:
             heads[name] = proc.stdout.strip()
     return heads
 
 
 def is_ancestor(root, commit, tip) -> bool:
-    proc = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", commit, tip], capture_output=True)
-    return proc.returncode == 0
+    return commit == tip or _git(root, "merge-base", "--is-ancestor", commit, tip).returncode == 0
 
 
-def run_problems(data, branches, remote: bool = False, fresh: str = "strict") -> list[str]:
+def _roots(root, rev) -> set:
+    proc = _git(root, "rev-list", "--max-parents=0", rev)
+    return set(proc.stdout.split()) if proc.returncode == 0 else set()
+
+
+def _same_repository(a, a_rev, b, b_rev) -> bool:
+    """Two checkouts of one repository share the root commit(s) of their history (a clone, a fork, a worktree)."""
+    ra, rb = _roots(a, a_rev), _roots(b, b_rev)
+    return bool(ra) and ra == rb
+
+
+def _top(path):
+    proc = _git(path, "rev-parse", "--show-toplevel")
+    return Path(proc.stdout.strip()).resolve() if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def _fresh(root, commit, tips, fresh) -> bool:
+    if fresh == "ancestor":
+        return any(is_ancestor(root, commit, h) for h in tips.values())
+    return commit in tips.values()
+
+
+def _in_target(root, commit, targets) -> bool:
+    return any(is_ancestor(root, commit, tip) for tip in branch_heads(root, targets).values())
+
+
+def commit_problems(data, ctx, branches) -> list[str]:
+    """Is the run's commit what the evidence claims: the branch tip (strict) or in its history (commit hook),
+    or after the merge in the history of the merge target? Judged in the run's own checkout and, when it is
+    another checkout of the same repository, in the one the gate runs in."""
+    commit, root = data.get("commit"), data.get("root")
+    if not commit:
+        return ["the run names no commit"]
+    here = _top(ctx.here) if ctx.here else None
+    gone = not root or _top(root) is None
+    if gone:
+        if here and _git(here, "cat-file", "-e", f"{commit}^{{commit}}").returncode == 0:
+            root = here
+        else:
+            return [f"the run's checkout {root or '(none recorded)'} is gone, and this checkout does not have "
+                    f"commit {commit[:12]}: rerun the tests"]
+    tips = branch_heads(root, branches) if branches else {"HEAD": _git(root, "rev-parse", "HEAD").stdout.strip()}
+    tips = {b: h for b, h in tips.items() if h}
+    problems = []
+    if not _judge(root, commit, tips, ctx):
+        problems.append(_stale(commit, tips, branches, ctx))
+    if here and _top(root) != here and branches:
+        mine = branch_heads(here, branches)
+        some = next(iter(mine.values()), None)
+        if some and _same_repository(here, some, root, commit) and not _judge(here, commit, mine, ctx):
+            tip = ", ".join(f"{b} is at {h[:12]}" for b, h in mine.items())
+            problems.append(f"the run is on {commit[:12]} in another checkout of this repository, where {tip}; "
+                            "rerun the tests in the current checkout")
+    return problems
+
+
+def _judge(root, commit, tips, ctx) -> bool:
+    return (bool(tips) and _fresh(root, commit, tips, ctx.fresh)) or (ctx.late and _in_target(root, commit, ctx.targets))
+
+
+def _stale(commit, tips, branches, ctx) -> str:
+    late = f" (after the merge the run must be in the history of {', '.join(ctx.targets)}: rerun in that checkout)" if ctx.late else ""
+    if not tips:
+        return f"none of the evidence branches ({', '.join(branches) or 'HEAD'}) exists in the run's checkout{late}"
+    tip = ", ".join(f"{b} is at {h[:12]}" for b, h in tips.items())
+    if ctx.fresh == "ancestor":
+        return f"the run is on {commit[:12]}, which is not in the history of branch {tip} ({AMEND_WAY_OUT}){late}"
+    return f"the run is on {commit[:12]} but branch {tip}; rerun the tests on the current commit{late}"
+
+
+def run_problems(data, ctx, branches, remote: bool = False) -> list[str]:
     """Why a run record is not proof that the tests passed on the branch as it stands. Empty: valid.
 
     A `source: run` record is what `delivery.py test run` writes after executing the registered command.
     `remote` takes a `test record` (CI or another environment) instead, for the `remote_only` exception.
-    `fresh` is "strict" (the commit is the branch tip: claiming or advancing a phase) or "ancestor" (the commit is in
-    the branch's history: the commit hook, so committing after a run stays possible).
+    `ctx.fresh` is "strict" (the commit is the branch tip: claiming or advancing a phase) or "ancestor" (the
+    commit is in the branch's history: the commit hook, so committing after a run stays possible).
     """
     if not isinstance(data, dict):
         return ["no such run record"]
@@ -197,13 +285,13 @@ def run_problems(data, branches, remote: bool = False, fresh: str = "strict") ->
     if data.get("expect") == "fail":
         problems.append("a red run (expect fail) does not prove the tests pass")
     counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
-    executed = (counts.get("total") or 0) - (counts.get("skipped") or 0)
     if data.get("outcome") != "passed":
         problems.append(f"outcome {data.get('outcome')!r}, not passed")
     if not remote and data.get("exit_code") != 0:
         problems.append(f"exit code {data.get('exit_code')!r}, not 0")
-    if executed <= 0:
-        problems.append("no test was executed (zero tests, or all skipped)")
+    if (counts.get("total") or 0) - (counts.get("skipped") or 0) <= 0:
+        problems.append("no test was executed (zero tests, or all skipped)" + (
+            "" if counts else f"; the output gave no counts: check delivery.tests.{data.get('repo') or '<repo>'}.count"))
     if (counts.get("failed") or 0) + (counts.get("errors") or 0) > 0:
         problems.append("the run reports failures")
     if not remote:
@@ -213,124 +301,149 @@ def run_problems(data, branches, remote: bool = False, fresh: str = "strict") ->
             problems.append("HEAD or the tracked files changed while the tests ran")
         if not data.get("log"):
             problems.append("the run has no log")
-    commit = data.get("commit")
-    if not commit:
-        problems.append("the run names no commit")
-    elif branches:
-        root = data.get("root")
-        heads = branch_heads(root, branches) if root else {}
-        if not heads:
-            problems.append(f"none of the evidence branches ({', '.join(branches)}) exists in the run's checkout")
-        elif fresh == "ancestor":
-            if not any(h == commit or is_ancestor(data["root"], commit, h) for h in heads.values()):
-                tip = ", ".join(f"{b} is at {h[:12]}" for b, h in heads.items())
-                problems.append(f"the run is on {commit[:12]}, which is not in the history of branch {tip}")
-        elif commit not in heads.values():
-            tip = ", ".join(f"branch {b} is at {h[:12]}" for b, h in heads.items())
-            problems.append(f"the run is on {commit[:12]} but {tip}; rerun the tests on the current commit")
-    elif data.get("root"):
-        proc = subprocess.run(["git", "-C", str(data["root"]), "rev-parse", "HEAD"], capture_output=True, text=True)
-        head = proc.stdout.strip() if proc.returncode == 0 else ""
-        if head != commit and not (fresh == "ancestor" and head and is_ancestor(data["root"], commit, head)):
-            problems.append("the run is not on the checkout's current commit; rerun the tests")
-    return problems
+    verifies = getattr(ctx.runs, "verifies", None)
+    if verifies and ctx.requirement_id:
+        verdict = verifies(data, ctx.requirement_id)
+        if verdict is None:
+            problems.append(f"the requirement {ctx.requirement_id} is not in the store, so what the run verifies "
+                            "cannot be checked")
+        elif not verdict:
+            problems.append(f"the run verifies {', '.join(data.get('verifies') or []) or 'nothing'}, not this "
+                            f"requirement ({ctx.requirement_id}) or an item under it")
+    return problems + commit_problems(data, ctx, branches)
 
 
-def evidence_repos(combined: dict) -> list[str]:
-    """The repositories the evidence names: the keys of any item's `fingerprints` (repo id -> fingerprint)
-    and of `specs.reports` (docs/stages.md). Fewer than two means single-repo evidence."""
-    ids = set()
+def evidence_repos(combined: dict) -> tuple[list[str], dict]:
+    """(repo ids to test, {skipped id: reason}). The evidence names repositories as the keys of any item's
+    `fingerprints` and of `specs.reports`; a report with a non-empty `not_applicable` reason skips its repo."""
+    ids, skipped = set(), {}
     for item in combined.values():
         if isinstance(item, dict):
             for key in ("fingerprints", "reports"):
                 if isinstance(item.get(key), dict):
                     ids |= {k for k in item[key] if isinstance(k, str) and k}
-    return sorted(ids)
+    reports = (combined.get("specs") or {}).get("reports") if isinstance(combined.get("specs"), dict) else None
+    for name, rep in (reports.items() if isinstance(reports, dict) else ()):
+        reason = rep.get("not_applicable") if isinstance(rep, dict) else None
+        if isinstance(reason, str) and reason.strip():
+            skipped[name] = reason.strip()
+    return sorted(ids - set(skipped)), skipped
 
 
-def check_test_runs(gate, item, runs, branches, requirement_id, notes=None, fresh="strict", repos=()) -> None:
-    """The `tests` and `regression_test` evidence must cite a valid loome run (`runs`: TR aliases).
-
-    The one exception is `exception`: {kind, reason, approved_by, approved_at}, for a repo with no
-    registered test command (`no_registered_command`) or tests that run only elsewhere (`remote_only`,
-    which still needs a recorded run of the current commit). It is printed with the PASS.
-    With two or more `repos` in the evidence, each needs its own run (the record's `repo` is the repo id)
-    or its own exception (a list of exceptions, each with `repo`).
-    """
-    aliases = item.get("runs")
-    aliases = aliases if isinstance(aliases, list) and aliases and all(isinstance(a, str) for a in aliases) else []
-    branches = [b for b in (branches or []) if isinstance(b, str) and b]
-    exc = item.get("exception")
-    if len(repos) < 2:
-        _check_repo(gate, item, item.get("repo"), exc, aliases, runs, branches, requirement_id, notes, fresh, None)
-        return
-    excs = exc if isinstance(exc, list) else [exc] if exc is not None else []
-    for repo in repos:
-        mine = [e for e in excs if isinstance(e, dict) and e.get("repo") == repo]
-        try:
-            _check_repo(gate, item, repo, mine[0] if mine else None, aliases, runs, branches, requirement_id,
-                        notes, fresh, repo)
-        except GateError as err:
-            raise GateError("gate", f"{err} [the evidence names {len(repos)} repositories ({', '.join(repos)}) in "
-                                    "fingerprints or specs.reports: each needs its own run, whose `repo` is "
-                                    f"that id, or its own exception with `repo`; this one is {repo}]") from None
+def required_pairs(repos, item_repo, branches) -> list[tuple]:
+    """(repo, branch) pairs that each need a valid run or an exception. One repo (or none named): every listed
+    branch of it. Several repos: each repo, and each listed branch in whichever repo holds it (the branch name
+    cannot say which repo that is, so the same name in two repos is not told apart)."""
+    if len(repos) >= 2:
+        return [(r, None) for r in repos] + [(None, b) for b in branches]
+    repo = repos[0] if repos else item_repo
+    return [(repo, b) for b in branches] or [(repo, None)]
 
 
-def _check_repo(gate, item, repo, exc, aliases, runs, branches, requirement_id, notes, fresh, only_repo):
-    hint = run_command_hint({"repo": repo} if repo else {}, requirement_id)
+def check_test_runs(ctx, repos=(), skipped=None) -> None:
+    """The `tests` and `regression_test` evidence must cite a valid loome run (`runs`: TR aliases) for every
+    required (repo, branch) pair, or carry an `exception` for it (docs/stages.md)."""
+    item, gate = ctx.item, ctx.gate
+    named = item.get("repo") if isinstance(item.get("repo"), str) and item.get("repo") else None
+    pairs = required_pairs(list(repos), named, ctx.branches)
+    several = len(repos) >= 2
+    errors = []
+    for repo, branch in pairs:
+        err = _match(ctx, repo, branch, several)
+        if err:
+            where = " ".join(x for x in (f"repo {repo}" if several and repo else "",
+                                         f"branch {branch}" if branch and (several or len(ctx.branches) > 1) else "") if x)
+            errors.append(f"{where}: {err}" if where else err)
+    if errors:
+        multi = (f" [the evidence names {len(repos)} repositories ({', '.join(repos)}) in fingerprints or "
+                 "specs.reports: each needs its own run, whose `repo` is that id, or its own exception with `repo`]"
+                 if len(repos) >= 2 else "")
+        raise GateError("gate", f"{gate}: " + " | ".join(dict.fromkeys(errors)) + multi)
+    if ctx.notes is not None:
+        ctx.notes.extend(f"{gate} skipped {r}: not applicable ({why})" for r, why in (skipped or {}).items())
+
+
+def _exception_for(ctx, repo, branch, multi):
+    exc = ctx.item.get("exception")
+    entries = exc if isinstance(exc, list) else [] if exc is None else [exc]
+    if not multi:
+        return entries[0] if entries else None
+    for e in entries:
+        if isinstance(e, dict) and ((repo and e.get("repo") == repo)
+                                    or (branch and branch in (e.get("branches") or []))):
+            return e
+    return None
+
+
+def _match(ctx, repo, branch, multi):
+    """None when the pair is covered, else why not."""
+    gate, runs = ctx.gate, ctx.runs
+    bs = [branch] if branch else ctx.branches
+    exc = _exception_for(ctx, repo, branch, multi)
     if exc is not None:
-        _check_exception(gate, repo, exc, aliases, runs, branches, notes, fresh, only_repo)
-        return
-    require(aliases, f"{gate}: a hand-written 'passed' is not evidence. Run the registered tests with `{hint}`"
-                     f" and list the TR alias in {gate}.runs. With no registered test command, or tests that run"
-                     " only elsewhere, add an `exception` (kind, reason, approved_by, approved_at; docs/stages.md)")
-    require(runs is not None, f"{gate}: the run records cannot be read, so no run can be accepted")
+        return _exception_problem(ctx, exc, repo or (exc.get("repo") if isinstance(exc, dict) else None), bs, repo)
+    aliases = ctx.item.get("runs")
+    if not (isinstance(aliases, list) and aliases and all(isinstance(a, str) for a in aliases)):
+        return (f"a hand-written 'passed' is not evidence. Run `{ctx.hint(repo)}` (or --item <ref> / --diff <base> "
+                f"instead of --full) and list the TR alias in {gate}.runs. With no registered test command, or "
+                "tests that run only elsewhere, add an `exception` (kind, reason, approved_by, approved_at; "
+                "docs/stages.md)")
+    if runs is None:
+        return "the run records cannot be read, so no run can be accepted"
     found = []
     for alias in aliases:
         data = runs.get(alias)
-        if only_repo and isinstance(data, dict) and data.get("repo") != only_repo:
-            found.append(f"{alias}: is a run of repo {data.get('repo')!r}, not {only_repo!r}")
+        if repo and isinstance(data, dict) and data.get("repo") != repo:
+            found.append(f"{alias}: is a run of repo {data.get('repo')!r}, not {repo!r}")
             continue
-        problems = run_problems(data, branches, fresh=fresh)
+        problems = run_problems(data, ctx, bs)
         if not problems:
-            return
+            return None
         found.append(f"{alias}: {'; '.join(problems)}")
-    raise GateError("gate", f"{gate}: no valid loome test run ({' | '.join(found)}). Run `{hint}`")
+    return f"no valid loome test run ({' | '.join(found)}). Run `{ctx.hint(repo)}`"
 
 
-def _check_exception(gate, repo, exc, aliases, runs, branches, notes, fresh, only_repo) -> None:
-    require(isinstance(exc, dict) and exc.get("kind") in EXCEPTION_KINDS
-            and all(isinstance(exc.get(k), str) and exc[k].strip() for k in ("reason", "approved_by", "approved_at")),
-            f"{gate}.exception needs kind ({' or '.join(EXCEPTION_KINDS)}), reason, approved_by (the person who "
-            "agreed) and approved_at")
+def _exception_problem(ctx, exc, repo, bs, only_repo):
+    gate, runs = ctx.gate, ctx.runs
+    if not (isinstance(exc, dict) and exc.get("kind") in EXCEPTION_KINDS
+            and all(isinstance(exc.get(k), str) and exc[k].strip() for k in ("reason", "approved_by", "approved_at"))):
+        return (f"{gate}.exception needs kind ({' or '.join(EXCEPTION_KINDS)}), reason, approved_by (the person "
+                "who agreed) and approved_at")
     if exc["kind"] == "no_registered_command":
-        require(isinstance(repo, str) and repo, f"{gate}.exception no_registered_command needs {gate}.repo")
+        if not (isinstance(repo, str) and repo):
+            return f"{gate}.exception no_registered_command needs {gate}.repo"
         state = runs.registered(repo) if runs is not None else None
-        require(state is not None, f"{gate}.exception no_registered_command cannot be accepted: the project config "
-                                   f"cannot be read, so it is not known that delivery.tests.{repo} has no command")
-        require(state is False,
-                f"{gate}: delivery.tests.{repo} has a registered command, so the tests must run: "
-                f"python3 -B {DELIVERY} test run --repo {repo} --full --for <requirement>")
+        if state is None:
+            return (f"{gate}.exception no_registered_command cannot be accepted: the project config was not read "
+                    f"here, or delivery.tests is not an object, or delivery.tests.{repo} is unusable, so it is not "
+                    f"known that {repo} has no test command (run the gate in the project, or pass --config)")
+        if state:
+            return (f"delivery.tests.{repo} has a registered command, so the tests must run: `{ctx.hint(repo)}`")
     else:
-        require(aliases, f"{gate}.exception remote_only needs {gate}.runs: a recorded run "
-                         "(`delivery.py test record --env ... --commit <HEAD>`) of the current commit")
-        require(runs is not None, f"{gate}: the run records cannot be read, so no run can be accepted")
+        aliases = ctx.item.get("runs") if isinstance(ctx.item.get("runs"), list) else []
+        if not aliases:
+            return (f"{gate}.exception remote_only needs {gate}.runs: a recorded run "
+                    "(`delivery.py test record --env ... --commit <HEAD>`) of the current commit")
+        if runs is None:
+            return "the run records cannot be read, so no run can be accepted"
         found = []
         for alias in aliases:
             data = runs.get(alias)
             if only_repo and isinstance(data, dict) and data.get("repo") != only_repo:
                 found.append(f"{alias}: is a run of repo {data.get('repo')!r}, not {only_repo!r}")
                 continue
-            problems = run_problems(data, branches, remote=True, fresh=fresh)
+            problems = run_problems(data, ctx, bs, remote=True)
             if not problems:
                 break
             found.append(f"{alias}: {'; '.join(problems)}")
         else:
-            raise GateError("gate", f"{gate}: no valid recorded run ({' | '.join(found)})")
-    if notes is not None:
-        where = f" of {repo}" if only_repo else ""
-        notes.append(f"{gate} exception {exc['kind']}{where}: {exc['reason'].strip()} "
-                     f"(approved by {exc['approved_by']}, {exc['approved_at']})")
+            return f"no valid recorded run ({' | '.join(found)})"
+    if ctx.notes is not None:
+        note = (f"{gate} exception {exc['kind']}{' of ' + repo if repo else ''}: {exc['reason'].strip()} "
+                f"(approved by {exc['approved_by']}, {exc['approved_at']})")
+        if note not in ctx.notes:
+            ctx.notes.append(note)
+    return None
 
 
 def _has_result(value) -> bool:
