@@ -690,6 +690,7 @@ def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict,
             parts = [task] if "restart_messages" in ap else [RESUME_PREAMBLE, task]
             text = "\n\n".join([*parts, *(t for p, t in msgs if str(p) not in seen)])
         else:
+            ap.pop("restart_attempt", None)  # a stale marker must not refund a crash resume
             text = _resume_text(ap, RESUME_PREAMBLE, *(t for _p, t in msgs))
         ap.pop("hold_messages", None)
         ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-resume{n + 1}", text),
@@ -795,7 +796,8 @@ def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.
     that died after opening it adopts it, and an item whose record is gone, changed cause or whose pool is no
     longer configured is closed. An item the owner closed is not opened again for the same failure."""
     conf = env_health.settings(sched_cfg)
-    limit = conf["owner_after_min"] if conf["enabled"] else None  # off: leftover pool records open nothing
+    # Preflight off, or its setting unknown (no scheduling config): leftover pool records open nothing.
+    limit = conf["owner_after_min"] if conf["enabled"] and sched_cfg is not None else None
     after = conf["owner_after_min"]
     pools = (sched_cfg or {}).get("pools")
     records = {f"{scope}|{rec['cause']}": (scope, rec) for scope, rec in env_health.entries(sr).items()
@@ -915,10 +917,8 @@ def _settle_messages(sr: Path, store: RunStore, out: dict) -> None:
                 continue
             answers = [p for p in paths if Path(p).name.startswith(ANSWER_FILE)]
             if status == "waiting" and row.get("wait_reason") == "environment":
-                # The host turned the launch down before any work: the files stay in the inbox, are not held,
-                # and go along with the next launch that is built from them.
-                ap.pop("delivering", None)
-                store.set_fields(row["run_id"], start_args=sa)
+                # The host turned the launch down before any work. The relaunch uses the same prompt file, which
+                # already holds the messages: `delivering` stays until that launch ends, then settles as usual.
                 continue
             if not _delivered(row, _outcome(sr, row)):
                 if status in ("queued", "running"):

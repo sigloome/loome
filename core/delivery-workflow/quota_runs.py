@@ -1061,7 +1061,7 @@ def resume_due(state_root: Path, cfg: dict, *, dry_run: bool = False,
     return out
 
 
-SYSTEM_RESUMES = ("crash", "restart")  # resumes the tick starts by itself; owner answers and messages are not
+SYSTEM_RESUMES = ("crash",)  # resumes the tick starts by itself; owner answers and messages are not
 
 
 def resume_run(state_root: Path, cfg: dict, run_id: str, prompt_file: str, *, nonce: str | None = None,

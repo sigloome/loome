@@ -481,8 +481,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--run-id", required=True)
     s.add_argument("--nonce", required=True, help="the launch nonce the tick stored on that row")
     s.add_argument("--prompt-file", required=True, help="file holding the resume prompt")
-    s.add_argument("--reason", help="why the tick resumes it (crash, restart, answer, message, retry); only the "
-                                    "first two are checked against the pool's health")
+    s.add_argument("--reason", help="why the tick resumes it (crash, answer, message, retry); only "
+                                    "crash is checked against the pool's health")
     s = rsub.add_parser("resume-due", help="resume one due quota-waiting run in its pinned pool and session")
     s.add_argument("--dry-run", action="store_true", help="list what is due; resume nothing")
     s = rsub.add_parser("send", help="queue a message for a run; the tick resumes it with the text once it has stopped")

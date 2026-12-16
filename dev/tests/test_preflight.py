@@ -658,7 +658,7 @@ class MessagesAndRestarts(tick_tests.Base):
                 autopilot._settle_messages(self.sr, self.store(), {"held_messages": []})
                 ap = self.row(rid)["start_args"]["autopilot"]
                 self.assertTrue(all(Path(p).exists() for p in paths))
-                self.assertEqual((ap.get("delivering"), ap.get("hold_messages")), (None, None))
+                self.assertEqual((ap.get("delivering"), ap.get("hold_messages")), (paths, None))  # settled when the relaunch ends
                 for p in paths:
                     Path(p).unlink()
 
