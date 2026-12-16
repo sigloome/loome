@@ -787,12 +787,6 @@ class RunLookup:
             return None
         return True
 
-    def checkout(self, repo: str) -> Path | None:
-        """The checkout `delivery.tests.<repo>.checkout` registers (relative to the project root), if any."""
-        tests = self.conf.delivery.get("tests") if self.conf is not None else None
-        path = tests[repo].get("checkout") if isinstance(tests, dict) and isinstance(tests.get(repo), dict) else None
-        return (self.conf.root / path).resolve() if isinstance(path, str) and path else None
-
     def default_repo(self) -> str | None:
         """The one repo `delivery.tests` registers, for a command that can be run as printed."""
         tests = self.conf.delivery.get("tests") if self.conf is not None else None
