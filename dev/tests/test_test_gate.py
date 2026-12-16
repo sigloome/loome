@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -21,6 +25,8 @@ sys.path.insert(0, str(REPO_ROOT / "core" / "delivery-workflow"))
 sys.path.insert(0, str(REPO_ROOT / "core" / "hooks"))
 sys.path.insert(0, str(REPO_ROOT / "install"))
 
+import config as cfg  # noqa: E402
+import testing  # noqa: E402
 from test_delivery import write_json  # noqa: E402
 from test_testing import TestsTestCase  # noqa: E402
 
@@ -275,6 +281,15 @@ class CommitTimeTests(GateRunTestCase):
             self.assertNotIn("gates.check", text)
             self.assertNotIn("check_gate", text)
 
+    def test_a_run_lost_by_an_amend_names_the_way_out(self):
+        run = self.run_tests()
+        self.put_evidence(run["alias"])
+        self.git("commit", "-q", "--amend", "--allow-empty", "-m", "amended")
+        code, msg = self.hook_says()
+        self.assertEqual(code, 2)
+        self.assertIn("implementing", msg)
+        self.assertIn("rerun", msg)
+
 
 class FailClosedAndMultiRepoTests(GateRunTestCase):
     EXC = ExceptionTests.EXC
@@ -325,6 +340,263 @@ class ChangedDuringRunTests(GateRunTestCase):
             self.assertTrue(self.data_cli("get", run["alias"])["data"]["changed_during_run"])
             self.assertIn("while the tests ran", self.blocked({"tests": self.passed(runs=[run["alias"]])}))
             self.git("checkout", "-q", "--", ".")
+
+
+# -- review round 2 (TG2, TG4..TG10 and the small ones). Each test failed before its fix.
+
+def lookup(conf_path, data):
+    return testing.RunLookup(None, cfg.Config(conf_path, data, Path(".")))
+
+
+GOOD_ENTRY = {"files": ["tests/*.py"], "commands": {"files": "x {files}", "full": "x"}}
+
+
+class RegisteredTests(unittest.TestCase):
+    """TG2: False only when a project config was loaded and shows no entry for the repo."""
+
+    def test_only_a_loaded_config_without_the_repo_says_no_command(self):
+        here = Path("/x/project.json")
+        for data in ({}, {"delivery": {}}, {"delivery": {"tests": {}}}, {"delivery": {"tests": {"web": GOOD_ENTRY}}}):
+            self.assertIs(lookup(here, data).registered("app"), False, data)
+        self.assertIs(lookup(here, {"delivery": {"tests": {"app": GOOD_ENTRY}}}).registered("app"), True)
+
+    def test_everything_else_is_unknown(self):
+        here = Path("/x/project.json")
+        typo = {"files": ["t"], "commmands": {"files": "x", "full": "x"}}
+        for conf, data in ((None, {"delivery": {"tests": {}}}),
+                           (here, {"delivery": {"tests": []}}),
+                           (here, {"delivery": {"tests": "app"}}),
+                           (here, {"delivery": {"tests": {"app": typo}}}),
+                           (here, {"delivery": {"tests": {"app": {"files": ["t"]}}}}),
+                           (here, {"delivery": {"tests": {"app": "make"}}})):
+            rl = testing.RunLookup(None, cfg.Config(conf, data, Path(".")) if conf else cfg.Config(None, data, Path(".")))
+            self.assertIsNone(rl.registered("app"), data)
+        self.assertIsNone(testing.RunLookup(None, None).registered("app"))
+
+
+class ExceptionFailsClosedTests(GateRunTestCase):
+    EXC = ExceptionTests.EXC
+
+    def test_run_from_another_directory_does_not_accept_the_exception(self):
+        self.unregister_all()
+        path = self.evidence({"tests": self.passed(repo="docs-site", exception=self.EXC)})
+        self.assertIn("PASS", self.ok("gate", "check", "--evidence", path)["message"])
+        rc, env = self.run_cli("gate", "check", "--evidence", path, cwd=self.tmp)
+        self.assertEqual(rc, 1, env)
+        self.assertIn("cannot be accepted", env["error"]["message"])
+
+    def unregister_all(self):
+        path = self.repo / ".loome" / "config" / "project.json"
+        conf = json.loads(path.read_text(encoding="utf-8"))
+        conf["delivery"]["tests"] = {}
+        write_json(path, conf)
+
+    def test_a_malformed_tests_entry_does_not_accept_the_exception(self):
+        path = self.repo / ".loome" / "config" / "project.json"
+        for broken in ([], {"docs-site": {"files": ["t"]}}):
+            conf = json.loads(path.read_text(encoding="utf-8"))
+            conf["delivery"]["tests"] = broken
+            write_json(path, conf)
+            msg = self.blocked({"tests": self.passed(repo="docs-site", exception=self.EXC)})
+            self.assertIn("cannot be accepted", msg)
+
+
+DOCS = {"core/skills/following-development-process/SKILL.md": "check_gate.py",
+        "core/rules/delegation.md": "check_gate.py",
+        "core/skills/following-development-process/references/development-process.md": "check_gate.py"}
+
+
+class DocsTests(unittest.TestCase):
+    def test_docs_that_mean_claiming_a_phase_point_to_the_strict_check(self):
+        """TG4: `check_gate.py` without --strict is the commit hook's relaxed entry."""
+        for rel, word in DOCS.items():
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for m in re.finditer(re.escape(word), text):
+                self.assertIn("--strict", text[m.start():m.start() + 80], f"{rel} sends agents to the relaxed entry")
+        hooks = (REPO_ROOT / "core/hooks/README.md").read_text(encoding="utf-8")
+        self.assertIn("gate check", hooks)
+        stages = (REPO_ROOT / "core/delivery-workflow/docs/stages.md").read_text(encoding="utf-8")
+        self.assertNotIn("is never blocked", stages)
+        self.assertNotIn("missing or unusable", stages)
+
+
+class VerifiesTests(GateRunTestCase):
+    def test_a_run_of_another_item_does_not_count(self):
+        other = self.item(title="Other")
+        alias = self.forge(verifies=[other["alias"]])
+        self.assertIn("not this requirement", self.blocked({"tests": self.passed(runs=[alias])}))
+
+    def test_a_run_of_a_task_under_the_requirement_counts(self):
+        task = self.item("task", "Cart", parent=self.it["id"])
+        alias = self.forge(verifies=[task["alias"]])
+        self.assertIn("PASS", self.passes({"tests": self.passed(runs=[alias])}))
+
+
+class RepoAndBranchTests(GateRunTestCase):
+    def test_a_run_of_another_repo_is_refused_when_the_evidence_names_one(self):
+        web = self.forge(repo="web")
+        self.assertIn("not 'app'", self.blocked({"tests": self.passed(repo="app", runs=[web])}))
+        one = {"fingerprints": {"app": "f" * 8}}
+        self.assertIn("not 'app'", self.blocked({"tests": self.passed(runs=[web], **one)}))
+
+    def test_every_listed_branch_needs_its_own_valid_run(self):
+        first = self.forge()
+        self.git("checkout", "-q", "-b", "feat/r2")
+        self.write("src/two.py", "x = 2\n")
+        self.commit("two")
+        msg = self.blocked({"tests": self.passed(runs=[first])}, branches=("feat/r1", "feat/r2"))
+        self.assertIn("feat/r2", msg)
+        second = self.forge()
+        self.assertIn("PASS", self.passes({"tests": self.passed(runs=[first, second])},
+                                          branches=("feat/r1", "feat/r2")))
+
+
+class OtherCheckoutTests(GateRunTestCase):
+    """TG7: a run in a separate clone is judged against this repository's branch tip too."""
+
+    def setUp(self):
+        super().setUp()
+        self.clone = self.tmp / "clone2"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(self.clone)], env=self.env, check=True,
+                       capture_output=True)
+        self.alias = self.forge(root=str(self.clone))
+
+    def test_new_commits_in_the_main_checkout_make_a_clone_run_stale(self):
+        path = self.evidence({"tests": self.passed(runs=[self.alias])})
+        self.ok("gate", "check", "--evidence", path)
+        self.write("src/more.py", "x = 1\n")
+        self.commit("more")
+        err = self.fails("gate", "check", "--evidence", path, code=1, error="gate")
+        self.assertIn("another checkout", err["message"])
+
+    def test_an_unrelated_directory_and_a_worktree_still_work(self):
+        path = self.evidence({"tests": self.passed(runs=[self.alias])})
+        rc, env = self.run_cli("gate", "check", "--evidence", path, cwd=self.tmp)
+        self.assertEqual(rc, 0, env)
+        tree = self.tmp / "wt"
+        self.git("worktree", "add", "-q", "--detach", str(tree))
+        rc, env = self.run_cli("gate", "check", "--evidence", path, cwd=tree)
+        self.assertEqual(rc, 0, env)
+
+    def test_a_deleted_checkout_is_judged_against_the_current_one_or_named(self):
+        gone = self.tmp / "gone"
+        alias = self.forge(root=str(gone))
+        path = self.evidence({"tests": self.passed(runs=[alias])})
+        rc, env = self.run_cli("gate", "check", "--evidence", path, cwd=self.tmp)
+        self.assertEqual(rc, 1)
+        self.assertIn("is gone", env["error"]["message"])
+        self.assertEqual(self.run_cli("gate", "check", "--evidence", path, cwd=self.repo)[0], 0)
+
+
+class LatePhaseTests(GateRunTestCase):
+    """TG8: after the merge the feature branch is gone; the run must be in the merge target's history."""
+
+    def items(self):
+        ok = self.passed()
+        return {"review": ok, "specs": ok, "render": self.passed(no_ui_reason="x"),
+                "design_check": self.passed(no_ui_reason="x"), "proposals": self.passed(no_ui_reason="x"),
+                "test_deploy": ok, "human_acceptance": {**ok, "person": "alice", "confirmed_at": "2026-12-16"},
+                "merge": ok}
+
+    def merged(self, run, squash=False):
+        self.git("branch", "main")
+        self.git("checkout", "-q", "main")
+        if squash:
+            self.write("src/squashed.py", "x = 1\n")
+            self.commit("squash")
+        self.git("branch", "-D", "feat/r1")
+        return self.evidence({**self.items(), "tests": self.passed(runs=[run])}, phase="merged")
+
+    def test_a_fast_forward_merge_keeps_the_run_valid(self):
+        path = self.merged(self.forge())
+        self.assertIn("PASS merged", self.ok("gate", "check", "--evidence", path)["message"])
+
+    def test_a_squash_merge_needs_a_clean_rerun_on_the_target(self):
+        path = self.merged(self.forge(), squash=True)
+        self.fails("gate", "check", "--evidence", path, code=1, error="gate")
+        run = self.run_tests()
+        self.assertEqual(run["outcome"], "passed")
+        path = self.evidence({**self.items(), "tests": self.passed(runs=[run["alias"]])}, phase="merged")
+        self.assertIn("PASS merged", self.ok("gate", "check", "--evidence", path)["message"])
+
+    def test_before_the_merge_a_deleted_branch_still_blocks(self):
+        run = self.forge()
+        self.git("branch", "main")
+        self.git("checkout", "-q", "main")
+        self.git("branch", "-D", "feat/r1")
+        self.assertIn("feat/r1", self.blocked({"tests": self.passed(runs=[run])}))
+
+
+class NotApplicableTests(GateRunTestCase):
+    def test_a_repo_marked_not_applicable_with_a_reason_is_skipped_and_shown(self):
+        app = self.forge(repo="app")
+        base = {"specs": self.passed(reports={"web": {"status": "passed", "not_applicable": "runtime repo, read only"}}),
+                "tests": self.passed(fingerprints={"app": "f" * 8, "web": "f" * 8}, runs=[app])}
+        msg = self.passes(base, phase="mr_ready")
+        self.assertIn("web", msg)
+        self.assertIn("runtime repo, read only", msg)
+        base["specs"] = self.passed(reports={"web": {"status": "passed", "not_applicable": " "}})
+        self.assertIn("web", self.blocked(base, phase="mr_ready"))
+
+
+class SmallFixesTests(GateRunTestCase):
+    def test_no_counts_names_the_count_setting(self):
+        alias = self.forge(counts={}, outcome="no_tests")
+        self.assertIn("delivery.tests.app.count", self.blocked({"tests": self.passed(runs=[alias])}))
+
+    def test_record_resolves_a_short_commit(self):
+        head = self.git_out("rev-parse", "HEAD")
+        out = self.tcli("record", "--repo", "app", "--for", self.it["alias"], "--command", "ci",
+                        "--outcome", "passed", "--total", "2", "--passed", "2", "--commit", head[:8], "--env", "ci")
+        self.assertEqual(self.data_cli("get", out["alias"])["data"]["commit"], head)
+
+
+class WalkTests(GateRunTestCase):
+    """One ordinary single-repo requirement, implementing to released, with the commands the messages print."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(".gitignore", "local/\n")
+        self.commit("ignore state")
+        self.ev = self.tmp / "ev"
+
+    def adv(self, phase, items):
+        write_json(self.ev / "gate-evidence.json", {
+            "requirement_id": self.it["alias"], "phase": phase, "branches": ["feat/r1"],
+            "evidence": {k: (v if isinstance(v, dict) else self.passed()) for k, v in items.items()}})
+        return self.run_cli("gate", "advance", self.it["alias"], "--phase", phase,
+                            "--evidence", str(self.ev / "gate-evidence.json"), "--by", "agent")
+
+    def test_walk(self):
+        ok = self.passed()
+        base = {"review": ok, "render": self.passed(no_ui_reason="x")}
+        for phase, items in (("prepared", {"readiness": ok}),
+                             ("planned", {"plan": ok, "ui_basis": self.passed(no_ui_reason="x")}),
+                             ("implementing", {"plan": ok})):
+            self.assertEqual(self.adv(phase, items)[0], 0, phase)
+        # verified: the typed claim is refused, and the message prints the command that fixes it.
+        rc, env = self.adv("verified", {"tests": ok, **base})
+        self.assertEqual(rc, 1)
+        command = re.search(r"Run `([^`]+)`", env["error"]["message"]).group(1)
+        proc = subprocess.run(shlex.split(command), cwd=self.repo, env=self.env, capture_output=True, text=True)
+        run = json.loads(proc.stdout.strip().splitlines()[-1])["data"]
+        self.assertEqual(run["outcome"], "passed", proc.stdout)
+        tests = self.passed(runs=[run["alias"]])
+        later = {"tests": tests, **base, "specs": ok, "design_check": self.passed(no_ui_reason="x"),
+                 "proposals": self.passed(no_ui_reason="x"), "test_deploy": ok}
+        for phase in ("verified", "mr_ready", "test_deployed"):
+            self.assertEqual(self.adv(phase, later)[0], 0, phase)
+        later["human_acceptance"] = {**ok, "person": "alice", "confirmed_at": "2026-12-16"}
+        self.assertEqual(self.adv("accepted", later)[0], 0)
+        # Merge into main and delete the branch; the same run stays valid through its history.
+        self.git("branch", "main")
+        self.git("checkout", "-q", "main")
+        self.git("branch", "-D", "feat/r1")
+        later["merge"] = ok
+        self.assertEqual(self.adv("merged", later)[0], 0)
+        later["production"] = ok
+        rc, env = self.adv("released", later)
+        self.assertEqual(rc, 0, env)
 
 
 if __name__ == "__main__":
