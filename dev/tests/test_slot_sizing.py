@@ -638,6 +638,16 @@ class TickTests(unittest.TestCase):
             self.tick_at(i, **unresolved)
         self.assertEqual(self.level(), 1)
 
+    def test_slot_ac43_full_chat_grows_although_chat_never_queues(self):
+        """[SLOT.AC43] a full chat slot denies instead of queueing, so chat grows when its level is full."""
+        b = self.base
+        b.config(enabled=True, slots={"chat": auto(min=2, max=4, grow_after_ticks=1)})
+        for i, expected in enumerate((2, 3, 3)):  # one running: room left; two: full; then room again
+            if i < 2:
+                b.store().create_run(f"c{i}", kind="chat", status="running")
+            self.tick_at(i)
+            self.assertEqual(json.loads(slot_sizing.state_path(b.sr).read_text())["levels"]["chat"]["level"], expected)
+
     def test_slot_ac40_intake_is_read_for_demand_only_when_background_is_auto(self):
         """[SLOT.AC40] with background fixed, sizing never reads the intake."""
         b = self.base

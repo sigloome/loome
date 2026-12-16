@@ -2260,6 +2260,8 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
             startable = 0
     for kind in autopilot_config.DEFAULTS["slots"]:
         waiting = queued[kind] + (startable if kind == "background" else 0)
+        if kind == "chat":  # a full chat slot denies instead of queueing: assume one more request would come
+            waiting += 1
         slot_sizing.limit(kind, state_root=sr, config=cfg, readings=readings, record=True, now=now,
                           admitted=admitted, running=sum(1 for r in running if r["kind"] == kind), waiting=waiting)
     slot_sizing.sample_runs(sr, _measurable_rows(running), reader=reader, now=now)
