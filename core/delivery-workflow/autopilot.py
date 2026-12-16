@@ -793,10 +793,11 @@ def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.
     `preflight.owner_after_min`. The open item is the only state: its origin names scope and cause, so a tick
     that died after opening it adopts it, and an item whose record is gone, changed cause or whose pool is no
     longer configured is closed. An item the owner closed is not opened again for the same failure."""
-    limit = env_health.settings(sched_cfg)["owner_after_min"]
+    conf = env_health.settings(sched_cfg)
+    limit = conf["owner_after_min"] if conf["enabled"] else None  # off: leftover records open nothing
     pools = (sched_cfg or {}).get("pools")
     records = {f"{scope}|{rec['cause']}": (scope, rec) for scope, rec in env_health.entries(sr).items()
-               if not (scope.startswith("pool:") and isinstance(pools, dict) and scope[5:] not in pools)}
+               if limit is not None and not (scope.startswith("pool:") and isinstance(pools, dict) and scope[5:] not in pools)}
     every = [i for i in hitl.list_items(sr, status=None) if i.get("gate") == "H6"
              and (i.get("origin") or {}).get("record_kind") == "environment"]
     for item in every:
@@ -806,7 +807,7 @@ def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.
             except hitl.HitlError:  # answered or closed in this very moment
                 pass
     for ref, (scope, rec) in records.items():
-        if rec["kind"] != "config" and env_health.lasted_min(rec, now) < limit:
+        if rec["kind"] != "config" and env_health.lasted_min(rec) < limit:
             continue
         if any(i["origin"].get("ref") == ref and (i["status"] == "open" or (i.get("created_at") or "") >= rec["since"])
                for i in every):
@@ -954,29 +955,41 @@ def _slug(text: str) -> str:
 
 
 def _remote_base(repo: Path) -> str:
-    """The commit of the remote default branch, fetched alone: the branch `origin` calls HEAD, else `main`,
-    else `master`, with no tags, submodules or other refspecs, so nothing unrelated can fail it. A repository with
-    an origin whose remote cannot be read or fetched is `fetch_failed` (a stale ref is the wrong base); one with
-    no origin falls back to the refs it has. The local branches of the real repository are never the base."""
+    """The commit of the remote default branch, fetched alone (no tags, submodules or other refspecs, so nothing
+    unrelated can fail it). The branch is chosen as before: the one the local `origin/HEAD` names, else the
+    remote's own default (`ls-remote --symref`), else `main`, else `master`. A repository with an origin whose
+    remote cannot be read or fetched is `fetch_failed` (a stale ref is the wrong base); one with no origin falls
+    back to the refs it has. Both network calls together stay within 120 seconds. The local branches of the real
+    repository are never the base."""
     has_origin = _git(repo, "remote", "get-url", "origin")
+    refs: tuple[str, ...] = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master")
     if has_origin is not None and has_origin.returncode == 0:
-        listed = _git(repo, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/main", "refs/heads/master", timeout=120)
-        if listed is None or listed.returncode != 0:
-            raise AutopilotError("git ls-remote failed; the remote ref may be stale", "fetch_failed")
-        heads = {parts[1] for parts in (ln.split("\t") for ln in listed.stdout.splitlines()) if len(parts) == 2}
-        symref = next((ln[len("ref: refs/heads/"):].split("\t")[0] for ln in listed.stdout.splitlines()
-                       if ln.startswith("ref: refs/heads/")), None)
-        branch = symref or next((b for b in ("main", "master") if f"refs/heads/{b}" in heads), None)
-        if branch:
-            fetched = _git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin",
-                           f"+refs/heads/{branch}:refs/remotes/origin/{branch}", timeout=120)
-            if fetched is None or fetched.returncode != 0:
-                raise AutopilotError("git fetch failed; the remote ref may be stale", "fetch_failed")
-            refs = (f"refs/remotes/origin/{branch}",)
+        end = time.monotonic() + 120
+        left = lambda: max(1, int(end - time.monotonic()))  # noqa: E731
+        local = _git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
+        prefix = "refs/remotes/origin/"
+        branch = None
+        if local is not None and local.returncode == 0 and local.stdout.strip().startswith(prefix):
+            branch = local.stdout.strip()[len(prefix):]
         else:
-            refs = ()
-    else:
-        refs = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master")
+            listed = _git(repo, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/main", "refs/heads/master",
+                          timeout=left())
+            if listed is None or listed.returncode != 0:
+                raise AutopilotError("git ls-remote failed; the remote ref may be stale", "fetch_failed")
+            lines = listed.stdout.splitlines()
+            names = {parts[1] for parts in (ln.split("\t") for ln in lines) if len(parts) == 2}
+            symref = next((ln[len("ref: refs/heads/"):].split("\t")[0] for ln in lines if ln.startswith("ref: refs/heads/")), None)
+            if symref and "HEAD" in names:  # an unborn HEAD names no branch
+                branch = symref
+            else:
+                branch = next((b for b in ("main", "master") if f"refs/heads/{b}" in names), None)
+        if branch is None:
+            raise AutopilotError("the repository has no resolvable remote default branch", "no_remote_branch")
+        fetched = _git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin",
+                       f"+refs/heads/{branch}:refs/remotes/origin/{branch}", timeout=left())
+        if fetched is None or fetched.returncode != 0:
+            raise AutopilotError("git fetch failed; the remote ref may be stale", "fetch_failed")
+        refs = (f"refs/remotes/origin/{branch}",)
     for ref in refs:
         proc = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
         if proc is not None and proc.returncode == 0 and proc.stdout.strip():
@@ -1602,7 +1615,8 @@ def _launch_row(c: _Ctx, row: dict) -> str:
             if ap.get("item"):
                 _ignore_own_result(c.sr, row)
             pid = c.launcher(["run", "resume", "--run-id", row["run_id"], "--nonce", nonce,
-                              "--prompt-file", resume["prompt_file"]], row["run_id"])
+                              "--prompt-file", resume["prompt_file"],
+                              *(["--reason", resume["reason"]] if resume.get("reason") else [])], row["run_id"])
             _record_launcher(c, row["run_id"], nonce, pid)
             c.out["started"].append({"run_id": row["run_id"], "mode": "resume", "reason": resume.get("reason")})
         else:

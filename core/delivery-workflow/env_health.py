@@ -135,7 +135,8 @@ def check_passed(sr: Path, scope: str, now: datetime.datetime, model: str | None
         os.replace(tmp, d / "checks.json")
 
 
-def lasted_min(rec: dict, now: datetime.datetime) -> float:
-    """Minutes since the record's current failure began."""
-    since = scheduling._parse(rec.get("since"))
-    return 0.0 if since is None else (scheduling.as_utc(now) - since).total_seconds() / 60
+def lasted_min(rec: dict) -> float:
+    """Minutes from the first to the latest failure of the record's current run of failures: one rejection
+    followed by an idle hour has lasted no time."""
+    since, last = scheduling._parse(rec.get("since")), scheduling._parse(rec.get("last"))
+    return 0.0 if since is None or last is None else max(0.0, (last - since).total_seconds() / 60)

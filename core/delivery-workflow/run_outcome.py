@@ -57,6 +57,7 @@ REASONS = {
     "pool_disabled": "The original host is no longer enabled for this task.",
     "environment": "The agent host cannot be used right now; the run waits and starts again by itself.",
     "environment_auto_continue_off": "The agent host cannot be used right now and automatic continuation is off.",
+    "environment_rejected": "The agent host rejected the run before it did anything, several times in a row.",
     "environment_attempts": "The agent host kept turning the run down before it did anything.",
     "quota_gate": "Check the previous result or permission decision before resuming.",
     "unsupported_request": "The host cannot enforce this task's access restrictions.",
