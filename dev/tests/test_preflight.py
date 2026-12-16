@@ -633,5 +633,182 @@ class RepoFetch(FetchFailureTest):
             autopilot._remote_base(self.broken_repo())
 
 
+class RoundThree(PreflightBase):
+    """Re-review of 35e3b95: PF12, PF8 (crash resumes), PF13 and the minor items."""
+
+    def mk_claimed(self, run_id="run-c", reason_attempts=1, **fields):
+        self.store().create_run(
+            run_id, kind="background", status="running", task_type="implement", host="hosta", pool="pa", model="m-a",
+            start_args={"autopilot": {"nonce": "n1", "crash_attempts": reason_attempts}, "cwd": str(self.work),
+                        "prompt_file": str(self.prompt), "task_type": "implement", "pool": "pa", "host": "hosta",
+                        "model": "m-a"}, **fields)
+        self.store().record_session(run_id, session_id="sess-9")
+        return run_id
+
+    def resume_with(self, rid, reason, result):
+        pfile = self.tmp / f"{reason}.md"
+        pfile.write_text("carry on")
+        with mock.patch.object(quota_runs, "_execute", return_value=result):
+            return quota_runs.resume_run(self.state, self.cfg, rid, str(pfile), nonce="n1", reason=reason, now=NOW,
+                                         rng=random.Random(1), root=self.adapters)
+
+    def error_text(self, rid):
+        return json.dumps(self.store().get_run(rid)["start_args"].get("last_result"))
+
+    def test_pf12_a_resumed_session_that_keeps_being_rejected_goes_manual_with_the_host_error(self):
+        rid = self.stop_for_quota()["run"]["run_id"]
+        self.cfg["pools"]["pa"]["model"] = "m-new"  # the session keeps its old model; it is never switched silently
+        at = NOW + 3 * datetime.timedelta(hours=1)
+        for _ in range(8):
+            row = self.store().get_run(rid)
+            if row["status"] != "waiting":
+                break
+            env_health.clear(self.state, "pool:pa")  # successes on the new model keep clearing the record
+            with mock.patch.object(quota_runs, "_execute", return_value=rejected(session_id="sess-1")):
+                self.resume(at)
+            at += datetime.timedelta(hours=1)
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["error_code"], row["session_id"]), ("manual", "environment_rejected", "sess-1"))
+        self.assertEqual(row["model"], self.store().get_run(rid)["model"])
+        self.assertIn("rejected", self.error_text(rid))
+
+    def test_a_launch_that_worked_resets_the_row_counters(self):
+        row = self.row(self.start(pool="pa", dry_run=False))
+        rid = row["run_id"]
+        self.store().set_fields(rid, start_args={**row["start_args"], "env_rejected": 2, "env_uncoded": 2})
+        self.set_plan([{"out": {"text": "done", "session_id": "s"}}])
+        self.store().transition(rid, [row["status"]], "waiting", wait_reason="environment",
+                                resume_after=qr.iso(NOW), host=None, pool=None, model=None, session_id=None)
+        self.resume(NOW + MIN)
+        sa = self.store().get_run(rid)["start_args"]
+        self.assertEqual((sa.get("env_rejected"), sa.get("env_uncoded")), (None, None))
+
+    def test_pf8_a_rejected_crash_resume_waits_gives_the_attempt_back_and_leaves_a_record(self):
+        rid = self.mk_claimed()
+        out = self.resume_with(rid, "crash", rejected(session_id="sess-9"))
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["wait_reason"], row["session_id"]), ("waiting", "environment", "sess-9"))
+        self.assertEqual(row["start_args"]["autopilot"]["crash_attempts"], 0)
+        self.assertEqual(env_health.entries(self.state)["pool:pa"]["cause"], "model_not_found")
+
+    def test_pf8_a_crash_resume_into_a_blocked_pool_is_not_run_and_gives_the_attempt_back(self):
+        rid = self.mk_claimed()
+        env_health.report(self.state, "pool:pa", "transient", "model_not_found", "run", NOW, self.cfg, model="m-a")
+        self.resume_with(rid, "crash", RunnerResult("must not run", session_id="sess-9"))
+        self.assertEqual(self.calls(), [])
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["start_args"]["autopilot"]["crash_attempts"]), ("waiting", 0))
+
+    def test_pf8_an_owners_answer_is_delivered_whatever_the_record_says(self):
+        rid = self.mk_claimed()
+        env_health.report(self.state, "pool:pa", "transient", "model_not_found", "run", NOW, self.cfg, model="m-a")
+        self.resume_with(rid, "answer", RunnerResult("thanks", session_id="sess-9"))
+        self.assertEqual(self.store().get_run(rid)["status"], "ready")
+
+    def test_pf13_the_host_error_reaches_the_owner_on_every_new_path_to_manual(self):
+        self.cfg["auto_continue"]["enabled"] = False
+        with mock.patch.object(quota_runs, "_execute", return_value=rejected()):
+            self.assertIn("rejected", self.error_text(self.row(self.start(pool="pa"))["run_id"]))
+        self.cfg["auto_continue"]["enabled"] = True
+        uncoded = RunnerResult("", status="failed", is_error=True, exit_code=1, error_message="no subscription",
+                               cost_usd=0.0)
+        with mock.patch.object(quota_runs, "_execute", return_value=uncoded):
+            rid = self.row(self.start(pool="pa"))["run_id"]
+            at = NOW
+            for _ in range(5):
+                row = self.store().get_run(rid)
+                if row["status"] != "waiting":
+                    break
+                at = datetime.datetime.strptime(row["resume_after"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+                self.resume(at)
+        self.assertEqual(self.store().get_run(rid)["error_code"], "environment_attempts")
+        self.assertIn("no subscription", self.error_text(rid))
+
+    def test_a_health_store_error_never_fails_a_launch_or_hides_its_result(self):
+        boom = mock.patch.object(env_health, "clear", side_effect=OSError("lock timeout"))
+        with boom, mock.patch.object(env_health, "check_passed", side_effect=OSError("lock timeout")):
+            self.set_plan([{"out": {"text": "all done", "session_id": "s"}}])
+            row = self.row(self.start(pool="pa"))
+        self.assertEqual(row["status"], "ready")
+        with mock.patch.object(env_health, "report", side_effect=OSError("lock timeout")), \
+                mock.patch.object(quota_runs, "_execute", return_value=rejected()):
+            row = self.row(self.start(pool="pa"))
+        self.assertEqual(row["status"], "waiting")
+
+    def test_a_check_that_passes_leaves_the_result_recorded_when_the_store_fails_afterwards(self):
+        with mock.patch.object(env_health, "entries", side_effect=OSError("unreadable")):
+            self.set_plan([{"out": {"text": "all done", "session_id": "s"}}])
+            row = self.row(self.start(pool="pa"))
+        self.assertEqual(row["status"], "ready")
+
+
+class LastedAndDisabled(tick_tests.Base):
+    def phase(self, cfg, at):
+        autopilot._environment_items(self.sr, autopilot._Items(self.sr, {}, at), cfg, at, {})
+
+    def test_one_rejection_followed_by_an_idle_hour_opens_nothing(self):
+        cfg = {"preflight": {"backoff_min": [5, 20], "owner_after_min": 60}}
+        env_health.report(self.sr, "pool:codex", "transient", "model_not_found", "run", NOW, cfg)
+        self.phase(cfg, NOW + 3 * 60 * MIN)
+        self.assertEqual(self.open_items("H6"), [])
+        env_health.report(self.sr, "pool:codex", "transient", "model_not_found", "run", NOW + 70 * MIN, cfg)
+        self.phase(cfg, NOW + 71 * MIN)
+        self.assertEqual(len(self.open_items("H6")), 1)
+
+    def test_disabled_preflight_opens_no_items_from_leftover_records(self):
+        env_health.report(self.sr, "pool:codex", "config", "logged_out", "check", NOW, {})
+        self.phase({"preflight": {"enabled": False}}, NOW + MIN)
+        self.assertEqual(self.open_items("H6"), [])
+
+
+class BaseChoice(FetchFailureTest):
+    """PF14: main's choice of base, one branch fetched, within the old 120 seconds."""
+
+    def remote_with(self, repo, **branches):
+        bare = self.tmp / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "trunk", str(bare)], check=True)
+        work = self.tmp / "w"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+        env = ["-c", "user.email=a@b", "-c", "user.name=a"]
+        shas = {}
+        for name in branches:
+            subprocess.run(["git", "-C", str(work), *env, "checkout", "-q", "-B", name], check=True)
+            subprocess.run(["git", "-C", str(work), *env, "commit", "-q", "--allow-empty", "-m", name], check=True)
+            subprocess.run(["git", "-C", str(work), "push", "-q", str(bare), name], check=True)
+            shas[name] = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True,
+                                        text=True, check=True).stdout.strip()
+        subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", str(bare)], check=True)
+        return shas
+
+    def test_pf14_the_branch_of_the_local_origin_head_comes_first(self):
+        repo = self.make_repo()
+        shas = self.remote_with(repo, main=1, dev=1)
+        subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin"], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "set-head", "origin", "dev"], check=True)
+        self.assertEqual(autopilot._remote_base(repo), shas["dev"])
+
+    def test_pf14_a_remote_with_an_unborn_head_and_one_branch_works_as_before(self):
+        repo = self.make_repo()
+        shas = self.remote_with(repo, main=1)  # the bare repository's HEAD names the unborn branch `trunk`
+        subprocess.run(["git", "-C", str(repo), "remote", "set-head", "origin", "-d"], check=False)
+        self.assertEqual(autopilot._remote_base(repo), shas["main"])
+
+    def test_pf14_the_two_network_calls_share_the_old_120_seconds(self):
+        repo = self.make_repo()
+        self.remote_with(repo, main=1)
+        subprocess.run(["git", "-C", str(repo), "remote", "set-head", "origin", "-d"], check=False)
+        timeouts, real = {}, autopilot._git
+
+        def spy(repo_, *args, **kw):
+            timeouts[args[0]] = kw.get("timeout")
+            return real(repo_, *args, **kw)
+
+        clock = iter([0, 0, 100, 100, 100])
+        with mock.patch.object(autopilot, "_git", side_effect=spy), \
+                mock.patch.object(autopilot.time, "monotonic", side_effect=lambda: next(clock)):
+            autopilot._remote_base(repo)
+        self.assertLessEqual(timeouts["ls-remote"] + timeouts["fetch"], 120 + 1)
+
+
 if __name__ == "__main__":
     unittest.main()
