@@ -471,7 +471,7 @@ class DocsTests(unittest.TestCase):
         stages = (REPO_ROOT / "core/delivery-workflow/docs/stages.md").read_text(encoding="utf-8")
         for old in ("is never blocked", "missing or unusable", "--strict", "any run in the history"):
             self.assertNotIn(old, stages)
-        for needed in ("merge.commit", "--commit-time", "`--root`", "cannot be told apart"):
+        for needed in ("merge.commit", "--commit-time", "--root", "cannot be told apart"):
             self.assertIn(needed, stages)
 
 
@@ -695,7 +695,7 @@ class LatePhaseTests(GateRunTestCase):
 
     def test_rebase_lands_a_new_commit(self):
         self.git("checkout", "-q", "-b", "rebased", self.base)
-        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "cherry-pick", self.work)
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "cherry-pick", "-x", self.work)
         landed = self.sha()
         self.git("checkout", "-q", "main")
         self.git("merge", "-q", "--ff-only", "rebased")

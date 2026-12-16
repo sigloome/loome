@@ -380,12 +380,16 @@ def build_parser() -> argparse.ArgumentParser:
     s = gsub.add_parser("check", help="check a phase's gates; writes nothing")
     s.add_argument("--evidence", required=True)
     s.add_argument("--phase", help="phase to enter (default: the file's phase)")
+    s.add_argument("--root", help="checkout of the repository the tests ran in, to compare the test run "
+                                  "with (default: the current directory)")
     s = gsub.add_parser("advance", help="check, then record the phase and status on the iteration")
     s.add_argument("iteration")
     s.add_argument("--phase", required=True, choices=gates.PHASES)
     s.add_argument("--evidence", help="gate-evidence.json (not needed for rework)")
     s.add_argument("--by", required=True)
     s.add_argument("--rework-reason")
+    s.add_argument("--root", help="checkout of the repository the tests ran in, to compare the test run "
+                                  "with (default: the current directory)")
 
     s = sub.add_parser("tasks", help="the tasks of an iteration (records whose parent is it)")
     s.add_argument("iteration")
@@ -901,7 +905,7 @@ def advance(conf, db, a):
                                      f"(legacy {d.get('legacy', [])})", "invalid")
         ok, message, _ = gates.check(a.evidence, a.phase, d.get("work_type"),
                                      lambda _rid: acceptance.of_iteration(conf.delivery.get("policies") or {}, db, store),
-                                     testing.RunLookup(db, conf))
+                                     runs=testing.RunLookup(db, conf), here=a.root, advancing=True)
         if not ok:
             raise gates.GateError("gate", message)
         if a.phase == "selected":  # the prototype handoff (docs/prototype-flow.md)
@@ -1335,7 +1339,7 @@ def run(a):
         return pure.run_pure(a.cmd, read_payload(a.payload)), warnings
     if a.cmd == "gate" and a.gcmd == "check":
         ok, message, _ = gates.check(a.evidence, a.phase, resolve=acceptance.resolver(a.config, a.db),
-                                 runs=testing.RunLookup.open(a.config, a.db))
+                                 runs=testing.RunLookup.open(a.config, a.db), here=a.root)
         sys.stderr.write(message + "\n")
         if not ok:
             raise gates.GateError("gate", message)

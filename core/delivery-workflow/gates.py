@@ -112,7 +112,7 @@ def gates_for(phase: str, work_type: str | None = None, accept: str = "required"
 
 def check_gate_contents(phase: str, combined: dict, base_dir=None, work_type: str | None = None,
                         accept: str = "required", runs=None, branches=None, requirement_id=None,
-                        notes: list | None = None, fresh: str = "strict") -> None:
+                        notes: list | None = None, fresh: str = "strict", here=None, advancing: bool = False) -> None:
     """Check gate evidence content; repository freshness is not checked here, except the test runs.
 
     `runs` (testing.RunLookup) resolves the run records the test gates cite, and without it they
@@ -127,9 +127,12 @@ def check_gate_contents(phase: str, combined: dict, base_dir=None, work_type: st
         if gate in TEST_RUN_GATES:
             merge = combined.get("merge") if isinstance(combined.get("merge"), dict) else {}
             target = merge.get("target")
+            landed = merge.get("commit")
             ctx = RunCtx(gate, item, runs, [b for b in (branches or []) if isinstance(b, str) and b], requirement_id,
                          notes, fresh, phase in LATE_PHASES,
-                         [target] if isinstance(target, str) and target else list(DEFAULT_TARGETS), Path.cwd())
+                         [target] if isinstance(target, str) and target else list(DEFAULT_TARGETS),
+                         Path(here) if here else Path.cwd(),
+                         landed if isinstance(landed, str) and landed else None, advancing)
             check_test_runs(ctx, *evidence_repos(combined))
         if gate == "human_acceptance":
             require(item.get("person") and item.get("confirmed_at"), "Human acceptance must identify person and time")
@@ -165,10 +168,14 @@ AMEND_WAY_OUT = ("after an amend or rebase the commit is gone from the history: 
 class RunCtx:
     """What judging a run needs: the lookup, the evidence's branches and requirement, how fresh, where we are."""
 
-    def __init__(self, gate, item, runs, branches, requirement_id, notes, fresh, late, targets, here):
+    def __init__(self, gate, item, runs, branches, requirement_id, notes, fresh, late, targets, here,
+                 merge_commit=None, advancing=False, several=False):
         self.gate, self.item, self.runs, self.branches = gate, item, runs, branches
         self.requirement_id, self.notes, self.fresh = requirement_id, notes, fresh
         self.late, self.targets, self.here = late, targets, here
+        self.merge_commit, self.advancing, self.several = merge_commit, advancing, several
+        self.compared = True      # set by commit_problems: was the run compared with the current checkout?
+        self.uncompared = []      # aliases of accepted runs that could not be
 
     def hint(self, repo) -> str:
         repo = repo or getattr(self.runs, "default_repo", lambda: None)() or "<repo>"
@@ -193,15 +200,19 @@ def is_ancestor(root, commit, tip) -> bool:
     return commit == tip or _git(root, "merge-base", "--is-ancestor", commit, tip).returncode == 0
 
 
-def _roots(root, rev) -> set:
-    proc = _git(root, "rev-list", "--max-parents=0", rev)
+def _roots(root, *revs) -> set:
+    proc = _git(root, "rev-list", "--max-parents=0", *revs)
     return set(proc.stdout.split()) if proc.returncode == 0 else set()
 
 
-def _same_repository(a, a_rev, b, b_rev) -> bool:
-    """Two checkouts of one repository share the root commit(s) of their history (a clone, a fork, a worktree)."""
-    ra, rb = _roots(a, a_rev), _roots(b, b_rev)
-    return bool(ra) and ra == rb
+def _has(root, commit) -> bool:
+    return _git(root, "cat-file", "-e", f"{commit}^{{commit}}").returncode == 0
+
+
+def _same_repository(here, root, commit) -> bool:
+    """Checkouts of one repository share a root commit of their history, or the current one has the run's
+    commit (a clone, a worktree, a shallow clone, a history that later merged in a second root)."""
+    return _has(here, commit) or bool(_roots(here, "--all") & _roots(root, commit))
 
 
 def _top(path):
@@ -220,47 +231,84 @@ def _in_target(root, commit, targets) -> bool:
 
 
 def commit_problems(data, ctx, branches) -> list[str]:
-    """Is the run's commit what the evidence claims: the branch tip (strict) or in its history (commit hook),
-    or after the merge in the history of the merge target? Judged in the run's own checkout and, when it is
-    another checkout of the same repository, in the one the gate runs in."""
+    """Is the run's commit what the evidence claims: the branch tip (strict) or in its history (commit
+    hook); from `merged` on, the commit that landed on the merge target, or tied to it? Judged in the run's
+    own checkout, and compared with this checkout when that is another checkout of the same repository."""
     commit, root = data.get("commit"), data.get("root")
+    ctx.compared = True
     if not commit:
         return ["the run names no commit"]
     here = _top(ctx.here) if ctx.here else None
-    gone = not root or _top(root) is None
-    if gone:
-        if here and _git(here, "cat-file", "-e", f"{commit}^{{commit}}").returncode == 0:
+    if not root or _top(root) is None:
+        if here and _has(here, commit):
             root = here
         else:
             return [f"the run's checkout {root or '(none recorded)'} is gone, and this checkout does not have "
                     f"commit {commit[:12]}: rerun the tests"]
-    tips = branch_heads(root, branches) if branches else {"HEAD": _git(root, "rev-parse", "HEAD").stdout.strip()}
-    tips = {b: h for b, h in tips.items() if h}
+    if ctx.late:
+        return _late_problems(root, here, commit, branches, ctx)
+    tips = {b: h for b, h in branch_heads(root, branches).items() if h}
     problems = []
-    if not _judge(root, commit, tips, ctx):
+    if not (tips and _fresh(root, commit, tips, ctx.fresh)):
         problems.append(_stale(commit, tips, branches, ctx))
-    if here and _top(root) != here and branches:
-        mine = branch_heads(here, branches)
-        some = next(iter(mine.values()), None)
-        if some and _same_repository(here, some, root, commit) and not _judge(here, commit, mine, ctx):
-            tip = ", ".join(f"{b} is at {h[:12]}" for b, h in mine.items())
-            problems.append(f"the run is on {commit[:12]} in another checkout of this repository, where {tip}; "
-                            "rerun the tests in the current checkout")
+    if here and _top(root) != here:
+        problems += _cross_problems(here, root, commit, branches, ctx)
+    else:
+        ctx.compared = here is not None
     return problems
 
 
-def _judge(root, commit, tips, ctx) -> bool:
-    return (bool(tips) and _fresh(root, commit, tips, ctx.fresh)) or (ctx.late and _in_target(root, commit, ctx.targets))
+def _cross_problems(here, root, commit, branches, ctx) -> list[str]:
+    """Compare with the branch tips of the current checkout when it is another checkout of the same repository."""
+    mine = branch_heads(here, branches)
+    if not _same_repository(here, root, commit) or not mine:
+        ctx.compared = False
+        return []
+    if _fresh(here, commit, mine, ctx.fresh):
+        return []
+    tip = ", ".join(f"{b} is at {h[:12]}" for b, h in mine.items())
+    return [f"the run is on {commit[:12]} in another checkout of this repository, where {tip}; "
+            "rerun the tests in the current checkout"]
+
+
+def _late_problems(root, here, commit, branches, ctx) -> list[str]:
+    """After the merge: the run is on `merge.commit` (what landed on the target), on a later commit of the
+    target that contains it, or, for a true merge commit, on its merged-in parent. A feature branch that
+    still exists must be in the target."""
+    targets = ", ".join(ctx.targets)
+    if not ctx.merge_commit:
+        return [f"from `merged` on the evidence needs merge.commit, the commit that landed on {targets} "
+                "(docs/stages.md)"]
+    for repo in dict.fromkeys(r for r in (root, here) if r):
+        proc = _git(repo, "rev-parse", "--verify", "-q", f"{ctx.merge_commit}^{{commit}}")
+        if proc.returncode != 0 or not _has(repo, commit):
+            continue
+        landed = proc.stdout.strip()
+        tips = list(branch_heads(repo, ctx.targets).values())
+        if not any(is_ancestor(repo, landed, t) for t in tips):
+            return [f"merge.commit {landed[:12]} is not in the history of {targets}"]
+        problems = [f"branch {b} is at {h[:12]}, which is not in the history of {targets}: the merge is not complete"
+                    for b, h in branch_heads(repo, branches).items()
+                    if not any(is_ancestor(repo, h, t) for t in tips)]
+        parents = _git(repo, "rev-list", "--parents", "-n", "1", landed).stdout.split()[1:]
+        tied = (commit == landed or commit in parents[1:]
+                or (is_ancestor(repo, landed, commit) and any(is_ancestor(repo, commit, t) for t in tips)))
+        if not tied:
+            problems.append(f"the run is on {commit[:12]}, not on merge.commit {landed[:12]}, a later commit of "
+                            f"{targets} that contains it, or (for a true merge) its merged-in parent; work after "
+                            f"the run is untested: rerun the tests in a checkout of {targets} at merge.commit")
+        return problems
+    return [f"merge.commit {ctx.merge_commit[:12]} is not in the run's checkout or this one: rerun the tests in "
+            f"a checkout of {targets}"]
 
 
 def _stale(commit, tips, branches, ctx) -> str:
-    late = f" (after the merge the run must be in the history of {', '.join(ctx.targets)}: rerun in that checkout)" if ctx.late else ""
     if not tips:
-        return f"none of the evidence branches ({', '.join(branches) or 'HEAD'}) exists in the run's checkout{late}"
+        return f"none of the evidence branches ({', '.join(branches)}) exists in the run's checkout"
     tip = ", ".join(f"{b} is at {h[:12]}" for b, h in tips.items())
     if ctx.fresh == "ancestor":
-        return f"the run is on {commit[:12]}, which is not in the history of branch {tip} ({AMEND_WAY_OUT}){late}"
-    return f"the run is on {commit[:12]} but branch {tip}; rerun the tests on the current commit{late}"
+        return f"the run is on {commit[:12]}, which is not in the history of branch {tip} ({AMEND_WAY_OUT})"
+    return f"the run is on {commit[:12]} but branch {tip}; rerun the tests on the current commit"
 
 
 def run_problems(data, ctx, branches, remote: bool = False) -> list[str]:
@@ -302,7 +350,9 @@ def run_problems(data, ctx, branches, remote: bool = False) -> list[str]:
         if not data.get("log"):
             problems.append("the run has no log")
     verifies = getattr(ctx.runs, "verifies", None)
-    if verifies and ctx.requirement_id:
+    if not ctx.requirement_id:
+        problems.append("the evidence has no requirement_id, so what the run verifies cannot be checked")
+    elif verifies:
         verdict = verifies(data, ctx.requirement_id)
         if verdict is None:
             problems.append(f"the requirement {ctx.requirement_id} is not in the store, so what the run verifies "
@@ -345,8 +395,11 @@ def check_test_runs(ctx, repos=(), skipped=None) -> None:
     required (repo, branch) pair, or carry an `exception` for it (docs/stages.md)."""
     item, gate = ctx.item, ctx.gate
     named = item.get("repo") if isinstance(item.get("repo"), str) and item.get("repo") else None
+    if not ctx.branches:
+        raise GateError("gate", f"{gate}: the evidence needs `branches` (the branches the tests ran on) from "
+                                "`verified` on; without them no run can be compared with the branch")
     pairs = required_pairs(list(repos), named, ctx.branches)
-    several = len(repos) >= 2
+    several = ctx.several = len(repos) >= 2
     errors = []
     for repo, branch in pairs:
         err = _match(ctx, repo, branch, several)
@@ -359,6 +412,13 @@ def check_test_runs(ctx, repos=(), skipped=None) -> None:
                  "specs.reports: each needs its own run, whose `repo` is that id, or its own exception with `repo`]"
                  if len(repos) >= 2 else "")
         raise GateError("gate", f"{gate}: " + " | ".join(dict.fromkeys(errors)) + multi)
+    if ctx.uncompared and not several and not ctx.late:
+        why = (f"{gate}: the run could not be compared with this checkout (the gate ran outside the repository, or "
+               "this checkout lacks the branch): run it from the repository or pass --root <checkout>")
+        if ctx.advancing:
+            raise GateError("gate", why)
+        if ctx.notes is not None:
+            ctx.notes.append(why)
     if ctx.notes is not None:
         ctx.notes.extend(f"{gate} skipped {r}: not applicable ({why})" for r, why in (skipped or {}).items())
 
@@ -398,6 +458,8 @@ def _match(ctx, repo, branch, multi):
             continue
         problems = run_problems(data, ctx, bs)
         if not problems:
+            if not ctx.compared:
+                ctx.uncompared.append(alias)
             return None
         found.append(f"{alias}: {'; '.join(problems)}")
     return f"no valid loome test run ({' | '.join(found)}). Run `{ctx.hint(repo)}`"
@@ -434,6 +496,8 @@ def _exception_problem(ctx, exc, repo, bs, only_repo):
                 continue
             problems = run_problems(data, ctx, bs, remote=True)
             if not problems:
+                if not ctx.compared:
+                    ctx.uncompared.append(alias)
                 break
             found.append(f"{alias}: {'; '.join(problems)}")
         else:
@@ -534,7 +598,7 @@ def read_evidence(path) -> dict:
 
 
 def check(evidence_path, phase=None, work_type=None, resolve=None, runs=None,
-          fresh: str = "strict") -> tuple[bool, str, str]:
+          fresh: str = "strict", here=None, advancing: bool = False) -> tuple[bool, str, str]:
     """Return (ok, message, phase) for the gates of `phase` against an evidence file.
 
     The evidence file holds {"requirement_id", "phase", "kind", "branches", "evidence": {gate: item}}.
@@ -558,7 +622,7 @@ def check(evidence_path, phase=None, work_type=None, resolve=None, runs=None,
             accept = resolve(data.get("requirement_id"))
         check_gate_contents(phase, evidence, base_dir=Path(evidence_path).parent, work_type=work_type, accept=accept,
                             runs=runs, branches=data.get("branches"), requirement_id=data.get("requirement_id"),
-                            notes=notes, fresh=fresh)
+                            notes=notes, fresh=fresh, here=here, advancing=advancing)
     except GateError as exc:
         return False, f"BLOCK {phase}: {exc}", phase
     shown = ", ".join(gates_for(phase, work_type, accept)) or "no gates"
