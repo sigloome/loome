@@ -650,8 +650,15 @@ def _answered_waits(sr: Path, store: RunStore, out: dict) -> None:
             out["answered"].append({"run_id": row["run_id"], "items": [a["id"] for a in answers]})
 
 
-def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict) -> None:
+def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict, sched_cfg: dict | None = None,
+                 now: dt.datetime | None = None) -> None:
     cap = int((cfg.get("resume") or {}).get("max_attempts", 3))
+    if sched_cfg is None:
+        try:
+            import quota_runs
+            sched_cfg = quota_runs.load_config()
+        except Exception:  # noqa: BLE001 - without a scheduling config nothing is known about the pools
+            sched_cfg = {}
     for row in _rows(store, "interrupted"):
         sa = _sa(row)
         ap = _ap(sa)
@@ -659,6 +666,9 @@ def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict)
         code = "resume_attempts" if n >= cap else _head_code(row)
         if code:
             _escalate(store, items, row, code, out)
+            continue
+        if sched_cfg and quota_runs_hold(sr, sched_cfg, row, now or _utcnow()):  # the pool is unusable: not an attempt
+            out["held_resumes"].append({"run_id": row["run_id"]})
             continue
         ap["crash_attempts"] = n + 1
         msgs = _queued_messages(sr, row["run_id"])  # a hold does not apply: the attempt cap bounds this path
@@ -687,6 +697,14 @@ def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict)
         ap.pop("processed", None)
         if store.transition(row["run_id"], ["interrupted"], "queued", start_args=sa):
             out["requeued"].append({"run_id": row["run_id"], "attempt": n + 1})
+
+
+def quota_runs_hold(sr: Path, sched_cfg: dict, row: dict, now: dt.datetime) -> str | None:
+    import quota_runs
+    try:
+        return quota_runs.environment_hold(sr, sched_cfg, row, now)
+    except Exception:  # noqa: BLE001 - a failing check never stops a resume
+        return None
 
 
 def _inbox(sr: Path, run_id: str) -> Path:
@@ -770,37 +788,42 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict) -> 
 
 
 def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.datetime, out: dict) -> None:
-    """One owner item per scope and cause of `env_health`, never one per run. A `config` cause (waiting cannot
-    fix it) raises it at once; a `transient` one only once it has lasted `preflight.owner_after_min`. It is
-    closed, with the record, when the problem is cleared, and replaced when the cause changes. An item the
-    owner closed is not opened again for the same cause."""
+    """One owner item per scope and cause of `env_health`, never one per run. A `config` record (a host's own
+    status command says waiting cannot fix it) raises it at once; a `transient` one only once it has lasted
+    `preflight.owner_after_min`. The open item is the only state: its origin names scope and cause, so a tick
+    that died after opening it adopts it, and an item whose record is gone, changed cause or whose pool is no
+    longer configured is closed. An item the owner closed is not opened again for the same failure."""
     limit = env_health.settings(sched_cfg)["owner_after_min"]
-    for scope, rec in env_health.entries(sr).items():
-        held = rec.get("item") or {}
-        cleared = bool(rec.get("cleared"))
-        if held and (cleared or held.get("cause") != rec.get("cause")):
+    pools = (sched_cfg or {}).get("pools")
+    records = {f"{scope}|{rec['cause']}": (scope, rec) for scope, rec in env_health.entries(sr).items()
+               if not (scope.startswith("pool:") and isinstance(pools, dict) and scope[5:] not in pools)}
+    every = [i for i in hitl.list_items(sr, status=None) if i.get("gate") == "H6"
+             and (i.get("origin") or {}).get("record_kind") == "environment"]
+    for item in every:
+        if item["status"] == "open" and item["origin"].get("ref") not in records:
             try:
-                hitl.close_item(sr, held["id"], reason="environment_ok" if cleared else "cause_changed", by="autopilot")
+                hitl.close_item(sr, item["id"], reason="environment_ok", by="autopilot")
             except hitl.HitlError:  # answered or closed in this very moment
                 pass
-            env_health.set_item(sr, scope, None)
-            held = {}
-        if cleared or held:
+    for ref, (scope, rec) in records.items():
+        if rec["kind"] != "config" and env_health.lasted_min(rec, now) < limit:
             continue
-        if rec["kind"] == "config" or env_health.lasted_min(rec, now) >= limit:
-            what, _, name = scope.partition(":")
-            label = f"Repository {Path(name).name}" if what == "fetch" else f"Pool {name}"
-            item = items.open(
-                hitl_type="permission_admin", title=f"{label} cannot be used ({rec['cause']})",
-                body=(f"{label} has not been usable since {rec['since']} ({rec['cause']}; seen {rec['failures']} time(s), "
-                      f"source: {rec['source']}). Runs that need it wait and try again by themselves with a growing "
-                      "delay, and no attempt is charged to them. "
-                      + ("Waiting does not fix this: change the pool's model, sign in again or settle the billing state. "
-                         if rec["kind"] == "config" else "It may clear by itself. ")
-                      + "This item closes by itself once the check passes."),
-                choices=["keep waiting"], recommended="keep waiting", urgency="normal",
-                origin={"kind": "record", "record_kind": "environment", "ref": scope}, gate="H6")
-            env_health.set_item(sr, scope, {"id": item["id"], "cause": rec["cause"]})
+        if any(i["origin"].get("ref") == ref and (i["status"] == "open" or (i.get("created_at") or "") >= rec["since"])
+               for i in every):
+            continue
+        what, _, name = scope.partition(":")
+        label = f"Repository {Path(name).name}" if what == "fetch" else f"Pool {name}"
+        items.open(
+            hitl_type="permission_admin", title=f"{label} cannot be used ({rec['cause']})",
+            body=(f"{label} has not been usable since {rec['since']} ({rec['cause']}; seen {rec['failures']} time(s), "
+                  f"source: {rec['source']}). Runs that need it wait and try again by themselves with a growing "
+                  "delay, and no attempt is charged to them. "
+                  + ("Its host's own status check says a person must act, for example sign in again. "
+                     if rec["kind"] == "config" else
+                     "It may clear by itself; if it lasts, check the pool's model, login and billing state. ")
+                  + "This item closes by itself once the pool works again."),
+            choices=["keep waiting"], recommended="keep waiting", urgency="normal",
+            origin={"kind": "record", "record_kind": "environment", "ref": ref}, gate="H6")
 
 
 def _close_obsolete(sr: Path, store: RunStore, out: dict) -> None:
@@ -931,14 +954,30 @@ def _slug(text: str) -> str:
 
 
 def _remote_base(repo: Path) -> str:
-    """The commit of the remote default branch after a fetch: origin/HEAD, else origin/main, else
-    origin/master. The local branches of the real repository are never the base."""
-    fetched = _git(repo, "fetch", "--quiet", "origin", timeout=120)
-    if fetched is None or fetched.returncode != 0:
-        has_origin = _git(repo, "remote", "get-url", "origin")
-        if has_origin is not None and has_origin.returncode == 0:  # a stale remote ref is a wrong base
-            raise AutopilotError("git fetch failed; the remote ref may be stale", "fetch_failed")
-    for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"):
+    """The commit of the remote default branch, fetched alone: the branch `origin` calls HEAD, else `main`,
+    else `master`, with no tags, submodules or other refspecs, so nothing unrelated can fail it. A repository with
+    an origin whose remote cannot be read or fetched is `fetch_failed` (a stale ref is the wrong base); one with
+    no origin falls back to the refs it has. The local branches of the real repository are never the base."""
+    has_origin = _git(repo, "remote", "get-url", "origin")
+    if has_origin is not None and has_origin.returncode == 0:
+        listed = _git(repo, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/main", "refs/heads/master", timeout=120)
+        if listed is None or listed.returncode != 0:
+            raise AutopilotError("git ls-remote failed; the remote ref may be stale", "fetch_failed")
+        heads = {parts[1] for parts in (ln.split("\t") for ln in listed.stdout.splitlines()) if len(parts) == 2}
+        symref = next((ln[len("ref: refs/heads/"):].split("\t")[0] for ln in listed.stdout.splitlines()
+                       if ln.startswith("ref: refs/heads/")), None)
+        branch = symref or next((b for b in ("main", "master") if f"refs/heads/{b}" in heads), None)
+        if branch:
+            fetched = _git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin",
+                           f"+refs/heads/{branch}:refs/remotes/origin/{branch}", timeout=120)
+            if fetched is None or fetched.returncode != 0:
+                raise AutopilotError("git fetch failed; the remote ref may be stale", "fetch_failed")
+            refs = (f"refs/remotes/origin/{branch}",)
+        else:
+            refs = ()
+    else:
+        refs = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master")
+    for ref in refs:
         proc = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
         if proc is not None and proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
@@ -1581,7 +1620,8 @@ def _launch_row(c: _Ctx, row: dict) -> str:
     except AutopilotError as exc:
         if exc.code == "fetch_failed" and "repro" in ap:  # nothing happened: the caller gives the attempt back
             c.store.delete_run(row["run_id"], ("running",))
-            return "no_slot"
+            c.out["skipped"].append({"item": ap["repro"]["id"], "reason": "fetch_failed"})
+            return "fetch_failed"
         if "item" in ap and exc.code in ("item_not_ready", "no_repo", "no_remote_branch", "clone_failed",
                                          "intake_start_failed", "fetch_failed"):
             c.store.delete_run(row["run_id"], ("running",))
@@ -1841,13 +1881,15 @@ def _new_repro(c: _Ctx) -> None:
         c.store.create_run(run_id, kind="background", status="queued", intake_ref=picked["id"],
                            task_type="repro", start_args={"autopilot": {"repro": {
                                k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos", "basis")}}})
-        if _launch_row(c, c.store.get_run(run_id)) == "no_slot":  # nothing happened: not an attempt
+        result = _launch_row(c, c.store.get_run(run_id))
+        if result in ("no_slot", "fetch_failed"):  # nothing happened: not an attempt
             c.store.delete_run(run_id)
             del attempts[picked["id"]]
             if earlier is not None:
                 attempts[picked["id"]] = earlier
             _write_private(_attempts_path(c.sr), json.dumps(attempts))
-            return
+            if result == "no_slot":
+                return  # the other repositories' work goes on after a failing fetch
 
 
 def _ignore_result(clone: Path) -> None:
@@ -2354,7 +2396,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           self_apply=None, accept=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
-        "interrupted": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
+        "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [],
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
@@ -2383,7 +2425,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "answers", _answered_waits, sr, store, out)
         _phase(out, sr, "questions", _answered_questions, sr, store, items, out)
         _phase(out, sr, "messages", _messages, sr, store, out)
-        _phase(out, sr, "interrupted", _interrupted, sr, store, items, cfg, out)
+        _phase(out, sr, "interrupted", _interrupted, sr, store, items, cfg, out, sched_cfg, now)
         decision = _phase(out, sr, "admission", lambda: admission.check(
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
         if decision is not None:

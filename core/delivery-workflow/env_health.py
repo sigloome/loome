@@ -3,10 +3,10 @@
 Standard library only. One record per scope (`pool:<name>` for an agent host's pool, `fetch:<repo>` for a
 repository whose remote cannot be reached) in `<state-root>/scheduling/env-health/health.json`, written
 under its own lock. A record says what failed (`cause`, a structural code), whether waiting can fix it
-(`kind`: `transient` or `config`), where the finding came from (`source`: `check`, a host's read-only
+(`kind`: `transient`, or `config` when a host's own status command says so), where the finding came from (`source`: `check`, a host's read-only
 preflight, or `run`, a structural rejection of a real run), how often in a row, and until when the scope is
-not tried again (`until`: a bounded, doubling back-off). The tick raises the owner item (`item`) and closes
-it when the record is cleared. Nothing here reads credentials or keeps account data.
+not tried again (`until`: a bounded, doubling back-off). The tick opens the owner item of a record and closes
+it when the record is gone; the open item (its origin names scope and cause) is the only state of it. Nothing here reads credentials or keeps account data.
 """
 
 from __future__ import annotations
@@ -58,27 +58,35 @@ def _update(sr: Path, change) -> dict:
     return data
 
 
-def blocked(sr: Path, scope: str, now: datetime.datetime) -> dict | None:
-    """The record of `scope` while its back-off runs (not tried again before `until`), else None."""
+def blocked(sr: Path, scope: str, now: datetime.datetime, model: str | None = None) -> dict | None:
+    """The record of `scope` while its back-off runs (not tried again before `until`), else None. A record made
+    for another model than `model` says nothing about this one."""
     rec = entries(sr).get(scope)
     until = scheduling._parse((rec or {}).get("until"))
-    return rec if rec and not rec.get("cleared") and until is not None and until > scheduling.as_utc(now) else None
+    if not rec or until is None or until <= scheduling.as_utc(now):
+        return None
+    return rec if model is None or rec.get("model") == model else None
 
 
-def report(sr: Path, scope: str, kind: str, cause: str, source: str, now: datetime.datetime, cfg: dict | None) -> dict:
+def report(sr: Path, scope: str, kind: str, cause: str, source: str, now: datetime.datetime, cfg: dict | None,
+           model: str | None = None) -> dict:
     """Record a failure of `scope`; returns the record, with `until` set by the bounded doubling back-off.
-    The same cause in a row counts up; another cause, or a failure after the record was cleared, starts over."""
+    The same cause in a row counts up, but a failure that arrives while the back-off still runs (another launch
+    that started before it) is not counted again; another cause or model starts over."""
     now = scheduling.as_utc(now)
     lo, hi = settings(cfg)["backoff_min"]
     out: dict = {}
 
     def change(data: dict) -> None:
         old = data.get(scope) or {}
-        same = old.get("cause") == cause and old.get("kind") == kind and not old.get("cleared")
+        same = (old.get("cause"), old.get("kind"), old.get("model")) == (cause, kind, model)
+        if same and (scheduling._parse(old.get("until")) or now) > now:
+            out.update(old)
+            return
         failures = int(old.get("failures", 0)) + 1 if same else 1
-        out.update(kind=kind, cause=cause, source=source, since=old["since"] if same else _iso(now), last=_iso(now),
-                   until=_iso(now + datetime.timedelta(minutes=min(hi, lo * 2 ** (failures - 1)))),
-                   failures=failures, item=old.get("item"), cleared=False)
+        out.update(kind=kind, cause=cause, source=source, model=model, since=old["since"] if same else _iso(now),
+                   last=_iso(now), failures=failures,
+                   until=_iso(now + datetime.timedelta(minutes=min(hi, lo * 2 ** (failures - 1)))))
         data[scope] = dict(out)
 
     _update(sr, change)
@@ -87,31 +95,44 @@ def report(sr: Path, scope: str, kind: str, cause: str, source: str, now: dateti
 
 def clear(sr: Path, scope: str, source: str | None = None) -> None:
     """The problem is gone. `source` limits it to findings of that source (a passing check does not erase
-    what a real run was rejected for). A record with an owner item stays, marked, until the tick closed it."""
+    what a real run was rejected for)."""
     def change(data: dict) -> None:
         rec = data.get(scope)
-        if rec is None or (source and rec.get("source") != source):
-            return
-        if rec.get("item"):
-            rec["cleared"] = True
-        else:
+        if rec is not None and not (source and rec.get("source") != source):
             del data[scope]
 
     if scope in entries(sr):
         _update(sr, change)
 
 
-def set_item(sr: Path, scope: str, item: dict | None) -> None:
-    """Remember the owner item (`{"id", "cause"}`) opened for the record; None forgets it (and drops a cleared record)."""
-    def change(data: dict) -> None:
-        rec = data.get(scope)
-        if rec is None:
-            return
-        rec["item"] = item
-        if item is None and rec.get("cleared"):
-            del data[scope]
+CHECK_TTL_MIN = 3  # a passing check is not asked again for this long
 
-    _update(sr, change)
+
+def _checks(sr: Path) -> dict:
+    try:
+        data = json.loads((_dir(sr) / "checks.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def check_fresh(sr: Path, scope: str, now: datetime.datetime, model: str | None) -> bool:
+    """Whether a check of `scope` for `model` passed within `CHECK_TTL_MIN` minutes."""
+    got = _checks(sr).get(scope) or {}
+    at = scheduling._parse(got.get("ok_at"))
+    return (at is not None and got.get("model") == model
+            and scheduling.as_utc(now) - at < datetime.timedelta(minutes=CHECK_TTL_MIN))
+
+
+def check_passed(sr: Path, scope: str, now: datetime.datetime, model: str | None) -> None:
+    d = _dir(sr)
+    d.mkdir(parents=True, exist_ok=True)
+    with leases.Lock(d):
+        data = _checks(sr)
+        data[scope] = {"ok_at": _iso(scheduling.as_utc(now)), "model": model}
+        tmp = d / f".checks.json.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, d / "checks.json")
 
 
 def lasted_min(rec: dict, now: datetime.datetime) -> float:

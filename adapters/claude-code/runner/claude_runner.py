@@ -131,7 +131,7 @@ class ClaudeRunner:
         network have no status command: they stay unknown and pass. Unreadable output passes."""
         try:
             proc = subprocess.run([self.binary(), "auth", "status", "--json"], capture_output=True, text=True,
-                                  timeout=20, stdin=subprocess.DEVNULL)
+                                  timeout=10, stdin=subprocess.DEVNULL)
             status = json.loads(proc.stdout)
         except (OSError, subprocess.SubprocessError, ValueError):
             return Preflight()

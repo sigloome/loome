@@ -736,6 +736,8 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
     runner = runners.get(sel["host"])
     attempted = set()
     failures = []
+    env_on = env_health.settings(cfg)["enabled"]
+    env_cause, env_scopes = None, []  # the latest environment failure of this launch, and the pools recorded for it
     while True:
         # Selection, quota probes and rejected launches can all outlive a checkout change.
         if changed := _workspace_code(store.get_run(run_id), direct_commit=direct_commit if not attempted else None):
@@ -745,33 +747,36 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
         attempted.add(sel["pool"])
         if args["session_id"]:
             store.record_session(run_id, session_id=args["session_id"], nonce=nonce)
-        failure = envf = code = None
+        failure = cause = code = None
         try:
             if runner is None:
                 raise ExecFailure("no_runner")
             _require_tools(runner, args)
-            envf = _preflight(state_root, cfg, runner, sel["pool"], args, now)
-            if envf is None:
+            cause = _preflight(state_root, cfg, runner, sel["pool"], args, now)
+            if cause is None:
                 res = _execute(runner, _start_request(args, prompt, None), _on_pid_for(store, run_id, nonce))
         except ExecFailure as exc:
             if exc.code not in {"no_runner", "spawn_failed", "unsupported_request"}:
                 raise
             failure, code = exc, exc.code
         else:
-            if envf is None:
+            if cause is None:
                 _merge_result(state_root, sel["pool"], res, now)
                 code = _startup_rejection(res)
-                if not _quota_gate(args) and (envf := _environment_failure(res)):
-                    env_health.report(state_root, f"pool:{sel['pool']}", *envf, "run", now, cfg)
-            code = code or ("environment" if envf else None)
+                if env_on and not _quota_gate(args) and (cause := _environment_failure(res)):
+                    _note_failure(state_root, cfg, sel["pool"], args, cause, now)
+            code = code or ("environment" if cause else None)
+        if cause:
+            env_cause = cause
+            env_scopes.append(f"pool:{sel['pool']}")
         if not code or args.get("pinned_pool") or not _balancing_on(cfg) or _quota_gate(args):
-            if failure:
+            if failure and not env_cause:
                 raise failure
             break
         choice = scheduling.select_pool(tt, (snap or {}).get("buckets") or [], cfg, impl_host, now,
                                         errors=(snap or {}).get("errors"), exclude=attempted)
         if not choice["pool"]:
-            if failure:
+            if failure and not env_cause:
                 raise failure
             break
         # Keep the last actual host and session on a blocked handoff.
@@ -790,9 +795,9 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
             return {"started": False, "error": "superseded", "run": _summary(store.get_run(run_id))}
         plan.update(pool=sel["pool"], host=sel["host"], model=model, reason=sel["reason"],
                     rejected=sel["rejected"], startup_failures=failures)
-    if envf:  # no pool is usable now: the row waits to try again, never charged, and no work is replayed
+    if env_cause and (cause or failure):  # no pool is usable now: the row waits, never charged, nothing replayed
         return {"started": False, **plan, "run": _environment_wait(
-            store, state_root, cfg, run_id, nonce, [f"pool:{p}" for p in attempted], now, rng, release_host=True)}
+            store, state_root, cfg, run_id, nonce, env_scopes, now, rng, args, env_cause, release_host=True)}
     if res.status == "done" and not res.is_error:  # the pool works again, whatever once rejected it
         env_health.clear(state_root, f"pool:{sel['pool']}")
     if out and res.status == "done":  # only a finished run's text; never into the run table
@@ -800,45 +805,50 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
     return {"started": True, **plan, "run": _record_result(store, run_id, res, cfg, snap, now, rng, nonce)}
 
 
-# Structural codes of a host turning a run down before any work: a person must fix the first group (waiting
-# does not), the second may clear by itself.
-CONFIG_REJECTIONS = run_outcome.CONFIG_ERRORS | {"billing_error", "billing_hard_limit_reached", "insufficient_quota"}
-TRANSIENT_REJECTIONS = frozenset({"service_unavailable", "overloaded_error", "rate_limit_exceeded"})
+# Structural codes of a host turning a run down before any work. A run can only show that a launch failed,
+# never that the pool stays unusable, so every finding of a run is `transient` (`preflight.owner_after_min`).
+CODED_REJECTIONS = run_outcome.CONFIG_ERRORS | {
+    "billing_error", "billing_hard_limit_reached", "insufficient_quota",
+    "service_unavailable", "overloaded_error", "rate_limit_exceeded"}
+UNCODED = "unavailable_before_work"  # a failure with no code that reports a cost of exactly zero
 
 
 def _no_work(res: RunnerResult) -> bool:
     """No tool call, denial, cost, token or message of its own: a host that mirrors its error into the final
-    text still shows no work."""
+    text still shows no work. A returned session id alone is not work."""
     return not (res.tool_calls or res.denials or res.cost_usd or any(res.usage.values())
                 or (res.text and res.text != res.error_message))
 
 
-def _environment_failure(res: RunnerResult) -> tuple[str, str] | None:
-    """(kind, cause) of a failed first launch that did nothing, so it can wait and start again without
-    charging an attempt; None for a run that did work, which keeps its handling. Besides a structural code,
-    only a host that reports a cost of exactly zero shows that nothing ran; a failure with no code and no such
-    evidence is not assumed to be harmless. That one is `transient` and only reaches the owner once it has
-    lasted (`preflight.owner_after_min`)."""
+def _environment_failure(res: RunnerResult) -> str | None:
+    """Cause of a failed launch or resume that did nothing, so it can wait and start again without charging an
+    attempt; None for a run that did work, which keeps its handling. Besides a structural code, only a host that
+    reports a cost of exactly zero shows that nothing ran (`UNCODED`, which proves nothing about the pool)."""
     if res.status != "failed" or not _no_work(res):
         return None
-    if res.error_code in CONFIG_REJECTIONS:
-        return "config", res.error_code
-    if res.error_code in TRANSIENT_REJECTIONS:
-        return "transient", res.error_code
-    return ("transient", "unavailable_before_work") if res.cost_usd is not None else None
+    if res.error_code in CODED_REJECTIONS:
+        return res.error_code
+    return UNCODED if res.cost_usd is not None else None
 
 
-def _preflight(state_root: Path, cfg: dict, runner, pool: str, args: dict, now: datetime.datetime) -> tuple[str, str] | None:
-    """(kind, cause) when `pool` cannot be used now, else None. A remembered failure whose back-off still runs
-    is answered without asking the host. Hosts without a check, a check that raises and unreadable answers
-    pass: nothing is concluded from what is not known."""
+def _note_failure(state_root: Path, cfg: dict, pool: str, args: dict, cause: str, now: datetime.datetime) -> None:
+    """Remember a coded rejection of a real run for the pool. An uncoded one belongs to its row alone."""
+    if cause != UNCODED:
+        env_health.report(state_root, f"pool:{pool}", "transient", cause, "run", now, cfg,
+                          model=args.get("model") or None)
+
+
+def _preflight(state_root: Path, cfg: dict, runner, pool: str, args: dict, now: datetime.datetime) -> str | None:
+    """Cause when `pool` cannot be used now, else None. A remembered failure whose back-off still runs is answered
+    without asking the host, and a check that passed a few minutes ago is not asked again. Hosts without a check,
+    a check that raises and unreadable answers pass: nothing is concluded from what is not known."""
     if not env_health.settings(cfg)["enabled"]:
         return None
-    scope = f"pool:{pool}"
-    if held := env_health.blocked(state_root, scope, now):
-        return held["kind"], held["cause"]
+    scope, model = f"pool:{pool}", args.get("model") or None
+    if held := env_health.blocked(state_root, scope, now, model):
+        return held["cause"]
     check = getattr(runner, "preflight", None)
-    if check is None:
+    if check is None or env_health.check_fresh(state_root, scope, now, model):
         return None
     try:
         got = check(_start_request(args, "", None))
@@ -846,24 +856,47 @@ def _preflight(state_root: Path, cfg: dict, runner, pool: str, args: dict, now: 
         return None
     if got is None or got.ok:
         env_health.clear(state_root, scope, source="check")
+        env_health.check_passed(state_root, scope, now, model)
         return None
-    rec = env_health.report(state_root, scope, "transient" if got.kind == "transient" else "config",
-                            got.cause or "unusable", "check", now, cfg)
-    return rec["kind"], rec["cause"]
+    return env_health.report(state_root, scope, "transient" if got.kind == "transient" else "config",
+                             got.cause or "unusable", "check", now, cfg, model=model)["cause"]
+
+
+def environment_hold(state_root: Path, cfg: dict, row: dict, now: datetime.datetime, root: Path | None = None) -> str | None:
+    """Cause when the pool of a row that is about to be resumed cannot be used now (the tick asks before it
+    charges a crash resume); None when it can, or when nothing is known."""
+    pool = row.get("pool")
+    if not pool or pool not in (cfg.get("pools") or {}):
+        return None
+    runner = discover_runners(root or adapters_root()).get(cfg["pools"][pool].get("host"))
+    return _preflight(state_root, cfg, runner, pool, {**(row.get("start_args") or {}), "model": row.get("model") or ""},
+                      _clock(now))
 
 
 def _environment_wait(store: RunStore, state_root: Path, cfg: dict, run_id: str, nonce: str | None,
-                      scopes: list[str], now: datetime.datetime, rng: random.Random, *, release_host: bool,
-                      **fields: Any) -> dict:
-    """The row waits (reason `environment`) until the earliest back-off of the scopes that failed ends. It holds
-    no slot; `release_host` makes it a fresh launch again (nothing ran, so no attempt is charged for it)."""
+                      scopes: list[str], now: datetime.datetime, rng: random.Random, args: dict, cause: str,
+                      *, release_host: bool, **fields: Any) -> dict:
+    """The row waits (reason `environment`) until the earliest back-off of the scopes that failed ends, or goes
+    `manual` when nothing would resume it (automatic continuation off) or an uncoded failure came too often.
+    It holds no slot; `release_host` makes it a fresh launch again (nothing ran, so no attempt is charged)."""
+    ac = cfg.get("auto_continue") or {}
+    if not ac.get("enabled", True):
+        return _manual(store, run_id, "environment_auto_continue_off", nonce)
     recs = [r for r in (env_health.entries(state_root).get(s) for s in scopes) if r]
-    rec = min(recs, key=lambda r: r.get("until") or "") if recs else {}
-    after = scheduling._parse(rec.get("until")) or now
+    if cause == UNCODED or not recs:  # only this row's own evidence: a short back-off of its own, a few times
+        n = int(args.get("env_uncoded", 0)) + 1
+        if n >= int(ac.get("max_attempts", 3)):
+            return _manual(store, run_id, "environment_attempts", nonce)
+        lo, hi = env_health.settings(cfg)["backoff_min"]
+        args["env_uncoded"] = n
+        after = now + datetime.timedelta(minutes=min(hi, lo * 2 ** (n - 1)))
+    else:
+        rec = min(recs, key=lambda r: r.get("until") or "")
+        after, cause = scheduling._parse(rec.get("until")) or now, rec.get("cause") or cause
     if release_host:
         fields.update(host=None, pool=None, model=None, session_id=None)
     _final(store, run_id, nonce, "waiting", wait_reason="environment", resume_after=iso(after + _jitter(cfg, rng)),
-           error_code="environment", error_detail=rec.get("cause") or "environment", **fields)
+           error_code="environment", error_detail=cause, start_args=args, **fields)
     return _summary(store.get_run(run_id))
 
 
@@ -1084,8 +1117,12 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
     if not started or switch:
         prompt_text = Path(args["prompt_file"]).read_text(encoding="utf-8")
     if not started:  # never started: select now, then start fresh
-        sel = scheduling.select_pool(row.get("task_type") or "", (snap or {}).get("buckets") or [], cfg,
-                                     args.get("impl_host"), now, errors=(snap or {}).get("errors"))
+        if args.get("pinned_pool") and args.get("pool") in cfg["pools"]:  # a pin never moves to another pool
+            sel = {"pool": args["pool"], "host": cfg["pools"][args["pool"]]["host"], "reason": "--pool override",
+                   "rejected": []}
+        else:
+            sel = scheduling.select_pool(row.get("task_type") or "", (snap or {}).get("buckets") or [], cfg,
+                                         args.get("impl_host"), now, errors=(snap or {}).get("errors"))
         if sel["pool"] is None:
             _final(store, run_id, nonce, "waiting", wait_reason="quota", attempts=row["attempts"],
                    resume_after=_wait_without_pool(sel, cfg, now, rng))
@@ -1131,11 +1168,12 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
             return {"started": False, "error": "no_session", "run": _manual(store, run_id, "no_session", nonce)}
         request = _start_request(args, prompt or RESUME_PROMPT, session)
     pool_name = switch or row.get("pool") or args.get("pool")
-    if prompt is None and _preflight(state_root, cfg, runner, pool_name, args, now):
+    env_on = prompt is None and env_health.settings(cfg)["enabled"]  # an owner's answer is always delivered
+    if env_on and (cause := _preflight(state_root, cfg, runner, pool_name, args, now)):
         if switch:
             return _restore_handoff(store, row, nonce, deadline, switch, "environment")
         return {"started": False, "run": _environment_wait(
-            store, state_root, cfg, run_id, nonce, [f"pool:{pool_name}"], now, rng, release_host=False,
+            store, state_root, cfg, run_id, nonce, [f"pool:{pool_name}"], now, rng, args, cause, release_host=False,
             attempts=row["attempts"] - 1)}
     try:
         _require_tools(runner, args)
@@ -1145,11 +1183,20 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
         if not switch or exc.code not in {"spawn_failed", "unsupported_request"}:
             raise
         return _restore_handoff(store, row, nonce, deadline, switch, exc.code)
-    _merge_result(state_root, switch or row.get("pool") or args.get("pool"), res, now)
-    if switch and (code := _startup_rejection(res)) and not _quota_gate(args):
-        return _restore_handoff(store, row, nonce, deadline, switch, code)
-    return {"started": True, "resume_session_id": session,
-            "run": _record_result(store, run_id, res, cfg, snap, now, rng, nonce)}
+    _merge_result(state_root, pool_name, res, now)
+    cause = _environment_failure(res) if env_on and not _quota_gate(args) else None
+    if cause:  # the session is kept; nothing ran, so nothing is charged
+        _note_failure(state_root, cfg, pool_name, args, cause, now)
+    if switch and ((code := _startup_rejection(res)) or cause) and not _quota_gate(args):
+        return _restore_handoff(store, row, nonce, deadline, switch, code or "environment")
+    if cause:
+        return {"started": False, "run": _environment_wait(
+            store, state_root, cfg, run_id, nonce, [f"pool:{pool_name}"], now, rng, args, cause, release_host=False,
+            attempts=row["attempts"] - 1)}
+    summary = _record_result(store, run_id, res, cfg, snap, now, rng, nonce)
+    if res.status == "done" and not res.is_error:  # the pool works again
+        env_health.clear(state_root, f"pool:{pool_name}")
+    return {"started": True, "resume_session_id": session, "run": summary}
 
 
 def _restore_handoff(store, row, nonce, deadline, switch, code):

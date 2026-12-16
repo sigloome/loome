@@ -181,7 +181,7 @@ class RememberedRejectionTest(PreflightBase):
         out, _ = self.run_with([nothing], pool="pa")
         row = self.row(out)
         self.assertEqual((row["status"], row["wait_reason"], row["attempts"]), ("waiting", "environment", 0))
-        self.assertEqual(env_health.entries(self.state)["pool:pa"]["kind"], "transient")
+        self.assertNotIn("pool:pa", env_health.entries(self.state))  # one row's uncoded evidence never blocks the pool
 
     def test_unexplained_failure_after_work_stays_manual(self):
         msg = "tool exploded"
@@ -325,9 +325,9 @@ class FetchFailureTest(tick_tests.Base):
         with mock.patch.object(autopilot, "_git", side_effect=spy):
             again = self.go(repo, NOW + MIN)
             self.assertEqual(again["skipped"], [{"item": "i1", "reason": "fetch_failed"}])
-            self.assertNotIn("fetch", fetches)
+            self.assertNotIn("ls-remote", fetches)
             self.go(repo, NOW + 10 * MIN)
-            self.assertIn("fetch", fetches)
+            self.assertIn("ls-remote", fetches)
 
     def test_working_fetch_clears_the_failure(self):
         repo = self.broken_repo()
@@ -398,7 +398,7 @@ class Retention(PreflightBase):
             self.start(pool="pa")
         self.assertEqual(env_health.entries(self.state)["pool:pa"]["kind"], "transient")
         sr = self.state
-        for at, expect in ((NOW + 5 * MIN, 0), (NOW + 61 * MIN, 1)):
+        for at, expect in ((NOW + 5 * MIN, 0), (NOW + 70 * MIN, 1)):
             env_health.report(sr, "pool:pa", "transient", "model_not_found", "run", at, self.cfg)
             autopilot._environment_items(sr, autopilot._Items(sr, {}, at), self.cfg, at, {})
             self.assertEqual(len([i for i in hitl.list_items(sr) if i.get("gate") == "H6"]), expect)

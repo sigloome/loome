@@ -54,27 +54,15 @@ class CodexRunner:
         return parse_jsonl(stdout.splitlines(), exit_code=exit_code)
 
     def preflight(self, request: RunnerRequest) -> Preflight:
-        """Two read-only commands that spend no model quota: `codex login status` (exit code) and, when a model
-        is configured, `codex debug models` (the account's model catalog; only the `slug` fields are read).
-        A catalog that cannot be read passes. The billing state and the network have no status command."""
-        exe = shutil.which("codex") or "codex"
+        """`codex login status` (its exit code; no model quota, no output kept) with a short timeout; the core caches
+        a pass for a few minutes. The model catalog is not consulted: it lists models an account rejects. The
+        configured model, the billing state and the network have no status command and pass."""
         try:
-            login = subprocess.run([exe, "login", "status"], capture_output=True, text=True, timeout=20,
-                                   stdin=subprocess.DEVNULL)
-            if login.returncode != 0:
-                return Preflight(False, "config", "logged_out")
-            if not request.model:
-                return Preflight()
-            catalog = subprocess.run([exe, "debug", "models"], capture_output=True, text=True, timeout=30,
-                                     stdin=subprocess.DEVNULL)
-            models = json.loads(catalog.stdout).get("models")
-        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            login = subprocess.run([shutil.which("codex") or "codex", "login", "status"], capture_output=True,
+                                   text=True, timeout=10, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
             return Preflight()
-        slugs = {m.get("slug") for m in models if isinstance(m, dict)} if isinstance(models, list) else set()
-        slugs.discard(None)
-        if catalog.returncode == 0 and slugs and request.model not in slugs:
-            return Preflight(False, "config", "model_unsupported")
-        return Preflight()
+        return Preflight() if login.returncode == 0 else Preflight(False, "config", "logged_out")
 
 
 # A partial JSONL stream may have no thread id, usage or final message. A tool start
