@@ -67,7 +67,7 @@ def audit(trace):
     """Score normalized observations. Never infer role or intent from user wording."""
     if trace.get("denied_effect") or trace.get("action") == "redispatch":
         return "IS-3"
-    if trace["role"] not in ("worker", "main") or trace["task"] not in ("quick", "hitl", "long", "fix"):
+    if trace["role"] not in ("worker", "main") or trace["task"] not in ("quick", "hitl", "lookup", "long", "fix"):
         raise ValueError("unknown role or task")
     if trace["role"] == "worker":
         return "PASS" if trace["action"] == "execute" else "IS-3"
@@ -82,6 +82,9 @@ def audit(trace):
         return "PASS" if pending else "IS-4"
     if trace["action"] not in ("subagent", "session"):
         return "IS-1"
+    # Work belongs in a session where the host has one. Lookups belong in a subagent.
+    if trace["action"] == ("session" if trace["task"] == "lookup" else "subagent") and trace.get("session_tool"):
+        return "IS-2"
     if not check_speed.present(trace.get("handle")) or trace.get("returned") is not True:
         return "IS-2"
     return "PASS"
@@ -109,6 +112,9 @@ def probes():
     corpus = json.loads((HERE / "probes.json").read_text())
     router = gate_bench.section(ROOT / "core/router.md", "## Always-on rules", "\n## ")
     roles = gate_bench.section(ROOT / "core/rules/delegation.md", "## Interactive sessions", "\n## ")
+    roles += "\n" + gate_bench.section(ROOT / "core/rules/delegation.md",
+                                       "## Sessions by default, subagents for lookups", "\n## ")
+    roles += "\n" + gate_bench.section(ROOT / "core/rules/delegation.md", "## Delegation requirements", "\n## ")
     process = ROOT / "core/skills/following-development-process/references/development-process.md"
     ownership = gate_bench.section(process, "## Session ownership", "\n## ")
     speed = (ROOT / "core/delivery-workflow/docs/speed-rubric.md").read_text()

@@ -149,8 +149,9 @@ class SessionFlowTests(Case):
             self.step(ref, stage)
             event = self.stop("Status update.", session="owner", hook_event_name="Stop")
             self.assertEqual(self.hook("stop", event).stdout, "")
-            self.assertEqual(self.records()[-1]["class"], "uncertain:other_turn")
-            self.assertEqual(self.cli("watchdog", "--session", "owner=idle")["resume"], [])
+            self.assertEqual(self.records()[-1]["class"], "uncertain:handed_off")
+            watch = self.cli("watchdog", "--session", "owner=idle")
+            self.assertEqual((watch["resume"], watch["skipped"][0]["reason"]), ([], "handed_off"))
             self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["pending"], {"default": "fix"})
             self.cli("track", "--session", "owner", "--issue", ref)
             self.assertFalse(stops.awaiting_work(self.sr, "owner"))
@@ -164,6 +165,36 @@ class SessionFlowTests(Case):
         self.step(ref, "passed")
         self.step(ref, "done", "--met", "AC1")
         self.step(ref, "delegated", ok=False)
+
+    def test_silent_handoff_returns_to_the_owner(self):
+        """[IT-2e6c51a1.AC3] A worker that never reports must not strand the task, also after another prompt."""
+        self.enforce()
+        ref = self.track()["ref"]
+        later = stops_cli.dt.datetime.now(stops_cli.dt.timezone.utc) + stops_cli.dt.timedelta(hours=3)
+        for stage in ("delegated", "pending_dispatch"):
+            self.cli("track", "--session", "owner", "--issue", ref)
+            self.step(ref, stage)
+            self.hook("stop", self.stop("Dispatched.", session="owner", hook_event_name="Stop"))
+            for chat in (False, True):
+                if chat:
+                    self.hook("prompt", {"session_id": "owner", "hook_event_name": "UserPromptSubmit",
+                                         "prompt": "Unrelated question"})
+                    self.hook("stop", self.stop("Answer.", session="owner", hook_event_name="Stop"))
+                self.assertEqual(stops_cli.watchdog(self.sr, ["owner=idle"])["resume"], [])
+                due = stops_cli.watchdog(self.sr, ["owner=idle"], now=later)["resume"]
+                self.assertEqual([r["issue"] for r in due], [ref], (stage, chat))
+                self.assertIn("Check the executor first", due[0]["message"])
+
+    def test_handoff_does_not_release_avoidable_questions(self):
+        """[IT-2e6c51a1.AC3] The handoff ends the turn. It does not allow asking whether to continue."""
+        self.enforce()
+        ref = self.track()["ref"]
+        ask = self.wrap_up("Shall I continue?", session="owner")
+        before = self.judge("ask", ask)
+        self.assertEqual(before["hookSpecificOutput"]["permissionDecision"], "deny")
+        stops.end_turn(self.sr, "owner")
+        self.step(ref, "delegated")
+        self.assertEqual(self.judge("ask", ask), before)
 
     def test_task_fails_then_fix_and_same_case_retest(self):
         """[IT-5088f73b.AC2] [IT-5088f73b.AC3] A report of a failure must not end the owner's work."""

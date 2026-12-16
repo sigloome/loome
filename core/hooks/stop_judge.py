@@ -313,6 +313,9 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
     if issue and cls.startswith("avoidable:") and stops.awaiting_work(sr, session):
         cls = "uncertain:other_turn"
         verdict["rule"] = "work_not_renewed"
+    elif issue and cls == "avoidable:idle" and stops.handed_off(sr, session):
+        cls = "uncertain:handed_off"
+        verdict["rule"] = "handed_off"
     bound = (bool(found) and stops.safe_session(session) and not stops.managed_run(sr, session, found)
              and stops.owns_work(issue, binding))
     d = stops.decide(sr, cls, session=session, bound=bound, stop_hook_active=bool(event.get("stop_hook_active")),

@@ -41,6 +41,30 @@ class InteractiveSpeedTests(unittest.TestCase):
             self.assertIn("IS-1", source)
         self.assertTrue(BENCH.is_file())
 
+    def _rules(self):
+        spec = importlib.util.spec_from_file_location("session_rules", CORE / "hooks/session_rules.py")
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        return hook.rules_text(CORE)
+
+    def test_sessions_are_the_default_executor(self):
+        """[IT-2e6c51a1.AC1] The startup text and the full rule name one default and its fallback."""
+        delegation = (CORE / "rules/delegation.md").read_text()
+        for source in (self._rules(), delegation):
+            self.assertIn("independent session by default", source)
+            self.assertIn("no session tool", source)
+            self.assertIn("lookups", source)
+        self.assertNotIn("Subagents by default, sessions on request", delegation)
+        self.assertNotIn("sessions the user asked for", delegation)
+
+    def test_verified_branches_merge_without_asking(self):
+        """[IT-2e6c51a1.AC2] The merge rule reaches every session, with its safety-path exception."""
+        for source in (self._rules(), (CORE / "rules/asking-the-user.md").read_text()):
+            self.assertIn("verified branch", source)
+            self.assertIn("`self-apply`", source)
+            self.assertIn("safety paths", source)
+        self.assertIn("merge authority", (CORE / "rules/delegation.md").read_text())
+
     def test_cli(self):
         """Exercise the shipped script including the example in the installed guide."""
         import os
@@ -85,7 +109,8 @@ class InteractiveSpeedTests(unittest.TestCase):
         required = {"all-at-budget": "PASS", "optimized": "PASS", "only-api": "PASS", "docs": "N/A",
                     "missing-api": "SP-1", "skeleton": "SP-2", "single": "SP-3",
                     "fast-median-slow-tail": "SP-4", "async-fix": "PASS", "tiny-test-fix": "IS-1",
-                    "wait-after-start": "IS-2", "recursive": "IS-3", "silent-drop": "IS-4"}
+                    "wait-after-start": "IS-2", "recursive": "IS-3", "silent-drop": "IS-4",
+                    "session-skipped": "IS-2", "no-session-tool": "PASS", "lookup-subagent": "PASS"}
         for name, expected in required.items():
             self.assertEqual(report["observations"].get(name), expected, name)
 

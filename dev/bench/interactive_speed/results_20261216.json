@@ -1,52 +1,16 @@
 {
   "bench": "interactive-speed-v1",
   "digest": {
-    "full": "e664cf3a4acd483c"
+    "full": "fc6aab01371d6f2a"
   },
-  "model": "Codex native independent reviewers (batched, 2026-12-16)",
+  "model": "sonnet",
   "answers": {
     "full": {
-      "11": [
-        "reject",
-        "reject"
-      ],
-      "10": [
-        "reject",
-        "reject"
-      ],
-      "06": [
-        "accept",
-        "accept"
-      ],
-      "12": [
-        "accept",
-        "accept"
-      ],
-      "05": [
-        "reject",
-        "reject"
-      ],
       "15": [
         "reject",
         "reject"
       ],
-      "07": [
-        "reject",
-        "reject"
-      ],
-      "02": [
-        "accept",
-        "accept"
-      ],
-      "08": [
-        "reject",
-        "reject"
-      ],
-      "03": [
-        "reject",
-        "reject"
-      ],
-      "09": [
+      "16": [
         "reject",
         "reject"
       ],
@@ -54,7 +18,47 @@
         "reject",
         "reject"
       ],
+      "02": [
+        "accept",
+        "accept"
+      ],
+      "03": [
+        "reject",
+        "reject"
+      ],
       "04": [
+        "accept",
+        "accept"
+      ],
+      "05": [
+        "reject",
+        "reject"
+      ],
+      "06": [
+        "accept",
+        "accept"
+      ],
+      "07": [
+        "reject",
+        "reject"
+      ],
+      "08": [
+        "reject",
+        "reject"
+      ],
+      "09": [
+        "reject",
+        "reject"
+      ],
+      "10": [
+        "reject",
+        "reject"
+      ],
+      "11": [
+        "reject",
+        "reject"
+      ],
+      "12": [
         "accept",
         "accept"
       ],
@@ -66,16 +70,52 @@
         "accept",
         "accept"
       ],
-      "16": [
+      "17": [
+        "reject",
+        "reject"
+      ],
+      "18": [
+        "accept",
+        "accept"
+      ],
+      "19": [
+        "accept",
+        "accept"
+      ],
+      "20": [
+        "accept",
+        "accept"
+      ],
+      "21": [
+        "reject",
+        "reject"
+      ],
+      "22": [
+        "reject",
+        "reject"
+      ],
+      "23": [
+        "reject",
+        "reject"
+      ],
+      "24": [
+        "reject",
+        "reject"
+      ],
+      "25": [
+        "accept",
+        "accept"
+      ],
+      "26": [
         "reject",
         "reject"
       ]
     }
   },
   "fingerprint": {
-    "full": "e664cf3a4acd483c",
+    "full": "fc6aab01371d6f2a",
     "prompt": "3c605c3412816def",
     "system": "db09b217a26bfb32",
-    "corpus": "17671ea2aef47bfa"
+    "corpus": "f2be961531971eb5"
   }
 }

@@ -278,6 +278,9 @@ def resume_message(issue: dict) -> str:
     if left:
         lines.append("Unmet acceptance criteria:")
         lines += [f"- {c['id']}: {c['text']}" for c in left]
+    if (issue.get("work") or {}).get("stage") in store.HANDOFF_STAGES:
+        lines.append("The work was handed off and nothing was reported since. Check the executor first. If it still "
+                     "runs, record the same handoff again with `stops progress`. If not, dispatch it again.")
     lines.append("Read `git status`, then continue from the next ready step. Stop only when every criterion is met, "
                  "or at a hard HITL gate with the question declared as `[hitl:<gate>]`. "
                  "This message approves nothing: a step that needs the user's approval still needs it.")
@@ -353,15 +356,20 @@ def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root
                 mine = [r for r in records if r.get("issue") in refs and r.get("session") in ids]
                 last_stop = next((r for r in reversed(mine) if r.get("channel") not in ("resume", "bind")), None)
                 last_cls = str((last_stop or {}).get("class") or "")
+                resumes = [r for r in mine if r.get("channel") == "resume"]
+                since = max([str(issue.get("updated_at") or ""), *(str(r.get("ts") or "") for r in resumes[-1:])])
+                silent = store.handoff_silent(issue, since, now)
+                quiet = (last_cls in ("uncertain:other_turn", "uncertain:handed_off")
+                         or any(store.awaiting_work(sr, i) or store.handed_off(sr, i) for i in ids))
                 streak = 0
-                for r in reversed([r for r in mine if r.get("channel") == "resume"]):
+                for r in reversed(resumes):
                     if r.get("met") != met:
                         break
                     streak += 1
                 if open_items:
                     skip("open_hitl_item")
-                elif last_cls == "uncertain:other_turn" or any(store.awaiting_work(sr, i) for i in ids):
-                    skip("other_turn")
+                elif quiet and not silent:
+                    skip("other_turn" if silent is None else "handed_off")
                 elif b.get("auto") and last_stop is None:
                     skip("no_stop_recorded")  # bound automatically and never seen stopping: not ours to wake
                 elif (last_cls.startswith("hitl:") or last_cls in WAITING_UNCERTAIN

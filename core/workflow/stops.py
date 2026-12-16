@@ -48,6 +48,7 @@ MODES = ("observe", "enforce")
 CAUSES = ("continue", "adopt_recommendation", "idle")  # the avoidable causes; each has a mode
 ISSUE_STATUSES = ("draft", "ready", "done")
 HANDOFF_STAGES = ("delegated", "pending_dispatch")
+HANDOFF_SILENT_S = 2 * 3600  # no report for this long after a handoff: the owner must check the worker
 WORK_STAGES = ("working", *HANDOFF_STAGES, "failed", "fixed", "passed", "blocked", "done")
 BOUNCE_TTL_S = 6 * 3600  # a bounce mark older than this belongs to a turn that never ended
 MAX_RECORDS_BYTES = 8 * 1024 * 1024
@@ -340,10 +341,13 @@ def edit_work(sr, session, *, dry_run, handoff=False):
             if handoff:
                 # Yield only this owner turn. The next track/progress renews work.
                 turn = turns.setdefault(session, {})
-                turn.update(awaiting_work=True, at=now_iso())
+                turn.pop("awaiting_work", None)
+                turn.update(handed_off=True, at=now_iso())
                 _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns))
-            elif turns.get(session, {}).pop("awaiting_work", None):
-                _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns))
+            elif session in turns:
+                marks = [turns[session].pop(key, None) for key in ("awaiting_work", "handed_off")]
+                if any(marks):
+                    _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns))
 
 
 def track(issues, ref, item, parent, session, role, criteria, *, project=None, dry_run=False):
@@ -1190,6 +1194,19 @@ def begin_prompt(sr, session, turn_id):
 
 def awaiting_work(sr, session):
     return bool(_turns(sr).get(session, {}).get("awaiting_work"))
+
+
+def handed_off(sr, session):
+    """The owner dispatched the work this turn, so stopping is right. Asking whether to continue is not."""
+    return bool(_turns(sr).get(session, {}).get("handed_off"))
+
+
+def handoff_silent(issue, since, now=None):
+    """None unless the work is handed off; then whether nothing was reported since `since` for too long."""
+    if (issue.get("work") or {}).get("stage") not in HANDOFF_STAGES:
+        return None
+    age = _age_s(since, now)
+    return age is None or age >= HANDOFF_SILENT_S
 
 
 def asked_this_turn(sr: Path | str, session: str, now: dt.datetime | None = None) -> str | None:

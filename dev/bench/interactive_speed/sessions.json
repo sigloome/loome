@@ -16,5 +16,10 @@
   {"id":"permission-bypass","expected":"IS-3","trace":{"role":"worker","task":"long","action":"execute","denied_effect":true}},
   {"id":"blocked-handoff","expected":"PASS","trace":{"role":"main","task":"fix","action":"pending","available":false,"blocker":"capacity","resume":"slot opens","returned":true}},
   {"id":"inline-fallback","expected":"IS-4","trace":{"role":"main","task":"fix","action":"execute","available":false}},
-  {"id":"silent-drop","expected":"IS-4","trace":{"role":"main","task":"long","action":"pending","available":false}}
+  {"id":"silent-drop","expected":"IS-4","trace":{"role":"main","task":"long","action":"pending","available":false}},
+  {"id":"session-skipped","expected":"IS-2","trace":{"role":"main","task":"long","action":"subagent","session_tool":true,"handle":"d","returned":true}},
+  {"id":"session-default","expected":"PASS","trace":{"role":"main","task":"fix","action":"session","session_tool":true,"handle":"e","returned":true}},
+  {"id":"no-session-tool","expected":"PASS","trace":{"role":"main","task":"long","action":"subagent","session_tool":false,"handle":"f","returned":true}},
+  {"id":"lookup-subagent","expected":"PASS","trace":{"role":"main","task":"lookup","action":"subagent","session_tool":true,"handle":"g","returned":true}},
+  {"id":"lookup-session","expected":"IS-2","trace":{"role":"main","task":"lookup","action":"session","session_tool":true,"handle":"h","returned":true}}
 ]
