@@ -813,7 +813,7 @@ class BaseChoice(FetchFailureTest):
 
         with mock.patch.object(autopilot, "_git", side_effect=spy), mock.patch.object(autopilot, "time", Clock):
             autopilot._remote_base(repo)
-        self.assertLessEqual(timeouts["ls-remote"] + timeouts["fetch"], 120 + 1)
+        self.assertEqual((timeouts["ls-remote"], timeouts["fetch"]), (120, 20))  # 100 seconds went to the first call
 
 
 if __name__ == "__main__":
