@@ -185,6 +185,32 @@ class SessionFlowTests(Case):
                 self.assertEqual([r["issue"] for r in due], [ref], (stage, chat))
                 self.assertIn("Check the executor first", due[0]["message"])
 
+    def test_handoff_outlives_the_workers_failure_report(self):
+        """[IT-2e6c51a1.AC3] A worker records a failure and dies: the owner still gets the task back."""
+        self.enforce()
+        ref = self.track()["ref"]
+        self.cli("track", "--session", "tester", "--issue", ref, "--role", "worker")
+        self.step(ref, "delegated")
+        self.hook("stop", self.stop("Dispatched.", session="owner", hook_event_name="Stop"))
+        self.step(ref, "failed", session="tester")
+        later = stops_cli.dt.datetime.now(stops_cli.dt.timezone.utc) + stops_cli.dt.timedelta(hours=3)
+        for chat in (False, True):
+            if chat:
+                self.hook("prompt", {"session_id": "owner", "hook_event_name": "UserPromptSubmit",
+                                     "prompt": "Unrelated question"})
+                self.hook("stop", self.stop("Answer.", session="owner", hook_event_name="Stop"))
+            watch = stops_cli.watchdog(self.sr, ["owner=idle"])
+            self.assertEqual((watch["resume"], watch["skipped"][0]["reason"]), ([], "handed_off"))
+            due = stops_cli.watchdog(self.sr, ["owner=idle"], now=later)["resume"]
+            self.assertEqual([r["issue"] for r in due], [ref], chat)
+            self.assertIn("Check the executor first", due[0]["message"])
+        # A marked resume restarts the clock, and the owner's own progress ends the handoff.
+        stops_cli.watchdog(self.sr, ["owner=idle"], now=later, mark=True)
+        soon = later + stops_cli.dt.timedelta(hours=1)
+        self.assertEqual(stops_cli.watchdog(self.sr, ["owner=idle"], now=soon)["resume"], [])
+        self.step(ref, "fixed")
+        self.assertNotIn("handed_off", stops.load_issues(self.sr)[ref]["work"])
+
     def test_handoff_does_not_release_avoidable_questions(self):
         """[IT-2e6c51a1.AC3] The handoff ends the turn. It does not allow asking whether to continue."""
         self.enforce()

@@ -23,7 +23,7 @@ Run `python3 -B dev/bench/interactive_speed/run_bench.py` and the item tests in 
 
 For a live, quota-consuming rule check use `python3 -B dev/bench/interactive_speed/run_bench.py --run --out <new-file.json>` with the authorized model. Regrade offline with `--results <file.json>`. Each [blind probe](bench/interactive_speed/probes.json) presents only the current rules and proposed action. Both samples must match the reference side on every case. Missing, extra, wrong or stale responses fail. Preserve the response file with the run evidence. The blind probe tests decisions, not actual host scheduling.
 
-The 2026-12-16 snapshots use two independent Codex reviewers per source with separately shuffled, blinded batches. Router-only reviewers saw the two existing gate tasks. Full-rule reviewers also saw the interactive and speed cases. The original scorers and sample counts apply. These are batched reviewer responses, separate from the default one-prompt-per-process CLI protocol. Do not compare model performance across those protocols.
+The 2026-12-16 snapshots use the default one-prompt-per-process CLI protocol with the model each file names. They replaced earlier batched reviewer responses. Do not compare the two.
 
 Offline passes establish the evidence contract only. A second reviewer checks the labels and inspects actual traces against the rubrics, including mixed requests, platform constraints, proof quality and any unmeasured surfaces. Record the tested build, source, run IDs, failures and unavailable live probes separately. Never count a fixture as application timing or a real worker launch. Private project snapshots for the A/B suite stay outside this repo.
 

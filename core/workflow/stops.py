@@ -433,6 +433,10 @@ def progress(issues, ref, record_id, session, args):
             raise StopsError("finish repairs, retest the same cases and verify all criteria before completion")
         issue["status"] = "done"
     work.update(stage=stage, gate=args.gate)
+    if owner:  # a worker's report changes the stage, not who holds the work
+        work.pop("handed_off", None)
+        if stage in HANDOFF_STAGES:
+            work["handed_off"] = True
     work["evidence"].setdefault(case, {})[stage] = proof
     issue["updated_at"] = now_iso()
     return {"ref": ref, "stage": stage, "pending": pending, "remaining": [c["id"] for c in unmet(issue)],
@@ -1203,7 +1207,7 @@ def handed_off(sr, session):
 
 def handoff_silent(issue, since, now=None):
     """None unless the work is handed off; then whether nothing was reported since `since` for too long."""
-    if (issue.get("work") or {}).get("stage") not in HANDOFF_STAGES:
+    if not (issue.get("work") or {}).get("handed_off"):
         return None
     age = _age_s(since, now)
     return age is None or age >= HANDOFF_SILENT_S

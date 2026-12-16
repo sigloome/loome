@@ -278,8 +278,8 @@ def resume_message(issue: dict) -> str:
     if left:
         lines.append("Unmet acceptance criteria:")
         lines += [f"- {c['id']}: {c['text']}" for c in left]
-    if (issue.get("work") or {}).get("stage") in store.HANDOFF_STAGES:
-        lines.append("The work was handed off and nothing was reported since. Check the executor first. If it still "
+    if (issue.get("work") or {}).get("handed_off"):
+        lines.append("The work was handed off. Check the executor first. If it still "
                      "runs, record the same handoff again with `stops progress`. If not, dispatch it again.")
     lines.append("Read `git status`, then continue from the next ready step. Stop only when every criterion is met, "
                  "or at a hard HITL gate with the question declared as `[hitl:<gate>]`. "
