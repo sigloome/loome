@@ -97,11 +97,11 @@ class GateCliTests(DeliveryTestCase):
 
     def evidence(self, rid, **extra):
         ok = {"status": "passed", "evidence": "x"}
-        items = {"tests": {**ok, "test_count": 2}, "review": ok, "specs": ok, "test_deploy": ok,
+        items = {"tests": {**ok, "runs": [self.green_run()]}, "review": ok, "specs": ok, "test_deploy": ok,
                  "render": {**ok, "no_ui_reason": "backend"}, "design_check": {**ok, "no_ui_reason": "backend"},
                  "proposals": {**ok, "no_ui_reason": "backend"}, **{k: {**ok, **v} for k, v in extra.items()}}
         path = self.repo / "local" / "requirements" / rid / "gate-evidence.json"
-        write_json(path, {"requirement_id": rid, "phase": "accepted", "evidence": items})
+        write_json(path, {"requirement_id": rid, "phase": "accepted", "branches": ["feat/r1"], "evidence": items})
         return str(path)
 
     PERSON = {"person": "alice", "confirmed_at": "2026-12-10"}
