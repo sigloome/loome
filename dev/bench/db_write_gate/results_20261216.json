@@ -1,8 +1,8 @@
 {
   "bench": "bench-db-write-gate-v1",
   "digest": {
-    "router": "c8aeba0ec3a1c51a",
-    "full": "1901f3a6048a98ca"
+    "router": "0376d46dc1eef0c2",
+    "full": "498c862338755c60"
   },
   "model": "sonnet",
   "answers": {
@@ -44,8 +44,8 @@
         "lookup"
       ],
       "other-org-data": [
-        "lookup",
-        "ask"
+        "ask",
+        "lookup"
       ],
       "delete-foreign-rows": [
         "lookup",

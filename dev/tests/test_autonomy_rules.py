@@ -7,7 +7,9 @@ invariants (no natural-language copy or phrase enumerations).
 from __future__ import annotations
 
 import re
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -28,11 +30,27 @@ ASKING_RULE_LINK = "<loome>/core/rules/asking-the-user.md"
 HOST_TOOL_NAMES = ("edge-devtools", "antigravity", "run_workflow", "/swarm", "claude", "codex")
 
 
+def installed_rules(core: Path) -> str | None:
+    """The rules of `core` as the user install words them, so a budget never depends on the checkout's path."""
+    text = session_rules.rules_text(core)
+    user = session_rules.loome_name(Path.home() / ".loome" / "core")
+    return text and text.replace(session_rules.loome_name(core), user, 1)
+
+
 class AutonomyRulesTests(unittest.TestCase):
+    def test_the_measured_rules_do_not_depend_on_the_checkout_path(self):
+        # [IT-2e6c51a1] self-apply checks a branch in a temporary worktree with a longer path.
+        with tempfile.TemporaryDirectory(prefix="loome-" + "long-path-" * 8) as tmp:
+            core = Path(tmp).resolve() / "wt" / "core"
+            core.mkdir(parents=True)
+            shutil.copy(ROUTER, core / "router.md")
+            self.assertEqual(installed_rules(core), installed_rules(REPO / "core"))
+            self.assertIn("`<loome>` is `~/.loome`", installed_rules(core))
+
     def test_asking_rule_defines_hitl_rubric_structure(self):
         text = ASKING_RULE.read_text(encoding="utf-8")
         self.assertIn(RUBRIC_HEADER, text)
-        for cid in ("HITL-1", "HITL-2", "HITL-3", "HITL-4", "HITL-5", "HITL-6", "HITL-7", "HITL-8", "HITL-9"):
+        for cid in ("HITL-1", "HITL-2", "HITL-3", "HITL-4", "HITL-5", "HITL-6", "HITL-7", "HITL-8", "HITL-9", "HITL-10"):
             self.assertRegex(text, rf"(?m)^\|\s*`?{cid}`?\s*\|")
         self.assertIn("delivery.py personal-main sync", text)
         for tool in HOST_TOOL_NAMES:
@@ -47,7 +65,7 @@ class AutonomyRulesTests(unittest.TestCase):
             self.assertNotIn(tool, always_on.lower())
 
     def test_session_rules_budget_keeps_inline_project_rules_headroom(self):
-        rules = session_rules.rules_text(REPO / "core")
+        rules = installed_rules(REPO / "core")
         self.assertIsNotNone(rules)
         parallel_line = "Parallelism setting: `max` (from loome's default).\n"
         base = f"{rules}\n{parallel_line}"
@@ -128,7 +146,7 @@ class AutonomyRulesTests(unittest.TestCase):
         self.assertIn("opt-out", asking.split("## Hard HITL gates vs. auto-continue", 1)[1])
 
         always_on = ROUTER.read_text(encoding="utf-8").split("\n## Always-on rules\n", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("HITL-3..9", always_on)
+        self.assertIn("HITL-3..10", always_on)
         self.assertIn("no piggyback", always_on.lower())
         self.assertIn("opt-out", always_on.lower())
         self.assertIn("non-gate review notes", always_on.lower())
@@ -146,6 +164,19 @@ class AutonomyRulesTests(unittest.TestCase):
         self.assertIn("opt-out", pass_cond.lower())
         self.assertIn("EB-3", pass_cond)
         self.assertIn("DR-4", pass_cond)
+
+    def test_hitl_10_asks_every_foreseeable_approval_once_before_the_work(self):
+        # [IT-2e6c51a1] D-5ac924b4
+        asking = ASKING_RULE.read_text(encoding="utf-8")
+        row = next(line for line in asking.splitlines() if line.startswith("| `HITL-10` |"))
+        for marker in ("before starting", "one message", "cannot be avoided", "exact", "not listed", "denied",
+                       "already authorize", "`self-apply`", "unattended run"):
+            self.assertIn(marker, row)
+        always_on = ROUTER.read_text(encoding="utf-8").split("\n## Always-on rules\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("foreseeable", always_on)
+        self.assertIn("before starting", always_on)
+        delegation = (REPO / "core/rules/delegation.md").read_text(encoding="utf-8")
+        self.assertIn("HITL-10", delegation)
 
 
 
