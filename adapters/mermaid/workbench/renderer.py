@@ -370,10 +370,11 @@ def _timeline(snap: dict) -> list[str]:
 def _requirements(view: dict) -> list[str]:
     """One row per requirement, for the owner to read: Chinese, and repositories instead of branch names."""
     def where(r: dict) -> str:
-        if r.get("integration") is None:
+        if r.get("branch") is None:
             return f"{r['repo']}：{r['branches']} 个分支，未登记集成分支"
+        kind = "" if r["integration"] else "单个分支，"
         gap = "无上游主干" if r["ahead"] is None else f"落后 {r['behind']}，领先 {r['ahead']}"
-        return f"{r['repo']}：{gap}，" + ("已推送" if r["pushed"] else f"{r['unpushed']} 个提交未推送")
+        return f"{r['repo']}：{kind}{gap}，" + ("已推送" if r["pushed"] else f"{r['unpushed']} 个提交未推送")
 
     rows = view["requirements"]
     ages = [r["remote_at"] for row in rows for r in row["repos"] if r.get("remote_at")]
@@ -381,13 +382,16 @@ def _requirements(view: dict) -> list[str]:
            "| 需求 | 各仓进度 | 负责的会话 | 等谁 |", "| --- | --- | --- | --- |"]
     for row in rows[:TABLE_CAP]:
         who = "<br>".join(cell(f"{s['task']}（{str(s['session'])[:8]}）") for s in row["sessions"][:3]) or "—"
-        title = row["requirement"] + (f" {row['title']}" if row.get("title") and row["title"] != row["requirement"] else "")
+        title = row.get("title") or ""
+        title = title if title.startswith(row["requirement"]) else f"{row['requirement']} {title}".strip()
         out.append(f"| {cell(title, 60)} | {'<br>'.join(cell(where(r)) for r in row['repos'])} | {who} | {cell(row['waiting_on'])} |")
     if len(rows) > TABLE_CAP:
         out.append(f"| 另有 {len(rows) - TABLE_CAP} 个需求未显示 | | | {code(DELIVERY + ' branches overview')} |")
     loose = view["unregistered"]
     if loose["branches"]:
-        out.append(f"| 未登记 | {cell('，'.join(f'{k} {v} 个分支' for k, v in sorted(loose['repos'].items())), 200)} | — | — |")
+        per_repo = "，".join(f"{k} {v}" for k, v in sorted(loose["repos"].items(), key=lambda kv: -kv[1]))
+        total = f"共 {loose['branches']} 个分支：{per_repo}"
+        out.append(f"| 未登记 | {cell(total, 300)} | — | — |")
     return out
 
 

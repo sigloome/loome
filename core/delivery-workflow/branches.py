@@ -37,10 +37,11 @@ import shutil
 import subprocess
 import tempfile
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import personal_main
 import stops as stops_mod
@@ -51,7 +52,6 @@ store = stops_mod.store
 SAVED_PREFIX = "refs/loome/saved/branches/"  # same private namespace as saved run folders: never pushed
 IDLE_DAYS = 3.0
 ANY_AGE_DAYS = 3650
-USAGE_TTL_S = 300
 WORKERS = 8
 CLOSED_RUNS = ("done", "cancelled")
 STORY_RE = re.compile(r"--(?:story|bug|task)=(\d{5,})")
@@ -63,6 +63,12 @@ DEPENDENCY_DIRS = {"node_modules", ".pnpm-store", ".venv", "venv", "__pycache__"
 OUTPUT_DIRS = {"dist", "build", "target", "out", "coverage", ".nyc_output", ".next", ".nuxt", ".vite", ".turbo",
                ".cache", ".parcel-cache", ".swc", ".expo", "DerivedData"}
 REBUILT_FILES = (".DS_Store", "*.pyc", "*.class", "*.tsbuildinfo", ".eslintcache", ".stylelintcache")
+# Output folders are made again as a whole, except what looks like a document, evidence or a secret in them.
+TEST_REPORT_DIRS = {"surefire-reports", "failsafe-reports"}
+PRECIOUS_WORDS = ("report", "screenshot", "secret", "credential", "证据", "报告", "截图", "验收")
+KEY_FILES = (".pem", ".key", ".p12", ".jks", ".keystore")
+DOCUMENTS = (".md", ".html", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".pptx", ".csv", ".png", ".jpg", ".jpeg", ".gif",
+             ".webp", ".json", ".jsonl", ".yaml", ".yml", ".txt", ".log", ".xml", ".har", ".zip", ".mp4", ".mov", ".webm")
 EVIDENCE_DIRS = {"report", "reports", "screenshots", "playwright-report", "test-results", "证据", "报告", "截图"}
 
 TEXT = {
@@ -71,7 +77,8 @@ TEXT = {
     "task": "对应的任务未结束", "linked_from": "别的工作树链接到它的文件", "recent": "最近几天有提交或切换",
     "usage_unknown": "查不清是否在用，按在用处理", "unique_commits": "有只在这里的提交",
     "dirty": "有未提交或未跟踪的文件", "ignored_files": "有被忽略但不能自动重建的文件",
-    "hidden_changes": "有被标记为不检查改动的文件", "submodule": "含已检出的子模块，git 不带强制会拒绝删除",
+    "hidden_changes": "有被标记为不检查改动的文件", "submodule": "含已检出的子模块，git 不带强制会拒绝删除；或子模块目录里有文件",
+    "nested_repo": "被忽略的目录里有别的仓库或工作树",
     "git_refuses": "领先于它跟踪的远端分支，git 不带强制会拒绝删除", "missing_folder": "登记的目录已不存在",
     "locked": "工作树已加锁", "in_progress": "有未完成的合并或变基", "unreadable": "读取失败",
 }
@@ -102,7 +109,8 @@ def _env() -> dict[str, str]:
 def git(cwd: Path | str, *args: str, gitdir: Path | None = None) -> subprocess.CompletedProcess:
     """Git without repository hooks, file-system monitor or index refresh."""
     where = [f"--git-dir={gitdir}"] if gitdir else ["-C", str(cwd)]
-    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *where, *args],
+    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                           "-c", "status.showUntrackedFiles=normal", *where, *args],
                           capture_output=True, text=True, errors="surrogateescape", stdin=subprocess.DEVNULL, env=_env())
 
 
@@ -127,6 +135,21 @@ def _matches(repo: str, branch: str, pattern: str) -> bool:
 
 def _within(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _canon(text: str) -> str:
+    """One spelling for names that macOS treats as the same: letter case and composed characters."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
+def _real(path: str) -> str:
+    return _canon(os.path.realpath(os.path.expanduser(path)))
+
+
+def _spellings(path: str) -> set[str]:
+    """`path` as git writes it and as the system resolves it (also /tmp for macOS's /private/tmp)."""
+    both = {_canon(path), _real(path)}
+    return both | {p.removeprefix("/private") for p in both}
 
 
 # -- repositories ------------------------------------------------------------------------------
@@ -165,9 +188,11 @@ def _worktrees(common: Path) -> list[dict]:
 
 def _heads(common: Path) -> list[dict]:
     rows = []
-    for line in _out(common, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(upstream)", "refs/heads").splitlines():
-        ref, sha, upstream = line.split("\t")
-        rows.append({"branch": ref[len("refs/heads/"):], "sha": sha, "upstream": upstream or None})
+    fields = "%(refname)%09%(objectname)%09%(upstream)%09%(symref)"
+    for line in _out(common, "for-each-ref", f"--format={fields}", "refs/heads").splitlines():
+        ref, sha, upstream, target = line.split("\t")
+        rows.append({"branch": ref[len("refs/heads/"):], "sha": sha, "upstream": upstream or None,
+                     "symref": target.removeprefix("refs/heads/") or None})
     return rows
 
 
@@ -202,9 +227,14 @@ def _iso(t: float) -> str:
 # -- what is in use ------------------------------------------------------------------------------
 
 
+def _utf8() -> dict[str, str]:
+    """ps and lsof escape other alphabets in a C locale."""
+    return {**os.environ, "LC_ALL": "en_US.UTF-8"}
+
+
 def _ps() -> dict[int, dict]:
-    proc = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,uid=,stat=,args="], capture_output=True, text=True,
-                          errors="replace", stdin=subprocess.DEVNULL)
+    proc = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,uid=,stat=,args="], capture_output=True,
+                          encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, env=_utf8())
     rows = {}
     for line in proc.stdout.splitlines():
         parts = line.split(None, 4)
@@ -223,13 +253,14 @@ class Processes:
     def __init__(self) -> None:
         before = _ps()
         proc = subprocess.run(["lsof", "-n", "-P", "-w", "-u", str(os.getuid()), "-F", "pn"], capture_output=True,
-                              text=True, errors="replace", stdin=subprocess.DEVNULL)
+                              stdin=subprocess.DEVNULL, env=_utf8())
+        listing = re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m[1], 16)]), proc.stdout).decode("utf-8", "replace")
         seen, files = set(), set()
-        for line in proc.stdout.splitlines():
+        for line in listing.split("\n"):
             if line.startswith("p"):
                 seen.add(int(line[1:]))
             elif line.startswith("n/"):
-                files.add(line[1:])
+                files.add(_canon(line[1:]))
         after = _ps()
         hidden = [p for p in before.keys() & after.keys() if p not in seen and not set(after[p]["stat"]) & set("ZE")]
         if hidden:
@@ -239,26 +270,63 @@ class Processes:
         while pid in before and pid not in mine:  # this command and what started it name paths without using them
             mine.add(pid)
             pid = before[pid]["ppid"]
-        self.args = "\n".join(r["args"] for p, r in before.items() if p not in mine)
+        self.args = _readable("\n".join(r["args"] for p, r in before.items() if p not in mine))
 
-    def uses(self, path: str) -> bool:
-        i = bisect.bisect_left(self.files, path)
-        if i < len(self.files) and self.files[i] == path:
-            return True
-        i = bisect.bisect_left(self.files, path + "/")
-        return (i < len(self.files) and self.files[i].startswith(path + "/")) or _names_path(self.args, path)
+    def uses(self, paths: set[str]) -> bool:
+        """`paths`: the spellings of one folder."""
+        for path in paths:
+            for want in (path, path + "/"):
+                i = bisect.bisect_left(self.files, want)
+                if i < len(self.files) and (self.files[i] == path or self.files[i].startswith(path + "/")):
+                    return True
+        return _names_path(self.args, paths)
 
 
-def _names_path(text: str, path: str) -> bool:
-    """`path` or something below it is named in `text` (also as /tmp for macOS's /private/tmp)."""
-    for p in {path, path.removeprefix("/private")}:
-        if re.search(re.escape(p) + r"(?![\w.-])", text):
-            return True
-    return False
+def _readable(text: str) -> str:
+    """`text` in one spelling, followed by where the absolute paths named in it really are."""
+    paths = {t.rstrip(".,;)") for t in re.findall(r"/[^\s'\"=:,;]+", text)}
+    return _canon("\n".join([text, *sorted({os.path.realpath(p) for p in paths} - paths)]))
+
+
+def _strings(value: Any) -> list[str]:
+    """Every string in parsed JSON, keys too."""
+    if isinstance(value, dict):
+        return [x for k, v in value.items() for x in (str(k), *_strings(v))]
+    if isinstance(value, list):
+        return [x for v in value for x in _strings(v)]
+    return [value] if isinstance(value, str) else []
+
+
+def _file_text(path: Path) -> str:
+    """The text of a lease or manifest. JSON is read as data: its escapes hide other alphabets."""
+    raw = path.read_text(encoding="utf-8")
+    rows = [raw] if path.suffix == ".json" else raw.splitlines() if path.suffix == ".jsonl" else None
+    if rows is None:
+        return _readable(raw)
+    found = [x for row in rows if row.strip() for x in _strings(json.loads(row))]
+    return _readable("\n".join([*found, *(os.path.realpath(x) for x in found if x.startswith("/") and "\n" not in x)]))
+
+
+# Only ASCII letters continue a name: Chinese text is written next to it without a space.
+def _names_path(text: str, paths: set[str]) -> bool:
+    """One of these spellings, or something below it, is named in `text` (from `_readable`)."""
+    return any(re.search(re.escape(p) + r"(?![A-Za-z0-9_-])", text) for p in paths)
 
 
 def _names_branch(text: str, branch: str) -> bool:
-    return re.search(r"(?<![\w./-])" + re.escape(branch) + r"(?![\w/-])", text) is not None
+    return re.search(r"(?:^|[^A-Za-z0-9_./-]|refs/heads/|origin/)" + re.escape(_canon(branch)) + r"(?![A-Za-z0-9_/-])",
+                     text, re.M) is not None
+
+
+_DESCRIBED: dict[tuple, dict] = {}  # transcripts by path, time and size: they are many and rarely change
+
+
+def _describe(port: Any, path: Path) -> dict:
+    st = os.stat(path)
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if key not in _DESCRIBED:
+        _DESCRIBED[key] = port.describe(path)
+    return _DESCRIBED[key]
 
 
 class Usage:
@@ -266,13 +334,12 @@ class Usage:
 
     def __init__(self, conf: Any, sr: Path, db: Any, lease_dir: Path | None, idle_days: float):
         self.problems: list[str] = []
-        self.at = time.monotonic()
         self.dirs: list[tuple[str, str, str]] = []   # (code, who, directory)
         self.names: list[tuple[str, str, str]] = []  # (code, who, branch)
         self.texts: list[tuple[str, str, str]] = []  # (code, who, text naming paths or branches)
         self.entries: list[dict] = []                # open records
         self.processes: Processes | None = None
-        for name, fn in (("processes", self.refresh_processes), ("services", lambda: self._services(conf)),
+        for name, fn in (("processes", self._processes), ("services", lambda: self._services(conf)),
                          ("leases", lambda: self._leases(lease_dir)), ("runs", lambda: self._runs(sr)),
                          ("sessions", lambda: self._sessions(idle_days)), ("tasks", lambda: self._tasks(sr, db))):
             try:
@@ -280,25 +347,25 @@ class Usage:
             except Exception as exc:  # noqa: BLE001 - an unreadable source means unknown, never free
                 self.problems.append(f"{name}: {exc}")
 
-    def refresh_processes(self) -> None:
-        self.processes = None
+    def _processes(self) -> None:
         self.processes = Processes()
 
     def _add(self, code: str, who: str, path: Any, branch: Any) -> None:
         if isinstance(path, str) and path:
-            self.dirs.append((code, who, os.path.realpath(os.path.expanduser(path))))
+            self.dirs.append((code, who, _real(path)))
         if isinstance(branch, str) and branch:
-            self.names.append((code, who, branch))
+            self.names.append((code, who, _canon(branch.removeprefix("refs/heads/"))))
 
     def _services(self, conf: Any) -> None:
         for pattern in (conf.delivery.get("branches") or {}).get("in_use_files") or []:
             p = Path(pattern).expanduser()
             for path in sorted(Path(p.anchor).glob(str(p.relative_to(p.anchor))) if p.is_absolute() else conf.root.glob(pattern)):
-                self.texts.append(("service", path.parent.name, path.read_text(encoding="utf-8")))
+                self.texts.append(("service", path.parent.name, _file_text(path)))
 
     def _leases(self, lease_dir: Path | None) -> None:
-        for path in sorted(lease_dir.glob("*.json")) if lease_dir and lease_dir.is_dir() else []:
-            self.texts.append(("lease", path.stem, path.read_text(encoding="utf-8")))  # expired ones too
+        for path in sorted(lease_dir.glob("*.json*")) if lease_dir and lease_dir.is_dir() else []:
+            if path.suffix in (".json", ".jsonl"):  # expired ones and waiters too
+                self.texts.append(("lease", path.name.split(".")[0], _file_text(path)))
 
     def _runs(self, sr: Path) -> None:
         path = default_db_path(sr)
@@ -318,7 +385,7 @@ class Usage:
                 self._add("session", s.get("session") or s.get("listed") or "?", s.get("cwd"), s.get("branch"))
         for port in readers:
             for path in port.discover_transcripts(os.environ, since_days=days):
-                s = port.describe(path)
+                s = _describe(port, path)
                 self._add("session", s.get("session_id") or path.stem, s.get("cwd"), s.get("git_branch"))
 
     def _tasks(self, sr: Path, db: Any) -> None:
@@ -334,16 +401,17 @@ class Usage:
         if self.problems:
             return [_why("usage_unknown", "; ".join(self.problems)[:200])]
         hits: dict[str, set[str]] = {}
-        if path and self.processes and self.processes.uses(path):
+        paths = _spellings(path) if path else set()
+        if path and self.processes and self.processes.uses(paths):
             hits["process"] = set()
         for code, who, d in self.dirs:
-            if path and _within(d, path):
+            if any(_within(d, p) for p in paths):
                 hits.setdefault(code, set()).add(who)
         for code, who, name in self.names:
-            if branch and name == branch:
+            if branch and name == _canon(branch):
                 hits.setdefault(code, set()).add(who)
         for code, who, text in self.texts:
-            if (path and _names_path(text, path)) or (branch and _names_branch(text, branch)):
+            if _names_path(text, paths) or (branch and _names_branch(text, branch)):
                 hits.setdefault(code, set()).add(who)
         for e in self.entries:
             if any(store._has_token(n, k) for n in (branch, Path(path).name if path else None) for k in e.get("keys") or []):
@@ -365,31 +433,57 @@ def _why(code: str, detail: str = "") -> dict:
 # -- one worktree --------------------------------------------------------------------------------
 
 
+def _precious(parts: list[str]) -> bool:
+    """A file in an output folder (path parts below the worktree) that looks put there by a person or a check."""
+    *above, name = [p.lower() for p in parts]
+    if name.startswith(".env") or name.endswith(KEY_FILES) or any("evidence" in p for p in (*above, name)):
+        return True
+    if not name.endswith(DOCUMENTS) or set(above) & TEST_REPORT_DIRS:
+        return False
+    if any(a == "target" and b in ("classes", "test-classes") for a, b in zip(above, above[1:])):  # copied sources
+        return False
+    return any(w in name for w in PRECIOUS_WORDS) or bool(set(above) & EVIDENCE_DIRS)
+
+
+def _raise(exc: OSError) -> None:
+    raise exc
+
+
 def _ignored_odd(root: Path, rel: str, rebuilt: Iterable[str]) -> list[str]:
     """The files under an ignored entry (`rel`, a folder ends with `/`) that tools are not known to make again."""
-    parts = rel.rstrip("/").split("/")
-    name, top = parts[-1], root / rel.rstrip("/")
+    rel = rel.rstrip("/")
+    parts = rel.split("/")
+    name, top = parts[-1], root / rel
     if any(p in DEPENDENCY_DIRS for p in parts):
         return []
-    if name == ".env" or name.startswith(".env."):
+    if name.lower().startswith(".env"):
         return [rel]
-    if any(fnmatch.fnmatchcase(rel.rstrip("/"), g) or fnmatch.fnmatchcase(rel.rstrip("/"), g + "/*")
-           or fnmatch.fnmatchcase(rel.rstrip("/"), "*/" + g) for g in rebuilt) or any(
-            fnmatch.fnmatchcase(name, g) for g in REBUILT_FILES):
+    if any(fnmatch.fnmatchcase(rel, g) or fnmatch.fnmatchcase(rel, g + "/*") or fnmatch.fnmatchcase(rel, "*/" + g)
+           for g in rebuilt) or any(fnmatch.fnmatchcase(name, g) for g in REBUILT_FILES):
         return []
     folder = top.is_dir() and not top.is_symlink()
     if not any(p in OUTPUT_DIRS for p in parts):
         # An unknown folder is judged by what is in it; an empty one holds nothing.
         return [x for e in sorted(os.scandir(top), key=lambda e: e.name)
-                for x in _ignored_odd(root, f"{rel.rstrip('/')}/{e.name}", rebuilt)] if folder else [rel]
-    for here, dirs, files in os.walk(top) if folder else ():  # output can still hold settings or evidence someone put there
-        at = Path(here).relative_to(top)
+                for x in _ignored_odd(root, f"{rel}/{e.name}", rebuilt)] if folder else [rel]
+    if not folder:
+        return [rel] if _precious(parts) else []
+    for here, dirs, files in os.walk(top, onerror=_raise):
         dirs[:] = [d for d in dirs if d not in DEPENDENCY_DIRS]
-        odd = [n for n in (*dirs, *files) if n == ".env" or n.startswith(".env.") or "evidence" in n.lower()]
-        odd += [d for d in dirs if len(at.parts) < 2 and d.lower() in EVIDENCE_DIRS]
-        if odd:
-            return [str(Path(rel) / at / odd[0])]
+        at = Path(here).relative_to(root)
+        for n in files:
+            if _precious([*at.parts, n]):
+                return [str(at / n)]
     return []
+
+
+def _inner_repo(root: Path, rel: str) -> str | None:
+    """A repository or linked worktree below an ignored folder: removing the folder would take its history along."""
+    top = root / rel.rstrip("/")
+    for here, dirs, files in os.walk(top, onerror=_raise) if top.is_dir() and not top.is_symlink() else ():
+        if ".git" in dirs or ".git" in files or ("HEAD" in files and {"objects", "refs"} <= set(dirs)):
+            return str(Path(here).relative_to(root))
+    return None
 
 
 def worktree_reasons(wt: dict, rebuilt: Iterable[str] = ()) -> list[dict]:
@@ -401,12 +495,15 @@ def worktree_reasons(wt: dict, rebuilt: Iterable[str] = ()) -> list[dict]:
         return [_why("missing_folder")]
     status = git(path, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none")
     gitdir = git(path, "rev-parse", "--absolute-git-dir")
+    shown = git(path, "rev-parse", "--show-toplevel")
     flags = git(path, "ls-files", "-v", "-z")
     links = git(path, "ls-files", "-s", "-z")
     ignored = git(path, "ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z")
-    for proc in (status, gitdir, flags, links, ignored):
+    for proc in (status, gitdir, shown, flags, links, ignored):
         if proc.returncode != 0:
             return [_why("unreadable", proc.stderr.strip()[:200])]
+    if _real(shown.stdout.rstrip("\n")) != _real(str(path)):
+        return [_why("unreadable", "git 读的是另一个目录")]
     if status.stdout:
         return [_why("dirty", f"{len([x for x in status.stdout.split(chr(0)) if x])} 项")]
     own = Path(gitdir.stdout.strip())
@@ -417,12 +514,16 @@ def worktree_reasons(wt: dict, rebuilt: Iterable[str] = ()) -> list[dict]:
     if hidden:
         return [_why("hidden_changes", f"{len(hidden)} 项")]
     modules = [x.split("\t", 1)[1] for x in links.stdout.split("\0") if x.startswith("160000 ")]
-    if (own / "modules").is_dir() or any((path / m / ".git").exists() for m in modules):
-        return [_why("submodule")]
     try:
+        if (own / "modules").is_dir() or any(  # git status does not look into a submodule that is not checked out
+                os.path.lexists(path / m) and ((path / m).is_symlink() or os.listdir(path / m)) for m in modules):
+            return [_why("submodule")]
         odd = sorted({o for x in ignored.stdout.split("\0") if x for o in _ignored_odd(path, x, rebuilt)})
+        inner = None if odd else next(filter(None, (_inner_repo(path, x) for x in ignored.stdout.split("\0") if x)), None)
     except OSError as exc:
         return [_why("unreadable", str(exc)[:200])]
+    if inner:
+        return [_why("nested_repo", inner)]
     return [_why("ignored_files", "、".join(odd[:8]) + (f" 等 {len(odd)} 项" if len(odd) > 8 else ""))] if odd else []
 
 
@@ -452,7 +553,7 @@ def _all_links(conf: Any, repos: list[Path]) -> dict[str, set[str]]:
 
 def _links_between(paths: list[str]) -> dict[str, set[str]]:
     """{worktree: the worktrees holding a link into it}: links at most one folder deep, and linked packages."""
-    real, out = {os.path.realpath(p): p for p in paths}, {}
+    real, out = {_real(p): p for p in paths}, {}
 
     def look(src: str) -> list[str]:
         folders = [src]
@@ -466,7 +567,7 @@ def _links_between(paths: list[str]) -> dict[str, set[str]]:
             for e in _scan(here):
                 if e.is_symlink() and not _within(os.path.normpath(os.path.join(here, os.readlink(e.path))), src):
                     target = Path(os.path.realpath(e.path))
-                    hits.append(next((real[str(p)] for p in (target, *target.parents) if str(p) in real), src))
+                    hits.append(next((real[_canon(str(p))] for p in (target, *target.parents) if _canon(str(p)) in real), src))
         return hits
 
     with ThreadPoolExecutor(WORKERS) as pool:
@@ -520,31 +621,42 @@ def _is_main_like(branch: str) -> bool:
     return branch in personal_main.RESERVED_BRANCHES or (len(parts) == 3 and parts[2] == "master")
 
 
+def _blocked(repo: str, common: Path, heads: list[dict], base: tuple[str, str] | None, u: dict, opts: Options, usage: Usage,
+             links: dict[str, set[str]]) -> list[dict]:
+    """Why this unit (a branch with its worktree, or a detached worktree) cannot go, whatever holds its commits."""
+    branch, tree = u["branch"], u["tree"]
+    path = tree["path"] if tree else None
+    if tree and tree["main"]:
+        return [_why("protected")]
+    if branch and (_is_main_like(branch) or (base and base[0].startswith("refs/remotes/") and base[0].split("/", 3)[3] == branch)
+                   or any(_matches(repo, branch, p) for p in opts.protect)
+                   or any(h["branch"].startswith(branch + "--") for h in heads)  # others were made to go into it
+                   or any(h["symref"] and branch in (h["branch"], h["symref"]) for h in heads)):
+        return [_why("protected")]
+    if (branch and any(_matches(repo, branch, p) for p in opts.exclude_branch)) or (
+            path and any(_within(_real(path), _real(p)) for p in opts.exclude_path)):
+        return [_why("excluded")]
+    found = usage.of(branch, path)
+    if path and links.get(path):
+        found.append(_why("linked_from", f"{len(links[path])} 个工作树"))
+    touched = _last_touched(common, branch, tree)
+    if touched > time.time() - opts.idle_days * 86400:
+        found.append(_why("recent", _iso(touched)))
+    return found + (worktree_reasons(tree, opts.rebuilt) if tree else [])
+
+
 def evaluate(repo: dict, opts: Options, usage: Usage, links: dict[str, set[str]]) -> list[dict]:
     """Every local branch (with its worktree) and every detached worktree, with a verdict and reasons."""
     name, common = repo["repo"], repo["common"]
     trees, heads, base = _worktrees(common), _heads(common), _base(common)
+    aliases = {h["branch"] for h in heads if h["symref"]}  # another name for a branch holds nothing itself
     by_branch = {t["branch"]: t for t in trees if t["branch"]}
     units = [{**h, "tree": by_branch.get(h["branch"])} for h in heads]
     units += [{"branch": None, "sha": t["head"], "upstream": None, "tree": t}
               for t in trees if not t["branch"] and not t["main"] and not t["bare"]]
 
     def blocked(u: dict) -> list[dict]:
-        branch, tree = u["branch"], u["tree"]
-        path = tree["path"] if tree else None
-        if (tree and tree["main"]) or (branch and (_is_main_like(branch) or (base and base[0].endswith("/" + branch) and base[0].count("/") == branch.count("/") + 3)
-                                                   or any(_matches(name, branch, p) for p in opts.protect))):
-            return [_why("protected")]
-        if (branch and any(_matches(name, branch, p) for p in opts.exclude_branch)) or (
-                path and any(_within(os.path.realpath(path), p) for p in opts.exclude_path)):
-            return [_why("excluded")]
-        found = usage.of(branch, path)
-        if path and links.get(path):
-            found.append(_why("linked_from", f"{len(links[path])} 个工作树"))
-        touched = _last_touched(common, branch, tree)
-        if touched > time.time() - opts.idle_days * 86400:
-            found.append(_why("recent", _iso(touched)))
-        return found + (worktree_reasons(tree, opts.rebuilt) if tree else [])
+        return _blocked(name, common, heads, base, u, opts, usage, links)
 
     with ThreadPoolExecutor(WORKERS) as pool:
         reasons = list(pool.map(blocked, units))
@@ -552,7 +664,7 @@ def evaluate(repo: dict, opts: Options, usage: Usage, links: dict[str, set[str]]
         in_base = dict(zip(shas, pool.map(lambda s: bool(base) and _contains(common, base[1], s), shas)))
         rest = [s for s in shas if not in_base[s]]
         holders = dict(zip(rest, pool.map(lambda s: set(_out(
-            common, "for-each-ref", "--contains", s, "--format=%(refname:lstrip=2)", "refs/heads").split("\n")) - {""}, rest)))
+            common, "for-each-ref", "--contains", s, "--format=%(refname:lstrip=2)", "refs/heads").split("\n")) - {""} - aliases, rest)))
 
     sha_of = {h["branch"]: h["sha"] for h in heads}
     why = {u["branch"]: r for u, r in zip(units, reasons) if u["branch"]}
@@ -568,7 +680,7 @@ def evaluate(repo: dict, opts: Options, usage: Usage, links: dict[str, set[str]]
         if why[b]:
             stays.add(b)
         elif not in_base[sha]:
-            same = [o for o in holders[sha] if sha_of.get(o) == sha]
+            same = [o for o in holders[sha] if sha_of.get(o) == sha]  # b itself at least: an alias is protected above
             ahead = [o for o in holders[sha] if o in sha_of and sha_of[o] != sha]
             if not ahead and not any(why[o] for o in same) and min(same, key=rank) == b:
                 stays.add(b)
@@ -603,9 +715,9 @@ def _roots(conf: Any, roots: list[str] | None) -> list[str]:
     return roots or (conf.delivery.get("branches") or {}).get("roots") or [str(conf.root)]
 
 
-def _plan_id(repos: list[dict]) -> str:
+def _plan_id(repos: list[dict], options: dict) -> str:
     rows = [[r["common"], i["branch"], i["worktree"], i["sha"]] for r in repos for i in r["items"] if i["verdict"] == "cleanable"]
-    return hashlib.sha256(json.dumps(sorted(rows, key=str)).encode()).hexdigest()[:12]
+    return hashlib.sha256(json.dumps([sorted(rows, key=str), options], sort_keys=True).encode()).hexdigest()[:12]
 
 
 def plan(conf: Any, sr: Path, db: Any, lease_dir: Path | None, *, roots=None, exclude_branch=(), exclude_path=(),
@@ -632,7 +744,7 @@ def plan(conf: Any, sr: Path, db: Any, lease_dir: Path | None, *, roots=None, ex
         with ThreadPoolExecutor(WORKERS) as pool:
             for item, size in zip(with_tree, pool.map(_freed_bytes, [i["worktree"] for i in with_tree])):
                 item["bytes"] = size
-    full = {"schema": 1, "id": _plan_id(repos), "created_at": _iso(time.time()), "options": opts.saved(), "repos": repos}
+    full = {"schema": 1, "id": _plan_id(repos, opts.saved()), "created_at": _iso(time.time()), "options": opts.saved(), "repos": repos}
     files = {}
     if out:
         out.mkdir(parents=True, exist_ok=True)
@@ -722,8 +834,8 @@ def _append(path: Path, row: dict) -> None:
 def load_plan(path: Path) -> dict:
     try:
         full = json.loads(path.read_text(encoding="utf-8"))
-        if full["schema"] != 1 or full["id"] != _plan_id(full["repos"]):
-            raise ValueError("its id does not match its items")
+        if full["schema"] != 1 or full["id"] != _plan_id(full["repos"], full["options"]):
+            raise ValueError("its id does not match its items and options")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise BranchesError(f"cannot use plan {path}: {exc}", "usage") from exc
     return full
@@ -747,23 +859,21 @@ def clean(conf: Any, sr: Path, db: Any, lease_dir: Path | None, *, plan_path: Pa
     with _lock(sr):
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + os.urandom(4).hex()
         record = _record_dir(sr) / f"{stamp}.jsonl"
-        usage = Usage(conf, sr, db, lease_dir, opts.idle_days)
         everything = [Path(r["common"]) for r in full["repos"] if Path(r["common"]).is_dir()]
+
+        def look() -> tuple[Usage, dict[str, set[str]]]:
+            return Usage(conf, sr, db, lease_dir, opts.idle_days), _all_links(conf, everything)
+
         for row in full["repos"]:
             items = [i for i in row["items"] if i["verdict"] == "cleanable"]
             if not items:
                 continue
             repo = {"repo": row["repo"], "common": Path(row["common"])}
-            if time.monotonic() - usage.at > USAGE_TTL_S:
-                usage = Usage(conf, sr, db, lease_dir, opts.idle_days)
-            links = _all_links(conf, everything)
-            fresh = {(i["branch"], i["worktree"]): i for i in evaluate(repo, opts, usage, links)}
+            fresh = {(i["branch"], i["worktree"]): i for i in evaluate(repo, opts, *look())}
             for item in items:
-                if time.monotonic() - usage.at > USAGE_TTL_S:
-                    usage = Usage(conf, sr, db, lease_dir, opts.idle_days)
                 now = fresh.get((item["branch"], item["worktree"]))
                 results.append({"repo": row["repo"], "branch": item["branch"], "worktree": item["worktree"],
-                                **_remove(repo, item, now, usage, opts, record, stamp)})
+                                **_remove(repo, item, now, look, opts, record, stamp)})
     out = {"applied": True, "plan": full["id"], "record_id": stamp, "record": str(record), "results": results,
            "counts": {k: sum(r["result"] == k for r in results) for k in ("removed", "skipped", "failed")},
            "restore": f"delivery.py branches restore {stamp}"}
@@ -772,27 +882,25 @@ def clean(conf: Any, sr: Path, db: Any, lease_dir: Path | None, *, plan_path: Pa
     return out, []
 
 
-def _remove(repo: dict, item: dict, now: dict | None, usage: Usage, opts: Options, record: Path,
+def _remove(repo: dict, item: dict, now: dict | None, look: Callable, opts: Options, record: Path,
             stamp: str) -> dict:
     common, branch, path, sha = repo["common"], item["branch"], item["worktree"], item["sha"]
     if now is None or now["sha"] != sha:
         return {"result": "skipped", "why": "分支或工作树在清单之后变过"}
     if now["verdict"] != "cleanable":
         return {"result": "skipped", "why": "；".join(r["text"] for r in now["reasons"])}
-    # Once more, right before it goes: other items of this run took time.
-    keeper = now["kept_by"]["ref"]
+    # Once more, right before it goes: other items of this run took time. What is slow to read comes first.
+    usage, links = look()
+    keeper, heads = now["kept_by"]["ref"], _heads(common)
     if not _contains(common, keeper, sha):
         return {"result": "skipped", "why": "保留分支已不包含这些提交"}
-    if branch and git(common, "rev-parse", "-q", "--verify", f"refs/heads/{branch}").stdout.strip() != sha:
+    head = next((h for h in heads if h["branch"] == branch), None)
+    if branch and (head is None or head["sha"] != sha):
         return {"result": "skipped", "why": "分支在清单之后变过"}
     tree = next((t for t in _worktrees(common) if (t["branch"] == branch if branch else t["path"] == path)), None)
     if (tree["path"] if tree else None) != path or (tree and (tree["head"] != sha or tree["branch"] != branch)):
         return {"result": "skipped", "why": "工作树在清单之后变过"}
-    try:
-        usage.refresh_processes()
-    except BranchesError as exc:
-        return {"result": "skipped", "why": f"{TEXT['usage_unknown']}：{exc}"}
-    found = usage.of(branch, path) + (worktree_reasons(tree, opts.rebuilt) if tree else [])
+    found = _blocked(repo["repo"], common, heads, _base(common), {"branch": branch, "tree": tree}, opts, usage, links)
     if found:
         return {"result": "skipped", "why": "；".join(r["text"] for r in found)}
 
@@ -801,9 +909,12 @@ def _remove(repo: dict, item: dict, now: dict | None, usage: Usage, opts: Option
     made = git(common, "update-ref", saved, sha, "0" * 40)
     if made.returncode != 0 or git(common, "rev-parse", saved).stdout.strip() != sha:
         return {"result": "failed", "why": f"没有删除：保存提交失败 {made.stderr.strip()[:200]}"}
-    upstream = {k: git(common, "config", "--get", f"branch.{branch}.{k}").stdout.strip() for k in ("remote", "merge")} if branch else {}
+    try:
+        loose = _save_reflog_only(common, branch, path, stamp)
+    except BranchesError as exc:
+        return {"result": "failed", "why": f"没有删除：{exc}"}
     entry = {"repo": repo["repo"], "common": str(common), "branch": branch, "worktree": path, "sha": sha,
-             "saved_ref": saved, "upstream": {k: v for k, v in upstream.items() if v}, "kept_by": keeper}
+             "saved_ref": saved, "settings": _settings(common, branch) if branch else [], "reflog": loose, "kept_by": keeper}
     _append(record, {**entry, "state": "removing", "at": _iso(time.time())})
 
     def done(result: str, why: str = "") -> dict:
@@ -813,12 +924,43 @@ def _remove(repo: dict, item: dict, now: dict | None, usage: Usage, opts: Option
     if path:
         gone = git(common, "worktree", "remove", path)
         if gone.returncode != 0:
-            return done("failed", f"工作树没有删除：{gone.stderr.strip()[:200]}")
+            left = "工作树没有删除" if os.path.isdir(path) and not git(path, "status", "--porcelain").stdout else "工作树可能只删了一部分"
+            return done("failed", f"{left}：{gone.stderr.strip()[:200]}")
     if branch:
-        gone = _delete_branch(common, branch, keeper)
+        try:
+            gone = _delete_branch(common, branch, keeper)
+        except (BranchesError, OSError) as exc:
+            return done("failed", f"{'工作树已删除，' if path else ''}分支没有删除：{exc}")
         if gone.returncode != 0:
             return done("failed", f"{'工作树已删除，' if path else ''}分支没有删除：{gone.stderr.strip()[:200]}")
     return done("removed")
+
+
+def _settings(common: Path, branch: str) -> list[list[str]]:
+    """All `branch.<name>.*` settings, which deleting the branch drops."""
+    out, prefix = [], f"branch.{branch}."
+    for row in git(common, "config", "--local", "-z", "--get-regexp", r"^branch\.").stdout.split("\0"):
+        key, _, value = row.partition("\n")
+        if key.startswith(prefix) and "." not in key[len(prefix):]:
+            out.append([key[len(prefix):], value])
+    return out
+
+
+def _save_reflog_only(common: Path, branch: str | None, path: str | None, stamp: str) -> list[str]:
+    """Keep commits that only the reflogs of this branch and worktree still know; both logs go with them."""
+    logs = [common / "logs/refs/heads" / branch] if branch else []
+    if path:
+        logs.append(Path(_out(path, "rev-parse", "--absolute-git-dir").strip()) / "logs/HEAD")
+    seen = {x for log in logs if log.is_file() for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
+            for x in line.split(" ", 2)[:2] if re.fullmatch(r"[0-9a-f]{40,64}", x) and x.strip("0")}
+    known = [x for x in sorted(seen) if git(common, "cat-file", "-e", x + "^{commit}").returncode == 0]
+    lost = set(_out(common, "rev-list", *known, "--not", "--all").split()) & seen if known else set()
+    tips = _out(common, "merge-base", "--independent", *sorted(lost)).split() if lost else []
+    refs = []
+    for sha in tips:
+        refs.append(f"{SAVED_PREFIX}{stamp}/reflog/{sha}")
+        _out(common, "update-ref", refs[-1], sha, "0" * 40)
+    return refs
 
 
 def _delete_branch(common: Path, branch: str, keeper: str) -> subprocess.CompletedProcess:
@@ -868,8 +1010,8 @@ def _bring_back(row: dict) -> dict:
             made = git(common, "branch", "--no-track", branch, row["saved_ref"])
             if made.returncode != 0:
                 return {"result": "failed", "why": made.stderr.strip()[:200]}
-            for key, value in row["upstream"].items():
-                git(common, "config", f"branch.{branch}.{key}", value)
+            for key, value in row["settings"]:
+                git(common, "config", "--add", f"branch.{branch}.{key}", value)
             changed = True
     if path and not any(t["path"] == path for t in _worktrees(common)):
         if os.path.lexists(path):
@@ -895,7 +1037,7 @@ def _requirement_of(repo: str, branch: str, opts: Options, placed: dict[str, str
     return hits.pop() if len(hits) == 1 else None
 
 
-def overview(conf: Any, sr: Path, db: Any, *, roots=None) -> tuple[dict, list[str]]:
+def overview(conf: Any, sr: Path, db: Any, *, roots=None, limit: int | None = None) -> tuple[dict, list[str]]:
     """One row per requirement. Reads local refs only and says how old the remote information is."""
     opts, warnings = Options(conf), []
     entries = record_entries(sr, db)
@@ -943,7 +1085,7 @@ def overview(conf: Any, sr: Path, db: Any, *, roots=None) -> tuple[dict, list[st
     with ThreadPoolExecutor(WORKERS) as pool:
         for repo in repos:
             common, base = repo["common"], _base(repo["common"])
-            heads = [h for h in _heads(common) if not _is_main_like(h["branch"])]
+            heads = [h for h in _heads(common) if not _is_main_like(h["branch"]) and not h["symref"]]
             refs = [_requirement_of(repo["repo"], h["branch"], opts, placed, keys) for h in heads]
             loose = [h for h, r in zip(heads, refs) if r is None]
             found = {h["branch"]: ids for h, ids in zip(loose, pool.map(lambda h: stories(common, base, h["sha"]), loose))}
@@ -976,21 +1118,26 @@ def overview(conf: Any, sr: Path, db: Any, *, roots=None) -> tuple[dict, list[st
                      "sessions": [{"session": w["owner"], "task": w["title"]} for w in mine],
                      "waiting_on": _waiting(mine, asked.get(ref, []), rec.get("status"))})
     rows.sort(key=lambda r: (not r["sessions"], r["status"] in store.CLOSED_STATUSES, -r["branches"], r["requirement"]))
-    return {"generated_at": _iso(time.time()), "requirements": rows,
+    total = len(rows)
+    if limit is not None and total > limit:
+        warnings.append(f"showing {limit} of {total} requirements; pass --limit {total} for all")
+        rows = rows[:limit]
+    return {"generated_at": _iso(time.time()), "total": total, "requirements": rows,
             "unregistered": {"branches": sum(unknown.values()), "repos": unknown}}, warnings
 
 
 def _repo_row(name: str, heads: list[dict], patterns: list[str]) -> dict:
-    """Where the requirement's integration branch of one repository stands against upstream."""
+    """Where the requirement's branch of one repository stands against upstream. `integration`: that branch is
+    registered as the integration branch or has `<name>--*` branches; a lone branch is measured but not called that."""
     exact = [h for h in heads if any(_matches(name, h["branch"], p) for p in patterns)]
     roots = exact or [h for h in heads if not any(h["branch"].startswith(o["branch"] + "--") for o in heads)]
     common, base = heads[0]["common"], heads[0]["base"]
-    out = {"repo": name, "branches": len(heads), "integration": None, "ahead": None, "behind": None, "pushed": None,
+    out = {"repo": name, "branches": len(heads), "branch": None, "integration": False, "ahead": None, "behind": None, "pushed": None,
            "unpushed": None, "remote_at": _remote_at(common, base[0] if base else None)}
     if len(roots) != 1:
         return out
     head = roots[0]
-    out["integration"] = head["branch"]
+    out.update(branch=head["branch"], integration=bool(exact) or len(heads) > 1)
     if base:
         behind, ahead = _out(common, "rev-list", "--left-right", "--count", f"{base[1]}...{head['sha']}").split()
         out.update(ahead=int(ahead), behind=int(behind))

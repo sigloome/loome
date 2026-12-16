@@ -860,6 +860,7 @@ def build_parser() -> argparse.ArgumentParser:
                          epilog=br_epilog)
     s.add_argument("--root", action="append", help="repository, or folder of repositories (repeatable; default: "
                                                    "delivery.branches.roots, else this project's repository)")
+    s.add_argument("--limit", type=int, default=20, help="requirements printed (default: %(default)s)")
     s = brsub.add_parser("plan", help="sort branches and worktrees into cleanable, review and keep; removes nothing",
                          epilog=br_epilog)
     s.add_argument("--root", action="append", help="as for `overview`")
@@ -2262,7 +2263,7 @@ def run_branches(a):
         return branches_mod.restore(sr, a.record_id, a.branch)
     conf, db = cfg.load(a.config), data_mod.Data(a.db)
     if a.brcmd == "overview":
-        return branches_mod.overview(conf, sr, db, roots=a.root)
+        return branches_mod.overview(conf, sr, db, roots=a.root, limit=a.limit)
     if a.brcmd == "clean":
         return branches_mod.clean(conf, sr, db, lease_dir(a), plan_path=Path(a.plan).expanduser(), apply=a.apply,
                                   exclude_branch=a.exclude_branch, exclude_path=a.exclude_path)

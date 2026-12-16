@@ -384,6 +384,154 @@ class CleanTests(BranchesCase):
         self.assertEqual(self.git(wt, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD")
 
 
+class ReviewFindingTests(BranchesCase):
+    """Ways to lose work or remove something in use that the independent review of 9850cd2 reproduced."""
+
+    def reviewed(self, name, code):
+        self.assertNotEqual(self.verdict(name), "cleanable", name)
+        self.assertIn(code, self.reasons(name), self.items[name]["reasons"])
+
+    def test_repositories_and_worktrees_inside_ignored_folders_block(self):
+        for name, at in (("r1", "dist/inner"), ("r2", "node_modules/lib")):
+            wt = self.worktree(name)
+            (wt / at).mkdir(parents=True)
+            self.git(wt / at, "init", "-q")
+            self.commit(wt / at, "a.txt", "only here")
+        outer = self.worktree("r3")
+        (outer / "dist").mkdir()
+        self.git(self.repo, "worktree", "add", "-q", "--no-track", "-b", "inner", str(outer / "dist/iw"), "origin/master")
+        self.plan()
+        for name in ("r1", "r2", "r3"):
+            self.reviewed(name, "nested_repo")
+
+    def test_files_in_an_empty_submodule_folder_block(self):
+        sub = self.new_repo("sub")
+        wt = self.worktree("withsub")
+        self.git(wt, "submodule", "--quiet", "add", str(sub), "sub")
+        self.git(wt, "commit", "-q", "-m", "sub")
+        self.git(wt, "push", "-q", "origin", "withsub:master")
+        self.git(self.repo, "fetch", "-q")
+        other = self.worktree("other")
+        (other / "sub/mine.txt").write_text("mine")
+        self.plan()
+        self.reviewed("other", "submodule")
+
+    def test_a_path_spelled_another_way_is_still_in_use(self):
+        self.worktree("moved")
+        self.worktree("cased")
+        real = self.tmp / "elsewhere"
+        (self.tmp / "wt").rename(real)
+        (self.tmp / "wt").symlink_to(real)
+        self.procs.write_text(json.dumps([{"pid": 1, "args": "", "files": [str(real / "moved")]},
+                                          {"pid": 2, "args": "", "files": [str(real / "CASED/base.txt")]}]))
+        self.plan()
+        self.reviewed("moved", "process")
+        self.reviewed("cased", "process")
+
+    def test_leases_are_read_as_data_and_waiters_count(self):
+        for b in ("feat/课程", "feat/ref", "feat/waits", "feat/句中"):
+            self.git(self.repo, "branch", b, "origin/master")
+        wt = self.worktree("路径")
+        leases = self.state / "runtime/leases"
+        leases.mkdir(parents=True)
+        for n, task in enumerate(("feat/课程", "refs/heads/feat/ref", str(wt), "在分支feat/句中上测试")):
+            (leases / f"slot-{n}.json").write_text(json.dumps({"holder": "s", "task": task}))
+        (leases / "slot-9.queue.jsonl").write_text(json.dumps({"holder": "q", "task": "feat/waits"}) + "\n")
+        self.plan()
+        for b in ("feat/课程", "feat/ref", "feat/waits", "feat/句中", "路径"):
+            self.reviewed(b, "lease")
+
+    def test_everything_is_read_again_for_each_item(self):
+        sys.path.insert(0, str(DELIVERY.parent))
+        import branches as mod
+        for n in ("r1", "r2"):
+            self.worktree(n)
+        self.plan()
+        leases = self.state / "runtime/leases"
+        leases.mkdir(parents=True)
+        real, env = mod._delete_branch, dict(os.environ)
+
+        def late(common, branch, keeper):  # somebody takes r2 while r1 goes
+            (leases / "slot-1.json").write_text(json.dumps({"holder": "s", "task": "r2"}))
+            return real(common, branch, keeper)
+
+        import config as cfg
+        import data as data_mod
+        os.environ.clear()
+        os.environ.update(self.env)
+        mod._delete_branch = late
+        try:
+            path = self.tmp / "out/plan.json"
+            out, _ = mod.clean(cfg.load(), self.state, data_mod.Data(None), leases, plan_path=path,
+                               apply=json.loads(path.read_text())["id"])
+        finally:
+            mod._delete_branch = real
+            os.environ.clear()
+            os.environ.update(env)
+        self.assertEqual({r["branch"]: r["result"] for r in out["results"]}, {"r1": "removed", "r2": "skipped"})
+
+    def test_a_branch_with_child_branches_is_an_integration_branch(self):
+        tip = self.commit(self.worktree("feat/pay--api"), "x.txt", "x")
+        self.git(self.repo, "branch", "feat/pay", tip)
+        self.git(self.tmp / "wt/feat-pay--api", "commit", "-q", "--allow-empty", "-m", "more")
+        self.plan()
+        self.reviewed("feat/pay", "protected")
+
+    def test_evidence_and_secrets_in_output_folders_block(self):
+        files = {"e1": "dist/acceptance-report.md", "e2": "dist/验收截图.png", "e3": "dist/a/b/c/reports/x.md",
+                 "e4": "dist/secrets.json", "e5": "dist/.env-prod"}
+        for name, f in {**files, "fine": "dist/report/ReportService.class", "js": "dist/report.js"}.items():
+            p = self.worktree(name) / f
+            p.parent.mkdir(parents=True)
+            p.write_text("x")
+        self.plan()
+        for name in files:
+            self.reviewed(name, "ignored_files")
+        self.assertEqual((self.verdict("fine"), self.verdict("js")), ("cleanable", "cleanable"))
+
+    def test_a_symbolic_branch_never_keeps_or_goes(self):
+        tip = self.commit(self.worktree("zfeature"), "x.txt", "x")
+        self.git(self.repo, "symbolic-ref", "refs/heads/al", "refs/heads/zfeature")
+        self.git(self.repo, "branch", "b1", tip)
+        self.plan()
+        self.reviewed("al", "protected")
+        self.reviewed("zfeature", "protected")
+        self.assertEqual(self.items["b1"]["kept_by"]["ref"], "refs/heads/zfeature")
+
+    def test_a_worktree_git_reads_elsewhere_is_unreadable(self):
+        wt = self.worktree("else")
+        other = self.tmp / "otherdir"
+        shutil.copytree(wt, other, ignore=shutil.ignore_patterns(".git"))
+        self.git(self.repo, "config", "extensions.worktreeConfig", "true")
+        self.git(wt, "config", "--worktree", "core.worktree", str(other))
+        (wt / "new.txt").write_text("n")
+        self.plan()
+        self.reviewed("else", "unreadable")
+
+    def test_reflog_only_commits_and_branch_settings_survive(self):
+        wt = self.worktree("done")
+        self.git(wt, "switch", "-q", "--detach")
+        lost = self.commit(wt, "x.txt", "x")
+        self.git(wt, "switch", "-q", "done")
+        self.git(self.repo, "config", "branch.done.description", "why\nlines")
+        self.plan()
+        out = self.clean()["data"]
+        self.assertEqual(out["results"][0]["result"], "removed")
+        self.assertIn(lost, self.refs())
+        self.cli("branches", "restore", out["record_id"])
+        self.assertEqual(self.git(self.repo, "config", "branch.done.description"), "why\nlines")
+
+    def test_changed_options_need_a_new_confirmation(self):
+        self.worktree("done")
+        self.plan("--exclude-branch", "other")
+        path = self.tmp / "out/plan.json"
+        full = json.loads(path.read_text())
+        full["options"]["exclude_branch"] = []
+        path.write_text(json.dumps(full))
+        self.clean(rc=2)
+        self.assertIn("done", self.heads())
+
+
 class OverviewTests(BranchesCase):
     def seed(self):
         self.conf["branches"]["requirements"] = {"1.1.2": ["feature/int"]}
