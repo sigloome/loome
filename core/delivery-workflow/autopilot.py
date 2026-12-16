@@ -667,11 +667,12 @@ def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict,
         if code:
             _escalate(store, items, row, code, out)
             continue
-        if sched_cfg and quota_runs_hold(sr, sched_cfg, row, now or _utcnow()):  # the pool is unusable: not an attempt
+        msgs = _queued_messages(sr, row["run_id"])  # a hold does not apply: the attempt cap bounds this path
+        # A resume that carries messages (an owner's answer among them) is never held: a rejected one would lose them.
+        if not msgs and sched_cfg and quota_runs_hold(sr, sched_cfg, row, now or _utcnow()):  # unusable pool: no attempt
             out["held_resumes"].append({"run_id": row["run_id"]})
             continue
         ap["crash_attempts"] = n + 1
-        msgs = _queued_messages(sr, row["run_id"])  # a hold does not apply: the attempt cap bounds this path
         # A row without a host still goes through the normal first-time pool selection on resume.
         restart = row["kind"] == "background" and row.get("host") is not None and not _session(row)
         if restart:
@@ -794,10 +795,11 @@ def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.
     that died after opening it adopts it, and an item whose record is gone, changed cause or whose pool is no
     longer configured is closed. An item the owner closed is not opened again for the same failure."""
     conf = env_health.settings(sched_cfg)
-    limit = conf["owner_after_min"] if conf["enabled"] else None  # off: leftover records open nothing
+    limit = conf["owner_after_min"] if conf["enabled"] else None  # off: leftover pool records open nothing
+    after = conf["owner_after_min"]
     pools = (sched_cfg or {}).get("pools")
     records = {f"{scope}|{rec['cause']}": (scope, rec) for scope, rec in env_health.entries(sr).items()
-               if limit is not None and not (scope.startswith("pool:") and isinstance(pools, dict) and scope[5:] not in pools)}
+               if (limit is not None or not scope.startswith("pool:")) and not (scope.startswith("pool:") and isinstance(pools, dict) and scope[5:] not in pools)}
     every = [i for i in hitl.list_items(sr, status=None) if i.get("gate") == "H6"
              and (i.get("origin") or {}).get("record_kind") == "environment"]
     for item in every:
@@ -807,7 +809,7 @@ def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.
             except hitl.HitlError:  # answered or closed in this very moment
                 pass
     for ref, (scope, rec) in records.items():
-        if rec["kind"] != "config" and env_health.lasted_min(rec) < limit:
+        if rec["kind"] != "config" and env_health.lasted_min(rec) < after:
             continue
         if any(i["origin"].get("ref") == ref and (i["status"] == "open" or (i.get("created_at") or "") >= rec["since"])
                for i in every):
@@ -912,6 +914,12 @@ def _settle_messages(sr: Path, store: RunStore, out: dict) -> None:
             if not paths:
                 continue
             answers = [p for p in paths if Path(p).name.startswith(ANSWER_FILE)]
+            if status == "waiting" and row.get("wait_reason") == "environment":
+                # The host turned the launch down before any work: the files stay in the inbox, are not held,
+                # and go along with the next launch that is built from them.
+                ap.pop("delivering", None)
+                store.set_fields(row["run_id"], start_args=sa)
+                continue
             if not _delivered(row, _outcome(sr, row)):
                 if status in ("queued", "running"):
                     continue  # the agent has not started yet
@@ -959,36 +967,54 @@ def _remote_base(repo: Path) -> str:
     unrelated can fail it). The branch is chosen as before: the one the local `origin/HEAD` names, else the
     remote's own default (`ls-remote --symref`), else `main`, else `master`. A repository with an origin whose
     remote cannot be read or fetched is `fetch_failed` (a stale ref is the wrong base); one with no origin falls
-    back to the refs it has. Both network calls together stay within 120 seconds. The local branches of the real
+    back to the refs it has. All network calls together stay within 120 seconds; a branch of the local `origin/HEAD` that the remote no longer has gives way to the remote's own default. The local branches of the real
     repository are never the base."""
     has_origin = _git(repo, "remote", "get-url", "origin")
     refs: tuple[str, ...] = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master")
     if has_origin is not None and has_origin.returncode == 0:
         end = time.monotonic() + 120
         left = lambda: max(1, int(end - time.monotonic()))  # noqa: E731
-        local = _git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
         prefix = "refs/remotes/origin/"
+
+        def fetch(name: str) -> bool:
+            done = _git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin",
+                        f"+refs/heads/{name}:refs/remotes/origin/{name}", timeout=left())
+            return done is not None and done.returncode == 0
+
+        def listing(*extra: str) -> tuple[str | None, set[str]]:
+            """(the remote's own default branch, the ref names it listed). A remote that does not answer is
+            `fetch_failed`; one that answered without a name is told by the empty result."""
+            got = _git(repo, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/main", "refs/heads/master",
+                       *extra, timeout=left())
+            if got is None or got.returncode != 0:
+                raise AutopilotError("git ls-remote failed; the remote ref may be stale", "fetch_failed")
+            lines = got.stdout.splitlines()
+            names = {parts[1] for parts in (ln.split("\t") for ln in lines) if len(parts) == 2}
+            symref = next((ln[len("ref: refs/heads/"):].split("\t")[0] for ln in lines
+                           if ln.startswith("ref: refs/heads/")), None)
+            if symref and "HEAD" in names:  # an unborn HEAD names no branch
+                return symref, names
+            return next((b for b in ("main", "master") if f"refs/heads/{b}" in names), None), names
+
+        local = _git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
         branch = None
         if local is not None and local.returncode == 0 and local.stdout.strip().startswith(prefix):
             branch = local.stdout.strip()[len(prefix):]
+            if not fetch(branch):
+                # Why: the remote answered without the branch (it is gone: use the remote's default), or it did not
+                # answer / still lists the branch (a real failure).
+                default, names = listing(f"refs/heads/{branch}")
+                if f"refs/heads/{branch}" in names:
+                    raise AutopilotError("git fetch failed; the remote ref may be stale", "fetch_failed")
+                branch = default
+                if branch is not None and not fetch(branch):
+                    raise AutopilotError("git fetch failed; the remote ref may be stale", "fetch_failed")
         else:
-            listed = _git(repo, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/main", "refs/heads/master",
-                          timeout=left())
-            if listed is None or listed.returncode != 0:
-                raise AutopilotError("git ls-remote failed; the remote ref may be stale", "fetch_failed")
-            lines = listed.stdout.splitlines()
-            names = {parts[1] for parts in (ln.split("\t") for ln in lines) if len(parts) == 2}
-            symref = next((ln[len("ref: refs/heads/"):].split("\t")[0] for ln in lines if ln.startswith("ref: refs/heads/")), None)
-            if symref and "HEAD" in names:  # an unborn HEAD names no branch
-                branch = symref
-            else:
-                branch = next((b for b in ("main", "master") if f"refs/heads/{b}" in names), None)
+            branch, _names = listing()
+            if branch is not None and not fetch(branch):
+                raise AutopilotError("git fetch failed; the remote ref may be stale", "fetch_failed")
         if branch is None:
             raise AutopilotError("the repository has no resolvable remote default branch", "no_remote_branch")
-        fetched = _git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin",
-                       f"+refs/heads/{branch}:refs/remotes/origin/{branch}", timeout=left())
-        if fetched is None or fetched.returncode != 0:
-            raise AutopilotError("git fetch failed; the remote ref may be stale", "fetch_failed")
         refs = (f"refs/remotes/origin/{branch}",)
     for ref in refs:
         proc = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
@@ -999,17 +1025,25 @@ def _remote_base(repo: Path) -> str:
 
 def _clone_checked(c: "_Ctx", repo: Path, path: Path, branch: str) -> str:
     """`_clone_run_dir`, but a repository whose fetch failed is not tried again before its back-off ends
-    (`env_health`, scope `fetch:<repo>`), and a working fetch clears the record."""
+    (`env_health`, scope `fetch:<repo>`), and a working fetch clears the record. A health-store error never
+    fails the work."""
     scope = f"fetch:{repo}"
-    if env_health.blocked(c.sr, scope, c.now):
+
+    def safe(fn, *args):
+        try:
+            return fn(*args)
+        except Exception:  # noqa: BLE001
+            return None
+
+    if safe(env_health.blocked, c.sr, scope, c.now):
         raise AutopilotError("git fetch failed lately; backing off", "fetch_failed")
     try:
         base = _clone_run_dir(repo, path, branch)
     except AutopilotError as exc:
         if exc.code == "fetch_failed":
-            env_health.report(c.sr, scope, "transient", "fetch_failed", "check", c.now, c.sched_cfg)
+            safe(env_health.report, c.sr, scope, "transient", "fetch_failed", "check", c.now, c.sched_cfg)
         raise
-    env_health.clear(c.sr, scope)
+    safe(env_health.clear, c.sr, scope)
     return base
 
 
@@ -1591,6 +1625,7 @@ def _launch_row(c: _Ctx, row: dict) -> str:
         if restart:
             sa["prompt_file"] = resume["prompt_file"]
             ap["restart_messages"] = resume.get("messages", [])
+            ap["restart_attempt"] = True  # the launch gives the crash attempt back if its pool fails
     elif not sa.get("cwd") and not ap.get("item") and not ap.get("repro"):
         _fail_row(c, row, "no_start_args")
         return "manual"
@@ -1616,7 +1651,8 @@ def _launch_row(c: _Ctx, row: dict) -> str:
                 _ignore_own_result(c.sr, row)
             pid = c.launcher(["run", "resume", "--run-id", row["run_id"], "--nonce", nonce,
                               "--prompt-file", resume["prompt_file"],
-                              *(["--reason", resume["reason"]] if resume.get("reason") else [])], row["run_id"])
+                              *(["--reason", resume["reason"]]
+                                if resume.get("reason") and not resume.get("messages") else [])], row["run_id"])
             _record_launcher(c, row["run_id"], nonce, pid)
             c.out["started"].append({"run_id": row["run_id"], "mode": "resume", "reason": resume.get("reason")})
         else:

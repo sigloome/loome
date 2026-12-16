@@ -919,6 +919,9 @@ def _environment_wait(store: RunStore, state_root: Path, cfg: dict, run_id: str,
     else:
         rec = min(recs, key=lambda r: r.get("until") or "")
         after, cause = scheduling._parse(rec.get("until")) or now, rec.get("cause") or cause
+    ap = args.get("autopilot")
+    if isinstance(ap, dict) and ap.pop("restart_attempt", None):  # the restart did not run: its attempt is given back
+        ap["crash_attempts"] = max(0, int(ap.get("crash_attempts", 0)) - 1)
     if release_host:
         fields.update(host=None, pool=None, model=None, session_id=None)
     _final(store, run_id, nonce, "waiting", wait_reason="environment", resume_after=iso(after + _jitter(cfg, rng)),
@@ -929,6 +932,8 @@ def _environment_wait(store: RunStore, state_root: Path, cfg: dict, run_id: str,
 def _worked(store: RunStore, run_id: str, nonce: str | None, args: dict) -> None:
     """A launch that worked ends the row's runs of environment failures."""
     had = [args.pop(k, None) is not None for k in ("env_rejected", "env_uncoded")]
+    ap = args.get("autopilot")
+    had.append(isinstance(ap, dict) and ap.pop("restart_attempt", None) is not None)
     if any(had):
         store.set_guarded(run_id, nonce, start_args=args)
 
