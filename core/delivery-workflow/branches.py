@@ -67,6 +67,9 @@ REBUILT_FILES = (".DS_Store", "*.pyc", "*.class", "*.tsbuildinfo", ".eslintcache
 TEST_REPORT_DIRS = {"surefire-reports", "failsafe-reports"}
 PRECIOUS_WORDS = ("report", "screenshot", "secret", "credential", "证据", "报告", "截图", "验收")
 KEY_FILES = (".pem", ".key", ".p12", ".jks", ".keystore")
+KEY_NAMES = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", ".npmrc", ".pgpass", "credentials")
+PERSONAL_FILES = (".md", ".doc", ".docx", ".xls", ".xlsx", ".pptx", ".mp4", ".mov", ".webm", ".har", ".db", ".sqlite",
+                  ".sqlite3")  # builds rarely write these
 DOCUMENTS = (".md", ".html", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".pptx", ".csv", ".png", ".jpg", ".jpeg", ".gif",
              ".webp", ".json", ".jsonl", ".yaml", ".yml", ".txt", ".log", ".xml", ".har", ".zip", ".mp4", ".mov", ".webm")
 EVIDENCE_DIRS = {"report", "reports", "screenshots", "playwright-report", "test-results", "证据", "报告", "截图"}
@@ -282,10 +285,29 @@ class Processes:
         return _names_path(self.args, paths)
 
 
+HOME_RE = re.compile(r"(?<![\w/.])(?:~|\$HOME|\$\{HOME\})(?=/)")
+
+
 def _readable(text: str) -> str:
     """`text` in one spelling, followed by where the absolute paths named in it really are."""
-    paths = {t.rstrip(".,;)") for t in re.findall(r"/[^\s'\"=:,;]+", text)}
-    return _canon("\n".join([text, *sorted({os.path.realpath(p) for p in paths} - paths)]))
+    text = HOME_RE.sub(lambda m: os.path.expanduser("~"), text)
+    named = {m.group(1) for m in re.finditer(r"(?=(/[^\n'\"]+))(?<![^\s'\"=:,;(\[])", text)}
+    return _canon("\n".join([text, *sorted({r for p in named if (r := _resolved(p)) != p})]))
+
+
+def _resolved(text: str) -> str:
+    """A path followed by any other words, with the links in the part that exists resolved. Names can hold spaces."""
+    here, parts = "/", text.split("/")[1:]
+    for i, part in enumerate(parts):
+        if os.path.lexists(os.path.join(here, part)):
+            here = os.path.join(here, part)
+            continue
+        words = part.split(" ")  # the words after the path belong to the text
+        for n in range(len(words) - 1, 0, -1):
+            if os.path.lexists(os.path.join(here, " ".join(words[:n]))):
+                return os.path.realpath(os.path.join(here, " ".join(words[:n]))) + "\n" + " ".join(words[n:])
+        return os.path.join(os.path.realpath(here), *parts[i:])
+    return os.path.realpath(here)
 
 
 def _strings(value: Any) -> list[str]:
@@ -304,7 +326,7 @@ def _file_text(path: Path) -> str:
     if rows is None:
         return _readable(raw)
     found = [x for row in rows if row.strip() for x in _strings(json.loads(row))]
-    return _readable("\n".join([*found, *(os.path.realpath(x) for x in found if x.startswith("/") and "\n" not in x)]))
+    return _readable("\n".join(found))
 
 
 # Only ASCII letters continue a name: Chinese text is written next to it without a space.
@@ -339,9 +361,10 @@ class Usage:
         self.texts: list[tuple[str, str, str]] = []  # (code, who, text naming paths or branches)
         self.entries: list[dict] = []                # open records
         self.processes: Processes | None = None
-        for name, fn in (("processes", self._processes), ("services", lambda: self._services(conf)),
+        for name, fn in (("services", lambda: self._services(conf)),
                          ("leases", lambda: self._leases(lease_dir)), ("runs", lambda: self._runs(sr)),
-                         ("sessions", lambda: self._sessions(idle_days)), ("tasks", lambda: self._tasks(sr, db))):
+                         ("sessions", lambda: self._sessions(idle_days)), ("tasks", lambda: self._tasks(sr, db)),
+                         ("processes", self._processes)):  # last: they change fastest
             try:
                 fn()
             except Exception as exc:  # noqa: BLE001 - an unreadable source means unknown, never free
@@ -363,9 +386,8 @@ class Usage:
                 self.texts.append(("service", path.parent.name, _file_text(path)))
 
     def _leases(self, lease_dir: Path | None) -> None:
-        for path in sorted(lease_dir.glob("*.json*")) if lease_dir and lease_dir.is_dir() else []:
-            if path.suffix in (".json", ".jsonl"):  # expired ones and waiters too
-                self.texts.append(("lease", path.name.split(".")[0], _file_text(path)))
+        for path in sorted(p for g in ("*.json", "*.queue.jsonl") for p in lease_dir.glob(g)) if lease_dir and lease_dir.is_dir() else []:
+            self.texts.append(("lease", path.name.split(".")[0], _file_text(path)))  # expired ones and waiters too
 
     def _runs(self, sr: Path) -> None:
         path = default_db_path(sr)
@@ -436,13 +458,13 @@ def _why(code: str, detail: str = "") -> dict:
 def _precious(parts: list[str]) -> bool:
     """A file in an output folder (path parts below the worktree) that looks put there by a person or a check."""
     *above, name = [p.lower() for p in parts]
-    if name.startswith(".env") or name.endswith(KEY_FILES) or any("evidence" in p for p in (*above, name)):
+    if name.startswith(".env") or name in KEY_NAMES or name.endswith(KEY_FILES) or any("evidence" in p for p in (*above, name)):
         return True
-    if not name.endswith(DOCUMENTS) or set(above) & TEST_REPORT_DIRS:
+    if not name.endswith((*DOCUMENTS, *PERSONAL_FILES)) or set(above) & TEST_REPORT_DIRS:
         return False
     if any(a == "target" and b in ("classes", "test-classes") for a, b in zip(above, above[1:])):  # copied sources
         return False
-    return any(w in name for w in PRECIOUS_WORDS) or bool(set(above) & EVIDENCE_DIRS)
+    return name.endswith(PERSONAL_FILES) or any(w in name for w in PRECIOUS_WORDS) or bool(set(above) & EVIDENCE_DIRS)
 
 
 def _raise(exc: OSError) -> None:
@@ -636,6 +658,8 @@ def _blocked(repo: str, common: Path, heads: list[dict], base: tuple[str, str] |
     if (branch and any(_matches(repo, branch, p) for p in opts.exclude_branch)) or (
             path and any(_within(_real(path), _real(p)) for p in opts.exclude_path)):
         return [_why("excluded")]
+    if (common / "reftable").is_dir():  # its reflogs are not files, so what is recent or only there stays unknown
+        return [_why("usage_unknown", "reftable")]
     found = usage.of(branch, path)
     if path and links.get(path):
         found.append(_why("linked_from", f"{len(links[path])} 个工作树"))
@@ -924,7 +948,9 @@ def _remove(repo: dict, item: dict, now: dict | None, look: Callable, opts: Opti
     if path:
         gone = git(common, "worktree", "remove", path)
         if gone.returncode != 0:
-            left = "工作树没有删除" if os.path.isdir(path) and not git(path, "status", "--porcelain").stdout else "工作树可能只删了一部分"
+            whole = any(t["path"] == path for t in _worktrees(common)) and worktree_reasons(tree, opts.rebuilt) == []
+            left = "工作树没有删除" if whole else (
+                f"工作树只删了一部分，分支还在；先把剩下的目录移走，再用 branches restore {stamp} 恢复")
             return done("failed", f"{left}：{gone.stderr.strip()[:200]}")
     if branch:
         try:

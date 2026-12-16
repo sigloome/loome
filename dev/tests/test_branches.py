@@ -531,6 +531,53 @@ class ReviewFindingTests(BranchesCase):
         self.clean(rc=2)
         self.assertIn("done", self.heads())
 
+    def test_home_paths_and_links_with_spaces_in_a_lease_count(self):
+        for n in ("h1", "h2", "h3"):
+            self.worktree(n)
+        home = Path(self.env["HOME"])
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "my trees").symlink_to(self.tmp / "wt")
+        leases = self.state / "runtime/leases"
+        leases.mkdir(parents=True)
+        for n, task in enumerate(("testing in ~/my trees/h1 now", "$HOME/my trees/h2", f"see {home}/my trees/h3 now")):
+            (leases / f"slot-{n}.json").write_text(json.dumps({"holder": "s", "task": task}))
+        for b in ("h1", "h2", "h3"):  # only the path may be what matches
+            self.git(self.tmp / "wt" / b, "branch", "-m", "other-" + b)
+        self.plan()
+        for b in ("h1", "h2", "h3"):
+            self.reviewed("other-" + b, "lease")
+
+    def test_a_released_lease_no_longer_blocks(self):
+        self.worktree("old-job")
+        leases = self.state / "runtime/leases"
+        leases.mkdir(parents=True)
+        (leases / "history.jsonl").write_text(json.dumps({"holder": "h", "task": "old-job"}) + "\nbroken\n")
+        self.plan()
+        self.assertEqual(self.verdict("old-job"), "cleanable")
+
+    def test_personal_files_in_output_folders_block(self):
+        files = {"p1": "dist/id_rsa", "p2": "dist/credentials", "p3": "dist/会议纪要.docx", "p4": "dist/recording.mp4",
+                 "p5": "dist/data.db", "p6": "dist/notes.md"}
+        for name, f in files.items():
+            p = self.worktree(name) / f
+            p.parent.mkdir(parents=True)
+            p.write_text("x")
+        self.plan()
+        for name in files:
+            self.reviewed(name, "ignored_files")
+
+    def test_a_folder_git_left_behind_is_reported_as_such(self):
+        stuck = self.worktree("done") / "node_modules/pkg"
+        stuck.mkdir(parents=True)
+        (stuck / "f").write_text("x")
+        self.plan()
+        stuck.chmod(0o500)
+        try:
+            out = self.clean(rc=3)
+        finally:
+            stuck.chmod(0o700)
+        self.assertIn("只删了一部分", json.dumps(out, ensure_ascii=False))
+
 
 class OverviewTests(BranchesCase):
     def seed(self):

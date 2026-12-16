@@ -371,7 +371,7 @@ def _requirements(view: dict) -> list[str]:
     """One row per requirement, for the owner to read: Chinese, and repositories instead of branch names."""
     def where(r: dict) -> str:
         if r.get("branch") is None:
-            return f"{r['repo']}：{r['branches']} 个分支，未登记集成分支"
+            return f"{r['repo']}：{r['branches']} 个分支，没有唯一的集成分支"
         kind = "" if r["integration"] else "单个分支，"
         gap = "无上游主干" if r["ahead"] is None else f"落后 {r['behind']}，领先 {r['ahead']}"
         return f"{r['repo']}：{kind}{gap}，" + ("已推送" if r["pushed"] else f"{r['unpushed']} 个提交未推送")
