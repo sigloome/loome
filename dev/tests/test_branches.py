@@ -547,6 +547,38 @@ class ReviewFindingTests(BranchesCase):
         for b in ("h1", "h2", "h3"):
             self.reviewed("other-" + b, "lease")
 
+    def test_a_linked_path_is_found_whatever_stands_next_to_it(self):
+        sys.path.insert(0, str(DELIVERY.parent))
+        import branches as mod
+        home = self.tmp / "home2"
+        til = self.tmp / "wt/til"
+        til.mkdir(parents=True)
+        home.mkdir()
+        (home / "wt").symlink_to(self.tmp / "wt")
+        (self.tmp / "lnk").symlink_to(self.tmp / "wt")
+        (self.tmp / "li nk").symlink_to(self.tmp / "wt")
+        (self.tmp / "one").symlink_to(til)
+        t, old = self.tmp, os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
+        try:
+            for text in (f"在{t}/lnk/til上测试", f"路径：{t}/lnk/til", f"`{t}/lnk/til`", f"in <{t}/lnk/til>", f"see {t}/one.",
+                         f"{t}/one, then x", f"cc -I{t}/lnk/til/inc", "在~/wt/til上测试", f"{t}/one上测试", f"{t}/li nk/til now",
+                         f"a={t}/x:{t}/LNK/Til", f"{t}/home2/../wt/til", f"{t}//lnk//til"):
+                self.assertTrue(mod._names_path(mod._readable(text), mod._spellings(str(til))), text)
+            for text in (f"{t}/lnk/tiles", f"{t}/lnk/other", f"{t}/wt"):
+                self.assertFalse(mod._names_path(mod._readable(text), mod._spellings(str(til))), text)
+        finally:
+            os.environ["HOME"] = old
+
+    def test_an_untouched_worktree_is_not_called_partly_removed(self):
+        wt = self.worktree("done")
+        self.plan()
+        sys.path.insert(0, str(DELIVERY.parent))
+        import branches as mod
+        tree = next(x for x in mod._worktrees(self.repo / ".git") if x["branch"] == "done")
+        (wt / "new.txt").write_text("new work")  # appears after the last check
+        self.assertTrue(mod._left_behind(self.repo / ".git", tree["path"], "s").startswith("工作树没有删除"))
+
     def test_a_released_lease_no_longer_blocks(self):
         self.worktree("old-job")
         leases = self.state / "runtime/leases"

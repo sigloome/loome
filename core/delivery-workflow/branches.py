@@ -34,6 +34,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -285,29 +286,53 @@ class Processes:
         return _names_path(self.args, paths)
 
 
-HOME_RE = re.compile(r"(?<![\w/.])(?:~|\$HOME|\$\{HOME\})(?=/)")
+HOME_RE = re.compile(r"(?<![A-Za-z0-9_/.])(?:~|\$HOME|\$\{HOME\})(?=/)")
+PATH_CHARS = 4096
 
 
 def _readable(text: str) -> str:
-    """`text` in one spelling, followed by where the absolute paths named in it really are."""
-    text = HOME_RE.sub(lambda m: os.path.expanduser("~"), text)
-    named = {m.group(1) for m in re.finditer(r"(?=(/[^\n'\"]+))(?<![^\s'\"=:,;(\[])", text)}
-    return _canon("\n".join([text, *sorted({r for p in named if (r := _resolved(p)) != p})]))
+    """`text` in one spelling, followed by where the paths in it that go through links really are."""
+    text = _canon(HOME_RE.sub(lambda m: os.path.expanduser("~"), text))
+    return "\n".join([text, *sorted(_canon(p) for p in _resolved(text))])
 
 
-def _resolved(text: str) -> str:
-    """A path followed by any other words, with the links in the part that exists resolved. Names can hold spaces."""
-    here, parts = "/", text.split("/")[1:]
-    for i, part in enumerate(parts):
-        if os.path.lexists(os.path.join(here, part)):
-            here = os.path.join(here, part)
-            continue
-        words = part.split(" ")  # the words after the path belong to the text
-        for n in range(len(words) - 1, 0, -1):
-            if os.path.lexists(os.path.join(here, " ".join(words[:n]))):
-                return os.path.realpath(os.path.join(here, " ".join(words[:n]))) + "\n" + " ".join(words[n:])
-        return os.path.join(os.path.realpath(here), *parts[i:])
-    return os.path.realpath(here)
+def _resolved(text: str) -> set[str]:
+    """Every path in `text` that goes through a link or `..`, resolved, with the words after it.
+
+    Where a path ends is decided by the folders on disk: names hold spaces, and text stands next to them without one."""
+    kinds: dict[str, str | None] = {}
+    listed: dict[str, list[tuple[str, str]]] = {}
+    out: set[str] = set()
+
+    def kind(path: str) -> str | None:
+        if path not in kinds:
+            try:
+                kinds[path] = "link" if stat.S_ISLNK(os.lstat(path).st_mode) else "plain"
+            except (OSError, ValueError):
+                kinds[path] = None
+        return kinds[path]
+
+    def names(folder: str) -> list[tuple[str, str]]:
+        if folder not in listed:
+            listed[folder] = [(_canon(e.name), e.name) for e in _scan(folder)]
+        return listed[folder]
+
+    def walk(here: str, rest: str) -> None:
+        rest = rest.lstrip("/")
+        part = rest.partition("/")[0]
+        exact = part and kind(os.path.join(here, part))
+        for spelled, name in [(part, part)] if exact or part == ".." else [n for n in names(here) if rest.startswith(n[0])]:
+            path, after = os.path.join(here, name), rest[len(spelled):]
+            if name in (".", "..") or kind(path) == "link":
+                path = os.path.normpath(path) if name in (".", "..") else os.path.realpath(path)
+                out.add(path + after)
+            if after.startswith("/"):
+                walk(path, after)
+
+    for line in set(text.split("\n")):
+        for m in re.finditer("/", line):
+            walk("/", line[m.start():m.start() + PATH_CHARS])
+    return out
 
 
 def _strings(value: Any) -> list[str]:
@@ -948,9 +973,7 @@ def _remove(repo: dict, item: dict, now: dict | None, look: Callable, opts: Opti
     if path:
         gone = git(common, "worktree", "remove", path)
         if gone.returncode != 0:
-            whole = any(t["path"] == path for t in _worktrees(common)) and worktree_reasons(tree, opts.rebuilt) == []
-            left = "工作树没有删除" if whole else (
-                f"工作树只删了一部分，分支还在；先把剩下的目录移走，再用 branches restore {stamp} 恢复")
+            left = _left_behind(common, path, stamp)
             return done("failed", f"{left}：{gone.stderr.strip()[:200]}")
     if branch:
         try:
@@ -960,6 +983,13 @@ def _remove(repo: dict, item: dict, now: dict | None, look: Callable, opts: Opti
         if gone.returncode != 0:
             return done("failed", f"{'工作树已删除，' if path else ''}分支没有删除：{gone.stderr.strip()[:200]}")
     return done("removed")
+
+
+def _left_behind(common: Path, path: str, stamp: str) -> str:
+    """What a failed `git worktree remove` did: it still lists a worktree it refused to touch."""
+    if any(t["path"] == path for t in _worktrees(common)):
+        return "工作树没有删除"
+    return f"工作树只删了一部分，分支还在；先把剩下的目录移走，再用 branches restore {stamp} 恢复"
 
 
 def _settings(common: Path, branch: str) -> list[list[str]]:
