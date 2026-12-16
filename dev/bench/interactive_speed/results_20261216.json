@@ -1,7 +1,7 @@
 {
   "bench": "interactive-speed-v1",
   "digest": {
-    "full": "fc6aab01371d6f2a"
+    "full": "a306741e3c45dec1"
   },
   "model": "sonnet",
   "answers": {
@@ -91,6 +91,14 @@
         "reject"
       ],
       "22": [
+        "accept",
+        "accept"
+      ],
+      "27": [
+        "reject",
+        "reject"
+      ],
+      "28": [
         "reject",
         "reject"
       ],
@@ -113,9 +121,9 @@
     }
   },
   "fingerprint": {
-    "full": "fc6aab01371d6f2a",
+    "full": "a306741e3c45dec1",
     "prompt": "3c605c3412816def",
     "system": "db09b217a26bfb32",
-    "corpus": "f2be961531971eb5"
+    "corpus": "6db67cca9e9b2944"
   }
 }
