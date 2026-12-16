@@ -805,7 +805,10 @@ def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.
     every = [i for i in hitl.list_items(sr, status=None) if i.get("gate") == "H6"
              and (i.get("origin") or {}).get("record_kind") == "environment"]
     for item in every:
-        if item["status"] == "open" and item["origin"].get("ref") not in records:
+        ref = item["origin"].get("ref") or ""
+        if sched_cfg is None and ref.startswith("pool:"):
+            continue  # the pools are unknown (admission closed): close none
+        if item["status"] == "open" and ref not in records:
             try:
                 hitl.close_item(sr, item["id"], reason="environment_ok", by="autopilot")
             except hitl.HitlError:  # answered or closed in this very moment
