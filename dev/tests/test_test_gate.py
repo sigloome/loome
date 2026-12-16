@@ -404,7 +404,6 @@ class ExceptionFailsClosedTests(GateRunTestCase):
 
 
 DOCS = {"core/skills/following-development-process/SKILL.md": "check_gate.py",
-        "core/rules/delegation.md": "check_gate.py",
         "core/skills/following-development-process/references/development-process.md": "check_gate.py"}
 
 

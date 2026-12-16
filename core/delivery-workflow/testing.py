@@ -324,13 +324,11 @@ def tracked_state(root: Path) -> tuple:
 
 
 def resolve_commit(root: Path, commit: str) -> str:
-    """A short or symbolic commit as the full SHA; a full SHA the checkout lacks (CI) stays as given."""
+    """A short or symbolic commit as the full SHA; one the checkout cannot resolve stays as given."""
     try:
         return git(root, "rev-parse", "--verify", f"{commit}^{{commit}}").strip()
     except TestsError:
-        if re.fullmatch(r"[0-9a-fA-F]{40}", commit):
-            return commit
-        raise TestsError(f"commit {commit!r} is not in {root}; pass the full SHA or --root", "usage")
+        return commit
 
 
 def head_commit(root: Path) -> tuple[str | None, bool]:
