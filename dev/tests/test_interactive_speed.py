@@ -57,6 +57,14 @@ class InteractiveSpeedTests(unittest.TestCase):
         self.assertNotIn("Subagents by default, sessions on request", delegation)
         self.assertNotIn("sessions the user asked for", delegation)
 
+    def test_a_foreign_host_setting_does_not_stop_the_install_after_a_merge(self):
+        """[IT-2e6c51a1] The documented fallback keeps the setting and still stops on loome's own conflicts."""
+        rule = next(ln for ln in (ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines()
+                    if ln.startswith("- **Apply after merge.**"))
+        for part in ("install --user --hooks-only", "do not ask", "managed files, hooks or trust",
+                     "never edit or delete the user's host settings", "--skip-conflicts"):
+            self.assertIn(part, rule)
+
     def test_verified_branches_merge_without_asking(self):
         """[IT-b31f84a5.AC3] [IT-2e6c51a1.AC2] The merge rule reaches every session, with no safety-path exception (D-17137585)."""
         for source in (self._rules(), (CORE / "rules/asking-the-user.md").read_text()):
