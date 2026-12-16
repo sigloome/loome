@@ -49,7 +49,7 @@ class GateRunTestCase(TestsTestCase):
 
     def forge(self, **over):
         """A record written by hand through the store, as an agent could."""
-        data = {"repo": "app", "mode": "item", "command": "x", "exit_code": 0, "outcome": "passed",
+        data = {"title": "forged run", "repo": "app", "mode": "item", "command": "x", "exit_code": 0, "outcome": "passed",
                 "counts": {"total": 3, "passed": 3}, "expect": "pass", "source": "run", "dirty": False,
                 "commit": self.git_out("rev-parse", "HEAD"), "root": str(self.repo), "log": "/x.log",
                 "verifies": [self.it["alias"]], **over}
