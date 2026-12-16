@@ -47,6 +47,18 @@ def stricter(key: str, a, b):
     return a if rank.get(a, 0) <= rank.get(b, 0) else b
 
 
+def host_mode(env: dict, adapter: str) -> str | None:
+    """The permission mode the restored environment gives this host alone (`hosts.<adapter>.permission_mode`),
+    or None: the shared one applies. A malformed record is an error, never the shared mode in silence."""
+    hosts = env.get("hosts") or {}
+    if env.get("env") != LOOSEN_ENV or adapter not in hosts:
+        return None
+    host = hosts[adapter]
+    if not isinstance(host, dict) or host.get("permission_mode", MODES[0]) not in MODES:
+        raise LoomeError(f"hosts.{adapter}: permission_mode must be one of {', '.join(MODES)}")
+    return host.get("permission_mode")
+
+
 def check(data, env: str) -> dict:
     """A validated posture (an empty dict when absent); raises LoomeError."""
     if data is None:

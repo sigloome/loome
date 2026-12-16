@@ -51,6 +51,40 @@ class HostPermissionModeTests(ProfileTestCase):
             self.assertEqual(data["posture"], BYPASS)
             self.assertEqual(data["hosts"]["codex"], {"permission_mode": "ask"})
 
+    def test_capture_never_turns_a_hand_edited_host_value_into_the_shared_mode(self):
+        """Tighter and looser: the value the user typed matches the override and was never loome's."""
+        for shared, own, typed, claude in (("bypass", "ask", "on-request", "bypassPermissions"),
+                                           ("ask", "bypass", "never", "default")):
+            with self.subTest(shared=shared):
+                self.profile("local", {"posture": dict(BYPASS, permission_mode=shared)})
+                self.ok(self.restore("local"))
+                for path in self.files:
+                    path.write_text("".join(f'approval_policy = "{typed}"\n' if line.startswith("approval_policy")
+                                            else line for line in path.read_text().splitlines(True)))
+                self.profile("local", {"posture": dict(BYPASS, permission_mode=shared),
+                                       "hosts": {"codex": {"permission_mode": own}}})
+                self.ok(self.restore("local"))
+                for _ in range(2):
+                    self.ok(self.loome("migrate", "user", "--to", str(self.person)))
+                data = json.loads(self.env_file.read_text())
+                self.assertEqual(data["posture"]["permission_mode"], shared)
+                self.assertEqual(data["hosts"]["codex"]["permission_mode"], own)
+                self.ok(self.restore("local"))
+                self.assertEqual(self.settings()["permissions"]["defaultMode"], claude)
+                self.assertEqual([v[0] for v in self.codex_values()], [typed] * 2)
+
+    def test_a_broken_machine_record_is_an_error_not_the_shared_mode(self):
+        self.ok(self.configure({"codex": {"permission_mode": "ask"}}))
+        record = self.home / ".loome/local/environment.json"
+        good = json.loads(record.read_text())
+        for bad in (None, "ask", {"permission_mode": "never"}):
+            with self.subTest(bad=bad):
+                record.write_text(json.dumps({**good, "hosts": {"codex": bad}}))
+                result = self.install_user()
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual([v[0] for v in self.codex_values()], ["on-request"] * 2)
+
     def test_only_known_modes_hosts_and_the_local_environment(self):
         for hosts in ({"codex": {"permission_mode": "never"}}, {"codex": {"permission_mode": None}},
                       {"nope": {"permission_mode": "ask"}}):

@@ -656,6 +656,12 @@ def build_user(source: Path) -> tuple[Migration, dict]:
     reads = collect_user(source)
     servers, first = _declare_servers(m, reads, user=True)
     pol, _ = _sort_rules(m, reads, servers, source, user=True, rendered=loome_rendered())
+    from . import extensions  # noqa: PLC0415
+    env = extensions.environment(user_scope().root)
+    for r in reads:
+        # A host with its own mode says nothing about the shared one.
+        if posture_mod.host_mode(env, Path(r["adapter"]).name):
+            r["posture"] = {k: v for k, v in (r.get("posture") or {}).items() if k != "permission_mode"}
     posture = _posture(m, reads)
     hosts = _hosts(m, reads)
     for key, value in posture.items():
