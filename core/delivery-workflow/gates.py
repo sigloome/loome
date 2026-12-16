@@ -112,11 +112,12 @@ def gates_for(phase: str, work_type: str | None = None, accept: str = "required"
 
 def check_gate_contents(phase: str, combined: dict, base_dir=None, work_type: str | None = None,
                         accept: str = "required", runs=None, branches=None, requirement_id=None,
-                        notes: list | None = None) -> None:
+                        notes: list | None = None, fresh: str = "strict") -> None:
     """Check gate evidence content; repository freshness is not checked here, except the test runs.
 
     `runs` (testing.RunLookup) resolves the run records the test gates cite, and without it they
     block. `branches` are the evidence file's branches, `notes` collects what a pass should show.
+    `fresh="ancestor"` is for the commit hook only (see run_problems); everything else is strict.
     """
     require(phase in PHASES, f"Unknown phase {phase!r}", "invalid")
     gates = gates_for(phase, work_type, accept)
@@ -124,7 +125,7 @@ def check_gate_contents(phase: str, combined: dict, base_dir=None, work_type: st
         item = combined.get(gate, {})
         require(item.get("status") == "passed" and bool(item.get("evidence")), f"Missing evidence: {gate}")
         if gate in TEST_RUN_GATES:
-            check_test_runs(gate, item, runs, branches, requirement_id, notes)
+            check_test_runs(gate, item, runs, branches, requirement_id, notes, fresh, evidence_repos(combined))
         if gate == "human_acceptance":
             require(item.get("person") and item.get("confirmed_at"), "Human acceptance must identify person and time")
         if gate == "agent_acceptance":
@@ -169,11 +170,18 @@ def branch_heads(root, branches) -> dict:
     return heads
 
 
-def run_problems(data, branches, remote: bool = False) -> list[str]:
+def is_ancestor(root, commit, tip) -> bool:
+    proc = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", commit, tip], capture_output=True)
+    return proc.returncode == 0
+
+
+def run_problems(data, branches, remote: bool = False, fresh: str = "strict") -> list[str]:
     """Why a run record is not proof that the tests passed on the branch as it stands. Empty: valid.
 
     A `source: run` record is what `delivery.py test run` writes after executing the registered command.
     `remote` takes a `test record` (CI or another environment) instead, for the `remote_only` exception.
+    `fresh` is "strict" (the commit is the branch tip: claiming or advancing a phase) or "ancestor" (the commit is in
+    the branch's history: the commit hook, so committing after a run stays possible).
     """
     if not isinstance(data, dict):
         return ["no such run record"]
@@ -201,6 +209,8 @@ def run_problems(data, branches, remote: bool = False) -> list[str]:
     if not remote:
         if data.get("dirty"):
             problems.append("the run was on uncommitted changes")
+        if data.get("changed_during_run"):
+            problems.append("HEAD or the tracked files changed while the tests ran")
         if not data.get("log"):
             problems.append("the run has no log")
     commit = data.get("commit")
@@ -211,30 +221,65 @@ def run_problems(data, branches, remote: bool = False) -> list[str]:
         heads = branch_heads(root, branches) if root else {}
         if not heads:
             problems.append(f"none of the evidence branches ({', '.join(branches)}) exists in the run's checkout")
+        elif fresh == "ancestor":
+            if not any(h == commit or is_ancestor(data["root"], commit, h) for h in heads.values()):
+                tip = ", ".join(f"{b} is at {h[:12]}" for b, h in heads.items())
+                problems.append(f"the run is on {commit[:12]}, which is not in the history of branch {tip}")
         elif commit not in heads.values():
             tip = ", ".join(f"branch {b} is at {h[:12]}" for b, h in heads.items())
             problems.append(f"the run is on {commit[:12]} but {tip}; rerun the tests on the current commit")
     elif data.get("root"):
         proc = subprocess.run(["git", "-C", str(data["root"]), "rev-parse", "HEAD"], capture_output=True, text=True)
-        if proc.returncode != 0 or proc.stdout.strip() != commit:
+        head = proc.stdout.strip() if proc.returncode == 0 else ""
+        if head != commit and not (fresh == "ancestor" and head and is_ancestor(data["root"], commit, head)):
             problems.append("the run is not on the checkout's current commit; rerun the tests")
     return problems
 
 
-def check_test_runs(gate, item, runs, branches, requirement_id, notes=None) -> None:
+def evidence_repos(combined: dict) -> list[str]:
+    """The repositories the evidence names: the keys of any item's `fingerprints` (repo id -> fingerprint)
+    and of `specs.reports` (docs/stages.md). Fewer than two means single-repo evidence."""
+    ids = set()
+    for item in combined.values():
+        if isinstance(item, dict):
+            for key in ("fingerprints", "reports"):
+                if isinstance(item.get(key), dict):
+                    ids |= {k for k in item[key] if isinstance(k, str) and k}
+    return sorted(ids)
+
+
+def check_test_runs(gate, item, runs, branches, requirement_id, notes=None, fresh="strict", repos=()) -> None:
     """The `tests` and `regression_test` evidence must cite a valid loome run (`runs`: TR aliases).
 
     The one exception is `exception`: {kind, reason, approved_by, approved_at}, for a repo with no
     registered test command (`no_registered_command`) or tests that run only elsewhere (`remote_only`,
     which still needs a recorded run of the current commit). It is printed with the PASS.
+    With two or more `repos` in the evidence, each needs its own run (the record's `repo` is the repo id)
+    or its own exception (a list of exceptions, each with `repo`).
     """
     aliases = item.get("runs")
     aliases = aliases if isinstance(aliases, list) and aliases and all(isinstance(a, str) for a in aliases) else []
     branches = [b for b in (branches or []) if isinstance(b, str) and b]
-    hint = run_command_hint(item, requirement_id)
     exc = item.get("exception")
+    if len(repos) < 2:
+        _check_repo(gate, item, item.get("repo"), exc, aliases, runs, branches, requirement_id, notes, fresh, None)
+        return
+    excs = exc if isinstance(exc, list) else [exc] if exc is not None else []
+    for repo in repos:
+        mine = [e for e in excs if isinstance(e, dict) and e.get("repo") == repo]
+        try:
+            _check_repo(gate, item, repo, mine[0] if mine else None, aliases, runs, branches, requirement_id,
+                        notes, fresh, repo)
+        except GateError as err:
+            raise GateError("gate", f"{err} [the evidence names {len(repos)} repositories ({', '.join(repos)}) in "
+                                    "fingerprints or specs.reports: each needs its own run, whose `repo` is "
+                                    f"that id, or its own exception with `repo`; this one is {repo}]") from None
+
+
+def _check_repo(gate, item, repo, exc, aliases, runs, branches, requirement_id, notes, fresh, only_repo):
+    hint = run_command_hint({"repo": repo} if repo else {}, requirement_id)
     if exc is not None:
-        _check_exception(gate, item, exc, aliases, runs, branches, notes)
+        _check_exception(gate, repo, exc, aliases, runs, branches, notes, fresh, only_repo)
         return
     require(aliases, f"{gate}: a hand-written 'passed' is not evidence. Run the registered tests with `{hint}`"
                      f" and list the TR alias in {gate}.runs. With no registered test command, or tests that run"
@@ -242,22 +287,28 @@ def check_test_runs(gate, item, runs, branches, requirement_id, notes=None) -> N
     require(runs is not None, f"{gate}: the run records cannot be read, so no run can be accepted")
     found = []
     for alias in aliases:
-        problems = run_problems(runs.get(alias), branches)
+        data = runs.get(alias)
+        if only_repo and isinstance(data, dict) and data.get("repo") != only_repo:
+            found.append(f"{alias}: is a run of repo {data.get('repo')!r}, not {only_repo!r}")
+            continue
+        problems = run_problems(data, branches, fresh=fresh)
         if not problems:
             return
         found.append(f"{alias}: {'; '.join(problems)}")
     raise GateError("gate", f"{gate}: no valid loome test run ({' | '.join(found)}). Run `{hint}`")
 
 
-def _check_exception(gate, item, exc, aliases, runs, branches, notes) -> None:
+def _check_exception(gate, repo, exc, aliases, runs, branches, notes, fresh, only_repo) -> None:
     require(isinstance(exc, dict) and exc.get("kind") in EXCEPTION_KINDS
             and all(isinstance(exc.get(k), str) and exc[k].strip() for k in ("reason", "approved_by", "approved_at")),
             f"{gate}.exception needs kind ({' or '.join(EXCEPTION_KINDS)}), reason, approved_by (the person who "
             "agreed) and approved_at")
     if exc["kind"] == "no_registered_command":
-        repo = item.get("repo")
         require(isinstance(repo, str) and repo, f"{gate}.exception no_registered_command needs {gate}.repo")
-        require(runs is None or runs.registered(repo) is not True,
+        state = runs.registered(repo) if runs is not None else None
+        require(state is not None, f"{gate}.exception no_registered_command cannot be accepted: the project config "
+                                   f"cannot be read, so it is not known that delivery.tests.{repo} has no command")
+        require(state is False,
                 f"{gate}: delivery.tests.{repo} has a registered command, so the tests must run: "
                 f"python3 -B {DELIVERY} test run --repo {repo} --full --for <requirement>")
     else:
@@ -266,15 +317,20 @@ def _check_exception(gate, item, exc, aliases, runs, branches, notes) -> None:
         require(runs is not None, f"{gate}: the run records cannot be read, so no run can be accepted")
         found = []
         for alias in aliases:
-            problems = run_problems(runs.get(alias), branches, remote=True)
+            data = runs.get(alias)
+            if only_repo and isinstance(data, dict) and data.get("repo") != only_repo:
+                found.append(f"{alias}: is a run of repo {data.get('repo')!r}, not {only_repo!r}")
+                continue
+            problems = run_problems(data, branches, remote=True, fresh=fresh)
             if not problems:
                 break
             found.append(f"{alias}: {'; '.join(problems)}")
         else:
             raise GateError("gate", f"{gate}: no valid recorded run ({' | '.join(found)})")
     if notes is not None:
-        notes.append(f"{gate} exception {exc['kind']}: {exc['reason'].strip()} (approved by {exc['approved_by']}, "
-                     f"{exc['approved_at']})")
+        where = f" of {repo}" if only_repo else ""
+        notes.append(f"{gate} exception {exc['kind']}{where}: {exc['reason'].strip()} "
+                     f"(approved by {exc['approved_by']}, {exc['approved_at']})")
 
 
 def _has_result(value) -> bool:
@@ -364,7 +420,8 @@ def read_evidence(path) -> dict:
     return data
 
 
-def check(evidence_path, phase=None, work_type=None, resolve=None, runs=None) -> tuple[bool, str, str]:
+def check(evidence_path, phase=None, work_type=None, resolve=None, runs=None,
+          fresh: str = "strict") -> tuple[bool, str, str]:
     """Return (ok, message, phase) for the gates of `phase` against an evidence file.
 
     The evidence file holds {"requirement_id", "phase", "kind", "branches", "evidence": {gate: item}}.
@@ -388,7 +445,7 @@ def check(evidence_path, phase=None, work_type=None, resolve=None, runs=None) ->
             accept = resolve(data.get("requirement_id"))
         check_gate_contents(phase, evidence, base_dir=Path(evidence_path).parent, work_type=work_type, accept=accept,
                             runs=runs, branches=data.get("branches"), requirement_id=data.get("requirement_id"),
-                            notes=notes)
+                            notes=notes, fresh=fresh)
     except GateError as exc:
         return False, f"BLOCK {phase}: {exc}", phase
     shown = ", ".join(gates_for(phase, work_type, accept)) or "no gates"

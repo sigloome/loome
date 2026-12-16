@@ -9,11 +9,17 @@ and its own store, and drives the real CLI.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(REPO_ROOT / "core" / "delivery-workflow"))
+sys.path.insert(0, str(REPO_ROOT / "core" / "hooks"))
+sys.path.insert(0, str(REPO_ROOT / "install"))
 
 from test_delivery import write_json  # noqa: E402
 from test_testing import TestsTestCase  # noqa: E402
@@ -205,6 +211,120 @@ class ExceptionTests(GateRunTestCase):
                             "--outcome", "failed", "--total", "4", "--passed", "3", "--failed", "1",
                             "--commit", head, "--env", "ci")
         self.assertIn(failing["alias"], self.blocked({"tests": {**item, "runs": [failing["alias"]]}}))
+
+
+class CommitTimeTests(GateRunTestCase):
+    """TG1: committing stays possible after a valid run; claiming a phase stays strict."""
+
+    def setUp(self):
+        super().setUp()
+        import commit_gate
+        self.hook = commit_gate
+        self.state = self.tmp / "state"
+        (self.state / "requirements" / "R1").mkdir(parents=True)
+        patch = mock.patch.dict(os.environ, {"HOME": str(self.home), "LOOME_STATE_ROOT": str(self.state),
+                                             "LOOME_DATA_DB": self.env["LOOME_DATA_DB"],
+                                             "LOOME_DATA_CLI": self.env["LOOME_DATA_CLI"]})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def put_evidence(self, run_alias):
+        body = {"requirement_id": self.it["alias"], "phase": "verified", "branches": ["feat/r1"],
+                "evidence": {"tests": self.passed(runs=[run_alias]), "review": self.passed(),
+                             "render": self.passed(no_ui_reason="none")}}
+        path = self.state / "requirements" / "R1" / "gate-evidence.json"
+        write_json(path, body)
+        return str(path)
+
+    def hook_says(self):
+        return self.hook.decide(f"git -C {self.repo} commit -m next", str(self.tmp))
+
+    def test_two_successive_commits_pass_the_hook_on_one_valid_run(self):
+        run = self.run_tests()
+        evidence = self.put_evidence(run["alias"])
+        for n in (1, 2, 3):
+            self.write(f"src/f{n}.py", f"x = {n}\n")
+            self.git("add", "-A")
+            code, msg = self.hook_says()
+            self.assertEqual(code, 0, f"commit {n}: {msg}")
+            self.commit(f"fix {n}")
+        # Claiming or advancing the phase is still strict about the same stale run.
+        err = self.fails("gate", "check", "--evidence", evidence, code=1, error="gate")
+        self.assertIn("rerun", err["message"])
+
+    def test_the_hook_still_blocks_a_run_that_is_not_on_the_branch_history(self):
+        self.git("checkout", "-q", "-b", "side")
+        self.write("src/side.py", "y = 1\n")
+        self.commit("side")
+        side_run = self.run_tests()
+        self.git("checkout", "-q", "feat/r1")
+        self.put_evidence(side_run["alias"])
+        code, msg = self.hook_says()
+        self.assertEqual(code, 2, msg)
+        self.assertIn("history", msg)
+
+    def test_only_the_commit_entry_point_relaxes_freshness(self):
+        """Claiming a phase (delivery.py gate) and the merge or push checks never pass `fresh`."""
+        callers = [p for p in (REPO_ROOT / "core").rglob("*.py") if "gates.check(" in p.read_text(encoding="utf-8")
+                   or "check_gate.py" in p.read_text(encoding="utf-8")]
+        relaxed = sorted(p.name for p in callers if "fresh=" in p.read_text(encoding="utf-8")
+                         and p.name != "gates.py")
+        self.assertEqual(relaxed, ["check_gate.py"])
+        for name in ("pre_push_check.py", "checks.py", "self_apply.py"):
+            text = next((REPO_ROOT / "core").rglob(name)).read_text(encoding="utf-8")
+            self.assertNotIn("gates.check", text)
+            self.assertNotIn("check_gate", text)
+
+
+class FailClosedAndMultiRepoTests(GateRunTestCase):
+    EXC = ExceptionTests.EXC
+
+    def test_unreadable_config_does_not_accept_no_registered_command(self):
+        import gates
+
+        class Unreadable:
+            def get(self, alias):
+                return None
+
+            def registered(self, repo):
+                return None
+        for runs in (None, Unreadable()):
+            with self.assertRaises(gates.GateError) as ctx:
+                gates.check_test_runs("tests", {"repo": "docs-site", "exception": self.EXC}, runs, ["feat/r1"], "r1")
+            self.assertIn("cannot be read", str(ctx.exception))
+
+    def repos(self, *ids, **item):
+        return self.passed(fingerprints={i: "f" * 8 for i in ids}, **item)
+
+    def test_each_repo_the_evidence_covers_needs_its_own_run_or_exception(self):
+        app = self.forge(repo="app")
+        msg = self.blocked({"tests": self.repos("app", "web", runs=[app])})
+        self.assertIn("web", msg)
+        self.assertIn("fingerprints", msg)
+        exc = {**self.EXC, "repo": "web"}
+        self.assertIn("PASS", self.passes({"tests": self.repos("app", "web", runs=[app], exception=exc)}))
+        web = self.forge(repo="web")
+        self.assertIn("PASS", self.passes({"tests": self.repos("app", "web", runs=[app, web])}))
+        # An exception for a repo that has a registered command is refused (app is registered).
+        bad = {**self.EXC, "repo": "app"}
+        self.assertIn("registered", self.blocked({"tests": self.repos("app", "web", runs=[web], exception=bad)}))
+
+    def test_single_repo_evidence_needs_no_new_field(self):
+        self.assertIn("PASS", self.passes({"tests": self.repos("app", runs=[self.forge()])}))
+        self.assertIn("PASS", self.passes({"tests": self.passed(runs=[self.forge()])}))
+
+
+class ChangedDuringRunTests(GateRunTestCase):
+    def test_a_tree_or_head_that_moves_while_the_tests_run_is_not_a_pass(self):
+        cmd = f"{sys.executable} -B -m unittest {{files}}"
+        for tail in ("echo more >> tests/test_mall.py",
+                     "git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m moved"):
+            self.write_config(commands={"files": f"{cmd} && {tail}", "full": cmd})
+            run = self.run_tests()
+            self.assertEqual(run["outcome"], "error", tail)
+            self.assertTrue(self.data_cli("get", run["alias"])["data"]["changed_during_run"])
+            self.assertIn("while the tests ran", self.blocked({"tests": self.passed(runs=[run["alias"]])}))
+            self.git("checkout", "-q", "--", ".")
 
 
 if __name__ == "__main__":

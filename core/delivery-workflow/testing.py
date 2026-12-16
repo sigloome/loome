@@ -314,6 +314,15 @@ def current_branch(root: Path) -> str | None:
     return None if name in ("", "HEAD") else name
 
 
+def tracked_state(root: Path) -> tuple:
+    """HEAD and the tracked changes (untracked files excluded: a suite may write artifacts)."""
+    try:
+        return (git(root, "rev-parse", "HEAD").strip(), git(root, "status", "--porcelain", "--untracked-files=no"),
+                git(root, "diff", "HEAD"))
+    except TestsError:
+        return (None, "", "")
+
+
 def head_commit(root: Path) -> tuple[str | None, bool]:
     try:
         commit = git(root, "rev-parse", "HEAD").strip()
@@ -623,6 +632,7 @@ def run(conf, db, sel: dict, *, verifies: list[str], expect: str, by: str | None
     rc = repo_config(conf, sel["repo"])
     root = Path(sel["root"])
     commit, dirty = head_commit(root)
+    before = tracked_state(root)
     started = time.time()
     started_at = iso(started)
     # Own process group, so a timeout stops the whole command, not only the shell.
@@ -641,6 +651,11 @@ def run(conf, db, sel: dict, *, verifies: list[str], expect: str, by: str | None
     duration = round(time.time() - started, 3)
     counts = parse_counts(rc.get("count"), output)
     outcome = outcome_of(code, counts, timed_out)
+    # The record names the commit and tree the run started on; if they moved, it proves nothing.
+    drifted = tracked_state(root) != before
+    if drifted:
+        outcome = "error"
+        output += "\n[loome: HEAD or the tracked files changed while the tests ran]"
     data = {"repo": sel["repo"], "mode": sel["mode"], "items": sel.get("items", []), "base": sel.get("base"),
             "files": sel.get("files", []), "command": sel["command"], "exit_code": code, "counts": counts,
             "outcome": outcome, "expect": expect, "commit": commit, "dirty": dirty,
@@ -648,6 +663,8 @@ def run(conf, db, sel: dict, *, verifies: list[str], expect: str, by: str | None
             "source": "run", "root": str(root), "branch": current_branch(root),
             "started_at": started_at, "ended_at": iso(time.time()),
             "duration_s": duration, "output_tail": output.splitlines()[-TAIL_LINES:]}
+    if drifted:
+        data["changed_during_run"] = True
     for extra_key in ("sel_reasons", "unmapped", "quarantined", "risk_tags_hit"):
         if sel.get(extra_key):
             data[extra_key] = sel[extra_key]
