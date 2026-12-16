@@ -212,7 +212,7 @@ class TickTests(TickBase):
     def test_review_gate_ac11_a_loome_branch_is_self_applied_never_only_accepted(self):
         """[REVIEW-GATE.AC11] loome's own repository keeps its path (D-4ba728c7, D-2d0de44c), also when it fails."""
         self.item_row("r1", "ready")
-        self.tick(self_apply=lambda *_a: {"ok": False, "code": "safety_guard", "detail": "x"},
+        self.tick(self_apply=lambda *_a: {"ok": False, "code": "check_failed", "detail": "x"},
                   accept=lambda *_a: self.fail("accept must not run"))
         self.assertEqual(len(self.open_items("H4")), 1)
 

@@ -1,4 +1,5 @@
-"""Apply a finished autopilot branch of loome's own repository (decisions D-4ba728c7, D-2d0de44c).
+"""Apply a finished autopilot branch of loome's own repository (decisions D-4ba728c7, D-2d0de44c,
+D-17137585).
 
 When an autopilot run's repository is the loome source checkout, its branch is applied instead of
 waiting for the owner's acceptance (H4): rebase onto `main` in a temporary worktree, run
@@ -7,9 +8,9 @@ waiting for the owner's acceptance (H4): rebase onto `main` in a temporary workt
 (`install --user` from the checkout, `doctor`, `sync`), as AGENTS.md "Apply after merge" describes.
 A host setting that is not loome's is kept and named in the result (`install`).
 `main` must be checked out, clean and equal to `origin/main`, also after the check and after the
-review. A branch that changes a safety-relevant path (`SAFETY_PATHS`) is never applied. Every failure
-returns a code and detail; the tick then opens H4 with that reason. `delivery.py self-apply <branch>`
-runs the same path for a branch finished in a session (`for_command`).
+review. Safety-relevant paths (`SAFETY_PATHS`) do not stop a branch; the result names the changed ones
+(`safety_paths`). Every failure returns a code and detail; the tick then opens H4 with that reason.
+`delivery.py self-apply <branch>` runs the same path for a branch finished in a session (`for_command`).
 
 Standard library only. Every command goes through `run`, so tests can replace it.
 """
@@ -33,7 +34,7 @@ PASS_LINE = "dev/check.sh: PASS"
 BLOCKED = "install blocked; nothing was changed"  # the installer's word that a conflict stopped it unwritten
 KEPT = "non-hook conflict left unchanged: "  # the installer's note for a host setting it does not own
 
-# Paths (fnmatch, `*` also crosses `/`) whose change keeps the owner's acceptance question.
+# Paths (fnmatch, `*` also crosses `/`) whose change the result names, so the report can tell the owner.
 SAFETY_PATHS = (
     "core/hooks/*",                    # hook scripts (secret_guard, rm_guard, commit_gate, ...) and pointers.json
     "core/formats/hooks-json/*",
@@ -58,7 +59,7 @@ SAFETY_PATHS = (
     "*secret*",                        # secret handling (secrets.py, secret_guard.py, ...)
     "*credential*",
     "core/delivery-workflow/signals.py",  # sensitive-data detection (G1)
-    "core/delivery-workflow/self_apply.py",  # this guard
+    "core/delivery-workflow/self_apply.py",  # this command
     "core/delivery-workflow/apply_review.py",  # the independent review gate
     "core/delivery-workflow/acceptance.py",  # whether a person or loome accepts
     "dev/bench/arms/*",                # copies the owner's permission rules and reads secrets for bench arms
@@ -82,7 +83,7 @@ def is_loome_checkout(path: str | Path) -> bool:
     return (p / "install" / "loome.py").is_file() and (p / "core" / "router.md").is_file()
 
 
-def guard_hits(paths: list[str]) -> list[str]:
+def safety_relevant(paths: list[str]) -> list[str]:
     """The changed paths that are safety-relevant."""
     return [p for p in paths if any(fnmatch.fnmatchcase(p, pat) for pat in SAFETY_PATHS)]
 
@@ -151,6 +152,7 @@ def install(repo: Path, installed: Path, run: Runner) -> dict:
 def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | None = None) -> dict:
     """Rebase, check, review, fast-forward, push and reinstall. `{"ok": True, "sha": ...}` or a failure
     (`code`, `detail`; `sha` once `main` moved; `review`, the kept verdict; `check`, the check's PASS line;
+    `safety_paths`, the safety-relevant files it changes, from a clean review on;
     `branch_kept`, whether the local branch is still there). Nothing is forced; a failure leaves `main` as is
     unless the code says it was merged."""
     repo = Path(repo)
@@ -189,15 +191,13 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
         if rebased.returncode != 0:
             git("rebase", "--abort", cwd=wt)
             return _fail("rebase_conflict", _tail(rebased))
-        # Fixed before the branch's own tests run: what is guarded, reviewed and merged is this commit.
+        # Fixed before the branch's own tests run: what is reviewed and merged is this commit.
         sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
-        # No rename detection and NUL-separated: a moved or oddly named file cannot slip past the guard.
+        # No rename detection and NUL-separated: a moved or oddly named file is still named.
         changed = git("diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", f"{base}..{sha}", cwd=wt)
         if changed.returncode != 0:
             return _fail("diff_failed", _tail(changed))
-        hits = guard_hits([p for p in changed.stdout.split("\0") if p])
-        if hits:
-            return _fail("safety_guard", "changes safety-relevant paths: " + ", ".join(hits), paths=hits)
+        safety = safety_relevant([p for p in changed.stdout.split("\0") if p])
         check = run(["sh", str(wt / "dev" / "check.sh"), "--changed", base], CHECK_TIMEOUT)
         if check.returncode != 0 or PASS_LINE not in (check.stdout or ""):
             return _fail("check_failed", _tail(check))
@@ -207,7 +207,8 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
         reviewed = review_gate(repo, base, sha)
         if reviewed.get("ok") is not True:
             return reviewed
-        kept = {"review": reviewed["review"], "check": next(ln for ln in check.stdout.splitlines() if PASS_LINE in ln)}
+        kept = {"review": reviewed["review"], "check": next(ln for ln in check.stdout.splitlines() if PASS_LINE in ln),
+                "safety_paths": safety}
         problem = moved(base)  # and the review too: only what was reviewed, onto what it was reviewed against
         if problem:
             return {**problem, **kept}

@@ -143,19 +143,24 @@ class ApplyTests(Base):
         self.assertEqual(self.reinstall_calls(), [])
         self.assertNotEqual(git(self.repo, "branch", "--list", "autopilot/x"), "")  # kept for the owner
 
-    def test_self_apply_ac3_safety_relevant_paths_trip_the_guard(self):
-        """[SELF-APPLY.AC3] a branch touching a hook, permission rules or secret handling is never applied."""
-        before = git(self.repo, "rev-parse", "main")
+    def test_self_apply_ac3_safety_relevant_paths_are_applied_and_named(self):
+        """[SELF-APPLY.AC3] D-17137585: a checked and reviewed branch touching a hook is applied like any other,
+        and the result names the safety-relevant files, also when a step after the merge fails."""
         self.branch(files=(("core/hooks/rm_guard.py", "x = 1\n"), ("b.txt", "y\n")))
         out = self.apply()
-        self.assertEqual(out["code"], "safety_guard", out)
-        self.assertEqual(out["paths"], ["core/hooks/rm_guard.py"])
-        self.assertIn("core/hooks/rm_guard.py", out["detail"])
-        self.assertEqual((git(self.repo, "rev-parse", "main"), self.origin_main()), (before, before))
-        self.assertFalse(any(c[:2] == ["sh", str(self.repo / "dev" / "check.sh")] for c in self.calls))
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["safety_paths"], ["core/hooks/rm_guard.py"])
+        self.assertEqual(self.origin_main(), out["sha"])
+        self.assertEqual(len(self.stub.launches()), 1)
+        self.branch(name="autopilot/plain", files=(("d.txt", "y\n"),))
+        self.assertEqual(self.apply("autopilot/plain")["safety_paths"], [])
+        self.branch(name="autopilot/stopped", files=(("core/hooks/new.py", "x = 2\n"),))
+        self.fail_step = "sync"
+        out = self.apply("autopilot/stopped")
+        self.assertEqual((out["code"], out["safety_paths"]), ("sync_failed", ["core/hooks/new.py"]))
 
-    def test_self_apply_ac3_moving_a_guarded_file_still_trips_the_guard(self):
-        """[SELF-APPLY.AC3] a rename out of a guarded path, or an odd file name, cannot slip past the guard."""
+    def test_self_apply_ac3_moving_a_safety_relevant_file_is_still_named(self):
+        """[SELF-APPLY.AC3] a rename out of a safety-relevant path, or an odd file name, cannot hide the change."""
         git(self.repo, "checkout", "-q", "main")
         (self.repo / "core/hooks").mkdir(parents=True)
         (self.repo / "core/hooks/rm_guard.py").write_text("a\nb\nc\nd\n", encoding="utf-8")
@@ -168,12 +173,12 @@ class ApplyTests(Base):
         git(self.repo, "commit", "-q", "-m", "move")
         git(self.repo, "checkout", "-q", "main")
         out = self.apply("autopilot/mv")
-        self.assertEqual(out["code"], "safety_guard", out)
-        self.assertEqual(sorted(out["paths"]), ["core/hooks/rm_guard.py", "core/hooks/é x.py"])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(sorted(out["safety_paths"]), ["core/hooks/rm_guard.py", "core/hooks/é x.py"])
 
-    def test_self_apply_ac3_guard_paths(self):
+    def test_self_apply_ac3_safety_relevant_list(self):
         """[SELF-APPLY.AC3] which paths count as safety-relevant."""
-        hits = self_apply.guard_hits([
+        hits = self_apply.safety_relevant([
             "core/hooks/secret_guard.py", "core/hooks/pointers.json", "adapters/git/hooks/pre-push",
             "adapters/claude-code/permissions.json", "core/permissions.json", "install/loome_install/permissions.py",
             "adapters/claude-code/pointers.json", "adapters/codex/adapter.py", "adapters/claude-code/runner/claude_runner.py",
@@ -184,7 +189,7 @@ class ApplyTests(Base):
             "install/loome_install/restore.py", "install/loome_install/sync.py",
             "core/delivery-workflow/apply_review.py"])
         self.assertEqual(len(hits), 23)
-        self.assertEqual(self_apply.guard_hits([
+        self.assertEqual(self_apply.safety_relevant([
             "core/delivery-workflow/autopilot.py", "README.md", "core/skills/reviewing-changes/SKILL.md",
             "dev/tests/test_init.py", "core/workflow/plugins.py"]), [])
 
@@ -375,14 +380,15 @@ class CommandTests(Base):
         self.assertTrue(env["data"]["review"])
         self.assertEqual(self.reinstall_calls(), [["install", "--user"], ["doctor"], ["sync"]])
 
-    def test_self_apply_ac16_command_keeps_the_guard_and_the_review(self):
-        """[SELF-APPLY.AC16] a refusal exits 1 with the gate's code and leaves main and origin alone."""
+    def test_self_apply_ac16_command_names_safety_paths_and_keeps_the_review(self):
+        """[SELF-APPLY.AC16] a safety-relevant branch is applied and named; a refusal exits 1 with the gate's
+        code and leaves main and origin alone, whatever the branch changes."""
+        self.branch(name="feat/rules", files=(("core/permissions.json", "{}\n"),))
+        code, env = self.command("feat/rules")
+        self.assertEqual((code, env["ok"]), (0, True), env)
+        self.assertEqual(env["data"]["safety_paths"], ["core/permissions.json"])
         before = self.origin_main()
-        self.branch(name="feat/guarded", files=(("core/permissions.json", "{}\n"),))
-        code, env = self.command("feat/guarded")
-        self.assertEqual((code, env["ok"], env["error"]["code"]), (1, False, "safety_guard"))
-        self.assertEqual(env["error"]["paths"], ["core/permissions.json"])
-        self.branch(name="feat/reviewed")
+        self.branch(name="feat/reviewed", files=(("core/hooks/x.py", "x\n"),))
         self.stub.behave("say('no verdict')")
         code, env = self.command("feat/reviewed")
         self.assertEqual((code, env["error"]["code"]), (1, "review_malformed"))
@@ -430,7 +436,7 @@ class CommandTests(Base):
         commands = json.loads((REPO / "core" / "permissions.json").read_text(encoding="utf-8"))["commands"]
         self.assertNotIn(rule, commands["allow"])
         self.assertIn(["git", "push"], commands["ask"])
-        self.assertEqual(self_apply.guard_hits(["core/environments/local.json"]), ["core/environments/local.json"])
+        self.assertEqual(self_apply.safety_relevant(["core/environments/local.json"]), ["core/environments/local.json"])
 
 
 class ReviewTests(Base):
@@ -483,6 +489,12 @@ class ReviewTests(Base):
         self.assertIn(out["review"], out["detail"])
         self.assertLess(len(out["detail"]), 2000)
         self.assertEqual(len(self.record(out)["verdict"]["must_fix"]), 11)
+
+    def test_self_apply_ac10_must_fix_findings_stop_a_safety_relevant_branch(self):
+        """[SELF-APPLY.AC10] D-17137585 drops the owner's confirmation, not the review."""
+        self.branch(files=(("core/hooks/rm_guard.py", "x = 1\n"),))
+        self.stub.behave('say(verdict(must_fix=[{"location": "core/hooks/rm_guard.py:1", "issue": "guard is off"}]))')
+        self.refused("review_must_fix")
 
     def test_self_apply_ac11_every_review_problem_fails_closed(self):
         """[SELF-APPLY.AC11] quota, crash, missing, malformed, incomplete or mismatched verdicts never merge."""
@@ -617,12 +629,9 @@ class ReviewTests(Base):
         self.assertTrue(out["ok"], out)
         self.assertTrue((self.repo / "b.txt").is_file())  # the real commit was merged into the checkout
 
-    def test_self_apply_ac13_guard_or_check_failure_launches_no_reviewer(self):
-        """[SELF-APPLY.AC13] review quota is spent only on a branch that passed the guard, the check and the re-check."""
-        self.branch(files=(("core/hooks/x.py", "x\n"),))
-        self.refused("safety_guard")
-        git(self.repo, "branch", "-D", "autopilot/x")
-        self.branch(files=(("FAIL", "x\n"),))
+    def test_self_apply_ac13_check_failure_launches_no_reviewer(self):
+        """[SELF-APPLY.AC13] review quota is spent only on a branch that passed the check and the re-check."""
+        self.branch(files=(("FAIL", "x\n"), ("core/hooks/x.py", "x\n")))
         self.refused("check_failed")
         git(self.repo, "branch", "-D", "autopilot/x")
         self.branch()

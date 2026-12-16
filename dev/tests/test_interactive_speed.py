@@ -58,11 +58,11 @@ class InteractiveSpeedTests(unittest.TestCase):
         self.assertNotIn("sessions the user asked for", delegation)
 
     def test_verified_branches_merge_without_asking(self):
-        """[IT-2e6c51a1.AC2] The merge rule reaches every session, with its safety-path exception."""
+        """[IT-2e6c51a1.AC2] The merge rule reaches every session, with no safety-path exception (D-17137585)."""
         for source in (self._rules(), (CORE / "rules/asking-the-user.md").read_text()):
             self.assertIn("verified branch", source)
             self.assertIn("`self-apply`", source)
-            self.assertIn("safety paths", source)
+            self.assertIn("safety paths included", source)
         self.assertIn("merge authority", (CORE / "rules/delegation.md").read_text())
 
     def test_cli(self):

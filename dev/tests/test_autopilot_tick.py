@@ -906,13 +906,28 @@ class FinishedTests(Base):
         self.assertEqual({k: out["applied"][0].get(k) for k in notes}, notes)
         self.assertEqual(self.row("r1")["start_args"]["autopilot"]["install"], notes)
 
-    def test_ap_tick_self_apply_failure_or_guard_opens_h4_saying_why(self):
-        """[SELF-APPLY.AC8] a failed apply, a tripped guard or a raising hook falls back to H4, whose body says why."""
+    def test_ap_tick_names_the_safety_paths_of_an_applied_branch(self):
+        """[SELF-APPLY.AC8] D-17137585: no H4 for a safety-relevant branch; the tick's result and the row name the files.
+        When a step after the merge fails, the H4 body names them."""
+        paths = ["core/hooks/rm_guard.py"]
+        self.item_row("r1", "ready", branch="autopilot/a")
+        out = self.tick(self_apply=lambda _r, _b: {"ok": True, "sha": "a" * 40, "safety_paths": paths})
+        self.assertEqual(out["applied"], [{"run_id": "r1", "sha": "a" * 40, "safety_paths": paths}])
+        self.assertEqual(self.row("r1")["start_args"]["autopilot"]["safety_paths"], paths)
+        self.assertEqual(self.open_items("H4"), [])
+        self.item_row("r2", "ready", branch="autopilot/b")
+        self.tick(self_apply=lambda _r, _b: {"ok": False, "code": "sync_failed", "detail": "x", "sha": "b" * 40,
+                                             "safety_paths": paths})
+        self.assertIn("Safety-relevant paths changed: core/hooks/rm_guard.py", self.open_items("H4")[0]["body"])
+        self.assertEqual(self.row("r2")["start_args"]["autopilot"]["safety_paths"], paths)
+
+    def test_ap_tick_self_apply_failure_opens_h4_saying_why(self):
+        """[SELF-APPLY.AC8] a failed apply or a raising hook falls back to H4, whose body says why."""
         self.item_row("r1", "ready", branch="autopilot/a")
         self.item_row("r2", "ready", branch="autopilot/b")
         self.item_row("r3", "ready", branch="autopilot/c")
         results = {
-            "autopilot/a": {"ok": False, "code": "safety_guard", "detail": "changes safety-relevant paths: core/hooks/rm_guard.py"},
+            "autopilot/a": {"ok": False, "code": "check_failed", "detail": "2 tests failed"},
             "autopilot/b": {"ok": False, "code": "sync_failed", "detail": "NEEDS YOU", "sha": "def456"}}
 
         def hook(_r, b):
@@ -923,7 +938,7 @@ class FinishedTests(Base):
         self.assertEqual(out["applied"], [])
         bodies = sorted(i["body"] for i in self.open_items("H4"))
         self.assertEqual(len(bodies), 3)
-        self.assertIn("not applied automatically: safety_guard (changes safety-relevant paths: core/hooks/rm_guard.py)",
+        self.assertIn("not applied automatically: check_failed (2 tests failed)",
                       next(b for b in bodies if "autopilot/a" in b))
         self.assertIn("merged to main as def456, but applying it stopped: sync_failed (NEEDS YOU)",
                       next(b for b in bodies if "autopilot/b" in b))

@@ -66,7 +66,7 @@ Run status (one column, §5): `queued` → `running` → `waiting` (human or quo
 | H1 | intake triage | accept / defer / decline / duplicate | `triage_decision` | none; stays `new` |
 | H2 | pre-run plan | actions above the ceiling | `permission_admin` | skip those actions, run the rest |
 | H3 | during a run | choice, denial, hard gate | `clarification` / `permission_admin` / `outbound_confirm` | reversible: the recommendation; hard gate: "do not" |
-| H4 | branch ready | acceptance, where the review gate is `required` or loome's own acceptance was not clean (a loome branch: only when self-apply fails, its safety guard trips or its independent review is not clean) | `acceptance_release` | keep waiting |
+| H4 | branch ready | acceptance, where the review gate is `required` or loome's own acceptance was not clean (a loome branch: only when self-apply fails or its independent review is not clean; safety paths are named, not asked about, D-17137585) | `acceptance_release` | keep waiting |
 | H5 | merge / release | push, merge, deploy | `acceptance_release` | keep waiting |
 | H6 | resume | interrupted run cannot be resumed safely | `permission_admin` | `answer and continue` (recommended) when the run asks something and can be resumed (offered, not recommended, when only its last message is known); `save and remove` (else recommended) or `keep folder` for an item run (`manual`); a repro run keeps `keep waiting` |
 

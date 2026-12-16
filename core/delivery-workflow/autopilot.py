@@ -25,7 +25,7 @@ interrupted row; `stop` marks a running row `manual` (code `stopped`) before it 
 
 A ready branch of loome's own repository is applied by the `self_apply` hook (self_apply.py,
 D-4ba728c7) instead of waiting for acceptance, once its check and an independent review pass
-(D-2d0de44c); H4 opens only when one of them, the guard or a later step stops it. A branch of another
+(D-2d0de44c); H4 opens only when one of them or a later step stops it. A branch of another
 repository is accepted by the `accept` hook (acceptance.py) when its iteration's review gate is `auto`:
 the verdict is recorded and nothing is merged; H4 opens when a person accepts or the verdict is not clean.
 
@@ -353,6 +353,8 @@ class _Items:
         elif applied.get("sha"):
             state = (f"It was merged to main as {applied['sha']}, but applying it stopped: {applied.get('code')}"
                      f" ({applied.get('detail') or '-'}). Finish or undo that step by hand."
+                     + (f" Safety-relevant paths changed: {', '.join(applied['safety_paths'])}."
+                        if applied.get("safety_paths") else "")
                      + (f" {folder[0].upper()}{folder[1:]}" if folder else ""))
         else:
             state = (f"It was not applied automatically: {applied.get('code')} ({applied.get('detail') or '-'}); "
@@ -2031,7 +2033,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
     committed. A ready branch of loome's own repository is applied by `self_apply`
-    instead (D-4ba728c7, D-2d0de44c); H4 opens only when its guard, check, review or a later step
+    instead (D-4ba728c7, D-2d0de44c); H4 opens only when its check, review or a later step
     stops it. Another repository's branch goes to `accept`; H4 opens when a person accepts it or the
     verdict is not clean. Quota-waiting
     rows are `quota_runs`' and never touched here."""
@@ -2076,6 +2078,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     for res in (applied, accepted):
                         if res and res.get("review"):  # the kept verdict, relative to the state root
                             ap["review"] = res["review"]
+                    if applied and applied.get("safety_paths"):  # merged without asking; kept so it can be reported
+                        ap["safety_paths"] = applied["safety_paths"]
                     folder = None
                     if _inside(sr, row.get("worktree")):  # uncommitted leftovers are saved first (D-0795a2fe)
                         if _remove_clone(sr, row, ap, out, lambda: None, brought_back=True):  # row is written below
@@ -2090,6 +2094,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         notes = {k: applied[k] for k in ("host_settings_kept", "doctor_problems") if applied.get(k)}
                         if notes:  # what the install left alone in the host's settings
                             ap["install"] = notes
+                        if applied.get("safety_paths"):
+                            notes = {**notes, "safety_paths": applied["safety_paths"]}
                         out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"], **notes})
                     elif accepted is not None and accepted.get("ok"):
                         ap["accepted"] = "agent"
