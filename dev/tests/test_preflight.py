@@ -694,6 +694,8 @@ class FetchGuards(FetchFailureTest):
                 mock.patch.object(env_health, "clear", side_effect=OSError("lock")):
             out = self.go(repo, NOW)
         self.assertEqual(len(self.launched), 1, out)
+
+    def test_a_failing_report_still_skips_the_item(self):
         bad = self.make_repo(name="bad")
         subprocess.run(["git", "-C", str(bad), "remote", "set-url", "origin", str(self.tmp / "gone.git")], check=True)
         with mock.patch.object(env_health, "report", side_effect=OSError("lock")):
