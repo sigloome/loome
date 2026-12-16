@@ -687,6 +687,110 @@ class MessagesAndRestarts(tick_tests.Base):
         self.assertEqual((ap["crash_attempts"], ap.get("restart_attempt")), (1, True))
 
 
+class MessageFlows(tick_tests.Base):
+    """PF17: each message is delivered exactly once or held, and the host's error stays visible."""
+
+    def messages(self, rid):
+        inbox = autopilot._inbox(self.sr, rid)
+        return {"plain message": ("note.msg", "plain note"),
+                "owner answer": (f"{autopilot.ANSWER_FILE}H-1.msg", "the owner answers")}, inbox
+
+    def row_with(self, rid, status, name, **fields):
+        table, inbox = self.messages(rid)
+        fname, text = table[name]
+        path = inbox / fname
+        if not path.exists():
+            autopilot._write_private(path, text)
+        sa = {"autopilot": {"delivering": [str(path)], "launcher": {"pid": 1}}}
+        self.mk(rid, status, host="h", pool="pa", start_args=sa, **fields)
+        self.store().set_fields(rid, pid=4242)  # the agent was spawned
+        return path
+
+    def settle(self):
+        out = {"held_messages": [], "messages": []}
+        autopilot._settle_messages(self.sr, self.store(), out)
+        autopilot._messages(self.sr, self.store(), out)
+        return out
+
+    def names(self):
+        return ("plain message", "owner answer")
+
+    def test_flow_crash_accepted_delivers_once(self):
+        for name in self.names():
+            with self.subTest(name):
+                path = self.row_with(f"a-{name[:3]}", "ready", name)
+                self.settle()
+                self.assertFalse(path.exists())
+                self.assertEqual(self.row(f"a-{name[:3]}")["status"], "ready")
+
+    def test_flow_crash_rejected_holds_the_message_and_shows_the_error(self):
+        for name in self.names():
+            with self.subTest(name):
+                rid = f"r-{name[:3]}"
+                path = self.row_with(rid, "manual", name, error_code="model_not_found")
+                sa = self.row(rid)["start_args"]
+                sa["last_result"] = {"text": "", "error": {"code": "model_not_found", "message": "rejected"}}
+                self.store().set_fields(rid, start_args=sa)
+                self.settle()
+                row = self.row(rid)
+                self.assertEqual((row["status"], row["error_code"]), ("manual", "model_not_found"))
+                self.assertTrue(path.exists())
+
+    def test_flow_restart_with_a_quota_stop_delivers_once(self):
+        for name in self.names():
+            with self.subTest(name):
+                rid = f"q-{name[:3]}"
+                path = self.row_with(rid, "waiting", name, wait_reason="quota")
+                self.settle()
+                self.assertFalse(path.exists())
+
+    def test_flow_restart_rejected_then_accepted_delivers_once(self):
+        for name in self.names():
+            with self.subTest(name):
+                rid = f"x-{name[:3]}"
+                path = self.row_with(rid, "waiting", name, wait_reason="environment")
+                self.settle()
+                self.assertTrue(path.exists())  # the restart's prompt file carries it; the files wait for the end
+                self.assertEqual(self.row(rid)["start_args"]["autopilot"].get("delivering"), [str(path)])
+                self.assertEqual(self.row(rid)["status"], "waiting")  # not requeued with a second copy
+                self.store().set_fields(rid, status="ready", wait_reason=None)
+                self.settle()
+                self.assertFalse(path.exists())  # settled once, when the relaunch ended
+                self.assertEqual(self.row(rid)["status"], "ready")
+
+    def test_flow_restart_rejected_up_to_the_cap_stays_manual_with_the_host_error(self):
+        for name in self.names():
+            with self.subTest(name):
+                rid = f"c-{name[:3]}"
+                path = self.row_with(rid, "waiting", name, wait_reason="environment")
+                self.settle()
+                sa = self.row(rid)["start_args"]
+                sa["last_result"] = {"text": "", "error": {"code": None, "message": "rejected by the host"}}
+                self.store().set_fields(rid, status="manual", wait_reason=None, error_code="environment_rejected",
+                                        start_args=sa)
+                self.settle()
+                row = self.row(rid)
+                self.assertEqual((row["status"], row["error_code"]), ("manual", "environment_rejected"))
+                self.assertIn("rejected by the host", json.dumps(row["start_args"]["last_result"]))
+                self.assertTrue(path.exists())
+                self.assertTrue(row["start_args"]["autopilot"].get("hold_messages"))
+
+
+class MinorFour(tick_tests.Base):
+    def test_a_crash_resume_clears_a_stale_restart_marker(self):
+        wt = self.make_worktree(self.make_repo())
+        sa = {"cwd": str(wt), "task_type": "implement", "prompt_file": "p", "autopilot": {"restart_attempt": True}}
+        self.mk("i", "interrupted", host="h", pool="pa", session_id="s", worktree=str(wt), branch="autopilot/x",
+                start_args=sa)
+        self.tick(now=NOW)
+        self.assertNotIn("restart_attempt", self.row("i")["start_args"]["autopilot"])
+
+    def test_unknown_scheduling_config_opens_no_pool_item(self):
+        env_health.report(self.sr, "pool:codex", "config", "logged_out", "check", NOW, {})
+        autopilot._environment_items(self.sr, autopilot._Items(self.sr, {}, NOW), None, NOW + MIN, {})
+        self.assertEqual(self.open_items("H6"), [])
+
+
 class FetchGuards(FetchFailureTest):
     def test_a_health_store_error_never_fails_the_repository_work(self):
         repo = self.make_repo()
@@ -755,6 +859,7 @@ class RoundThree(PreflightBase):
 
     def test_pf12_a_resumed_session_that_keeps_being_rejected_goes_manual_with_the_host_error(self):
         rid = self.stop_for_quota()["run"]["run_id"]
+        before = self.store().get_run(rid)["model"]
         self.cfg["pools"]["pa"]["model"] = "m-new"  # the session keeps its old model; it is never switched silently
         at = NOW + 3 * datetime.timedelta(hours=1)
         for _ in range(8):
@@ -767,7 +872,7 @@ class RoundThree(PreflightBase):
             at += datetime.timedelta(hours=1)
         row = self.store().get_run(rid)
         self.assertEqual((row["status"], row["error_code"], row["session_id"]), ("manual", "environment_rejected", "sess-1"))
-        self.assertEqual(row["model"], self.store().get_run(rid)["model"])
+        self.assertEqual(row["model"], before)
         self.assertIn("rejected", self.error_text(rid))
 
     def test_a_launch_that_worked_resets_the_row_counters(self):
@@ -839,8 +944,10 @@ class RoundThree(PreflightBase):
             row = self.row(self.start(pool="pa"))
         self.assertEqual(row["status"], "ready")
 
+    def test_a_restart_launch_into_a_failing_pool_gives_the_crash_attempt_back(self):
         rid = self.mk_claimed()
         row = self.store().get_run(rid)
+        self.assertEqual(row["start_args"]["autopilot"]["crash_attempts"], 1)  # the tick charged it
         sa = dict(row["start_args"])
         sa["autopilot"] = {**sa["autopilot"], "restart_attempt": True}
         self.store().set_fields(rid, start_args=sa, session_id=None)
