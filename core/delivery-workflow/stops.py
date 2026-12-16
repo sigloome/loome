@@ -253,8 +253,12 @@ def _adapter_file(name: str, adapters_root: Path | None = None) -> Path:
     return found[0]
 
 
+def _watchdog_config(adapters_root: Path | None = None) -> Any:
+    return json.loads(_adapter_file("watchdog.json", adapters_root).read_text(encoding="utf-8"))
+
+
 def resumable_states(adapters_root: Path | None = None) -> set[str]:
-    data = json.loads(_adapter_file("watchdog.json", adapters_root).read_text(encoding="utf-8"))
+    data = _watchdog_config(adapters_root)
     states = data.get("resumable_states") if isinstance(data, dict) else None
     if not isinstance(states, list) or not all(isinstance(s, str) for s in states):
         raise StopsError("stops/watchdog.json needs a `resumable_states` list", "invalid")
@@ -390,15 +394,17 @@ def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root
 
 def precheck(sr: Path, *, db: str | None = None, adapters_root: Path | None = None) -> dict:
     """{blocked, resume_cap}: `blocked` only when a watchdog run could not resume anything, whatever
-    state the host's session list reports, so every bound session counts as resumable. Records no
-    resume. Raises when that cannot be told; the caller then lets the run start."""
+    state the host's session list reports, so every bound session the list can report counts as
+    resumable (`listed_id_prefix`: how its ids begin; without it, any id). Records no resume. Raises when that cannot be told; the caller then lets the run start."""
     if store.index_stale(sr):  # the run being skipped would refresh it, which can give an issue its criteria
         refresh_index(sr, index_records(Data(db)))
     state = sorted(resumable_states(adapters_root))[0]
+    prefix = str(_watchdog_config(adapters_root).get("listed_id_prefix") or "")
     ids = [i for issue in store.load_issues(sr).values() for b in issue["sessions"]
-           for i in (b.get("desktop_session"), *(b.get("ids") or [])) if i]
+           for i in (b.get("desktop_session"), *(b.get("ids") or [])) if i and i.startswith(prefix)]
     out = watchdog(sr, [f"{i}={state}" for i in ids], adapters_root=adapters_root)
-    unsure = any(s["reason"] in ("state_unknown", "scheduler_unknown") for s in out["skipped"])
+    unsure = any(s["reason"] == "scheduler_unknown"
+                 or (s["reason"] == "state_unknown" and s["session"].startswith(prefix)) for s in out["skipped"])
     return {"blocked": not out["resume"] and not unsure,
             "resume_cap": sorted({s["issue"] for s in out["skipped"] if s["reason"] == "resume_cap"})}
 

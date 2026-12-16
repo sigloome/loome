@@ -2241,7 +2241,7 @@ def run_stops(a):
         indexed = stops_mod.refresh_index(sr, stops_mod.index_records(data_mod.Data(a.db)))
         return {"index": indexed, **stops_mod.backfill(sr, days=a.days)}
     if a.stcmd == "watchdog":
-        if st.index_stale(sr):  # the scheduled task keeps the index fresh for the hooks, which start no process
+        if st.index_stale(sr):  # the scheduled task keeps the index fresh for the hooks (only its pre-check reads the store)
             try:
                 stops_mod.refresh_index(sr, stops_mod.index_records(data_mod.Data(a.db)))
             except Exception:  # noqa: BLE001 - a stale index only delays automatic binding

@@ -1551,8 +1551,20 @@ class WatchdogPrecheckTests(Case):
         self.judge("stop", self.stop("Which contract applies?", session="s-second"))
         self.assert_blocked()
 
-    def test_session_without_a_desktop_id_passes(self):
+    def test_only_ids_the_session_list_can_report_count(self):
+        """[IT-1f658571.AC1] a binding known only by a hook id (another host's session) can never be
+        resumed; one holding a listed id among its `ids` can. Without the adapter's prefix, every id counts."""
         self.issue("IT-cli", session="s-cli", desktop=None)
+        self.assert_blocked()
+        adapters = self.tmp / "adapters"
+        (adapters / "x" / "stops").mkdir(parents=True)
+        cfg = json.loads((REPO / "adapters/claude-code/stops/watchdog.json").read_text())
+        cfg.pop("listed_id_prefix", None)
+        (adapters / "x" / "stops" / "watchdog.json").write_text(json.dumps(cfg))
+        self.assert_passes(env={**self.env, "LOOME_ADAPTERS_ROOT": str(adapters)})
+        issues = stops.load_issues(self.sr)
+        issues["IT-cli"]["sessions"][0]["ids"].append("local_cli")
+        stops._save_issues(self.sr, issues)
         self.assert_passes()
 
     def test_resume_cap_sessions_are_named_in_the_reason(self):
