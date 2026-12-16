@@ -292,7 +292,7 @@ PATH_CHARS = 4096
 
 def _readable(text: str) -> str:
     """`text` in one spelling, followed by where the paths in it that go through links really are."""
-    text = _canon(HOME_RE.sub(lambda m: os.path.expanduser("~"), text))
+    text = _canon(re.sub("//+", "/", HOME_RE.sub(lambda m: os.path.expanduser("~"), text)))
     return "\n".join([text, *sorted(_canon(p) for p in _resolved(text))])
 
 
