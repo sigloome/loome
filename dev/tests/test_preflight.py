@@ -245,20 +245,20 @@ class OwnerItemTest(tick_tests.Base):
         out = {"items_opened": []}
         autopilot._environment_items(self.sr, autopilot._Items(self.sr, {}, at), self.cfg, at, out)
 
-    def report(self, kind, cause, at):
-        return env_health.report(self.sr, "pool:codex", kind, cause, "run", at, self.cfg)
+    def report(self, kind, cause, at, source="check"):
+        return env_health.report(self.sr, "pool:codex", kind, cause, source, at, self.cfg)
 
     def test_two_runs_with_the_same_config_cause_raise_one_item(self):
-        self.report("config", "model_not_found", NOW)
-        self.report("config", "model_not_found", NOW + 5 * MIN)
+        self.report("config", "logged_out", NOW)
+        self.report("config", "logged_out", NOW + 5 * MIN)
         self.run_phase(NOW + 6 * MIN)
         self.run_phase(NOW + 7 * MIN)
         items = self.open_items("H6")
         self.assertEqual(len(items), 1)
-        self.assertIn("model_not_found", items[0]["title"])
+        self.assertIn("logged_out", items[0]["title"])
 
     def test_item_closes_when_the_problem_is_gone_and_a_new_cause_gets_its_own(self):
-        self.report("config", "model_not_found", NOW)
+        self.report("config", "model_unsupported", NOW)
         self.run_phase(NOW)
         self.report("config", "logged_out", NOW + 10 * MIN)
         self.run_phase(NOW + 10 * MIN)
@@ -278,7 +278,7 @@ class OwnerItemTest(tick_tests.Base):
         self.assertEqual(len(self.open_items("H6")), 1)
 
     def test_a_tick_with_an_environment_item_does_not_trip_on_it(self):
-        self.report("config", "model_not_found", NOW)
+        self.report("config", "logged_out", NOW)
         out = self.tick(now=NOW)
         self.assertEqual(out["errors"], [])
         self.assertEqual(len(self.open_items("H6")), 1)
@@ -368,18 +368,15 @@ class AdapterChecksTest(unittest.TestCase):
         got = self.codex.preflight(self.request())
         self.assertEqual((got.ok, got.kind, got.cause), (False, "config", "logged_out"))
 
-    def test_codex_model_outside_the_catalog_is_a_config_failure(self):
-        catalog = json.dumps({"models": [{"slug": "gpt-a"}, {"slug": "gpt-b"}]})
-        stub_cli(self.bin, "codex", f'case "$1 $2" in "login status") exit 0;; "debug models") echo \'{catalog}\'; exit 0;; esac\nexit 2\n')
-        self.assertEqual(self.codex.preflight(self.request("gpt-a")), Preflight())
-        self.assertEqual(self.codex.preflight(self.request()), Preflight())
-        got = self.codex.preflight(self.request("gpt-6.x-astra"))
-        self.assertEqual((got.ok, got.kind, got.cause), (False, "config", "model_unsupported"))
+    def test_codex_never_asks_for_the_model_catalog(self):
+        """The catalog lists the very model an account rejects, and costs time while a slot is held."""
+        marker = self.tmp / "debug-called"
+        stub_cli(self.bin, "codex", f'case "$1" in login) exit 0;; debug) touch {marker}; exit 0;; esac\nexit 2\n')
+        self.assertEqual(self.codex.preflight(self.request("gpt-6.x-astra")), Preflight())
+        self.assertFalse(marker.exists())
 
     def test_codex_unreadable_answers_do_not_block(self):
-        stub_cli(self.bin, "codex", 'case "$1 $2" in "login status") exit 0;; "debug models") echo nonsense; exit 0;; esac\nexit 2\n')
-        self.assertTrue(self.codex.preflight(self.request("gpt-6.x-astra")).ok)
-        (self.bin / "codex").unlink()
+        (self.bin / "codex").unlink(missing_ok=True)
         self.assertTrue(self.codex.preflight(self.request("gpt-6.x-astra")).ok)
 
     def test_claude_logged_out_is_a_config_failure_and_no_account_data_is_kept(self):
@@ -391,6 +388,249 @@ class AdapterChecksTest(unittest.TestCase):
         self.assertTrue(self.claude.preflight(self.request()).ok)
         stub_cli(self.bin, "claude", "echo garbage\n")
         self.assertTrue(self.claude.preflight(self.request()).ok)
+
+
+class Retention(PreflightBase):
+    """Review items PF1, PF2, PF4..PF8 and the minor ones (IT-66326755)."""
+
+    def test_pf1_a_rejected_model_is_transient_and_its_item_does_not_promise_it_cannot_clear(self):
+        with mock.patch.object(quota_runs, "_execute", return_value=rejected()):
+            self.start(pool="pa")
+        self.assertEqual(env_health.entries(self.state)["pool:pa"]["kind"], "transient")
+        sr = self.state
+        for at, expect in ((NOW + 5 * MIN, 0), (NOW + 61 * MIN, 1)):
+            env_health.report(sr, "pool:pa", "transient", "model_not_found", "run", at, self.cfg)
+            autopilot._environment_items(sr, autopilot._Items(sr, {}, at), self.cfg, at, {})
+            self.assertEqual(len([i for i in hitl.list_items(sr) if i.get("gate") == "H6"]), expect)
+        body = [i for i in hitl.list_items(sr) if i.get("gate") == "H6"][0]["body"]
+        self.assertNotIn("does not fix", body)
+
+    def test_pf1_accept_reject_accept_within_minutes_opens_no_items(self):
+        sr = self.state
+        for n in range(3):
+            at = NOW + 2 * n * MIN
+            env_health.report(sr, "pool:pa", "transient", "model_not_found", "run", at, self.cfg)
+            autopilot._environment_items(sr, autopilot._Items(sr, {}, at), self.cfg, at, {})
+            env_health.clear(sr, "pool:pa")
+            autopilot._environment_items(sr, autopilot._Items(sr, {}, at + MIN), self.cfg, at + MIN, {})
+        self.assertEqual(hitl.list_items(sr, status=None), [])
+
+    def test_pf2_a_successful_resume_clears_the_record(self):
+        self.stop_for_quota()
+        env_health.report(self.state, "pool:pa", "transient", "model_not_found", "run", NOW, self.cfg)
+        self.set_plan([{"out": {"text": "done", "session_id": "sess-1"}}])
+        self.cfg["pools"]["pb"]["enabled"] = False
+        self.resume(NOW + 3 * datetime.timedelta(hours=1))
+        self.assertNotIn("pool:pa", env_health.entries(self.state))
+
+    def test_pf4_a_pinned_run_only_uses_its_pool_after_an_environment_wait(self):
+        self.checks["hostb"] = NET_FAIL
+        rid = self.row(self.start(pool="pb"))["run_id"]
+        self.checks["hostb"] = None
+        self.set_plan([{"out": {"text": "done", "session_id": "s"}}])
+        self.resume(NOW + 6 * MIN)
+        self.assertEqual([c["host"] for c in self.calls()], ["hostb"])
+        self.assertEqual(self.store().get_run(rid)["pool"], "pb")
+
+    def test_pf5_without_auto_continue_the_row_goes_manual(self):
+        self.cfg["auto_continue"]["enabled"] = False
+        self.checks["hosta"] = NET_FAIL
+        row = self.row(self.start(pool="pa"))
+        self.assertEqual(row["status"], "manual")
+        self.assertIsNone(row["wait_reason"])
+
+    def test_pf6_an_uncoded_zero_cost_failure_retries_a_few_times_then_goes_manual(self):
+        uncoded = RunnerResult("no subscription", status="failed", is_error=True, exit_code=1,
+                               error_message="no subscription", session_id="s", cost_usd=0.0)
+        with mock.patch.object(quota_runs, "_execute", return_value=uncoded):
+            rid = self.row(self.start(pool="pa"))["run_id"]
+            self.assertEqual(self.store().get_run(rid)["status"], "waiting")
+            self.assertEqual(env_health.entries(self.state), {})  # one row's evidence never blocks the pool
+            at = NOW
+            for _ in range(5):
+                row = self.store().get_run(rid)
+                if row["status"] != "waiting":
+                    break
+                at = datetime.datetime.strptime(row["resume_after"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+                self.resume(at)
+        self.assertEqual(self.store().get_run(rid)["status"], "manual")
+        self.assertEqual(self.store().get_run(rid)["attempts"], 0)
+        with mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("done", session_id="s")) as run:
+            self.start(pool="pa")
+            self.assertEqual(run.call_count, 1)
+
+    def test_pf7_disabled_gives_the_old_behaviour(self):
+        self.cfg["preflight"]["enabled"] = False
+        self.checks["hosta"] = CONFIG_FAIL
+        with mock.patch.object(quota_runs, "_execute", return_value=rejected()) as run:
+            row = self.row(self.start())
+        self.assertEqual((run.call_count, row["status"], row["error_code"]), (1, "manual", "model_not_found"))
+        self.assertEqual((self.seen, env_health.entries(self.state)), ([], {}))
+
+    def test_pf8_a_rejected_resume_waits_keeping_its_session_and_charging_nothing(self):
+        rid = self.stop_for_quota()["run"]["run_id"]
+        self.cfg["pools"]["pb"]["enabled"] = False
+        with mock.patch.object(quota_runs, "_execute", return_value=rejected(session_id="sess-1")):
+            self.resume(NOW + 3 * datetime.timedelta(hours=1))
+        row = self.store().get_run(rid)
+        self.assertEqual((row["status"], row["wait_reason"], row["attempts"], row["session_id"], row["host"]),
+                         ("waiting", "environment", 0, "sess-1", "hosta"))
+
+    def test_pf8_a_rejected_handoff_restores_the_original_session(self):
+        rid = self.stop_for_quota()["run"]["run_id"]
+        self.checks["hostb"] = NET_FAIL
+        self.resume(NOW + 30 * MIN)  # before the reset: the only way out is a handoff to pb
+        row = self.store().get_run(rid)
+        self.assertEqual((row["pool"], row["session_id"], row["wait_reason"], row["attempts"]), ("pa", "sess-1", "quota", 0))
+        self.assertEqual(row["start_args"]["startup_failures"][-1], {"pool": "pb", "error": "environment"})
+
+    def test_a_result_file_stops_the_environment_wait(self):
+        (self.work / ".loome-result.json").write_text("{}")
+        with mock.patch.object(quota_runs, "_execute", return_value=rejected()):
+            row = self.row(self.start(pool="pa"))
+        self.assertEqual(row["status"], "manual")
+        self.assertEqual(env_health.entries(self.state), {})
+
+    def test_an_unsuitable_fallback_does_not_hide_the_environment_failure(self):
+        from core.runner.port import UnsupportedRequest
+        self.checks["hosta"] = NET_FAIL
+        runners = quota_runs.discover_runners(self.adapters)
+        with mock.patch.object(runners["hostb"], "build_argv", side_effect=UnsupportedRequest("no")):
+            row = self.row(self.start(write_access=False))
+        self.assertEqual((row["status"], row["wait_reason"]), ("waiting", "environment"))
+
+    def test_failures_while_the_scope_is_blocked_are_not_counted(self):
+        cfg = self.cfg
+        first = env_health.report(self.state, "pool:pa", "transient", "x", "run", NOW, cfg)
+        again = env_health.report(self.state, "pool:pa", "transient", "x", "run", NOW + MIN, cfg)
+        self.assertEqual((first["failures"], again["failures"], again["until"]), (1, 1, first["until"]))
+
+    def test_a_changed_pool_model_takes_effect_at_once(self):
+        with mock.patch.object(quota_runs, "_execute", return_value=rejected()):
+            self.start(pool="pa")
+        self.cfg["pools"]["pa"]["model"] = "m-new"
+        with mock.patch.object(quota_runs, "_execute", return_value=RunnerResult("done", session_id="s")) as run:
+            self.start(pool="pa")
+        self.assertEqual(run.call_count, 1)
+
+    def test_a_passing_check_is_not_repeated_within_a_few_minutes(self):
+        self.set_plan([{"out": {"text": "a"}}, {"out": {"text": "b"}}, {"out": {"text": "c"}}])
+        self.start(pool="pa")
+        quota_runs_now = NOW + 2 * MIN
+        quota_runs.start_run(self.state, self.cfg, cwd=str(self.work), prompt_file=str(self.prompt), task_type="implement",
+                             pool="pa", now=quota_runs_now, rng=__import__("random").Random(1), root=self.adapters)
+        self.assertEqual(len([s for s in self.seen if s[0] == "hosta"]), 1)
+        quota_runs.start_run(self.state, self.cfg, cwd=str(self.work), prompt_file=str(self.prompt), task_type="implement",
+                             pool="pa", now=NOW + 5 * MIN, rng=__import__("random").Random(1), root=self.adapters)
+        self.assertEqual(len([s for s in self.seen if s[0] == "hosta"]), 2)
+
+
+class TimedWaitGuards(tick_tests.Base):
+    """Rows waiting on a clock (`TIMED_WAITS`) belong to `resume-due`; the tick and the store leave them."""
+
+    def waiting(self):
+        self.mk("e1", "waiting", wait_reason="environment", session_id="s", resume_after="2999-01-01T00:00:00Z",
+                start_args={"cwd": str(self.tmp), "prompt_file": "p"})
+
+    def test_the_store_does_not_hand_an_environment_wait_to_another_claimer(self):
+        self.waiting()
+        self.assertFalse(self.store().transition("e1", ["waiting"], "queued"))
+        self.assertEqual(self.row("e1")["status"], "waiting")
+
+    def test_a_message_does_not_requeue_an_environment_wait(self):
+        self.waiting()
+        inbox = autopilot._inbox(self.sr, "e1")
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "m-1.msg").write_text("hello")
+        out = self.tick()
+        self.assertEqual((out["messages"], self.row("e1")["status"]), ([], "waiting"))
+
+    def test_the_finished_phase_raises_nothing_for_an_environment_wait(self):
+        self.waiting()
+        self.tick()
+        self.assertEqual(self.open_items(), [])
+        self.assertNotIn("processed", self.row("e1")["start_args"].get("autopilot", {}))
+
+
+class ItemHandling(tick_tests.Base):
+    """PF9: the open item, not a saved id, says what was opened."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = {"preflight": {"backoff_min": [5, 20], "owner_after_min": 60}}
+
+    def phase(self, at):
+        autopilot._environment_items(self.sr, autopilot._Items(self.sr, {}, at), self.cfg, at, {})
+
+    def ref(self, cause):
+        return f"pool:codex|{cause}"
+
+    def test_pf9_an_item_opened_by_a_crashed_tick_is_adopted_not_duplicated(self):
+        env_health.report(self.sr, "pool:codex", "config", "logged_out", "check", NOW, self.cfg)
+        hitl.open_item(self.sr, hitl_type="permission_admin", title="crashed before saving", gate="H6", now=NOW,
+                       origin={"kind": "record", "record_kind": "environment", "ref": self.ref("logged_out")})
+        self.phase(NOW + MIN)
+        self.assertEqual(len(self.open_items("H6")), 1)
+
+    def test_pf9_an_item_whose_record_cleared_before_it_was_saved_is_closed(self):
+        hitl.open_item(self.sr, hitl_type="permission_admin", title="orphan", gate="H6", now=NOW,
+                       origin={"kind": "record", "record_kind": "environment", "ref": self.ref("logged_out")})
+        self.phase(NOW + MIN)
+        self.assertEqual(self.open_items("H6"), [])
+
+    def test_an_item_the_owner_closed_is_not_opened_again_for_the_same_failure(self):
+        env_health.report(self.sr, "pool:codex", "config", "logged_out", "check", NOW, self.cfg)
+        self.phase(NOW)
+        hitl.close_item(self.sr, self.open_items("H6")[0]["id"], reason="answered", by="owner")
+        env_health.report(self.sr, "pool:codex", "config", "logged_out", "check", NOW + 30 * MIN, self.cfg)
+        self.phase(NOW + 31 * MIN)
+        self.assertEqual(self.open_items("H6"), [])
+
+    def test_a_record_of_a_pool_no_longer_configured_closes_its_item(self):
+        env_health.report(self.sr, "pool:codex", "config", "logged_out", "check", NOW, self.cfg)
+        self.phase(NOW)
+        self.cfg = {**self.cfg, "pools": {"other": {"host": "h"}}}
+        self.phase(NOW + MIN)
+        self.assertEqual(self.open_items("H6"), [])
+
+    def test_pf8_a_crash_resume_checks_the_pool_before_it_charges_its_budget(self):
+        wt = self.make_worktree(self.make_repo())
+        sa = {"cwd": str(wt), "task_type": "implement", "prompt_file": "p"}
+        self.mk("i", "interrupted", host="h", pool="pa", session_id="s", worktree=str(wt), branch="autopilot/x", start_args=sa)
+        env_health.report(self.sr, "pool:pa", "transient", "model_not_found", "run", NOW, self.cfg)
+        sched = {**self.cfg, "pools": {"pa": {"host": "h"}}}
+        self.tick(now=NOW + MIN, sched_cfg=sched)
+        row = self.row("i")
+        self.assertEqual(row["status"], "interrupted")
+        self.assertEqual(row["start_args"].get("autopilot", {}).get("crash_attempts", 0), 0)
+
+
+class RepoFetch(FetchFailureTest):
+    def pending(self, repos):
+        return [{"id": f"b{n}", "alias": f"IN-{n}", "title": "t", "kind": "bug", "summary": "s", "repos": [r],
+                 "released": [], "basis": "x"} for n, r in enumerate(repos, 1)]
+
+    def test_pf10_a_failing_repository_does_not_stop_other_repro_work(self):
+        bad, good = self.broken_repo(), self.make_repo(name="good")
+        by_name = {"bad": bad, "good": good}
+        out = self.tick(now=NOW, intake_ready=lambda: [], intake_start=self.start_hook,
+                        resolve_repo=lambda n: by_name[n], intake_repro_pending=lambda: self.pending(["bad", "good"]),
+                        intake_repro=lambda *a: {})
+        self.assertEqual(len(self.launched), 1)
+        self.assertIn({"item": "b1", "reason": "fetch_failed"}, out["skipped"])
+        attempts = json.loads((self.sr / "autopilot" / "repro-attempts.json").read_text())
+        self.assertNotIn("b1", attempts)
+        self.assertIn("b2", attempts)
+
+    def test_pf11_unrelated_fetch_configuration_cannot_fail_the_base_fetch(self):
+        repo = self.make_repo()
+        subprocess.run(["git", "-C", str(repo), "config", "--add", "remote.origin.fetch",
+                        "+refs/heads/gone:refs/remotes/origin/gone"], check=True)
+        self.assertEqual(len(autopilot._remote_base(repo)), 40)
+
+    def test_pf11_a_real_failure_still_blocks(self):
+        with self.assertRaises(autopilot.AutopilotError):
+            autopilot._remote_base(self.broken_repo())
 
 
 if __name__ == "__main__":

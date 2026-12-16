@@ -1182,7 +1182,8 @@ class StartupRoutingTest(Base):
                     RunnerResult("", status="quota", usage={"output_tokens": 23}),
                     RunnerResult("", status="quota", cost_usd=0.001),
                     RunnerResult("", status="quota", denials=({"tool": "write"},)),
-                    RunnerResult("", status="failed", error_message="billing_error")):
+                    RunnerResult("", status="failed", error_message="billing_error"),
+                    RunnerResult("", status="failed", error_code="model_not_found")):
             with mock.patch.object(quota_runs, "_execute", return_value=res) as run:
                 self.start()
                 self.assertEqual(run.call_count, 1)
