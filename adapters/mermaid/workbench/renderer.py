@@ -364,6 +364,33 @@ def _timeline(snap: dict) -> list[str]:
     return lines
 
 
+# -- requirements and their branches ---------------------------------------------------------
+
+
+def _requirements(view: dict) -> list[str]:
+    """One row per requirement, for the owner to read: Chinese, and repositories instead of branch names."""
+    def where(r: dict) -> str:
+        if r.get("integration") is None:
+            return f"{r['repo']}：{r['branches']} 个分支，未登记集成分支"
+        gap = "无上游主干" if r["ahead"] is None else f"落后 {r['behind']}，领先 {r['ahead']}"
+        return f"{r['repo']}：{gap}，" + ("已推送" if r["pushed"] else f"{r['unpushed']} 个提交未推送")
+
+    rows = view["requirements"]
+    ages = [r["remote_at"] for row in rows for r in row["repos"] if r.get("remote_at")]
+    out = [f"只读，不联网刷新。远端信息最早取自 {cell(min(ages)) if ages else '未知时间'}。", "",
+           "| 需求 | 各仓进度 | 负责的会话 | 等谁 |", "| --- | --- | --- | --- |"]
+    for row in rows[:TABLE_CAP]:
+        who = "<br>".join(cell(f"{s['task']}（{str(s['session'])[:8]}）") for s in row["sessions"][:3]) or "—"
+        title = row["requirement"] + (f" {row['title']}" if row.get("title") and row["title"] != row["requirement"] else "")
+        out.append(f"| {cell(title, 60)} | {'<br>'.join(cell(where(r)) for r in row['repos'])} | {who} | {cell(row['waiting_on'])} |")
+    if len(rows) > TABLE_CAP:
+        out.append(f"| 另有 {len(rows) - TABLE_CAP} 个需求未显示 | | | {code(DELIVERY + ' branches overview')} |")
+    loose = view["unregistered"]
+    if loose["branches"]:
+        out.append(f"| 未登记 | {cell('，'.join(f'{k} {v} 个分支' for k, v in sorted(loose['repos'].items())), 200)} | — | — |")
+    return out
+
+
 # -- page ----------------------------------------------------------------------------------
 
 
@@ -400,6 +427,8 @@ def render(snapshot: dict) -> str:
         out += ["| Item | What | Why | Open with |", "| --- | --- | --- | --- |", *rows]
     else:
         out.append("Nothing is waiting on you.")
+    if snap.get("branches"):
+        out += ["", "## 需求进度", "", *_requirements(snap["branches"])]
     tracked = snap.get("session_issues") or []
     if tracked:
         out += ["", "## Session issues", "", "| Issue | Iteration | Task | Stage | Open checks | Open with |",

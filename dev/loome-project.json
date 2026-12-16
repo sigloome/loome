@@ -59,6 +59,8 @@
           {"from": "core/delivery-workflow/findings\\.py", "to": "dev/tests/test_structured_findings.py"},
           {"from": "core/delivery-workflow/findings\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/delivery-workflow/personal_main\\.py", "to": "dev/tests/test_personal_main.py"},
+          {"from": "core/delivery-workflow/(branches|personal_main|stops|delivery)\\.py", "to": "dev/tests/test_branches.py"},
+          {"from": "adapters/mermaid/.*", "to": "dev/tests/test_branches.py"},
           {"from": "core/delivery-workflow/pipeline\\.py", "to": "dev/tests/test_pipeline_config.py"},
           {"from": "core/delivery-workflow/pipeline\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/delivery-workflow/config/.*", "to": "dev/tests/test_pipeline_config.py"},

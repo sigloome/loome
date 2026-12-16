@@ -30,6 +30,9 @@ Read commands are safe to run any time. Write commands change shared state.
 | HITL questions (open, or `--all`) / one item | `hitl list [--all]`, `hitl show <H-id>` | no |
 | Leases / quota | `lease status [resource]`, `quota status` | no |
 | Workbench view | `workbench render` (writes the page and prints where; open it in a browser) | yes (the page only) |
+| Branches per requirement: behind or ahead, pushed, session, waiting on | `branches overview` (also the 需求进度 block of the workbench page) | no |
+| Which local branches and worktrees can go | `branches plan --out DIR [--exclude-path D --exclude-branch G]`, outside a command sandbox: what it cannot see counts as in use | no (only DIR) |
+| Remove a confirmed cleanup plan, or bring it back | `branches clean --plan DIR/plan.json --apply <plan id>` (without `--apply` a preview); `branches restore <record id>`. Each tip is saved under `refs/loome/saved/branches/` first, and nothing is forced; ignored files such as installed packages are not saved | yes |
 | Answer a HITL question | `hitl answer <H-id> <choice> --by <who> [--text …]` | yes |
 | Send queued HITL items to their exits | `hitl flush` | yes |
 | Message a run | `run send <run_id> --text <text>` | yes |
@@ -54,5 +57,6 @@ When: `R` reading, `W` writing or controlling, `A` always.
 | CF-8 | Starting work on an intake item follows `triaging-intake` (IN-8 to IN-10: accepted, bug has a reproduction, no open trigger or unresolved `depends_on`; `intake start` creates or links the iteration); this skill only adds the run: `autopilot tick --intake <ref>`, not hand-assembled `run start` calls. | W | Must-fix |
 | CF-9 | `hitl flush` and `autopilot tick` run only when the owner asked or the project's automation does so; they send items outward and start work, so they are not used to "refresh" a view. | W | Must-fix |
 | CF-10 | The report after a write names the command run, the record it touched and the resulting state (read back), not just that it ran. | W | Suggestion |
+| CF-13 | `branches clean --apply` gets the id of a plan whose list the owner confirmed, or whose items the cleanup rules already allow to go (`development-process.md`, "Automatic cleanup of merged worktrees"). A `skipped` or `failed` item is reported with its reason and never removed by hand or by force. | W | Must-fix |
 | CF-11 | A `manual` run's H6 question is answered `save and remove` only when the owner chose to delete the folder; when `autopilot status` shows `folder kept: <reason>`, the cause (for example a credential-looking file) is dealt with by hand before anything removes the folder, and the report names the saved ref or the kept reason. A run folder is never deleted by hand while `autopilot status` shows no saved ref and the folder holds uncommitted or unbrought-back work. | W | Must-fix |
 | CF-12 | The questions of a stopped run are put to the owner one by one in plain words, with their options and the run's recommendation named as the run's; a recommendation is sent as the answer only when the owner chose it, and an answer is never treated as approval for a push, release, deletion, credential use or other gated effect. | W | Must-fix |

@@ -25,6 +25,7 @@ if str(LOOME_ROOT) not in sys.path:
 sys.path.append(str(HERE.parent / "store"))
 
 import autopilot as autopilot_mod  # noqa: E402
+import branches as branches_mod  # noqa: E402
 import callbacks as callbacks_mod  # noqa: E402
 import checks as checks_mod  # noqa: E402
 import config as cfg  # noqa: E402
@@ -846,6 +847,38 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-push", action="store_true", help="rebuild locally without pushing to remote")
     s.add_argument("--archive", action="store_true", help="tag previous personal main tip under archive/<user>/master/<UTC>-<sha7>")
 
+    br_epilog = "Exit codes: 0 ok, 1 error/state, 2 usage, 3 some items failed (error.results)."
+    brsub = sub.add_parser(
+        "branches", help="local branches and worktrees: overview per requirement, safe cleanup, restore", epilog=br_epilog,
+    ).add_subparsers(dest="brcmd", required=True)
+
+    def _br_exclude(sp):
+        sp.add_argument("--exclude-branch", action="append", metavar="[REPO:]GLOB", help="never offer these branches (repeatable)")
+        sp.add_argument("--exclude-path", action="append", metavar="DIR", help="never offer worktrees at or under DIR (repeatable)")
+
+    s = brsub.add_parser("overview", help="one row per requirement: behind/ahead, pushed, session, waiting on (read-only)",
+                         epilog=br_epilog)
+    s.add_argument("--root", action="append", help="repository, or folder of repositories (repeatable; default: "
+                                                   "delivery.branches.roots, else this project's repository)")
+    s = brsub.add_parser("plan", help="sort branches and worktrees into cleanable, review and keep; removes nothing",
+                         epilog=br_epilog)
+    s.add_argument("--root", action="append", help="as for `overview`")
+    _br_exclude(s)
+    s.add_argument("--count-only", action="append", metavar="REPO-GLOB", help="only count this repository (repeatable)")
+    s.add_argument("--idle-days", type=float, default=branches_mod.IDLE_DAYS,
+                   help="a branch or worktree touched within this many days is kept (default: %(default)s)")
+    s.add_argument("--no-sizes", action="store_true", help="skip measuring the space to be freed")
+    s.add_argument("--limit", type=int, default=20, help="cleanable items printed (default: %(default)s)")
+    s.add_argument("--out", metavar="DIR", help="write the whole plan to DIR/plan.json and a readable list to DIR/清单.md")
+    s = brsub.add_parser("clean", help="preview a plan; with --apply PLAN-ID remove what still passes every check",
+                         epilog=br_epilog)
+    s.add_argument("--plan", required=True, metavar="FILE", help="plan.json written by `branches plan --out`")
+    s.add_argument("--apply", metavar="PLAN-ID", help="remove: the id of the plan the user confirmed")
+    _br_exclude(s)
+    s = brsub.add_parser("restore", help="bring back what a cleanup removed; overwrites nothing", epilog=br_epilog)
+    s.add_argument("record_id", help="record_id printed by `branches clean --apply`")
+    s.add_argument("--branch", action="append", help="only this branch (repeatable)")
+
     s = sub.add_parser(
         "self-apply",
         help="apply a finished branch of loome's own repository: check, independent review, merge, push main, reinstall",
@@ -1361,6 +1394,8 @@ def run(a):
             prefix=a.prefix, user=a.user, branches=a.branch,
             dry_run=a.dry_run, no_fetch=a.no_fetch, no_push=a.no_push, archive=a.archive,
         )
+    if a.cmd == "branches":
+        return run_branches(a)
     if a.cmd == "self-apply":
         return self_apply_mod.for_command(feedback_mod._loome_source_checkout(), a.branch), warnings
     if a.cmd == "autopilot":
@@ -2209,8 +2244,31 @@ def run_landscape(a):
     warnings.extend(snap["warnings"])
     if a.cmd == "status":
         return snap, warnings
+    try:  # only the page shows it: `status` is read often and this walks every repository
+        snap["branches"], more = branches_mod.overview(cfg.load(a.config), sr, data_mod.Data(a.db))
+        warnings.extend(more)
+    except Exception as exc:  # noqa: BLE001 - one unreadable source must not hide the page
+        snap["warnings"].append(f"branches: {type(exc).__name__}: {exc}")
     out = Path(a.out).expanduser() if a.out else landscape.default_page_path(sr)
     return landscape.render_page(snap, out, warnings), warnings
+
+
+def run_branches(a):
+    """`branches …`: the overview and the plan only read; `clean` removes only with the id of a confirmed plan."""
+    sr = cfg.state_root()
+    if sr is None:
+        raise branches_mod.BranchesError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    if a.brcmd == "restore":
+        return branches_mod.restore(sr, a.record_id, a.branch)
+    conf, db = cfg.load(a.config), data_mod.Data(a.db)
+    if a.brcmd == "overview":
+        return branches_mod.overview(conf, sr, db, roots=a.root)
+    if a.brcmd == "clean":
+        return branches_mod.clean(conf, sr, db, lease_dir(a), plan_path=Path(a.plan).expanduser(), apply=a.apply,
+                                  exclude_branch=a.exclude_branch, exclude_path=a.exclude_path)
+    return branches_mod.plan(conf, sr, db, lease_dir(a), roots=a.root, exclude_branch=a.exclude_branch,
+                             exclude_path=a.exclude_path, count_only=a.count_only, idle_days=a.idle_days,
+                             sizes=not a.no_sizes, limit=a.limit, out=Path(a.out).expanduser() if a.out else None)
 
 
 def run_stops(a):
@@ -2307,6 +2365,9 @@ def main(argv=None) -> int:
         if exc.code == "usage":
             return EXIT_USAGE
         return EXIT_CONFLICT if exc.code == "conflict" else EXIT_ERROR
+    except branches_mod.BranchesError as exc:
+        emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
+        return {"usage": EXIT_USAGE, "partial": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
     except (testing.TestsError, checks_mod.ChecksError, self_apply_mod.SelfApplyError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR

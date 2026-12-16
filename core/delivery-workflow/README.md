@@ -19,6 +19,7 @@ Python standard library only.
 | `inputs.py`, `callbacks.py` | Tier-1 private input ledger (`inputs`), declarative post-lifecycle callbacks and outbox (`callbacks`) |
 | `decision_check.py` | the decision recheck behind `decisions`, for review |
 | `pipeline.py` | automatic feedback chain config parsing, presets and resolution (`pipeline status`) |
+| `branches.py` | local branches and worktrees: overview per requirement, cleanup plan, confirmed cleanup with saved refs, restore (`branches overview\|plan\|clean\|restore`); settings under `delivery.branches`, listed in the module |
 | `personal_main.py` | personal main branch (`<prefix>/<user>/master`): status, rebuild from upstream main + unmerged branches, auto-push (`personal-main status\|sync`) |
 | `testing.py` | tests as the definition of done: select, run, record and check an item's tests |
 | `ports.py`, `leases.py` | dev server ports per service with a preflight, and leases on scarce shared resources |
