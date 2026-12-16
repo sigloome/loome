@@ -907,7 +907,7 @@ class FinishedTests(Base):
         self.assertEqual(self.row("r1")["start_args"]["autopilot"]["install"], notes)
 
     def test_ap_tick_names_the_safety_paths_of_an_applied_branch(self):
-        """[SELF-APPLY.AC8] D-17137585: no H4 for a safety-relevant branch; the tick's result and the row name the files.
+        """[IT-b31f84a5.AC1] [SELF-APPLY.AC8] D-17137585: no H4 for a safety-relevant branch; the tick's result and the row name the files.
         When a step after the merge fails, the H4 body names them."""
         paths = ["core/hooks/rm_guard.py"]
         self.item_row("r1", "ready", branch="autopilot/a")
@@ -920,6 +920,11 @@ class FinishedTests(Base):
                                              "safety_paths": paths})
         self.assertIn("Safety-relevant paths changed: core/hooks/rm_guard.py", self.open_items("H4")[0]["body"])
         self.assertEqual(self.row("r2")["start_args"]["autopilot"]["safety_paths"], paths)
+        self.item_row("r3", "ready", branch="autopilot/c")
+        self.tick(self_apply=lambda _r, _b: {"ok": False, "code": "main_moved", "detail": "x", "safety_paths": paths})
+        self.assertNotIn("safety_paths", self.row("r3")["start_args"]["autopilot"])  # nothing merged
+        text = autopilot.status(self.sr, reader=self.reader)["text"]
+        self.assertEqual(text.count("merged to main, safety-relevant paths changed: core/hooks/rm_guard.py"), 2)
 
     def test_ap_tick_self_apply_failure_opens_h4_saying_why(self):
         """[SELF-APPLY.AC8] a failed apply or a raising hook falls back to H4, whose body says why."""

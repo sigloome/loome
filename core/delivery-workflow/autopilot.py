@@ -2078,7 +2078,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     for res in (applied, accepted):
                         if res and res.get("review"):  # the kept verdict, relative to the state root
                             ap["review"] = res["review"]
-                    if applied and applied.get("safety_paths"):  # merged without asking; kept so it can be reported
+                    ap.pop("safety_paths", None)
+                    if applied and applied.get("sha") and applied.get("safety_paths"):  # merged; `status` shows them
                         ap["safety_paths"] = applied["safety_paths"]
                     folder = None
                     if _inside(sr, row.get("worktree")):  # uncommitted leftovers are saved first (D-0795a2fe)
@@ -2606,7 +2607,8 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
             {**{k: r.get(k) for k in ("run_id", "kind", "intake_ref", "branch", "wait_reason", "error_code")},
              "save": _save_line(r), "outcome": _ap(_sa(r)).get("outcome"),
              **({"accepted": ap["accepted"]} if (ap := _ap(_sa(r))).get("accepted")
-                 and r["status"] == "ready" else {})})
+                 and r["status"] == "ready" else {}),
+             **({"safety_paths": ap["safety_paths"]} if ap.get("safety_paths") else {})})
     used = {k: sum(1 for r in rows if r["status"] == "running" and _slot_kind(r) == k) for k in autopilot_config.DEFAULTS["slots"]}
     quota_cap = None
     if slot_sizing.spec("background", cfg)["mode"] == "auto":
@@ -2646,6 +2648,8 @@ def render_status(s: dict) -> str:
         lines.append(f"{st}: {len(rs)}")
         lines += [f"  {r['run_id']} {r['intake_ref'] or '-'} {r['branch'] or '-'} {r['wait_reason'] or ''}".rstrip()
                   + (" accepted by loome on review, not run or merged" if r.get("accepted") else "")
+                  + (f" merged to main, safety-relevant paths changed: {', '.join(r['safety_paths'])}"
+                     if r.get("safety_paths") else "")
                   + (f" [{r['save']}]" if r.get("save") else "")
                   + (f"\n    {_outcome_line(r)}" if st == "manual" and r.get("outcome") else "") for r in rs]
     lines.append(f"HITL open: {s['hitl']['open']}")

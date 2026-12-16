@@ -144,7 +144,7 @@ class ApplyTests(Base):
         self.assertNotEqual(git(self.repo, "branch", "--list", "autopilot/x"), "")  # kept for the owner
 
     def test_self_apply_ac3_safety_relevant_paths_are_applied_and_named(self):
-        """[SELF-APPLY.AC3] D-17137585: a checked and reviewed branch touching a hook is applied like any other,
+        """[IT-b31f84a5.AC1] [SELF-APPLY.AC3] D-17137585: a checked and reviewed branch touching a hook is applied like any other,
         and the result names the safety-relevant files, also when a step after the merge fails."""
         self.branch(files=(("core/hooks/rm_guard.py", "x = 1\n"), ("b.txt", "y\n")))
         out = self.apply()
@@ -160,7 +160,7 @@ class ApplyTests(Base):
         self.assertEqual((out["code"], out["safety_paths"]), ("sync_failed", ["core/hooks/new.py"]))
 
     def test_self_apply_ac3_moving_a_safety_relevant_file_is_still_named(self):
-        """[SELF-APPLY.AC3] a rename out of a safety-relevant path, or an odd file name, cannot hide the change."""
+        """[IT-b31f84a5.AC1] [SELF-APPLY.AC3] a rename out of a safety-relevant path, or an odd file name, cannot hide the change."""
         git(self.repo, "checkout", "-q", "main")
         (self.repo / "core/hooks").mkdir(parents=True)
         (self.repo / "core/hooks/rm_guard.py").write_text("a\nb\nc\nd\n", encoding="utf-8")
@@ -282,7 +282,7 @@ class ApplyTests(Base):
         self.assertFalse([c for c in self.done if {"--skip-conflicts", "--force", "--replace"} & set(c)])
 
     def test_install_still_stops_on_loomes_own_conflicts_and_new_problems(self):
-        """[IT-2e6c51a1] Managed files, hooks and trust (hooks-only blocks), errors and new doctor problems."""
+        """[IT-b31f84a5.AC2] [IT-2e6c51a1] Managed files, hooks and trust (hooks-only blocks), errors and new doctor problems."""
         for name, opts, code in (("managed", {"hooks_rc": 1}, "install_failed"),
                                  ("invalid", {"full_rc": 2}, "install_failed"),
                                  ("crash", {"blocked": "Traceback"}, "install_failed"),
@@ -333,7 +333,7 @@ class ApplyTests(Base):
         self.assertFalse(out["branch_kept"])
 
     def test_self_apply_ac15_only_the_reviewed_commit_is_pushed(self):
-        """[SELF-APPLY.AC15] a commit that lands on the local main just before the push stays local."""
+        """[IT-b31f84a5.AC2] [SELF-APPLY.AC15] a commit that lands on the local main just before the push stays local."""
         self.branch()
         real = self.run_cmd
 
@@ -381,7 +381,7 @@ class CommandTests(Base):
         self.assertEqual(self.reinstall_calls(), [["install", "--user"], ["doctor"], ["sync"]])
 
     def test_self_apply_ac16_command_names_safety_paths_and_keeps_the_review(self):
-        """[SELF-APPLY.AC16] a safety-relevant branch is applied and named; a refusal exits 1 with the gate's
+        """[IT-b31f84a5.AC1] [IT-b31f84a5.AC2] [SELF-APPLY.AC16] a safety-relevant branch is applied and named; a refusal exits 1 with the gate's
         code and leaves main and origin alone, whatever the branch changes."""
         self.branch(name="feat/rules", files=(("core/permissions.json", "{}\n"),))
         code, env = self.command("feat/rules")
@@ -403,7 +403,7 @@ class CommandTests(Base):
         self.assertEqual(self.calls, [])
 
     def test_self_apply_ac17_command_has_no_way_to_name_another_repository(self):
-        """[SELF-APPLY.AC17] its allow rule is a prefix rule, so no option may widen what it can push."""
+        """[IT-b31f84a5.AC2] [SELF-APPLY.AC17] its allow rule is a prefix rule, so no option may widen what it can push."""
         self.branch(name="feat/x")
         with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(io.StringIO()):
             self.command("feat/x", "--repo", str(self.tmp))
@@ -491,7 +491,7 @@ class ReviewTests(Base):
         self.assertEqual(len(self.record(out)["verdict"]["must_fix"]), 11)
 
     def test_self_apply_ac10_must_fix_findings_stop_a_safety_relevant_branch(self):
-        """[SELF-APPLY.AC10] D-17137585 drops the owner's confirmation, not the review."""
+        """[IT-b31f84a5.AC2] [SELF-APPLY.AC10] D-17137585 drops the owner's confirmation, not the review."""
         self.branch(files=(("core/hooks/rm_guard.py", "x = 1\n"),))
         self.stub.behave('say(verdict(must_fix=[{"location": "core/hooks/rm_guard.py:1", "issue": "guard is off"}]))')
         self.refused("review_must_fix")
@@ -630,7 +630,7 @@ class ReviewTests(Base):
         self.assertTrue((self.repo / "b.txt").is_file())  # the real commit was merged into the checkout
 
     def test_self_apply_ac13_check_failure_launches_no_reviewer(self):
-        """[SELF-APPLY.AC13] review quota is spent only on a branch that passed the check and the re-check."""
+        """[IT-b31f84a5.AC2] [SELF-APPLY.AC13] review quota is spent only on a branch that passed the check and the re-check."""
         self.branch(files=(("FAIL", "x\n"), ("core/hooks/x.py", "x\n")))
         self.refused("check_failed")
         git(self.repo, "branch", "-D", "autopilot/x")
