@@ -51,6 +51,8 @@ def host_mode(env: dict, adapter: str) -> str | None:
     """The permission mode the restored environment gives this host alone (`hosts.<adapter>.permission_mode`),
     or None: the shared one applies. A malformed record is an error, never the shared mode in silence."""
     hosts = env.get("hosts") or {}
+    if not isinstance(hosts, dict):
+        raise LoomeError("'hosts' must be an object, one entry per adapter")
     if env.get("env") != LOOSEN_ENV or adapter not in hosts:
         return None
     host = hosts[adapter]

@@ -535,7 +535,8 @@ def build(source: Path, repo: Path) -> tuple[Migration, dict]:
 # --- migrate user -------------------------------------------------------------------
 
 POSTURE_KEYS = ("permission_mode", "sandbox", "network")
-USER_FILES = ("connectors.json", "environments/local.json")
+LOCAL_ENV = "environments/local.json"
+USER_FILES = ("connectors.json", LOCAL_ENV)
 
 
 def collect_user(source: Path) -> list[dict]:
@@ -650,17 +651,26 @@ def _hosts(m: Migration, reads: list[dict]) -> dict:
     return out
 
 
-def build_user(source: Path) -> tuple[Migration, dict]:
-    """(report, {part name: bytes}) for the user-level host config; parts are person-layer files."""
+def _own_modes(repo: Path | None) -> set[str]:
+    """Adapters with their own permission mode, on this machine or in the env repo: sync captures
+    before it restores, so an override may be in the repo only."""
+    from . import extensions  # noqa: PLC0415
+    envs = [extensions.environment(user_scope().root)]
+    if repo is not None:
+        envs.append({**(_load_json(repo / LOCAL_ENV) or {}), "env": posture_mod.LOOSEN_ENV})
+    return {name for env in envs for name in env.get("hosts") or {} if posture_mod.host_mode(env, name)}
+
+
+def build_user(source: Path, repo: Path | None = None) -> tuple[Migration, dict]:
+    """(report, {part name: bytes}) for the user-level host config; parts are person-layer files.
+    `repo` is the env repo they are compared with."""
     m = Migration()
     reads = collect_user(source)
     servers, first = _declare_servers(m, reads, user=True)
     pol, _ = _sort_rules(m, reads, servers, source, user=True, rendered=loome_rendered())
-    from . import extensions  # noqa: PLC0415
-    env = extensions.environment(user_scope().root)
+    own = _own_modes(repo)
     for r in reads:
-        # A host with its own mode says nothing about the shared one.
-        if posture_mod.host_mode(env, Path(r["adapter"]).name):
+        if Path(r["adapter"]).name in own:  # says nothing about the shared mode
             r["posture"] = {k: v for k, v in (r.get("posture") or {}).items() if k != "permission_mode"}
     posture = _posture(m, reads)
     hosts = _hosts(m, reads)
@@ -674,6 +684,13 @@ def build_user(source: Path) -> tuple[Migration, dict]:
         body: dict = {"generated_by": GENERATED}
         if posture:
             body["posture"] = posture
+        if own and repo is not None and "permission_mode" not in posture:
+            # No host here speaks for the shared mode. Repeat what this machine wrote last, so the
+            # merge sees no change; leaving it out would read as a removal.
+            base = base_dir(repo)
+            was = ((_load_json(base / LOCAL_ENV) if base else None) or {}).get("posture") or {}
+            if "permission_mode" in was:
+                body["posture"] = {**posture, "permission_mode": was["permission_mode"]}
         if hosts:
             body["hosts"] = hosts
         if _has_rules(pol):
@@ -681,7 +698,7 @@ def build_user(source: Path) -> tuple[Migration, dict]:
             body["permissions"] = {s: {d: pol[s][d] for d in permissions.DECISIONS if pol[s][d]}
                                    for s in permissions.SECTIONS if any(pol[s].values())}
             permissions.check(body["permissions"], "environments/local.json permissions")
-        files["environments/local.json"] = dump_json(body)
+        files[LOCAL_ENV] = dump_json(body)
     _finish_secrets(m)
     hosts = sorted({first[n] for n in servers})
     if hosts:
@@ -824,7 +841,7 @@ def run_user(source: Path, dst: Path, dry_run: bool, as_json: bool, out,
     machine's settings are merged into it (confmerge), three-way against what this machine
     wrote there last (kept in the state root), and a conflict needs a strategy."""
     try:
-        m, files = build_user(source)
+        m, files = build_user(source, dst)
     except _SecretInArgs as exc:
         print(f"loome migrate: refused: {exc}", file=out)
         return EXIT_SECRET

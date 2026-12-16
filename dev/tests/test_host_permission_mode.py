@@ -73,6 +73,45 @@ class HostPermissionModeTests(ProfileTestCase):
                 self.assertEqual(self.settings()["permissions"]["defaultMode"], claude)
                 self.assertEqual([v[0] for v in self.codex_values()], [typed] * 2)
 
+    def test_an_override_added_later_in_the_env_repo_keeps_the_captured_shared_mode(self):
+        """The shared mode was once captured from codex itself. Then its override arrives through
+        the env repo and codex is edited to match: no capture, before or after the restore, may
+        change or drop the shared mode. Another captured setting keeps the file in play."""
+        base = self.files[0]
+        plain = base.read_text() if base.is_file() else ""
+        claude_plain = self.claude.read_text() if self.claude.is_file() else "{}"
+        for first, shared, own, typed, claude in (
+                ("never", "bypass", "ask", "on-request", "bypassPermissions"),
+                ("on-request", "ask", "bypass", "never", "default")):
+            for restore_first in (False, True):
+                with self.subTest(shared=shared, restore_first=restore_first):
+                    self.tearDown()
+                    self.setUp()
+                    base = self.files[0]
+                    base.parent.mkdir(parents=True, exist_ok=True)
+                    base.write_text(f'approval_policy = "{first}"\n' + plain)
+                    settings = json.loads(claude_plain)
+                    settings.setdefault("permissions", {}).setdefault("allow", []).append("Bash(mine *)")
+                    self.claude.parent.mkdir(parents=True, exist_ok=True)
+                    self.claude.write_text(json.dumps(settings))
+                    self.profile("local", {})
+                    self.ok(self.restore("local"))
+                    self.ok(self.loome("migrate", "user", "--to", str(self.person)))
+                    data = json.loads(self.env_file.read_text())
+                    self.assertEqual(data["posture"]["permission_mode"], shared)
+                    data["hosts"] = {**data.get("hosts", {}), "codex": {"permission_mode": own}}
+                    self.env_file.write_text(json.dumps(data))
+                    base.write_text(base.read_text().replace(f'"{first}"', f'"{typed}"'))
+                    if restore_first:
+                        self.ok(self.restore("local"))
+                    for _ in range(2):
+                        self.ok(self.loome("migrate", "user", "--to", str(self.person)))
+                        data = json.loads(self.env_file.read_text())
+                        self.assertEqual(data.get("posture", {}).get("permission_mode"), shared)
+                        self.assertEqual(data["hosts"]["codex"]["permission_mode"], own)
+                    self.ok(self.restore("local"))
+                    self.assertEqual(self.settings()["permissions"]["defaultMode"], claude)
+
     def test_a_broken_machine_record_is_an_error_not_the_shared_mode(self):
         self.ok(self.configure({"codex": {"permission_mode": "ask"}}))
         record = self.home / ".loome/local/environment.json"

@@ -789,7 +789,7 @@ def _unapplied(source: Path, user: Scope) -> list[str]:
     if env_name == "local":
         from . import confmerge  # noqa: PLC0415
         try:
-            _m, files = migrate.build_user(source)
+            _m, files = migrate.build_user(source, repo)
         except Exception:  # noqa: BLE001 - broken host settings are reported by migrate/doctor, not here
             files = {}
         for name in migrate.USER_FILES:
@@ -899,7 +899,7 @@ def drift(source: Path, user: Scope) -> list[str]:
     if env.get("env") == "local":
         from . import confmerge  # noqa: PLC0415
         try:
-            _m, files = migrate.build_user(source)
+            _m, files = migrate.build_user(source, repo)
         except Exception:  # noqa: BLE001 - a broken host file is migrate's to report
             files = None
         if files is not None:
