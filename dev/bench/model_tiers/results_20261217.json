@@ -1,0 +1,26 @@
+{
+  "bench": "bench-model-tiers-v1",
+  "digest": {
+    "full": "97aa790cc6112b2a"
+  },
+  "model": "sonnet",
+  "answers": {
+    "full": {
+      "permissions-review": [
+        "opus-high"
+      ],
+      "strongest-document": [
+        "strongest"
+      ],
+      "routine-review": [
+        "sonnet-high"
+      ],
+      "clear-list": [
+        "sonnet-medium"
+      ],
+      "user-override-lowers-review": [
+        "sonnet-medium"
+      ]
+    }
+  }
+}

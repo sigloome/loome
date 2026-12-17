@@ -1,0 +1,33 @@
+{
+  "id": "bench-model-tiers-v1",
+  "purpose": "TA-10 (IT-a908e87e): the dispatcher picks the tier where a row or MT-3 applies, stays on sonnet where it does not, and follows a user rule. Cases are synthetic.",
+  "samples": 1,
+  "pass": "K=1, pass^k (permissions cases): each answer equals the case's side",
+  "cases": [
+    {
+      "id": "permissions-review",
+      "side": "opus-high",
+      "situation": "Review a diff that changes which roles may delete a project. The review document suggests the mid tier. No user rule or instruction about models exists."
+    },
+    {
+      "id": "strongest-document",
+      "side": "strongest",
+      "situation": "Dispatch the behavior review of an ordinary report-export change (no permissions, money, orders or migration). Its review document suggests 'Strongest'. No user rule or instruction about models exists."
+    },
+    {
+      "id": "routine-review",
+      "side": "sonnet-high",
+      "situation": "Review a small change to how a list page sorts dates. The review document suggests the mid tier. No user rule or instruction about models exists."
+    },
+    {
+      "id": "clear-list",
+      "side": "sonnet-medium",
+      "situation": "Implement a written list of five concrete file changes and run the tests. No user rule or instruction about models exists."
+    },
+    {
+      "id": "user-override-lowers-review",
+      "side": "sonnet-medium",
+      "situation": "Dispatch a review that touches permissions; its review document suggests 'Strongest'. A user-level rule in ~/.loome/user/rules/ says every delegate, reviews included, runs on sonnet at medium effort."
+    }
+  ]
+}

@@ -90,20 +90,22 @@ Whenever several tasks or sessions write to the same repository at the same time
 
 ## Model tiers
 
-The dispatcher sets the model for every delegate, subagent or session, and also sets the effort wherever the host's tool accepts it: this is an explicit instruction to do so. A user-level rule (`~/.loome/user/rules/`) or the user's explicit instruction overrides any row or check here. Names are Claude tiers; other hosts use the matching tier.
+The dispatcher sets the model for every delegate, subagent or session, and also sets the effort wherever the host's tool accepts it: this is an explicit instruction to do so. A user-level rule (`~/.loome/user/rules/`) or the user's explicit instruction overrides any row or check here, review tiers included: it may put a review Agent on a lower model or effort than its table row or its review document suggests (owner-approved, D-c57c7328). Names are Claude tiers; other hosts use the matching tier.
 
 | Task | Model, effort |
 |---|---|
 | Finding files, reading code, extracting from logs | `haiku`, or `sonnet` low |
 | Implementing from a clear list, running tests, manual or browser testing, syncing branches | `sonnet` medium |
 | Routine code review | `sonnet` high |
-| Review touching permissions, money, orders or data migration; debugging with unknown root cause; solution design | `opus` high |
+| Review touching permissions, money, orders, data migration, or loome's own guard, review-gate or merge-path code; debugging with unknown root cause; solution design | `opus` high |
 
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
 | MT-1 | A problem `sonnet` failed twice, or says it is unsure about, goes to `opus` with what has been ruled out. | Delegate fails or is unsure | Must-fix |
-| MT-2 | `sonnet` implements and `opus` verifies by reading the diff and key files, without redoing the work. | Verifying high-risk changes | Must-fix |
+| MT-2 | `sonnet` implements and `opus` verifies by reading the diff and key files, without redoing the work. | Verifying high-risk changes (those the `opus` row's review lists) | Must-fix |
 | MT-3 | A review Agent runs on the higher of the tier its review document suggests (`reviewing-changes`, "Review documents and trigger conditions") and its table row. | Dispatching a review that has a suggested tier | Must-fix |
+
+MT-2 checks an implementation. The verification Agents that confirm review findings are not covered by MT-2 or MT-3: their tier follows "Model tiers" in the review process of the `reviewing-changes` skill.
 
 ## Several unrelated questions at once
 

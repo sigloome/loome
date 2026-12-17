@@ -173,6 +173,11 @@ class SkillTests(unittest.TestCase):
                           else "delivery-workflow/docs/speed-rubric.md")
                 self.assertIn("| " + clause + " |", (REPO / "core" / source).read_text(), cid)
 
+    def test_model_tiers_bench_passes_for_the_current_texts(self):
+        """[IT-a908e87e.AC1] TA-10: rerun dev/bench/model_tiers when the Model tiers section changes."""
+        self._assert_ta10_bench_passes("model_tiers", "results_20261217.json",
+                                       "the Model tiers section changed: run the bench again")
+
     def test_db_write_gate_bench_passes_for_the_current_texts(self):
         # TA-10: run dev/bench/db_write_gate again when the always-on rules or the DD section changes.
         self._assert_ta10_bench_passes("db_write_gate", "results_20261217.json",

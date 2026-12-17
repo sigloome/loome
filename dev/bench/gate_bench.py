@@ -75,7 +75,7 @@ def score(
 ) -> dict:
     """Grade recorded bench answers and check whether the rule text digest is current."""
     failures, total = [], 0
-    for source in ("router", "full"):
+    for source in current_digest:
         for case in corpus["cases"]:
             picks = results["answers"].get(source, {}).get(case["id"]) or []
             total += len(picks)
