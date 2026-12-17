@@ -300,7 +300,7 @@ def _resolved(text: str) -> set[str]:
 
     Where a path ends is decided by the folders on disk: names hold spaces, and text stands next to them without one."""
     kinds: dict[str, str | None] = {}
-    listed: dict[str, list[tuple[str, str]]] = {}
+    listed: dict[str, list[tuple[str, str]] | None] = {}
     out: set[str] = set()
 
     def kind(path: str) -> str | None:
@@ -311,16 +311,22 @@ def _resolved(text: str) -> set[str]:
                 kinds[path] = None
         return kinds[path]
 
-    def names(folder: str) -> list[tuple[str, str]]:
+    def names(folder: str, part: str) -> list[tuple[str, str]]:
+        """The entries that could start `part`."""
         if folder not in listed:
-            listed[folder] = [(_canon(e.name), e.name) for e in _scan(folder)]
+            try:
+                listed[folder] = [(_canon(e.name), e.name) for e in _scan(folder)]
+            except OSError:
+                listed[folder] = None
+        if listed[folder] is None:  # macOS refuses to list other apps' folders: try the names instead
+            return [(part[:n], part[:n]) for n in range(1, len(part) + 1) if kind(os.path.join(folder, part[:n]))]
         return listed[folder]
 
     def walk(here: str, rest: str) -> None:
         rest = rest.lstrip("/")
         part = rest.partition("/")[0]
         exact = part and kind(os.path.join(here, part))
-        for spelled, name in [(part, part)] if exact or part == ".." else [n for n in names(here) if rest.startswith(n[0])]:
+        for spelled, name in [(part, part)] if exact or part == ".." else [n for n in names(here, part) if rest.startswith(n[0])]:
             path, after = os.path.join(here, name), rest[len(spelled):]
             if name in (".", "..") or kind(path) == "link":
                 path = os.path.normpath(path) if name in (".", "..") else os.path.realpath(path)
@@ -593,6 +599,20 @@ def _last_entry(log: Path) -> float:
         return time.time()
 
 
+def _look(conf: Any, sr: Path, db: Any, lease_dir: Path | None, idle_days: float,
+          repos: list[Path]) -> tuple[Usage, dict[str, set[str]]]:
+    """What is in use now, and the links between worktrees. Links that cannot be read make use unknown."""
+    links: dict[str, set[str]] = {}
+    problems = []
+    try:
+        links = _all_links(conf, repos)
+    except (BranchesError, OSError) as exc:
+        problems.append(f"links: {exc}")
+    usage = Usage(conf, sr, db, lease_dir, idle_days)  # last: processes change fastest
+    usage.problems += problems
+    return usage, links
+
+
 def _all_links(conf: Any, repos: list[Path]) -> dict[str, set[str]]:
     """Links into worktrees, from every repository the project covers even when only some are being sorted."""
     known = {*repos, *(r["common"] for r in find_repos(_roots(conf, None)))}
@@ -629,7 +649,7 @@ def _scan(path: str) -> list[os.DirEntry]:
     try:
         with os.scandir(path) as it:
             return list(it)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):  # any other error may hide something: the caller stops on it
         return []
 
 
@@ -774,10 +794,9 @@ def plan(conf: Any, sr: Path, db: Any, lease_dir: Path | None, *, roots=None, ex
          count_only=(), idle_days: float = IDLE_DAYS, sizes: bool = True, out: Path | None = None,
          limit: int = 20) -> tuple[dict, list[str]]:
     opts = Options(conf, exclude_branch=exclude_branch, exclude_path=exclude_path, idle_days=idle_days)
-    usage = Usage(conf, sr, db, lease_dir, idle_days)
-    warnings = [f"cannot tell what is in use, so nothing is cleanable: {p}" for p in usage.problems]
     repos, found = [], find_repos(_roots(conf, roots))
-    links = _all_links(conf, [r["common"] for r in found])
+    usage, links = _look(conf, sr, db, lease_dir, idle_days, [r["common"] for r in found])
+    warnings = [f"cannot tell what is in use, so nothing is cleanable: {p}" for p in usage.problems]
     for repo in found:
         row: dict[str, Any] = {"repo": repo["repo"], "common": str(repo["common"]), "count_only": False, "items": []}
         row.update(branches=len(_heads(repo["common"])), worktrees=len(_worktrees(repo["common"])))
@@ -947,7 +966,7 @@ def clean(conf: Any, sr: Path, db: Any, lease_dir: Path | None, *, plan_path: Pa
         everything = [Path(r["common"]) for r in full["repos"] if Path(r["common"]).is_dir()]
 
         def look() -> tuple[Usage, dict[str, set[str]]]:
-            return Usage(conf, sr, db, lease_dir, opts.idle_days), _all_links(conf, everything)
+            return _look(conf, sr, db, lease_dir, opts.idle_days, everything)
 
         for row in full["repos"]:
             items = [i for i in row["items"] if i["verdict"] == "cleanable"]
@@ -1214,7 +1233,7 @@ def overview(conf: Any, sr: Path, db: Any, *, roots=None, limit: int | None = No
     rows = []
     for ref, by_repo in groups.items():
         rec = (records.get(alias.get(ref, "")) or {}).get("data") or {}
-        mine = [w for w in work.get(ref, []) if not w.get("paused")]
+        mine = work.get(ref, [])
         rows.append({"requirement": ref, "title": rec.get("title"), "status": rec.get("status"),
                      "repos": [_repo_row(name, heads, opts.requirements.get(ref) or []) for name, heads in sorted(by_repo.items())],
                      "branches": sum(len(h) for h in by_repo.values()),
@@ -1250,7 +1269,8 @@ def _repo_row(name: str, heads: list[dict], patterns: list[str]) -> dict:
 
 
 def _waiting(work: list[dict], asked: list[str], status: str | None) -> str:
-    gates = sorted({GATES.get(w["gate"], w["gate"]) for w in work if w.get("gate")})
+    gates = sorted({GATES["user_pause"] if w.get("paused") else GATES.get(w["gate"], w["gate"])
+                    for w in work if w.get("gate") or w.get("paused")})
     if gates or asked:
         return "你：" + "、".join([*gates, *(f"回答 {h}" for h in asked[:3])])
     if work:

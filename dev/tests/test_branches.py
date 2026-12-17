@@ -582,6 +582,22 @@ class ReviewFindingTests(BranchesCase):
         finally:
             os.environ["HOME"] = old
 
+    def test_paths_in_a_folder_that_cannot_be_listed_are_still_followed(self):
+        """macOS refuses to list other apps' folders; a command line naming one must not stop everything."""
+        sys.path.insert(0, str(DELIVERY.parent))
+        import branches as mod
+        til, shut = self.tmp / "wt/til", self.tmp / "shut"
+        til.mkdir(parents=True)
+        shut.mkdir()
+        (shut / "one").symlink_to(til)
+        for mode in (0o300, 0o000):  # names can be tried, or nothing can
+            shut.chmod(mode)
+            try:
+                found = mod._names_path(mod._readable(f"在{shut}/one上测试"), mod._spellings(str(til)))
+            finally:
+                shut.chmod(0o700)
+            self.assertEqual(found, mode == 0o300)
+
     def test_an_untouched_worktree_is_not_called_partly_removed(self):
         wt = self.worktree("done")
         self.plan()
@@ -633,6 +649,28 @@ class ReviewFindingTests(BranchesCase):
         finally:
             log.chmod(0o600)
         self.reviewed("done", "recent")
+
+    def test_a_folder_that_cannot_be_listed_leaves_nothing_cleanable(self):
+        """Links into a worktree may be in it, so nothing is known to be free, in the plan and at the cleanup."""
+        self.worktree("done")
+        closed = self.worktree("linking") / "node_modules"
+        closed.mkdir()
+        (closed / "dep").symlink_to(self.tmp / "wt/done")
+        closed.chmod(0)
+        try:
+            self.plan()
+            self.reviewed("done", "usage_unknown")
+            closed.chmod(0o700)
+            (closed / "dep").unlink()
+            self.plan()
+            self.assertEqual(self.verdict("done"), "cleanable")
+            self.confirm()
+            closed.chmod(0)
+            out = self.apply(0)["data"]
+        finally:
+            closed.chmod(0o700)
+        self.assertEqual({x["result"] for x in out["results"]}, {"skipped"})
+        self.assertIn("done", self.heads())
 
     def test_an_error_midway_keeps_the_record_of_what_went(self):
         sys.path.insert(0, str(DELIVERY.parent))
