@@ -26,6 +26,7 @@ sys.path.append(str(HERE.parent / "store"))
 
 import autopilot as autopilot_mod  # noqa: E402
 import branches as branches_mod  # noqa: E402
+import branch_push  # noqa: E402
 import callbacks as callbacks_mod  # noqa: E402
 import checks as checks_mod  # noqa: E402
 import config as cfg  # noqa: E402
@@ -879,6 +880,17 @@ def build_parser() -> argparse.ArgumentParser:
     s = brsub.add_parser("restore", help="bring back what a cleanup removed; overwrites nothing", epilog=br_epilog)
     s.add_argument("record_id", help="record_id printed by `branches clean --apply`")
     s.add_argument("--branch", action="append", help="only this branch (repeatable)")
+    s = brsub.add_parser(
+        "push", help="ordinary push of HEAD to a shared branch the owner listed; refuses everything else",
+        epilog="Never forces, creates a branch, or pushes a main, release or production branch. The owner's list is "
+               "`push_branches` in ~/.loome/config/loome.json. Exit codes: 0 pushed or up to date, 1 refused or failed "
+               "(error.code: refused, behind, untested, state), 2 usage.")
+    s.add_argument("--repo", help="checkout whose HEAD is pushed (default: current directory)")
+    s.add_argument("--remote", default="origin", help="remote name (default: %(default)s)")
+    s.add_argument("--branch", required=True, help="exact branch name on the remote")
+    s.add_argument("--run", action="append", metavar="TESTRUN",
+                   help="testrun alias that passed on this commit, from `test run` (repeatable, needed to push)")
+    s.add_argument("--dry-run", action="store_true", help="run every check and list the commits, without pushing")
 
     s = sub.add_parser(
         "self-apply",
@@ -2262,6 +2274,9 @@ def run_branches(a):
         raise branches_mod.BranchesError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
     if a.brcmd == "restore":
         return branches_mod.restore(sr, a.record_id, a.branch)
+    if a.brcmd == "push":
+        return branch_push.push(sr, testing.RunLookup(data_mod.Data(a.db)), repo_arg=a.repo, branch=a.branch,
+                                remote=a.remote, run_refs=a.run, dry_run=a.dry_run)
     conf, db = cfg.load(a.config), data_mod.Data(a.db)
     if a.brcmd == "overview":
         return branches_mod.overview(conf, sr, db, roots=a.root, limit=a.limit)

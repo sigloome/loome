@@ -1,0 +1,157 @@
+"""End-to-end tests for `delivery.py branches push`: the CLI with a fake HOME, a local bare remote and real test runs."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_testing import TestsTestCase, write_json  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "core/hooks"))
+
+
+class BranchPushTests(TestsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.env["LOOME_STATE_ROOT"] = str(self.tmp / "state")
+        (self.tmp / "state").mkdir()
+        self.write(".gitignore", "local/\n.loome/\n")
+        self.write("src/app.py", "def run(): return 1\n")
+        self.write_test("tests/test_app.py", name="app", value="True")
+        self.git("checkout", "-q", "-B", "main")
+        self.commit("initial")
+        self.bare = self.tmp / "remote.git"
+        self.git("init", "--bare", "-q", "-b", "main", str(self.bare))
+        self.git("remote", "add", "origin", str(self.bare))
+        self.git("push", "-q", "origin", "main", "main:test-web", "main:feature/shared", "main:ci-web-prod", "main:trunk")
+        self.git("checkout", "-q", "-b", "work")
+        self.listed(["test-web", "main", "ci-web-prod", "gone"])
+        self.work_item = self.item()["alias"]
+
+    def out(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, env=self.env, check=True, capture_output=True, text=True).stdout
+
+    def listed(self, names, url=None):
+        home = Path(self.env["HOME"]) / ".loome/config"
+        home.mkdir(parents=True, exist_ok=True)
+        write_json(home / "loome.json", {"schema": 1, "push_branches": {url or str(self.bare): names}})
+
+    def change(self, value="2"):
+        self.write("src/app.py", f"def run(): return {value}\n")
+        self.commit(f"return {value}")
+        return self.head()
+
+    def head(self):
+        return self.out("rev-parse", "HEAD").strip()
+
+    def tip(self, branch="test-web"):
+        return self.out("ls-remote", str(self.bare), f"refs/heads/{branch}").split()[0]
+
+    def a_run(self):
+        return self.ok("test", "run", "--repo", "app", "--full", "--for", self.work_item)["alias"]
+
+    def push(self, *args, branch="test-web"):
+        code, out = self.run_cli("branches", "push", "--repo", str(self.repo), "--branch", branch, *args)
+        return code, out.get("data") if out["ok"] else out["error"]
+
+    def refused(self, code, *args, branch="test-web", says=""):
+        before = self.out("ls-remote", str(self.bare))
+        rc, err = self.push(*args, branch=branch)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(err["code"], code, err)
+        self.assertIn(says, json.dumps(err, ensure_ascii=False))
+        self.assertEqual(self.out("ls-remote", str(self.bare)), before)
+        return err
+
+    def test_a_tested_commit_is_pushed_and_logged(self):
+        old, new = self.tip(), self.change()
+        run = self.a_run()
+        rc, out = self.push("--run", run, "--dry-run")
+        self.assertEqual((rc, out["verdict"], self.tip()), (0, "would_push", old))
+        rc, out = self.push("--run", run)
+        self.assertEqual((rc, out["verdict"], self.tip()), (0, "pushed", new), out)
+        logs = list(self.tmp.rglob("branch-pushes.jsonl"))
+        row = json.loads(logs[0].read_text().splitlines()[-1])
+        self.assertEqual((row["branch"], row["old"], row["new"], row["runs"]), ("test-web", old, new, [run]))
+        self.assertEqual(self.push()[1]["verdict"], "up_to_date")
+
+    def test_main_release_default_and_unlisted_branches_are_refused(self):
+        self.change()
+        run = self.a_run()
+        for branch in ("main", "master", "ci-web-prod", "release/1.2", "hotfix/x", "team/Production"):
+            self.refused("refused", "--run", run, branch=branch, says="never pushed this way")
+        self.refused("refused", "--run", run, branch="feature/shared", says="has not listed")
+        self.refused("refused", "--run", run, branch="gone", says="does not exist")
+        self.listed(["trunk"])
+        self.git("--git-dir", str(self.bare), "symbolic-ref", "HEAD", "refs/heads/trunk")
+        self.refused("refused", "--run", run, branch="trunk", says="default branch")
+        self.refused("usage", "--run", run, branch="+test-web")
+        self.listed(["*", "test-*"])
+        self.refused("refused", "--run", run, says="has not listed")
+        self.listed(["test-web"], url="https://other.example/app.git")
+        self.refused("refused", "--run", run, says="has not listed")
+        (Path(self.env["HOME"]) / ".loome/config/loome.json").unlink()
+        self.refused("refused", "--run", run, says="has not listed")
+
+    def test_a_moved_remote_and_rewritten_history_are_refused_until_merged(self):
+        other = self.tmp / "other"
+        self.git("clone", "-q", "-b", "test-web", str(self.bare), str(other))
+        (other / "theirs.txt").write_text("x\n")
+        self.git("-C", str(other), "add", ".")
+        self.git("-C", str(other), "commit", "-qm", "theirs")
+        self.git("-C", str(other), "push", "-q", "origin", "test-web")
+        self.change()
+        err = self.refused("behind", "--run", self.a_run())
+        self.assertIn("merge origin/test-web", err["next_command"])
+        self.git("merge", "-q", "--no-edit", "origin/test-web")
+        self.refused("untested", says="name the passing test run")
+        rc, out = self.push("--run", self.a_run())
+        self.assertEqual((rc, self.tip()), (0, self.head()), out)
+        self.git("commit", "-q", "--amend", "-m", "rewritten")
+        self.refused("behind", "--run", self.a_run())
+
+    def test_only_a_passing_run_on_this_very_commit_counts(self):
+        self.change()
+        run = self.a_run()
+        self.change("3")
+        self.refused("untested", "--run", run, says="the run is on")
+        self.refused("untested", "--run", "TR-00000000", says="no such testrun")
+        self.write("src/app.py", "def run(): return 4\n")
+        self.refused("untested", "--run", self.a_run(), says="clean")
+
+    def test_option_like_settings_cannot_widen_the_push(self):
+        self.change()
+        run = self.a_run()
+        self.git("tag", "-a", "v1", "-m", "v1")
+        self.git("config", "push.followTags", "true")
+        self.git("config", "push.pushOption", "merge_request.create")  # the bare remote would reject any option
+        self.assertEqual(self.push("--run", run)[0], 0)
+        self.assertNotIn("v1", self.out("ls-remote", str(self.bare)))
+        self.change("5")
+        self.git("remote", "set-url", "--push", "origin", str(self.tmp / "elsewhere.git"))
+        self.refused("refused", "--run", self.a_run(), says="one URL")
+
+
+class PushInChainTests(unittest.TestCase):
+    def test_only_a_push_chained_with_other_steps_is_sent_back(self):
+        import commit_gate
+        chained = ["S=/tmp/s; R=/tmp/r\ncd $R; git diff > $S/p\ncat > $S/m <<'M'\ntest: x\nM\n"
+                   "git commit -qa -F $S/m || { echo no; exit 1; }\n"
+                   "git merge-base --is-ancestor origin/t HEAD && git push origin HEAD:t 2>&1 | tail -2",
+                   "git fetch -q && git push", "git -C /r commit -F /m; git -C /r push origin x"]
+        alone = ["git push origin HEAD:t", "git -C /r push origin HEAD:t 2>&1 | tail -3", "cd /r && git push",
+                 "git fetch; git push --dry-run", "git commit -m 'fix; git push'", "git stash push -m x; ls",
+                 "cat > /tmp/x.md <<'E'\nthen\ngit push origin x\nE\nls", "echo \"unclosed; git push"]
+        for command in chained:
+            self.assertEqual(commit_gate.decide(command, "/tmp")[0], 2, command)
+        for command in alone:
+            self.assertFalse(commit_gate.push_in_chain(command), command)
+
+
+if __name__ == "__main__":
+    unittest.main()

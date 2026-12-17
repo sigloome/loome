@@ -199,18 +199,22 @@ class UserRulesTests(PermissionTestCase):
 def spelling_key(rule: str):
     """One key for the spellings of one Bash rule, as the adapter's rule_key() keeps them: an exact
     rule and a prefix rule of the same words are two rules (loome renders both `git -* push` and
-    `git -* push:*`)."""
+    `git -* push *`)."""
     return parse(rule), rule.endswith("*)")
 
 
 def claude_matches(rules: list[str], command: str) -> bool:
     """Whether a Bash rule matches the command, as Claude Code's wildcards do (docs, "Wildcard
     patterns"): `*` matches any characters (spaces too); a trailing `:*` (or ` *`) also matches the
-    bare prefix only when it is the rule's only wildcard, so `Bash(* --help *)` misses `npm --help`."""
+    bare prefix only when it is the rule's only wildcard, so `Bash(* --help *)` misses `npm --help`.
+    A trailing `:*` after another `*` is no wildcard: `Bash(git -* push:*)` let `git -C p push origin x`
+    through in 2.1.347 and 2.1.351, where `Bash(git -* push *)` asked."""
     for rule in rules:
         if not (rule.startswith("Bash(") and rule.endswith(")")):
             continue
         body, tail = rule[5:-1], ""
+        if body.endswith(":*") and "*" in body[:-2]:
+            continue
         if body.endswith(":*") or body.endswith(" *"):
             body = body[:-2]
             tail = " .*" if "*" in body else "( .*)?"
@@ -228,11 +232,11 @@ class LayerTests(PermissionTestCase):
         denied = ["git --git-dir=x push --force", "git --git-dir x push -f",
                   "git --work-tree=w --git-dir=x push --force-with-lease", "git --no-pager push --force",
                   "git -C p push --force", "git -c k=v push -f", "git -C p --no-pager push --force",
-                  "git --git-dir=x push --force origin main"]
+                  "git --git-dir=x push --force origin main", "git -C p push -f origin HEAD:refs/heads/x"]
         asked = ["git --no-pager branch -D x", "git --work-tree=w branch -D x", "git --work-tree w branch -D x",
                  "git --git-dir=x reset --hard", "git -C p push", "git -c k=v reset --hard",
                  "git --no-pager -C p worktree remove w", "git -C p reset --hard", "git --no-pager push",
-                 "git -C p checkout ."]
+                 "git -C p checkout .", "git -C p push origin HEAD:refs/heads/x", "git -C p branch -D x"]
         for command in denied:
             self.assertTrue(claude_matches(perms["deny"], command), command)
         for command in asked:
@@ -241,6 +245,17 @@ class LayerTests(PermissionTestCase):
             self.assertFalse(claude_matches(perms["ask"] + perms["deny"], command), command)
         # Stricter rules only: no allow rule starts with a global option, so allow is unchanged.
         self.assertFalse([r for r in perms["allow"] if r.startswith("Bash(git -")])
+
+    def test_upgrade_replaces_the_git_rules_that_matched_nothing(self):
+        # An install before this fix left `git -* push:*`; its owner may also hold that spelling as their own.
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"permissions": {"ask": ["Bash(git -* push:*)"],
+                                                        "deny": ["Bash(git -* push --force:*)"]}}))
+        self.restore_env("local")
+        perms = self.claude_permissions()
+        self.assertTrue(claude_matches(perms["ask"], "git -C p push origin HEAD:refs/heads/x"))
+        self.assertTrue(claude_matches(perms["deny"], "git -C p push --force origin HEAD:refs/heads/x"))
 
     def test_broad_rules_come_only_from_the_owners_env_repo(self):
         # loome holds no broad rule (2026-11-30): they are the owner's, in the env repo's

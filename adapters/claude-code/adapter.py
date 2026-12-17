@@ -107,11 +107,12 @@ def render_permissions(policy: dict, ctx: dict) -> dict:
             # word (docs, "Wildcard patterns"); every git global option starts with `-`, so `git -* push`
             # covers them all, in any number. Stricter rules only, so allow is unchanged; `*` may also
             # match a later ` push` (in a message, say), which costs only an extra prompt or a refusal.
-            # A trailing `:*` matches the bare words only when it is the rule's only wildcard, so the
-            # exact form (`git -* push --force`) is rendered as well as the one with arguments.
+            # The argument form ends in ` *`: after another `*`, a trailing `:*` is not a wildcard and the rule
+            # matches nothing (seen in 2.1.347 and 2.1.351). ` *` matches the bare words only when it is the
+            # rule's only wildcard, so the exact form (`git -* push --force`) is rendered as well.
             rules += [f"Bash(git -* {' '.join(words[1:])}{tail})"
                       for words in policy["commands"][decision] if words[0] == "git" and len(words) > 1
-                      for tail in ("", ":*")]
+                      for tail in ("", " *")]
         rules += [f"mcp__{server}__{tool}" for server, tool in policy["tools"][decision]]
         # Edit rules cover every file-writing tool (Write, NotebookEdit too); `./` is the
         # session's current directory, the project, even from the user's settings file.
@@ -207,6 +208,8 @@ def rule_key(rule) -> str:
     """One key for the spellings of the same rule: `Bash(x *)`, `Bash(x:*)` and `Bash(x*)` are
     one prefix rule, so loome never adds its own spelling next to the user's."""
     if isinstance(rule, str) and rule.startswith("Bash(") and rule.endswith(")"):
+        if rule.endswith(":*)") and "*" in rule[:-3]:
+            return json.dumps(["Bash", rule])  # matches nothing (render_permissions), so it stands for no other
         parsed = _parse_rule(rule)
         return json.dumps(["Bash", parsed["words"], parsed["prefix"]])
     return json.dumps(rule, sort_keys=True)

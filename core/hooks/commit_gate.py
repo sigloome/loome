@@ -23,6 +23,8 @@ For every repository a commit runs in:
 4. Merge check (pre_push_check.py): when `delivery.pipeline.stages.merge_check` is `enforce`,
    a `git merge` into a main branch or `git push` to a main branch runs `delivery.py checks verify`
    and blocks (exit 2) on failure. Non-blocking at `off`, `observe`, and `suggest`.
+5. A `git push` chained with other steps blocks (exit 2) with the rewrite. The host would ask about the
+   whole chain and show a parser message instead of the push; alone, the person sees what they approve.
 
 Ported from the workspace's commit_gate_hook.py; the rules live in the delivery workflow and
 the documentation guide, and this hook is only a backstop. Malformed input is allowed (exit 0).
@@ -93,6 +95,45 @@ def segments(command):
     except ValueError:
         pass
     yield part
+
+
+HEREDOC = re.compile(r"""(<<-?[ \t]*(['"]?)(\w+)\2[^\n]*\n)(?:.*?\n)??[ \t]*\3[ \t]*(?=\n|\Z)""", re.S)
+PUSH_ALONE = (
+    'commit-gate: run the push as its own command, not chained with other steps (and not inside a script, where the '
+    'permission rules cannot see it). Separately: write the message with the file tool, '
+    '`git -C <abs repo> commit -F <abs file>`, then for a shared branch the owner listed '
+    '`python3 -B ~/.loome/core/delivery-workflow/delivery.py branches push --repo <abs repo> --branch <name> '
+    '--run <testrun>` (checks the remote and the tests itself, no prompt), otherwise a plain '
+    '`git -C <abs repo> push <remote> HEAD:refs/heads/<name>`, which asks. A scratch repository syncs with '
+    '`git fetch <path>`.')
+
+
+def push_in_chain(command):
+    """Whether a `git push` (not a dry run) shares the command with other steps. `cd` before it and a pipe after
+    it do not count. Best effort: what cannot be parsed is left to the host's own question."""
+    text = HEREDOC.sub(r'\1', command).replace('\\\n', ' ')
+    text = re.sub(r'\d*>&(?:\d+|-)|&>>?', ' ', text)  # `2>&1` is no separator
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=';&|(){}\n')
+    lexer.whitespace, lexer.whitespace_split = ' \t\r', True
+    parts, part, piped = [], [], False
+    try:
+        for token in lexer:
+            if token and set(token) <= set(';&|(){}\n'):
+                parts.append((part, piped))
+                part, piped = [], token.strip('\n') == '|'
+            else:
+                part.append(token)
+    except ValueError:
+        return False
+    parts.append((part, piped))
+    pushes = others = 0
+    for words, after_pipe in parts:
+        sub, _, rest = git_subcommand(words)
+        if sub == 'push' and not {'-n', '--dry-run'} & set(rest):
+            pushes += 1
+        elif words and words[0] != 'cd' and not after_pipe:
+            others += 1
+    return pushes > 0 and pushes + others > 1
 
 
 def commit_dirs(command, cwd):
@@ -522,7 +563,7 @@ def decide(command, cwd):
     targets = list(commit_dirs(command, cwd)) if 'commit' in command else []
     mp_ops = list(merge_push_ops(command, cwd)) if ('merge' in command or 'push' in command) else []
     if not targets and not mp_ops:
-        return 0, ''
+        return (2, PUSH_ALONE) if 'push' in command and push_in_chain(command) else (0, '')
     scope, root = state_root()
     evidence_root = root / 'requirements'
     exempt = exempt_dirs(scope, root)
@@ -531,6 +572,8 @@ def decide(command, cwd):
         report = _merge_check_block(op, target, args, evidence_root, switched_branch=switched_branch)
         if report:
             return 2, report
+    if 'push' in command and push_in_chain(command):
+        return 2, PUSH_ALONE
     for target, args in targets:
         report = doc_size_block(target, args)
         if report:
