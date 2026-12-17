@@ -62,7 +62,8 @@ class InteractiveSpeedTests(unittest.TestCase):
         rule = next(ln for ln in (ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines()
                     if ln.startswith("- **Apply after merge.**"))
         for part in ("install --user --hooks-only", "do not ask", "managed files, hooks or trust",
-                     "never edit or delete the user's host settings", "--skip-conflicts"):
+                     "a `doctor` problem the first run did not list", "go on with `sync`", "do not force, pass `--skip-conflicts`",
+                     "never edit or delete the user's host settings"):
             self.assertIn(part, rule)
 
     def test_verified_branches_merge_without_asking(self):
