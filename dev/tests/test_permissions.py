@@ -280,6 +280,7 @@ class LayerTests(PermissionTestCase):
         perms = self.claude_permissions()
         self.assertEqual(perms["additionalDirectories"], [root])
         self.assertIn(f"Edit(/{root}/secrets.env)", perms["deny"])
+        self.assertIn(f"Edit(/{root}/config/loome.json)", perms["ask"])
         self.assertNotIn(f"Read(/{root}/secrets.env)", perms["deny"])
         self.assertNotIn("Read(~/.loome/secrets.env)", perms["deny"])
 

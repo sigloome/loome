@@ -132,6 +132,8 @@ def render_permissions(policy: dict, ctx: dict) -> dict:
         deny.append(f"Edit(/{ctx['root']}/secrets.env)")
         if ctx["ref"].startswith("~/"):
             deny.append(f"Edit({ctx['ref']}/secrets.env)")
+        # loome.json holds the owner's `push_branches` (core/delivery-workflow/branch_push.py): ask before edits.
+        out.setdefault("ask", []).append(f"Edit(/{ctx['root']}/config/loome.json)")
         # In the local environment only: sessions in a business repo read their project's
         # rules and docs without asking (read-only; the projects in `loome repos sync`'s map).
         reads = [f"Read(/{p}/**)" for p in _mapped_projects(Path(ctx["root"]))]

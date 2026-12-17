@@ -124,6 +124,33 @@ class BranchPushTests(TestsTestCase):
         self.write("src/app.py", "def run(): return 4\n")
         self.refused("untested", "--run", self.a_run(), says="clean")
 
+    def test_a_failed_run_on_the_commit_blocks_until_a_run_of_its_scope_passes(self):
+        self.write_test("tests/test_mine.py", name="mine", tag=f"[{self.work_item}]")
+        self.write_test("tests/test_env.py", name="env", value="__import__('os').path.exists('/nonexistent-loome') or "
+                        "__import__('os').environ.get('ENV_OK') == '1'")
+        self.change()
+        _, out = self.run_cli("test", "run", "--repo", "app", "--full", "--for", self.work_item)
+        self.assertEqual(out["data"]["outcome"], "failed", out)
+        partial = self.ok("test", "run", "--repo", "app", "--item", self.work_item)["alias"]
+        self.refused("untested", "--run", partial, says="failed on this commit")
+        self.env["ENV_OK"] = "1"
+        rc, out = self.push("--run", self.a_run())
+        self.assertEqual((rc, out.get("verdict")), (0, "pushed"), out)
+
+    def test_a_log_that_cannot_be_written_is_a_warning_and_a_rejecting_hook_stops_the_push(self):
+        new = self.change()
+        hook = self.repo / ".git/hooks/pre-push"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        run = self.a_run()
+        self.refused("state", "--run", run, says="rejected")
+        hook.unlink()
+        (self.tmp / "state/branch-pushes.jsonl").mkdir()
+        rc, env = self.run_cli("branches", "push", "--repo", str(self.repo), "--branch", "test-web", "--run", run)
+        self.assertEqual((rc, self.tip()), (0, new), env)
+        self.assertIn("log could not be written", env["warnings"][0])
+
     def test_option_like_settings_cannot_widen_the_push(self):
         self.change()
         run = self.a_run()
@@ -143,9 +170,12 @@ class PushInChainTests(unittest.TestCase):
         chained = ["S=/tmp/s; R=/tmp/r\ncd $R; git diff > $S/p\ncat > $S/m <<'M'\ntest: x\nM\n"
                    "git commit -qa -F $S/m || { echo no; exit 1; }\n"
                    "git merge-base --is-ancestor origin/t HEAD && git push origin HEAD:t 2>&1 | tail -2",
-                   "git fetch -q && git push", "git -C /r commit -F /m; git -C /r push origin x"]
+                   "git fetch -q && git push", "{ git add -A; git push; }", "git -C /r commit -F /m; git -C /r push origin x"]
         alone = ["git push origin HEAD:t", "git -C /r push origin HEAD:t 2>&1 | tail -3", "cd /r && git push",
                  "git fetch; git push --dry-run", "git commit -m 'fix; git push'", "git stash push -m x; ls",
+                 "git push origin ${BRANCH}", "git push origin HEAD@{0}:refs/heads/x", "git push origin HEAD |& tail -3",
+                 "cat > /tmp/n.md <<\\EOF\na\ngit push origin x\nEOF\nls",
+                 "cat > /tmp/n.md <<'END-DOC'\na\ngit push origin x\nEND-DOC\nls", "<<abc " * 8000 + "; git push",
                  "cat > /tmp/x.md <<'E'\nthen\ngit push origin x\nE\nls", "echo \"unclosed; git push"]
         for command in chained:
             self.assertEqual(commit_gate.decide(command, "/tmp")[0], 2, command)

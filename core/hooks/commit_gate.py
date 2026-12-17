@@ -97,7 +97,7 @@ def segments(command):
     yield part
 
 
-HEREDOC = re.compile(r"""(<<-?[ \t]*(['"]?)(\w+)\2[^\n]*\n)(?:.*?\n)??[ \t]*\3[ \t]*(?=\n|\Z)""", re.S)
+HEREDOC = re.compile(r"""(<<-?[ \t]*\\?(['"]?)([^\s'"\\;&|()<>]+)\2[^\n]*\n)(?:.*?\n)??[ \t]*\3[ \t]*(?=\n|\Z)""", re.S)
 PUSH_ALONE = (
     'commit-gate: run the push as its own command, not chained with other steps (and not inside a script, where the '
     'permission rules cannot see it). Separately: write the message with the file tool, '
@@ -111,16 +111,18 @@ PUSH_ALONE = (
 def push_in_chain(command):
     """Whether a `git push` (not a dry run) shares the command with other steps. `cd` before it and a pipe after
     it do not count. Best effort: what cannot be parsed is left to the host's own question."""
+    if command.count('<<') > 100:  # the heredoc pattern is slow on many unclosed ones
+        return False
     text = HEREDOC.sub(r'\1', command).replace('\\\n', ' ')
     text = re.sub(r'\d*>&(?:\d+|-)|&>>?', ' ', text)  # `2>&1` is no separator
-    lexer = shlex.shlex(text, posix=True, punctuation_chars=';&|(){}\n')
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=';&|()\n')
     lexer.whitespace, lexer.whitespace_split = ' \t\r', True
     parts, part, piped = [], [], False
     try:
         for token in lexer:
-            if token and set(token) <= set(';&|(){}\n'):
+            if token and (token in ('{', '}') or set(token) <= set(';&|()\n')):
                 parts.append((part, piped))
-                part, piped = [], token.strip('\n') == '|'
+                part, piped = [], token.strip('\n') in ('|', '|&')
             else:
                 part.append(token)
     except ValueError:

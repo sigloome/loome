@@ -60,6 +60,7 @@ SAFETY_PATHS = (
     "*credential*",
     "core/delivery-workflow/signals.py",  # sensitive-data detection (G1)
     "core/delivery-workflow/self_apply.py",  # this command
+    "core/delivery-workflow/branch_push.py",  # pushes without a permission prompt
     "core/delivery-workflow/apply_review.py",  # the independent review gate
     "core/delivery-workflow/owner_decisions.py",  # what that review may take as the owner's word
     "adapters/*/transcripts/transcripts.py",  # tells who typed a message

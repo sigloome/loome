@@ -11,7 +11,8 @@ Everything below is checked on every call, also for a listed branch:
 - main, master, the remote's default branch, and release or production branches are always refused;
 - the branch already exists on the remote, and the remote's tip is in the pushed commit, so nothing is
   overwritten; new commits there are merged and tested first. There is no force option;
-- a `testrun` record shows tests run by loome, passed, on exactly the pushed commit with a clean tree.
+- a `testrun` record shows tests run by loome, passed, on exactly the pushed commit with a clean tree; a run
+  that failed on that commit counts until a named run of at least its scope passed after it.
 The repository's own pre-push hook still runs. Push options and tags are not sent. Each push is logged in
 `<state root>/branch-pushes.jsonl`. Standard library only.
 """
@@ -110,6 +111,18 @@ def run_problems(run: dict | None, head: str) -> list[str]:
     return [why for ok, why in checks if not ok]
 
 
+def unanswered_failures(records: list[dict], named: list[dict], head: str) -> list[str]:
+    """Runs that failed on `head` and that no named run of the same or the full scope passed after."""
+    def covers(run: dict, failed: dict) -> bool:
+        same = run.get("mode") == failed.get("mode") and set(failed.get("files") or []) <= set(run.get("files") or [])
+        return (run.get("repo") == failed.get("repo") and (run.get("mode") == "full" or same)
+                and str(run.get("at")) >= str(failed.get("at")))
+    return [f"{rec.get('alias')} ({d.get('mode')}) {d.get('outcome')}" for rec in records
+            if (d := rec.get("data") or {}).get("commit") == head and d.get("source") == "run"
+            and d.get("expect") != "fail" and d.get("outcome") != "passed"
+            and not any(covers(run, d) for run in named)]
+
+
 def push(sr: Path, runs: Any, *, repo_arg: str | None, branch: str, remote: str = "origin",
          run_refs: list[str] | None = None, dry_run: bool = False) -> tuple[dict, list[str]]:
     """Push HEAD of the checkout to `branch` on `remote`, or refuse with the reason."""
@@ -127,6 +140,8 @@ def push(sr: Path, runs: Any, *, repo_arg: str | None, branch: str, remote: str 
             f"{SETTING!r} in ~/.loome/config/loome.json; otherwise use a plain `git push`, which asks them", "refused")
 
     tip, default = _remote_tip(repo, remote, branch)
+    if default is None:
+        raise BranchesError(f"{remote!r} does not say which branch is its default, so it cannot be ruled out", "refused")
     if branch == default:
         raise BranchesError(f"{branch!r} is the default branch of {remote!r}; it is never pushed this way", "refused")
     head = _need(_git(repo, "rev-parse", "--verify", "HEAD^{commit}"), "cannot read HEAD").strip()
@@ -142,9 +157,13 @@ def push(sr: Path, runs: Any, *, repo_arg: str | None, branch: str, remote: str 
     refs = list(dict.fromkeys(run_refs or []))
     if not refs:
         raise BranchesError("name the passing test run of this commit with --run <testrun alias>", "untested", new=head)
-    problems = {ref: found for ref in refs if (found := run_problems(runs.get(ref), head))}
+    named = {ref: runs.get(ref) for ref in refs}
+    problems = {ref: found for ref, run in named.items() if (found := run_problems(run, head))}
+    if not problems and (failed := unanswered_failures(runs.db.q(kind="testrun"), list(named.values()), head)):
+        problems = {"failed on this commit": failed}
     if problems:
         raise BranchesError("a named test run does not show that this commit passed", "untested", new=head, problems=problems)
+    out["tests"] = {ref: {k: run.get(k) for k in ("mode", "counts")} for ref, run in named.items()}
     out["commits"] = _need(_git(repo, "log", "--format=%h %an %s", f"{tip}..{head}"), "git log failed").splitlines()
     if dry_run:
         return {**out, "pushed": False, "verdict": "would_push"}, []
@@ -152,6 +171,10 @@ def push(sr: Path, runs: Any, *, repo_arg: str | None, branch: str, remote: str 
     # An empty push.pushOption clears options from any config file: one could start or merge something remotely.
     _need(_git(repo, "-c", "push.pushOption=", "push", "--no-follow-tags", "--recurse-submodules=no", "--porcelain",
                "--", remote, f"{head}:refs/heads/{branch}", hooks=True), "the push was rejected; nothing was forced")
-    branches._append(sr / LOG, {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **out,
-                                "commits": len(out["commits"]), "runs": refs})
-    return {**out, "pushed": True, "verdict": "pushed"}, []
+    warnings = []
+    try:
+        branches._append(sr / LOG, {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **out,
+                                    "commits": len(out["commits"]), "runs": refs})
+    except OSError as exc:
+        warnings.append(f"pushed, but the push log could not be written: {exc}")
+    return {**out, "pushed": True, "verdict": "pushed"}, warnings

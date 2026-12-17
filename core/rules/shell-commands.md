@@ -23,10 +23,10 @@ Before such a call, say three things in the message: why it is needed, what coul
 
 One plain command per step; a push chained with other steps is refused by the commit gate with this rewrite.
 
-1. Write the commit message with the file-write tool, then `git -C <abs repo> commit -F <abs file>`.
-2. `git -C <abs repo> fetch origin <branch>`; merge and retest when it has new commits (`DP-5`).
+1. On a shared branch, `git -C <abs repo> fetch origin <branch>` first; merge and retest when it has new commits (`DP-5`).
+2. Write the commit message with the file-write tool, then `git -C <abs repo> commit -F <abs file>`. With `-m`, a message that mentions a push can match the push rules.
 3. Record the tests of the commit: `delivery.py test run …` prints the testrun alias.
-4. Push a shared branch the owner listed: `python3 -B ~/.loome/core/delivery-workflow/delivery.py branches push --repo <abs repo> --branch <name> --run <testrun>`. It does not prompt, and refuses main, release and production branches, unlisted branches, a remote with commits you have not merged, and untested commits. It cannot force.
+4. Push a shared branch the owner listed: `python3 -B ~/.loome/core/delivery-workflow/delivery.py branches push --repo <abs repo> --branch <name> --run <testrun>`. It does not prompt where the host's rules already let this python3 command run (as in bypass mode), and refuses main, release and production branches, unlisted branches, a remote with commits you have not merged, and commits without a passing run or with an unanswered failed one. It cannot force.
 5. Any other push is a plain `git -C <abs repo> push …`, which asks. Do not work around a refusal of step 4.
 
 The list is `push_branches` in `~/.loome/config/loome.json`. It is a permission: only the owner edits it. An agent prepares the entry and shows it.
