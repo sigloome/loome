@@ -1,6 +1,7 @@
 """Client for the `loome data` CLI (core/store/): runs it and returns the envelope's data.
 
-LOOME_DATA_CLI may name another `loome_data.py`. Python standard library only.
+LOOME_DATA_CLI may name another `loome_data.py`; `Data(home=...)` ignores the environment and reads that home's
+own store. Python standard library only.
 """
 
 from __future__ import annotations
@@ -37,16 +38,17 @@ def cli_path() -> Path:
 
 
 class Data:
-    def __init__(self, db: str | None = None):
+    def __init__(self, db: str | None = None, home: Path | None = None):
         self.db = db
-        self.cli = cli_path()
+        self.cli = cli_path() if home is None else LOOME_ROOT / "core" / "store" / "loome_data.py"
+        self.where = {} if home is None else {"cwd": str(home), "env": {"HOME": str(home), "PATH": os.defpath}, "timeout": 120}
 
     def run(self, *args: str, stdin: str | None = None):
         cmd = [sys.executable, "-B", str(self.cli)]
         if self.db:
             cmd += ["--db", self.db]
         cmd += list(args)
-        proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
+        proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True, **self.where)
         try:
             env = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else None
         except ValueError:

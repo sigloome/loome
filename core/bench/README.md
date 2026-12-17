@@ -53,6 +53,7 @@ A host supports collection by providing `adapters/<host>/transcripts/transcripts
 - `companions(path) -> list[(Path, relative path)]`: files to copy alongside it.
 - `describe(path) -> dict`: `session_id, cli_version, entrypoint, cwd, git_branch, models, started_at, ended_at`.
 - `count(path) -> dict`: the keys above, except `interruptions`, which the core adds.
+- `human_turns(session_id, env) -> list[dict]` (optional; only a host that records who wrote a message): the messages a person typed (`text`, `echoes` for the parts that repeat the agent's own lines without a mark, `at`, and `queued` for one sent to a busy session), each with what the agent wrote and asked `before` it was sent, since the person's last message. The self-apply review takes it as proof of the owner's words (`core/delivery-workflow/owner_decisions.py`), so it never guesses.
 
 The host-specific counting rules are in each adapter's module docstring.
 

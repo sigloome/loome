@@ -61,6 +61,11 @@ SAFETY_PATHS = (
     "core/delivery-workflow/signals.py",  # sensitive-data detection (G1)
     "core/delivery-workflow/self_apply.py",  # this command
     "core/delivery-workflow/apply_review.py",  # the independent review gate
+    "core/delivery-workflow/owner_decisions.py",  # what that review may take as the owner's word
+    "adapters/*/transcripts/transcripts.py",  # tells who typed a message
+    "core/delivery-workflow/data.py",  # reads the records for that review
+    "core/store/*",
+    "adapters/*/store/*",
     "core/delivery-workflow/acceptance.py",  # whether a person or loome accepts
     "dev/bench/arms/*",                # copies the owner's permission rules and reads secrets for bench arms
     "dev/check.sh",                    # the merge check itself

@@ -1,10 +1,10 @@
 """Claude Code side of the transcripts port (see core/bench/README.md).
 
 Session transcripts live at <config>/projects/<project>/<session>.jsonl, where
-<config> is $CLAUDE_CONFIG_DIR or ~/.claude. Subagent transcripts sit next to
+<config> is $CLAUDE_CONFIG_DIR or ~/.claude (~ is the HOME of the given env). Subagent transcripts sit next to
 it under <session>/subagents/*.jsonl and are collected with it.
 
-Counting rules (only counts and identifiers leave this module, never content):
+Counting rules (here only counts and identifiers leave this module, never content):
   question_rounds        one AskUserQuestion call = 1, however many questions.
   text_questions         heuristic: the last assistant text before a human
                          message ends with a question mark in its tail.
@@ -23,6 +23,7 @@ main one (subagent tokens are not totalled yet).
 
 from __future__ import annotations
 
+import datetime as dt
 import glob
 import json
 import os
@@ -34,12 +35,20 @@ UNATTENDED_DENIAL = "Claude requested permissions"
 INTERRUPT_PREFIX = "[Request interrupted by user"
 QUESTION_TAIL = 400
 QUESTION_MARKS = ("?", "？")
+# Entrypoints whose real records were checked: only a person's own messages have a human origin there. Checked on
+# 2026-12-17 (app versions up to 2.1.347) by comparing 8302 texts agents had written with all 4138 such messages:
+# sessions started from another one or from a suggested card have no origin, scheduled prompts `task-notification`,
+# forwarded messages `peer`. Agent text was found only in quotes, pastes and the repeats `_echoes` finds.
+CHECKED_ENTRYPOINTS = ("claude-desktop",)
+QUESTION_MIN, ECHO_MIN = 4, 8  # characters; a shorter line may well be the person's own words
+SENTENCE_END = re.compile(r"(?:[?？。!！]|\.(?=[\s*`]|$))[*`]*|(?=：|:\s)")
+SHARED_COMMENT = re.compile(r"^\s*\[Artifact comment", re.MULTILINE)  # anyone with the page can write one
 SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
 def config_dir(env) -> Path:
     value = env.get("CLAUDE_CONFIG_DIR")
-    return Path(value).expanduser() if value else Path(os.path.expanduser("~")) / ".claude"
+    return Path(value).expanduser() if value else Path(env.get("HOME") or os.path.expanduser("~")) / ".claude"
 
 
 def read_jsonl(path):
@@ -128,6 +137,101 @@ def _is_human(rec) -> bool:
         return False
     text = _text(content).lstrip()
     return bool(text) and not text.startswith(("<", INTERRUPT_PREFIX))
+
+
+def _when(rec: dict) -> dt.datetime | None:
+    try:
+        at = dt.datetime.fromisoformat(str(rec.get("timestamp")).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo else None
+
+
+def _plain(line: str) -> str:
+    """A line without list marks, emphasis and extra spaces."""
+    return " ".join(re.sub(r"^\s*(?:\d+[.)]|[-#]+)\s+|[*`]", "", line).split())
+
+
+def _questions(content) -> list[tuple[str, list[str]]]:
+    """The questions an assistant record asked with a tool, each with the labels of the answers it offered."""
+    out = []
+    for block in content if isinstance(content, list) else []:
+        given = block.get("input") if isinstance(block, dict) and block.get("type") == "tool_use" else None
+        if not isinstance(given, dict):
+            continue
+        asked = [(given.get("ask"), given.get("actions"))]
+        asked += [(q.get("question"), q.get("options")) for q in given.get("questions") or [] if isinstance(q, dict)] \
+            if isinstance(given.get("questions"), list) else []
+        out += [(text, [str(o["label"]) for o in offered if isinstance(o, dict) and o.get("label")]
+                 if isinstance(offered, list) else []) for text, offered in asked if isinstance(text, str) and text.strip()]
+    return out
+
+
+def _shown(content) -> str:
+    """What an assistant record put before the person: its text, then its questions with the offered answers."""
+    asked = [" ".join([text, *(f"[{label}]" for label in labels)]) for text, labels in _questions(content)]
+    return "\n".join(part for part in (_text(content), *asked) if part.strip())
+
+
+def _agent_lines(content) -> set[str]:
+    """The lines an assistant record wrote for the person to read. Labels are left out: one the person clicked is
+    their answer. A question counts when short too, as Chinese ones are."""
+    lines = {_plain(line) for text in (_text(content), *(q for q, _ in _questions(content))) for line in text.splitlines()}
+    return {line for line in lines if len(line) >= (QUESTION_MIN if line.endswith(QUESTION_MARKS) else ECHO_MIN)}
+
+
+def _echoes(text: str, agent_lines: set[str]) -> list[tuple[int, int]]:
+    """Where `text` repeats a whole line of the agent: as a line, or as the sentences a line begins with (a question
+    put before its answer). Never part of a sentence: the rest of "Please do not merge it" would say the opposite."""
+    out, start = [], 0
+    for line in text.splitlines(keepends=True):
+        ends = [len(line.rstrip()), *(m.end() for m in reversed(list(SENTENCE_END.finditer(line))))]
+        out += [(start, start + end) for end in ends if _plain(line[:end]) in agent_lines][:1]
+        start += len(line)
+    return out
+
+
+def human_turns(session_id: str, env) -> list[dict]:
+    """Every message a person typed in this session: `text`, `echoes` (the [start, end) places in it that repeat
+    the agent's lines without a mark), `at`, `before` (what the agent wrote
+    and asked since the person's last message and by then, which is what the person could have seen) and
+    `queued` (sent while the session was busy, so delivered later than `at`). Unlike `_is_human` this is proof, so it
+    guesses nothing: the host must have recorded a human origin, at an entrypoint whose records were checked. Another session's message, a
+    notification, a prompt that started a run and a comment from a shared page (anyone's) are left out."""
+    out = []
+    for path in locate(session_id, env):
+        replies: list = []
+        agent_lines: set[str] = set()
+        last = None
+        for rec in read_jsonl(path):
+            at = _when(rec)
+            if rec.get("isSidechain") or at is None:
+                continue
+            kind, src, content = rec.get("type"), rec, (rec.get("message") or {}).get("content")
+            if kind == "assistant":
+                agent_lines |= _agent_lines(content)
+                replies += [(at, _shown(content))] if _shown(content) else []
+                continue
+            queued = kind == "attachment" and isinstance(rec.get("attachment"), dict)
+            if queued:
+                src = rec["attachment"]
+                content = src.get("prompt")
+                if src.get("type") != "queued_command":
+                    continue
+            elif kind != "user":
+                continue
+            # Blocks are stored without a line break; one that starts with a quote must stay a quote.
+            text = "\n".join(_text([block]) for block in content) if isinstance(content, list) else _text(content)
+            origin = src.get("origin")
+            if (text.strip() and not src.get("isMeta") and isinstance(origin, dict) and origin.get("kind") == "human"
+                    and rec.get("entrypoint") in CHECKED_ENTRYPOINTS
+                    and not SHARED_COMMENT.search(text)):
+                seen = [(then, shown) for then, shown in replies if then <= at]
+                # All since the person's last message: a question may be followed by another one.
+                before = "\n\n".join(shown for then, shown in seen if last is None or then > last) or (seen[-1][1] if seen else "")
+                last = at
+                out.append({"text": text, "echoes": _echoes(text, agent_lines), "at": rec["timestamp"], "before": before, "queued": queued})
+    return out
 
 
 def first_prompt(path: Path) -> str:
