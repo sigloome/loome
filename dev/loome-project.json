@@ -24,8 +24,10 @@
 
           {"from": "core/delivery-workflow/(delivery|config|data|gates|intake|intake_sync|leases)\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/delivery-workflow/(delivery|data|intake|intake_sync)\\.py", "to": "dev/tests/test_intake_sync.py"},
-          {"from": "core/delivery-workflow/(quota_runs|scheduling)\\.py", "to": "dev/tests/test_quota_runs.py"},
+          {"from": "core/delivery-workflow/(quota_runs|scheduling|env_health)\\.py", "to": "dev/tests/test_quota_runs.py"},
           {"from": "core/delivery-workflow/(quota_runs|scheduling)\\.py", "to": "dev/tests/test_scheduling_select.py"},
+          {"from": "core/delivery-workflow/(quota_runs|scheduling|env_health|autopilot)\\.py", "to": "dev/tests/test_preflight.py"},
+          {"from": "(core/runner/port\\.py|adapters/(claude-code|codex)/runner/.*)", "to": "dev/tests/test_preflight.py"},
           {"from": "core/delivery-workflow/(delivery|config|data|gates|intake|leases)\\.py", "to": "dev/tests/test_testing.py"},
           {"from": "core/delivery-workflow/(delivery|config|data|gates|intake|leases)\\.py", "to": "dev/tests/test_checks.py"},
           {"from": "core/delivery-workflow/(delivery|config|data|gates|intake|leases)\\.py", "to": "dev/tests/test_pipeline_config.py"},

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
-from core.runner.port import RunnerRequest, RunnerResult
+from core.runner.port import Preflight, RunnerRequest, RunnerResult
 
 
 class CodexRunner:
@@ -50,6 +52,17 @@ class CodexRunner:
 
     def parse_output(self, stdout: str, exit_code: int = 0) -> RunnerResult:
         return parse_jsonl(stdout.splitlines(), exit_code=exit_code)
+
+    def preflight(self, request: RunnerRequest) -> Preflight:
+        """`codex login status` (its exit code; no model quota, no output kept) with a short timeout; the core caches
+        a pass for a few minutes. The model catalog is not consulted: it lists models an account rejects. The
+        configured model, the billing state and the network have no status command and pass."""
+        try:
+            login = subprocess.run([shutil.which("codex") or "codex", "login", "status"], capture_output=True,
+                                   text=True, timeout=10, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return Preflight()
+        return Preflight() if login.returncode == 0 else Preflight(False, "config", "logged_out")
 
 
 # A partial JSONL stream may have no thread id, usage or final message. A tool start

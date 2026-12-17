@@ -159,6 +159,7 @@ def sched_config():
         "cross_host_review": True,
         "auto_continue": {"enabled": True, "jitter_min": [0, 0], "max_attempts": 3},
         "stale_after_min": 30,
+        "preflight": {"enabled": False},  # test_preflight.py covers it; real adapters must not run CLIs here
     }
 
 

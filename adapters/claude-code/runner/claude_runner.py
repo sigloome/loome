@@ -7,12 +7,13 @@ import os
 import posixpath
 import re
 import shutil
+import subprocess
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from core.runner.port import RunnerRequest, RunnerResult
+from core.runner.port import Preflight, RunnerRequest, RunnerResult
 
 
 # Tools of a sandboxed development run (the adapter maps the host-neutral `sandbox` + `write_access`).
@@ -123,6 +124,20 @@ class ClaudeRunner:
 
     def parse_output(self, stdout: str, exit_code: int = 0) -> RunnerResult:
         return parse_stream(stdout.splitlines(), exit_code=exit_code)
+
+    def preflight(self, request: RunnerRequest) -> Preflight:
+        """Logged in? `claude auth status` is local and read-only; only its boolean `loggedIn` is read and the
+        rest of its output (account, organisation) is dropped. A configured model, the billing state and the
+        network have no status command: they stay unknown and pass. Unreadable output passes."""
+        try:
+            proc = subprocess.run([self.binary(), "auth", "status", "--json"], capture_output=True, text=True,
+                                  timeout=10, stdin=subprocess.DEVNULL)
+            status = json.loads(proc.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return Preflight()
+        if isinstance(status, dict) and status.get("loggedIn") is False:
+            return Preflight(False, "config", "logged_out")
+        return Preflight()
 
 
 # rateLimitType values (structural enum of the CLI) -> quota window names.

@@ -75,6 +75,16 @@ class CodexParseTest(unittest.TestCase):
         self.assertEqual(parse(_lines({"type": "error", "code": "usage_limit_reached"},
                                       completed)).status, "quota")
 
+    def test_reconnect_diagnostics_before_completion_are_not_a_failure(self):
+        """[IT-66326755.AC1] A run that reconnected and then completed (exit 0) is done, not manual."""
+        reconnect = {"type": "error", "message": "Reconnecting... 2/5 (stream disconnected before completion: "
+                                                 "tls handshake eof)"}
+        message = {"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}
+        out = _lines({"type": "thread.started", "thread_id": "t"}, dict(reconnect, message=reconnect["message"].replace("2/5", "1/5")),
+                     reconnect, message, {"type": "turn.completed", "usage": {"output_tokens": 2}})
+        res = codex_runner.CodexRunner().parse_output(out, exit_code=0)
+        self.assertEqual((res.status, res.is_error, res.error_message, res.text), ("done", False, "", "ok"))
+
     def test_tool_work_without_thread_start_prevents_replaying_the_prompt(self):
         """[IT-5c37d79f] A tool may already have side effects even if only its start survived."""
         for event in ("item.started", "item.updated", "item.completed"):

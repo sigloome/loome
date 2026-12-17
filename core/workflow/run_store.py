@@ -66,6 +66,10 @@ CREATE INDEX IF NOT EXISTS idx_run_steps_run_id ON run_steps(run_id);
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, updated_at);
 """
 
+# Waits that end by the clock: only `claim_resume` takes them (a person's answer ends the other kind).
+TIMED_WAITS = ("quota", "environment")
+_TIMED_SQL = "(" + ", ".join(f"'{w}'" for w in TIMED_WAITS) + ")"
+
 # Columns a scheduler may change through `set_fields`.
 MUTABLE_FIELDS = frozenset({
     "status", "wait_reason", "resume_after", "attempts", "start_args", "worktree", "branch", "pid",
@@ -427,7 +431,7 @@ class RunStore:
             try:
                 rows = conn.execute(
                     "SELECT * FROM runs WHERE kind IN ('background', 'scheduled') AND status = 'waiting' "
-                    "AND wait_reason = 'quota' ORDER BY resume_after, created_at"
+                    f"AND wait_reason IN {_TIMED_SQL} ORDER BY resume_after, created_at"
                 ).fetchall()
             except sqlite3.OperationalError:
                 if self.read_only:  # an unmigrated v1 database has no background runs
@@ -441,7 +445,7 @@ class RunStore:
             cur = conn.execute(
                 "UPDATE runs SET status = 'running', wait_reason = NULL, resume_after = NULL, "
                 "attempts = attempts + CASE WHEN host IS NULL THEN 0 ELSE 1 END, updated_at = ? "
-                "WHERE run_id = ? AND status = 'waiting' AND wait_reason = 'quota'",
+                f"WHERE run_id = ? AND status = 'waiting' AND wait_reason IN {_TIMED_SQL}",
                 (_now(), run_id),
             )
             return cur.rowcount == 1
@@ -488,7 +492,7 @@ class RunStore:
 
         One conditional UPDATE, so of several concurrent claimers exactly one gets True.
         Also bumps updated_at. When `waiting` is a source status, quota-waiting rows
-        (wait_reason='quota') are excluded: only `claim_resume` takes those.
+        (`TIMED_WAITS`) are excluded: only `claim_resume` takes those.
         """
         if isinstance(from_statuses, str):
             from_statuses = [from_statuses]
@@ -506,7 +510,7 @@ class RunStore:
             where += f" AND {_NONCE_SQL} = ?"
             params.append(nonce)
         if "waiting" in from_statuses:
-            where += " AND (wait_reason IS NULL OR wait_reason != 'quota')"
+            where += f" AND (wait_reason IS NULL OR wait_reason NOT IN {_TIMED_SQL})"
         with self._connect() as conn:
             cur = conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE {where}", params)
             return cur.rowcount > 0
