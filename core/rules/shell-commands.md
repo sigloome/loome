@@ -21,7 +21,7 @@ Before such a call, say three things in the message: why it is needed, what coul
 
 ## Commit and push
 
-One plain command per step; a push chained with other steps is refused by the commit gate with this rewrite.
+One plain command per step; a push chained with other steps, or in a temporary script, is refused by the commit gate with this rewrite.
 
 1. On a shared branch, `git -C <abs repo> fetch origin <branch>` first; merge and retest when it has new commits (`DP-5`).
 2. Write the commit message with the file-write tool, then `git -C <abs repo> commit -F <abs file>`. With `-m`, a message that mentions a push can match the push rules.

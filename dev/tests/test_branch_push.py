@@ -182,6 +182,20 @@ class PushInChainTests(unittest.TestCase):
         for command in alone:
             self.assertFalse(commit_gate.push_in_chain(command), command)
 
+    def test_a_push_hidden_in_a_temporary_script_is_sent_back(self):
+        import tempfile
+
+        import commit_gate
+        with tempfile.TemporaryDirectory() as tmp:
+            pushes, harmless = Path(tmp) / "a.sh", Path(tmp) / "b.sh"
+            pushes.write_text("set -e\nb=$2\n[ \"$3\" = go ] && { git -C /r push origin HEAD:refs/heads/$b 2>&1 | tail -5; }\n")
+            harmless.write_text("git -C /r fetch\n# git push later\necho 'git push'\n")
+            for command in (f"sh {pushes}", f"S={tmp}; bash -e $S/a.sh app test-web go", f"cd {tmp} && sh a.sh",
+                            f"cat > {tmp}/new.sh <<'E'\ngit push origin x\nE\nsh {tmp}/new.sh"):
+                self.assertEqual(commit_gate.decide(command, "/")[0], 2, command)
+            for command in (f"sh {harmless}", f"cat {pushes}", "sh /usr/share/none/push.sh", f"sh {tmp}/missing.sh"):
+                self.assertFalse(commit_gate.push_in_temp_script(command, "/"), command)
+
 
 if __name__ == "__main__":
     unittest.main()

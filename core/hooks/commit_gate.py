@@ -23,7 +23,8 @@ For every repository a commit runs in:
 4. Merge check (pre_push_check.py): when `delivery.pipeline.stages.merge_check` is `enforce`,
    a `git merge` into a main branch or `git push` to a main branch runs `delivery.py checks verify`
    and blocks (exit 2) on failure. Non-blocking at `off`, `observe`, and `suggest`.
-5. A `git push` chained with other steps blocks (exit 2) with the rewrite. The host would ask about the
+5. A `git push` chained with other steps, or inside a shell script in a temporary folder, blocks (exit 2) with
+   the rewrite. The host would ask about the
    whole chain and show a parser message instead of the push; alone, the person sees what they approve.
 
 Ported from the workspace's commit_gate_hook.py; the rules live in the delivery workflow and
@@ -48,6 +49,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(INSTALL_ROOT / 'install'))
 import doc_size  # noqa: E402
 import pre_push_check  # noqa: E402
+import rm_guard  # noqa: E402
 from loome_install import projectcfg, repos  # noqa: E402
 from loome_install.common import Scope, resolve_state_root, safe_git, user_scope  # noqa: E402
 
@@ -108,12 +110,11 @@ PUSH_ALONE = (
     '`git fetch <path>`.')
 
 
-def push_in_chain(command):
-    """Whether a `git push` (not a dry run) shares the command with other steps. `cd` before it and a pipe after
-    it do not count. Best effort: what cannot be parsed is left to the host's own question."""
-    if command.count('<<') > 100:  # the heredoc pattern is slow on many unclosed ones
-        return False
-    text = HEREDOC.sub(r'\1', command).replace('\\\n', ' ')
+def _statements(text):
+    """[(words, comes after a pipe)] of a command or script, or None when it cannot be parsed."""
+    if text.count('<<') > 100:  # the heredoc pattern is slow on many unclosed ones
+        return None
+    text = HEREDOC.sub(r'\1', text).replace('\\\n', ' ')
     text = re.sub(r'\d*>&(?:\d+|-)|&>>?', ' ', text)  # `2>&1` is no separator
     lexer = shlex.shlex(text, posix=True, punctuation_chars=';&|()\n')
     lexer.whitespace, lexer.whitespace_split = ' \t\r', True
@@ -126,16 +127,52 @@ def push_in_chain(command):
             else:
                 part.append(token)
     except ValueError:
-        return False
-    parts.append((part, piped))
-    pushes = others = 0
-    for words, after_pipe in parts:
-        sub, _, rest = git_subcommand(words)
-        if sub == 'push' and not {'-n', '--dry-run'} & set(rest):
-            pushes += 1
-        elif words and words[0] != 'cd' and not after_pipe:
-            others += 1
+        return None
+    return parts + [(part, piped)]
+
+
+def _is_push(words):
+    sub, _, rest = git_subcommand(words)
+    return sub == 'push' and not {'-n', '--dry-run'} & set(rest)
+
+
+def push_in_chain(command):
+    """Whether a `git push` (not a dry run) shares the command with other steps. `cd` before it and a pipe after
+    it do not count. Best effort: what cannot be parsed is left to the host's own question."""
+    parts = _statements(command) or []
+    pushes = sum(_is_push(words) for words, _ in parts)
+    others = sum(bool(words) and words[0] != 'cd' and not piped and not _is_push(words) for words, piped in parts)
     return pushes > 0 and pushes + others > 1
+
+
+def push_in_temp_script(command, cwd):
+    """Whether the command runs a shell script from a temporary folder that pushes: the host's permission rules see
+    only `sh <file>`. Scripts of a repository are its own business and are left alone."""
+    current, values = Path(cwd), {}
+    for words, _ in _statements(command) or []:
+        words = [re.sub(r'\$(?:\{(\w+)\}|(\w+))', lambda m: values.get(m[1] or m[2], m[0]), w) for w in words]
+        while words and ASSIGN.match(words[0]):
+            name, _, value = words.pop(0).partition('=')
+            values[name] = value
+        if len(words) > 1 and words[0] == 'cd' and words[1] != '-':
+            current = current / Path(words[1]).expanduser()
+        if not words or os.path.basename(words[0]) not in ('sh', 'bash', 'zsh') or '-c' in words:
+            continue
+        script = next((w for w in words[1:] if not w.startswith('-')), None)
+        path = os.path.realpath(current / os.path.expanduser(script)) if script else ''
+        if not (any(_under(path, os.path.realpath(root)) for root in rm_guard.TEMP_ROOTS) or '/tmp/agent-' in path):
+            continue
+        try:
+            text = Path(path).read_text(encoding='utf-8', errors='replace')[:200_000]
+        except OSError:  # perhaps written by this very command: look at its heredocs
+            text = '\n'.join(m[0].split('\n', 1)[1] for m in HEREDOC.finditer(command[:200_000]))
+        if any(_is_push(words) for line in text.replace('\\\n', ' ').split('\n') for words, _ in _statements(line) or []):
+            return True
+    return False
+
+
+def _under(path, root):
+    return path == root or path.startswith(root.rstrip('/') + '/')
 
 
 def commit_dirs(command, cwd):
@@ -560,6 +597,8 @@ def retention_block(target):
 
 def decide(command, cwd):
     """Return (exit_code, message)."""
+    if re.search(r'\b(?:sh|bash|zsh)\s', command) and push_in_temp_script(command, cwd):
+        return 2, PUSH_ALONE
     if not any(kw in command for kw in ('commit', 'merge', 'push')):
         return 0, ''
     targets = list(commit_dirs(command, cwd)) if 'commit' in command else []

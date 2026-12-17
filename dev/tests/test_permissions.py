@@ -229,6 +229,7 @@ class LayerTests(PermissionTestCase):
         # `git --git-dir=<dir> push` or `git --no-pager push`.
         self.restore_env("local")
         perms = self.claude_permissions()
+        self.assertTrue([r for r in perms["ask"] if r.startswith("Edit(/") and r.endswith("/config/loome.json)")])
         denied = ["git --git-dir=x push --force", "git --git-dir x push -f",
                   "git --work-tree=w --git-dir=x push --force-with-lease", "git --no-pager push --force",
                   "git -C p push --force", "git -c k=v push -f", "git -C p --no-pager push --force",
@@ -280,7 +281,6 @@ class LayerTests(PermissionTestCase):
         perms = self.claude_permissions()
         self.assertEqual(perms["additionalDirectories"], [root])
         self.assertIn(f"Edit(/{root}/secrets.env)", perms["deny"])
-        self.assertIn(f"Edit(/{root}/config/loome.json)", perms["ask"])
         self.assertNotIn(f"Read(/{root}/secrets.env)", perms["deny"])
         self.assertNotIn("Read(~/.loome/secrets.env)", perms["deny"])
 
