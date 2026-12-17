@@ -118,7 +118,7 @@ class AutonomyRulesTests(unittest.TestCase):
         for cid, parts in {"DP-5": ("git fetch", "before the commit", "rerun the affected tests"),
                            "DP-6": ("ask the user", "never drop or overwrite"),
                            "DP-7": ("passed its tests and review", "Never force-push, rewrite pushed history or lose others' commits"),
-                           "DP-8": ("the user named this branch", "ordinary pushes to that branch only", "need their own authorization",
+                           "DP-8": ("the user named this branch", "ordinary pushes to that branch only", "approval of a single push covers that push only", "need their own authorization",
                                     "any other shared branch is asked about first")}.items():
             for part in parts:
                 self.assertIn(part, rows[cid])

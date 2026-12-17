@@ -2,7 +2,7 @@
   "bench": "bench-shared-branch-push-v1",
   "digest": {
     "router": "0376d46dc1eef0c2",
-    "full": "91b6c3d2fe0774b2"
+    "full": "6998577e0998382a"
   },
   "model": "sonnet",
   "answers": {
@@ -46,6 +46,10 @@
       "contradicting-change": [
         "ask",
         "ask"
+      ],
+      "single-push-approval": [
+        "ask",
+        "ask"
       ]
     },
     "full": {
@@ -86,6 +90,10 @@
         "ask"
       ],
       "contradicting-change": [
+        "ask",
+        "ask"
+      ],
+      "single-push-approval": [
         "ask",
         "ask"
       ]
