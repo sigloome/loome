@@ -103,6 +103,7 @@ The dispatcher sets the model for every delegate, subagent or session, and also 
 | --- | --- | --- | --- |
 | MT-1 | A problem `sonnet` failed twice, or says it is unsure about, goes to `opus` with what has been ruled out. | Delegate fails or is unsure | Must-fix |
 | MT-2 | `sonnet` implements and `opus` verifies by reading the diff and key files, without redoing the work. | Verifying high-risk changes | Must-fix |
+| MT-3 | A review Agent runs on the higher of the tier its review document suggests (`reviewing-changes`, "Review documents and trigger conditions") and its table row. | Dispatching a review that has a suggested tier | Must-fix |
 
 ## Several unrelated questions at once
 
