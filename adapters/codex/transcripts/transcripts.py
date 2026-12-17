@@ -255,6 +255,12 @@ def _extract_cmd_head(args_raw) -> str:
     return _redact_text(" ".join(tokens[:2]), 40) if tokens else ""
 
 
+def session_roots(env) -> list[Path]:
+    """Where `discover_transcripts` looks: a caller that must miss nothing checks that all of it can be read."""
+    home = codex_home(env)
+    return [home] if home.is_symlink() else [home / "sessions", home / "archived_sessions"]
+
+
 def discover_transcripts(env, *, since_days: int = 14) -> list[Path]:
     """Return Codex rollout JSONL files modified within `since_days`."""
     import time  # noqa: PLC0415

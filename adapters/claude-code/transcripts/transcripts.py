@@ -303,6 +303,11 @@ def _cmd_head(tool_input) -> str:
     return _redact_text(" ".join(tokens[:2]), 40) if tokens else ""
 
 
+def session_roots(env) -> list[Path]:
+    """Where `discover_transcripts` looks: a caller that must miss nothing checks that all of it can be read."""
+    return [config_dir(env) / "projects"]
+
+
 def discover_transcripts(env, *, since_days: int = 14) -> list[Path]:
     """Return top-level Claude Code session JSONL files modified within `since_days`."""
     import time  # noqa: PLC0415

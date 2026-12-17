@@ -34,6 +34,12 @@ def sessions_dir(env) -> Path | None:
     return base / "claude-code-sessions"
 
 
+def session_roots(env) -> list[Path]:
+    """Where `sessions` looks: a caller that must miss nothing checks that all of it can be read."""
+    root = sessions_dir(env)
+    return [root] if root else []
+
+
 def _entry(path: Path) -> dict | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))

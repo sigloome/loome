@@ -322,6 +322,11 @@ def count(path: Path) -> dict:
     return m
 
 
+def session_roots(env) -> list[Path]:
+    """Where `discover_transcripts` looks: a caller that must miss nothing checks that all of it can be read."""
+    return [root if root.is_symlink() else root / "brain" for _, root in antigravity_roots(env)]
+
+
 def discover_transcripts(env, *, since_days: int = 14) -> list[Path]:
     """Return Antigravity App and CLI transcript JSONL files modified within `since_days`."""
     cutoff = time.time() - since_days * 86400

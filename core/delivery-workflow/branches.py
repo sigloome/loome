@@ -30,6 +30,7 @@ import bisect
 import datetime as dt
 import fcntl
 import fnmatch
+import glob
 import hashlib
 import json
 import os
@@ -55,6 +56,7 @@ SAVED_PREFIX = "refs/loome/saved/branches/"  # same private namespace as saved r
 IDLE_DAYS = 3.0
 CLEANUP_KIND, CONFIRM, DECLINE = "branch_cleanup", "清理", "不清理"
 ANY_AGE_DAYS = 3650
+MAX_RECORDS = 2000
 WORKERS = 8
 CLOSED_RUNS = ("done", "cancelled")
 STORY_RE = re.compile(r"--(?:story|bug|task)=(\d{5,})")
@@ -158,7 +160,7 @@ def _spellings(path: str) -> set[str]:
 # -- repositories ------------------------------------------------------------------------------
 
 
-def find_repos(roots: Iterable[str | Path]) -> list[dict]:
+def find_repos(roots: Iterable[str | Path], *, strict: bool = False) -> list[dict]:
     """The repositories at or directly under `roots`, once each: a linked worktree counts as its repository."""
     found: dict[str, dict] = {}
     for root in roots:
@@ -169,10 +171,16 @@ def find_repos(roots: Iterable[str | Path]) -> list[dict]:
         for path in here:
             proc = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
             if proc.returncode != 0:
+                if strict:
+                    raise BranchesError(f"git cannot read {path}: {proc.stderr.strip()[:200]}")
                 continue
             common = Path(proc.stdout.strip()).resolve()
             name = common.parent.name if common.name == ".git" else common.name
             found.setdefault(str(common), {"repo": name, "common": common})
+    names = [r["repo"] for r in found.values()]
+    for r in found.values():
+        if names.count(r["repo"]) > 1:  # two folders of one name under different roots
+            r["repo"] = f"{r['common'].parents[1].name}/{r['repo']}"
     return sorted(found.values(), key=lambda r: r["repo"])
 
 
@@ -411,17 +419,17 @@ class Usage:
 
     def _services(self, conf: Any) -> None:
         for pattern in (conf.delivery.get("branches") or {}).get("in_use_files") or []:
-            p = Path(pattern).expanduser()
-            for path in sorted(Path(p.anchor).glob(str(p.relative_to(p.anchor))) if p.is_absolute() else conf.root.glob(pattern)):
+            for path in _glob(conf.root / Path(pattern).expanduser()):
                 self.texts.append(("service", path.parent.name, _file_text(path)))
 
     def _leases(self, lease_dir: Path | None) -> None:
-        for path in sorted(p for g in ("*.json", "*.queue.jsonl") for p in lease_dir.glob(g)) if lease_dir and lease_dir.is_dir() else []:
-            self.texts.append(("lease", path.name.split(".")[0], _file_text(path)))  # expired ones and waiters too
+        for e in sorted(_scan(str(lease_dir)), key=lambda e: e.name) if lease_dir else []:
+            if e.name.endswith((".json", ".queue.jsonl")):  # expired ones and waiters too
+                self.texts.append(("lease", e.name.split(".")[0], _file_text(Path(e.path))))
 
     def _runs(self, sr: Path) -> None:
         path = default_db_path(sr)
-        if path.is_file():
+        if _exists(path):
             for row in RunStore(path, read_only=True).list_runs(limit=10 ** 6):
                 if row["status"] not in CLOSED_RUNS:
                     self._add("run", row["run_id"], row.get("worktree"), row.get("branch"))
@@ -432,6 +440,11 @@ class Usage:
         listed, readers = stops_mod._session_ports(), stops_mod._transcript_ports()
         if len(listed) < len(list(root.glob("*/stops/sessions.py"))) or len(readers) < len(list(root.glob("*/transcripts/transcripts.py"))):
             raise BranchesError("a host's session reader does not load")
+        for port in (*listed, *readers):  # the readers skip what they cannot read
+            if not hasattr(port, "session_roots"):
+                raise BranchesError(f"{port.__name__} does not tell where it looks (session_roots)")
+            for folder in port.session_roots(os.environ):
+                _all_readable(folder, parse=port in listed)
         for port in listed:
             for s in port.sessions(os.environ, since_days=ANY_AGE_DAYS):  # an idle session can still be resumed there
                 self._add("session", s.get("session") or s.get("listed") or "?", s.get("cwd"), s.get("branch"))
@@ -471,10 +484,71 @@ class Usage:
         return [_why(code, ", ".join(sorted(who)[:5])) for code, who in hits.items()]
 
 
+def _glob(pattern: Path) -> list[Path]:
+    """`Path.glob` without `**` that raises on a folder it cannot list."""
+    found = [Path(pattern.anchor)]
+    for part in pattern.parts[1:]:
+        if part == "**":
+            raise BranchesError(f"in_use_files: `**` is not supported in {pattern}", "usage")
+        if glob.has_magic(part):
+            found = [Path(e.path) for f in found for e in sorted(_scan(str(f)), key=lambda e: e.name) if fnmatch.fnmatchcase(e.name, part)]
+        else:
+            found = [f / part for f in found if _exists(f / part)]
+    return found
+
+
+def _exists(path: Path) -> bool:
+    """False only when it is known not to be there."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _all_readable(root: Path, *, parse: bool) -> None:
+    """Raise unless every session file below `root` can be read. A missing folder holds none; a linked one is skipped
+    by the readers, so what it holds is unknown. `parse`: the files are one JSON document each."""
+    if root.is_symlink():
+        raise BranchesError(f"{root} is a link, which the session reader skips")
+    if not _exists(root):
+        return
+    for here, _, files in os.walk(root, onerror=_raise):
+        for name in files:
+            path = os.path.join(here, name)
+            if not name.endswith(".json" if parse else ".jsonl"):
+                continue
+            try:
+                with open(path, "rb") as fh:
+                    if parse:
+                        json.load(fh)
+            except FileNotFoundError:  # removed meanwhile
+                continue
+            except ValueError as exc:
+                raise BranchesError(f"cannot read {path}: {exc}") from exc
+
+
+def _records(db: Any) -> list[dict]:
+    """The records stop control indexes, all of them or an error."""
+    out = []
+    for kind in ("iteration", "task", "intake"):
+        rows = db.q(kind=kind, limit=MAX_RECORDS) or []
+        if len(rows) >= MAX_RECORDS:
+            raise BranchesError(f"more than {MAX_RECORDS} records of kind {kind}: some would be missed")
+        out += rows
+    return out
+
+
 def record_entries(sr: Path, db: Any) -> list[dict]:
     """Records with their keys: the live store, plus what only the saved index still knows."""
-    live = stops_mod.index_entries(stops_mod.index_records(db)) if db is not None else []
+    live = stops_mod.index_entries(_records(db)) if db is not None else []
     known = {e["ref"] for e in live}
+    saved = store.stops_dir(sr) / store.INDEX_FILE
+    if _exists(saved):
+        try:
+            json.loads(saved.read_text(encoding="utf-8"))  # load_index takes a broken file for an empty one
+        except ValueError as exc:
+            raise BranchesError(f"cannot read {saved}: {exc}") from exc
     return live + [e for e in store.load_index(sr)["issues"] if isinstance(e, dict) and e.get("ref") and e["ref"] not in known]
 
 
@@ -615,13 +689,14 @@ def _look(conf: Any, sr: Path, db: Any, lease_dir: Path | None, idle_days: float
 
 def _all_links(conf: Any, repos: list[Path]) -> dict[str, set[str]]:
     """Links into worktrees, from every repository the project covers even when only some are being sorted."""
-    known = {*repos, *(r["common"] for r in find_repos(_roots(conf, None)))}
+    known = {*repos, *(r["common"] for r in find_repos(_roots(conf, None), strict=True))}
     return _links_between(sorted({t["path"] for c in known for t in _worktrees(c)}))
 
 
 def _links_between(paths: list[str]) -> dict[str, set[str]]:
     """{worktree: the worktrees holding a link into it}: links at most one folder deep, and linked packages."""
     real, out = {_real(p): p for p in paths}, {}
+    outer = {p for p in paths if any(o != p and _within(_real(o), _real(p)) for o in paths)}  # holds other worktrees
 
     def look(src: str) -> list[str]:
         folders = [src]
@@ -633,7 +708,7 @@ def _links_between(paths: list[str]) -> dict[str, set[str]]:
         hits = []
         for here in folders:
             for e in _scan(here):
-                if e.is_symlink() and not _within(os.path.normpath(os.path.join(here, os.readlink(e.path))), src):
+                if e.is_symlink() and (src in outer or not _within(os.path.normpath(os.path.join(here, os.readlink(e.path))), src)):
                     target = Path(os.path.realpath(e.path))
                     hits.append(next((real[_canon(str(p))] for p in (target, *target.parents) if _canon(str(p)) in real), src))
         return hits
@@ -686,7 +761,7 @@ class Options:
 
 def _is_main_like(branch: str) -> bool:
     parts = branch.split("/")
-    return branch in personal_main.RESERVED_BRANCHES or (len(parts) == 3 and parts[2] == "master")
+    return branch in personal_main.RESERVED_BRANCHES or parts[0] in ("release", "hotfix") or (len(parts) == 3 and parts[2] == "master")
 
 
 def _blocked(repo: str, common: Path, heads: list[dict], base: tuple[str, str] | None, u: dict, opts: Options, usage: Usage,
@@ -1057,7 +1132,10 @@ def _left_behind(common: Path, path: str, stamp: str) -> str:
 def _settings(common: Path, branch: str) -> list[list[str]]:
     """All `branch.<name>.*` settings, which deleting the branch drops."""
     out, prefix = [], f"branch.{branch}."
-    for row in git(common, "config", "--local", "-z", "--get-regexp", r"^branch\.").stdout.split("\0"):
+    proc = git(common, "config", "--local", "-z", "--get-regexp", r"^branch\.")
+    if proc.returncode not in (0, 1):  # 1: there are none
+        raise BranchesError(f"cannot read the settings of {branch}: {proc.stderr.strip()[:200]}")
+    for row in proc.stdout.split("\0"):
         key, _, value = row.partition("\n")
         if key.startswith(prefix) and "." not in key[len(prefix):]:
             out.append([key[len(prefix):], value])
@@ -1133,9 +1211,14 @@ def _bring_back(row: dict) -> dict:
             if made.returncode != 0:
                 return {"result": "failed", "why": made.stderr.strip()[:200]}
             for key, value in row["settings"]:
-                git(common, "config", "--add", f"branch.{branch}.{key}", value)
+                kept = git(common, "config", "--add", f"branch.{branch}.{key}", value)
+                if kept.returncode != 0:
+                    return {"result": "failed", "why": f"分支已恢复，设置 {key} 没有恢复：{kept.stderr.strip()[:200]}"}
             changed = True
-    if path and not any(t["path"] == path for t in _worktrees(common)):
+    there = next((t for t in _worktrees(common) if t["path"] == path), None) if path else None
+    if there and (there["branch"] != branch or there["head"] != sha):
+        return {"result": "failed", "why": f"那里已有另一个工作树：{path}"}
+    if path and not there:
         if os.path.lexists(path):
             return {"result": "failed", "why": f"目录已被占用：{path}"}
         made = git(common, "worktree", "add", *(() if branch else ("--detach",)), path, branch or row["saved_ref"])

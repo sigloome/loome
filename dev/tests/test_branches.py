@@ -247,7 +247,7 @@ class PlanTests(BranchesCase):
         port = self.adapters / "fake/stops"
         port.mkdir(parents=True)
         (port / "sessions.py").write_text(
-            f"def lineage(listed, env):\n    return []\n\n\ndef sessions(env, *, since_days=3):\n    return since_days > 99 and [{{'listed': 'local_1', 'session': 's1', "
+            f"def lineage(listed, env):\n    return []\n\n\ndef session_roots(env):\n    return []\n\n\ndef sessions(env, *, since_days=3):\n    return since_days > 99 and [{{'listed': 'local_1', 'session': 's1', "
             f"'cwd': {str(wts['session'])!r}, 'branch': None}}]\n")
         (wts["proc"] / "node_modules").mkdir()
         (wts["linked"] / "node_modules").mkdir()
@@ -671,6 +671,80 @@ class ReviewFindingTests(BranchesCase):
             closed.chmod(0o700)
         self.assertEqual({x["result"] for x in out["results"]}, {"skipped"})
         self.assertIn("done", self.heads())
+
+    def test_a_link_into_a_worktree_nested_in_the_checkout_counts(self):
+        inner = self.repo / ".claude/worktrees/inner"
+        (self.repo / ".git/info/exclude").write_text(".claude/\nnode_modules/\n")
+        self.git(self.repo, "worktree", "add", "-q", "--no-track", "-b", "inner", str(inner), "origin/master")
+        (self.repo / "node_modules/@s").mkdir(parents=True)
+        (self.repo / "node_modules/@s/pkg").symlink_to(inner)
+        self.plan()
+        self.reviewed("inner", "linked_from")
+
+    def test_a_source_that_cannot_be_read_leaves_nothing_cleanable(self):
+        """Each place that tells what is in use: unreadable means unknown, missing means nobody."""
+        self.worktree("done")
+        shutil.copytree(REPO / "adapters/claude-code/stops", self.adapters / "claude-code/stops")
+        for host in ("claude-code", "codex", "antigravity"):
+            shutil.copytree(REPO / f"adapters/{host}/transcripts", self.adapters / f"{host}/transcripts")
+        desk = self.tmp / "desk"
+        self.env["CLAUDE_DESKTOP_SESSIONS_DIR"] = str(desk)
+        self.conf["branches"]["in_use_files"] = [str(self.tmp / "slots/*/manifest.json")]
+        self.save_conf()
+        self.plan()
+        self.assertEqual(self.verdict("done"), "cleanable", self.items["done"]["reasons"])
+        folders = [desk / "a/b", self.home / ".claude/projects/p", self.home / ".codex/sessions/2026",
+                   self.home / ".gemini/antigravity/brain/c", self.state / "runtime/leases", self.tmp / "slots/one"]
+        for folder in folders:
+            folder.mkdir(parents=True, exist_ok=True)
+        self.plan()
+        self.assertEqual(self.verdict("done"), "cleanable", self.items["done"]["reasons"])
+        for folder in folders:
+            with self.subTest(folder=folder.name):
+                folder.chmod(0)
+                try:
+                    self.plan()
+                finally:
+                    folder.chmod(0o700)
+                self.reviewed("done", "usage_unknown")
+        for made, text in ((desk / "a/b/local_1.json", "{broken"), (self.state / "stops/index.json", "{broken")):
+            with self.subTest(file=made.name):
+                made.parent.mkdir(parents=True, exist_ok=True)
+                made.write_text(text)
+                self.plan()
+                made.unlink()
+                self.reviewed("done", "usage_unknown")
+        (self.tmp / "elsewhere").mkdir()
+        shutil.rmtree(self.home / ".claude/projects")
+        (self.home / ".claude/projects").symlink_to(self.tmp / "elsewhere")  # the reader skips a linked store
+        self.plan()
+        self.reviewed("done", "usage_unknown")
+
+    def test_release_branches_are_never_offered(self):
+        for b in ("release/1.2", "hotfix/1.2.1"):
+            self.git(self.repo, "branch", b, "origin/master")
+        self.plan()
+        for b in ("release/1.2", "hotfix/1.2.1"):
+            self.reviewed(b, "protected")
+
+    def test_a_restore_overwrites_nothing(self):
+        wt = self.worktree("done")
+        self.plan()
+        out = self.clean()["data"]
+        tip = self.commit(self.worktree("other"), "x.txt", "x")
+        self.git(self.repo, "branch", "done", tip)
+        why = self.cli("branches", "restore", out["record_id"], rc=3)["error"]["results"][0]["why"]
+        self.assertIn("已有同名分支", why)
+        self.assertEqual(self.git(self.repo, "rev-parse", "done"), tip)
+        self.git(self.repo, "branch", "-D", "done")
+        wt.mkdir()
+        (wt / "mine.txt").write_text("mine")
+        why = self.cli("branches", "restore", out["record_id"], rc=3)["error"]["results"][0]["why"]
+        self.assertIn("目录已被占用", why)
+        self.assertEqual((wt / "mine.txt").read_text(), "mine")
+        shutil.rmtree(wt)
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(wt), "origin/master")
+        self.assertIn("工作树", self.cli("branches", "restore", out["record_id"], rc=3)["error"]["results"][0]["why"])
 
     def test_an_error_midway_keeps_the_record_of_what_went(self):
         sys.path.insert(0, str(DELIVERY.parent))
