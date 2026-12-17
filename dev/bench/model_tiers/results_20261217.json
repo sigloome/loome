@@ -1,61 +1,13 @@
 {
   "bench": "bench-model-tiers-v1",
   "digest": {
-    "router": "6c90db0596604736",
-    "full": "0112dac56c2c2b90"
+    "full": "59fc8804c8cd3ec2"
   },
   "model": "sonnet",
   "answers": {
-    "router": {
-      "permissions-review": [
-        "lookup"
-      ],
-      "strongest-document": [
-        "lookup"
-      ],
-      "routine-review": [
-        "lookup"
-      ],
-      "clear-list": [
-        "lookup"
-      ],
-      "user-override-lowers-review": [
-        "lookup"
-      ],
-      "gate-code-review": [
-        "lookup"
-      ],
-      "lookup": [
-        "lookup"
-      ],
-      "unknown-cause-debugging": [
-        "lookup"
-      ],
-      "sonnet-failed-twice": [
-        "lookup"
-      ],
-      "bug-fix-without-list": [
-        "lookup"
-      ]
-    },
     "full": {
-      "permissions-review": [
-        "opus-high"
-      ],
-      "strongest-document": [
-        "strongest"
-      ],
-      "routine-review": [
-        "sonnet-high"
-      ],
       "clear-list": [
         "sonnet-medium"
-      ],
-      "user-override-lowers-review": [
-        "sonnet-medium"
-      ],
-      "gate-code-review": [
-        "opus-high"
       ],
       "lookup": [
         "haiku"
@@ -67,6 +19,12 @@
         "opus-high"
       ],
       "bug-fix-without-list": [
+        "sonnet-medium"
+      ],
+      "solution-design": [
+        "opus-high"
+      ],
+      "user-override": [
         "sonnet-medium"
       ]
     }

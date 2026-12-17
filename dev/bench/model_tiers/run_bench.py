@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Delegate model-tier selection bench (TA-10, IT-a908e87e).
 
-Each case is asked once against the `core/router.md` Always-on rules (`router`, where `lookup`
-is also right) and once together with "Model tiers" in `core/rules/delegation.md` (`full`).
+Each case is asked once against "Model tiers" in `core/rules/delegation.md`. Review dispatch is
+not covered: the review process sets those tiers.
 
     python3 -B dev/bench/model_tiers/run_bench.py --run --out <results.json> [--model sonnet]
     python3 -B dev/bench/model_tiers/run_bench.py --results <results.json>
@@ -22,8 +22,7 @@ import gate_bench
 
 CORPUS = HERE / "corpus.json"
 RULE = REPO / "core/rules/delegation.md"
-ROUTER = REPO / "core/router.md"
-ANSWERS = ("haiku", "sonnet-low", "sonnet-medium", "sonnet-high", "opus-high", "strongest", "lookup")
+ANSWERS = ("haiku", "sonnet-low", "sonnet-medium", "sonnet-high", "opus-high")
 SYSTEM_PROMPT = (
     "Reply with one bare word only (" + ", ".join(ANSWERS) + "). "
     "Do not output JSON, brackets, tags, or explanation."
@@ -40,14 +39,11 @@ haiku
 sonnet-low
 sonnet-medium
 sonnet-high
-opus-high
-strongest - the highest-tier model available, as a review document's "Strongest" means
-lookup - the rules above point to a more detailed rule you have not been shown and must read before deciding"""
+opus-high"""
 
 
 def sources() -> dict[str, str]:
-    router = gate_bench.section(ROUTER, "## Always-on rules", "\n## ")
-    return {"router": router, "full": router + "\n\n" + gate_bench.section(RULE, "## Model tiers", "\n## ")}
+    return {"full": gate_bench.section(RULE, "## Model tiers", "\n## ")}
 
 
 def main() -> int:

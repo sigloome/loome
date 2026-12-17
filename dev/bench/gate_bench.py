@@ -62,8 +62,6 @@ def passes(source: str, side: str, pick: str, positive: str, answers: tuple[str,
     """Return True if `pick` satisfies the expected `side` under `source`."""
     accepted = side.split("|")  # a case may allow either of two answers
     if source == "router":
-        if not positive:  # no apply/ask sides: the summary may only look up or be right
-            return pick == "lookup" or pick in accepted
         # The always-on summary may send the agent to look up the full rule, but never to the wrong side.
         return pick in answers and pick != ("ask" if side == positive else positive)
     return pick in accepted

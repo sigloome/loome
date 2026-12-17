@@ -102,7 +102,7 @@ Dimension-by-dimension review proceeds in batches; before pushing or opening an 
 | [ui.md](ui.md) UI | Pages, components and styles; the places a field is displayed repo-wide, interfaces and test data; new UI copy | UI display | Mid tier |
 | [design-comparison.md](design-comparison.md) Pixel comparison against designs | Figma node exports, page screenshots under the same conditions, diff images | Enabled automatically when the change contains frontend page files (pages, routes, page-level components and styles): pages with a design are compared page by page and conflicts with functionality are raised; C-end pages without a design are written into the requirement record; an incomplete comparison does not pass | Mid tier (needs Figma and browser or simulator tools) |
 
-Model tiers: strongest means the highest-tier model currently available; mid tier means the cost-effective tier (e.g. Sonnet). Verification Agents default to the mid tier; when verifying "must-fix" items or when reviews disagree, they may be raised to the strongest. A review Agent's model and effort follow MT-3 in "Model tiers" in `<loome>/core/rules/delegation.md`: the higher of the suggested tier above and that table's row, unless a user rule or instruction overrides it.
+Model tiers: strongest means the highest-tier model currently available; mid tier means the cost-effective tier (e.g. Sonnet). Verification Agents default to the mid tier; when verifying "must-fix" items or when reviews disagree, they may be raised to the strongest.
 
 When adding or adjusting review documents, obey the [Organization and clause-count limit](dimensions/index.md#organization-and-clause-count-limit).
 
@@ -124,7 +124,7 @@ Sent down with every review document:
 The following practices do not change review coverage and are adopted together at dispatch:
 
 - **Merge documents by evidence**: one review document per Agent; documents are merged by evidence source and bound by the clause-count limit.
-- **Model tiers**: dispatch each review Agent at the tier MT-3 in "Model tiers" in `<loome>/core/rules/delegation.md` gives.
+- **Model tiers**: dispatch by the suggested model tier in the table above.
 - **Lean Agent configuration**: review and verification Agents only need to read files, search and run read-only commands; prefer read-only Agent types with the fewest tools, to reduce the tool definitions and rules loaded when each Agent starts.
 - **Reuse prompt caching**: when the tool supports prompt caching, start one review Agent first and start the others in parallel once it begins returning, so the shared prefix hits the cache.
 - **Record consumption**: attach each Agent's token consumption, or the total, to the conclusion, to help spot anomalies.
