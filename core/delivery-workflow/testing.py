@@ -305,6 +305,32 @@ def changed_files(root: Path, base: str) -> list[str]:
     return sorted(names)
 
 
+def current_branch(root: Path) -> str | None:
+    """The checked-out branch, or None when HEAD is detached or not a repository."""
+    try:
+        name = git(root, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    except TestsError:
+        return None
+    return None if name in ("", "HEAD") else name
+
+
+def tracked_state(root: Path) -> tuple:
+    """HEAD and the tracked changes (untracked files excluded: a suite may write artifacts)."""
+    try:
+        return (git(root, "rev-parse", "HEAD").strip(), git(root, "status", "--porcelain", "--untracked-files=no"),
+                git(root, "diff", "HEAD"))
+    except TestsError:
+        return (None, "", "")
+
+
+def resolve_commit(root: Path, commit: str) -> str:
+    """A short or symbolic commit as the full SHA; one the checkout cannot resolve stays as given."""
+    try:
+        return git(root, "rev-parse", "--verify", f"{commit}^{{commit}}").strip()
+    except TestsError:
+        return commit
+
+
 def head_commit(root: Path) -> tuple[str | None, bool]:
     try:
         commit = git(root, "rev-parse", "HEAD").strip()
@@ -614,7 +640,9 @@ def run(conf, db, sel: dict, *, verifies: list[str], expect: str, by: str | None
     rc = repo_config(conf, sel["repo"])
     root = Path(sel["root"])
     commit, dirty = head_commit(root)
+    before = tracked_state(root)
     started = time.time()
+    started_at = iso(started)
     # Own process group, so a timeout stops the whole command, not only the shell.
     proc = subprocess.Popen(sel["command"], shell=True, cwd=root, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, start_new_session=True)
@@ -631,10 +659,20 @@ def run(conf, db, sel: dict, *, verifies: list[str], expect: str, by: str | None
     duration = round(time.time() - started, 3)
     counts = parse_counts(rc.get("count"), output)
     outcome = outcome_of(code, counts, timed_out)
+    # The record names the commit and tree the run started on; if they moved, it proves nothing.
+    drifted = tracked_state(root) != before
+    if drifted:
+        outcome = "error"
+        output += "\n[loome: HEAD or the tracked files changed while the tests ran]"
     data = {"repo": sel["repo"], "mode": sel["mode"], "items": sel.get("items", []), "base": sel.get("base"),
             "files": sel.get("files", []), "command": sel["command"], "exit_code": code, "counts": counts,
             "outcome": outcome, "expect": expect, "commit": commit, "dirty": dirty,
+            # What the `tests` gate reads (gates.py): only `source: run` counts, and it is set only here.
+            "source": "run", "root": str(root), "branch": current_branch(root),
+            "started_at": started_at, "ended_at": iso(time.time()),
             "duration_s": duration, "output_tail": output.splitlines()[-TAIL_LINES:]}
+    if drifted:
+        data["changed_during_run"] = True
     for extra_key in ("sel_reasons", "unmapped", "quarantined", "risk_tags_hit"):
         if sel.get(extra_key):
             data[extra_key] = sel[extra_key]
@@ -691,7 +729,77 @@ def met(run_data: dict) -> bool:
 
 
 def now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return iso(time.time())
+
+
+def iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+class RunLookup:
+    """What the `tests` gate asks about runs: a record by alias, and whether a repo has a test command.
+
+    `gates.check` takes any object with these two methods; this one reads the store and project config.
+    """
+
+    def __init__(self, db, conf=None):
+        self.db, self.conf = db, conf
+
+    @classmethod
+    def open(cls, config: str | None = None, db: str | None = None, cwd=None) -> "RunLookup":
+        """The current store and config; `cwd` (a checkout) supplies the config only when the working
+        directory gives none."""
+        import config as cfg
+        import data as data_mod
+        try:
+            conf = cfg.load(config)
+            if conf.path is None and cwd:
+                conf = cfg.load(config, cwd=Path(cwd))
+        except cfg.ConfigError:
+            conf = None
+        return cls(data_mod.Data(db), conf)
+
+    def get(self, alias: str) -> dict | None:
+        """The `testrun` record's data, or None for an unknown alias or another kind of record."""
+        from data import DataError
+        try:
+            rec = self.db.get(alias)
+        except DataError:
+            return None
+        return rec["data"] if rec.get("kind") == "testrun" else None
+
+    def registered(self, repo: str) -> bool | None:
+        """Does the project config give `repo` a runnable test command? False only when a project config file
+        was loaded and `delivery.tests` is absent or an object without that repo. A usable entry is True;
+        no config file, a `tests` that is not an object, or an entry that cannot run is None (unknown)."""
+        if self.conf is None or self.conf.path is None:
+            return None
+        tests = self.conf.delivery.get("tests")
+        if tests is None:
+            return False
+        if not isinstance(tests, dict):
+            return None
+        if repo not in tests:
+            return False
+        try:
+            repo_config(self.conf, repo)
+        except TestsError:
+            return None
+        return True
+
+    def default_repo(self) -> str | None:
+        """The one repo `delivery.tests` registers, for a command that can be run as printed."""
+        tests = self.conf.delivery.get("tests") if self.conf is not None else None
+        return next(iter(tests)) if isinstance(tests, dict) and len(tests) == 1 else None
+
+    def verifies(self, data: dict, requirement_id: str) -> bool | None:
+        """Does the run verify the requirement or an item under it (its tasks)? None: not in the store."""
+        from data import DataError
+        try:
+            _, tokens = item_tokens(self.db, requirement_id)
+        except (DataError, TestsError):
+            return None
+        return bool({str(a).upper() for a in data.get("verifies") or []} & set(tokens))
 
 
 # -- status: the rubric's mechanical part

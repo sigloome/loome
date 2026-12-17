@@ -380,12 +380,18 @@ def build_parser() -> argparse.ArgumentParser:
     s = gsub.add_parser("check", help="check a phase's gates; writes nothing")
     s.add_argument("--evidence", required=True)
     s.add_argument("--phase", help="phase to enter (default: the file's phase)")
+    s.add_argument("--root", action="append", help="checkout of the repository the tests ran in, to compare "
+                                  "the test run with (default: the current directory); `<repo>=<checkout>` per "
+                                  "repo, repeatable")
     s = gsub.add_parser("advance", help="check, then record the phase and status on the iteration")
     s.add_argument("iteration")
     s.add_argument("--phase", required=True, choices=gates.PHASES)
     s.add_argument("--evidence", help="gate-evidence.json (not needed for rework)")
     s.add_argument("--by", required=True)
     s.add_argument("--rework-reason")
+    s.add_argument("--root", action="append", help="checkout of the repository the tests ran in, to compare "
+                                  "the test run with (default: the current directory); `<repo>=<checkout>` per "
+                                  "repo, repeatable")
 
     s = sub.add_parser("tasks", help="the tasks of an iteration (records whose parent is it)")
     s.add_argument("iteration")
@@ -623,6 +629,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--commit")
     s.add_argument("--env", help="where it ran, e.g. test environment and version")
     s.add_argument("--log", help="path or URL of the full output")
+    s.add_argument("--root", help="the repo's checkout that holds --commit (default: current git top level)")
     s.add_argument("--trigger", choices=("dev", "review", "merge", "release", "schedule", "manual"))
     s.add_argument("--transcript")
     s.add_argument("--by")
@@ -901,7 +908,8 @@ def advance(conf, db, a):
             raise intake.IntakeError(f"{a.evidence} is for requirement {rid!r}, not {data_mod.label(store)} "
                                      f"(legacy {d.get('legacy', [])})", "invalid")
         ok, message, _ = gates.check(a.evidence, a.phase, d.get("work_type"),
-                                     lambda _rid: acceptance.of_iteration(conf.delivery.get("policies") or {}, db, store))
+                                     lambda _rid: acceptance.of_iteration(conf.delivery.get("policies") or {}, db, store),
+                                     runs=testing.RunLookup(db, conf), here=a.root)
         if not ok:
             raise gates.GateError("gate", message)
         if a.phase == "selected":  # the prototype handoff (docs/prototype-flow.md)
@@ -989,9 +997,16 @@ def test_command(conf, db, a):
     if a.tcmd == "record":
         counts = {k: getattr(a, k) for k in testing.COUNT_KEYS if getattr(a, k) is not None}
         data = {"repo": a.repo, "mode": a.mode, "items": [], "command": a.command, "outcome": a.outcome,
-                "expect": a.expect, "counts": counts, "commit": a.commit, "exit_code": None}
+                "expect": a.expect, "counts": counts, "commit": a.commit, "exit_code": None,
+                "source": "recorded"}  # made elsewhere: the `tests` gate takes it only under an exception
         if a.log:
             data["log"] = a.log
+        try:
+            data["root"] = str(checkout(a))  # where the commit is looked up when the gate compares it
+        except testing.TestsError:
+            pass
+        if a.commit and data.get("root"):
+            data["commit"] = testing.resolve_commit(Path(data["root"]), a.commit)
         return testing.record(conf, db, data, verifies=a.verifies, by=a.by, transcript=a.transcript,
                               trigger=a.trigger, env=a.env)
     sel = testing.select(conf, db, a.repo, checkout(a), a.item, a.diff, a.full)
@@ -1327,7 +1342,8 @@ def run(a):
     if a.cmd in pure.COMMANDS:
         return pure.run_pure(a.cmd, read_payload(a.payload)), warnings
     if a.cmd == "gate" and a.gcmd == "check":
-        ok, message, _ = gates.check(a.evidence, a.phase, resolve=acceptance.resolver(a.config, a.db))
+        ok, message, _ = gates.check(a.evidence, a.phase, resolve=acceptance.resolver(a.config, a.db),
+                                 runs=testing.RunLookup.open(a.config, a.db), here=a.root)
         sys.stderr.write(message + "\n")
         if not ok:
             raise gates.GateError("gate", message)
@@ -1435,6 +1451,9 @@ def run(a):
         return advance(conf, db, a), warnings
     if a.cmd == "test":
         out = test_command(conf, db, a)
+        if a.tcmd == "run" and not out.get("counts"):
+            warnings.append(f"{out['alias']}: the output gave no test counts, so the tests gate cannot accept it; "
+                            f"set delivery.tests.{a.repo}.count (docs/tests.md)")
         if a.tcmd in ("run", "record") and not out.get("met_expectation"):
             want = "fail on its tests" if out.get("expect") == "fail" else "pass"
             warnings.append(f"{out['alias']}: expected the tests to {want}, got {out['outcome']}")

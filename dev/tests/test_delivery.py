@@ -91,6 +91,28 @@ class DeliveryTestCase(unittest.TestCase):
     def data_cli(self, *args, stdin=None):
         return self.ok(*args, stdin=stdin, script=Path(DATA_CLI))
 
+    def green_run(self, branch="feat/r1", requirement="r1"):
+        """The alias of a passing `test run` record for the tip of `branch` in self.repo (docs/stages.md).
+
+        Written through the store: the tests that use it are about the gate, not the runner
+        (dev/tests/test_test_gate.py drives the real `test run`).
+        """
+        def git(*args, check=True):
+            return subprocess.run(["git", *args], cwd=self.repo, env=self.env, check=check,
+                                  capture_output=True, text=True)
+        if git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode != 0:
+            git("checkout", "-q", "-b", branch)
+            git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "c")
+        commit = git("rev-parse", branch).stdout.strip()
+        self.data_cli("init")  # idempotent: an existing store is left as it is
+        code, env = self.run_cli("get", requirement, script=Path(DATA_CLI))
+        alias = env["data"]["alias"] if code == 0 else self.data_cli(
+            "add", "iteration", "--title", requirement, "--data", json.dumps({"legacy": [requirement]}))["record"]["alias"]
+        data = {"verifies": [alias], "title": "green run", "repo": "app", "mode": "full", "command": "make test", "exit_code": 0,
+                "outcome": "passed", "counts": {"total": 3, "passed": 3}, "expect": "pass", "source": "run",
+                "dirty": False, "commit": commit, "root": str(self.repo), "log": "/tmp/x.log"}
+        return self.data_cli("add", "testrun", "--data", json.dumps(data))["record"]["alias"]
+
     def add(self, ref, title, source="chat", *extra):
         return self.ok("intake", "add", "--source", source, "--ref", ref, "--title", title, *extra)
 
@@ -684,9 +706,9 @@ class GateTests(DeliveryTestCase):
         self.assertTrue(self.ok("gate", "check", "--evidence", str(f))["pass"])
         err = self.fails("gate", "check", "--evidence", str(f), "--phase", "verified", code=1, error="gate")
         self.assertIn("BLOCK verified: Missing evidence: tests", err["message"])
-        f = self.evidence("verified", {"tests": self.passed(test_count=0), "review": self.passed(),
+        f = self.evidence("verified", {"tests": self.passed(test_count=5), "review": self.passed(),
                                        "render": self.passed(no_ui_reason="no UI")})
-        self.assertIn("Zero tests", self.fails("gate", "check", "--evidence", str(f))["message"])
+        self.assertIn("hand-written", self.fails("gate", "check", "--evidence", str(f))["message"])
 
     def test_ui_task_cards_and_proposals(self):
         card = {"task": "F1", "frontend": True, "ui_section": "design.md#ui", "design_ref": "PRD SC-02",
@@ -701,7 +723,7 @@ class GateTests(DeliveryTestCase):
             card["acceptance"] = words
             f = self.evidence("planned", {"plan": self.passed(), "ui_basis": ui})
             self.ok("gate", "check", "--evidence", str(f))
-        items = {"tests": self.passed(test_count=3), "review": self.passed(), "specs": self.passed(),
+        items = {"tests": self.passed(runs=[self.green_run()]), "review": self.passed(), "specs": self.passed(),
                  "render": self.passed(case_count=2), "ui_basis": ui, "test_deploy": self.passed(),
                  "design_check": self.passed(complete=True, unresolved_omissions=0),
                  "proposals": self.passed(path="proposals.md")}
@@ -758,7 +780,7 @@ class GateTests(DeliveryTestCase):
         # The same file is fine for a feature without the bug keys.
         f = self.evidence("planned", {"plan": self.passed(), "ui_basis": self.passed(no_ui_reason="x")})
         self.ok("gate", "check", "--evidence", str(f))
-        v = {**plan, "tests": self.passed(test_count=1), "review": self.passed(), "render": self.passed(no_ui_reason="x")}
+        v = {**plan, "tests": self.passed(runs=[self.green_run()]), "review": self.passed(), "render": self.passed(no_ui_reason="x")}
         f = self.evidence("verified", v, kind="bug")
         self.assertIn("regression_test", self.fails("gate", "check", "--evidence", str(f))["message"])
 
@@ -919,8 +941,9 @@ class GateTests(DeliveryTestCase):
         self.data_cli("link", tech["alias"], "applies_to", "r1")
         self.ok("gate", "advance", "r1", "--phase", "planned", "--evidence", str(f), "--by", "agent")
         self.ok("gate", "advance", "r1", "--phase", "implementing", "--evidence", str(f), "--by", "agent")
-        v = {**plan, "tests": self.passed(test_count=2), "review": self.passed(),
-             "render": self.passed(no_ui_reason="x"), "regression_test": self.passed()}
+        run = self.green_run()
+        v = {**plan, "tests": self.passed(runs=[run]), "review": self.passed(),
+             "render": self.passed(no_ui_reason="x"), "regression_test": self.passed(runs=[run])}
         f = self.evidence("verified", v)
         out = self.ok("gate", "advance", "r1", "--phase", "verified", "--evidence", str(f), "--by", "agent")
         self.assertEqual((out["status"], out["verifying_stage"]), ("verifying", "testing"))
