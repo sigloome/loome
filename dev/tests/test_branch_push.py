@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -134,7 +136,12 @@ class BranchPushTests(TestsTestCase):
         partial = self.ok("test", "run", "--repo", "app", "--item", self.work_item)["alias"]
         self.refused("untested", "--run", partial, says="failed on this commit")
         self.env["ENV_OK"] = "1"
-        rc, out = self.push("--run", self.a_run())
+        run = self.a_run()
+        del self.env["ENV_OK"]
+        self.write("src/app.py", "next = 'change'\n")  # a failure on uncommitted changes is not about this commit
+        self.run_cli("test", "run", "--repo", "app", "--full", "--for", self.work_item)
+        self.git("checkout", "src/app.py")
+        rc, out = self.push("--run", run)
         self.assertEqual((rc, out.get("verdict")), (0, "pushed"), out)
 
     def test_a_log_that_cannot_be_written_is_a_warning_and_a_rejecting_hook_stops_the_push(self):
@@ -195,6 +202,24 @@ class PushInChainTests(unittest.TestCase):
                 self.assertEqual(commit_gate.decide(command, "/")[0], 2, command)
             for command in (f"sh {harmless}", f"cat {pushes}", "sh /usr/share/none/push.sh", f"sh {tmp}/missing.sh"):
                 self.assertFalse(commit_gate.push_in_temp_script(command, "/"), command)
+            # Text about a push is not a push, and the script this command writes counts, not the older file.
+            writes_doc, message = Path(tmp) / "c.sh", Path(tmp) / "d.sh"
+            writes_doc.write_text("cat > /tmp/n.md <<'E'\ngit push origin main\nE\n")
+            message.write_text('git commit -m "a\ngit push later\nb"\n')
+            os.mkfifo(Path(tmp) / "fifo.sh")
+            for command in (f"sh {writes_doc}", f"sh {message}", f"sh -n {pushes}", f"bash {tmp}/fifo.sh",
+                            f"cat > {pushes} <<'E'\necho ok\nE\nsh {pushes}", "cd ~nosuchuser && sh a.sh",
+                            f"cat > {tmp}/n.md <<'E'\ngit push x\nE\ncat > {tmp}/r.sh <<'E'\necho\nE\nsh {tmp}/r.sh"):
+                self.assertFalse(commit_gate.push_in_temp_script(command, "/"), command)
+            (Path(tmp) / "e.sh").write_text("if true; then git push origin x; fi\n")
+            self.assertTrue(commit_gate.push_in_temp_script(f"sh {tmp}/e.sh", "/"))
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            subprocess.run(["git", "-C", tmp, "add", "e.sh"], check=True)
+            self.assertFalse(commit_gate.push_in_temp_script(f"sh {tmp}/e.sh", "/"), "a repository's own script")
+            slow = "cat <<" + "a" * 100_000 + "\n" + "<<a " * 90 + "x" * 90_000 + f"\nsh {tmp}/none.sh"
+            start = time.monotonic()
+            commit_gate.push_in_temp_script(slow, "/")
+            self.assertLess(time.monotonic() - start, 5)
 
 
 if __name__ == "__main__":

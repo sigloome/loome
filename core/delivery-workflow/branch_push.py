@@ -112,13 +112,14 @@ def run_problems(run: dict | None, head: str) -> list[str]:
 
 
 def unanswered_failures(records: list[dict], named: list[dict], head: str) -> list[str]:
-    """Runs that failed on `head` and that no named run of the same or the full scope passed after."""
+    """Runs that failed on `head` itself (a run on uncommitted changes says nothing about it), also recorded ones,
+    and that no named run of the same or the full scope passed after."""
     def covers(run: dict, failed: dict) -> bool:
         same = run.get("mode") == failed.get("mode") and set(failed.get("files") or []) <= set(run.get("files") or [])
         return (run.get("repo") == failed.get("repo") and (run.get("mode") == "full" or same)
                 and str(run.get("at")) >= str(failed.get("at")))
     return [f"{rec.get('alias')} ({d.get('mode')}) {d.get('outcome')}" for rec in records
-            if (d := rec.get("data") or {}).get("commit") == head and d.get("source") == "run"
+            if (d := rec.get("data") or {}).get("commit") == head and not d.get("dirty")
             and d.get("expect") != "fail" and d.get("outcome") != "passed"
             and not any(covers(run, d) for run in named)]
 

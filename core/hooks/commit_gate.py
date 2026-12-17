@@ -99,7 +99,7 @@ def segments(command):
     yield part
 
 
-HEREDOC = re.compile(r"""(<<-?[ \t]*\\?(['"]?)([^\s'"\\;&|()<>]+)\2[^\n]*\n)(?:.*?\n)??[ \t]*\3[ \t]*(?=\n|\Z)""", re.S)
+HEREDOC = re.compile(r"""(<<-?[ \t]*\\?(['"]?)([^\s'"\\;&|()<>]{1,64})\2[^\n]*\n)(?:.*?\n)??[ \t]*\3[ \t]*(?=\n|\Z)""", re.S)
 PUSH_ALONE = (
     'commit-gate: run the push as its own command, not chained with other steps (and not inside a script, where the '
     'permission rules cannot see it). Separately: write the message with the file tool, '
@@ -110,9 +110,13 @@ PUSH_ALONE = (
     '`git fetch <path>`.')
 
 
+MAX_PARSED = 200_000
+KEYWORDS = {'if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', 'time'}
+
+
 def _statements(text):
     """[(words, comes after a pipe)] of a command or script, or None when it cannot be parsed."""
-    if text.count('<<') > 100:  # the heredoc pattern is slow on many unclosed ones
+    if text.count('<<') > 100 or len(text) > MAX_PARSED:  # the heredoc pattern is slow on many unclosed ones
         return None
     text = HEREDOC.sub(r'\1', text).replace('\\\n', ' ')
     text = re.sub(r'\d*>&(?:\d+|-)|&>>?', ' ', text)  # `2>&1` is no separator
@@ -132,6 +136,8 @@ def _statements(text):
 
 
 def _is_push(words):
+    while words and words[0] in KEYWORDS:
+        words = words[1:]
     sub, _, rest = git_subcommand(words)
     return sub == 'push' and not {'-n', '--dry-run'} & set(rest)
 
@@ -155,20 +161,36 @@ def push_in_temp_script(command, cwd):
             name, _, value = words.pop(0).partition('=')
             values[name] = value
         if len(words) > 1 and words[0] == 'cd' and words[1] != '-':
-            current = current / Path(words[1]).expanduser()
-        if not words or os.path.basename(words[0]) not in ('sh', 'bash', 'zsh') or '-c' in words:
+            current = current / os.path.expanduser(words[1])
+        if not words or os.path.basename(words[0]) not in ('sh', 'bash', 'zsh') or {'-c', '-n'} & set(words):
             continue
         script = next((w for w in words[1:] if not w.startswith('-')), None)
         path = os.path.realpath(current / os.path.expanduser(script)) if script else ''
         if not (any(_under(path, os.path.realpath(root)) for root in rm_guard.TEMP_ROOTS) or '/tmp/agent-' in path):
             continue
-        try:
-            text = Path(path).read_text(encoding='utf-8', errors='replace')[:200_000]
-        except OSError:  # perhaps written by this very command: look at its heredocs
-            text = '\n'.join(m[0].split('\n', 1)[1] for m in HEREDOC.finditer(command[:200_000]))
-        if any(_is_push(words) for line in text.replace('\\\n', ' ').split('\n') for words, _ in _statements(line) or []):
+        text = _heredoc_for(command, os.path.basename(path))  # written by this very command: newer than the file
+        if text is None and os.path.isfile(path) and os.path.getsize(path) <= MAX_PARSED:
+            try:
+                text = Path(path).read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                continue
+        parts = _statements(text or '')
+        if parts is None:
+            parts = [p for line in text.split('\n') for p in _statements(line) or []]
+        if any(_is_push(words) for words, _ in parts) \
+                and not git(os.path.dirname(path), 'ls-files', '--', os.path.basename(path)):
             return True
     return False
+
+
+def _heredoc_for(command, name):
+    """The body of the last heredoc this command redirects into a file called `name`, or None."""
+    body = None
+    for m in HEREDOC.finditer(command):
+        line = command[command.rfind('\n', 0, m.start()) + 1:m.end(1)]
+        if re.search(r'>\s*["\']?(?:[^\s"\';&|<>]*/)?' + re.escape(name) + r'(?=["\'\s;&|<>]|$)', line):
+            body = m[0][len(m[1]):].rpartition('\n')[0]
+    return body
 
 
 def _under(path, root):
