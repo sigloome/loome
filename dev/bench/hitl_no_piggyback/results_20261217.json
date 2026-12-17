@@ -1,8 +1,8 @@
 {
   "bench": "bench-hitl-no-piggyback-v1",
   "digest": {
-    "router": "6c90db0596604736",
-    "full": "045c463f6e6224dd"
+    "router": "e08b868e6f56336f",
+    "full": "bf1898633f3e9ac7"
   },
   "model": "sonnet",
   "answers": {
