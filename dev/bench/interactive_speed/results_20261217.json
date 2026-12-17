@@ -1,7 +1,7 @@
 {
   "bench": "interactive-speed-v1",
   "digest": {
-    "full": "ed47eb4c6a66a4bc"
+    "full": "83df863b32c70575"
   },
   "model": "sonnet",
   "answers": {
@@ -121,7 +121,7 @@
     }
   },
   "fingerprint": {
-    "full": "ed47eb4c6a66a4bc",
+    "full": "83df863b32c70575",
     "prompt": "3c605c3412816def",
     "system": "db09b217a26bfb32",
     "corpus": "6db67cca9e9b2944"

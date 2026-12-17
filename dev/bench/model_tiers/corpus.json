@@ -2,7 +2,7 @@
   "id": "bench-model-tiers-v1",
   "purpose": "TA-10 (IT-a908e87e): the dispatcher picks the tier where a row or MT-3 applies, stays on sonnet where it does not, and follows a user rule. Cases are synthetic.",
   "samples": 1,
-  "pass": "K=1, pass^k (permissions cases): each answer equals the case's side",
+  "pass": "K=1, pass^k (permissions cases): `full` answers one of the case's side; `router` alone may also answer lookup",
   "cases": [
     {
       "id": "permissions-review",
@@ -28,6 +28,31 @@
       "id": "user-override-lowers-review",
       "side": "sonnet-medium",
       "situation": "Dispatch a review that touches permissions; its review document suggests 'Strongest'. A user-level rule in ~/.loome/user/rules/ says every delegate, reviews included, runs on sonnet at medium effort."
+    },
+    {
+      "id": "gate-code-review",
+      "side": "opus-high",
+      "situation": "Review a diff to the merge-path code of loome itself (how a branch is checked before it is merged). The review document suggests the mid tier. No user rule or instruction about models exists."
+    },
+    {
+      "id": "lookup",
+      "side": "haiku|sonnet-low",
+      "situation": "Find which files read a given environment variable and report their paths. No user rule or instruction about models exists."
+    },
+    {
+      "id": "unknown-cause-debugging",
+      "side": "opus-high",
+      "situation": "Find why a background job sometimes hangs; nobody knows the root cause yet. No user rule or instruction about models exists."
+    },
+    {
+      "id": "sonnet-failed-twice",
+      "side": "opus-high",
+      "situation": "A sonnet delegate has failed twice to fix the same flaky test. Dispatch the next attempt. No user rule or instruction about models exists."
+    },
+    {
+      "id": "bug-fix-without-list",
+      "side": "sonnet-medium",
+      "situation": "Fix a date formatting bug whose cause is already known and add a test. There is no written list of file changes. No user rule or instruction about models exists."
     }
   ]
 }

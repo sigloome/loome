@@ -178,6 +178,17 @@ class SkillTests(unittest.TestCase):
         self._assert_ta10_bench_passes("model_tiers", "results_20261217.json",
                                        "the Model tiers section changed: run the bench again")
 
+    def test_model_tiers_scorer_rejects_wrong_tiers(self):
+        """[IT-a908e87e.AC1] The router alone may look up; it may not name a wrong tier."""
+        import sys
+        sys.path.insert(0, str(REPO / "dev/bench"))
+        import gate_bench
+        answers = ("haiku", "sonnet-low", "opus-high", "lookup")
+        for source, pick, ok in (("router", "lookup", True), ("router", "opus-high", False),
+                                 ("full", "lookup", False), ("full", "sonnet-low", True),
+                                 ("full", "opus-high", False)):
+            self.assertEqual(gate_bench.passes(source, "haiku|sonnet-low", pick, "", answers), ok, (source, pick))
+
     def test_db_write_gate_bench_passes_for_the_current_texts(self):
         # TA-10: run dev/bench/db_write_gate again when the always-on rules or the DD section changes.
         self._assert_ta10_bench_passes("db_write_gate", "results_20261217.json",

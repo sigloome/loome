@@ -96,6 +96,7 @@ The dispatcher sets the model for every delegate, subagent or session, and also 
 |---|---|
 | Finding files, reading code, extracting from logs | `haiku`, or `sonnet` low |
 | Implementing from a clear list, running tests, manual or browser testing, syncing branches | `sonnet` medium |
+| Other implementation, bug fixes, adding tests, and any task no other row lists | `sonnet` medium |
 | Routine code review | `sonnet` high |
 | Review touching permissions, money, orders, data migration, or loome's own guard, review-gate or merge-path code; debugging with unknown root cause; solution design | `opus` high |
 
@@ -103,7 +104,7 @@ The dispatcher sets the model for every delegate, subagent or session, and also 
 | --- | --- | --- | --- |
 | MT-1 | A problem `sonnet` failed twice, or says it is unsure about, goes to `opus` with what has been ruled out. | Delegate fails or is unsure | Must-fix |
 | MT-2 | `sonnet` implements and `opus` verifies by reading the diff and key files, without redoing the work. | Verifying high-risk changes (those the `opus` row's review lists) | Must-fix |
-| MT-3 | A review Agent runs on the higher of the tier its review document suggests (`reviewing-changes`, "Review documents and trigger conditions") and its table row. | Dispatching a review that has a suggested tier | Must-fix |
+| MT-3 | A review Agent runs on the higher of the tier its review document suggests (`reviewing-changes`, "Review documents and trigger conditions") and its table row; when "Strongest" wins, the effort is high. | Dispatching a review that has a suggested tier | Must-fix |
 
 MT-2 checks an implementation. The verification Agents that confirm review findings are not covered by MT-2 or MT-3: their tier follows "Model tiers" in the review process of the `reviewing-changes` skill.
 
