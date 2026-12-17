@@ -583,12 +583,14 @@ def _last_touched(common: Path, branch: str | None, wt: dict | None) -> float:
 
 
 def _last_entry(log: Path) -> float:
-    """The time of a reflog's last entry, 0 without one."""
+    """The time of a reflog's last entry, 0 without one, now when it cannot be read."""
     try:
         last = log.read_text(encoding="utf-8", errors="replace").rstrip("\n").rsplit("\n", 1)[-1]
-        return float(last.split("\t", 1)[0].rsplit(" ", 2)[-2])
-    except (OSError, ValueError, IndexError):
+        return float(last.split("\t", 1)[0].rsplit(" ", 2)[-2]) if last else 0.0
+    except (FileNotFoundError, NotADirectoryError):
         return 0.0
+    except (OSError, ValueError, IndexError):  # it exists but cannot be read: count it as just used
+        return time.time()
 
 
 def _all_links(conf: Any, repos: list[Path]) -> dict[str, set[str]]:
@@ -908,7 +910,7 @@ def _need_answer(sr: Path, full: dict, plan_path: Path, wanted: list[tuple[dict,
         per_repo: dict[str, int] = {}
         for r, _ in wanted:
             per_repo[r["repo"]] = per_repo.get(r["repo"], 0) + 1
-        names, shown = [f"- {r['repo']}：{i['branch'] or '（无分支）'}，提交保留在 {i['kept_by']['ref'].removeprefix('refs/')}"
+        names, shown = [f"- {r['repo']}：{i['branch'] or '（无分支）' + i['worktree']}，提交保留在 {i['kept_by']['ref'].removeprefix('refs/')}"
                         for r, i in wanted], []
         while names and sum(map(len, shown)) + len(names[0]) < 2500:  # an item's body is bounded
             shown.append(names.pop(0))
@@ -917,7 +919,8 @@ def _need_answer(sr: Path, full: dict, plan_path: Path, wanted: list[tuple[dict,
             sr, hitl_type="permission_admin", gate="delete", hard_gate=True, origin=origin, choices=[CONFIRM, DECLINE],
             title=f"清理 {branches} 个分支和 {trees} 个工作树？清单编号 {full['id']}",
             body="，".join(f"{k} {v} 项" for k, v in per_repo.items()) + f"。\n完整清单：{plan_path.resolve().parent}\n"
-                 "分支提交会先保存，可以恢复；被忽略的文件（如已安装的依赖）不保存。执行时逐项复核，已变化或在用的会跳过。\n" + listed)
+                 "分支提交会先保存，可以恢复；被忽略的文件（如已安装的依赖）不保存。执行时逐项复核，已变化或在用的会跳过。"
+                 f"最近 {full['options']['idle_days']:g} 天内有提交或切换的不清理。\n" + listed)
     raise BranchesError(f"the owner has not confirmed this list yet; nothing was removed. Once {item['id']} is answered, "
                         "run the same command again", "unconfirmed", hitl=item["id"], choices=item["choices"])
 
@@ -951,11 +954,18 @@ def clean(conf: Any, sr: Path, db: Any, lease_dir: Path | None, *, plan_path: Pa
             if not items:
                 continue
             repo = {"repo": row["repo"], "common": Path(row["common"])}
-            fresh = {(i["branch"], i["worktree"]): i for i in evaluate(repo, opts, *look())}
+            fresh, broken = {}, ""
+            try:
+                fresh = {(i["branch"], i["worktree"]): i for i in evaluate(repo, opts, *look())}
+            except (BranchesError, OSError) as exc:
+                broken = f"没有删除：{exc}"
             for item in items:
-                now = fresh.get((item["branch"], item["worktree"]))
-                results.append({"repo": row["repo"], "branch": item["branch"], "worktree": item["worktree"],
-                                **_remove(repo, item, now, look, opts, record, stamp)})
+                try:  # an error must not hide what already went, nor the record that brings it back
+                    done = {"result": "failed", "why": broken} if broken else _remove(
+                        repo, item, fresh.get((item["branch"], item["worktree"])), look, opts, record, stamp)
+                except (BranchesError, OSError) as exc:
+                    done = {"result": "failed", "why": f"中途出错，结果见恢复记录：{exc}"}
+                results.append({"repo": row["repo"], "branch": item["branch"], "worktree": item["worktree"], **done})
     out = {"applied": True, "plan": full["id"], "record_id": stamp, "record": str(record), "results": results,
            "counts": {k: sum(r["result"] == k for r in results) for k in ("removed", "skipped", "failed")},
            "restore": f"delivery.py branches restore {stamp}"}

@@ -396,7 +396,7 @@ class CleanTests(BranchesCase):
 
 
 class ReviewFindingTests(BranchesCase):
-    """Ways to lose work or remove something in use that the independent review of 9850cd2 reproduced."""
+    """Ways to lose work or to remove something that is still in use."""
 
     def reviewed(self, name, code):
         self.assertNotEqual(self.verdict(name), "cleanable", name)
@@ -623,6 +623,58 @@ class ReviewFindingTests(BranchesCase):
             self.reviewed(name, "ignored_files")
         for name in fine:
             self.assertEqual(self.verdict(name), "cleanable", self.items[name]["reasons"])
+
+    def test_an_unreadable_reflog_or_folder_is_never_free(self):
+        self.worktree("done")
+        log = self.repo / ".git/logs/refs/heads/done"
+        log.chmod(0)
+        try:
+            self.plan()
+        finally:
+            log.chmod(0o600)
+        self.reviewed("done", "recent")
+
+    def test_an_error_midway_keeps_the_record_of_what_went(self):
+        sys.path.insert(0, str(DELIVERY.parent))
+        import branches as mod
+        for n in ("r1", "r2"):
+            self.worktree(n)
+        self.plan()
+        self.confirm()
+        real, env = mod._remove, dict(os.environ)
+
+        def second_breaks(repo, item, *rest):
+            if item["branch"] == "r2":
+                raise OSError("disk")
+            return real(repo, item, *rest)
+
+        import config as cfg
+        import data as data_mod
+        os.environ.clear()
+        os.environ.update(self.env)
+        mod._remove = second_breaks
+        try:
+            path = self.tmp / "out/plan.json"
+            with self.assertRaises(mod.BranchesError) as caught:
+                mod.clean(cfg.load(), self.state, data_mod.Data(None), None, plan_path=path,
+                          apply=json.loads(path.read_text())["id"])
+        finally:
+            mod._remove = real
+            os.environ.clear()
+            os.environ.update(env)
+        out = caught.exception.extra
+        self.assertEqual({x["branch"]: x["result"] for x in out["results"]}, {"r1": "removed", "r2": "failed"})
+        self.cli("branches", "restore", out["record_id"])
+        self.assertIn("r1", self.heads())
+
+    def test_the_question_names_a_worktree_without_a_branch(self):
+        wt = self.tmp / "wt/loose"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(wt), "origin/master")
+        self.plan("--idle-days", "0")
+        hid = self.apply(1)["error"]["hitl"]
+        shown = json.dumps(self.cli("hitl", "show", hid), ensure_ascii=False)
+        self.assertIn("wt/loose", shown)
+        self.assertIn("0 天", shown)
 
     def test_a_broken_record_line_does_not_stop_a_restore(self):
         self.worktree("done")
