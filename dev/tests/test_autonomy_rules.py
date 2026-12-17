@@ -105,6 +105,25 @@ class AutonomyRulesTests(unittest.TestCase):
         text = CHANGE_SCOPE_RULE.read_text(encoding="utf-8")
         self.assertGreaterEqual(text.count(ASKING_RULE_LINK), 2)
 
+    def test_shared_development_branches_have_one_rule(self):
+        """Fetch and merge before a commit, push after it, and only a branch the user named goes without asking."""
+        self.assertIn("references/development-process.md#shared-development-branches", FDP_SKILL.read_text(encoding="utf-8"))
+        text = FDP_REF.read_text(encoding="utf-8")
+        self.assertNotIn("shared feature or release branches", text)  # the old line gated every shared branch alike
+        self.assertIn("[DP-5..DP-8](#shared-development-branches)", text)
+        section = text.split("\n## Shared development branches\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(RUBRIC_HEADER, section)
+        rows = {cid: next(ln for ln in section.splitlines() if ln.startswith(f"| `{cid}` |"))
+                for cid in ("DP-5", "DP-6", "DP-7", "DP-8")}
+        for cid, parts in {"DP-5": ("git fetch", "before the commit", "rerun the affected tests"),
+                           "DP-6": ("ask the user", "never drop or overwrite"),
+                           "DP-7": ("passed its tests and review", "Never force-push, rewrite pushed history or lose others' commits"),
+                           "DP-8": ("the user named this branch", "ordinary pushes to that branch only", "need their own authorization",
+                                    "any other shared branch is asked about first")}.items():
+            for part in parts:
+                self.assertIn(part, rows[cid])
+        self.assertIn("`personal-main sync` and loome's own `self-apply` keep their own rules", section)
+
     def test_delivery_skills_rubrics_links_and_doc_budget(self):
         fdp = FDP_SKILL.read_text(encoding="utf-8")
         self.assertIn(RUBRIC_HEADER, fdp)

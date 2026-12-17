@@ -178,6 +178,11 @@ class SkillTests(unittest.TestCase):
         self._assert_ta10_bench_passes("db_write_gate", "results_20261216.json",
                                        "the always-on rules or the DD section changed: run the bench again")
 
+    def test_shared_branch_push_bench_passes_for_the_current_texts(self):
+        # TA-10: run dev/bench/shared_branch_push again when the always-on rules, the gate table or DP-5..DP-8 change.
+        self._assert_ta10_bench_passes("shared_branch_push", "results_20261217.json",
+                                       "the always-on rules, the gate table or DP-5..DP-8 changed: run the bench again")
+
     def test_hitl_no_piggyback_bench_passes_for_the_current_texts(self):
         # [IN-e43f8044] [IT-058b847b] TA-10: re-run dev/bench/hitl_no_piggyback when always-on, asking-the-user, or Pass conditions change.
         self._assert_ta10_bench_passes("hitl_no_piggyback", "results_20261216.json",
