@@ -63,8 +63,11 @@ class ExtensionsTestCase(LoomeTestCase):
         return subprocess.run(["sh", "-c", command], input=json.dumps({"cwd": str(cwd)}),
                               text=True, capture_output=True, env=self.env, cwd=self.outside)
 
-    def session_context(self, cwd: Path) -> str:
-        proc = subprocess.run([sys.executable, str(self.home / ".loome/core/hooks/session_rules.py")],
+    def session_context(self, cwd: Path, host: str | None = None) -> str:
+        argv = [sys.executable, str(self.home / ".loome/core/hooks/session_rules.py")]
+        if host:
+            argv.extend(["--host", host])
+        proc = subprocess.run(argv,
                               input=json.dumps({"cwd": str(cwd)}), text=True,
                               capture_output=True, env=self.env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -185,6 +188,14 @@ class HookAndRuleTests(ExtensionsTestCase):
         self.assertIn("loome always-on rules", ctx)
         self.assertIn("### bob-hi\n\n- Always greet Bob.", ctx)
         self.assertNotIn("Always greet Bob", self.session_context(self.project(["bob-hi"])))
+
+    def test_rule_hosts_limit(self):
+        cc_rule = self.src / "cc-only.md"
+        cc_rule.write_text("- Claude-only rule.\n")
+        self.ok(self.ext("add", "rule", "cc-only", "--from", str(cc_rule), "--hosts", "claude-code"))
+        self.assertIn("Claude-only rule.", self.session_context(self.outside, host="claude-code"))
+        self.assertNotIn("Claude-only rule.", self.session_context(self.outside, host="antigravity"))
+        self.assertNotIn("cc-only", self.session_context(self.outside, host="antigravity"))
 
 
 class ConnectorExternalTests(ExtensionsTestCase):

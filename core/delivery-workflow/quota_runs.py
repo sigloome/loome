@@ -646,7 +646,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
                                      errors=(snap or {}).get("errors"))
         if sel["pool"] is None and not sel.get("rejected"):
             raise QuotaRunsError(sel["reason"], "invalid")
-    model = (pools.get(sel["pool"]) or {}).get("model", "") if sel["pool"] else ""
+    model = scheduling.model_for_pool(cfg, sel["pool"], tt)
     plan = {"task_type": tt, "pool": sel["pool"], "host": sel["host"], "model": model,
             "reason": sel["reason"], "rejected": sel.get("rejected", []),
             "would_wait": sel["pool"] is None, "earliest_reset": sel.get("earliest_reset")}
@@ -787,7 +787,7 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
         failures.append({"pool": sel["pool"], "error": code})
         sel = choice
         runner = runners.get(sel["host"])
-        model = cfg["pools"][sel["pool"]].get("model", "")
+        model = scheduling.model_for_pool(cfg, sel["pool"], tt)
         args = {**args, "pool": sel["pool"], "host": sel["host"],
                 "model": model, "startup_failures": failures}
         _fresh_session(runner, args)
@@ -1168,13 +1168,13 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
             _final(store, run_id, nonce, "waiting", wait_reason="quota", attempts=row["attempts"],
                    resume_after=_wait_without_pool(sel, cfg, now, rng))
             return {"started": False, "run": _summary(store.get_run(run_id))}
-        pcfg = cfg["pools"][sel["pool"]]
         host = sel["host"]
-        args.update(pool=sel["pool"], host=host, model=pcfg.get("model", ""))
+        model = scheduling.model_for_pool(cfg, sel["pool"], row.get("task_type"))
+        args.update(pool=sel["pool"], host=host, model=model)
         if _quota_gate(args):
             return {"started": False, "run": _manual(store, run_id, "quota_gate", nonce)}
         _fresh_session(runners.get(host), args)
-        if not store.set_guarded(run_id, nonce, pool=sel["pool"], host=host, model=pcfg.get("model") or None,
+        if not store.set_guarded(run_id, nonce, pool=sel["pool"], host=host, model=model or None,
                                  session_id=args["session_id"], start_args=args):
             return {"started": False, "error": "superseded", "run": _summary(store.get_run(run_id))}
         return _launch_first(store, state_root, cfg, run_id, args, runners, sel, {"resume_session_id": None},
@@ -1186,7 +1186,7 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
     session = None
     if switch:
         args["quota_tried"] = [*(args.get("quota_tried") or []), row["pool"]]
-        args.update(pool=switch, host=host, model=cfg["pools"][switch].get("model") or "")
+        args.update(pool=switch, host=host, model=scheduling.model_for_pool(cfg, switch, row.get("task_type")))
         _fresh_session(runner, args)
         progress = args.pop("quota_progress", "")
         progress = run_outcome.last_result(progress)["text"] if isinstance(progress, str) else ""

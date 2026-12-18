@@ -235,11 +235,19 @@ class HostParallelismMatrixTests(ParallelismTestCase):
 
     def test_dangling_loome_json_symlink_and_negative_host_hints(self):
         self.ok(self.install_user())
-        # Negative tests for session_rules.host_parallelism_hint().
+        # Negative tests for session_rules.host_parallelism_hint() and host_model_tiers_hint().
         core = self.root / "core"
         self.assertIsNone(session_rules.host_parallelism_hint("max", "../etc", core))
         self.assertIsNone(session_rules.host_parallelism_hint("max", "unknown-host", core))
         self.assertIsNone(session_rules.host_parallelism_hint("max", None, core))
+        self.assertIsNone(session_rules.host_model_tiers_hint("../etc", core))
+        self.assertIsNone(session_rules.host_model_tiers_hint("unknown-host", core))
+        self.assertIsNone(session_rules.host_model_tiers_hint(None, core))
+        self.assertIsNone(session_rules.host_model_tiers_hint("claude-code", core))
+        agy_mt = session_rules.host_model_tiers_hint("antigravity", core)
+        self.assertIsNotNone(agy_mt)
+        self.assertIn("gemini-4-neon", agy_mt)
+        self.assertIn("gemini-4-hydrogen", agy_mt)
         # Dangling symlink at config/loome.json must be refused rather than silently defaulting to max.
         cfg = self.root / "config" / "loome.json"
         cfg.unlink()
@@ -350,6 +358,12 @@ class HostParallelismMatrixTests(ParallelismTestCase):
                             else data["hookSpecificOutput"]["additionalContext"])
                     self.assertIn(f"Parallelism setting: `{tier}`", text)
                     self.assertIn("Host parallelism:", text)
+                    if is_agy:
+                        self.assertIn("Host model tiers:", text)
+                        self.assertIn("gemini-4-neon", text)
+                        self.assertIn("gemini-4-hydrogen", text)
+                    else:
+                        self.assertNotIn("Host model tiers:", text)
                     for needle in expected_snippets[(host, tier)]:
                         self.assertIn(needle, text)
                     # Budget check: project rules stay inlined, never degraded to pointer.

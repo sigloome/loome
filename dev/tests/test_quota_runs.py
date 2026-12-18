@@ -1860,6 +1860,38 @@ class AdoptionTest(Base):
         out = self.resume(NOW + datetime.timedelta(hours=2))
         self.assertIsNotNone(out["resumed"])
 
+    def test_task_models_pick_model_per_task_type_and_on_failover(self):
+        cfg = copy.deepcopy(self.cfg)
+        cfg["pools"]["pa"]["task_models"] = {"implement": "m-impl", "review": "m-rev"}
+        cfg["pools"]["pb"]["task_models"] = {"implement": "m-b-impl", "review": "m-b-rev"}
+        # Dry-run picks task_models[task_type], falling back to pool.model when absent.
+        self.assertEqual(
+            quota_runs.start_run(self.state, cfg, task_type="implement", pool="pa", cwd=str(self.work),
+                                 prompt_file=str(self.prompt), dry_run=True, now=NOW, root=self.adapters)["model"],
+            "m-impl",
+        )
+        self.assertEqual(
+            quota_runs.start_run(self.state, cfg, task_type="review", pool="pa", cwd=str(self.work),
+                                 prompt_file=str(self.prompt), dry_run=True, now=NOW, root=self.adapters)["model"],
+            "m-rev",
+        )
+        self.assertEqual(
+            quota_runs.start_run(self.state, cfg, task_type="chore", pool="pa", cwd=str(self.work),
+                                 prompt_file=str(self.prompt), dry_run=True, now=NOW, root=self.adapters)["model"],
+            "m-a",
+        )
+        # Failover to pb uses pb's task_models for the same task_type.
+        self.set_plan([
+            {"out": {"text": "", "status": "quota", "is_error": True}},
+            {"out": {"text": "done on pb", "session_id": "s-pb"}},
+        ])
+        out = quota_runs.start_run(self.state, cfg, task_type="review", cwd=str(self.work),
+                                   prompt_file=str(self.prompt), now=NOW, rng=random.Random(1), root=self.adapters)
+        self.assertTrue(out["started"], out)
+        self.assertEqual(out["pool"], "pb")
+        self.assertEqual(out["model"], "m-b-rev")
+        self.assertEqual([c["model"] for c in self.calls()], ["m-rev", "m-b-rev"])
+
 
 if __name__ == "__main__":
     unittest.main()

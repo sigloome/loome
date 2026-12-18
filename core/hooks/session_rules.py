@@ -249,6 +249,25 @@ def host_parallelism_hint(value: str, host: str | None, core: Path = CORE) -> st
     return hint.strip() if isinstance(hint, str) and hint.strip() else None
 
 
+def host_model_tiers_hint(host: str | None, core: Path = CORE) -> str | None:
+    """One-line host-specific model-tier mapping from adapters/<host>/model-tiers.json, if present."""
+    if not host or not _HOST_RE.match(host):
+        return None
+    path = core.parent / "adapters" / host / "model-tiers.json"
+    try:
+        if any(p.is_symlink() for p in (core.parent / "adapters", path.parent, path)) or not path.is_file():
+            return None
+        with path.open("rb") as fh:
+            raw = fh.read(CONFIG_LIMIT + 1)
+        if len(raw) > CONFIG_LIMIT:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    hint = data.get("hint") if isinstance(data, dict) else None
+    return hint.strip() if isinstance(hint, str) and hint.strip() else None
+
+
 def parallelism_text(cwd: str | None, host: str | None = None, core: Path = CORE) -> str:
     value, source = parallelism(cwd)
     where = "loome's default" if source == "default" else source
@@ -256,6 +275,9 @@ def parallelism_text(cwd: str | None, host: str | None = None, core: Path = CORE
     hint = host_parallelism_hint(value, host, core)
     if hint:
         out += f"Host parallelism: {hint}\n"
+    mt_hint = host_model_tiers_hint(host, core)
+    if mt_hint:
+        out += f"Host model tiers: {mt_hint}\n"
     return out
 
 
@@ -298,15 +320,15 @@ def project_pointer(cwd: str | None) -> str:
             f"loome's.\n")
 
 
-def personal_pointer(cwd: str | None) -> str | None:
-    """The personal rules in force at cwd, as files to read (denied ones left out)."""
+def personal_pointer(cwd: str | None, host: str | None = None) -> str | None:
+    """The personal rules in force at cwd, as files to read (denied or other-host ones left out)."""
     user_root = Path(os.path.expanduser("~")) / ".loome"
     try:
         sys.path.insert(0, str(user_root / "install"))
         from loome_install import extensions  # noqa: PLC0415
         base = user_root.resolve()
         files = []
-        for _, p in extensions.rule_files(user_root, cwd or os.getcwd()):
+        for _, p in extensions.rule_files(user_root, cwd or os.getcwd(), host=host):
             try:
                 files.append("~/.loome/" + p.resolve().relative_to(base).as_posix())
             except ValueError:
@@ -337,14 +359,14 @@ def repo_install_elsewhere(cwd: str | None, core: Path = CORE) -> bool:
     return repo_root.resolve() != core.parent
 
 
-def personal_rules(cwd: str | None) -> str | None:
+def personal_rules(cwd: str | None, host: str | None = None) -> str | None:
     """The user's own rule extensions (in the user install, whichever install runs
-    this hook), minus those the project at cwd denies. Never raises."""
+    this hook), minus those the project at cwd denies or restricted to other hosts. Never raises."""
     user_root = Path(os.path.expanduser("~")) / ".loome"
     try:
         sys.path.insert(0, str(user_root / "install"))
         from loome_install import extensions  # noqa: PLC0415
-        return extensions.rules_text(user_root, cwd or os.getcwd())
+        return extensions.rules_text(user_root, cwd or os.getcwd(), host=host)
     except Exception:  # noqa: BLE001 - a broken person layer must not block sessions
         return None
     finally:
@@ -603,8 +625,8 @@ def main(argv: list[str] | None = None) -> int:
         rules = f"{rules}\n{parallelism_text(cwd, host=host)}"
     fb_text, commit_ps4 = feedback_notice(cwd)
     notices = "".join(n for n in (pending_decision_notice(), deferred_sync_notice(), fb_text) if n) or None
-    text = combined(rules, project_rules(cwd), personal_rules(cwd),
-                    lambda: project_pointer(cwd), lambda: personal_pointer(cwd),
+    text = combined(rules, project_rules(cwd), personal_rules(cwd, host=host),
+                    lambda: project_pointer(cwd), lambda: personal_pointer(cwd, host=host),
                     notice=notices)
     if commit_ps4 is not None and (not fb_text or (text and fb_text in text)):
         try:

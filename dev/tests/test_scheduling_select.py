@@ -79,7 +79,18 @@ class ConfigTest(Base):
             "implement": ["claude", "codex", "agy-gemini"], "repro": ["claude", "codex", "agy-gemini"], "review": ["codex", "agy-gemini", "claude"],
             "research": ["agy-gemini", "codex", "claude"], "chore": ["codex", "agy-gemini", "claude"]})
         self.assertEqual(cfg["pools"]["claude"], {"host": "claude-code", "primary": True, "reserve_weekly": 0.05})
-        self.assertEqual(cfg["pools"]["agy-gemini"], {"host": "antigravity", "group": "Gemini Models"})
+        self.assertEqual(cfg["pools"]["agy-gemini"], {
+            "host": "antigravity",
+            "group": "Gemini Models",
+            "model": "gemini-4-hydrogen-medium",
+            "task_models": {
+                "implement": "gemini-4-hydrogen-medium",
+                "repro": "gemini-4-hydrogen-medium",
+                "chore": "gemini-4-hydrogen-medium",
+                "research": "gemini-4-hydrogen-low",
+                "review": "gemini-4-neon-high",
+            },
+        })
         self.assertFalse(cfg["cross_host_review"])
         text = scheduling.DEFAULT_PATH.read_text(encoding="utf-8").lower()
         for word in ("claude", "codex", "antigravity", "gemini", "agy"):
@@ -123,6 +134,31 @@ class ConfigTest(Base):
         self.assertEqual(scheduling.task_type_for("bug", "review", cfg), "review")
         self.assertIsNone(scheduling.task_type_for("unknown", cfg=cfg))
         self.assertIsNone(scheduling.task_type_for(cfg=cfg))
+
+    def test_task_models_lookup_merge_and_validation(self):
+        cfg = self.cfg()
+        self.assertEqual(scheduling.model_for_pool(cfg, "agy-gemini", "implement"), "gemini-4-hydrogen-medium")
+        self.assertEqual(scheduling.model_for_pool(cfg, "agy-gemini", "research"), "gemini-4-hydrogen-low")
+        self.assertEqual(scheduling.model_for_pool(cfg, "agy-gemini", "review"), "gemini-4-neon-high")
+        self.assertEqual(scheduling.model_for_pool(cfg, "agy-gemini", None), "gemini-4-hydrogen-medium")
+        self.assertEqual(scheduling.model_for_pool(cfg, "claude", "implement"), "")
+        self.assertEqual(scheduling.model_for_pool(cfg, None, "implement"), "")
+
+        # Person override merges task_models dict without dropping untouched entries.
+        self.write_env({"pools": {"agy-gemini": {"task_models": {"implement": "gemini-4-neon-medium"}}}})
+        merged = self.cfg()
+        self.assertEqual(scheduling.validate_config(merged), [])
+        self.assertEqual(scheduling.model_for_pool(merged, "agy-gemini", "implement"), "gemini-4-neon-medium")
+        self.assertEqual(scheduling.model_for_pool(merged, "agy-gemini", "review"), "gemini-4-neon-high")
+
+        # Validation rejects non-object, unknown task types and non-string models.
+        bad = self.cfg()
+        bad["pools"]["claude"]["task_models"] = "opus"
+        bad["pools"]["codex"]["task_models"] = {"bogus_tt": "m", "review": 42}
+        errs = "\n".join(scheduling.validate_config(bad))
+        self.assertIn("pool 'claude': task_models must be an object", errs)
+        self.assertIn("pool 'codex': task_models.bogus_tt references unknown task type 'bogus_tt'", errs)
+        self.assertIn("pool 'codex': task_models.review must be a string", errs)
 
 
 class BalancingSwitchTest(Base):

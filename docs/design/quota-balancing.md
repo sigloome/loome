@@ -20,7 +20,14 @@ Merged loome default < person (`user/environments/<env>.json`) < environment pro
 ```json
 {"balancing": {"enabled": false},
  "pools": {"claude": {"host": "claude-code", "primary": true, "reserve_weekly": 0.05},
-           "codex": {"host": "codex"}, "agy-gemini": {"host": "antigravity", "group": "Gemini Models"}},
+           "codex": {"host": "codex"},
+           "agy-gemini": {"host": "antigravity", "group": "Gemini Models",
+                          "model": "gemini-4-hydrogen-medium",
+                          "task_models": {"implement": "gemini-4-hydrogen-medium",
+                                          "repro": "gemini-4-hydrogen-medium",
+                                          "chore": "gemini-4-hydrogen-medium",
+                                          "research": "gemini-4-hydrogen-low",
+                                          "review": "gemini-4-neon-high"}}},
  "task_types": {"implement": ["claude", "codex", "agy-gemini"], "repro": ["claude", "codex", "agy-gemini"],
                 "review": ["codex", "agy-gemini", "claude"], "research": ["agy-gemini", "codex", "claude"],
                 "chore": ["codex", "agy-gemini", "claude"]},
@@ -30,7 +37,7 @@ Merged loome default < person (`user/environments/<env>.json`) < environment pro
  "stale_after_min": 30}
 ```
 
-`balancing.enabled` (default `false`) gates the selector (section 4). A pool entry may also carry `probe` (default `true`) and `probe_model` (default `haiku`), which the Claude reader uses (section 5). `task_types` lists eligible pools per task type, in preference order. The task type is structural: `--task-type`, or `kind_task_type[intake kind]`, or the workflow stage. No keyword classification.
+`balancing.enabled` (default `false`) gates the selector (section 4). A pool entry may also carry `model` (default model for that pool), `task_models` (per-`task_type` model overrides, falling back to `model`), `probe` (default `true`) and `probe_model` (default `haiku`), which the Claude reader uses (section 5). `task_types` lists eligible pools per task type, in preference order. The task type is structural: `--task-type`, or `kind_task_type[intake kind]`, or the workflow stage. No keyword classification.
 
 ## 4. Selector
 

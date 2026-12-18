@@ -22,7 +22,7 @@ LOOME_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PATH = Path(__file__).resolve().parent / "config" / "scheduling.default.json"
 KNOWN_KEYS = {"balancing", "pools", "task_types", "kind_task_type", "cross_host_review",
               "auto_continue", "stale_after_min", "preflight"}
-POOL_KEYS = {"host", "primary", "reserve_weekly", "group", "enabled", "model", "probe", "probe_model"}
+POOL_KEYS = {"host", "primary", "reserve_weekly", "group", "enabled", "model", "task_models", "probe", "probe_model"}
 BALANCING_KEYS = {"enabled"}
 AUTO_CONTINUE_KEYS = {"enabled", "jitter_min", "max_attempts"}
 PREFLIGHT_KEYS = {"enabled", "backoff_min", "owner_after_min"}
@@ -135,6 +135,19 @@ def validate_config(cfg: dict) -> list[str]:
             errors.append(f"pool {name!r}: enabled must be true or false")
         if not isinstance(p.get("model", ""), str):
             errors.append(f"pool {name!r}: model must be a string")
+        tm = p.get("task_models")
+        if tm is not None:
+            if not isinstance(tm, dict):
+                errors.append(f"pool {name!r}: task_models must be an object")
+            else:
+                tts_raw = cfg.get("task_types")
+                for tk, mv in tm.items():
+                    if not isinstance(tk, str) or not tk:
+                        errors.append(f"pool {name!r}: task_models keys must be non-empty strings")
+                    elif isinstance(tts_raw, dict) and tts_raw and tk not in tts_raw:
+                        errors.append(f"pool {name!r}: task_models.{tk} references unknown task type {tk!r}")
+                    if not isinstance(mv, str):
+                        errors.append(f"pool {name!r}: task_models.{tk} must be a string")
         if not isinstance(p.get("probe", True), bool):
             errors.append(f"pool {name!r}: probe must be true or false")
         if not isinstance(p.get("probe_model", ""), str):
@@ -212,6 +225,22 @@ def task_type_for(kind: str | None = None, explicit: str | None = None,
     if kind and cfg:
         return (cfg.get("kind_task_type") or {}).get(kind)
     return None
+
+
+def model_for_pool(cfg: dict, pool: str | None, task_type: str | None = None) -> str:
+    """Configured model for `pool` and `task_type`: `task_models[task_type]` if set, else `model`."""
+    if not pool:
+        return ""
+    pcfg = (cfg.get("pools") or {}).get(pool)
+    if not isinstance(pcfg, dict):
+        return ""
+    tm = pcfg.get("task_models")
+    if task_type and isinstance(tm, dict):
+        picked = tm.get(task_type)
+        if isinstance(picked, str) and picked:
+            return picked
+    model = pcfg.get("model")
+    return model if isinstance(model, str) else ""
 
 
 def _parse(ts: str | None) -> datetime.datetime | None:

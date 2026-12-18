@@ -290,22 +290,22 @@ def hook_specs(scope: Scope) -> list[dict]:
     return out
 
 
-def rule_files(root: Path, cwd: str | None) -> list[tuple[str, Path]]:
-    """(name, path) of the personal rules in force at cwd: active, not denied there."""
+def rule_files(root: Path, cwd: str | None, host: str | None = None) -> list[tuple[str, Path]]:
+    """(name, path) of the personal rules in force at cwd: active, for this host, not denied there."""
     exts = active(Scope("user", root.parent, root))
     deny = project_deny(git_toplevel(cwd)) if cwd else []
     out = []
     for name, e in sorted(exts.items()):
         kind = e.get("of", "skill") if e["kind"] == "external" else e["kind"]
-        if kind == "rule" and not denied(name, e, deny):
+        if kind == "rule" and for_host(e, host) and not denied(name, e, deny):
             out.append((name, e["path"]))
     return out
 
 
-def rules_text(root: Path, cwd: str | None) -> str | None:
-    """Personal rules for the session context, minus those the project denies."""
+def rules_text(root: Path, cwd: str | None, host: str | None = None) -> str | None:
+    """Personal rules for the session context, minus those denied or restricted to other hosts."""
     parts, used = [], 0
-    for name, path in rule_files(root, cwd):
+    for name, path in rule_files(root, cwd, host=host):
         try:
             body = path.read_text(encoding="utf-8").strip()
         except OSError:
