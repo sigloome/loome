@@ -1,3 +1,3 @@
 {
-  "hint": "opus -> gemini-4-neon (pro), sonnet -> gemini-4-hydrogen (flash), haiku -> gemini-4-hydrogen low (flash_lite); match effort/thought_level (CLI suffix -low/-medium/-high)."
+  "hint": "Under Antigravity (agy), default to Gemini models only (never third-party Claude unless asked): opus -> gemini-4-neon (pro), sonnet -> gemini-4-hydrogen (flash), haiku -> gemini-4-hydrogen low (flash_lite); match effort/thought_level (CLI suffix -low/-medium/-high)."
 }

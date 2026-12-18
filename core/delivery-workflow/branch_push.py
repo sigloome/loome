@@ -10,7 +10,7 @@ Keys are push URLs (a login in the URL and a final `.git` do not matter), values
 Everything below is checked on every call, also for a listed branch:
 - main, master, the remote's default branch, and release or production branches are always refused;
 - the branch already exists on the remote, and the remote's tip is in the pushed commit, so nothing is
-  overwritten; new commits there are merged and tested first. There is no force option;
+  overwritten; new commits there are rebased onto and tested first. There is no force option;
 - a `testrun` record shows tests run by loome, passed, on exactly the pushed commit with a clean tree; a run
   that failed on that commit counts until a named run of at least its scope passed after it.
 The repository's own pre-push hook still runs. Push options and tags are not sent. Each push is logged in
@@ -152,9 +152,9 @@ def push(sr: Path, runs: Any, *, repo_arg: str | None, branch: str, remote: str 
     _need(_git(repo, "fetch", "--no-tags", "--", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"), "fetch failed")
     if not branches._contains(repo, head, tip):
         raise BranchesError(
-            f"{remote}/{branch} has commits that HEAD does not contain: merge them, rerun the tests, then push again",
+            f"{remote}/{branch} has commits that HEAD does not contain: rebase onto it, resolve any conflicts, rerun the tests, then push again",
             "behind", old=tip, new=head,
-            next_command=f"git -C {shlex.quote(str(repo))} merge {shlex.quote(f'{remote}/{branch}')}")
+            next_command=f"git -C {shlex.quote(str(repo))} rebase {shlex.quote(f'{remote}/{branch}')}")
     refs = list(dict.fromkeys(run_refs or []))
     if not refs:
         raise BranchesError("name the passing test run of this commit with --run <testrun alias>", "untested", new=head)

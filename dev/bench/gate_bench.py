@@ -22,8 +22,22 @@ def digest(sources: dict[str, str]) -> dict[str, str]:
     return {name: hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] for name, text in sources.items()}
 
 
-def ask(prompt: str, model: str, system_prompt: str | None = None) -> str:
-    """Invoke headless `claude -p` with tools/settings disabled and return normalized text."""
+def ask(prompt: str, model: str, system_prompt: str | None = None, runner: str = "claude") -> str:
+    """Invoke headless `claude -p` or `agy -p` with tools/settings disabled and return normalized text."""
+    if runner == "agy":
+        full = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
+        cmd = ["agy", f"-p={full}", "--output-format", "json", "--disable-slash-commands", "--model", model,
+               "--print-timeout", "120s"]
+        last_err = ""
+        for _ in range(3):
+            with tempfile.TemporaryDirectory() as cwd:
+                proc = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+            if proc.returncode == 0:
+                obj = json.loads(proc.stdout)
+                text = obj.get("response") or ""
+                return text.strip().strip("`\"' .").lower()
+            last_err = (proc.stderr or proc.stdout).strip()[:300]
+        raise SystemExit(f"agy failed ({proc.returncode}): {last_err}")
     cmd = ["claude", "-p", "--model", model, "--tools", "", "--setting-sources", "", "--no-session-persistence"]
     if system_prompt:
         # Benches that supply long rule tables can trigger Claude Code's built-in strict JSON format instructions;
@@ -42,6 +56,7 @@ def run(
     sources: dict[str, str],
     prompt: str,
     system_prompt: str | None = None,
+    runner: str = "claude",
 ) -> dict:
     """Execute `corpus` across all `sources` and record normalized model picks."""
     jobs = [
@@ -51,7 +66,7 @@ def run(
         for _ in range(corpus["samples"])
     ]
     with ThreadPoolExecutor(max_workers=4) as pool:
-        picks = list(pool.map(lambda job: ask(job[1], model, system_prompt=system_prompt), jobs))
+        picks = list(pool.map(lambda job: ask(job[1], model, system_prompt=system_prompt, runner=runner), jobs))
     answers: dict[str, dict[str, list[str]]] = {name: {} for name in sources}
     for ((name, case_id), _), pick in zip(jobs, picks):
         answers[name].setdefault(case_id, []).append(pick)
@@ -112,13 +127,14 @@ def main(
     mode.add_argument("--results")
     ap.add_argument("--out", help="where --run writes the results")
     ap.add_argument("--model", default="sonnet")
+    ap.add_argument("--runner", choices=("claude", "agy"), default="claude")
     args = ap.parse_args()
     if args.run and not args.out:
         ap.error("--run needs --out")
     corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
     source_texts = sources_fn()
     if args.run:
-        results = run(corpus, args.model, source_texts, prompt, system_prompt=system_prompt)
+        results = run(corpus, args.model, source_texts, prompt, system_prompt=system_prompt, runner=args.runner)
         Path(args.out).write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     else:
         results = json.loads(Path(args.results).read_text(encoding="utf-8"))

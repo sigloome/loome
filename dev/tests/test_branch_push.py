@@ -100,7 +100,7 @@ class BranchPushTests(TestsTestCase):
         (Path(self.env["HOME"]) / ".loome/config/loome.json").unlink()
         self.refused("refused", "--run", run, says="has not listed")
 
-    def test_a_moved_remote_and_rewritten_history_are_refused_until_merged(self):
+    def test_a_moved_remote_and_rewritten_history_are_refused_until_rebased(self):
         other = self.tmp / "other"
         self.git("clone", "-q", "-b", "test-web", str(self.bare), str(other))
         (other / "theirs.txt").write_text("x\n")
@@ -109,8 +109,8 @@ class BranchPushTests(TestsTestCase):
         self.git("-C", str(other), "push", "-q", "origin", "test-web")
         self.change()
         err = self.refused("behind", "--run", self.a_run())
-        self.assertIn("merge origin/test-web", err["next_command"])
-        self.git("merge", "-q", "--no-edit", "origin/test-web")
+        self.assertIn("rebase origin/test-web", err["next_command"])
+        self.git("rebase", "-q", "origin/test-web")
         self.refused("untested", says="name the passing test run")
         rc, out = self.push("--run", self.a_run())
         self.assertEqual((rc, self.tip()), (0, self.head()), out)
