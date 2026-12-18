@@ -193,9 +193,23 @@ class HookAndRuleTests(ExtensionsTestCase):
         cc_rule = self.src / "cc-only.md"
         cc_rule.write_text("- Claude-only rule.\n")
         self.ok(self.ext("add", "rule", "cc-only", "--from", str(cc_rule), "--hosts", "claude-code"))
+        # Matching host and omitted host (host=None) both receive the rule; non-matching host omits it.
         self.assertIn("Claude-only rule.", self.session_context(self.outside, host="claude-code"))
+        self.assertIn("Claude-only rule.", self.session_context(self.outside))
         self.assertNotIn("Claude-only rule.", self.session_context(self.outside, host="antigravity"))
         self.assertNotIn("cc-only", self.session_context(self.outside, host="antigravity"))
+        # Budget overflow forces personal_pointer fallback; host filtering still omits other-host filenames.
+        big = self.src / "all-hosts-big.md"
+        big.write_text("- Shared personal rule across hosts.\n" * 60)
+        self.ok(self.ext("add", "rule", "all-hosts-big", "--from", str(big)))
+        cc_ptr = self.session_context(self.outside, host="claude-code")
+        agy_ptr = self.session_context(self.outside, host="antigravity")
+        self.assertIn("too long to include here", cc_ptr)
+        self.assertIn("cc-only.md", cc_ptr)
+        self.assertIn("all-hosts-big.md", cc_ptr)
+        self.assertIn("too long to include here", agy_ptr)
+        self.assertIn("all-hosts-big.md", agy_ptr)
+        self.assertNotIn("cc-only.md", agy_ptr)
 
 
 class ConnectorExternalTests(ExtensionsTestCase):

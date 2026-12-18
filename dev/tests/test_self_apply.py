@@ -694,6 +694,16 @@ class ReviewTests(Base):
         self.assertIn("--restricted", argv)
         self.assertNotIn("--allowedTools", argv)
 
+    def test_apply_review_pick_honors_task_models_review(self):
+        """apply_review._pick uses scheduling.model_for_pool(..., 'review') over pool.model."""
+        self.cfg["pools"]["stub"]["model"] = "fallback-model"
+        self.cfg["pools"]["stub"]["task_models"] = {"review": "review-tier-model"}
+        self.branch()
+        out = self.apply()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(self.record(out)["model"], "review-tier-model")
+        self.assertEqual(self.stub.launches()[0]["model"], "review-tier-model")
+
 
 if __name__ == "__main__":
     unittest.main()

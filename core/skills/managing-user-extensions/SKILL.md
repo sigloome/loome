@@ -22,7 +22,7 @@ Every loome user, not only the owner, can plug in their own add-ons. They live i
 | Any of the above maintained in someone else's git repo | `external` | `ext add external NAME --git URL --ref COMMIT [--path SUBDIR] [--of skill\|rule]` |
 
 - Events: `session_start`, `pre_tool_use`, `post_tool_use`, `user_prompt_submit`, `stop`, `session_end`.
-- `--hosts claude-code,codex` limits where a skill or hook shows up (omit for all hosts).
+- `--hosts claude-code,codex` limits where a skill, hook or rule shows up (omit for all hosts).
 - Hook runtime state goes in `$LOOME_EXT_STATE`, never next to the script (restore replaces `~/.loome/user/` as a whole).
 
 ## Rubric

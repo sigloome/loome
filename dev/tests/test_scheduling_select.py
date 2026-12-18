@@ -142,7 +142,13 @@ class ConfigTest(Base):
         self.assertEqual(scheduling.model_for_pool(cfg, "agy-gemini", "review"), "gemini-4-neon-high")
         self.assertEqual(scheduling.model_for_pool(cfg, "agy-gemini", None), "gemini-4-hydrogen-medium")
         self.assertEqual(scheduling.model_for_pool(cfg, "claude", "implement"), "")
+        self.assertEqual(scheduling.model_for_pool(cfg, "unknown-pool", "implement"), "")
         self.assertEqual(scheduling.model_for_pool(cfg, None, "implement"), "")
+
+        # Empty task_models override falls back to pool.model.
+        cfg_empty = copy.deepcopy(cfg)
+        cfg_empty["pools"]["agy-gemini"]["task_models"]["review"] = ""
+        self.assertEqual(scheduling.model_for_pool(cfg_empty, "agy-gemini", "review"), "gemini-4-hydrogen-medium")
 
         # Person override merges task_models dict without dropping untouched entries.
         self.write_env({"pools": {"agy-gemini": {"task_models": {"implement": "gemini-4-neon-medium"}}}})
@@ -151,12 +157,13 @@ class ConfigTest(Base):
         self.assertEqual(scheduling.model_for_pool(merged, "agy-gemini", "implement"), "gemini-4-neon-medium")
         self.assertEqual(scheduling.model_for_pool(merged, "agy-gemini", "review"), "gemini-4-neon-high")
 
-        # Validation rejects non-object, unknown task types and non-string models.
+        # Validation rejects non-object, empty keys, unknown task types and non-string models.
         bad = self.cfg()
         bad["pools"]["claude"]["task_models"] = "opus"
-        bad["pools"]["codex"]["task_models"] = {"bogus_tt": "m", "review": 42}
+        bad["pools"]["codex"]["task_models"] = {"": "m0", "bogus_tt": "m", "review": 42}
         errs = "\n".join(scheduling.validate_config(bad))
         self.assertIn("pool 'claude': task_models must be an object", errs)
+        self.assertIn("pool 'codex': task_models keys must be non-empty strings", errs)
         self.assertIn("pool 'codex': task_models.bogus_tt references unknown task type 'bogus_tt'", errs)
         self.assertIn("pool 'codex': task_models.review must be a string", errs)
 

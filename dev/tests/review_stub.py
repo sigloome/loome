@@ -22,7 +22,7 @@ class Stub:
     def build_argv(self, request, binary=None):
         with open(HERE / "launches.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps({
-                "prompt": request.prompt, "cwd": str(request.cwd), "tools": list(request.tools),
+                "prompt": request.prompt, "cwd": str(request.cwd), "model": request.model, "tools": list(request.tools),
                 "allowed_tools": list(request.allowed_tools), "add_dirs": [str(d) for d in request.add_dirs],
                 "write_access": request.write_access, "restricted": request.restricted,
                 "strict_mcp_config": request.strict_mcp_config, "mcp_config": request.mcp_config,

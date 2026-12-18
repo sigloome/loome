@@ -1892,6 +1892,68 @@ class AdoptionTest(Base):
         self.assertEqual(out["model"], "m-b-rev")
         self.assertEqual([c["model"] for c in self.calls()], ["m-rev", "m-b-rev"])
 
+    def test_task_models_apply_on_deferred_start_and_quota_handoff_not_same_host_resume(self):
+        cfg = copy.deepcopy(self.cfg)
+        cfg["pools"]["pa"]["task_models"] = {"implement": "m-a-impl", "review": "m-a-rev"}
+        cfg["pools"]["pb"]["task_models"] = {"implement": "m-b-impl", "review": "m-b-rev"}
+
+        # (a) Waiting run that never started (host=None, pool=None) selects pa.task_models["review"] on resume_due.
+        snap = {"schema": 1, "refreshed_at": iso(NOW), "buckets": [
+            {"pool": "pa", "window": "5h", "remaining_fraction": 0.0,
+             "reset_at": iso(NOW + datetime.timedelta(hours=1)), "source": "t", "read_at": iso(NOW)},
+            {"pool": "pb", "window": "5h", "remaining_fraction": 0.0,
+             "reset_at": iso(NOW + datetime.timedelta(hours=2)), "source": "t", "read_at": iso(NOW)},
+        ], "errors": {}}
+        quota_runs.sched_dir(self.state).mkdir(parents=True, exist_ok=True)
+        quota_runs.snapshot_path(self.state).write_text(json.dumps(snap), encoding="utf-8")
+        waited = quota_runs.start_run(self.state, cfg, task_type="review", cwd=str(self.work),
+                                      prompt_file=str(self.prompt), now=NOW, rng=random.Random(1), root=self.adapters)
+        self.assertFalse(waited["started"])
+        rid_deferred = waited["run"]["run_id"]
+        self.assertIsNone(self.store().get_run(rid_deferred)["host"])
+        self.set_plan([{"out": {"text": "deferred done", "session_id": "s-def"}}])
+        later = NOW + datetime.timedelta(hours=2)
+        res_def = quota_runs.resume_due(self.state, cfg, now=later, rng=random.Random(1), root=self.adapters)
+        self.assertTrue(res_def["resumed"]["started"], res_def)
+        self.assertEqual(self.store().get_run(rid_deferred)["model"], "m-a-rev")
+        self.assertEqual(self.calls()[-1]["model"], "m-a-rev")
+
+        # (b) Quota-stopped run on pa switches to pb via resume_due and picks pb.task_models["review"].
+        snap_pa_wins = {"schema": 1, "refreshed_at": iso(later), "buckets": [
+            {"pool": "pa", "window": "weekly", "remaining_fraction": 0.9,
+             "reset_at": iso(later + datetime.timedelta(days=1)), "source": "t", "read_at": iso(later)},
+            {"pool": "pb", "window": "weekly", "remaining_fraction": 0.5,
+             "reset_at": iso(later + datetime.timedelta(days=5)), "source": "t", "read_at": iso(later)},
+        ], "errors": {}}
+        quota_runs.snapshot_path(self.state).write_text(json.dumps(snap_pa_wins), encoding="utf-8")
+        self.set_plan([
+            {"out": {"text": "halfway", "session_id": "s-pa", "status": "quota", "is_error": True,
+                     "resume_after": iso(later + datetime.timedelta(hours=3))}},
+            {"out": {"text": "finished on pb", "session_id": "s-pb-2"}},
+        ])
+        stopped = quota_runs.start_run(self.state, cfg, task_type="review", cwd=str(self.work),
+                                       prompt_file=str(self.prompt), now=later, rng=random.Random(1),
+                                       root=self.adapters)
+        rid_switch = stopped["run"]["run_id"]
+        self.assertEqual((stopped["run"]["status"], stopped["run"]["pool"], stopped["run"]["model"]),
+                         ("waiting", "pa", "m-a-rev"))
+        res_switch = quota_runs.resume_due(self.state, cfg, now=later + datetime.timedelta(minutes=5),
+                                           rng=random.Random(1), root=self.adapters)
+        self.assertTrue(res_switch["resumed"]["started"], res_switch)
+        row_switch = self.store().get_run(rid_switch)
+        self.assertEqual((row_switch["pool"], row_switch["model"]), ("pb", "m-b-rev"))
+        self.assertEqual(self.calls()[-1]["model"], "m-b-rev")
+
+        # (c) Same-host resume preserves the run's original model even if task_models changed later.
+        cfg_changed = copy.deepcopy(cfg)
+        cfg_changed["pools"]["pa"]["task_models"]["review"] = "m-a-new-rev"
+        rid_same = self.claimed(session="s-keep", host="hosta", pool="pa", model="m-a-old-rev")
+        self.set_plan([{"out": {"text": "continued", "session_id": "s-keep"}}])
+        res_same = quota_runs.resume_run(self.state, cfg_changed, rid_same, str(self.prompt), nonce="n1",
+                                         now=later, rng=random.Random(1), root=self.adapters)
+        self.assertTrue(res_same["resumed"]["started"], res_same)
+        self.assertEqual(self.calls()[-1]["model"], "m-a-old-rev")
+
 
 if __name__ == "__main__":
     unittest.main()

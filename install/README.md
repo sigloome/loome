@@ -420,7 +420,7 @@ Mutating commands edit the env repo (`--person`, or the one the last restore use
 Rules:
 
 - Names are lower-case and unique: they may not be a loome skill name or hook id (`ext add` and restore refuse). There is no namespacing, since hosts match skill links by name.
-- `hosts` applies to skills and hooks; connectors and rules go to every host.
+- `hosts` applies to skills, hooks and rules (including `of: rule` externals); connectors go to every host.
 - Manifest values that reach a shell are checked: `run` is a plain file name, an external's `git` has no spaces or shell characters and its `path` stays inside the checkout; the printed clone command is quoted.
 - `enabled: false` removes the pointers (the content stays). An environment profile with `extensions.person: false` (the `bot` profile) renders none of them.
 - `ext-hook` runs the script with the host's stdin, in its own directory, with `LOOME_EXT_STATE=<state root>/ext/<name>/` for state. It does nothing (exit 0) when the hook is disabled, gone, or denied by the project.

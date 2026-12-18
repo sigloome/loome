@@ -248,6 +248,16 @@ class HostParallelismMatrixTests(ParallelismTestCase):
         self.assertIsNotNone(agy_mt)
         self.assertIn("gemini-4-neon", agy_mt)
         self.assertIn("gemini-4-hydrogen", agy_mt)
+        # Boundary cases: whitespace-only hint and oversized model-tiers.json both return None.
+        mt_file = self.root / "adapters" / "antigravity" / "model-tiers.json"
+        saved_mt = mt_file.read_text(encoding="utf-8")
+        try:
+            mt_file.write_text(json.dumps({"hint": "   "}), encoding="utf-8")
+            self.assertIsNone(session_rules.host_model_tiers_hint("antigravity", core))
+            mt_file.write_text(json.dumps({"hint": "x" * (session_rules.CONFIG_LIMIT + 10)}), encoding="utf-8")
+            self.assertIsNone(session_rules.host_model_tiers_hint("antigravity", core))
+        finally:
+            mt_file.write_text(saved_mt, encoding="utf-8")
         # Dangling symlink at config/loome.json must be refused rather than silently defaulting to max.
         cfg = self.root / "config" / "loome.json"
         cfg.unlink()

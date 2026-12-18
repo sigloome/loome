@@ -16,14 +16,16 @@ The project's own rules (`rules.md` in the project config: `.loome/projects/<slu
 the central place, else `.loome/config/` at the root of cwd's repo,
 written by `loome migrate config` from the project's AGENTS.md or by hand)
 follow as "Project rules". The user's own rule extensions (in the user
-install's person layer, minus those the project at cwd denies) follow as
-"Personal rules"; see install/loome_install/extensions.py.
+install's person layer, minus those restricted to other hosts or denied by
+the project at cwd) follow as "Personal rules"; see install/loome_install/extensions.py.
 
 The `parallelism` setting (`max`, `conservative` or `off`; default `max`) is
 stated after loome's rules, read from the user install's config/loome.json,
 then the project's committed .loome/config/loome.json (resolved via
 project_root(), so mapped business repos inherit their project's default;
-the user's own setting wins); see parallelism().
+the user's own setting wins); see parallelism(). An adapter may also supply
+one-line host guidance in `adapters/<host>/parallelism.json` and
+`adapters/<host>/model-tiers.json`.
 
 The whole output has a budget (BUDGET characters, TOKEN_BUDGET estimated
 tokens), because the hosts show the model only a preview of longer hook
@@ -36,6 +38,7 @@ Never blocks: when the router or its section is missing, it exits 0 silently.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -230,11 +233,11 @@ def parallelism(cwd: str | None) -> tuple[str, str]:
 _HOST_RE = re.compile(r"^[a-z0-9-]+$")
 
 
-def host_parallelism_hint(value: str, host: str | None, core: Path = CORE) -> str | None:
-    """One-line host-specific parallelism guidance from adapters/<host>/parallelism.json, if present."""
+def _adapter_hint(filename: str, key: str, host: str | None, core: Path = CORE) -> str | None:
+    """One-line host-specific guidance from adapters/<host>/<filename>[key], if present."""
     if not host or not _HOST_RE.match(host):
         return None
-    path = core.parent / "adapters" / host / "parallelism.json"
+    path = core.parent / "adapters" / host / filename
     try:
         if any(p.is_symlink() for p in (core.parent / "adapters", path.parent, path)) or not path.is_file():
             return None
@@ -245,27 +248,18 @@ def host_parallelism_hint(value: str, host: str | None, core: Path = CORE) -> st
         data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return None
-    hint = data.get(value) if isinstance(data, dict) else None
+    hint = data.get(key) if isinstance(data, dict) else None
     return hint.strip() if isinstance(hint, str) and hint.strip() else None
+
+
+def host_parallelism_hint(value: str, host: str | None, core: Path = CORE) -> str | None:
+    """One-line host-specific parallelism guidance from adapters/<host>/parallelism.json, if present."""
+    return _adapter_hint("parallelism.json", value, host, core)
 
 
 def host_model_tiers_hint(host: str | None, core: Path = CORE) -> str | None:
     """One-line host-specific model-tier mapping from adapters/<host>/model-tiers.json, if present."""
-    if not host or not _HOST_RE.match(host):
-        return None
-    path = core.parent / "adapters" / host / "model-tiers.json"
-    try:
-        if any(p.is_symlink() for p in (core.parent / "adapters", path.parent, path)) or not path.is_file():
-            return None
-        with path.open("rb") as fh:
-            raw = fh.read(CONFIG_LIMIT + 1)
-        if len(raw) > CONFIG_LIMIT:
-            return None
-        data = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError):
-        return None
-    hint = data.get("hint") if isinstance(data, dict) else None
-    return hint.strip() if isinstance(hint, str) and hint.strip() else None
+    return _adapter_hint("model-tiers.json", "hint", host, core)
 
 
 def parallelism_text(cwd: str | None, host: str | None = None, core: Path = CORE) -> str:
@@ -275,10 +269,12 @@ def parallelism_text(cwd: str | None, host: str | None = None, core: Path = CORE
     hint = host_parallelism_hint(value, host, core)
     if hint:
         out += f"Host parallelism: {hint}\n"
-    mt_hint = host_model_tiers_hint(host, core)
-    if mt_hint:
-        out += f"Host model tiers: {mt_hint}\n"
     return out
+
+
+def model_tiers_text(host: str | None = None, core: Path = CORE) -> str:
+    hint = host_model_tiers_hint(host, core)
+    return f"Host model tiers: {hint}\n" if hint else ""
 
 
 def project_rules(cwd: str | None) -> str | None:
@@ -320,6 +316,16 @@ def project_pointer(cwd: str | None) -> str:
             f"loome's.\n")
 
 
+def _call_extensions_with_host(fn, user_root: Path, cwd: str, host: str | None):
+    """Pass `host` only when `extensions.<fn>` supports it (older user installs may not)."""
+    if host is not None:
+        if "host" in inspect.signature(fn).parameters:
+            return fn(user_root, cwd, host=host)
+        print(f"loome: ~/.loome/install/loome_install/extensions.py.{fn.__name__} does not support host filtering; "
+              "reinstall user loome to filter host-scoped personal rules", file=sys.stderr)
+    return fn(user_root, cwd)
+
+
 def personal_pointer(cwd: str | None, host: str | None = None) -> str | None:
     """The personal rules in force at cwd, as files to read (denied or other-host ones left out)."""
     user_root = Path(os.path.expanduser("~")) / ".loome"
@@ -328,7 +334,7 @@ def personal_pointer(cwd: str | None, host: str | None = None) -> str | None:
         from loome_install import extensions  # noqa: PLC0415
         base = user_root.resolve()
         files = []
-        for _, p in extensions.rule_files(user_root, cwd or os.getcwd(), host=host):
+        for _, p in _call_extensions_with_host(extensions.rule_files, user_root, cwd or os.getcwd(), host):
             try:
                 files.append("~/.loome/" + p.resolve().relative_to(base).as_posix())
             except ValueError:
@@ -366,7 +372,7 @@ def personal_rules(cwd: str | None, host: str | None = None) -> str | None:
     try:
         sys.path.insert(0, str(user_root / "install"))
         from loome_install import extensions  # noqa: PLC0415
-        return extensions.rules_text(user_root, cwd or os.getcwd(), host=host)
+        return _call_extensions_with_host(extensions.rules_text, user_root, cwd or os.getcwd(), host)
     except Exception:  # noqa: BLE001 - a broken person layer must not block sessions
         return None
     finally:
@@ -622,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
             or (payload.get("host") if isinstance(payload.get("host"), str) else None))
     rules = rules_text()
     if rules:
-        rules = f"{rules}\n{parallelism_text(cwd, host=host)}"
+        rules = f"{rules}\n{parallelism_text(cwd, host=host)}{model_tiers_text(host=host)}"
     fb_text, commit_ps4 = feedback_notice(cwd)
     notices = "".join(n for n in (pending_decision_notice(), deferred_sync_notice(), fb_text) if n) or None
     text = combined(rules, project_rules(cwd), personal_rules(cwd, host=host),

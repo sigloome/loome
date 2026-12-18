@@ -149,7 +149,7 @@ def _pick(state_root: Path, now: dt.datetime) -> tuple[object, str, str]:
         if sel.get("rejected"):
             raise _Stop("quota", f"no reviewer pool has quota left (earliest reset: {sel.get('earliest_reset') or 'unknown'})")
         raise _Stop("unavailable", "no enabled review pool on a host that can run a read-only reviewer")
-    return runners[sel["host"]], sel["pool"], cfg["pools"][sel["pool"]].get("model") or ""
+    return runners[sel["host"]], sel["pool"], scheduling.model_for_pool(cfg, sel["pool"], "review")
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict:
