@@ -6,7 +6,8 @@ packages) plus the scope, and finds the existing ones on disk by their
 target or marker:
 
   symlink         a symlink in a declared skills dir whose target lies inside
-                  the install root (expanded from the `skill-links` spec)
+                  the install root (expanded from `skill-links`), or a mirror
+                  symlink to a host's hooks file (from `hook_links`)
   json-list-item  an item inside a list in a JSON file: with "match": "value"
                   (default) the item equals a declared value; with
                   "match": "command" any item whose "command" string runs
@@ -552,11 +553,14 @@ def _hook_link_specs(tree: Path, host: dict, scope: Scope) -> list[tuple[str, st
     out: list[tuple[str, str]] = []
     for link_path, target in fn(hooks_file, ctx):
         lp = Path(link_path)
-        if lp.is_absolute() or ".." in lp.parts:
+        if not lp.parts or lp.is_absolute() or ".." in lp.parts:
             raise LoomeError(f"{host['declared_by']}: hook_links path must be relative to host: {link_path!r}")
         full = scope.host / lp
-        if not full.parent.resolve().is_relative_to(host_res):
+        parent_res = full.parent.resolve()
+        if not parent_res.is_relative_to(host_res):
             raise LoomeError(f"{host['declared_by']}: hook_links path escapes host: {link_path!r}")
+        if (parent_res / lp.name) == expected:
+            raise LoomeError(f"{host['declared_by']}: hook_links path cannot target hooks file itself: {link_path!r}")
         if not _same_target(expected, full.parent, target):
             raise LoomeError(f"{host['declared_by']}: hook_links target {target!r} must resolve to {hooks_file!r}")
         out.append((lp.as_posix(), target))
@@ -597,7 +601,7 @@ def _hook_records(tree: Path, host: dict, hooks: list[dict], scope: Scope) -> li
                     "path": [*host["path"], event], "value": value})
     if out:
         for link_path, target in _hook_link_specs(tree, host, scope):
-            out.append({"kind": "symlink", "path": link_path, "target": target})
+            out.append({"kind": "symlink", "path": link_path, "target": target, "keep_dir": True})
     return out
 
 
@@ -1239,7 +1243,7 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
                 if entry.is_symlink():
                     raw = os.readlink(entry)
                     if _same_target(expected, entry.parent, raw):
-                        add({"kind": "symlink", "path": link_path, "target": raw})
+                        add({"kind": "symlink", "path": link_path, "target": raw, "keep_dir": True})
     pattern = _command_pattern(scope, specs)
     for (file, path), values in sorted(json_values.items()):
         try:
@@ -1381,7 +1385,7 @@ def _same_target(expected: Path, link_dir: Path, raw_target: str) -> bool:
         return True
     try:
         return resolved.resolve() == expected.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return False
 
 
@@ -1589,7 +1593,8 @@ def remove(scope: Scope, rec: dict) -> None:
         path = host / rec["path"]
         if path.is_symlink():
             path.unlink()
-            rmdir_empty(path.parent, host)
+            if not rec.get("keep_dir"):
+                rmdir_empty(path.parent, host)
     elif kind == "json-list-item":
         file = host / rec["file"]
         data = _read_json(file)

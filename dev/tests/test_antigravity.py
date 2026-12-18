@@ -313,19 +313,32 @@ class PointerAndHookTests(AntigravityTestCase):
         self.ok(self.install_user())
         self.assertFalse((self.home / ".t3").exists())
 
-        # Existing T3 Code Antigravity provider config gets a hooks.json symlink.
-        t3_cfg = self.home / ".t3/userdata/providers/antigravity/prov-hash-1/config"
+        # Existing T3 Code Antigravity provider configs get hooks.json symlinks (including an
+        # otherwise-empty config/ directory whose permissions must survive normalization/uninstall).
+        t3_base = self.home / ".t3/userdata/providers/antigravity"
+        t3_cfg = t3_base / "prov-hash-1/config"
         self.write_json(t3_cfg / "config.json", {"version": 1})
-        # A provider whose entire config dir is already a symlink is skipped cleanly.
-        t3_linked = self.home / ".t3/userdata/providers/antigravity/prov-hash-linked"
+        t3_empty = t3_base / "prov-hash-empty/config"
+        t3_empty.mkdir(parents=True)
+        t3_empty.chmod(0o700)
+        # Symlinked config/ or provider directories are skipped cleanly.
+        t3_linked = t3_base / "prov-hash-linked"
         t3_linked.mkdir(parents=True)
         os.symlink(str(self.gemini_cfg), t3_linked / "config")
+        os.symlink(str(t3_base / "prov-hash-1"), t3_base / "prov-hash-symlink")
+
+        # Repo install never touches ~/.t3 provider configs.
+        self.ok(self.install_repo())
+        self.assertFalse((t3_cfg / "hooks.json").exists())
+        self.assertFalse((t3_empty / "hooks.json").exists())
 
         self.ok(self.install_user())
-        link = t3_cfg / "hooks.json"
-        self.assertTrue(link.is_symlink())
-        self.assertEqual(os.readlink(link), str((self.gemini_cfg / "hooks.json").resolve()))
-        self.assertTrue(link.is_file())
+        expected_target = str((self.gemini_cfg / "hooks.json").resolve())
+        for cfg_dir in (t3_cfg, t3_empty):
+            link = cfg_dir / "hooks.json"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(os.readlink(link), expected_target)
+            self.assertTrue(link.is_file())
         self.ok(self.doctor())
 
         # Reinstall is a no-op (0 changes, byte-identical).
@@ -333,34 +346,57 @@ class PointerAndHookTests(AntigravityTestCase):
         self.assertIn("0 change(s)", self.ok(self.install_user()).stdout)
         self.assertEqual(self.snapshot(self.home), before)
 
-        # Removing the symlink fails doctor; --hooks-only restores it.
+        # Removing the symlink fails doctor; --hooks-only restores it even past an unrelated
+        # non-hook conflict (e.g. a user-owned skill directory in the way).
+        link = t3_cfg / "hooks.json"
         link.unlink()
         bad = self.doctor()
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("pointer missing:", bad.stdout)
         self.assertIn("prov-hash-1/config/hooks.json", bad.stdout)
+        user_skill = self.gemini_cfg / "skills/loome-doctor"
+        user_skill.unlink()
+        user_skill.mkdir()
+        blocked = self.install_user()
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("install blocked", blocked.stdout)
         self.ok(self.loome("install", "--user", "--hooks-only"))
         self.assertTrue(link.is_symlink())
-        self.ok(self.doctor())
-
-        # A relative symlink pointing to the same hooks.json is recognized as ours and normalized.
-        link.unlink()
-        os.symlink(os.path.relpath(self.gemini_cfg / "hooks.json", t3_cfg), link)
+        self.assertTrue(user_skill.is_dir() and not user_skill.is_symlink())
+        user_skill.rmdir()
         self.ok(self.install_user())
-        self.assertEqual(os.readlink(link), str((self.gemini_cfg / "hooks.json").resolve()))
         self.ok(self.doctor())
 
-        # Uninstall removes the mirror symlink while preserving T3's own config.json.
+        # A relative symlink pointing to the same hooks.json is recognized as ours and normalized
+        # without deleting an otherwise-empty config/ directory or changing its mode.
+        empty_link = t3_empty / "hooks.json"
+        empty_link.unlink()
+        os.symlink(os.path.relpath(self.gemini_cfg / "hooks.json", t3_empty), empty_link)
+        self.ok(self.install_user())
+        self.assertEqual(os.readlink(empty_link), expected_target)
+        self.assertEqual(t3_empty.stat().st_mode & 0o777, 0o700)
+        self.ok(self.doctor())
+
+        # Uninstall removes the mirror symlinks while preserving both populated and empty T3 dirs.
         self.ok(self.loome("uninstall"))
         self.assertFalse(link.exists() or link.is_symlink())
+        self.assertFalse(empty_link.exists() or empty_link.is_symlink())
         self.assertTrue((t3_cfg / "config.json").is_file())
+        self.assertTrue(t3_empty.is_dir())
+        self.assertEqual(t3_empty.stat().st_mode & 0o777, 0o700)
 
     def test_t3_provider_hooks_conflict_does_not_overwrite_user_file(self):
+        self.ok(self.install_user())
         t3_cfg = self.home / ".t3/userdata/providers/antigravity/prov-hash-2/config"
         user_hooks = self.write_json(t3_cfg / "hooks.json", {"custom": {}})
         r = self.install_user()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("already exists", r.stdout)
+        self.assertEqual(json.loads(user_hooks.read_text()), {"custom": {}})
+        # --hooks-only also blocks when the hook mirror path itself has a conflict.
+        r_hooks = self.loome("install", "--user", "--hooks-only")
+        self.assertNotEqual(r_hooks.returncode, 0)
+        self.assertIn("already exists", r_hooks.stdout)
         self.assertEqual(json.loads(user_hooks.read_text()), {"custom": {}})
 
         # A symlink pointing somewhere else is also treated as a conflict.

@@ -233,10 +233,11 @@ def _plan_pointers(source: Path, scope: Scope, p: Plan, *, uninstall: bool = Fal
 def _plan_pointer_changes(source: Path, scope: Scope, p: Plan, found: list, want: list, *,
                           uninstall: bool = False) -> None:
     want_keys = {pointers.key(r) for r in want}
-    # A TOML table, AGENTS.md block, json-member or toml-key that is already exactly right stays
-    # where it is: rewriting it would move it to the end of its file. Likewise, a json-list-item
-    # group whose desired set equals what is already on disk stays in place so removing and
-    # re-adding items never prunes and reorders top-level keys (such as `hooks` in settings.json).
+    # An exact symlink, TOML table, AGENTS.md block, json-member or toml-key that is already
+    # right stays in place: rewriting would add unlink/recreate churn or move it to the end of
+    # its file. Likewise, a json-list-item group whose desired set equals what is already on
+    # disk stays in place so removing and re-adding items never prunes and reorders top-level
+    # keys (such as `hooks` in settings.json).
     unchanged = {pointers.key(r) for r in found
                  if r["kind"] in ("symlink", "toml-table", "agents-md", "json-member", "toml-key")
                  and pointers.key(r) in want_keys}
