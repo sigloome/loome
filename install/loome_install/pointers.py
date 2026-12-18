@@ -539,6 +539,30 @@ def desired(tree: Path, scope: Scope, found: list[dict]) -> list[dict]:
     return out
 
 
+def _hook_link_specs(tree: Path, host: dict, scope: Scope) -> list[tuple[str, str]]:
+    """Optional symlink mirrors of a hook-host's hooks file, returned by its adapter module."""
+    mod = load_module(tree, host)
+    fn = getattr(mod, "hook_links", None)
+    if fn is None:
+        return []
+    hooks_file = host_file(host, scope)
+    ctx = dict(adapter_context(scope, host), host_name=Path(host["declared_by"]).name)
+    expected = (scope.host / hooks_file).resolve()
+    host_res = scope.host.resolve()
+    out: list[tuple[str, str]] = []
+    for link_path, target in fn(hooks_file, ctx):
+        lp = Path(link_path)
+        if lp.is_absolute() or ".." in lp.parts:
+            raise LoomeError(f"{host['declared_by']}: hook_links path must be relative to host: {link_path!r}")
+        full = scope.host / lp
+        if not full.parent.resolve().is_relative_to(host_res):
+            raise LoomeError(f"{host['declared_by']}: hook_links path escapes host: {link_path!r}")
+        if not _same_target(expected, full.parent, target):
+            raise LoomeError(f"{host['declared_by']}: hook_links target {target!r} must resolve to {hooks_file!r}")
+        out.append((lp.as_posix(), target))
+    return out
+
+
 def _hook_records(tree: Path, host: dict, hooks: list[dict], scope: Scope) -> list[dict]:
     """One host list entry per hook whose common event the host maps.
 
@@ -546,6 +570,8 @@ def _hook_records(tree: Path, host: dict, hooks: list[dict], scope: Scope) -> li
     A host's "skip_hooks" lists hook ids it does not register (see its README).
     When the host adapter's module defines render_hook(hook, event, ctx), it
     produces the list entry instead of the default {matcher, hooks} shape.
+    When the module defines hook_links(hooks_file, ctx), each returned
+    (link_path, target) pair becomes a symlink mirroring hooks_file.
     """
     out = []
     ref = shell_ref(host, scope)
@@ -569,6 +595,9 @@ def _hook_records(tree: Path, host: dict, hooks: list[dict], scope: Scope) -> li
             value["hooks"] = [handler]
         out.append({"kind": "json-list-item", "file": host_file(host, scope),
                     "path": [*host["path"], event], "value": value})
+    if out:
+        for link_path, target in _hook_link_specs(tree, host, scope):
+            out.append({"kind": "symlink", "path": link_path, "target": target})
     return out
 
 
@@ -635,15 +664,19 @@ def _trust_context(spec: dict, specs: list[dict], scope: Scope):
 
 
 def hook_selector(scope: Scope, trees: list[Path]):
-    """Match only hook slots declared by a host and the corresponding trust tables."""
+    """Match only hook slots declared by a host, their symlink mirrors, and trust tables."""
     specs = [s for t in trees for s in load_specs(t, scope)]
     slots = {(host_file(s, scope), (*s["path"], event))
              for s in specs if s.get("kind") == "hook-host" for event in s["events"].values()}
+    link_paths = {lp for s in specs if s.get("kind") == "hook-host"
+                  for lp, _ in _hook_link_specs(Path(s["tree"]), s, scope)}
     configs = {_trust_context(s, specs, scope)[3] for s in specs if s.get("kind") == "hook-trust"}
 
     def selected(rec: dict) -> bool:
         if rec["kind"] == "json-list-item":
             return (rec["file"], tuple(rec["path"])) in slots
+        if rec["kind"] == "symlink":
+            return rec["path"] in link_paths
         return (rec["kind"] == "toml-table" and rec["file"] in configs
                 and rec["path"][:2] == ["hooks", "state"])
 
@@ -1186,10 +1219,27 @@ def discover(scope: Scope, trees: list[Path]) -> list[dict]:
                 add(rec)
         elif s.get("kind") == "hook-host":
             # Hook entries are recognised by command path, under every mapped event.
+            hooks_file = host_file(s, scope)
             for event in s["events"].values():
-                loc = (host_file(s, scope), (*s["path"], event))
+                loc = (hooks_file, (*s["path"], event))
                 json_values.setdefault(loc, set())
                 by_command.add(loc)
+            expected = (scope.host / hooks_file).resolve()
+            for link_path, _ in _hook_link_specs(Path(s["tree"]), s, scope):
+                cur = scope.host
+                symlink_ancestor = False
+                for part in Path(link_path).parts[:-1]:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        symlink_ancestor = True
+                        break
+                if symlink_ancestor:
+                    continue
+                entry = scope.host / link_path
+                if entry.is_symlink():
+                    raw = os.readlink(entry)
+                    if _same_target(expected, entry.parent, raw):
+                        add({"kind": "symlink", "path": link_path, "target": raw})
     pattern = _command_pattern(scope, specs)
     for (file, path), values in sorted(json_values.items()):
         try:
@@ -1322,6 +1372,17 @@ def _connector_records(scope: Scope, specs: list[dict]) -> list[dict]:
 def _inside(root: Path, link_dir: Path, target: str) -> bool:
     resolved = Path(os.path.normpath(link_dir / target))
     return resolved == root or root in resolved.parents
+
+
+def _same_target(expected: Path, link_dir: Path, raw_target: str) -> bool:
+    """True when `raw_target` resolves to `expected` without requiring the target to exist."""
+    resolved = Path(os.path.normpath(link_dir / raw_target))
+    if resolved == expected:
+        return True
+    try:
+        return resolved.resolve() == expected.resolve()
+    except OSError:
+        return False
 
 
 def _has_ignore_block(path: Path) -> bool:

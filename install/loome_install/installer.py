@@ -238,7 +238,7 @@ def _plan_pointer_changes(source: Path, scope: Scope, p: Plan, found: list, want
     # group whose desired set equals what is already on disk stays in place so removing and
     # re-adding items never prunes and reorders top-level keys (such as `hooks` in settings.json).
     unchanged = {pointers.key(r) for r in found
-                 if r["kind"] in ("toml-table", "agents-md", "json-member", "toml-key")
+                 if r["kind"] in ("symlink", "toml-table", "agents-md", "json-member", "toml-key")
                  and pointers.key(r) in want_keys}
     list_found: dict[tuple, set] = {}
     list_want: dict[tuple, list] = {}

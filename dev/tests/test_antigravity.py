@@ -308,6 +308,70 @@ class PointerAndHookTests(AntigravityTestCase):
                            text=True, capture_output=True, env=self.env)
         self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"decision": "stop"}))
 
+    def test_t3_provider_hooks_symlink_lifecycle_and_safety(self):
+        # Without ~/.t3, user install does not create it.
+        self.ok(self.install_user())
+        self.assertFalse((self.home / ".t3").exists())
+
+        # Existing T3 Code Antigravity provider config gets a hooks.json symlink.
+        t3_cfg = self.home / ".t3/userdata/providers/antigravity/prov-hash-1/config"
+        self.write_json(t3_cfg / "config.json", {"version": 1})
+        # A provider whose entire config dir is already a symlink is skipped cleanly.
+        t3_linked = self.home / ".t3/userdata/providers/antigravity/prov-hash-linked"
+        t3_linked.mkdir(parents=True)
+        os.symlink(str(self.gemini_cfg), t3_linked / "config")
+
+        self.ok(self.install_user())
+        link = t3_cfg / "hooks.json"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), str((self.gemini_cfg / "hooks.json").resolve()))
+        self.assertTrue(link.is_file())
+        self.ok(self.doctor())
+
+        # Reinstall is a no-op (0 changes, byte-identical).
+        before = self.snapshot(self.home)
+        self.assertIn("0 change(s)", self.ok(self.install_user()).stdout)
+        self.assertEqual(self.snapshot(self.home), before)
+
+        # Removing the symlink fails doctor; --hooks-only restores it.
+        link.unlink()
+        bad = self.doctor()
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("pointer missing:", bad.stdout)
+        self.assertIn("prov-hash-1/config/hooks.json", bad.stdout)
+        self.ok(self.loome("install", "--user", "--hooks-only"))
+        self.assertTrue(link.is_symlink())
+        self.ok(self.doctor())
+
+        # A relative symlink pointing to the same hooks.json is recognized as ours and normalized.
+        link.unlink()
+        os.symlink(os.path.relpath(self.gemini_cfg / "hooks.json", t3_cfg), link)
+        self.ok(self.install_user())
+        self.assertEqual(os.readlink(link), str((self.gemini_cfg / "hooks.json").resolve()))
+        self.ok(self.doctor())
+
+        # Uninstall removes the mirror symlink while preserving T3's own config.json.
+        self.ok(self.loome("uninstall"))
+        self.assertFalse(link.exists() or link.is_symlink())
+        self.assertTrue((t3_cfg / "config.json").is_file())
+
+    def test_t3_provider_hooks_conflict_does_not_overwrite_user_file(self):
+        t3_cfg = self.home / ".t3/userdata/providers/antigravity/prov-hash-2/config"
+        user_hooks = self.write_json(t3_cfg / "hooks.json", {"custom": {}})
+        r = self.install_user()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("already exists", r.stdout)
+        self.assertEqual(json.loads(user_hooks.read_text()), {"custom": {}})
+
+        # A symlink pointing somewhere else is also treated as a conflict.
+        other = self.write_json(self.tmp / "other-hooks.json", {"other": {}})
+        user_hooks.unlink()
+        os.symlink(str(other), user_hooks)
+        r = self.install_user()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("already exists", r.stdout)
+        self.assertEqual(os.readlink(user_hooks), str(other))
+
 
 class McpAndRestoreTests(RestoreTestCase):
     STDIO = {"command": "npx", "args": ["-y", "gitlab-mcp"],

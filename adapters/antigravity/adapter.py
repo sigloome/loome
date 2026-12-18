@@ -85,6 +85,39 @@ def render_hook(hook: dict, event: str, ctx: dict) -> dict:
     return handler
 
 
+def hook_links(hooks_file: str, ctx: dict) -> list[tuple[str, str]]:
+    """Mirror ~/.gemini/config/hooks.json into existing T3 Code Antigravity provider configs.
+
+    T3 Code runs Antigravity ACP with an isolated userdata directory under
+    ~/.t3/userdata/providers/antigravity/<hash>/config/ (where skills and mcp_config.json
+    are symlinked to ~/.gemini/config/, while hooks.json may be absent). Mirroring only
+    existing real provider config directories ensures SessionStart, PreToolUse and Stop
+    hooks fire in T3 Code sessions without creating ~/.t3 on machines that do not use it.
+    """
+    if ctx["kind"] != "user":
+        return []
+    host = Path(ctx["host"])
+    cur = host
+    for part in (".t3", "userdata", "providers", "antigravity"):
+        cur = cur / part
+        if cur.is_symlink() or not cur.is_dir():
+            return []
+    target = str(host / hooks_file)
+    out: list[tuple[str, str]] = []
+    try:
+        entries = sorted(cur.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        cfg = entry / "config"
+        if cfg.is_symlink() or not cfg.is_dir():
+            continue
+        out.append(((cfg / "hooks.json").relative_to(host).as_posix(), target))
+    return out
+
+
 # --- MCP servers --------------------------------------------------------------
 # Stdio servers go through loome.py secret-exec; HTTP servers are skipped because
 # Antigravity has no headersHelper for runtime secret delivery and no safe
