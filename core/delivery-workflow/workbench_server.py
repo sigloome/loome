@@ -1,0 +1,621 @@
+"""Localhost HTTP + SSE Workbench Server & Portable Single-Page Web UI.
+
+Serves the unified dashboard view-model (`dashboard.py`) over `ThreadingHTTPServer`, pushes live
+updates via Server-Sent Events (`/api/events`), and delegates validated control actions (`/api/actions`)
+strictly to `delivery.py` subcommands (CF-1). Python standard library only; no tool names.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import dashboard
+
+HERE = Path(__file__).resolve().parent
+DELIVERY_PY = HERE / "delivery.py"
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 7742
+HEARTBEAT_SEC = 15.0
+POLL_SEC = 1.0
+MAX_BODY_BYTES = 65536
+
+
+class WorkbenchServerError(Exception):
+    """Configuration or security guard error for the workbench HTTP server."""
+
+
+def validate_bind(host: str, allow_non_loopback: bool = False, token: str | None = None) -> None:
+    """Refuse non-loopback binds unless `--allow-non-loopback` and a bearer token are both provided."""
+    if host in LOOPBACK_HOSTS:
+        return
+    if not allow_non_loopback:
+        raise WorkbenchServerError(
+            f"refusing to bind to non-loopback host {host!r} without --allow-non-loopback"
+        )
+    if not token:
+        raise WorkbenchServerError(
+            "non-loopback bind requires a bearer token (--token or LOOME_WORKBENCH_TOKEN)"
+        )
+
+
+def _safe_arg(val: Any, name: str) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"missing or invalid {name!r}")
+    s = val.strip()
+    if s.startswith("-"):
+        raise ValueError(f"invalid {name!r}: must not start with '-'")
+    return s
+
+
+def build_action_command(body: dict[str, Any]) -> list[str]:
+    """Validate an `/api/actions` payload and map it to `delivery.py` CLI arguments (CF-1)."""
+    if not isinstance(body, dict):
+        raise ValueError("request body must be a JSON object")
+    action = body.get("action")
+    if action == "hitl_answer":
+        item_id = _safe_arg(body.get("item_id"), "item_id")
+        choice = body.get("choice")
+        if not isinstance(choice, str) or not choice.strip():
+            raise ValueError("missing or invalid 'choice'")
+        by = str(body.get("by") or "workbench-ui").strip() or "workbench-ui"
+        cmd = ["hitl", "answer", item_id, choice, "--by", by]
+        if body.get("text"):
+            cmd.extend(["--text", str(body["text"])])
+        answers = body.get("answers")
+        if isinstance(answers, dict):
+            for k, v in answers.items():
+                cmd.extend(["--answer", f"{k}={v}"])
+        elif isinstance(answers, list):
+            for entry in answers:
+                cmd.extend(["--answer", str(entry)])
+        if body.get("confirm"):
+            cmd.append("--confirm")
+        return cmd
+    if action == "run_retry":
+        return ["run", "retry", _safe_arg(body.get("run_id"), "run_id")]
+    if action == "run_stop":
+        return ["run", "stop", _safe_arg(body.get("run_id"), "run_id")]
+    if action == "autopilot_tick_intake":
+        return ["autopilot", "tick", "--intake", _safe_arg(body.get("intake_ref"), "intake_ref")]
+    if action == "evolve_approve":
+        return ["evolve", "approve", _safe_arg(body.get("proposal_id"), "proposal_id")]
+    if action == "evolve_reject":
+        cmd = ["evolve", "reject", _safe_arg(body.get("proposal_id"), "proposal_id")]
+        if body.get("reason"):
+            cmd.extend(["--reason", str(body["reason"])])
+        return cmd
+    if action == "evolve_rollback":
+        return ["evolve", "rollback", _safe_arg(body.get("proposal_id"), "proposal_id")]
+    raise ValueError(f"unknown action: {action!r}")
+
+
+INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>loome Workbench</title>
+<style>
+:root {
+  --bg: #f6f8fa; --surface: #ffffff; --surface-2: #f0f3f6; --border: #d0d7de;
+  --text: #1f2328; --muted: #656d76; --accent: #0969da; --accent-fg: #ffffff;
+  --ok: #1a7f37; --ok-bg: #dafbe1; --warn: #9a6700; --warn-bg: #fff8c5;
+  --bad: #cf222e; --bad-bg: #ffebe9; --radius: 8px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0d1117; --surface: #161b22; --surface-2: #21262d; --border: #30363d;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --accent-fg: #0d1117;
+    --ok: #3fb950; --ok-bg: #12261e; --warn: #d29922; --warn-bg: #272115;
+    --bad: #f85149; --bad-bg: #2d1619;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0d1117; --surface: #161b22; --surface-2: #21262d; --border: #30363d;
+  --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --accent-fg: #0d1117;
+  --ok: #3fb950; --ok-bg: #12261e; --warn: #d29922; --warn-bg: #272115;
+  --bad: #f85149; --bad-bg: #2d1619;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.45;
+}
+header {
+  background: var(--surface); border-bottom: 1px solid var(--border);
+  padding: 12px 16px; position: sticky; top: 0; z-index: 10;
+}
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.between { justify-content: space-between; }
+.title { font-weight: 600; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
+.dot.live { background: var(--ok); }
+.badge {
+  display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.badge.ok { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+.badge.warn { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
+.badge.bad { color: var(--bad); background: var(--bad-bg); border-color: transparent; }
+.fleet-strip { margin-top: 8px; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; }
+main { max-width: 1120px; margin: 0 auto; padding: 16px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.tab {
+  background: var(--surface); border: 1px solid var(--border); color: var(--text);
+  padding: 6px 12px; border-radius: var(--radius); cursor: pointer; font-weight: 500;
+}
+.tab.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px; margin-bottom: 12px;
+}
+.card-title { font-weight: 600; margin-bottom: 6px; }
+.muted { color: var(--muted); font-size: 12px; }
+button, .btn {
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; text-decoration: none;
+}
+button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+button.danger { color: var(--bad); }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+input, select {
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 5px 8px; font-size: 13px; width: 100%; margin-top: 4px;
+}
+.q-block { margin: 8px 0; padding: 8px; background: var(--surface-2); border-radius: 6px; }
+.run-row {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+  gap: 8px; padding: 8px; margin-top: 6px; background: var(--surface-2); border-radius: 6px;
+}
+details.notices { margin-top: 18px; }
+details.notices summary { cursor: pointer; color: var(--muted); font-weight: 500; padding: 6px 0; }
+.toast {
+  position: fixed; bottom: 16px; right: 16px; background: var(--surface); border: 1px solid var(--border);
+  padding: 10px 14px; border-radius: var(--radius); box-shadow: 0 4px 16px rgba(0,0,0,.2);
+  display: none; z-index: 20; max-width: 360px;
+}
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="row between">
+    <div class="title"><span id="sse-dot" class="dot" title="SSE status"></span> loome Workbench</div>
+    <div class="row">
+      <button id="btn-refresh" type="button">Refresh</button>
+      <button id="btn-theme" type="button">Theme</button>
+    </div>
+  </div>
+  <div id="fleet-strip" class="fleet-strip">Loading…</div>
+</header>
+<main>
+  <div class="tabs">
+    <button class="tab active" data-tab="needs">Needs Me (<span id="cnt-needs">0</span>)</button>
+    <button class="tab" data-tab="issues">Issues &amp; Agents (<span id="cnt-issues">0</span>)</button>
+    <button class="tab" data-tab="ready">Ready &amp; Upgrades (<span id="cnt-ready">0</span>)</button>
+  </div>
+  <section id="view-needs"></section>
+  <section id="view-issues" hidden></section>
+  <section id="view-ready" hidden></section>
+  <details class="notices">
+    <summary>Activity &amp; Notices (<span id="cnt-notices">0</span>)</summary>
+    <div id="view-notices"></div>
+  </details>
+</main>
+<div id="toast" class="toast"></div>
+<script>
+const state = { data: null, tab: 'needs' };
+const tokenParam = new URLSearchParams(location.search).get('token');
+function withToken(url) {
+  if (!tokenParam) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(tokenParam);
+}
+function esc(v) {
+  const d = document.createElement('div'); d.textContent = v == null ? '' : String(v); return d.innerHTML;
+}
+function toast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.style.display = 'block';
+  el.style.borderColor = isErr ? 'var(--bad)' : 'var(--ok)';
+  clearTimeout(el._t); el._t = setTimeout(() => { el.style.display = 'none'; }, 3500);
+}
+async function postAction(payload) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (tokenParam) headers['Authorization'] = 'Bearer ' + tokenParam;
+  const res = await fetch('/api/actions', { method: 'POST', headers, body: JSON.stringify(payload) });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || 'action failed');
+  toast('Action succeeded');
+  await refresh();
+}
+async function refresh() {
+  const headers = tokenParam ? { 'Authorization': 'Bearer ' + tokenParam } : {};
+  const res = await fetch('/api/dashboard', { headers });
+  if (res.ok) { state.data = await res.json(); render(); }
+}
+function renderFleet(d) {
+  const f = d.fleet || {}, adm = f.admission || {}, c = f.counts || {};
+  const slots = Object.entries(f.slots || {}).map(([k, v]) => `${k} ${v.used}/${v.limit}`).join(' · ');
+  const pools = Object.entries(f.pools || {}).map(([k, p]) => `${k}:${p.health}`).join(' · ');
+  const admBadge = adm.admit
+    ? '<span class="badge ok">ADMIT</span>'
+    : `<span class="badge bad">PAUSED: ${esc((adm.reasons || []).join('; '))}</span>`;
+  document.getElementById('fleet-strip').innerHTML =
+    `${admBadge} <span>Slots: ${esc(slots || 'none')}</span>` +
+    (pools ? ` <span>Pools: ${esc(pools)}</span>` : '') +
+    ` <span>Running: ${c.running_agents || 0}</span>` +
+    ` <span>Updated: ${esc(d.generated_at || '')}</span>`;
+  document.getElementById('cnt-needs').textContent = (d.needs_me || []).length;
+  document.getElementById('cnt-issues').textContent = (d.issues || []).length;
+  document.getElementById('cnt-ready').textContent = (d.ready_branches || []).length + (d.upgrades || []).length;
+  document.getElementById('cnt-notices').textContent = (d.notices || []).length;
+}
+function renderNeeds(d) {
+  const el = document.getElementById('view-needs');
+  const items = d.needs_me || [];
+  if (!items.length) { el.innerHTML = '<div class="card muted">Nothing is waiting on you.</div>'; return; }
+  el.innerHTML = items.map(item => {
+    if (item.kind === 'issue_gate') {
+      return `<div class="card"><div class="row between"><div class="card-title">${esc(item.ref)} · ${esc(item.title)}</div>` +
+        `<span class="badge warn">${esc(item.gate)}</span></div>` +
+        `<div class="muted">Stage: ${esc(item.stage)} · Remaining AC: ${esc((item.remaining_ac || []).join(', ') || 'none')}</div></div>`;
+    }
+    const qs = (item.outcome && item.outcome.needs) || [];
+    const qHtml = qs.map((q, idx) => {
+      const qid = q.id || ('q' + (idx + 1));
+      const opts = q.choices || q.options || [];
+      const ctrl = opts.length
+        ? `<select data-qid="${esc(qid)}">${opts.map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join('')}</select>`
+        : `<input data-qid="${esc(qid)}" placeholder="Answer...">`;
+      return `<div class="q-block"><div><strong>${esc(qid)}</strong>: ${esc(q.question || q.prompt || '')}</div>${ctrl}</div>`;
+    }).join('');
+    const choices = (item.choices || []).map(ch => {
+      const cls = ch === item.recommended ? 'primary' : '';
+      return `<button class="${cls}" data-hitl-id="${esc(item.id)}" data-choice="${esc(ch)}">${esc(ch)}</button>`;
+    }).join(' ');
+    return `<div class="card" data-card-id="${esc(item.id)}">` +
+      `<div class="row between"><div class="card-title">${esc(item.id)} · ${esc(item.title)}</div>` +
+      `<span class="badge ${item.urgency === 'blocking' ? 'bad' : 'warn'}">${esc(item.urgency)}</span></div>` +
+      `<div class="muted">${esc(item.hitl_type)}${item.recommended ? ' · recommended: ' + esc(item.recommended) : ''}</div>` +
+      `${qHtml}<div class="row" style="margin-top:8px">${choices}</div></div>`;
+  }).join('');
+}
+function renderOpenLinks(links) {
+  return (links || []).map(l => {
+    if (l.url) return `<a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label || 'Open')}</a>`;
+    if (l.command) return `<button type="button" data-copy="${esc(l.command)}">${esc(l.label || 'Copy cmd')}</button>`;
+    return '';
+  }).join(' ');
+}
+function renderIssues(d) {
+  const el = document.getElementById('view-issues');
+  const items = d.issues || [];
+  if (!items.length) { el.innerHTML = '<div class="card muted">No active issues or runs.</div>'; return; }
+  el.innerHTML = items.map(it => {
+    const runsHtml = (it.runs || []).map(r =>
+      `<div class="run-row"><div><code>${esc(r.run_id)}</code> <span class="badge">${esc(r.status)}</span> ` +
+      `<span class="muted">${esc(r.host || '-')} · ${esc(r.branch || '-')}</span></div>` +
+      `<div class="row">${renderOpenLinks(r.open)}` +
+      (r.status === 'running' ? `<button class="danger" data-run-stop="${esc(r.run_id)}">Stop</button>` : '') +
+      (['manual', 'failed'].includes(r.status) ? `<button data-run-retry="${esc(r.run_id)}">Retry</button>` : '') +
+      `</div></div>`
+    ).join('');
+    return `<div class="card"><div class="row between"><div class="card-title">${esc(it.ref)} · ${esc(it.title)}</div>` +
+      `<span class="badge">${esc(it.stage)}</span></div>` +
+      `<div class="muted">Remaining AC: ${esc((it.remaining_ac || []).join(', ') || 'none')}</div>${runsHtml}</div>`;
+  }).join('');
+}
+function renderReady(d) {
+  const el = document.getElementById('view-ready');
+  const ready = (d.ready_branches || []).map(r =>
+    `<div class="card"><div class="row between"><div class="card-title">Branch ready: ${esc(r.branch || r.run_id)}</div>` +
+    `<span class="badge ok">${esc(r.host || '-')}</span></div>` +
+    `<div class="row" style="margin-top:6px">${renderOpenLinks(r.open)}</div></div>`
+  ).join('');
+  const ups = (d.upgrades || []).map(u => {
+    const btns = u.status === 'pending'
+      ? `<button class="primary" data-evolve="evolve_approve" data-id="${esc(u.id)}">Approve</button>` +
+        `<button class="danger" data-evolve="evolve_reject" data-id="${esc(u.id)}">Reject</button>`
+      : (u.status === 'applied' ? `<button data-evolve="evolve_rollback" data-id="${esc(u.id)}">Rollback</button>` : '');
+    return `<div class="card"><div class="row between"><div class="card-title">${esc(u.title)}</div>` +
+      `<span class="badge">${esc(u.status)}</span></div>` +
+      `<div class="row" style="margin-top:6px">${btns}</div></div>`;
+  }).join('');
+  el.innerHTML = (ready || '') + (ups || '') || '<div class="card muted">No ready branches or upgrades.</div>';
+}
+function renderNotices(d) {
+  const el = document.getElementById('view-notices');
+  const items = d.notices || [];
+  el.innerHTML = items.length ? items.map(n =>
+    `<div class="card muted"><strong>${esc(n.title)}</strong> · ${esc(n.hitl_type)} · ${esc(n.created_at || '')}</div>`
+  ).join('') : '<div class="muted">No notices.</div>';
+}
+function render() {
+  if (!state.data) return;
+  renderFleet(state.data); renderNeeds(state.data); renderIssues(state.data);
+  renderReady(state.data); renderNotices(state.data);
+}
+document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
+  state.tab = btn.dataset.tab;
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
+  document.getElementById('view-needs').hidden = state.tab !== 'needs';
+  document.getElementById('view-issues').hidden = state.tab !== 'issues';
+  document.getElementById('view-ready').hidden = state.tab !== 'ready';
+}));
+document.getElementById('btn-refresh').addEventListener('click', refresh);
+document.getElementById('btn-theme').addEventListener('click', () => {
+  const cur = document.documentElement.getAttribute('data-theme');
+  const next = cur === 'dark' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+  localStorage.setItem('loome_theme', next);
+});
+const savedTheme = localStorage.getItem('loome_theme');
+if (savedTheme) document.documentElement.setAttribute('data-theme', savedTheme);
+document.addEventListener('click', async ev => {
+  const t = ev.target;
+  try {
+    if (t.dataset.copy) {
+      await navigator.clipboard.writeText(t.dataset.copy); toast('Copied: ' + t.dataset.copy);
+    } else if (t.dataset.hitlId) {
+      const card = t.closest('[data-card-id]');
+      const answers = {};
+      card.querySelectorAll('[data-qid]').forEach(inp => { answers[inp.dataset.qid] = inp.value; });
+      await postAction({ action: 'hitl_answer', item_id: t.dataset.hitlId, choice: t.dataset.choice, answers });
+    } else if (t.dataset.runStop) {
+      await postAction({ action: 'run_stop', run_id: t.dataset.runStop });
+    } else if (t.dataset.runRetry) {
+      await postAction({ action: 'run_retry', run_id: t.dataset.runRetry });
+    } else if (t.dataset.evolve) {
+      await postAction({ action: t.dataset.evolve, proposal_id: t.dataset.id });
+    }
+  } catch (err) { toast(err.message, true); }
+});
+const es = new EventSource(withToken('/api/events'));
+es.onopen = () => document.getElementById('sse-dot').classList.add('live');
+es.onerror = () => document.getElementById('sse-dot').classList.remove('live');
+es.addEventListener('dashboard', ev => {
+  try { state.data = JSON.parse(ev.data); render(); } catch (_) {}
+});
+refresh();
+</script>
+</body>
+</html>
+"""
+
+
+class WorkbenchHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        *,
+        state_root: Path,
+        db: Any = None,
+        project: str | None = None,
+        lease_dir: Path | None = None,
+        reader: Any = None,
+        adapters_root: Path | None = None,
+        config_path: str | None = None,
+        db_path: str | None = None,
+        token: str | None = None,
+    ) -> None:
+        self.bind_host = server_address[0]
+        self.state_root = Path(state_root)
+        self.db = db
+        self.project = project
+        self.lease_dir = lease_dir
+        self.reader = reader
+        self.adapters_root = adapters_root
+        self.config_path = config_path
+        self.db_path = db_path
+        self.token = token
+        self.stop_event = threading.Event()
+        super().__init__(server_address, WorkbenchHandler)
+
+    def build_dashboard(self) -> dict:
+        return dashboard.build(
+            self.state_root,
+            db=self.db,
+            project=self.project,
+            lease_dir=self.lease_dir,
+            reader=self.reader,
+            adapters_root=self.adapters_root,
+        )
+
+    def run_delivery_action(self, body: dict[str, Any]) -> dict:
+        args = build_action_command(body)
+        base = [sys.executable, "-B", str(DELIVERY_PY)]
+        if self.config_path:
+            base.extend(["--config", self.config_path])
+        if self.db_path:
+            base.extend(["--db", self.db_path])
+        env = dict(os.environ)
+        env["LOOME_STATE_ROOT"] = str(self.state_root)
+        proc = subprocess.run(base + args, capture_output=True, text=True, env=env, timeout=60)
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            try:
+                err_json = json.loads(err_msg)
+                err_msg = err_json.get("error", {}).get("message") or err_msg
+            except json.JSONDecodeError:
+                pass
+            raise RuntimeError(err_msg)
+        out = (proc.stdout or "").strip()
+        try:
+            return json.loads(out) if out else {"ok": True}
+        except json.JSONDecodeError:
+            return {"ok": True, "output": out}
+
+
+class WorkbenchHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
+        return
+
+    def _send_json(self, status: int, payload: Any) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _check_auth(self, parsed_url) -> bool:
+        token = self.server.token
+        if not token:
+            return True
+        auth = self.headers.get("Authorization") or ""
+        provided = ""
+        if auth.startswith("Bearer "):
+            provided = auth[7:].strip()
+        else:
+            qs = parse_qs(parsed_url.query)
+            provided = (qs.get("token") or [""])[0]
+        if provided and hmac.compare_digest(provided, token):
+            return True
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+        return False
+
+    def _check_origin(self) -> bool:
+        allowed = set(LOOPBACK_HOSTS) | {self.server.bind_host}
+        origin = self.headers.get("Origin")
+        if origin:
+            host = urlparse(origin).hostname
+            if host not in allowed:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": f"forbidden origin: {origin}"})
+                return False
+            return True
+        referer = self.headers.get("Referer")
+        if referer:
+            host = urlparse(referer).hostname
+            if host not in allowed:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": f"forbidden referer: {referer}"})
+                return False
+        return True
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler convention
+        parsed = urlparse(self.path)
+        if not self._check_auth(parsed):
+            return
+        if parsed.path == "/":
+            raw = INDEX_HTML.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if parsed.path == "/api/dashboard":
+            self._send_json(HTTPStatus.OK, self.server.build_dashboard())
+            return
+        if parsed.path == "/api/events":
+            self._serve_sse()
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler convention
+        parsed = urlparse(self.path)
+        if not self._check_auth(parsed):
+            return
+        if parsed.path != "/api/actions":
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        if not self._check_origin():
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+            return
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid request body size"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON: {exc}"})
+            return
+        try:
+            result = self.server.run_delivery_action(body)
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, "result": result})
+
+    def _serve_sse(self) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        last_payload = None
+        last_sent = 0.0
+        try:
+            while not self.server.stop_event.is_set():
+                snap = self.server.build_dashboard()
+                # Compare without volatile `generated_at` so idle polls only send heartbeats.
+                comparable = {k: v for k, v in snap.items() if k != "generated_at"}
+                key = json.dumps(comparable, sort_keys=True, ensure_ascii=False)
+                now = time.monotonic()
+                if key != last_payload:
+                    payload = json.dumps(snap, ensure_ascii=False)
+                    self.wfile.write(f"event: dashboard\ndata: {payload}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    last_payload = key
+                    last_sent = now
+                elif now - last_sent >= HEARTBEAT_SEC:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    last_sent = now
+                self.server.stop_event.wait(POLL_SEC)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
+
+def create_server(
+    *,
+    state_root: Path,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    allow_non_loopback: bool = False,
+    token: str | None = None,
+    db: Any = None,
+    project: str | None = None,
+    lease_dir: Path | None = None,
+    reader: Any = None,
+    adapters_root: Path | None = None,
+    config_path: str | None = None,
+    db_path: str | None = None,
+) -> WorkbenchHTTPServer:
+    resolved_token = token or os.environ.get("LOOME_WORKBENCH_TOKEN") or None
+    validate_bind(host, allow_non_loopback=allow_non_loopback, token=resolved_token)
+    return WorkbenchHTTPServer(
+        (host, port),
+        state_root=state_root,
+        db=db,
+        project=project,
+        lease_dir=lease_dir,
+        reader=reader,
+        adapters_root=adapters_root,
+        config_path=config_path,
+        db_path=db_path,
+        token=resolved_token,
+    )

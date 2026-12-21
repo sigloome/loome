@@ -1,0 +1,408 @@
+"""Unified workbench dashboard view-model (`delivery.py status --view dashboard`).
+
+Projects the read-only landscape snapshot (autopilot, runs, HITL, stops, iterations, intake, quota)
+plus optional `<state-root>/evolve/brief.json` and `results.tsv` into an actionability-first JSON
+view-model for the local web UI and external workbench clients. Python standard library only; no tool names.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+
+import landscape
+
+URGENCY_ORDER = {"blocking": 0, "normal": 1}
+ACTIVE_RUN_STATUSES = ("queued", "running", "waiting", "ready", "manual", "failed")
+
+
+def _is_notice(item: dict) -> bool:
+    """Return True for informational digests that should stay out of `needs_me`."""
+    origin = item.get("origin") or {}
+    if origin.get("kind") == "notice":
+        return True
+    choices = item.get("choices") or []
+    if not choices and not item.get("gate") and not item.get("hard_gate") and item.get("urgency") != "blocking":
+        return True
+    return False
+
+
+def _run_summary(run: dict) -> dict:
+    return {
+        "run_id": run.get("run_id"),
+        "kind": run.get("kind"),
+        "status": run.get("status"),
+        "intake_ref": run.get("intake_ref"),
+        "host": run.get("host"),
+        "pool": run.get("pool"),
+        "branch": run.get("branch"),
+        "worktree": run.get("worktree"),
+        "session_id": run.get("session_id"),
+        "wait_reason": run.get("wait_reason"),
+        "error_code": run.get("error_code"),
+        "updated_at": run.get("updated_at"),
+        "open": list(run.get("open") or []),
+    }
+
+
+def _pool_health(pool: dict) -> str:
+    if not pool.get("enabled"):
+        return "disabled"
+    cb = pool.get("circuit_breaker")
+    if isinstance(cb, dict) and cb.get("open"):
+        return "circuit_open"
+    if isinstance(cb, str) and cb in ("open", "tripped"):
+        return "circuit_open"
+    if pool.get("stale"):
+        return "stale"
+    return "healthy"
+
+
+def _read_evolve(state_root: Path, warnings: list[str]) -> list[dict]:
+    """Read `<state-root>/evolve/brief.json` (+ `results.tsv` fallback) without hard coupling."""
+    evolve_dir = state_root / "evolve"
+    brief_path = evolve_dir / "brief.json"
+    results_path = evolve_dir / "results.tsv"
+    upgrades: list[dict] = []
+    seen_ids: set[str] = set()
+
+    def add_entry(raw: Any, default_status: str | None = None, auto_applied: bool | None = None) -> None:
+        if not isinstance(raw, dict):
+            return
+        uid = str(raw.get("id") or raw.get("proposal_id") or raw.get("run_id") or f"up-{len(upgrades) + 1}")
+        if uid in seen_ids:
+            return
+        seen_ids.add(uid)
+        status = str(raw.get("status") or raw.get("state") or default_status or "pending")
+        is_auto = bool(raw.get("auto_applied")) if auto_applied is None else auto_applied
+        entry = {
+            "id": uid,
+            "title": raw.get("title") or raw.get("summary") or raw.get("description") or uid,
+            "status": status,
+            "auto_applied": is_auto,
+            "bench": raw.get("bench") or raw.get("scorecard"),
+            "created_at": raw.get("created_at") or raw.get("at"),
+            "applied_at": raw.get("applied_at"),
+            "commit": raw.get("commit") or raw.get("sha"),
+            "reason": raw.get("reason"),
+        }
+        upgrades.append(entry)
+
+    if brief_path.is_file():
+        try:
+            data = json.loads(brief_path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                for item in data:
+                    add_entry(item)
+            elif isinstance(data, dict):
+                for item in data.get("pending") or data.get("proposals") or []:
+                    add_entry(item, default_status="pending", auto_applied=False)
+                for item in data.get("recent") or data.get("applied") or data.get("history") or []:
+                    add_entry(item, default_status="applied", auto_applied=True)
+                for item in data.get("upgrades") or data.get("items") or []:
+                    add_entry(item)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"evolve/brief.json: {type(exc).__name__}: {exc}")
+
+    if not upgrades and results_path.is_file():
+        try:
+            with results_path.open("r", encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh, delimiter="\t")
+                rows = list(reader)
+            for idx, row in enumerate(rows[-10:], start=1):
+                add_entry(
+                    {
+                        "id": row.get("id") or row.get("proposal_id") or f"tsv-{idx}",
+                        "title": row.get("title") or row.get("description") or row.get("target") or f"Upgrade {idx}",
+                        "status": row.get("status") or "applied",
+                        "auto_applied": str(row.get("auto_applied") or "").lower() in ("1", "true", "yes"),
+                        "created_at": row.get("timestamp") or row.get("at"),
+                        "commit": row.get("commit") or row.get("sha"),
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"evolve/results.tsv: {type(exc).__name__}: {exc}")
+
+    return upgrades
+
+
+def _build_needs_and_notices(
+    hitl_items: list[dict],
+    session_issues: list[dict],
+    runs_by_id: dict[str, dict],
+) -> tuple[list[dict], list[dict]]:
+    needs_me: list[dict] = []
+    notices: list[dict] = []
+    represented_refs: set[str] = set()
+
+    for h in hitl_items:
+        origin = h.get("origin") or {}
+        if _is_notice(h):
+            notices.append(
+                {
+                    "id": h["id"],
+                    "hitl_type": h.get("hitl_type"),
+                    "title": h.get("title"),
+                    "urgency": h.get("urgency") or "normal",
+                    "origin": origin,
+                    "created_at": h.get("created_at"),
+                }
+            )
+            continue
+        run = runs_by_id.get(origin.get("run_id") or "")
+        if origin.get("ref"):
+            represented_refs.add(str(origin["ref"]))
+        needs_me.append(
+            {
+                "kind": "hitl",
+                "id": h["id"],
+                "hitl_type": h.get("hitl_type"),
+                "title": h.get("title"),
+                "urgency": h.get("urgency") or "normal",
+                "deadline": h.get("deadline"),
+                "choices": list(h.get("choices") or []),
+                "recommended": h.get("recommended"),
+                "origin": origin,
+                "outcome": h.get("outcome"),
+                "gate": h.get("gate"),
+                "created_at": h.get("created_at"),
+                "open": list((run or {}).get("open") or []),
+            }
+        )
+
+    for issue in session_issues:
+        gate = issue.get("gate")
+        ref = issue.get("ref")
+        if not gate or issue.get("paused") or not ref or ref in represented_refs:
+            continue
+        needs_me.append(
+            {
+                "kind": "issue_gate",
+                "id": ref,
+                "ref": ref,
+                "title": issue.get("title"),
+                "gate": gate,
+                "urgency": "blocking",
+                "deadline": None,
+                "stage": issue.get("stage"),
+                "remaining_ac": list(issue.get("remaining") or []),
+                "pending_checks": dict(issue.get("pending") or {}),
+                "created_at": issue.get("updated_at"),
+            }
+        )
+
+    needs_me.sort(
+        key=lambda item: (
+            URGENCY_ORDER.get(item.get("urgency"), 9),
+            0 if item.get("kind") == "hitl" else 1,
+            0 if item.get("deadline") else 1,
+            item.get("deadline") or "",
+            item.get("created_at") or "",
+        )
+    )
+    notices.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+    return needs_me, notices
+
+
+def _build_issues(
+    session_issues: list[dict],
+    iterations: list[dict],
+    all_runs: list[dict],
+    intake_open: list[dict],
+    needs_me: list[dict],
+) -> list[dict]:
+    intake_by_id = {i["id"]: i for i in intake_open if i.get("id")}
+    iter_by_ref: dict[str, dict] = {}
+    for it in iterations:
+        ref = it.get("alias") or it.get("number") or it.get("id")
+        if ref:
+            iter_by_ref[str(ref)] = it
+        if it.get("id"):
+            iter_by_ref[str(it["id"])] = it
+
+    hitl_by_ref: dict[str, list[str]] = {}
+    hitl_by_run: dict[str, list[str]] = {}
+    for h in needs_me:
+        if h.get("kind") != "hitl":
+            continue
+        origin = h.get("origin") or {}
+        if origin.get("ref"):
+            hitl_by_ref.setdefault(str(origin["ref"]), []).append(h["id"])
+        if origin.get("run_id"):
+            hitl_by_run.setdefault(str(origin["run_id"]), []).append(h["id"])
+
+    active_runs = [r for r in all_runs if r.get("status") in ACTIVE_RUN_STATUSES]
+    runs_by_intake: dict[str, list[dict]] = {}
+    for r in active_runs:
+        key = str(r.get("intake_ref") or r.get("run_id") or "")
+        runs_by_intake.setdefault(key, []).append(_run_summary(r))
+
+    entries: dict[str, dict] = {}
+
+    for row in session_issues:
+        ref = str(row["ref"])
+        stage = "paused" if row.get("paused") else (row.get("gate") or row.get("stage") or "active")
+        entries[ref] = {
+            "ref": ref,
+            "title": row.get("title") or ref,
+            "stage": stage,
+            "gate": row.get("gate"),
+            "paused": bool(row.get("paused")),
+            "remaining_ac": list(row.get("remaining") or []),
+            "pending_checks": dict(row.get("pending") or {}),
+            "runs": [],
+            "blocking_hitl_ids": list(hitl_by_ref.get(ref, [])),
+        }
+
+    for it in iterations:
+        ref = str(it.get("alias") or it.get("number") or it.get("id"))
+        if ref in entries:
+            continue
+        entries[ref] = {
+            "ref": ref,
+            "title": it.get("title") or ref,
+            "stage": it.get("phase") or it.get("status") or "active",
+            "gate": None,
+            "paused": False,
+            "remaining_ac": [],
+            "pending_checks": {},
+            "runs": [],
+            "blocking_hitl_ids": list(hitl_by_ref.get(ref, [])),
+        }
+
+    for intake_key, run_list in runs_by_intake.items():
+        intake_item = intake_by_id.get(intake_key) or {}
+        target_ref = str(intake_item.get("alias") or intake_key)
+        # Attach runs to matching iteration/session issue if linked via work_items
+        matched = None
+        for wi in intake_item.get("work_items") or []:
+            it = iter_by_ref.get(str(wi))
+            if it:
+                iref = str(it.get("alias") or it.get("number") or it.get("id"))
+                if iref in entries:
+                    matched = entries[iref]
+                    break
+        if matched is None:
+            matched = entries.get(target_ref)
+        if matched is None:
+            first_status = run_list[0].get("status") or "active"
+            matched = {
+                "ref": target_ref,
+                "title": intake_item.get("title") or run_list[0].get("branch") or target_ref,
+                "stage": first_status,
+                "gate": None,
+                "paused": False,
+                "remaining_ac": [],
+                "pending_checks": {},
+                "runs": [],
+                "blocking_hitl_ids": list(hitl_by_ref.get(target_ref, [])),
+            }
+            entries[target_ref] = matched
+        matched["runs"].extend(run_list)
+        for r in run_list:
+            for hid in hitl_by_run.get(str(r.get("run_id") or ""), []):
+                if hid not in matched["blocking_hitl_ids"]:
+                    matched["blocking_hitl_ids"].append(hid)
+
+    return list(entries.values())
+
+
+def from_snapshot(
+    snap: dict,
+    state_root: Path | str,
+    *,
+    warnings: list[str] | None = None,
+    adapters_root: Path | None = None,
+) -> dict:
+    """Project a `landscape.snapshot` dict into the unified dashboard view-model."""
+    sr = Path(state_root)
+    warn_list = list(warnings if warnings is not None else (snap.get("warnings") or []))
+    linked = landscape.with_open_links(snap, warn_list, adapters_root)
+
+    runs_map = linked.get("runs") or {}
+    all_runs = [r for rows in runs_map.values() for r in rows]
+    runs_by_id = {str(r["run_id"]): r for r in all_runs if r.get("run_id")}
+
+    hitl_items = linked.get("hitl") or []
+    session_issues = linked.get("session_issues") or []
+    iterations = linked.get("iterations") or []
+    intake_open = (linked.get("intake") or {}).get("open") or []
+
+    needs_me, notices = _build_needs_and_notices(hitl_items, session_issues, runs_by_id)
+    issues = _build_issues(session_issues, iterations, all_runs, intake_open, needs_me)
+    ready_branches = [
+        _run_summary(r)
+        for r in sorted(runs_map.get("ready") or [], key=lambda x: x.get("updated_at") or "", reverse=True)
+    ]
+    upgrades = _read_evolve(sr, warn_list)
+
+    quota = linked.get("quota") or {}
+    pools_out: dict[str, dict] = {}
+    for name, p in (quota.get("pools") or {}).items():
+        pools_out[name] = {
+            "host": p.get("host"),
+            "enabled": bool(p.get("enabled")),
+            "stale": bool(p.get("stale")),
+            "pace_surplus": p.get("pace_surplus"),
+            "health": _pool_health(p),
+            "circuit_breaker": p.get("circuit_breaker"),
+            "buckets": list(p.get("buckets") or []),
+        }
+
+    admission = linked.get("admission") or {"admit": False, "reasons": []}
+    slots = linked.get("slots") or {}
+    running_agents = len(runs_map.get("running") or [])
+    pending_upgrades = sum(1 for u in upgrades if u.get("status") == "pending")
+
+    return {
+        "generated_at": linked.get("generated_at"),
+        "enabled": bool(linked.get("enabled")),
+        "fleet": {
+            "admission": {
+                "admit": bool(admission.get("admit")),
+                "reasons": list(admission.get("reasons") or []),
+            },
+            "slots": slots,
+            "pools": pools_out,
+            "quota_stale": bool(quota.get("stale")),
+            "snapshot_at": quota.get("snapshot_at"),
+            "counts": {
+                "blocking_hitl": len(needs_me),
+                "notices": len(notices),
+                "active_issues": len(issues),
+                "running_agents": running_agents,
+                "ready_branches": len(ready_branches),
+                "pending_upgrades": pending_upgrades,
+            },
+        },
+        "needs_me": needs_me,
+        "notices": notices,
+        "issues": issues,
+        "ready_branches": ready_branches,
+        "upgrades": upgrades,
+        "warnings": warn_list,
+    }
+
+
+def build(
+    state_root: Path | str,
+    *,
+    db: Any = None,
+    project: str | None = None,
+    lease_dir: Path | None = None,
+    reader: Any = None,
+    full: bool = False,
+    adapters_root: Path | None = None,
+) -> dict:
+    """Read-only snapshot + projection into the unified dashboard view-model."""
+    snap = landscape.snapshot(
+        state_root,
+        db=db,
+        project=project,
+        lease_dir=lease_dir,
+        reader=reader,
+        full=full,
+    )
+    return from_snapshot(snap, state_root, adapters_root=adapters_root)

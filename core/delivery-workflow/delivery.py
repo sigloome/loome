@@ -30,6 +30,7 @@ import branch_push  # noqa: E402
 import callbacks as callbacks_mod  # noqa: E402
 import checks as checks_mod  # noqa: E402
 import config as cfg  # noqa: E402
+import dashboard  # noqa: E402
 import data as data_mod  # noqa: E402
 import decision_check  # noqa: E402
 import decision_promote  # noqa: E402
@@ -53,6 +54,7 @@ import acceptance  # noqa: E402
 import signals as signals_mod  # noqa: E402
 import stops as stops_mod  # noqa: E402
 import testing  # noqa: E402
+import workbench_server  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import hitl as hitl_items  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
@@ -518,10 +520,18 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("status", help="one read-only snapshot of admission, slots, runs, HITL, intake, "
                                       "iterations, leases and quota; writes nothing, no sync")
     s.add_argument("--full", action="store_true", help="list every open intake item (default: 25 per state)")
-    wp = sub.add_parser("workbench", help="the read-only workbench page (a Markdown page with Mermaid views)")
+    s.add_argument("--view", choices=("snapshot", "dashboard"), default="snapshot",
+                   help="output view: raw snapshot (default) or unified dashboard view-model")
+    wp = sub.add_parser("workbench", help="the workbench page and local dashboard server")
     wsub = wp.add_subparsers(dest="wbcmd", required=True)
     s = wsub.add_parser("render", help="render the `status` snapshot through the installed workbench renderer")
     s.add_argument("--out", help="page path (default: <state-root>/workbench/workbench.md)")
+    s = wsub.add_parser("serve", help="run the localhost HTTP + SSE workbench dashboard server")
+    s.add_argument("--host", default=workbench_server.DEFAULT_HOST, help="bind address (default: 127.0.0.1)")
+    s.add_argument("--port", type=int, default=workbench_server.DEFAULT_PORT, help="listen port (default: 7742)")
+    s.add_argument("--allow-non-loopback", action="store_true",
+                   help="allow binding to a non-loopback host (requires --token or LOOME_WORKBENCH_TOKEN)")
+    s.add_argument("--token", help="bearer token for HTTP/SSE/action auth (or set LOOME_WORKBENCH_TOKEN)")
 
     stp = sub.add_parser("stops", help="stop control: an issue stops only at a hard HITL gate or when done "
                                        "(docs/design/stop-control.md)")
@@ -2295,7 +2305,7 @@ def run_autopilot(a):
 
 
 def run_landscape(a):
-    """`status` and `workbench render`: read-only. Intake is read without its cross-machine sync."""
+    """`status`, `workbench render`, and `workbench serve`: read-only views (actions delegate via server)."""
     sr = cfg.state_root()
     if sr is None:
         raise autopilot_mod.AutopilotError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
@@ -2305,10 +2315,39 @@ def run_landscape(a):
     except cfg.ConfigError as exc:
         project = None
         warnings.append(f"no project config, intake is not project-filtered: {exc}")
+    if a.cmd == "workbench" and getattr(a, "wbcmd", None) == "serve":
+        try:
+            srv = workbench_server.create_server(
+                state_root=sr,
+                host=a.host,
+                port=a.port,
+                allow_non_loopback=a.allow_non_loopback,
+                token=a.token,
+                db=data_mod.Data(a.db),
+                project=project,
+                lease_dir=lease_dir(a, required=False),
+                config_path=a.config,
+                db_path=a.db,
+            )
+        except workbench_server.WorkbenchServerError as exc:
+            raise autopilot_mod.AutopilotError(str(exc), "usage") from exc
+        bound_host, bound_port = srv.server_address[:2]
+        url = f"http://{bound_host}:{bound_port}/"
+        print(f"loome workbench listening on {url}", file=sys.stderr, flush=True)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.stop_event.set()
+            srv.server_close()
+        return {"served": url}, warnings
     snap = landscape.snapshot(sr, db=data_mod.Data(a.db), project=project, lease_dir=lease_dir(a, required=False),
                              full=getattr(a, "full", False))
     warnings.extend(snap["warnings"])
     if a.cmd == "status":
+        if getattr(a, "view", "snapshot") == "dashboard":
+            return dashboard.from_snapshot(snap, sr, warnings=warnings), warnings
         return snap, warnings
     try:  # only the page shows it: `status` is read often and this walks every repository
         snap["branches"], more = branches_mod.overview(cfg.load(a.config), sr, data_mod.Data(a.db))
