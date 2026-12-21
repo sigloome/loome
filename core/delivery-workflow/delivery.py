@@ -33,6 +33,7 @@ import config as cfg  # noqa: E402
 import data as data_mod  # noqa: E402
 import decision_check  # noqa: E402
 import decision_promote  # noqa: E402
+import evolve as evolve_mod  # noqa: E402
 import feedback as feedback_mod  # noqa: E402
 import gates  # noqa: E402
 import inputs as inputs_mod  # noqa: E402
@@ -900,6 +901,51 @@ def build_parser() -> argparse.ArgumentParser:
                "background. Exit codes: 0 applied, 1 not applied or not finished (error.code), 2 usage.",
     )
     s.add_argument("branch", help="local branch with everything committed")
+    s.add_argument("--origin", choices=self_apply_mod.ORIGINS, default="accepted",
+                   help="branch origin: 'accepted' (default) or 'self-proposed' (blocks SAFETY_PATHS/graders)")
+
+    ev = sub.add_parser("evolve", help="self-upgrading harness engine (evidence, proposals, brief, approve/reject/rollback)")
+    evsub = ev.add_subparsers(dest="evcmd", required=True)
+    s = evsub.add_parser("collect", help="build a read-only evidence bundle from runs, denials, checks and bench")
+    s.add_argument("--out", help="optional output directory (default: <state-root>/evolve/evidence/<ts>)")
+    s.add_argument("--limit", type=int, default=20, help="max entries per evidence source")
+    s = evsub.add_parser("propose", help="collect evidence and emit a proposer brief filtering suppressed fingerprints")
+    s.add_argument("--out", help="optional output directory")
+    s.add_argument("--limit", type=int, default=20, help="max entries per evidence source")
+    s = evsub.add_parser("record", help="record a self-upgrade proposal/trial into results.tsv and brief.json")
+    s.add_argument("--payload", help="JSON payload, '-' for stdin, or @file (overrides individual flags)")
+    s.add_argument("--title", help="proposal title")
+    s.add_argument("--lens", choices=evolve_mod.LENSES, default="failure_miner")
+    s.add_argument("--tier", choices=evolve_mod.RISK_TIERS, default="tier2_review")
+    s.add_argument("--evidence", default="", help="short trigger evidence summary")
+    s.add_argument("--files", action="append", default=[], help="changed file path (repeatable)")
+    s.add_argument("--safety-paths", action="append", default=[], help="explicit safety path (repeatable)")
+    s.add_argument("--fingerprint", help="stable proposal fingerprint")
+    s.add_argument("--branch", help="staged branch name")
+    s.add_argument("--rollback-ref", help="refs/loome/rollback/... ref if already applied")
+    s.add_argument("--status", choices=evolve_mod.PROPOSAL_STATUSES, help="explicit proposal status")
+    s.add_argument("--check-pass", action="store_true", help="dev/check.sh passed")
+    s.add_argument("--bench-screen-delta", type=float, default=0.0)
+    s.add_argument("--bench-heldout-delta", type=float, default=0.0)
+    s.add_argument("--interruptions-delta", type=float, default=0.0)
+    s.add_argument("--context-budget-delta", type=int, default=0)
+    s.add_argument("--review-clean", action="store_true", help="independent review passed")
+    s.add_argument("--no-hitl", action="store_true", help="do not open a linked HITL item")
+    s = evsub.add_parser("brief", help="print the capped (max 5 ranked) Morning Review Brief JSON")
+    s.add_argument("--limit", type=int, default=evolve_mod.BRIEF_CAP)
+    s = evsub.add_parser("approve", help="approve a pending proposal and close its linked HITL item")
+    s.add_argument("id", help="proposal ID (EV-...)")
+    s.add_argument("--by", required=True, help="approver identity")
+    s = evsub.add_parser("reject", help="reject a proposal, suppress its fingerprint, and close its linked HITL item")
+    s.add_argument("id", help="proposal ID (EV-...)")
+    s.add_argument("--by", required=True, help="reviewer identity")
+    s.add_argument("--suppress-days", type=int, default=evolve_mod.DEFAULT_SUPPRESS_DAYS)
+    s.add_argument("--reason", default="", help="rejection reason")
+    s = evsub.add_parser("rollback", help="roll back a refs/loome/rollback/... ref or proposal ID")
+    s.add_argument("ref", help="rollback ref or proposal ID")
+    s.add_argument("--by", required=True, help="actor identity")
+    s.add_argument("--push", action="store_true", help="push revert commit if main was already pushed")
+    evsub.add_parser("status", help="compact self-upgrade status summary")
 
     for name in pure.COMMANDS:
         s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
@@ -1411,7 +1457,10 @@ def run(a):
     if a.cmd == "branches":
         return run_branches(a)
     if a.cmd == "self-apply":
-        return self_apply_mod.for_command(feedback_mod._loome_source_checkout(), a.branch), warnings
+        kw = {"origin": a.origin} if a.origin != "accepted" else {}
+        return self_apply_mod.for_command(feedback_mod._loome_source_checkout(), a.branch, **kw), warnings
+    if a.cmd == "evolve":
+        return run_evolve(a), warnings
     if a.cmd == "autopilot":
         return run_autopilot(a)
     if a.cmd == "run" and a.rcmd in ("send", "stop", "retry"):
@@ -2350,6 +2399,58 @@ def run_stops(a):
     return stops_mod.task_prompt(a.task_name)
 
 
+def run_evolve(a):
+    sr = cfg.state_root()
+    if sr is None:
+        raise evolve_mod.EvolveError("usage", "no state root found (set LOOME_STATE_ROOT or install loome)")
+    if a.evcmd == "collect":
+        return evolve_mod.collect(sr, out_dir=a.out, limit=a.limit)
+    if a.evcmd == "propose":
+        return evolve_mod.propose(sr, out_dir=a.out, limit=a.limit)
+    if a.evcmd == "record":
+        if a.payload:
+            payload = json.loads(read_payload(a.payload))
+            if not isinstance(payload, dict):
+                raise evolve_mod.EvolveError("usage", "record --payload must be a JSON object")
+            return evolve_mod.record_proposal(sr, **payload)
+        if not a.title:
+            raise evolve_mod.EvolveError("usage", "record requires --title or --payload")
+        scorecard = {
+            "check_pass": bool(a.check_pass),
+            "bench_screen_delta": a.bench_screen_delta,
+            "bench_heldout_delta": a.bench_heldout_delta,
+            "interruptions_delta": a.interruptions_delta,
+            "context_budget_delta": a.context_budget_delta,
+            "review_clean": True if a.review_clean else None,
+        }
+        return evolve_mod.record_proposal(
+            sr,
+            title=a.title,
+            lens=a.lens,
+            risk_tier=a.tier,
+            evidence_summary=a.evidence,
+            changed_files=a.files,
+            safety_paths=a.safety_paths,
+            scorecard=scorecard,
+            fingerprint=a.fingerprint,
+            branch=a.branch,
+            rollback_ref=a.rollback_ref,
+            status=a.status,
+            open_hitl=not a.no_hitl,
+        )
+    if a.evcmd == "brief":
+        return evolve_mod.build_brief(sr, limit=a.limit)
+    if a.evcmd == "approve":
+        return evolve_mod.approve(sr, a.id, by=a.by)
+    if a.evcmd == "reject":
+        return evolve_mod.reject(sr, a.id, by=a.by, suppress_days=a.suppress_days, reason=a.reason)
+    if a.evcmd == "rollback":
+        return evolve_mod.rollback_proposal(
+            sr, a.ref, by=a.by, repo=feedback_mod._loome_source_checkout(), push=a.push
+        )
+    return evolve_mod.status(sr)
+
+
 def passthrough(args) -> int:
     """`delivery.py data …`: the same command line, envelope and exit code as `loome data`."""
     import subprocess
@@ -2389,7 +2490,7 @@ def main(argv=None) -> int:
     except branches_mod.BranchesError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return {"usage": EXIT_USAGE, "partial": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
-    except (testing.TestsError, checks_mod.ChecksError, self_apply_mod.SelfApplyError) as exc:
+    except (testing.TestsError, checks_mod.ChecksError, self_apply_mod.SelfApplyError, evolve_mod.EvolveError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except leases.LeaseError as exc:

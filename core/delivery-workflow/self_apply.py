@@ -17,6 +17,7 @@ Standard library only. Every command goes through `run`, so tests can replace it
 
 from __future__ import annotations
 
+import datetime as dt
 import fnmatch
 import os
 import shutil
@@ -33,6 +34,9 @@ STEP_TIMEOUT = 600
 PASS_LINE = "dev/check.sh: PASS"
 BLOCKED = "install blocked; nothing was changed"  # the installer's word that a conflict stopped it unwritten
 KEPT = "non-hook conflict left unchanged: "  # the installer's note for a host setting it does not own
+ORIGINS = ("accepted", "self-proposed")
+ROLLBACK_PREFIX = "refs/loome/rollback/"
+BENCH_GRADER_PATHS = ("dev/bench/graders/*", "dev/bench/runner/*", "dev/bench/SPEC.md")
 
 # Paths (fnmatch, `*` also crosses `/`) whose change the result names, so the report can tell the owner.
 SAFETY_PATHS = (
@@ -92,6 +96,12 @@ def is_loome_checkout(path: str | Path) -> bool:
 def safety_relevant(paths: list[str]) -> list[str]:
     """The changed paths that are safety-relevant."""
     return [p for p in paths if any(fnmatch.fnmatchcase(p, pat) for pat in SAFETY_PATHS)]
+
+
+def self_proposed_blocked_paths(paths: list[str]) -> list[str]:
+    """Paths that a self-proposed branch may never auto-apply (SAFETY_PATHS + benchmark graders)."""
+    patterns = (*SAFETY_PATHS, *BENCH_GRADER_PATHS)
+    return [p for p in paths if any(fnmatch.fnmatchcase(p, pat) for pat in patterns)]
 
 
 def _tail(proc: subprocess.CompletedProcess, n: int = 5) -> str:
@@ -155,12 +165,19 @@ def install(repo: Path, installed: Path, run: Runner) -> dict:
     return {"ok": True, **notes}
 
 
-def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | None = None) -> dict:
+def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
+          run: Runner = _run, home: Path | None = None) -> dict:
     """Rebase, check, review, fast-forward, push and reinstall. `{"ok": True, "sha": ...}` or a failure
     (`code`, `detail`; `sha` once `main` moved; `review`, the kept verdict; `check`, the check's PASS line;
     `safety_paths`, the safety-relevant files it changes, from a clean review on;
+    `rollback_ref`, local ref created before fast-forwarding `main`;
     `branch_kept`, whether the local branch is still there). Nothing is forced; a failure leaves `main` as is
-    unless the code says it was merged."""
+    unless the code says it was merged.
+
+    When `origin == "self-proposed"`, any change touching `SAFETY_PATHS` or benchmark grader paths is
+    refused with `safety_path_requires_human` before checks or merge."""
+    if origin not in ORIGINS:
+        return _fail("usage", f"unknown origin {origin!r}; expected one of: {', '.join(ORIGINS)}")
     repo = Path(repo)
     home = home or Path.home()
 
@@ -203,7 +220,14 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
         changed = git("diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", f"{base}..{sha}", cwd=wt)
         if changed.returncode != 0:
             return _fail("diff_failed", _tail(changed))
-        safety = safety_relevant([p for p in changed.stdout.split("\0") if p])
+        changed_paths = [p for p in changed.stdout.split("\0") if p]
+        safety = safety_relevant(changed_paths)
+        if origin == "self-proposed":
+            blocked = self_proposed_blocked_paths(changed_paths)
+            if blocked:
+                return _fail("safety_path_requires_human",
+                             f"self-proposed upgrade touches safety or grader paths: {', '.join(blocked)}",
+                             safety_paths=blocked, origin=origin)
         check = run(["sh", str(wt / "dev" / "check.sh"), "--changed", base], CHECK_TIMEOUT)
         if check.returncode != 0 or PASS_LINE not in (check.stdout or ""):
             return _fail("check_failed", _tail(check))
@@ -218,6 +242,13 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
         problem = moved(base)  # and the review too: only what was reviewed, onto what it was reviewed against
         if problem:
             return {**problem, **kept}
+        ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        rollback_ref = f"{ROLLBACK_PREFIX}{ts}-{base[:8]}"
+        ref_proc = git("update-ref", rollback_ref, base)
+        if ref_proc.returncode != 0:
+            return _fail("rollback_ref_failed", _tail(ref_proc), **kept)
+        kept["rollback_ref"] = rollback_ref
+        kept["rollback_base"] = base
         merged = git("merge", "--ff-only", sha)
         if merged.returncode != 0:
             return _fail("merge_failed", _tail(merged), **kept)
@@ -244,14 +275,86 @@ def apply(repo: str | Path, branch: str, *, run: Runner = _run, home: Path | Non
     return {"ok": True, "sha": sha, **kept}
 
 
-def for_tick(repo: str, branch: str) -> dict | None:
+def rollback(repo: str | Path, ref: str, *, run: Runner = _run, home: Path | None = None,
+             push: bool = False) -> dict:
+    """Deterministically roll back `main` to a `refs/loome/rollback/...` ref.
+
+    Restores `main` directly via `git reset --hard` only when `main` has not been pushed to `origin/main`.
+    When `main` has already been pushed, creates a clean `git revert` commit instead of rewriting history.
+    """
+    repo = Path(repo)
+    home = home or Path.home()
+    full_ref = ref if ref.startswith(ROLLBACK_PREFIX) else f"{ROLLBACK_PREFIX}{ref}"
+
+    def git(*args: str, timeout: int = 60, cwd: Path = repo) -> subprocess.CompletedProcess:
+        return run(["git", "--no-replace-objects", "-C", str(cwd), *args], timeout)
+
+    problem = _checkout_problem(git)
+    if problem:
+        return problem
+    verified = git("rev-parse", "--verify", f"{full_ref}^{{commit}}")
+    if verified.returncode != 0:
+        return _fail("rollback_ref_not_found", f"unknown rollback ref {full_ref!r}")
+    target_sha = verified.stdout.strip()
+    head_sha = git("rev-parse", "main").stdout.strip()
+    if head_sha == target_sha:
+        return {"ok": True, "action": "noop", "sha": target_sha, "rollback_ref": full_ref}
+
+    origin_proc = git("rev-parse", "--verify", "origin/main")
+    is_pushed = (origin_proc.returncode == 0
+                 and git("merge-base", "--is-ancestor", head_sha, origin_proc.stdout.strip()).returncode == 0)
+
+    installed = home / ".loome" / "install" / "loome.py"
+
+    def maybe_reinstall() -> dict:
+        if not installed.is_file():
+            return {"ok": True}
+        return install(repo, installed, run)
+
+    if not is_pushed:
+        reset_proc = git("reset", "--hard", target_sha)
+        if reset_proc.returncode != 0:
+            return _fail("rollback_failed", _tail(reset_proc), rollback_ref=full_ref, target_sha=target_sha)
+        done = maybe_reinstall()
+        if not done.pop("ok"):
+            return _fail(done.pop("code"), done.pop("detail"), sha=target_sha,
+                         rollback_ref=full_ref, action="reset", **done)
+        return {"ok": True, "action": "reset", "sha": target_sha, "rollback_ref": full_ref, **done}
+
+    if git("merge-base", "--is-ancestor", target_sha, head_sha).returncode != 0:
+        return _fail("rollback_not_ancestor",
+                     f"rollback target {target_sha[:8]} is not an ancestor of main ({head_sha[:8]})",
+                     rollback_ref=full_ref, target_sha=target_sha)
+    rev_proc = git("revert", "--no-edit", f"{target_sha}..{head_sha}")
+    if rev_proc.returncode != 0:
+        git("revert", "--abort")
+        return _fail("rollback_revert_failed", _tail(rev_proc), rollback_ref=full_ref, target_sha=target_sha)
+    new_sha = git("rev-parse", "main").stdout.strip()
+    if push:
+        pushed = git("push", "origin", f"{new_sha}:refs/heads/main", timeout=STEP_TIMEOUT)
+        if pushed.returncode != 0:
+            return _fail("push_failed", _tail(pushed), sha=new_sha, rollback_ref=full_ref,
+                         target_sha=target_sha, action="revert")
+    done = maybe_reinstall()
+    if not done.pop("ok"):
+        return _fail(done.pop("code"), done.pop("detail"), sha=new_sha, rollback_ref=full_ref,
+                     target_sha=target_sha, action="revert", pushed=bool(push), **done)
+    return {"ok": True, "action": "revert", "sha": new_sha, "target_sha": target_sha,
+            "rollback_ref": full_ref, "pushed": bool(push), **done}
+
+
+def for_tick(repo: str, branch: str, *, origin: str = "accepted") -> dict | None:
     """The tick's hook: None when `repo` is not loome's own checkout (the owner accepts it, H4)."""
-    return apply(repo, branch) if is_loome_checkout(repo) else None
+    if not is_loome_checkout(repo):
+        return None
+    return apply(repo, branch) if origin == "accepted" else apply(repo, branch, origin=origin)
 
 
-def for_command(repo: Path | None, branch: str) -> dict:
+def for_command(repo: Path | None, branch: str, *, origin: str = "accepted") -> dict:
     """`delivery.py self-apply <branch>`. `repo` is the checkout the install was made from, never an
     argument: the command runs without asking, so nothing on its command line may name another repository."""
+    if origin not in ORIGINS:
+        raise SelfApplyError("usage", f"unknown origin {origin!r}; expected one of: {', '.join(ORIGINS)}")
     if repo is None or not is_loome_checkout(repo):
         raise SelfApplyError("no_checkout", "this install records no loome source checkout on this machine")
     known = _run(["git", "-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], 60)
@@ -259,7 +362,7 @@ def for_command(repo: Path | None, branch: str) -> dict:
         raise SelfApplyError("usage", f"{branch!r} is not a local branch of {repo} to merge into main")
     os.chdir(Path.home())  # `doctor` and the state root choose their install from the directory
     try:
-        out = apply(repo, branch)
+        out = apply(repo, branch) if origin == "accepted" else apply(repo, branch, origin=origin)
     except Exception as exc:  # noqa: BLE001 - the caller gets a code, as in the tick
         raise SelfApplyError("apply_error", f"{type(exc).__name__}: {exc}") from exc
     if not out["ok"]:

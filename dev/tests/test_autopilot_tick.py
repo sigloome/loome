@@ -1545,7 +1545,8 @@ class HooksTests(DeliveryTestCase):
             hook("/x", "autopilot/x")
         self.assertEqual(seen, [(("/x", "autopilot/x"), {})])
         self.assertIs(self_apply.review_gate, apply_review.review)
-        self.assertEqual(list(inspect.signature(self_apply.apply).parameters), ["repo", "branch", "run", "home"])
+        self.assertEqual(list(inspect.signature(self_apply.apply).parameters),
+                         ["repo", "branch", "origin", "run", "home"])
 
     def test_ap_tick_intake_label_closure_gives_the_number_else_alias_else_none(self):
         """[AP-TICK.AC29] the label hook names an item by its number (alias when it has none); unknown ids give None."""

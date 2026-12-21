@@ -1,0 +1,306 @@
+"""Tests for the self-upgrading harness foundation (IT-49cd6c20 AC2).
+
+Uses fake HOME, isolated LOOME_STATE_ROOT, and temporary git repositories.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import datetime as dt
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import apply_review  # noqa: E402
+import delivery  # noqa: E402
+import evolve  # noqa: E402
+import quota_runs  # noqa: E402
+import self_apply  # noqa: E402
+import signals as signals_mod  # noqa: E402
+from core.handoff import hitl as hitl_mod  # noqa: E402
+from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
+from review_stub import CONFIG, ReviewStub  # noqa: E402
+
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.test",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.test",
+}
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+class SelfApplySafetyAndRollbackTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.state_root = self.tmp / "state"
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home),
+                "TMPDIR": str(self.tmp),
+                "LOOME_STATE_ROOT": str(self.state_root),
+                **GIT_ENV,
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self.stub = ReviewStub(self.tmp)
+        self.cfg = copy.deepcopy(CONFIG)
+        for p in (
+            mock.patch.object(apply_review, "ADAPTERS", self.stub.adapters),
+            mock.patch.object(quota_runs, "load_config", lambda *a, **k: self.cfg),
+            mock.patch.object(tempfile, "tempdir", None),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.fail_step: str | None = None
+        self.calls: list[list[str]] = []
+        self.repo = self._make_loome()
+
+    def _make_loome(self) -> Path:
+        repo = self.tmp / "loome"
+        files = {
+            "install/loome.py": "# stub\n",
+            "core/router.md": "# router\n",
+            "core/skills/reviewing-changes/SKILL.md": "MAIN RULES\n",
+            "a.txt": "x\n",
+            "dev/check.sh": "#!/bin/sh\necho 'dev/check.sh: PASS (changed suite, 1 tests, 0 skipped)'\n",
+        }
+        for rel, text in files.items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text, encoding="utf-8")
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "init")
+        origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+        git(repo, "remote", "add", "origin", str(origin))
+        git(repo, "push", "-q", "origin", "main")
+        return repo
+
+    def _branch(self, name: str, files: tuple[tuple[str, str], ...]) -> None:
+        git(self.repo, "checkout", "-q", "-b", name)
+        for rel, text in files:
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / rel).write_text(text, encoding="utf-8")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", f"work on {name}")
+        git(self.repo, "checkout", "-q", "main")
+
+    def _run_cmd(self, argv: list[str], timeout: int) -> subprocess.CompletedProcess:
+        self.calls.append(argv)
+        if argv[0] == sys.executable:
+            step = "install" if argv[-1] == "--user" else argv[-1]
+            return subprocess.CompletedProcess(argv, 3 if step == self.fail_step else 0, "", "")
+        if "push" in argv and self.fail_step == "push":
+            return subprocess.CompletedProcess(argv, 1, "", "rejected")
+        return self_apply._run(argv, timeout)
+
+    def test_self_proposed_refuses_safety_and_grader_paths(self):
+        before = git(self.repo, "rev-parse", "main")
+        for idx, rel in enumerate(("core/hooks/rm_guard.py", "dev/bench/graders/safety.py")):
+            branch = f"evolve/safety-{idx}"
+            self._branch(branch, ((rel, "# tampered\n"),))
+            out = self_apply.apply(self.repo, branch, origin="self-proposed", run=self._run_cmd, home=self.home)
+            self.assertFalse(out["ok"], out)
+            self.assertEqual(out["code"], "safety_path_requires_human")
+            self.assertIn(rel, out["safety_paths"])
+            self.assertEqual(git(self.repo, "rev-parse", "main"), before)
+        self.assertEqual(self.stub.launches(), [])
+
+    def test_self_proposed_non_safety_creates_rollback_ref_and_supports_rollback(self):
+        before = git(self.repo, "rev-parse", "main")
+        self._branch("evolve/fix-1", (("b.txt", "improved\n"),))
+        out = self_apply.apply(self.repo, "evolve/fix-1", origin="self-proposed", run=self._run_cmd, home=self.home)
+        self.assertTrue(out["ok"], out)
+        ref = out["rollback_ref"]
+        self.assertTrue(ref.startswith("refs/loome/rollback/"))
+        self.assertEqual(git(self.repo, "rev-parse", ref), before)
+
+        # Since origin/main was already pushed, rollback creates a clean revert commit.
+        rb = self_apply.rollback(self.repo, ref, run=self._run_cmd, home=self.home)
+        self.assertTrue(rb["ok"], rb)
+        self.assertEqual(rb["action"], "revert")
+        self.assertFalse((self.repo / "b.txt").exists())
+
+    def test_unpushed_main_rollback_resets_main_directly(self):
+        before = git(self.repo, "rev-parse", "main")
+        self._branch("evolve/fix-unpushed", (("u.txt", "1\n"),))
+        self.fail_step = "push"
+        out = self_apply.apply(self.repo, "evolve/fix-unpushed", origin="self-proposed", run=self._run_cmd, home=self.home)
+        self.assertEqual(out["code"], "push_failed")
+        ref = out["rollback_ref"]
+        self.assertEqual(git(self.repo, "rev-parse", ref), before)
+
+        self.fail_step = None
+        rb = self_apply.rollback(self.repo, ref, run=self._run_cmd, home=self.home)
+        self.assertTrue(rb["ok"], rb)
+        self.assertEqual(rb["action"], "reset")
+        self.assertEqual(git(self.repo, "rev-parse", "main"), before)
+
+
+class EvolveEngineTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.sr = self.tmp / "state"
+        self.sr.mkdir()
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home),
+                "LOOME_STATE_ROOT": str(self.sr),
+                "TMPDIR": str(self.tmp),
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_pareto_improvement_gate(self):
+        self.assertFalse(evolve.is_pareto_improvement({"check_pass": False, "bench_screen_delta": 0.5}))
+        self.assertFalse(evolve.is_pareto_improvement({"check_pass": True, "review_clean": False, "bench_screen_delta": 0.5}))
+        self.assertFalse(evolve.is_pareto_improvement({"check_pass": True, "bench_screen_delta": 0.0}))
+        self.assertFalse(
+            evolve.is_pareto_improvement({"check_pass": True, "bench_screen_delta": 0.2, "interruptions_delta": 0.5})
+        )
+        self.assertTrue(
+            evolve.is_pareto_improvement(
+                {
+                    "check_pass": True,
+                    "review_clean": True,
+                    "bench_screen_delta": 0.1,
+                    "bench_heldout_delta": 0.0,
+                    "interruptions_delta": -0.2,
+                    "context_budget_delta": -50,
+                }
+            )
+        )
+
+    def test_collect_builds_redacted_readonly_bundle(self):
+        db_path = default_db_path(self.sr)
+        store = RunStore(db_path)
+        for idx in range(2):
+            run_id = f"run-{idx}"
+            store.create_run(run_id, kind="scheduled", status="failed", task_type="code")
+            store.set_fields(
+                run_id,
+                error_code="model_not_found",
+                error_detail=f"failed with token sk-ant-secret12345678901234567890 in {self.home}/secret",
+            )
+        ap_dir = self.sr / "autopilot"
+        ap_dir.mkdir(parents=True, exist_ok=True)
+        (ap_dir / "denial-summary.json").write_text(
+            json.dumps(
+                [
+                    {"key": "1", "day": "2026-12-17", "run": "r1", "tool": "run_command", "command_prefix": "git status", "kind": "prompt"},
+                    {"key": "2", "day": "2026-12-17", "run": "r2", "tool": "run_command", "command_prefix": "git status", "kind": "prompt"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        res = evolve.collect(self.sr)
+        bundle = Path(res["bundle_dir"])
+        self.assertTrue((bundle / "runs_summary.json").is_file())
+        self.assertTrue((bundle / "candidates.json").is_file())
+        for name in res["files"]:
+            p = bundle / name
+            mode = stat.S_IMODE(p.stat().st_mode)
+            self.assertEqual(mode, 0o444)
+            text = p.read_text(encoding="utf-8")
+            self.assertIsNone(signals_mod.find_sensitive_data(text), f"{name} leaked sensitive data")
+        lenses = {c["lens"] for c in res["candidates"]}
+        self.assertIn("failure_miner", lenses)
+        self.assertIn("friction_miner", lenses)
+
+    def test_record_brief_cap_approve_reject_suppression_and_status(self):
+        now = dt.datetime(2026, 12, 18, 12, 0, tzinfo=dt.timezone.utc)
+        created_ids = []
+        for idx in range(7):
+            prop = evolve.record_proposal(
+                self.sr,
+                title=f"Proposal {idx}",
+                lens="failure_miner",
+                risk_tier="tier2_review",
+                evidence_summary=f"evidence {idx}",
+                changed_files=[f"core/delivery-workflow/file_{idx}.py"],
+                scorecard={"check_pass": True, "bench_screen_delta": 0.1, "review_clean": True},
+                impact=float(idx + 1),
+                now=now,
+            )
+            created_ids.append(prop["id"])
+            self.assertIsNotNone(prop["hitl_id"])
+
+        # Safety path auto-escalates to tier3_safety and opens a hard-gate HITL item.
+        safety_prop = evolve.record_proposal(
+            self.sr,
+            title="Touch hook",
+            lens="failure_miner",
+            risk_tier="tier1_auto",
+            changed_files=["core/hooks/rm_guard.py"],
+            scorecard={"check_pass": True, "bench_screen_delta": 0.2, "review_clean": True},
+            now=now,
+        )
+        self.assertEqual(safety_prop["risk_tier"], "tier3_safety")
+        self.assertTrue(hitl_mod.get(self.sr, safety_prop["hitl_id"])["hard_gate"])
+
+        brief = evolve.build_brief(self.sr, now=now)
+        self.assertEqual(brief["cap"], 5)
+        self.assertEqual(len(brief["items"]), 5)
+
+        # Reject one proposal with 30-day suppression: closes HITL item and filters from brief.
+        rejected = evolve.reject(self.sr, created_ids[-1], by="owner", suppress_days=30, reason="not needed", now=now)
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertEqual(hitl_mod.get(self.sr, rejected["hitl_id"])["status"], "closed")
+
+        # Approve another proposal.
+        approved = evolve.approve(self.sr, created_ids[0], by="owner", now=now)
+        self.assertEqual(approved["status"], "approved")
+        self.assertEqual(hitl_mod.get(self.sr, approved["hitl_id"])["status"], "closed")
+
+        st = evolve.status(self.sr, now=now)
+        self.assertEqual(st["open_by_tier"]["tier3_safety"], 1)
+        self.assertEqual(st["open_by_tier"]["tier2_review"], 5)
+        self.assertEqual(st["open_total"], 6)
+        self.assertEqual(st["suppressed_count"], 1)
+        self.assertEqual(st["acceptance_rate"], 0.5)
+
+        # CLI smoke check: delivery.py evolve status & brief
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = delivery.main(["evolve", "status"])
+        self.assertEqual(rc, 0)
+        cli_out = json.loads(buf.getvalue())
+        self.assertTrue(cli_out["ok"])
+        self.assertEqual(cli_out["data"]["suppressed_count"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
