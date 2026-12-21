@@ -348,6 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = hitlsub.add_parser("list", help="list the open HITL items; read-only (use `hitl flush` to send queued ones)")
     s.add_argument("--all", action="store_true", help="include closed items")
+    s.add_argument("--include-notices", action="store_true", help="include informational notices in items")
     s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
     hitlsub.add_parser("flush", help="send queued HITL items to the configured outlets")
     s = hitlsub.add_parser("show", help="show one HITL item")
@@ -2087,13 +2088,16 @@ def run_hitl(a):
     if a.hitlcmd == "flush":
         return {"flushed": hitl_items.flush(sr, **ctx)}
     items = hitl_items.list_items(sr, status=None if a.all else "open")
+    notices = [i for i in items if hitl_items.is_notice(i)]
+    shown = items if getattr(a, "include_notices", False) else [i for i in items if not hitl_items.is_notice(i)]
+    summarize = lambda i: {
+        "id": i["id"], "status": i["status"], "hitl_type": i["hitl_type"], "title": i["title"],
+        "choices": i["choices"], "recommended": i["recommended"], "deadline": i["deadline"],
+        "urgency": i["urgency"], "origin": _origin_summary(i.get("origin") or {}),
+    }
     return {
-        "items": [
-            {"id": i["id"], "status": i["status"], "hitl_type": i["hitl_type"], "title": i["title"],
-             "choices": i["choices"], "recommended": i["recommended"], "deadline": i["deadline"],
-             "urgency": i["urgency"], "origin": _origin_summary(i.get("origin") or {})}
-            for i in items
-        ],
+        "items": [summarize(i) for i in shown],
+        "notices": [summarize(i) for i in notices],
     }
 
 

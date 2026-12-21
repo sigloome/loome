@@ -441,6 +441,12 @@ def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
         proc.communicate()
         raise ExecFailure("timeout", f"stopped after {request.timeout} seconds") from exc
     res = runner.parse_output(out, proc.returncode)
+    if res.is_error and not res.error_code and (err or "").strip():
+        classify = getattr(runner, "parse_error_stream", None)
+        if callable(classify):
+            code = classify(err)
+            if code:
+                res = dataclasses.replace(res, error_code=code)
     if res.is_error and not res.error_message and (err or "").strip():
         res = dataclasses.replace(res, error_message=run_outcome.error_tail(err))
     return res
@@ -514,8 +520,13 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
         _final(store, run_id, nonce, "waiting", wait_reason="human", resume_after=None,
                error_code="runner_waiting", error_detail="runner_waiting", **extra)
     elif res.status == "failed" or res.is_error:
+        preserved = run_outcome.CONFIG_ERRORS | {"transient_network"}
+        code = res.error_code if res.error_code in preserved else "runner"
+        if code in run_outcome.CONFIG_ERRORS and row.get("pool") and env_health.settings(cfg)["enabled"] and not _quota_gate(sa):
+            sr = Path(store.db_path).parents[1] if hasattr(store, "db_path") else Path(store.path).parents[1]
+            _note_failure(sr, cfg, row["pool"], sa, code, now, kind="config")
         _final(store, run_id, nonce, "manual", **clear,
-               error_code=res.error_code if res.error_code in run_outcome.CONFIG_ERRORS else "runner",
+               error_code=code,
                error_detail=f"exit_{res.exit_code}", **extra)
     else:
         _final(store, run_id, nonce, "ready", **clear, error_code=None, error_detail=None, **extra)
@@ -813,8 +824,8 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
 # Structural codes of a host turning a run down before any work. A run can only show that a launch failed,
 # never that the pool stays unusable, so every finding of a run is `transient` (`preflight.owner_after_min`).
 CODED_REJECTIONS = run_outcome.CONFIG_ERRORS | {
-    "billing_error", "billing_hard_limit_reached", "insufficient_quota",
-    "service_unavailable", "overloaded_error", "rate_limit_exceeded"}
+    "insufficient_quota", "service_unavailable", "overloaded_error",
+    "rate_limit_exceeded", "transient_network"}
 UNCODED = "unavailable_before_work"  # a failure with no code that reports a cost of exactly zero
 
 
@@ -844,11 +855,17 @@ def _environment_failure(res: RunnerResult) -> str | None:
     return UNCODED if res.cost_usd is not None else None
 
 
-def _note_failure(state_root: Path, cfg: dict, pool: str, args: dict, cause: str, now: datetime.datetime) -> None:
+def _note_failure(state_root: Path, cfg: dict, pool: str, args: dict, cause: str, now: datetime.datetime,
+                  *, kind: str | None = None) -> None:
     """Remember a coded rejection of a real run for the pool. An uncoded one belongs to its row alone."""
     if cause != UNCODED:
-        _safe(env_health.report, state_root, f"pool:{pool}", "transient", cause, "run", now, cfg,
-              model=args.get("model") or None)
+        health_kind = kind or (
+            "config" if cause in (run_outcome.CONFIG_ERRORS - {"model_not_found"}) or cause == "insufficient_quota"
+            else "transient"
+        )
+        model = None if cause in run_outcome.POOL_WIDE_ERRORS or cause == "insufficient_quota" else (args.get("model") or None)
+        _safe(env_health.report, state_root, f"pool:{pool}", health_kind, cause, "run", now, cfg,
+              model=model)
 
 
 def _preflight(state_root: Path, cfg: dict, runner, pool: str, args: dict, now: datetime.datetime) -> str | None:

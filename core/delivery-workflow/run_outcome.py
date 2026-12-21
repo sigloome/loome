@@ -40,7 +40,12 @@ DETAILS = "Run details:"                        # starts the mechanics at the en
 UNDELIVERED = "Your earlier answer is kept; the run may not have received it. Once the cause is fixed, `run retry` sends it."
 CUT = "(cut; the whole text is in this item's `outcome`)"
 # Structural error codes of a host that a person must fix in the configuration; a retry fails the same way.
-CONFIG_ERRORS = frozenset({"model_not_found"})
+CONFIG_ERRORS = frozenset({
+    "model_not_found", "unsupported_model", "logged_out", "auth_error",
+    "billing_error", "billing_hard_limit_reached",
+})
+# Subset of CONFIG_ERRORS that affect the entire pool (any model), not just one model.
+POOL_WIDE_ERRORS = frozenset({"logged_out", "auth_error", "billing_error", "billing_hard_limit_reached"})
 # Plain words for the codes a run stops with; a code not listed is shown as it is.
 REASONS = {
     "no_commits": "The run ended without a commit.", "head_moved": "The run's folder is on another branch now.",
@@ -50,6 +55,12 @@ REASONS = {
     "fetch_back_failed": "The finished branch could not be fetched into the repository.",
     "resume_attempts": "The run stopped unexpectedly again after every automatic resume.",
     "runner": "The agent program ended with an error.", "model_not_found": "The configured model is not available.",
+    "unsupported_model": "The configured model is not supported for this account.",
+    "logged_out": "The agent host is not signed in.",
+    "auth_error": "Authentication with the agent host failed.",
+    "billing_error": "The agent host reported a billing error.",
+    "billing_hard_limit_reached": "The agent host reached its billing limit.",
+    "transient_network": "A transient network error interrupted the run.",
     "timeout": "The run used up its time limit.", "spawn_failed": "The agent program could not be started.",
     "start_failed": "Starting the run failed.", "resume_failed": "Resuming the run failed.",
     "resume_usage": "Resuming the run failed: its prompt file is gone.",

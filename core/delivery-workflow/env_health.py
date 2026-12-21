@@ -60,12 +60,12 @@ def _update(sr: Path, change) -> dict:
 
 def blocked(sr: Path, scope: str, now: datetime.datetime, model: str | None = None) -> dict | None:
     """The record of `scope` while its back-off runs (not tried again before `until`), else None. A record made
-    for another model than `model` says nothing about this one."""
+    for another model than `model` says nothing about this one; a pool-wide record (`model=None`) blocks all models."""
     rec = entries(sr).get(scope)
     until = scheduling._parse((rec or {}).get("until"))
     if not rec or until is None or until <= scheduling.as_utc(now):
         return None
-    return rec if model is None or rec.get("model") == model else None
+    return rec if model is None or rec.get("model") is None or rec.get("model") == model else None
 
 
 def report(sr: Path, scope: str, kind: str, cause: str, source: str, now: datetime.datetime, cfg: dict | None,

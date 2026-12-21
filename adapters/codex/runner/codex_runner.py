@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from dataclasses import replace
@@ -52,6 +53,10 @@ class CodexRunner:
 
     def parse_output(self, stdout: str, exit_code: int = 0) -> RunnerResult:
         return parse_jsonl(stdout.splitlines(), exit_code=exit_code)
+
+    def parse_error_stream(self, stderr: str) -> str:
+        """Classify structured or CLI-stream transport errors on stderr."""
+        return _transport_code(stderr)
 
     def preflight(self, request: RunnerRequest) -> Preflight:
         """`codex login status` (its exit code; no model quota, no output kept) with a short timeout; the core caches
@@ -153,6 +158,54 @@ def parse_jsonl(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
 QUOTA_CODES = frozenset({"usage_limit_reached", "usage_limit_exceeded", "rate_limit_exceeded"})
 _WEEK_SECONDS = 6 * 24 * 3600
 _WINDOW_BY_MINUTES = {300: "5h", 10080: "weekly"}
+_TRANSPORT_RE = re.compile(
+    r"tls handshake eof|stream disconnected before completion|connection reset by peer|"
+    r"unexpected eof|socket hang up|\b(?:econnreset|etimedout|econnrefused|epipe|enetunreach|eai_again)\b",
+    re.IGNORECASE,
+)
+_CODE_ALIASES = {
+    "authentication_error": "auth_error",
+    "invalid_api_key": "auth_error",
+    "unauthorized": "auth_error",
+    "unsupported_model": "unsupported_model",
+    "api_connection_error": "transient_network",
+    "connection_error": "transient_network",
+    "network_error": "transient_network",
+    "transport_error": "transient_network",
+    "stream_disconnected": "transient_network",
+    "econnreset": "transient_network",
+    "etimedout": "transient_network",
+    "econnrefused": "transient_network",
+    "epipe": "transient_network",
+    "enetunreach": "transient_network",
+    "eai_again": "transient_network",
+}
+
+
+def _transport_code(text: object) -> str:
+    return "transient_network" if isinstance(text, str) and _TRANSPORT_RE.search(text) else ""
+
+
+def _parse_reset_ts(value: object) -> datetime | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        secs = value / 1000.0 if value > 1e11 else float(value)
+        try:
+            return datetime.fromtimestamp(secs, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return _parse_reset_ts(float(text))
+        except ValueError:
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    return None
 
 
 def _error_objects(event: dict) -> list[dict]:
@@ -187,44 +240,65 @@ def _error_objects(event: dict) -> list[dict]:
 def _service_error(event: dict) -> tuple[str, str]:
     """(sentence, machine code) of the service error Codex embeds as a JSON string; empty when there is none."""
     fallback = ""
+    transport_msg = ""
     for obj in _error_objects(event):
         msg, code = obj.get("message"), obj.get("code")
         if not code and obj.get("type") in ("billing_error", "billing_hard_limit_reached",
-                                            "insufficient_quota", "service_unavailable", "overloaded_error"):
+                                            "insufficient_quota", "service_unavailable", "overloaded_error",
+                                            "authentication_error", "api_connection_error", "connection_error"):
             code = obj["type"]
         if isinstance(code, str) and code:
+            mapped = _CODE_ALIASES.get(code.lower(), code)
             if isinstance(msg, str) and msg and not msg.lstrip().startswith("{"):
-                return msg, code
-            fallback = fallback or code
-    return "", fallback
+                return msg, mapped
+            fallback = fallback or mapped
+        elif not transport_msg and isinstance(msg, str) and _transport_code(msg):
+            transport_msg = msg
+    if fallback:
+        return "", fallback
+    if transport_msg:
+        return transport_msg, "transient_network"
+    return "", ""
 
 
 def _quota_stop(event: dict, now: datetime | None = None) -> tuple[str | None, str | None] | None:
     """Return (resume_after ISO UTC, window) when the error event is a structured quota stop."""
     objs = _error_objects(event)
     codes = set()
+    is_429 = False
     for obj in objs:
         for key in ("type", "code"):
             val = obj.get(key)
             if isinstance(val, str):
                 codes.add(val)
+        if obj.get("status_code") == 429 or obj.get("http_status") == 429:
+            is_429 = True
         info = obj.get("codex_error_info")
         if isinstance(info, str):
             codes.add(info)
         elif isinstance(info, dict):
             codes.update(k for k in info if isinstance(k, str))
-    if not codes & QUOTA_CODES:
+    if not (codes & QUOTA_CODES) and not is_429:
         return None
     now = now or datetime.now(timezone.utc)
     reset: datetime | None = None
     minutes = None
     for obj in objs:
-        at = obj.get("resets_at")
-        secs = obj.get("resets_in_seconds")
-        if isinstance(at, (int, float)) and not isinstance(at, bool):
-            reset = datetime.fromtimestamp(at, timezone.utc)
-        elif isinstance(secs, (int, float)) and not isinstance(secs, bool):
-            reset = now + timedelta(seconds=secs)
+        for key in ("resets_at", "reset_at", "resetsAt", "resetAt"):
+            reset = _parse_reset_ts(obj.get(key))
+            if reset is not None:
+                break
+        if reset is None:
+            for key in ("resets_in_seconds", "retry_after", "retry_after_seconds"):
+                secs = obj.get(key)
+                if isinstance(secs, str):
+                    try:
+                        secs = float(secs.strip())
+                    except ValueError:
+                        secs = None
+                if isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs >= 0:
+                    reset = now + timedelta(seconds=float(secs))
+                    break
         if reset is not None:
             minutes = obj.get("window_minutes")
             break

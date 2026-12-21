@@ -11,17 +11,39 @@ and a single object is simpler and safer to parse.
 from __future__ import annotations
 
 import json
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from core.runner.port import RunnerRequest, RunnerResult, UnsupportedRequest
 
 # Structural quota signals: exact status / error-code enum values or HTTP-style
-# numeric codes, never free text. NOTE: not yet observed from a real exhausted
-# `agy` run (gap); if agy reports another code the run stays `failed`.
-QUOTA_CODES = frozenset({"RESOURCE_EXHAUSTED", "QUOTA_EXHAUSTED", "QUOTA_EXCEEDED"})
+# numeric codes, never free text.
+QUOTA_CODES = frozenset({
+    "RESOURCE_EXHAUSTED", "QUOTA_EXHAUSTED", "QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED", "TOO_MANY_REQUESTS",
+})
 QUOTA_NUMERIC = frozenset({429})
 NO_WINDOW_TIME = "1970-01-01T00:00:00Z"
+_GO_DURATION_RE = re.compile(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?")
+_TRANSPORT_RE = re.compile(
+    r"tls handshake eof|stream disconnected before completion|connection reset by peer|"
+    r"unexpected eof|socket hang up|\b(?:econnreset|etimedout|econnrefused|epipe|enetunreach|eai_again)\b",
+    re.IGNORECASE,
+)
+_SERVICE_CODES = {
+    "UNAVAILABLE": "service_unavailable",
+    "503": "service_unavailable",
+    "BILLING_ERROR": "billing_error",
+    "MODEL_NOT_FOUND": "model_not_found",
+    "UNSUPPORTED_MODEL": "unsupported_model",
+    "UNAUTHENTICATED": "logged_out",
+    "PERMISSION_DENIED": "auth_error",
+    "DEADLINE_EXCEEDED": "transient_network",
+    "ECONNRESET": "transient_network",
+    "ETIMEDOUT": "transient_network",
+    "ECONNREFUSED": "transient_network",
+}
 
 
 class AgyRunner:
@@ -67,6 +89,81 @@ class AgyRunner:
 
     def parse_output(self, stdout: str, exit_code: int = 0) -> RunnerResult:
         return parse_json(stdout, exit_code=exit_code)
+
+    def parse_error_stream(self, stderr: str) -> str:
+        """Classify structured or CLI-stream transport errors on stderr."""
+        return "transient_network" if isinstance(stderr, str) and _TRANSPORT_RE.search(stderr) else ""
+
+
+def _parse_ts(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None or value == NO_WINDOW_TIME:
+        return None
+    if isinstance(value, (int, float)):
+        secs = value / 1000.0 if value > 1e11 else float(value)
+        try:
+            return datetime.fromtimestamp(secs, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return _parse_ts(float(text))
+        except ValueError:
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return None
+
+
+def _parse_duration_seconds(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+        return val if val >= 0 else None
+    except ValueError:
+        pass
+    m = _GO_DURATION_RE.fullmatch(text)
+    if not m or not any(m.groups()):
+        return None
+    h, mins, s, ms = (float(g) if g else 0.0 for g in m.groups())
+    return h * 3600.0 + mins * 60.0 + s + ms / 1000.0
+
+
+def _reset_iso(obj: dict[str, Any], err: Any, now: datetime | None = None) -> str | None:
+    sources: list[dict[str, Any]] = [obj]
+    if isinstance(err, dict):
+        sources.append(err)
+        details = err.get("details")
+        if isinstance(details, list):
+            for d in details:
+                if isinstance(d, dict):
+                    sources.append(d)
+                    if isinstance(d.get("metadata"), dict):
+                        sources.append(d["metadata"])
+    for src in sources:
+        for key in ("reset_time", "resets_at", "reset_at", "resetsAt", "resetTime", "quotaResetTimeStamp"):
+            iso = _parse_ts(src.get(key))
+            if iso is not None:
+                return iso
+    base = now or datetime.now(timezone.utc)
+    for src in sources:
+        for key in ("retry_after", "retry_delay", "retryDelay", "resets_in_seconds", "quotaResetDelay"):
+            secs = _parse_duration_seconds(src.get(key))
+            if secs is not None:
+                return (base + timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return None
 
 
 def _is_quota(obj: dict[str, Any]) -> bool:
@@ -114,21 +211,19 @@ def parse_json(stdout: str, exit_code: int = 0) -> RunnerResult:
     if not ok and not err_msg:
         err_msg = str(obj.get("message") or f"agy status {status_field}")
     if not ok and _is_quota(obj):
-        reset = obj.get("reset_time") or (err.get("reset_time") if isinstance(err, dict) else None)
-        if reset == NO_WINDOW_TIME:
-            reset = None
         return RunnerResult(
             text=text, session_id=session_id, exit_code=exit_code, is_error=True, usage=usage,
             error_message=err_msg, status="quota",
-            resume_after=reset if isinstance(reset, str) else None,
+            resume_after=_reset_iso(obj, err),
         )
     code = obj.get("error_code") or obj.get("code")
     if isinstance(err, dict):
         code = err.get("status") or err.get("code") or code
-    service_codes = {"UNAVAILABLE": "service_unavailable", "503": "service_unavailable",
-                     "BILLING_ERROR": "billing_error"}
+    mapped = "" if ok else _SERVICE_CODES.get(str(code or status_field).upper(), "")
+    if not ok and not mapped and _TRANSPORT_RE.search(err_msg):
+        mapped = "transient_network"
     return RunnerResult(
         text=text, session_id=session_id, exit_code=exit_code, is_error=not ok, usage=usage,
-        error_code="" if ok else service_codes.get(str(code or status_field).upper(), ""),
+        error_code=mapped,
         error_message="" if ok else err_msg, status="done" if ok else "failed",
     )

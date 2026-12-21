@@ -125,6 +125,10 @@ class ClaudeRunner:
     def parse_output(self, stdout: str, exit_code: int = 0) -> RunnerResult:
         return parse_stream(stdout.splitlines(), exit_code=exit_code)
 
+    def parse_error_stream(self, stderr: str) -> str:
+        """Classify structured or CLI-stream transport errors on stderr."""
+        return _transport_code(stderr)
+
     def preflight(self, request: RunnerRequest) -> Preflight:
         """Logged in? `claude auth status` is local and read-only; only its boolean `loggedIn` is read and the
         rest of its output (account, organisation) is dropped. A configured model, the billing state and the
@@ -443,6 +447,48 @@ def _denials(result_event: dict | None, cwd: str = "") -> tuple[dict, ...]:
     return tuple(out)
 
 
+_TRANSPORT_RE = re.compile(
+    r"tls handshake eof|stream disconnected before completion|connection reset by peer|"
+    r"unexpected eof|socket hang up|\b(?:econnreset|etimedout|econnrefused|epipe|enetunreach|eai_again)\b",
+    re.IGNORECASE,
+)
+_SERVICE_ERROR_MAP = {
+    "billing_error": "billing_error",
+    "billing_hard_limit_reached": "billing_hard_limit_reached",
+    "overloaded_error": "overloaded_error",
+    "model_not_found": "model_not_found",
+    "unsupported_model": "unsupported_model",
+    "authentication_error": "auth_error",
+    "logged_out": "logged_out",
+    "api_connection_error": "transient_network",
+    "connection_error": "transient_network",
+    "econnreset": "transient_network",
+    "etimedout": "transient_network",
+    "econnrefused": "transient_network",
+    "epipe": "transient_network",
+    "enetunreach": "transient_network",
+    "eai_again": "transient_network",
+}
+
+
+def _transport_code(text: Any) -> str:
+    return "transient_network" if isinstance(text, str) and _TRANSPORT_RE.search(text) else ""
+
+
+def _reset_iso_from(obj: dict[str, Any]) -> str | None:
+    for key in ("resetsAt", "resets_at", "resetAt", "reset_at"):
+        iso = to_iso_utc(obj.get(key))
+        if iso is not None:
+            return iso
+    for key in ("resetsInSeconds", "resets_in_seconds", "retryAfter", "retry_after"):
+        val = obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            return datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() + float(val), timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+    return None
+
+
 def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
     """Parse Claude Code `--output-format stream-json` lines into a RunnerResult."""
     result_event = None
@@ -450,6 +496,7 @@ def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
     session_id = None
     tool_calls: list[str] = []
     rejected: dict | None = None
+    rate_limited = False
     windows: list[dict] = []
     cwd = ""
     for line in lines:
@@ -476,23 +523,40 @@ def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
             elif blocked:
                 rejected = {**info["unifiedWindows"][blocked], "rateLimitType": blocked}
         if event.get("type") == "assistant":
-            if event.get("error") in ("billing_error", "overloaded_error"):
-                service_code = event["error"]
+            err_val = event.get("error")
+            if isinstance(err_val, str):
+                if err_val in ("rate_limit", "rate_limit_error"):
+                    rate_limited = True
+                elif err_val.lower() in _SERVICE_ERROR_MAP:
+                    service_code = _SERVICE_ERROR_MAP[err_val.lower()]
             content = (event.get("message") or {}).get("content")
             for item in content if isinstance(content, list) else ():
                 if isinstance(item, dict) and item.get("type") == "tool_use":
                     name = item.get("name")
                     if isinstance(name, str):
                         tool_calls.append(name)
+        elif event.get("type") == "error":
+            err_obj = event.get("error") if isinstance(event.get("error"), dict) else {}
+            for key in (err_obj.get("code"), err_obj.get("type"), event.get("code")):
+                if isinstance(key, str):
+                    low = key.lower()
+                    if low in ("rate_limit_error", "rate_limit", "rate_limit_exceeded"):
+                        rate_limited = True
+                        if rejected is None:
+                            rejected = err_obj or event
+                    elif low in _SERVICE_ERROR_MAP:
+                        service_code = _SERVICE_ERROR_MAP[low]
+            if not service_code and not rate_limited:
+                service_code = _transport_code(err_obj.get("message") or event.get("message")) or service_code
         elif event.get("type") == "result":
             result_event = event
     denials = _denials(result_event, cwd)
     quota_fields: dict[str, Any] = {}
-    if rejected is not None and (result_event is None or result_event.get("is_error") or exit_code):
+    if (rejected is not None or rate_limited) and (result_event is None or result_event.get("is_error") or exit_code):
         quota_fields = {
             "status": "quota",
-            "resume_after": to_iso_utc(rejected.get("resetsAt", rejected.get("resets_at"))),
-            "quota_window": window_for(rejected.get("rateLimitType")),
+            "resume_after": _reset_iso_from(rejected) if rejected else None,
+            "quota_window": window_for(rejected.get("rateLimitType")) if rejected else None,
         }
     if result_event is None:
         return RunnerResult(
@@ -508,6 +572,12 @@ def parse_stream(lines: Iterable[str], exit_code: int = 0) -> RunnerResult:
         )
     is_error = bool(exit_code) or bool(result_event.get("is_error"))
     text = str(result_event.get("result") or "")
+    if is_error and not service_code and not quota_fields:
+        rc = result_event.get("error_code")
+        if isinstance(rc, str) and rc.lower() in _SERVICE_ERROR_MAP:
+            service_code = _SERVICE_ERROR_MAP[rc.lower()]
+        elif _transport_code(text):
+            service_code = "transient_network"
     cost = result_event.get("total_cost_usd")
     usage = result_event.get("usage") if isinstance(result_event.get("usage"), dict) else {}
     return RunnerResult(

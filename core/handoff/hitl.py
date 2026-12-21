@@ -351,11 +351,20 @@ def get(state_root: Path, item_id: str) -> dict[str, Any]:
     return item
 
 
-def list_items(state_root: Path, status: str | None = "open") -> list[dict[str, Any]]:
+def is_notice(item: dict[str, Any]) -> bool:
+    """True for zero-choice informational notices/digests (`origin.kind == 'notice'`)."""
+    origin = item.get("origin") or {}
+    return origin.get("kind") == "notice" and not item.get("choices")
+
+
+def list_items(state_root: Path, status: str | None = "open", *, include_notices: bool = True) -> list[dict[str, Any]]:
     """Items oldest first; `status=None` lists all. A missing file is an empty list."""
     if status is not None and status not in STATUSES:
         raise HitlError(f"status must be one of: {', '.join(STATUSES)}", "usage")
-    out = [i for i in _fold(state_root).values() if status is None or i.get("status") == status]
+    out = [
+        i for i in _fold(state_root).values()
+        if (status is None or i.get("status") == status) and (include_notices or not is_notice(i))
+    ]
     out.sort(key=lambda i: (i.get("created_at") or "", i["id"]))
     return out
 

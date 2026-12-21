@@ -1,0 +1,246 @@
+"""Tests for autopilot stability & HITL hygiene (IT-49cd6c20 AC1)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import autopilot  # noqa: E402
+import env_health  # noqa: E402
+import landscape  # noqa: E402
+import quota_runs  # noqa: E402
+import test_autopilot_tick as tick_tests  # noqa: E402
+import test_preflight as preflight_tests  # noqa: E402
+from adapters.antigravity.runner import agy_runner  # noqa: E402
+from adapters.codex.runner import codex_runner  # noqa: E402
+from core.handoff import hitl  # noqa: E402
+from core.runner.port import RunnerResult  # noqa: E402
+from test_install import LoomeTestCase  # noqa: E402
+
+NOW = dt.datetime(2026, 12, 18, 12, 0, tzinfo=dt.timezone.utc)
+MIN = dt.timedelta(minutes=1)
+
+
+def _load_claude_runner():
+    import importlib.util
+    path = REPO / "adapters" / "claude-code" / "runner" / "claude_runner.py"
+    spec = importlib.util.spec_from_file_location("claude_runner_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+CLAUDE_MOD = _load_claude_runner()
+
+
+class CrossHostQuotaParsingTest(unittest.TestCase):
+    """AC1.1: Structured quota/rate-limit events across claude-code, codex, and antigravity."""
+
+    def test_claude_rate_limit_error_event_and_seconds(self):
+        lines = [
+            json.dumps({"type": "error", "error": {
+                "type": "rate_limit_error", "resetsInSeconds": 120, "rateLimitType": "five_hour"}}),
+            json.dumps({"type": "result", "is_error": True, "result": "rate limited", "session_id": "cs-1"}),
+        ]
+        res = CLAUDE_MOD.parse_stream(lines, exit_code=1)
+        self.assertEqual((res.status, res.quota_window, res.session_id), ("quota", "5h", "cs-1"))
+        self.assertIsNotNone(res.resume_after)
+
+    def test_claude_assistant_rate_limit_without_rejected_info(self):
+        lines = [json.dumps({"type": "assistant", "session_id": "cs-2", "error": "rate_limit"})]
+        res = CLAUDE_MOD.parse_stream(lines, exit_code=1)
+        self.assertEqual((res.status, res.session_id), ("quota", "cs-2"))
+
+    def test_codex_iso_resets_at_and_http_429(self):
+        ev_iso = {"type": "error", "error": {"code": "rate_limit_exceeded", "resets_at": "2026-12-18T14:00:00Z"}}
+        res_iso = codex_runner.parse_jsonl([json.dumps(ev_iso)], exit_code=1)
+        self.assertEqual((res_iso.status, res_iso.resume_after), ("quota", "2026-12-18T14:00:00Z"))
+
+        ev_429 = {"type": "turn.failed", "error": {"status_code": 429, "retry_after": "90"}}
+        res_429 = codex_runner.parse_jsonl([json.dumps(ev_429)], exit_code=1)
+        self.assertEqual(res_429.status, "quota")
+        self.assertIsNotNone(res_429.resume_after)
+
+    def test_antigravity_go_duration_and_grpc_details(self):
+        out = json.dumps({
+            "conversation_id": "agy-1",
+            "status": "RATE_LIMIT_EXCEEDED",
+            "error": {
+                "message": "quota hit",
+                "details": [{"retryDelay": "1h2m3s"}],
+            },
+        })
+        res = agy_runner.parse_json(out, exit_code=1)
+        self.assertEqual((res.status, res.session_id), ("quota", "agy-1"))
+        self.assertIsNotNone(res.resume_after)
+        self.assertTrue(res.resume_after.endswith("Z"))
+
+
+class QuotaTransitionIntegrationTest(preflight_tests.PreflightBase):
+    """AC1.1: Quota RunnerResult transitions run to waiting(quota), not manual(runner)."""
+
+    def test_quota_result_transitions_to_waiting_quota(self):
+        qres = RunnerResult(
+            text="", session_id="s-q1", exit_code=1, is_error=True,
+            status="quota", resume_after="2026-12-18T13:00:00Z", quota_window="5h",
+        )
+        with mock.patch.object(quota_runs, "_execute", return_value=qres):
+            out = self.start(pool="pa")
+        row = self.row(out)
+        self.assertEqual((row["status"], row["wait_reason"], row["error_code"]), ("waiting", "quota", "quota"))
+
+
+class TransientNetworkBackoffTest(tick_tests.Base):
+    """AC1.2: Structured transport/TLS/stream-disconnect errors retry with backoff before manual."""
+
+    def test_runners_classify_transport_errors(self):
+        c_res = CLAUDE_MOD.parse_stream([
+            json.dumps({"type": "error", "error": {"type": "api_connection_error", "message": "tls handshake eof"}})
+        ], exit_code=1)
+        self.assertEqual(c_res.error_code, "transient_network")
+        self.assertEqual(CLAUDE_MOD.ClaudeRunner().parse_error_stream("stream disconnected before completion: tls handshake eof"),
+                         "transient_network")
+
+        x_res = codex_runner.parse_jsonl([
+            json.dumps({"type": "turn.failed", "error": {"message": "stream disconnected before completion: tls handshake eof"}})
+        ], exit_code=1)
+        self.assertEqual(x_res.error_code, "transient_network")
+        self.assertEqual(codex_runner.CodexRunner().parse_error_stream("connection reset by peer"), "transient_network")
+
+        a_res = agy_runner.parse_json(json.dumps({
+            "status": "ERROR", "error": {"code": "ECONNRESET", "message": "socket hang up"}
+        }), exit_code=1)
+        self.assertEqual(a_res.error_code, "transient_network")
+
+    def test_autopilot_retries_transient_network_with_backoff_then_escalates(self):
+        rid = "r-net-1"
+        self.mk(rid, "manual", host="hosta", pool="pa", error_code="transient_network",
+                start_args={"cwd": str(self.tmp), "task_type": "implement"})
+
+        # Attempts 1, 2, 3 transition manual -> waiting(environment) with growing backoff.
+        prev_resume = None
+        for expected_attempt in (1, 2, 3):
+            out = self.tick(now=NOW)
+            row = self.row(rid)
+            self.assertEqual((row["status"], row["wait_reason"]), ("waiting", "environment"))
+            self.assertEqual(row["start_args"]["autopilot"]["transient_attempts"], expected_attempt)
+            self.assertEqual(self.open_items("H6"), [])
+            self.assertTrue(any(r["run_id"] == rid and r.get("reason") == "transient_network" for r in out["requeued"]))
+            if prev_resume is not None:
+                self.assertGreater(row["resume_after"], prev_resume)
+            prev_resume = row["resume_after"]
+            # Simulate the resumed attempt being claimed and failing again with transient_network.
+            self.assertTrue(self.store().claim_resume(rid))
+            self.assertTrue(self.store().transition(rid, ["running"], "manual", wait_reason=None, resume_after=None,
+                                                    error_code="transient_network", error_detail="transient_network"))
+
+        # 4th failure exceeds cap (3): stays manual and opens H6 item.
+        self.tick(now=NOW)
+        row = self.row(rid)
+        self.assertEqual(row["status"], "manual")
+        self.assertEqual(len(self.open_items("H6")), 1)
+
+
+class PoolEnvHealthCircuitBreakerTest(preflight_tests.PreflightBase):
+    """AC1.3: Config/auth/billing errors trip env_health immediately and consolidate to one pool H6."""
+
+    def test_billing_error_trips_pool_wide_env_health_and_blocks_subsequent_runs(self):
+        billing = RunnerResult(
+            "", status="failed", is_error=True, exit_code=1,
+            error_code="billing_error", error_message="billing disabled",
+        )
+        with mock.patch.object(quota_runs, "_execute", return_value=billing) as run1:
+            out1 = self.start(pool="pa")
+        self.assertEqual(run1.call_count, 1)
+        self.assertEqual(self.row(out1)["wait_reason"], "environment")
+        rec = env_health.entries(self.state)["pool:pa"]
+        self.assertEqual((rec["kind"], rec["cause"], rec["model"]), ("config", "billing_error", None))
+
+        # Pool-wide record (model=None) blocks even a different model on the same pool without launching.
+        self.assertIsNotNone(env_health.blocked(self.state, "pool:pa", preflight_tests.NOW + MIN, model="other-model"))
+        with mock.patch.object(quota_runs, "_execute") as run2:
+            out2 = self.start(pool="pa")
+        self.assertEqual(run2.call_count, 0)
+        self.assertEqual(self.row(out2)["wait_reason"], "environment")
+
+    def test_multiple_manual_config_failures_consolidate_to_one_pool_h6(self):
+        class _Consolidate(tick_tests.Base):
+            def test(self):
+                for i in range(3):
+                    self.mk(f"r-cfg-{i}", "manual", host="hosta", pool="pa", error_code="billing_error",
+                            start_args={"cwd": str(self.tmp), "task_type": "implement"})
+                self.tick(now=NOW, sched_cfg={"pools": {"pa": {"host": "hosta"}}, "preflight": {"enabled": True}})
+                h6 = self.open_items("H6")
+                self.assertEqual(len(h6), 1)
+                self.assertEqual(h6[0]["origin"], {"kind": "record", "record_kind": "environment", "ref": "pool:pa|billing_error"})
+        c = _Consolidate("test")
+        c.setUp()
+        try:
+            c.test()
+        finally:
+            c.tearDown()
+
+
+class HitlNoticeSeparationTest(LoomeTestCase):
+    """AC1.4: Informational notices/digests stay separated from blocking HITL items."""
+
+    def setUp(self):
+        super().setUp()
+        self.sr = Path(tempfile.mkdtemp(dir=self.tmp))
+
+    def test_hitl_list_and_landscape_separate_notices(self):
+        blocking = hitl.open_item(
+            self.sr, hitl_type="acceptance_release", title="Merge branch?",
+            choices=["accept", "rework"], origin={"kind": "record", "record_kind": "intake", "ref": "IN-1"},
+        )
+        notice = hitl.open_item(
+            self.sr, hitl_type="triage_decision", title="loome 反馈日报",
+            choices=[], origin={"kind": "notice", "record_kind": "feedback", "source": "digest"},
+        )
+
+        self.assertFalse(hitl.is_notice(blocking))
+        self.assertTrue(hitl.is_notice(notice))
+        self.assertEqual([i["id"] for i in hitl.list_items(self.sr, include_notices=False)], [blocking["id"]])
+
+        # CLI `hitl list` excludes notices from `items` by default and puts them in `notices`.
+        import os
+        import subprocess
+        env = {**os.environ, "HOME": str(self.home), "LOOME_STATE_ROOT": str(self.sr)}
+        proc1 = subprocess.run(
+            [sys.executable, str(REPO / "core" / "delivery-workflow" / "delivery.py"), "hitl", "list"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(proc1.returncode, 0, proc1.stderr)
+        data = json.loads(proc1.stdout)["data"]
+        self.assertEqual([i["id"] for i in data["items"]], [blocking["id"]])
+        self.assertEqual([i["id"] for i in data["notices"]], [notice["id"]])
+
+        # `--include-notices` includes them in `items`.
+        proc2 = subprocess.run(
+            [sys.executable, str(REPO / "core" / "delivery-workflow" / "delivery.py"),
+             "hitl", "list", "--include-notices"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        data2 = json.loads(proc2.stdout)["data"]
+        self.assertEqual({i["id"] for i in data2["items"]}, {blocking["id"], notice["id"]})
+
+        # `landscape.snapshot` (`delivery.py status`) keeps blocking `hitl` separate from `notices`.
+        snap = landscape.snapshot(self.sr, now=NOW)
+        self.assertEqual([i["id"] for i in snap["hitl"]], [blocking["id"]])
+        self.assertEqual([i["id"] for i in snap["notices"]], [notice["id"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

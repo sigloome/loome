@@ -650,6 +650,29 @@ def _answered_waits(sr: Path, store: RunStore, out: dict) -> None:
             out["answered"].append({"run_id": row["run_id"], "items": [a["id"] for a in answers]})
 
 
+def _transient_retries(sr: Path, store: RunStore, cfg: dict, now: dt.datetime, out: dict) -> None:
+    """Retry `manual` runs that failed with `transient_network` up to `resume.max_attempts` with backoff."""
+    cap = int((cfg.get("resume") or {}).get("max_attempts", 3))
+    for row in _rows(store, "manual"):
+        if row.get("error_code") != "transient_network":
+            continue
+        sa = _sa(row)
+        ap = _ap(sa)
+        if ap.get("processed") == "manual":
+            continue
+        n = int(ap.get("transient_attempts", 0))
+        if n >= cap:
+            continue
+        ap["transient_attempts"] = n + 1
+        ap.pop("processed", None)
+        backoff_min = min(60.0, float(2 ** n))
+        resume_after = _iso(now + dt.timedelta(minutes=backoff_min))
+        if store.transition(row["run_id"], ["manual"], "waiting", wait_reason="environment",
+                            resume_after=resume_after, error_code="transient_network",
+                            error_detail="transient_network", start_args=sa):
+            out["requeued"].append({"run_id": row["run_id"], "attempt": n + 1, "reason": "transient_network"})
+
+
 def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict, sched_cfg: dict | None = None,
                  now: dt.datetime | None = None) -> None:
     cap = int((cfg.get("resume") or {}).get("max_attempts", 3))
@@ -2182,7 +2205,8 @@ def _accept(accept: Callable[[str, str, str, str], dict | None] | None, row: dic
 def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               intake_repro: Callable[[str, dict], Any] | None = None,
               self_apply: Callable[[str, str], dict | None] | None = None,
-              accept: Callable[[str, str, str, str], dict | None] | None = None) -> None:
+              accept: Callable[[str, str, str, str], dict | None] | None = None,
+              sched_cfg: dict | None = None, now: dt.datetime | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
     committed. A ready branch of loome's own repository is applied by `self_apply`
@@ -2258,7 +2282,16 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         opened.append(items.h4(row, ap["repo"], ap["base"], applied, folder, accepted,
                                                ap["outcome"])["id"])
             elif status == "manual":
-                opened.append(items.h6(row, row.get("error_code") or "manual")["id"])
+                code = row.get("error_code") or "manual"
+                pool = row.get("pool")
+                if pool and code in run_outcome.CONFIG_ERRORS and env_health.settings(sched_cfg)["enabled"]:
+                    scope = f"pool:{pool}"
+                    existing = env_health.entries(sr).get(scope)
+                    if not existing or existing.get("cause") != code:
+                        model = None if code in run_outcome.POOL_WIDE_ERRORS else (row.get("model") or None)
+                        env_health.report(sr, scope, "config", code, "run", now or _utcnow(), sched_cfg, model=model)
+                else:
+                    opened.append(items.h6(row, code)["id"])
             ap["processed"] = final
             ap["items"] = [*ap.get("items", []), *opened]
             store.set_fields(row["run_id"], start_args=sa)
@@ -2479,6 +2512,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "questions", _answered_questions, sr, store, items, out)
         _phase(out, sr, "messages", _messages, sr, store, out)
         _phase(out, sr, "interrupted", _interrupted, sr, store, items, cfg, out, sched_cfg, now)
+        _phase(out, sr, "transient_retries", _transient_retries, sr, store, cfg, now, out)
         decision = _phase(out, sr, "admission", lambda: admission.check(
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
         if decision is not None:
@@ -2506,7 +2540,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
-        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now)
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)

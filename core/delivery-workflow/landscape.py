@@ -68,6 +68,7 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
     warnings.extend(ap.get("warnings") or [])
     runs = section("runs", lambda: _runs(sr), {})
     hitl_items = section("hitl", lambda: _hitl(sr), [])
+    notices = section("notices", lambda: _notices(sr), [])
     # Items a run or a decision points at are always listed, so the page can draw them.
     keep = {r.get("intake_ref") for rows in runs.values() for r in rows}
     keep |= {(h.get("origin") or {}).get("ref") for h in hitl_items}
@@ -79,6 +80,7 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
         "last_tick": ap.get("last_tick"),
         "runs": runs,
         "hitl": hitl_items,
+        "notices": notices,
         "intake": (section("intake", lambda: _intake(db, project, full, keep), empty_intake)
                    if db else empty_intake),
         "iterations": section("iterations", lambda: _iterations(db, project), []) if db else [],
@@ -101,7 +103,12 @@ def _runs(sr: Path) -> dict[str, list[dict]]:
 
 
 def _hitl(sr: Path) -> list[dict]:
-    return [{k: item.get(k) for k in HITL_KEYS} for item in hitl.list_items(sr, status="open")]
+    return [{k: item.get(k) for k in HITL_KEYS} for item in hitl.list_items(sr, status="open", include_notices=False)]
+
+
+def _notices(sr: Path) -> list[dict]:
+    return [{k: item.get(k) for k in HITL_KEYS}
+            for item in hitl.list_items(sr, status="open") if hitl.is_notice(item)]
 
 
 def _intake(db: Any, project: str | None, full: bool, keep: set) -> dict:
