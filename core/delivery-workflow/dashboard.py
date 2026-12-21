@@ -68,7 +68,7 @@ def _read_evolve(state_root: Path, warnings: list[str]) -> list[dict]:
     upgrades: list[dict] = []
     seen_ids: set[str] = set()
 
-    def add_entry(raw: Any, default_status: str | None = None, auto_applied: bool | None = None) -> None:
+    def add_entry(raw: Any, default_status: str | None = None, default_auto: bool = False) -> None:
         if not isinstance(raw, dict):
             return
         uid = str(raw.get("id") or raw.get("proposal_id") or raw.get("run_id") or f"up-{len(upgrades) + 1}")
@@ -76,13 +76,20 @@ def _read_evolve(state_root: Path, warnings: list[str]) -> list[dict]:
             return
         seen_ids.add(uid)
         status = str(raw.get("status") or raw.get("state") or default_status or "pending")
-        is_auto = bool(raw.get("auto_applied")) if auto_applied is None else auto_applied
+        is_auto = bool(raw.get("auto_applied")) if "auto_applied" in raw else (
+            True if status == "auto_applied" else default_auto
+        )
         entry = {
             "id": uid,
             "title": raw.get("title") or raw.get("summary") or raw.get("description") or uid,
             "status": status,
             "auto_applied": is_auto,
             "bench": raw.get("bench") or raw.get("scorecard"),
+            "risk_tier": raw.get("risk_tier") or raw.get("tier"),
+            "changed_files": raw.get("changed_files"),
+            "safety_paths": raw.get("safety_paths"),
+            "evidence_summary": raw.get("evidence_summary"),
+            "rollback_ref": raw.get("rollback_ref"),
             "created_at": raw.get("created_at") or raw.get("at"),
             "applied_at": raw.get("applied_at"),
             "commit": raw.get("commit") or raw.get("sha"),
@@ -97,12 +104,15 @@ def _read_evolve(state_root: Path, warnings: list[str]) -> list[dict]:
                 for item in data:
                     add_entry(item)
             elif isinstance(data, dict):
-                for item in data.get("pending") or data.get("proposals") or []:
-                    add_entry(item, default_status="pending", auto_applied=False)
-                for item in data.get("recent") or data.get("applied") or data.get("history") or []:
-                    add_entry(item, default_status="applied", auto_applied=True)
-                for item in data.get("upgrades") or data.get("items") or []:
-                    add_entry(item)
+                for key in ("pending", "proposals"):
+                    for item in data.get(key) or []:
+                        add_entry(item, default_status="pending", default_auto=False)
+                for key in ("recent", "applied", "history"):
+                    for item in data.get(key) or []:
+                        add_entry(item, default_status="applied", default_auto=False)
+                for key in ("upgrades", "items"):
+                    for item in data.get(key) or []:
+                        add_entry(item)
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"evolve/brief.json: {type(exc).__name__}: {exc}")
 
@@ -175,7 +185,7 @@ def _build_needs_and_notices(
     for issue in session_issues:
         gate = issue.get("gate")
         ref = issue.get("ref")
-        if not gate or issue.get("paused") or not ref or ref in represented_refs:
+        if not gate or gate == "user_pause" or issue.get("paused") or not ref or ref in represented_refs:
             continue
         needs_me.append(
             {
@@ -326,11 +336,27 @@ def from_snapshot(
     runs_by_id = {str(r["run_id"]): r for r in all_runs if r.get("run_id")}
 
     hitl_items = linked.get("hitl") or []
+    snap_notices = linked.get("notices") or []
     session_issues = linked.get("session_issues") or []
     iterations = linked.get("iterations") or []
     intake_open = (linked.get("intake") or {}).get("open") or []
 
     needs_me, notices = _build_needs_and_notices(hitl_items, session_issues, runs_by_id)
+    seen_notices = {n["id"] for n in notices}
+    for n in snap_notices:
+        if isinstance(n, dict) and n.get("id") and n["id"] not in seen_notices:
+            seen_notices.add(n["id"])
+            notices.append(
+                {
+                    "id": n["id"],
+                    "hitl_type": n.get("hitl_type"),
+                    "title": n.get("title"),
+                    "urgency": n.get("urgency") or "normal",
+                    "origin": n.get("origin") or {},
+                    "created_at": n.get("created_at"),
+                }
+            )
+    notices.sort(key=lambda item: item.get("created_at") or "", reverse=True)
     issues = _build_issues(session_issues, iterations, all_runs, intake_open, needs_me)
     ready_branches = [
         _run_summary(r)

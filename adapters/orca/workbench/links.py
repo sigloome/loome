@@ -11,7 +11,7 @@ import shlex
 
 def open_with(run: dict) -> list[dict]:
     worktree = run.get("worktree")
-    if not worktree:
+    if not isinstance(worktree, str) or not worktree.strip():
         return []
-    cmd = f"orca worktree activate --worktree {shlex.quote(f'path:{worktree}')}"
+    cmd = f"orca worktree activate --worktree {shlex.quote(f'path:{worktree.strip()}')}"
     return [{"label": "open worktree in Orca", "command": cmd}]

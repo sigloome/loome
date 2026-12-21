@@ -39,7 +39,7 @@ RUN_KEYS = ("run_id", "kind", "status", "intake_ref", "host", "pool", "task_type
             "session_id", "wait_reason", "resume_after", "error_code", "error_detail", "attempts",
             "created_at", "updated_at")
 HITL_KEYS = ("id", "hitl_type", "title", "urgency", "deadline", "origin", "recommended", "choices", "created_at",
-             "outcome")
+             "outcome", "gate", "hard_gate")
 
 
 def _iso(t: dt.datetime) -> str:
@@ -155,7 +155,7 @@ def _leases(lease_dir: Path | None) -> list[dict]:
 def _quota(sr: Path, now: dt.datetime) -> dict:
     view = quota_runs.quota_status(sr, quota_runs.load_config(), refresh=False, now=now)
     return {"snapshot_at": view["snapshot_at"], "stale": view["snapshot_stale"], "errors": view["errors"],
-            "pools": {name: {k: p.get(k) for k in ("host", "enabled", "pace_surplus", "stale", "buckets")}
+            "pools": {name: {k: p.get(k) for k in ("host", "enabled", "pace_surplus", "stale", "buckets", "circuit_breaker")}
                       for name, p in view["pools"].items()}}
 
 

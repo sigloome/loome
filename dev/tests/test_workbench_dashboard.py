@@ -38,7 +38,10 @@ class OrcaLinksTests(WorkbenchCase):
     def test_open_with_returns_worktree_command_only_when_present(self):
         mod = _load_module(ORCA_LINKS, "orca_wb_links")
         self.assertEqual(mod.open_with({"run_id": "r1", "host": "codex"}), [])
-        links = mod.open_with({"run_id": "r2", "host": "claude-code", "worktree": "/tmp/wt dir"})
+        self.assertEqual(mod.open_with({"run_id": "r1", "worktree": ""}), [])
+        self.assertEqual(mod.open_with({"run_id": "r1", "worktree": "   "}), [])
+        self.assertEqual(mod.open_with({"run_id": "r1", "worktree": 123}), [])
+        links = mod.open_with({"run_id": "r2", "host": "claude-code", "worktree": " /tmp/wt dir "})
         self.assertEqual(len(links), 1)
         self.assertEqual(links[0]["label"], "open worktree in Orca")
         self.assertEqual(links[0]["command"], "orca worktree activate --worktree 'path:/tmp/wt dir'")
@@ -116,6 +119,76 @@ class DashboardProjectionTests(WorkbenchCase):
         out = dashboard.build(self.sr)
         self.assertEqual(out["upgrades"], [])
         self.assertEqual(out["fleet"]["counts"]["pending_upgrades"], 0)
+
+    def test_hitl_gate_preserved_and_user_pause_excluded(self):
+        self.seed()
+        # Zero-choice normal-urgency HITL item WITH gate="H4" must stay in needs_me, not notices
+        h_gate = hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Gate H4",
+            choices=[],
+            urgency="normal",
+            gate="H4",
+            hard_gate=True,
+            origin={"kind": "run", "mode": "question", "run_id": "run-20261208000001-bbbbbb"},
+        )
+        # Session issue with gate="user_pause" must be excluded from needs_me
+        with stops.edit_work(self.sr, "sess-pause", dry_run=False) as issues:
+            stops.track(
+                issues,
+                "IT-202",
+                {"id": "rec-202", "alias": "IT-202", "data": {"title": "Paused issue"}},
+                None,
+                "sess-pause",
+                "owner",
+                stops.normalize_criteria(["AC1"]),
+                project="demo",
+            )
+            issues["IT-202"]["work"]["gate"] = "user_pause"
+
+        out = self.ok("status", "--view", "dashboard")
+        needs_ids = {item["id"] for item in out["needs_me"]}
+        self.assertIn(h_gate["id"], needs_ids)
+        self.assertNotIn("IT-202", needs_ids)
+
+    def test_read_evolve_merges_lists_preserves_auto_applied_false_and_tsv_fallback(self):
+        evolve_dir = self.sr / "evolve"
+        evolve_dir.mkdir(parents=True)
+        (evolve_dir / "brief.json").write_text(
+            json.dumps(
+                {
+                    "pending": [{"id": "p1", "title": "P1", "risk_tier": "low", "changed_files": ["a.py"]}],
+                    "proposals": [{"id": "p2", "title": "P2"}],
+                    "recent": [{"id": "r1", "title": "R1", "status": "applied", "auto_applied": False, "rollback_ref": "abc"}],
+                    "applied": [{"id": "r2", "title": "R2", "status": "auto_applied", "safety_paths": ["s.py"]}],
+                    "history": [{"id": "r3", "title": "R3", "status": "rejected", "evidence_summary": "failed"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        out = dashboard.build(self.sr)
+        by_id = {u["id"]: u for u in out["upgrades"]}
+        self.assertEqual(set(by_id), {"p1", "p2", "r1", "r2", "r3"})
+        self.assertFalse(by_id["r1"]["auto_applied"])
+        self.assertTrue(by_id["r2"]["auto_applied"])
+        self.assertEqual(by_id["p1"]["risk_tier"], "low")
+        self.assertEqual(by_id["p1"]["changed_files"], ["a.py"])
+        self.assertEqual(by_id["r1"]["rollback_ref"], "abc")
+        self.assertEqual(by_id["r2"]["safety_paths"], ["s.py"])
+        self.assertEqual(by_id["r3"]["evidence_summary"], "failed")
+
+        # Remove brief.json and test results.tsv fallback
+        (evolve_dir / "brief.json").unlink()
+        (evolve_dir / "results.tsv").write_text(
+            "id\ttitle\tstatus\tauto_applied\tcommit\n"
+            "tsv-1\tTuned rubric\tauto_applied\ttrue\tdeadbeef\n",
+            encoding="utf-8",
+        )
+        out_tsv = dashboard.build(self.sr)
+        self.assertEqual(len(out_tsv["upgrades"]), 1)
+        self.assertEqual(out_tsv["upgrades"][0]["id"], "tsv-1")
+        self.assertTrue(out_tsv["upgrades"][0]["auto_applied"])
 
 
 class WorkbenchServerTests(WorkbenchCase):
@@ -235,6 +308,90 @@ class WorkbenchServerTests(WorkbenchCase):
             self.assertEqual(ctx.exception.code, 401)
             req = urllib.request.Request(f"{base}/api/dashboard", headers={"Authorization": "Bearer tok-123"})
             with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+        finally:
+            self._stop_server(srv, t)
+
+    def test_action_command_validation_and_equals_form(self):
+        for bad in (
+            {"action": "hitl_answer", "item_id": "H-1234", "choice": "--help"},
+            {"action": "hitl_answer", "item_id": "H-1234", "choice": "accept", "by": "--bad"},
+            {"action": "run_retry", "run_id": "-rf"},
+            {"action": "evolve_approve", "proposal_id": "--all"},
+        ):
+            with self.assertRaises(ValueError):
+                workbench_server.build_action_command(bad)
+
+        # Non-"answer and continue" drops answers; text uses = form
+        cmd_keep = workbench_server.build_action_command(
+            {"action": "hitl_answer", "item_id": "H-1234", "choice": "keep folder", "text": "-dash note", "answers": {"q1": "val"}}
+        )
+        self.assertEqual(cmd_keep, ["hitl", "answer", "H-1234", "keep folder", "--by=workbench-ui", "--text=-dash note"])
+
+        # "answer and continue" forwards only non-empty answers with = form
+        cmd_cont = workbench_server.build_action_command(
+            {"action": "hitl_answer", "item_id": "H-1234", "choice": "answer and continue", "answers": {"q1": "-opt", "q2": ""}}
+        )
+        self.assertEqual(cmd_cont, ["hitl", "answer", "H-1234", "answer and continue", "--by=workbench-ui", "--answer=q1=-opt"])
+
+        # evolve actions pass --by=
+        self.assertEqual(
+            workbench_server.build_action_command({"action": "evolve_approve", "proposal_id": "p-1"}),
+            ["evolve", "approve", "p-1", "--by=workbench-ui"],
+        )
+        self.assertEqual(
+            workbench_server.build_action_command({"action": "evolve_reject", "proposal_id": "p-1", "reason": "-no"}),
+            ["evolve", "reject", "p-1", "--by=workbench-ui", "--reason=-no"],
+        )
+        self.assertEqual(
+            workbench_server.build_action_command({"action": "evolve_rollback", "proposal_id": "p-1"}),
+            ["evolve", "rollback", "p-1", "--by=workbench-ui"],
+        )
+
+    def test_content_type_and_wildcard_origin_and_spa_escaping(self):
+        self.assertIn('.replace(/"/g, \'&quot;\')', workbench_server.INDEX_HTML)
+        self.assertIn(".replace(/'/g, '&#39;')", workbench_server.INDEX_HTML)
+        self.assertIn("/^https?:\\/\\//i.test", workbench_server.INDEX_HTML)
+
+        self.seed()
+        srv = workbench_server.create_server(
+            state_root=self.sr,
+            host="0.0.0.0",
+            port=0,
+            allow_non_loopback=True,
+            token="tok-wild",
+            adapters_root=REPO / "adapters",
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+
+            # Missing/wrong Content-Type -> 415
+            bad_ct = urllib.request.Request(
+                f"{base}/api/actions",
+                data=b'{"action":"run_retry","run_id":"run-1"}',
+                headers={"Authorization": "Bearer tok-wild", "Content-Type": "text/plain"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(bad_ct)
+            self.assertEqual(ctx.exception.code, 415)
+
+            # Wildcard bind allows Origin matching Host header
+            lan_req = urllib.request.Request(
+                f"{base}/api/actions",
+                data=json.dumps({"action": "run_retry", "run_id": "run-20261208000001-bbbbbb"}).encode("utf-8"),
+                headers={
+                    "Authorization": "Bearer tok-wild",
+                    "Content-Type": "application/json",
+                    "Host": f"192.168.1.50:{port}",
+                    "Origin": f"http://192.168.1.50:{port}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(lan_req) as resp:
                 self.assertEqual(resp.status, 200)
         finally:
             self._stop_server(srv, t)

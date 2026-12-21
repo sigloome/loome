@@ -36,6 +36,14 @@ class WorkbenchServerError(Exception):
     """Configuration or security guard error for the workbench HTTP server."""
 
 
+class DeliveryActionError(Exception):
+    """Error raised when a delegated `delivery.py` action exits non-zero."""
+
+    def __init__(self, message: str, status_code: int = HTTPStatus.INTERNAL_SERVER_ERROR) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def validate_bind(host: str, allow_non_loopback: bool = False, token: str | None = None) -> None:
     """Refuse non-loopback binds unless `--allow-non-loopback` and a bearer token are both provided."""
     if host in LOOPBACK_HOSTS:
@@ -66,20 +74,23 @@ def build_action_command(body: dict[str, Any]) -> list[str]:
     action = body.get("action")
     if action == "hitl_answer":
         item_id = _safe_arg(body.get("item_id"), "item_id")
-        choice = body.get("choice")
-        if not isinstance(choice, str) or not choice.strip():
-            raise ValueError("missing or invalid 'choice'")
-        by = str(body.get("by") or "workbench-ui").strip() or "workbench-ui"
-        cmd = ["hitl", "answer", item_id, choice, "--by", by]
+        choice = _safe_arg(body.get("choice"), "choice")
+        by = _safe_arg(body.get("by") if body.get("by") is not None else "workbench-ui", "by")
+        cmd = ["hitl", "answer", item_id, choice, f"--by={by}"]
         if body.get("text"):
-            cmd.extend(["--text", str(body["text"])])
-        answers = body.get("answers")
-        if isinstance(answers, dict):
-            for k, v in answers.items():
-                cmd.extend(["--answer", f"{k}={v}"])
-        elif isinstance(answers, list):
-            for entry in answers:
-                cmd.extend(["--answer", str(entry)])
+            cmd.append(f"--text={body['text']}")
+        if choice == "answer and continue":
+            answers = body.get("answers")
+            if isinstance(answers, dict):
+                for k, v in answers.items():
+                    val = str(v).strip()
+                    if val:
+                        cmd.append(f"--answer={k}={val}")
+            elif isinstance(answers, list):
+                for entry in answers:
+                    s = str(entry).strip()
+                    if s:
+                        cmd.append(f"--answer={s}")
         if body.get("confirm"):
             cmd.append("--confirm")
         return cmd
@@ -88,16 +99,19 @@ def build_action_command(body: dict[str, Any]) -> list[str]:
     if action == "run_stop":
         return ["run", "stop", _safe_arg(body.get("run_id"), "run_id")]
     if action == "autopilot_tick_intake":
-        return ["autopilot", "tick", "--intake", _safe_arg(body.get("intake_ref"), "intake_ref")]
+        return ["autopilot", "tick", f"--intake={_safe_arg(body.get('intake_ref'), 'intake_ref')}"]
     if action == "evolve_approve":
-        return ["evolve", "approve", _safe_arg(body.get("proposal_id"), "proposal_id")]
+        by = _safe_arg(body.get("by") if body.get("by") is not None else "workbench-ui", "by")
+        return ["evolve", "approve", _safe_arg(body.get("proposal_id"), "proposal_id"), f"--by={by}"]
     if action == "evolve_reject":
-        cmd = ["evolve", "reject", _safe_arg(body.get("proposal_id"), "proposal_id")]
+        by = _safe_arg(body.get("by") if body.get("by") is not None else "workbench-ui", "by")
+        cmd = ["evolve", "reject", _safe_arg(body.get("proposal_id"), "proposal_id"), f"--by={by}"]
         if body.get("reason"):
-            cmd.extend(["--reason", str(body["reason"])])
+            cmd.append(f"--reason={body['reason']}")
         return cmd
     if action == "evolve_rollback":
-        return ["evolve", "rollback", _safe_arg(body.get("proposal_id"), "proposal_id")]
+        by = _safe_arg(body.get("by") if body.get("by") is not None else "workbench-ui", "by")
+        return ["evolve", "rollback", _safe_arg(body.get("proposal_id"), "proposal_id"), f"--by={by}"]
     raise ValueError(f"unknown action: {action!r}")
 
 
@@ -218,12 +232,22 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 <script>
 const state = { data: null, tab: 'needs' };
 const tokenParam = new URLSearchParams(location.search).get('token');
+if (tokenParam && history.replaceState) {
+  const cleanUrl = new URL(location.href);
+  cleanUrl.searchParams.delete('token');
+  history.replaceState(null, '', cleanUrl.toString());
+}
 function withToken(url) {
   if (!tokenParam) return url;
   return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(tokenParam);
 }
 function esc(v) {
-  const d = document.createElement('div'); d.textContent = v == null ? '' : String(v); return d.innerHTML;
+  return v == null ? '' : String(v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 function toast(msg, isErr) {
   const el = document.getElementById('toast');
@@ -277,7 +301,7 @@ function renderNeeds(d) {
       const qid = q.id || ('q' + (idx + 1));
       const opts = q.choices || q.options || [];
       const ctrl = opts.length
-        ? `<select data-qid="${esc(qid)}">${opts.map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join('')}</select>`
+        ? `<select data-qid="${esc(qid)}">${opts.map(o => `<option value="${esc(o)}"${o === q.recommended ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select>`
         : `<input data-qid="${esc(qid)}" placeholder="Answer...">`;
       return `<div class="q-block"><div><strong>${esc(qid)}</strong>: ${esc(q.question || q.prompt || '')}</div>${ctrl}</div>`;
     }).join('');
@@ -289,12 +313,14 @@ function renderNeeds(d) {
       `<div class="row between"><div class="card-title">${esc(item.id)} · ${esc(item.title)}</div>` +
       `<span class="badge ${item.urgency === 'blocking' ? 'bad' : 'warn'}">${esc(item.urgency)}</span></div>` +
       `<div class="muted">${esc(item.hitl_type)}${item.recommended ? ' · recommended: ' + esc(item.recommended) : ''}</div>` +
-      `${qHtml}<div class="row" style="margin-top:8px">${choices}</div></div>`;
+      `${qHtml}<input data-note placeholder="Optional note (--text)..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
   }).join('');
 }
 function renderOpenLinks(links) {
   return (links || []).map(l => {
-    if (l.url) return `<a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label || 'Open')}</a>`;
+    if (l.url && /^https?:\/\//i.test(String(l.url))) {
+      return `<a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label || 'Open')}</a>`;
+    }
     if (l.command) return `<button type="button" data-copy="${esc(l.command)}">${esc(l.label || 'Copy cmd')}</button>`;
     return '';
   }).join(' ');
@@ -328,7 +354,7 @@ function renderReady(d) {
     const btns = u.status === 'pending'
       ? `<button class="primary" data-evolve="evolve_approve" data-id="${esc(u.id)}">Approve</button>` +
         `<button class="danger" data-evolve="evolve_reject" data-id="${esc(u.id)}">Reject</button>`
-      : (u.status === 'applied' ? `<button data-evolve="evolve_rollback" data-id="${esc(u.id)}">Rollback</button>` : '');
+      : (['applied', 'auto_applied'].includes(u.status) ? `<button data-evolve="evolve_rollback" data-id="${esc(u.id)}">Rollback</button>` : '');
     return `<div class="card"><div class="row between"><div class="card-title">${esc(u.title)}</div>` +
       `<span class="badge">${esc(u.status)}</span></div>` +
       `<div class="row" style="margin-top:6px">${btns}</div></div>`;
@@ -370,9 +396,20 @@ document.addEventListener('click', async ev => {
       await navigator.clipboard.writeText(t.dataset.copy); toast('Copied: ' + t.dataset.copy);
     } else if (t.dataset.hitlId) {
       const card = t.closest('[data-card-id]');
+      const choice = t.dataset.choice;
       const answers = {};
-      card.querySelectorAll('[data-qid]').forEach(inp => { answers[inp.dataset.qid] = inp.value; });
-      await postAction({ action: 'hitl_answer', item_id: t.dataset.hitlId, choice: t.dataset.choice, answers });
+      if (choice === 'answer and continue') {
+        card.querySelectorAll('[data-qid]').forEach(inp => {
+          const val = (inp.value || '').trim();
+          if (val) answers[inp.dataset.qid] = val;
+        });
+      }
+      const noteEl = card.querySelector('[data-note]');
+      const note = noteEl ? noteEl.value.trim() : '';
+      const payload = { action: 'hitl_answer', item_id: t.dataset.hitlId, choice };
+      if (Object.keys(answers).length) payload.answers = answers;
+      if (note) payload.text = note;
+      await postAction(payload);
     } else if (t.dataset.runStop) {
       await postAction({ action: 'run_stop', run_id: t.dataset.runStop });
     } else if (t.dataset.runRetry) {
@@ -446,13 +483,25 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         env["LOOME_STATE_ROOT"] = str(self.state_root)
         proc = subprocess.run(base + args, capture_output=True, text=True, env=env, timeout=60)
         if proc.returncode != 0:
-            err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-            try:
-                err_json = json.loads(err_msg)
-                err_msg = err_json.get("error", {}).get("message") or err_msg
-            except json.JSONDecodeError:
-                pass
-            raise RuntimeError(err_msg)
+            err_msg = ""
+            for stream in (proc.stdout, proc.stderr):
+                text = (stream or "").strip()
+                if not text:
+                    continue
+                try:
+                    err_json = json.loads(text)
+                    err_msg = (err_json.get("error") or {}).get("message") or text
+                    break
+                except json.JSONDecodeError:
+                    if not err_msg:
+                        err_msg = text
+            err_msg = err_msg or f"exit {proc.returncode}"
+            status = (
+                HTTPStatus.BAD_REQUEST if proc.returncode == 2
+                else HTTPStatus.CONFLICT if proc.returncode == 3
+                else HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+            raise DeliveryActionError(err_msg, status)
         out = (proc.stdout or "").strip()
         try:
             return json.loads(out) if out else {"ok": True}
@@ -492,19 +541,27 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         return False
 
     def _check_origin(self) -> bool:
-        allowed = set(LOOPBACK_HOSTS) | {self.server.bind_host}
+        allowed = set(LOOPBACK_HOSTS)
+        if self.server.bind_host not in ("0.0.0.0", "::", ""):
+            allowed.add(self.server.bind_host)
+        else:
+            host_hdr = (self.headers.get("Host") or "").strip()
+            if host_hdr:
+                req_host = urlparse(f"http://{host_hdr}").hostname
+                if req_host:
+                    allowed.add(req_host)
         origin = self.headers.get("Origin")
         if origin:
             host = urlparse(origin).hostname
             if host not in allowed:
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": f"forbidden origin: {origin}"})
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": f"forbidden origin: {origin}"})
                 return False
             return True
         referer = self.headers.get("Referer")
         if referer:
             host = urlparse(referer).hostname
             if host not in allowed:
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": f"forbidden referer: {referer}"})
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": f"forbidden referer: {referer}"})
                 return False
         return True
 
@@ -537,26 +594,33 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             return
         if not self._check_origin():
             return
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"ok": False, "error": "Content-Type must be application/json"})
+            return
         try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"})
             return
         if length <= 0 or length > MAX_BODY_BYTES:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid request body size"})
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid request body size"})
             return
         try:
             body = json.loads(self.rfile.read(length).decode("utf-8"))
         except Exception as exc:  # noqa: BLE001
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON: {exc}"})
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
             return
         try:
             result = self.server.run_delivery_action(body)
         except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        except DeliveryActionError as exc:
+            self._send_json(exc.status_code, {"ok": False, "error": str(exc)})
             return
         except Exception as exc:  # noqa: BLE001
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
             return
         self._send_json(HTTPStatus.OK, {"ok": True, "result": result})
 
