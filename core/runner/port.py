@@ -77,7 +77,10 @@ class Preflight:
 
 
 class HeadlessRunner(Protocol):
-    """Protocol implemented by host adapters under adapters/<host>/runner/."""
+    """Protocol implemented by host adapters under adapters/<host>/runner/.
+
+    Adapters may also implement optional `parse_error_stream(self, stderr: str) -> str`
+    to classify host CLI transport errors on stderr when `parse_output` has no `error_code`."""
 
     host: str
 

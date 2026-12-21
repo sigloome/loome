@@ -651,14 +651,15 @@ def _answered_waits(sr: Path, store: RunStore, out: dict) -> None:
 
 
 def _transient_retries(sr: Path, store: RunStore, cfg: dict, now: dt.datetime, out: dict) -> None:
-    """Retry `manual` runs that failed with `transient_network` up to `resume.max_attempts` with backoff."""
+    """Retry `manual` background/scheduled runs that failed with `transient_network` up to `resume.max_attempts`."""
+    import quota_runs
     cap = int((cfg.get("resume") or {}).get("max_attempts", 3))
     for row in _rows(store, "manual"):
-        if row.get("error_code") != "transient_network":
+        if row.get("kind") not in ("background", "scheduled") or row.get("error_code") != "transient_network":
             continue
         sa = _sa(row)
         ap = _ap(sa)
-        if ap.get("processed") == "manual":
+        if ap.get("processed") == "manual" or quota_runs._quota_gate(sa):
             continue
         n = int(ap.get("transient_attempts", 0))
         if n >= cap:
@@ -667,9 +668,12 @@ def _transient_retries(sr: Path, store: RunStore, cfg: dict, now: dt.datetime, o
         ap.pop("processed", None)
         backoff_min = min(60.0, float(2 ** n))
         resume_after = _iso(now + dt.timedelta(minutes=backoff_min))
+        extra: dict[str, Any] = {}
+        if not (row.get("session_id") or sa.get("session_id")):
+            extra.update(host=None, pool=None, model=None, session_id=None)
         if store.transition(row["run_id"], ["manual"], "waiting", wait_reason="environment",
                             resume_after=resume_after, error_code="transient_network",
-                            error_detail="transient_network", start_args=sa):
+                            error_detail="transient_network", start_args=sa, **extra):
             out["requeued"].append({"run_id": row["run_id"], "attempt": n + 1, "reason": "transient_network"})
 
 
@@ -2284,10 +2288,10 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
             elif status == "manual":
                 code = row.get("error_code") or "manual"
                 pool = row.get("pool")
-                if pool and code in run_outcome.CONFIG_ERRORS and env_health.settings(sched_cfg)["enabled"]:
+                if sched_cfg is not None and pool and code in run_outcome.CONFIG_ERRORS and env_health.settings(sched_cfg)["enabled"]:
                     scope = f"pool:{pool}"
                     existing = env_health.entries(sr).get(scope)
-                    if not existing or existing.get("cause") != code:
+                    if not existing or existing.get("cause") != code or existing.get("kind") != "config":
                         model = None if code in run_outcome.POOL_WIDE_ERRORS else (row.get("model") or None)
                         env_health.report(sr, scope, "config", code, "run", now or _utcnow(), sched_cfg, model=model)
                 else:

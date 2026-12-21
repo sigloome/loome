@@ -50,7 +50,7 @@ class CrossHostQuotaParsingTest(unittest.TestCase):
     def test_claude_rate_limit_error_event_and_seconds(self):
         lines = [
             json.dumps({"type": "error", "error": {
-                "type": "rate_limit_error", "resetsInSeconds": 120, "rateLimitType": "five_hour"}}),
+                "type": "rate_limit_error", "resetsInSeconds": "120", "rateLimitType": "five_hour"}}),
             json.dumps({"type": "result", "is_error": True, "result": "rate limited", "session_id": "cs-1"}),
         ]
         res = CLAUDE_MOD.parse_stream(lines, exit_code=1)
@@ -151,6 +151,26 @@ class TransientNetworkBackoffTest(tick_tests.Base):
         self.assertEqual(row["status"], "manual")
         self.assertEqual(len(self.open_items("H6")), 1)
 
+    def test_transient_retries_clears_host_when_no_session_and_skips_chat_or_gated(self):
+        # Session-less background run clears host/pool so _resume_claimed re-launches via _launch_first.
+        self.mk("r-nosess", "manual", host="hosta", pool="pa", error_code="transient_network",
+                start_args={"cwd": str(self.tmp), "task_type": "implement"})
+        # Chat run must not be touched by _transient_retries.
+        self.mk("r-chat", "manual", kind="chat", host="hosta", pool="pa", error_code="transient_network",
+                start_args={"cwd": str(self.tmp), "task_type": "chat"})
+        # Gated run (has .loome-result.json) must not be retried.
+        gated_dir = Path(tempfile.mkdtemp(dir=self.tmp))
+        (gated_dir / ".loome-result.json").write_text("{}", encoding="utf-8")
+        self.mk("r-gated", "manual", host="hosta", pool="pa", error_code="transient_network",
+                start_args={"cwd": str(gated_dir), "task_type": "implement"})
+
+        self.tick(now=NOW)
+        nosess = self.row("r-nosess")
+        self.assertEqual((nosess["status"], nosess["wait_reason"], nosess["host"], nosess["pool"]),
+                         ("waiting", "environment", None, None))
+        self.assertEqual(self.row("r-chat")["status"], "manual")
+        self.assertEqual(self.row("r-gated")["status"], "manual")
+
 
 class PoolEnvHealthCircuitBreakerTest(preflight_tests.PreflightBase):
     """AC1.3: Config/auth/billing errors trip env_health immediately and consolidate to one pool H6."""
@@ -190,6 +210,36 @@ class PoolEnvHealthCircuitBreakerTest(preflight_tests.PreflightBase):
             c.test()
         finally:
             c.tearDown()
+
+    def test_finished_opens_per_run_h6_when_sched_cfg_none_and_upgrades_transient_to_config(self):
+        class _Edge(tick_tests.Base):
+            def test(self):
+                # 1. sched_cfg=None must NOT suppress per-run H6.
+                self.mk("r-nosched", "manual", host="hosta", pool="pa", error_code="billing_error",
+                        start_args={"cwd": str(self.tmp), "task_type": "implement"})
+                with mock.patch.object(quota_runs, "load_config", side_effect=quota_runs.QuotaRunsError("unusable")):
+                    self.tick(now=NOW, sched_cfg=None)
+                h6 = self.open_items("H6")
+                self.assertEqual(len(h6), 1)
+                self.assertEqual(h6[0]["origin"]["run_id"], "r-nosched")
+
+                # 2. Existing transient record upgrades to config and opens one pool-level H6.
+                sched = {"pools": {"pb": {"host": "hostb"}}, "preflight": {"enabled": True, "owner_after_min": 60}}
+                env_health.report(self.sr, "pool:pb", "transient", "model_not_found", "run", NOW, sched, model="m-b")
+                self.mk("r-upgrade", "manual", host="hostb", pool="pb", model="m-b", error_code="model_not_found",
+                        start_args={"cwd": str(self.tmp), "task_type": "implement"})
+                self.tick(now=NOW, sched_cfg=sched)
+                rec = env_health.entries(self.sr)["pool:pb"]
+                self.assertEqual((rec["kind"], rec["cause"]), ("config", "model_not_found"))
+                pool_h6 = [i for i in self.open_items("H6")
+                           if (i.get("origin") or {}).get("ref") == "pool:pb|model_not_found"]
+                self.assertEqual(len(pool_h6), 1)
+        e = _Edge("test")
+        e.setUp()
+        try:
+            e.test()
+        finally:
+            e.tearDown()
 
 
 class HitlNoticeSeparationTest(LoomeTestCase):

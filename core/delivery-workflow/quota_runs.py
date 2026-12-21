@@ -476,7 +476,7 @@ def _manual(store: RunStore, run_id: str, code: str, nonce: str | None = None, d
 
 def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
                    snap: dict | None, now: datetime.datetime, rng: random.Random,
-                   nonce: str | None = None) -> dict:
+                   nonce: str | None = None, *, state_root: Path | None = None) -> dict:
     """Write the outcome of one runner execution onto the row; returns the row summary.
 
     Statuses are the autopilot's (design section 3): a quota stop is `waiting` (reason `quota`),
@@ -523,7 +523,7 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
         preserved = run_outcome.CONFIG_ERRORS | {"transient_network"}
         code = res.error_code if res.error_code in preserved else "runner"
         if code in run_outcome.CONFIG_ERRORS and row.get("pool") and env_health.settings(cfg)["enabled"] and not _quota_gate(sa):
-            sr = Path(store.db_path).parents[1] if hasattr(store, "db_path") else Path(store.path).parents[1]
+            sr = state_root or (Path(store.db_path).parents[1] if hasattr(store, "db_path") else Path(store.path).parents[1])
             _note_failure(sr, cfg, row["pool"], sa, code, now, kind="config")
         _final(store, run_id, nonce, "manual", **clear,
                error_code=code,
@@ -815,14 +815,14 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
     _worked(store, run_id, nonce, args)
     if out and res.status == "done":  # only a finished run's text; never into the run table
         Path(out).expanduser().write_text(res.text or "", encoding="utf-8")
-    summary = _record_result(store, run_id, res, cfg, snap, now, rng, nonce)
+    summary = _record_result(store, run_id, res, cfg, snap, now, rng, nonce, state_root=state_root)
     if res.status == "done" and not res.is_error:  # the pool works again, whatever once rejected it
         _safe(env_health.clear, state_root, f"pool:{sel['pool']}")
     return {"started": True, **plan, "run": summary}
 
 
-# Structural codes of a host turning a run down before any work. A run can only show that a launch failed,
-# never that the pool stays unusable, so every finding of a run is `transient` (`preflight.owner_after_min`).
+# Structural codes of a host turning a run down before any work. Transient/model rejections start as
+# `transient` (`preflight.owner_after_min`); auth/billing/unsupported-model rejections record `config` immediately.
 CODED_REJECTIONS = run_outcome.CONFIG_ERRORS | {
     "insufficient_quota", "service_unavailable", "overloaded_error",
     "rate_limit_exceeded", "transient_network"}
@@ -1261,7 +1261,7 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
             store, state_root, cfg, run_id, nonce, [f"pool:{pool_name}"], now, rng, args, cause, release_host=False,
             message=res.error_message, ran=True, **back)}
     _worked(store, run_id, nonce, args)
-    summary = _record_result(store, run_id, res, cfg, snap, now, rng, nonce)
+    summary = _record_result(store, run_id, res, cfg, snap, now, rng, nonce, state_root=state_root)
     if res.status == "done" and not res.is_error:  # the pool works again
         _safe(env_health.clear, state_root, f"pool:{pool_name}")
     return {"started": True, "resume_session_id": session, "run": summary}

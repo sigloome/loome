@@ -482,6 +482,11 @@ def _reset_iso_from(obj: dict[str, Any]) -> str | None:
             return iso
     for key in ("resetsInSeconds", "resets_in_seconds", "retryAfter", "retry_after"):
         val = obj.get(key)
+        if isinstance(val, str):
+            try:
+                val = float(val.strip())
+            except ValueError:
+                val = None
         if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
             return datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() + float(val), timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
