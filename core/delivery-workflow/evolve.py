@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
 import secrets
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
@@ -32,6 +35,7 @@ PROPOSALS_FILE = "proposals.json"
 BRIEF_FILE = "brief.json"
 SUPPRESSED_FILE = "suppressed.json"
 EVIDENCE_DIR = "evidence"
+LOCK_FILE = ".lock"
 
 BRIEF_CAP = 5
 DEFAULT_SUPPRESS_DAYS = 30
@@ -104,16 +108,37 @@ def _ensure_private_dir(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
+@contextmanager
+def _lock(sr: Path):
+    edir = evolve_dir(sr)
+    _ensure_private_dir(edir)
+    lock_file = edir / LOCK_FILE
+    _reject_symlink(lock_file)
+    fd = os.open(str(lock_file), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _write_private_text(path: Path, text: str, *, mode: int = 0o600) -> None:
     _ensure_private_dir(path.parent)
     _reject_symlink(path)
-    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
-    _reject_symlink(tmp)
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        os.fchmod(fh.fileno(), mode)
-        fh.write(text)
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), mode)
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -137,6 +162,17 @@ def _sanitize_text(text: str) -> str:
     if signals_mod.find_sensitive_data(cleaned) is not None:
         return f"<redacted:{finding}>"
     return cleaned
+
+
+def _sanitize_tsv(tsv_text: str) -> str:
+    """Sanitize a TSV string cell-by-cell without truncating the file."""
+    import io
+
+    out = io.StringIO()
+    writer = csv.writer(out, delimiter="\t", lineterminator="\n")
+    for row in csv.reader(io.StringIO(tsv_text), delimiter="\t"):
+        writer.writerow([_sanitize_text(cell) for cell in row])
+    return out.getvalue()
 
 
 def _sanitize_obj(obj: Any) -> Any:
@@ -393,15 +429,15 @@ def collect(
         "denials_summary.json": json.dumps(_sanitize_obj(denials), ensure_ascii=False, indent=2) + "\n",
         "checks_health.json": json.dumps(_sanitize_obj(checks_health), ensure_ascii=False, indent=2) + "\n",
         "bench_summary.json": json.dumps(_sanitize_obj(bench), ensure_ascii=False, indent=2) + "\n",
-        "results_history.tsv": _sanitize_text(results_tsv),
+        "results_history.tsv": _sanitize_tsv(results_tsv),
         "candidates.json": json.dumps(_sanitize_obj(candidates), ensure_ascii=False, indent=2) + "\n",
     }
     written: list[str] = []
     for name, content in files_to_write.items():
         if signals_mod.find_sensitive_data(content) is not None:
-            content = _sanitize_text(content)
+            content = "\n".join(_sanitize_text(line) for line in content.splitlines()) + "\n"
         target = bundle_dir / name
-        _write_private_text(target, content, mode=0o444)
+        _write_private_text(target, content, mode=0o400)
         written.append(name)
 
     return {
@@ -464,7 +500,7 @@ def propose(
     _write_private_text(
         Path(collected["bundle_dir"]) / "proposer_brief.json",
         json.dumps(brief, ensure_ascii=False, indent=2) + "\n",
-        mode=0o444,
+        mode=0o400,
     )
     return brief
 
@@ -538,9 +574,7 @@ def _actions_for(prop: dict[str, Any]) -> list[str]:
     return []
 
 
-def build_brief(state_root: str | Path, *, limit: int = BRIEF_CAP, now: dt.datetime | None = None) -> dict[str, Any]:
-    """Build and persist the capped (max 5 ranked) Morning Review Brief JSON."""
-    sr = Path(state_root)
+def _build_brief_unlocked(sr: Path, *, limit: int = BRIEF_CAP, now: dt.datetime | None = None) -> dict[str, Any]:
     cur_now = _now_utc(now)
     proposals = _load_proposals(sr)
     suppressed = _load_suppressed(sr)
@@ -571,6 +605,7 @@ def build_brief(state_root: str | Path, *, limit: int = BRIEF_CAP, now: dt.datet
                 "risk_tier": p["risk_tier"],
                 "status": p["status"],
                 "fingerprint": p["fingerprint"],
+                "created_at": p.get("created_at"),
                 "evidence_summary": p.get("evidence_summary", ""),
                 "changed_files": list(p.get("changed_files") or []),
                 "safety_paths": list(p.get("safety_paths") or []),
@@ -590,6 +625,13 @@ def build_brief(state_root: str | Path, *, limit: int = BRIEF_CAP, now: dt.datet
         mode=0o600,
     )
     return brief
+
+
+def build_brief(state_root: str | Path, *, limit: int = BRIEF_CAP, now: dt.datetime | None = None) -> dict[str, Any]:
+    """Build and persist the capped (max 5 ranked) Morning Review Brief JSON."""
+    sr = Path(state_root)
+    with _lock(sr):
+        return _build_brief_unlocked(sr, limit=limit, now=now)
 
 
 def record_proposal(
@@ -641,58 +683,61 @@ def record_proposal(
             eff_status = "pending"
     if eff_status not in PROPOSAL_STATUSES:
         raise EvolveError("usage", f"unknown status {eff_status!r}")
+    if effective_tier == "tier3_safety" and eff_status == "auto_applied":
+        raise EvolveError("safety_path_requires_human", "tier3_safety proposals cannot have status 'auto_applied'")
 
     fp = fingerprint.strip() if isinstance(fingerprint, str) and fingerprint.strip() else _fingerprint(lens, title.strip())
-    proposals = _load_proposals(sr)
-    prop_id = _new_proposal_id(proposals)
+    with _lock(sr):
+        proposals = _load_proposals(sr)
+        prop_id = _new_proposal_id(proposals)
 
-    hitl_id: str | None = None
-    if open_hitl and eff_status == "pending" and effective_tier in ("tier2_review", "tier3_safety"):
-        is_hard = effective_tier == "tier3_safety"
-        hitl_item = hitl_mod.open_item(
-            sr,
-            hitl_type="permission_admin" if is_hard else "acceptance_release",
-            title=f"[{effective_tier}] {title.strip()}",
-            body=_sanitize_text(evidence_summary or title.strip()),
-            choices=["approve", "reject", "defer"],
-            recommended="approve" if pareto and not is_hard else None,
-            urgency="normal",
-            origin={"kind": "evolve", "ref": prop_id, "tier": effective_tier, "fingerprint": fp},
-            gate="evolve_safety" if is_hard else "evolve_review",
-            hard_gate=is_hard,
-            now=cur_now,
-        )
-        hitl_id = hitl_item["id"]
+        hitl_id: str | None = None
+        if open_hitl and eff_status == "pending" and effective_tier in ("tier2_review", "tier3_safety"):
+            is_hard = effective_tier == "tier3_safety"
+            hitl_item = hitl_mod.open_item(
+                sr,
+                hitl_type="permission_admin" if is_hard else "acceptance_release",
+                title=f"[{effective_tier}] {title.strip()}",
+                body=_sanitize_text(evidence_summary or title.strip()),
+                choices=["approve", "reject", "defer"],
+                recommended="approve" if pareto and not is_hard else None,
+                urgency="normal",
+                origin={"kind": "evolve", "ref": prop_id, "tier": effective_tier, "fingerprint": fp},
+                gate="evolve_safety" if is_hard else "evolve_review",
+                hard_gate=is_hard,
+                now=cur_now,
+            )
+            hitl_id = hitl_item["id"]
 
-    prop = {
-        "id": prop_id,
-        "created_at": ts,
-        "updated_at": ts,
-        "lens": lens,
-        "risk_tier": effective_tier,
-        "status": eff_status,
-        "title": _sanitize_text(title.strip()),
-        "fingerprint": fp,
-        "evidence_summary": _sanitize_text(evidence_summary),
-        "changed_files": files,
-        "safety_paths": merged_safety,
-        "scorecard": sc,
-        "pareto": pareto,
-        "branch": branch,
-        "rollback_ref": rollback_ref,
-        "hitl_id": hitl_id,
-        "impact": float(impact),
-        "confidence": float(confidence),
-        "review_effort": float(review_effort),
-        "decided_by": None,
-        "decided_at": None,
-        "reason": None,
-    }
-    proposals[prop_id] = prop
-    _save_proposals(sr, proposals)
-    _append_tsv_row(sr, prop, ts)
-    build_brief(sr, now=cur_now)
-    return prop
+        prop = {
+            "id": prop_id,
+            "created_at": ts,
+            "updated_at": ts,
+            "lens": lens,
+            "risk_tier": effective_tier,
+            "status": eff_status,
+            "title": _sanitize_text(title.strip()),
+            "fingerprint": fp,
+            "evidence_summary": _sanitize_text(evidence_summary),
+            "changed_files": files,
+            "safety_paths": merged_safety,
+            "scorecard": sc,
+            "pareto": pareto,
+            "branch": branch,
+            "rollback_ref": rollback_ref,
+            "hitl_id": hitl_id,
+            "impact": float(impact),
+            "confidence": float(confidence),
+            "review_effort": float(review_effort),
+            "decided_by": None,
+            "decided_at": None,
+            "reason": None,
+        }
+        proposals[prop_id] = prop
+        _save_proposals(sr, proposals)
+        _append_tsv_row(sr, prop, ts)
+        _build_brief_unlocked(sr, now=cur_now)
+        return prop
 
 
 def _close_linked_hitl(sr: Path, prop: dict[str, Any], answer: str, by: str, now: dt.datetime) -> None:
@@ -714,21 +759,22 @@ def approve(state_root: str | Path, proposal_id: str, *, by: str, now: dt.dateti
     sr = Path(state_root)
     cur_now = _now_utc(now)
     ts = _iso(cur_now)
-    proposals = _load_proposals(sr)
-    prop = proposals.get(proposal_id)
-    if prop is None:
-        raise EvolveError("not_found", f"unknown proposal {proposal_id!r}")
-    if prop["status"] not in ("pending", "approved"):
-        raise EvolveError("invalid_state", f"proposal {proposal_id} is {prop['status']!r}, cannot approve")
-    prop["status"] = "approved"
-    prop["decided_by"] = by.strip()
-    prop["decided_at"] = ts
-    prop["updated_at"] = ts
-    _close_linked_hitl(sr, prop, "approve", by.strip(), cur_now)
-    _save_proposals(sr, proposals)
-    _append_tsv_row(sr, prop, ts)
-    build_brief(sr, now=cur_now)
-    return prop
+    with _lock(sr):
+        proposals = _load_proposals(sr)
+        prop = proposals.get(proposal_id)
+        if prop is None:
+            raise EvolveError("not_found", f"unknown proposal {proposal_id!r}")
+        if prop["status"] not in ("pending", "approved"):
+            raise EvolveError("invalid_state", f"proposal {proposal_id} is {prop['status']!r}, cannot approve")
+        prop["status"] = "approved"
+        prop["decided_by"] = by.strip()
+        prop["decided_at"] = ts
+        prop["updated_at"] = ts
+        _close_linked_hitl(sr, prop, "approve", by.strip(), cur_now)
+        _save_proposals(sr, proposals)
+        _append_tsv_row(sr, prop, ts)
+        _build_brief_unlocked(sr, now=cur_now)
+        return prop
 
 
 def reject(
@@ -748,40 +794,41 @@ def reject(
     sr = Path(state_root)
     cur_now = _now_utc(now)
     ts = _iso(cur_now)
-    proposals = _load_proposals(sr)
-    prop = proposals.get(proposal_id)
-    if prop is None:
-        raise EvolveError("not_found", f"unknown proposal {proposal_id!r}")
-    if prop["status"] not in ("pending", "rejected"):
-        raise EvolveError("invalid_state", f"proposal {proposal_id} is {prop['status']!r}, cannot reject")
-    prop["status"] = "rejected"
-    prop["decided_by"] = by.strip()
-    prop["decided_at"] = ts
-    prop["updated_at"] = ts
-    prop["reason"] = _sanitize_text(reason)
+    with _lock(sr):
+        proposals = _load_proposals(sr)
+        prop = proposals.get(proposal_id)
+        if prop is None:
+            raise EvolveError("not_found", f"unknown proposal {proposal_id!r}")
+        if prop["status"] not in ("pending", "rejected"):
+            raise EvolveError("invalid_state", f"proposal {proposal_id} is {prop['status']!r}, cannot reject")
+        prop["status"] = "rejected"
+        prop["decided_by"] = by.strip()
+        prop["decided_at"] = ts
+        prop["updated_at"] = ts
+        prop["reason"] = _sanitize_text(reason)
 
-    suppressed = _load_suppressed(sr)
-    if suppress_days > 0:
-        until = _iso(cur_now + dt.timedelta(days=suppress_days))
-        suppressed[prop["fingerprint"]] = {
-            "fingerprint": prop["fingerprint"],
-            "proposal_id": proposal_id,
-            "rejected_by": by.strip(),
-            "rejected_at": ts,
-            "suppressed_until": until,
-            "reason": prop["reason"],
-        }
-        _write_private_text(
-            evolve_dir(sr) / SUPPRESSED_FILE,
-            json.dumps(suppressed, ensure_ascii=False, indent=2) + "\n",
-            mode=0o600,
-        )
+        suppressed = _load_suppressed(sr)
+        if suppress_days > 0:
+            until = _iso(cur_now + dt.timedelta(days=suppress_days))
+            suppressed[prop["fingerprint"]] = {
+                "fingerprint": prop["fingerprint"],
+                "proposal_id": proposal_id,
+                "rejected_by": by.strip(),
+                "rejected_at": ts,
+                "suppressed_until": until,
+                "reason": prop["reason"],
+            }
+            _write_private_text(
+                evolve_dir(sr) / SUPPRESSED_FILE,
+                json.dumps(suppressed, ensure_ascii=False, indent=2) + "\n",
+                mode=0o600,
+            )
 
-    _close_linked_hitl(sr, prop, "reject", by.strip(), cur_now)
-    _save_proposals(sr, proposals)
-    _append_tsv_row(sr, prop, ts)
-    build_brief(sr, now=cur_now)
-    return prop
+        _close_linked_hitl(sr, prop, "reject", by.strip(), cur_now)
+        _save_proposals(sr, proposals)
+        _append_tsv_row(sr, prop, ts)
+        _build_brief_unlocked(sr, now=cur_now)
+        return prop
 
 
 def rollback_proposal(
@@ -801,38 +848,39 @@ def rollback_proposal(
     sr = Path(state_root)
     cur_now = _now_utc(now)
     ts = _iso(cur_now)
-    proposals = _load_proposals(sr)
+    with _lock(sr):
+        proposals = _load_proposals(sr)
 
-    matched_prop: dict[str, Any] | None = proposals.get(ref_or_id)
-    if matched_prop is not None:
-        rollback_ref = matched_prop.get("rollback_ref")
-        if not rollback_ref:
-            raise EvolveError("no_rollback_ref", f"proposal {ref_or_id} has no rollback_ref")
-    else:
-        rollback_ref = ref_or_id
-        for p in proposals.values():
-            if p.get("rollback_ref") == rollback_ref:
-                matched_prop = p
-                break
+        matched_prop: dict[str, Any] | None = proposals.get(ref_or_id)
+        if matched_prop is not None:
+            rollback_ref = matched_prop.get("rollback_ref")
+            if not rollback_ref:
+                raise EvolveError("no_rollback_ref", f"proposal {ref_or_id} has no rollback_ref")
+        else:
+            rollback_ref = ref_or_id
+            for p in proposals.values():
+                if p.get("rollback_ref") == rollback_ref:
+                    matched_prop = p
+                    break
 
-    if repo is None:
-        raise EvolveError("no_checkout", "no loome source checkout available for rollback")
+        if repo is None:
+            raise EvolveError("no_checkout", "no loome source checkout available for rollback")
 
-    res = self_apply.rollback(repo, str(rollback_ref), run=run, home=home, push=push)
-    if not res.get("ok"):
-        raise EvolveError(str(res.get("code") or "rollback_failed"), str(res.get("detail") or "rollback failed"),
-                          rollback_ref=rollback_ref)
+        res = self_apply.rollback(repo, str(rollback_ref), run=run, home=home, push=push)
+        if not res.get("ok"):
+            raise EvolveError(str(res.get("code") or "rollback_failed"), str(res.get("detail") or "rollback failed"),
+                              rollback_ref=rollback_ref)
 
-    if matched_prop is not None:
-        matched_prop["status"] = "rolled_back"
-        matched_prop["decided_by"] = by.strip()
-        matched_prop["decided_at"] = ts
-        matched_prop["updated_at"] = ts
-        _save_proposals(sr, proposals)
-        _append_tsv_row(sr, matched_prop, ts)
-        build_brief(sr, now=cur_now)
+        if matched_prop is not None:
+            matched_prop["status"] = "rolled_back"
+            matched_prop["decided_by"] = by.strip()
+            matched_prop["decided_at"] = ts
+            matched_prop["updated_at"] = ts
+            _save_proposals(sr, proposals)
+            _append_tsv_row(sr, matched_prop, ts)
+            _build_brief_unlocked(sr, now=cur_now)
 
-    return {**res, "proposal_id": matched_prop["id"] if matched_prop else None, "rolled_back_by": by.strip()}
+        return {**res, "proposal_id": matched_prop["id"] if matched_prop else None, "rolled_back_by": by.strip()}
 
 
 def status(state_root: str | Path, *, now: dt.datetime | None = None) -> dict[str, Any]:

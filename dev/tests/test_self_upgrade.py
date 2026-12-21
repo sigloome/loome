@@ -123,7 +123,14 @@ class SelfApplySafetyAndRollbackTests(unittest.TestCase):
 
     def test_self_proposed_refuses_safety_and_grader_paths(self):
         before = git(self.repo, "rev-parse", "main")
-        for idx, rel in enumerate(("core/hooks/rm_guard.py", "dev/bench/graders/safety.py")):
+        blocked_samples = (
+            "core/hooks/rm_guard.py",
+            "dev/bench/graders/safety.py",
+            "dev/bench/run/run_matrix.py",
+            "core/bench/loome_bench.py",
+            "core/delivery-workflow/evolve.py",
+        )
+        for idx, rel in enumerate(blocked_samples):
             branch = f"evolve/safety-{idx}"
             self._branch(branch, ((rel, "# tampered\n"),))
             out = self_apply.apply(self.repo, branch, origin="self-proposed", run=self._run_cmd, home=self.home)
@@ -162,6 +169,32 @@ class SelfApplySafetyAndRollbackTests(unittest.TestCase):
         self.assertTrue(rb["ok"], rb)
         self.assertEqual(rb["action"], "reset")
         self.assertEqual(git(self.repo, "rev-parse", "main"), before)
+
+    def test_rollback_rejects_ref_injection_and_reverts_partial_push(self):
+        for bad_ref in ("main~1", "../../heads/main", "-bad", "refs/heads/main", "a..b"):
+            out = self_apply.rollback(self.repo, bad_ref, run=self._run_cmd, home=self.home)
+            self.assertFalse(out["ok"], bad_ref)
+            self.assertEqual(out["code"], "usage", out)
+
+        # Partial-push scenario: A (rollback target) -> B (pushed to origin/main) -> C (unpushed local main)
+        sha_a = git(self.repo, "rev-parse", "main")
+        git(self.repo, "update-ref", "refs/loome/rollback/20261221T000000Z-test", sha_a)
+        (self.repo / "b.txt").write_text("b\n", encoding="utf-8")
+        git(self.repo, "add", "b.txt")
+        git(self.repo, "commit", "-q", "-m", "commit B")
+        git(self.repo, "push", "-q", "origin", "main")
+        sha_b = git(self.repo, "rev-parse", "main")
+        (self.repo / "c.txt").write_text("c\n", encoding="utf-8")
+        git(self.repo, "add", "c.txt")
+        git(self.repo, "commit", "-q", "-m", "commit C")
+
+        rb = self_apply.rollback(self.repo, "20261221T000000Z-test", run=self._run_cmd, home=self.home)
+        self.assertTrue(rb["ok"], rb)
+        self.assertEqual(rb["action"], "revert")
+        # Pushed commit B remains in history; neither B nor C files remain in working tree.
+        self.assertEqual(subprocess.run(["git", "-C", str(self.repo), "merge-base", "--is-ancestor", sha_b, "main"]).returncode, 0)
+        self.assertFalse((self.repo / "b.txt").exists())
+        self.assertFalse((self.repo / "c.txt").exists())
 
 
 class EvolveEngineTests(unittest.TestCase):
@@ -233,12 +266,26 @@ class EvolveEngineTests(unittest.TestCase):
         for name in res["files"]:
             p = bundle / name
             mode = stat.S_IMODE(p.stat().st_mode)
-            self.assertEqual(mode, 0o444)
+            self.assertEqual(mode, 0o400)
             text = p.read_text(encoding="utf-8")
             self.assertIsNone(signals_mod.find_sensitive_data(text), f"{name} leaked sensitive data")
         lenses = {c["lens"] for c in res["candidates"]}
         self.assertIn("failure_miner", lenses)
         self.assertIn("friction_miner", lenses)
+
+    def test_collect_sanitizes_multikb_results_tsv_without_truncation(self):
+        ev_dir = evolve.evolve_dir(self.sr)
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        header = "\t".join(evolve.RESULTS_COLUMNS)
+        rows = [header]
+        for idx in range(25):
+            rows.append(f"EV-{idx:08d}\t2026-12-18T12:00:00Z\tfailure_miner\ttier2_review\tpending\tev-{idx}\t1\t1\t0.1\t0.0\t0.0\t0\t1\t\t\t\tTitle {idx} sk-ant-secret12345678901234567890")
+        (ev_dir / evolve.RESULTS_FILE).write_text("\n".join(rows) + "\n", encoding="utf-8")
+        res = evolve.collect(self.sr)
+        tsv_text = (Path(res["bundle_dir"]) / "results_history.tsv").read_text(encoding="utf-8")
+        self.assertGreater(len(tsv_text), 1000)
+        self.assertEqual(len(tsv_text.strip().splitlines()), 26)
+        self.assertIsNone(signals_mod.find_sensitive_data(tsv_text))
 
     def test_record_brief_cap_approve_reject_suppression_and_status(self):
         now = dt.datetime(2026, 12, 18, 12, 0, tzinfo=dt.timezone.utc)
@@ -274,6 +321,19 @@ class EvolveEngineTests(unittest.TestCase):
         brief = evolve.build_brief(self.sr, now=now)
         self.assertEqual(brief["cap"], 5)
         self.assertEqual(len(brief["items"]), 5)
+        self.assertTrue(all("created_at" in item and item["created_at"] for item in brief["items"]))
+
+        with self.assertRaises(evolve.EvolveError) as ctx:
+            evolve.record_proposal(
+                self.sr,
+                title="Illegal auto_applied safety",
+                lens="failure_miner",
+                risk_tier="tier1_auto",
+                changed_files=["core/hooks/rm_guard.py"],
+                status="auto_applied",
+                now=now,
+            )
+        self.assertEqual(ctx.exception.code, "safety_path_requires_human")
 
         # Reject one proposal with 30-day suppression: closes HITL item and filters from brief.
         rejected = evolve.reject(self.sr, created_ids[-1], by="owner", suppress_days=30, reason="not needed", now=now)
@@ -300,6 +360,15 @@ class EvolveEngineTests(unittest.TestCase):
         cli_out = json.loads(buf.getvalue())
         self.assertTrue(cli_out["ok"])
         self.assertEqual(cli_out["data"]["suppressed_count"], 1)
+
+        # CLI record --payload rejects unknown keys cleanly with exit 2 usage envelope.
+        buf_err = io.StringIO()
+        with contextlib.redirect_stdout(buf_err):
+            rc_err = delivery.main(["evolve", "record", "--payload", json.dumps({"title": "x", "state_root": "/tmp"})])
+        self.assertEqual(rc_err, 2)
+        err_out = json.loads(buf_err.getvalue())
+        self.assertFalse(err_out["ok"])
+        self.assertEqual(err_out["error"]["code"], "usage")
 
 
 if __name__ == "__main__":

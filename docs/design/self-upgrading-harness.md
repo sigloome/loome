@@ -65,7 +65,7 @@ flowchart TB
 | `tier0_discard` | Fails `dev/check.sh`, review, or Pareto check | Discarded; recorded in `results.tsv` |
 | `tier1_auto` | Non-safety bugfix/perf/test, `is_pareto_improvement() == True`, clean review | Eligible for auto-apply with `refs/loome/rollback/<timestamp>-<shortsha>` |
 | `tier2_review` | New skill/rule/workflow, consolidation, policy/UX shift | Staged; opens `acceptance_release` HITL item for brief approval |
-| `tier3_safety` | Touches any `SAFETY_PATHS` or benchmark grader paths (`dev/bench/graders/*`, `dev/bench/runner/*`) | **Hard Human Gate:** `self_apply(..., origin="self-proposed")` refuses with `safety_path_requires_human` |
+| `tier3_safety` | Touches any `SAFETY_PATHS` or benchmark grader paths (`dev/bench/*`, `core/bench/*`) | **Hard Human Gate:** `self_apply(..., origin="self-proposed")` refuses with `safety_path_requires_human` |
 
 ### Rollback Mechanism
 

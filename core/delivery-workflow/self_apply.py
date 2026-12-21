@@ -20,6 +20,7 @@ from __future__ import annotations
 import datetime as dt
 import fnmatch
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,7 +37,8 @@ BLOCKED = "install blocked; nothing was changed"  # the installer's word that a 
 KEPT = "non-hook conflict left unchanged: "  # the installer's note for a host setting it does not own
 ORIGINS = ("accepted", "self-proposed")
 ROLLBACK_PREFIX = "refs/loome/rollback/"
-BENCH_GRADER_PATHS = ("dev/bench/graders/*", "dev/bench/runner/*", "dev/bench/SPEC.md")
+_ROLLBACK_REF_RE = re.compile(r"^refs/loome/rollback/[A-Za-z0-9._-]+$")
+BENCH_GRADER_PATHS = ("dev/bench/*", "core/bench/*")
 
 # Paths (fnmatch, `*` also crosses `/`) whose change the result names, so the report can tell the owner.
 SAFETY_PATHS = (
@@ -64,6 +66,7 @@ SAFETY_PATHS = (
     "*credential*",
     "core/delivery-workflow/signals.py",  # sensitive-data detection (G1)
     "core/delivery-workflow/self_apply.py",  # this command
+    "core/delivery-workflow/evolve.py",  # self-evolution engine & Pareto/tier governor
     "core/delivery-workflow/branch_push.py",  # pushes without a permission prompt
     "core/delivery-workflow/apply_review.py",  # the independent review gate
     "core/delivery-workflow/owner_decisions.py",  # what that review may take as the owner's word
@@ -284,7 +287,11 @@ def rollback(repo: str | Path, ref: str, *, run: Runner = _run, home: Path | Non
     """
     repo = Path(repo)
     home = home or Path.home()
+    if not isinstance(ref, str) or not ref.strip() or ref.startswith("-") or ".." in ref:
+        return _fail("usage", f"invalid rollback ref {ref!r}")
     full_ref = ref if ref.startswith(ROLLBACK_PREFIX) else f"{ROLLBACK_PREFIX}{ref}"
+    if not _ROLLBACK_REF_RE.fullmatch(full_ref):
+        return _fail("usage", f"invalid rollback ref {ref!r}")
 
     def git(*args: str, timeout: int = 60, cwd: Path = repo) -> subprocess.CompletedProcess:
         return run(["git", "--no-replace-objects", "-C", str(cwd), *args], timeout)
@@ -292,6 +299,8 @@ def rollback(repo: str | Path, ref: str, *, run: Runner = _run, home: Path | Non
     problem = _checkout_problem(git)
     if problem:
         return problem
+    if git("show-ref", "--verify", "--quiet", full_ref).returncode != 0:
+        return _fail("rollback_ref_not_found", f"unknown rollback ref {full_ref!r}")
     verified = git("rev-parse", "--verify", f"{full_ref}^{{commit}}")
     if verified.returncode != 0:
         return _fail("rollback_ref_not_found", f"unknown rollback ref {full_ref!r}")
@@ -299,10 +308,16 @@ def rollback(repo: str | Path, ref: str, *, run: Runner = _run, home: Path | Non
     head_sha = git("rev-parse", "main").stdout.strip()
     if head_sha == target_sha:
         return {"ok": True, "action": "noop", "sha": target_sha, "rollback_ref": full_ref}
+    if git("merge-base", "--is-ancestor", target_sha, head_sha).returncode != 0:
+        return _fail("rollback_not_ancestor",
+                     f"rollback target {target_sha[:8]} is not an ancestor of main ({head_sha[:8]})",
+                     rollback_ref=full_ref, target_sha=target_sha)
 
     origin_proc = git("rev-parse", "--verify", "origin/main")
-    is_pushed = (origin_proc.returncode == 0
-                 and git("merge-base", "--is-ancestor", head_sha, origin_proc.stdout.strip()).returncode == 0)
+    can_reset = (
+        origin_proc.returncode != 0
+        or git("merge-base", "--is-ancestor", origin_proc.stdout.strip(), target_sha).returncode == 0
+    )
 
     installed = home / ".loome" / "install" / "loome.py"
 
@@ -311,7 +326,7 @@ def rollback(repo: str | Path, ref: str, *, run: Runner = _run, home: Path | Non
             return {"ok": True}
         return install(repo, installed, run)
 
-    if not is_pushed:
+    if can_reset:
         reset_proc = git("reset", "--hard", target_sha)
         if reset_proc.returncode != 0:
             return _fail("rollback_failed", _tail(reset_proc), rollback_ref=full_ref, target_sha=target_sha)
@@ -321,10 +336,6 @@ def rollback(repo: str | Path, ref: str, *, run: Runner = _run, home: Path | Non
                          rollback_ref=full_ref, action="reset", **done)
         return {"ok": True, "action": "reset", "sha": target_sha, "rollback_ref": full_ref, **done}
 
-    if git("merge-base", "--is-ancestor", target_sha, head_sha).returncode != 0:
-        return _fail("rollback_not_ancestor",
-                     f"rollback target {target_sha[:8]} is not an ancestor of main ({head_sha[:8]})",
-                     rollback_ref=full_ref, target_sha=target_sha)
     rev_proc = git("revert", "--no-edit", f"{target_sha}..{head_sha}")
     if rev_proc.returncode != 0:
         git("revert", "--abort")

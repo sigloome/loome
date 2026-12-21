@@ -139,6 +139,7 @@
           {"from": "core/delivery-workflow/(acceptance|gates|autopilot|delivery|apply_review)\\.py", "to": "dev/tests/test_acceptance.py"},
           {"from": "core/skills/development-workflow/scripts/check_gate\\.py", "to": "dev/tests/test_acceptance.py"},
           {"from": "core/delivery-workflow/(self_apply|apply_review|quota_runs|scheduling)\\.py", "to": "dev/tests/test_self_apply.py"},
+          {"from": "core/delivery-workflow/(evolve|self_apply|delivery|signals)\\.py", "to": "dev/tests/test_self_upgrade.py"},
           {"from": "(core/runner/.*|adapters/claude-code/runner/.*|dev/tests/review_stub\\.py)", "to": "dev/tests/test_self_apply.py"},
           {"from": "(core/delivery-workflow/(owner_decisions|apply_review|self_apply|data|signals)|core/store/.*|adapters/[^/]+/store/.*|adapters/claude-code/transcripts/.*|dev/tests/(review_stub|test_self_apply))\\.py", "to": "dev/tests/test_owner_decisions.py"},
           {"from": "adapters/(macos|claude-code)/.*", "to": "dev/tests/test_autopilot_tick.py"},

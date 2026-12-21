@@ -2404,14 +2404,24 @@ def run_evolve(a):
     if sr is None:
         raise evolve_mod.EvolveError("usage", "no state root found (set LOOME_STATE_ROOT or install loome)")
     if a.evcmd == "collect":
-        return evolve_mod.collect(sr, out_dir=a.out, limit=a.limit)
+        return evolve_mod.collect(sr, out_dir=a.out, limit=a.limit, db=data_mod.Data(a.db))
     if a.evcmd == "propose":
-        return evolve_mod.propose(sr, out_dir=a.out, limit=a.limit)
+        return evolve_mod.propose(sr, out_dir=a.out, limit=a.limit, db=data_mod.Data(a.db))
     if a.evcmd == "record":
         if a.payload:
-            payload = json.loads(read_payload(a.payload))
+            payload = read_payload(a.payload)
             if not isinstance(payload, dict):
                 raise evolve_mod.EvolveError("usage", "record --payload must be a JSON object")
+            allowed = frozenset({
+                "title", "lens", "risk_tier", "evidence_summary", "changed_files", "safety_paths",
+                "scorecard", "fingerprint", "branch", "rollback_ref", "status", "impact",
+                "confidence", "review_effort", "open_hitl",
+            })
+            unknown = sorted(set(payload) - allowed)
+            if unknown:
+                raise evolve_mod.EvolveError("usage", f"unknown record payload key(s): {', '.join(unknown)}")
+            if "title" not in payload:
+                raise evolve_mod.EvolveError("usage", "record --payload requires 'title'")
             return evolve_mod.record_proposal(sr, **payload)
         if not a.title:
             raise evolve_mod.EvolveError("usage", "record requires --title or --payload")
@@ -2445,6 +2455,7 @@ def run_evolve(a):
     if a.evcmd == "reject":
         return evolve_mod.reject(sr, a.id, by=a.by, suppress_days=a.suppress_days, reason=a.reason)
     if a.evcmd == "rollback":
+        os.chdir(Path.home())
         return evolve_mod.rollback_proposal(
             sr, a.ref, by=a.by, repo=feedback_mod._loome_source_checkout(), push=a.push
         )
