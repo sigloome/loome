@@ -1269,15 +1269,20 @@ def overview(conf: Any, sr: Path, db: Any, *, roots=None, limit: int | None = No
 
     issues = store.load_issues(sr)
     placed = {b["branch"]: ref for ref, i in issues.items() for b in i["sessions"] if b.get("branch")}
-    for binding in worktree_bind.load_bindings(sr).values():
-        bname = binding.get("branch")
-        bref = binding.get("iteration_ref") or binding.get("issue_ref") or binding.get("intake_ref")
-        if bname and bref:
-            placed.setdefault(bname, bref)
     path = default_db_path(sr)
     if path.is_file():
         placed.update({r["branch"]: r["intake_ref"] for r in RunStore(path, read_only=True).list_runs(limit=10 ** 6)
                        if r.get("branch") and r.get("intake_ref")})
+    for binding in worktree_bind.load_bindings(sr).values():
+        bname = binding.get("branch")
+        if not bname:
+            continue
+        iter_ref = binding.get("iteration_ref")
+        bref = iter_ref or binding.get("issue_ref") or binding.get("intake_ref")
+        if iter_ref:
+            placed[bname] = iter_ref
+        elif bref:
+            placed.setdefault(bname, bref)
     keys = [(k, e["ref"]) for e in entries for k in e.get("keys") or []]
     story_ref = {}
     for e in entries:  # a task-platform id is recorded as its short or its long form

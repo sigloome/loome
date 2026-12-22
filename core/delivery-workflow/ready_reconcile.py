@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -42,9 +44,10 @@ MAX_SUBJECTS = 20
 
 
 class ReconcileError(Exception):
-    def __init__(self, message: str, code: str = "state"):
+    def __init__(self, message: str, code: str = "state", **extra: Any):
         super().__init__(message)
         self.code = code
+        self.extra = extra or {}
 
 
 def _utcnow(now: dt.datetime | None = None) -> dt.datetime:
@@ -69,7 +72,8 @@ def _git(cwd: Path | str, *args: str, gitdir: Path | None = None, timeout: int =
     where = [f"--git-dir={gitdir}"] if gitdir else ["-C", str(cwd)]
     try:
         return subprocess.run(
-            ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *where, *args],
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+             "-c", "protocol.ext.allow=never", *where, *args],
             capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
             env=_git_env(), timeout=timeout,
         )
@@ -107,19 +111,39 @@ def _repo_from_worktree(wt: Path) -> Path | None:
     return common.parent if common.name == ".git" else common
 
 
+def _is_standalone_clone(wt: Path) -> bool:
+    """True when `wt` has its own `.git` directory rather than a linked worktree gitfile."""
+    gd = wt / ".git"
+    return gd.is_dir() and not gd.is_symlink()
+
+
 def _resolve_repo_for_run(
     row: dict,
     ap: dict,
     resolve_repo: Callable[[str], Path | None] | None = None,
 ) -> Path | None:
+    wt = row.get("worktree")
+    wt_p = Path(wt).expanduser() if isinstance(wt, str) and wt else None
+    wt_res = wt_p.resolve() if wt_p is not None and wt_p.is_dir() else None
+    wt_standalone = wt_res is not None and _is_standalone_clone(wt_res)
+
+    def _usable(cand: Path) -> Path | None:
+        if not cand.is_dir():
+            return None
+        if (_git(cand, "rev-parse", "--git-dir") or _failed()).returncode != 0:
+            return None
+        res = cand.resolve()
+        if wt_standalone and res == wt_res:
+            return None
+        return res
+
     for candidate in (ap.get("repo"),):
         if isinstance(candidate, str) and candidate:
-            p = Path(candidate).expanduser()
-            if p.is_dir() and (_git(p, "rev-parse", "--git-dir") or _failed()).returncode == 0:
-                return p.resolve()
-    wt = row.get("worktree")
-    if isinstance(wt, str) and wt and Path(wt).is_dir():
-        found = _repo_from_worktree(Path(wt))
+            found = _usable(Path(candidate).expanduser())
+            if found is not None:
+                return found
+    if wt_res is not None and not wt_standalone:
+        found = _repo_from_worktree(wt_res)
         if found is not None:
             return found
     item = ap.get("item") if isinstance(ap.get("item"), dict) else {}
@@ -127,8 +151,10 @@ def _resolve_repo_for_run(
     if resolve_repo is not None and repos:
         try:
             p = resolve_repo(repos[0])
-            if p is not None and Path(p).is_dir():
-                return Path(p).resolve()
+            if p is not None:
+                found = _usable(Path(p))
+                if found is not None:
+                    return found
         except Exception:  # noqa: BLE001
             pass
     return None
@@ -183,11 +209,13 @@ def _worktree_dirty(wt: Path) -> tuple[bool, list[str]]:
         return True, ["<unreadable>"]
     files = [line for line in proc.stdout.splitlines() if line.strip()]
     gd = _git(wt, "rev-parse", "--absolute-git-dir")
-    if gd is not None and gd.returncode == 0 and gd.stdout.strip():
-        own = Path(gd.stdout.strip())
-        for marker in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"):
-            if (own / marker).exists():
-                files.append(f"<in_progress:{marker}>")
+    if gd is None or gd.returncode != 0 or not gd.stdout.strip():
+        files.append("<gitdir_unreadable>")
+        return True, files
+    own = Path(gd.stdout.strip())
+    for marker in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"):
+        if (own / marker).exists():
+            files.append(f"<in_progress:{marker}>")
     return bool(files), files
 
 
@@ -281,11 +309,45 @@ class _WorkIndex:
 
 
 def _hitl_by_run(sr: Path) -> dict[str, list[dict]]:
-    by_run: dict[str, list[dict]] = {}
+    """Load HITL items grouped by `origin.run_id`. Fails closed on any unreadable or corrupt HITL store."""
+    hdir = hitl.hitl_dir(sr)
+    ipath = hitl.items_path(sr)
+    try:
+        hst = os.lstat(hdir)
+    except FileNotFoundError:
+        hst = None
+    except OSError as exc:
+        raise ReconcileError(f"cannot inspect HITL directory {hdir}: {exc}") from exc
+    if hst is not None:
+        if stat.S_ISLNK(hst.st_mode) or not stat.S_ISDIR(hst.st_mode):
+            raise ReconcileError(f"invalid HITL directory {hdir}")
+        try:
+            ist = os.lstat(ipath)
+        except FileNotFoundError:
+            ist = None
+        except OSError as exc:
+            raise ReconcileError(f"cannot inspect HITL store {ipath}: {exc}") from exc
+        if ist is not None:
+            if stat.S_ISLNK(ist.st_mode) or not stat.S_ISREG(ist.st_mode):
+                raise ReconcileError(f"invalid HITL store file {ipath}")
+            try:
+                with ipath.open("r", encoding="utf-8") as fh:
+                    for lineno, raw in enumerate(fh, 1):
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        ev = json.loads(line)
+                        if not isinstance(ev, dict) or not isinstance(ev.get("id"), str) or not isinstance(ev.get("set"), dict):
+                            raise ReconcileError(f"corrupt HITL event at {ipath}:{lineno}")
+            except ReconcileError:
+                raise
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise ReconcileError(f"cannot read HITL store {ipath}: {exc}") from exc
     try:
         items = hitl.list_items(sr, status=None)
-    except Exception:  # noqa: BLE001
-        return by_run
+    except Exception as exc:  # noqa: BLE001 - fail closed so open HITL items are never bypassed
+        raise ReconcileError(f"cannot load HITL items: {type(exc).__name__}: {exc}") from exc
+    by_run: dict[str, list[dict]] = {}
     for item in items:
         if hitl.is_notice(item):
             continue
@@ -347,6 +409,51 @@ def _decision_context(
     }
 
 
+def _commit_reachable_in_repo(repo: Path, sha: str, *, exclude_branch: str | None = None) -> bool:
+    """True when `sha` exists in `repo` and is reachable from a surviving ref (other than `exclude_branch`)."""
+    chk = _git(repo, "cat-file", "-e", f"{sha}^{{commit}}")
+    if chk is None or chk.returncode != 0:
+        return False
+    refs = _git(repo, "for-each-ref", "--contains", sha, "--format=%(refname)")
+    if refs is None or refs.returncode != 0:
+        return False
+    excluded = f"refs/heads/{exclude_branch}" if exclude_branch else None
+    return any(ln.strip() and ln.strip() != excluded for ln in refs.stdout.splitlines())
+
+
+def _save_clone_head_backup(repo: Path, clone: Path, run_id: str, clone_head: str) -> str:
+    """Fetch `clone`'s HEAD into a private ref in distinct surviving `repo` and verify it."""
+    if repo.resolve() == clone.resolve():
+        raise ReconcileError("cannot save standalone clone backup into itself")
+    gd = clone / ".git"
+    if gd.is_symlink() or not gd.is_dir():
+        raise ReconcileError("standalone clone .git is not a plain directory")
+    for here, dirs, files in os.walk(gd):
+        for name in (*dirs, *files):
+            if os.path.islink(os.path.join(here, name)):
+                raise ReconcileError(f"refusing symlink inside clone .git: {name}")
+    base = SAVED_READY_PREFIX + _slug(run_id)
+    for n in range(1, 20):
+        ref = base if n == 1 else f"{base}-{n}"
+        existing = _git(repo, "rev-parse", "--verify", "-q", ref)
+        if existing is not None and existing.returncode == 0:
+            if existing.stdout.strip() == clone_head:
+                return ref
+            continue
+        fetched = _git(
+            repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+            "--no-recurse-submodules", str(clone), f"HEAD:{ref}",
+            timeout=120,
+        )
+        verify = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+        if fetched is not None and fetched.returncode == 0 and verify is not None and verify.stdout.strip() == clone_head:
+            return ref
+        raise ReconcileError(
+            f"failed to fetch clone HEAD into {ref}: {(fetched.stderr if fetched else '').strip()[:200]}"
+        )
+    raise ReconcileError(f"could not find unused backup ref under {base}")
+
+
 def _save_ready_backup(repo: Path, run_id: str, sha: str) -> str:
     base = SAVED_READY_PREFIX + _slug(run_id)
     for n in range(1, 20):
@@ -388,12 +495,31 @@ def _delete_branch_safely(repo: Path, branch: str, *, ancestor_ref: str | None =
     return proc is not None and proc.returncode == 0
 
 
-def _pending_messages(sr: Path, run_id: str) -> int:
-    inbox = Path(sr) / "autopilot" / "inbox" / hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:20]
+def _pending_messages(sr: Path, run_id: str) -> int | None:
+    """Count queued inbox messages for `run_id`. Returns None (fail closed) on unreadable/symlinked inbox."""
+    inbox_root = Path(sr) / "autopilot" / "inbox"
+    inbox = inbox_root / hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:20]
+    for check in (inbox_root, inbox):
+        try:
+            st = os.lstat(check)
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return None
     try:
-        return sum(1 for p in inbox.glob("*.msg") if p.is_file() and not p.is_symlink())
+        count = 0
+        with os.scandir(inbox) as it:
+            for entry in it:
+                if entry.name.endswith(".msg"):
+                    if entry.is_symlink():
+                        return None
+                    if entry.is_file(follow_symlinks=False):
+                        count += 1
+        return count
     except OSError:
-        return 0
+        return None
 
 
 def _inspect_run(
@@ -421,14 +547,18 @@ def _inspect_run(
 
     branch_sha: str | None = None
     branch_exists = False
+    branch_absent = False
     if repo is not None and branch:
         bp = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}")
         if bp is not None and bp.returncode == 0 and bp.stdout.strip():
             branch_exists = True
             branch_sha = bp.stdout.strip()
+        elif bp is not None and bp.returncode == 1:
+            branch_absent = True
 
     wt_is_main = False
     wt_is_linked = False
+    wt_is_standalone = bool(wt_exists and wt_path is not None and _is_standalone_clone(wt_path))
     is_dirty = False
     dirty_files: list[str] = []
     if wt_exists and wt_path is not None:
@@ -455,13 +585,13 @@ def _inspect_run(
         or work_info.get("iteration_status") in SETTLED_WORK_STATUSES
     )
 
-    can_verify_absent = (wt_path is not None) or (repo is not None)
-    if pending_msgs > 0:
+    open_non_h4 = [i for i in open_hitl if i.get("gate") != "H4"]
+    if pending_msgs is None or pending_msgs > 0:
         classification = "undecided"
-    elif can_verify_absent and not wt_exists and not branch_exists:
+    elif repo is not None and branch_absent and not wt_exists:
         classification = "ghost" if not open_hitl else "undecided"
     elif branch_exists and is_merged:
-        classification = "merged"
+        classification = "merged" if not open_non_h4 else "undecided"
     elif work_settled and not open_hitl:
         classification = "cancelled"
     else:
@@ -480,6 +610,7 @@ def _inspect_run(
         "wt_exists": wt_exists,
         "wt_is_main": wt_is_main,
         "wt_is_linked": wt_is_linked,
+        "wt_is_standalone": wt_is_standalone,
         "is_dirty": is_dirty,
         "dirty_files": dirty_files,
         "target_refs": target_refs,
@@ -526,6 +657,15 @@ def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime
             "worktree_preserved": True,
         }
 
+    # Before saving a backup or removing any non-main worktree/clone, require a distinct surviving repo.
+    if info["wt_exists"] and wt_path is not None and not info["wt_is_main"]:
+        if repo is None or repo.resolve() == wt_path.resolve():
+            return "skipped", {
+                **base_entry,
+                "reason": "no_distinct_repo",
+                "worktree_preserved": True,
+            }
+
     saved_ref: str | None = None
     if repo is not None and info["branch_exists"] and branch_sha:
         head_anc = _git(repo, "merge-base", "--is-ancestor", branch_sha, "HEAD")
@@ -538,6 +678,7 @@ def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime
                 return "skipped", {**base_entry, "reason": "backup_failed", "error": str(exc)}
 
     worktree_removed = False
+    clone_saved_ref: str | None = None
     if info["wt_exists"] and wt_path is not None and not info["wt_is_main"]:
         if info["wt_is_linked"] and repo is not None:
             rm = _git(repo, "worktree", "remove", str(wt_path))
@@ -550,6 +691,44 @@ def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime
                 }
             worktree_removed = True
         elif _is_autopilot_clone(sr, str(wt_path)):
+            if not info["wt_is_standalone"]:
+                return "skipped", {
+                    **base_entry,
+                    "reason": "clone_unreadable",
+                    "worktree_preserved": True,
+                    **({"saved_ref": saved_ref} if saved_ref else {}),
+                }
+            hp = _git(wt_path, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+            if hp is None or hp.returncode != 0 or not hp.stdout.strip():
+                return "skipped", {
+                    **base_entry,
+                    "reason": "clone_head_unreadable",
+                    "worktree_preserved": True,
+                    **({"saved_ref": saved_ref} if saved_ref else {}),
+                }
+            clone_head = hp.stdout.strip()
+            if not _commit_reachable_in_repo(repo, clone_head, exclude_branch=branch):
+                try:
+                    clone_saved = _save_clone_head_backup(repo, wt_path, run_id, clone_head)
+                except ReconcileError as exc:
+                    return "skipped", {
+                        **base_entry,
+                        "reason": "clone_backup_failed",
+                        "error": str(exc),
+                        "worktree_preserved": True,
+                        **({"saved_ref": saved_ref} if saved_ref else {}),
+                    }
+                if not _commit_reachable_in_repo(repo, clone_head, exclude_branch=branch):
+                    return "skipped", {
+                        **base_entry,
+                        "reason": "clone_backup_unverified",
+                        "worktree_preserved": True,
+                        **({"saved_ref": saved_ref or clone_saved} if (saved_ref or clone_saved) else {}),
+                    }
+                if saved_ref is None:
+                    saved_ref = clone_saved
+                elif clone_saved != saved_ref:
+                    clone_saved_ref = clone_saved
             shutil.rmtree(wt_path, ignore_errors=True)
             if wt_path.exists():
                 return "skipped", {
@@ -576,6 +755,8 @@ def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime
         ap["merge_reason"] = info["merge_reason"]
     if saved_ref:
         ap["saved_ref"] = saved_ref
+    if clone_saved_ref:
+        ap["clone_saved_ref"] = clone_saved_ref
     if worktree_removed:
         ap["cleaned"] = True
 
@@ -599,6 +780,7 @@ def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime
         "worktree_removed": worktree_removed,
         "branch_deleted": branch_deleted,
         **({"saved_ref": saved_ref} if saved_ref else {}),
+        **({"clone_saved_ref": clone_saved_ref} if clone_saved_ref else {}),
         **({"closed_hitl": closed_hitl} if closed_hitl else {}),
     }
 
@@ -653,7 +835,9 @@ def reconcile(
                 info["work_info"], info["hitl_status"], info["hitl_ids"],
                 info["wt_exists"], info["branch_exists"], info["dirty_files"],
             )
-            if info["pending_messages"]:
+            if info["pending_messages"] is None:
+                ctx["pending_messages_unreadable"] = True
+            elif info["pending_messages"]:
                 ctx["pending_messages"] = info["pending_messages"]
             undecided.append({
                 "run_id": info["run_id"],
@@ -681,6 +865,12 @@ def reconcile(
                 entry["would_skip"] = "dirty_worktree"
                 entry["dirty_files"] = info["dirty_files"]
                 skipped.append({**entry, "reason": "dirty_worktree", "worktree_preserved": True})
+                counts["skipped"] += 1
+            elif info["wt_exists"] and not info["wt_is_main"] and (
+                info["repo"] is None or info["repo"].resolve() == info["wt_path"].resolve()
+            ):
+                entry["would_skip"] = "no_distinct_repo"
+                skipped.append({**entry, "reason": "no_distinct_repo", "worktree_preserved": True})
                 counts["skipped"] += 1
             else:
                 would_archive.append(entry)

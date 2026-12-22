@@ -315,6 +315,169 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(out3["ready_reconcile"]["archived"], ["run-ghost-ap2"])
         self.assertEqual(self._store().get_run("run-ghost-ap2")["status"], "done")
 
+    def test_unresolved_repo_or_git_error_never_classifies_as_ghost(self):
+        # 1) repo cannot be resolved (repo path missing, worktree missing) -> must stay undecided
+        self._store().create_run(
+            "run-no-repo", kind="background", status="ready",
+            branch="autopilot/no-repo", worktree=str(self.tmp / "missing-wt-norepo"),
+            start_args={"autopilot": {"repo": str(self.tmp / "deleted-repo")}},
+        )
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res["counts"]["ghost"], 0)
+        self.assertEqual(res["counts"]["undecided"], 1)
+        self.assertEqual(res["counts"]["archived"], 0)
+        self.assertEqual(self._store().get_run("run-no-repo")["status"], "ready")
+
+        # 2) git rev-parse fails with error code 128 or times out (None) -> must stay undecided
+        self._add_ready_run("run-git-err", branch="autopilot/err-branch", worktree=str(self.tmp / "missing-wt-err"))
+        orig_git = ready_reconcile._git
+
+        def fake_git(cwd, *args, **kw):
+            if args[:3] == ("rev-parse", "--verify", "-q") and "refs/heads/autopilot/err-branch" in args[3]:
+                return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: corrupt object")
+            return orig_git(cwd, *args, **kw)
+
+        with mock.patch.object(ready_reconcile, "_git", side_effect=fake_git):
+            res_err = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res_err["counts"]["ghost"], 0)
+        self.assertEqual(res_err["counts"]["archived"], 0)
+        self.assertEqual(self._store().get_run("run-git-err")["status"], "ready")
+
+        def fake_timeout(cwd, *args, **kw):
+            if args[:3] == ("rev-parse", "--verify", "-q") and "refs/heads/autopilot/err-branch" in args[3]:
+                return None
+            return orig_git(cwd, *args, **kw)
+
+        with mock.patch.object(ready_reconcile, "_git", side_effect=fake_timeout):
+            res_to = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res_to["counts"]["ghost"], 0)
+        self.assertEqual(res_to["counts"]["archived"], 0)
+        self.assertEqual(self._store().get_run("run-git-err")["status"], "ready")
+
+    def test_merged_run_with_open_non_h4_hitl_stays_undecided(self):
+        wt = self._add_worktree("autopilot/merged-with-gate")
+        self._commit(wt, "gate.txt", "ok\n", "merged commit")
+        self.git(self.repo, "merge", "--ff-only", "autopilot/merged-with-gate")
+        self.git(self.repo, "push", "-q", "origin", "main")
+
+        self._add_ready_run("run-merged-gate", branch="autopilot/merged-with-gate", worktree=str(wt))
+        gate_item = hitl.open_item(
+            self.sr,
+            hitl_type="permission_admin",
+            title="Pending GATE denial",
+            choices=["do not"],
+            gate="GATE",
+            hard_gate=True,
+            origin={"kind": "run", "mode": "question", "run_id": "run-merged-gate"},
+        )
+
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res["counts"]["merged"], 0)
+        self.assertEqual(res["counts"]["undecided"], 1)
+        self.assertEqual(res["counts"]["archived"], 0)
+        self.assertTrue(wt.is_dir())
+        self.assertEqual(self._store().get_run("run-merged-gate")["status"], "ready")
+        self.assertEqual(hitl.get(self.sr, gate_item["id"])["status"], "open")
+
+    def test_standalone_autopilot_clone_protects_unique_commits_and_requires_distinct_repo(self):
+        it = self.db.add("iteration", {"title": "Cancelled clone work", "status": "cancelled", "project": "demo"}, key="IT-clone")["record"]
+        inc = self.db.add("intake", {"title": "Cancelled clone intake", "status": "linked", "work_items": [it["id"]]}, key="IN-clone")["record"]
+        ap_wts = self.sr / "autopilot" / "worktrees"
+        ap_wts.mkdir(parents=True)
+
+        # Case A: standalone clone with NO distinct surviving repo (repo missing / points to clone itself) -> preserved!
+        clone_nodist = ap_wts / "app-nodist"
+        subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", str(self.repo), str(clone_nodist)],
+                       check=True, env=self.env)
+        self.git(clone_nodist, "checkout", "-q", "-b", "autopilot/clone-nodist")
+        self._commit(clone_nodist, "only-here.txt", "unique\n", "unique commit without distinct repo")
+        self._store().create_run(
+            "run-clone-nodist", kind="background", status="ready", intake_ref=inc["id"],
+            branch="autopilot/clone-nodist", worktree=str(clone_nodist),
+            start_args={"autopilot": {"repo": str(clone_nodist)}},
+        )
+        res_a = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res_a["counts"]["archived"], 0)
+        self.assertEqual(res_a["counts"]["skipped"], 1)
+        self.assertEqual(res_a["skipped"][0]["reason"], "no_distinct_repo")
+        self.assertTrue(res_a["skipped"][0]["worktree_preserved"])
+        self.assertTrue(clone_nodist.is_dir())
+        self.assertEqual(self._store().get_run("run-clone-nodist")["status"], "ready")
+
+        # Case B: standalone clone WITH distinct surviving repo and unique commit only in clone ->
+        # fetches & saves commit into repo's refs/loome/saved/ready/<run_id> BEFORE deleting clone!
+        clone_uniq = ap_wts / "app-uniq"
+        subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", str(self.repo), str(clone_uniq)],
+                       check=True, env=self.env)
+        self.git(clone_uniq, "checkout", "-q", "-b", "autopilot/clone-uniq")
+        unique_sha = self._commit(clone_uniq, "precious.txt", "precious work\n", "unique commit in clone")
+        self._add_ready_run("run-clone-uniq", branch="autopilot/clone-uniq", worktree=str(clone_uniq),
+                            intake_ref=inc["id"], repo=self.repo)
+        res_b = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        archived_ids = [a["run_id"] for a in res_b["archived"]]
+        self.assertEqual(archived_ids, ["run-clone-uniq"])
+        entry = res_b["archived"][0]
+        self.assertTrue(entry["worktree_removed"])
+        self.assertFalse(clone_uniq.exists())
+        self.assertEqual(entry["saved_ref"], "refs/loome/saved/ready/run-clone-uniq")
+        self.assertEqual(self.git(self.repo, "rev-parse", entry["saved_ref"]), unique_sha)
+        # Case A is STILL untouched!
+        self.assertTrue(clone_nodist.is_dir())
+
+    def test_corrupt_or_unreadable_hitl_store_fails_closed_and_cli_emits_clean_error(self):
+        self._add_ready_run("run-ghost-failclosed", branch="autopilot/gone-fc", worktree=str(self.tmp / "missing-fc"))
+        hitl_file = hitl.items_path(self.sr)
+        hitl_file.parent.mkdir(parents=True, exist_ok=True)
+        hitl_file.write_text("{corrupt-json-line\n", encoding="utf-8")
+
+        # Library call fails closed: raises ReconcileError, archives 0
+        with self.assertRaises(ready_reconcile.ReconcileError):
+            ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(self._store().get_run("run-ghost-failclosed")["status"], "ready")
+
+        # CLI call emits clean JSON error envelope (no AttributeError on exc.extra)
+        err = self.cli("branches", "reconcile", "--apply", rc=1)
+        self.assertFalse(err["ok"])
+        self.assertEqual(err["error"]["code"], "state")
+        self.assertIn("HITL", err["error"]["message"])
+        self.assertEqual(self._store().get_run("run-ghost-failclosed")["status"], "ready")
+
+        # Unreadable hitl/items.jsonl also fails closed (non-root)
+        if os.geteuid() != 0:
+            hitl_file.write_text("", encoding="utf-8")
+            hitl_file.chmod(0o000)
+            try:
+                with self.assertRaises(ready_reconcile.ReconcileError):
+                    ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+                self.assertEqual(self._store().get_run("run-ghost-failclosed")["status"], "ready")
+            finally:
+                hitl_file.chmod(0o600)
+
+    def test_pending_messages_fails_closed_on_oserror_and_periodic_cfg_rejects_bool(self):
+        # _pending_messages fails closed on symlinked inbox dir -> stays undecided
+        self._add_ready_run("run-inbox-err", branch="autopilot/gone-inbox", worktree=str(self.tmp / "missing-inbox"))
+        import hashlib
+        inbox_root = self.sr / "autopilot" / "inbox"
+        inbox_root.mkdir(parents=True, exist_ok=True)
+        run_inbox = inbox_root / hashlib.sha256(b"run-inbox-err").hexdigest()[:20]
+        outside = self.tmp / "outside-inbox"
+        outside.mkdir()
+        run_inbox.symlink_to(outside)
+
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res["counts"]["undecided"], 1)
+        self.assertEqual(res["counts"]["archived"], 0)
+        self.assertTrue(res["undecided"][0]["context"].get("pending_messages_unreadable"))
+
+        # autopilot._periodic_cfg rejects bool for interval_s
+        enabled, interval = autopilot._periodic_cfg(
+            {"ready_reconcile": {"enabled": True, "interval_s": True}, "ready_reconcile_interval_s": False},
+            "ready_reconcile",
+            3600,
+        )
+        self.assertTrue(enabled)
+        self.assertEqual(interval, 3600.0)
+
 
 if __name__ == "__main__":
     unittest.main()

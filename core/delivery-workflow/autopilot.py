@@ -2501,10 +2501,11 @@ def _periodic_cfg(cfg: dict, key: str, default_interval_s: int) -> tuple[bool, f
     elif isinstance(section, dict):
         if section.get("enabled") is False:
             enabled = False
-        if isinstance(section.get("interval_s"), (int, float)):
-            interval_s = float(section["interval_s"])
+        val = section.get("interval_s")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            interval_s = float(val)
     override = cfg.get(f"{key}_interval_s")
-    if isinstance(override, (int, float)):
+    if isinstance(override, (int, float)) and not isinstance(override, bool):
         interval_s = float(override)
     return enabled, interval_s
 

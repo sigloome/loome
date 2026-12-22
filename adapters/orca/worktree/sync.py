@@ -241,6 +241,38 @@ def sync_worktree_metadata(
     return res
 
 
+def sync(binding: dict[str, Any]) -> dict[str, Any]:
+    """Adapter hook entry point for `worktree_bind.sync_worktree_metadata`."""
+    if not isinstance(binding, dict):
+        return {"ok": True, "skipped": True, "reason": "invalid_binding", "changed": False}
+    raw_wt = binding.get("worktree") or binding.get("path")
+    worktree = raw_wt.strip() if isinstance(raw_wt, str) and raw_wt.strip() else None
+    if not worktree:
+        return {"ok": True, "skipped": True, "reason": "no_worktree", "changed": False}
+
+    def _str(key: str) -> str | None:
+        val = binding.get(key)
+        return val.strip() if isinstance(val, str) and val.strip() else None
+
+    issue_url = _str("issue_url") or _str("issue_ref")
+    mr_url = _str("mr_url")
+    title = _str("title") or _str("display_name")
+    if not (issue_url or mr_url or title):
+        return {"ok": True, "skipped": True, "reason": "nothing_to_sync", "changed": False}
+
+    orca_bin = resolve_orca_bin(binding.get("orca_bin"))
+    if not orca_bin:
+        return {"ok": True, "skipped": True, "reason": "orca_not_found", "changed": False}
+
+    return sync_worktree_metadata(
+        worktree,
+        issue_url=issue_url,
+        mr_url=mr_url,
+        title=title,
+        orca_bin=orca_bin,
+    )
+
+
 def attach_references(
     worktree: str | Path,
     urls: list[str] | tuple[str, ...],

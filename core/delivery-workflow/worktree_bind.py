@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -32,9 +33,10 @@ CLOSED_RUN_STATUSES = frozenset({"done", "cancelled"})
 
 
 class WorktreeBindError(Exception):
-    def __init__(self, message: str, code: str = "invalid"):
+    def __init__(self, message: str, code: str = "invalid", **extra: Any):
         super().__init__(message)
         self.code = code
+        self.extra = extra or {}
 
 
 def _now_iso(now: dt.datetime | None = None) -> str:
@@ -76,12 +78,26 @@ def _lock(sr: Path | str):
 
 
 def _write_private(path: Path, data: dict) -> None:
+    if path.parent.is_symlink():
+        raise WorktreeBindError(f"refusing to write under symlink directory: {path.parent}", "security")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(data, ensure_ascii=False, indent=1) + "\n")
-    os.replace(tmp, path)
+    if path.is_symlink():
+        raise WorktreeBindError(f"refusing to overwrite symlink target: {path}", "security")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False, indent=1) + "\n")
+        if path.is_symlink():
+            raise WorktreeBindError(f"refusing to overwrite symlink target: {path}", "security")
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def load_bindings(sr: Path | str) -> dict[str, dict[str, Any]]:
@@ -150,18 +166,40 @@ def _load_adapter_module(path: Path):
 def sync_worktree_metadata(binding: dict[str, Any], *, adapters_root: Path | None = None) -> list[dict[str, Any]]:
     """Best-effort metadata sync via dynamically discovered `adapters/*/worktree/sync.py` hooks."""
     root = Path(adapters_root) if adapters_root else Path(os.environ.get(ADAPTERS_ENV) or LOOME_ROOT / "adapters")
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
+        return []
+    try:
+        root_res = root.resolve()
+    except OSError:
         return []
     results: list[dict[str, Any]] = []
-    for path in sorted(p for p in root.glob("*/worktree/sync.py") if p.is_file()):
-        adapter = path.parent.parent.name
+    for path in sorted(root.glob("*/worktree/sync.py")):
+        worktree_dir = path.parent
+        adapter_dir = worktree_dir.parent
+        if adapter_dir.is_symlink() or worktree_dir.is_symlink() or path.is_symlink() or not path.is_file():
+            continue
         try:
-            mod = _load_adapter_module(path)
+            resolved = path.resolve()
+            if not (
+                resolved.is_relative_to(root_res)
+                and worktree_dir.resolve().is_relative_to(root_res)
+                and adapter_dir.resolve().is_relative_to(root_res)
+            ):
+                continue
+        except OSError:
+            continue
+        adapter = adapter_dir.name
+        try:
+            mod = _load_adapter_module(resolved)
             fn = getattr(mod, "sync", None) if mod is not None else None
             if not callable(fn):
                 continue
             res = fn(dict(binding))
-            results.append({"adapter": adapter, "ok": True, "result": res})
+            ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
+            entry: dict[str, Any] = {"adapter": adapter, "ok": ok, "result": res}
+            if not ok and isinstance(res, dict) and res.get("error"):
+                entry["error"] = res["error"]
+            results.append(entry)
         except Exception as exc:  # noqa: BLE001 - best-effort adapter hook never blocks core workflow
             results.append({"adapter": adapter, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
     return results

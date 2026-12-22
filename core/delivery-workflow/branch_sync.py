@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +24,10 @@ STATUS_REL = ("branches", "sync-status.json")
 
 
 class BranchSyncError(Exception):
-    def __init__(self, message: str, code: str = "state"):
+    def __init__(self, message: str, code: str = "state", **extra: Any):
         super().__init__(message)
         self.code = code
+        self.extra = extra or {}
 
 
 def _utcnow(now: dt.datetime | None = None) -> dt.datetime:
@@ -56,12 +58,26 @@ def _git(cwd: Path | str, *args: str, timeout: int = DEFAULT_FETCH_TIMEOUT_S) ->
 
 
 def _write_private(path: Path, data: dict) -> None:
+    if path.parent.is_symlink():
+        raise OSError(f"refusing to write under symlink directory: {path.parent}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(data, ensure_ascii=False, indent=1) + "\n")
-    os.replace(tmp, path)
+    if path.is_symlink():
+        raise OSError(f"refusing to overwrite symlink target: {path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False, indent=1) + "\n")
+        if path.is_symlink():
+            raise OSError(f"refusing to overwrite symlink target: {path}")
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def status_path(sr: Path | str) -> Path:
@@ -143,11 +159,12 @@ def _is_dirty(wt: Path) -> bool:
     if st is None or st.returncode != 0 or st.stdout.strip():
         return True
     gd = _git(wt, "rev-parse", "--absolute-git-dir", timeout=10)
-    if gd is not None and gd.returncode == 0 and gd.stdout.strip():
-        own = Path(gd.stdout.strip())
-        for marker in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"):
-            if (own / marker).exists():
-                return True
+    if gd is None or gd.returncode != 0 or not gd.stdout.strip():
+        return True
+    own = Path(gd.stdout.strip())
+    for marker in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"):
+        if (own / marker).exists():
+            return True
     return False
 
 
@@ -253,6 +270,23 @@ def sync_repo(
         entry["status"] = "diverged"
         return entry
 
+    def _synced_summary(method: str) -> dict[str, Any]:
+        new_p = _git(repo_path, "rev-parse", "--verify", "-q", f"{local_ref}^{{commit}}", timeout=10)
+        to_sha = (
+            new_p.stdout.strip()
+            if new_p is not None and new_p.returncode == 0 and new_p.stdout.strip()
+            else remote_sha
+        )
+        cnt_p = _git(repo_path, "rev-list", "--count", f"{local_sha}..{to_sha}", timeout=10)
+        synced = (
+            int(cnt_p.stdout.strip())
+            if cnt_p is not None and cnt_p.returncode == 0 and cnt_p.stdout.strip().isdigit()
+            else behind
+        )
+        entry.update(status="synced", updated=True, method=method,
+                     from_sha=local_sha, to_sha=to_sha, commits_synced=synced, behind=0)
+        return entry
+
     # Strictly behind > 0 and ahead == 0 (fast-forwardable).
     checked_wt = _checked_out_worktree(repo_path, default)
     if checked_wt is not None:
@@ -267,9 +301,7 @@ def sync_repo(
             entry["status"] = "ff_failed"
             entry["error"] = ((merged.stderr if merged else "") or "merge --ff-only failed").strip()[:200]
             return entry
-        entry.update(status="synced", updated=True, method="merge_ff_only",
-                     from_sha=local_sha, to_sha=remote_sha, commits_synced=behind, behind=0)
-        return entry
+        return _synced_summary("merge_ff_only")
 
     # Default branch is NOT checked out anywhere: update ref directly without touching working tree.
     if check_only:
@@ -281,9 +313,7 @@ def sync_repo(
         entry["status"] = "ff_failed"
         entry["error"] = ((upd.stderr if upd else "") or "fetch refspec ff-only failed").strip()[:200]
         return entry
-    entry.update(status="synced", updated=True, method="fetch_refspec",
-                 from_sha=local_sha, to_sha=remote_sha, commits_synced=behind, behind=0)
-    return entry
+    return _synced_summary("fetch_refspec")
 
 
 def sync_all(

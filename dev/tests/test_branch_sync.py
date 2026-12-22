@@ -215,6 +215,43 @@ class BranchSyncTests(unittest.TestCase):
         self.assertIsNotNone(out3["branch_sync"])
         self.assertEqual(self.git(local, "rev-parse", "main"), remote_tip2)
 
+    def test_safety_guards_is_dirty_symlink_write_and_error_envelope(self):
+        local, _, _ = self._make_pair("r7")
+        # _is_dirty fails closed when rev-parse --absolute-git-dir fails
+        orig_git = branch_sync._git
+
+        def fail_gitdir(cwd, *args, **kw):
+            if args[:2] == ("rev-parse", "--absolute-git-dir"):
+                return subprocess.CompletedProcess(["git", *args], 128, "", "fatal")
+            return orig_git(cwd, *args, **kw)
+
+        with mock.patch.object(branch_sync, "_git", side_effect=fail_gitdir):
+            self.assertTrue(branch_sync._is_dirty(local))
+
+        # _write_private refuses symlink target
+        victim = self.tmp / "victim-sync.json"
+        victim.write_text("keep\n", encoding="utf-8")
+        st_path = branch_sync.status_path(self.sr)
+        st_path.parent.mkdir(parents=True, exist_ok=True)
+        st_path.symlink_to(victim)
+        with self.assertRaises(OSError):
+            branch_sync._write_private(st_path, {"ok": True})
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep\n")
+
+        # BranchSyncError has .extra and delivery.main emits clean JSON error envelope
+        err = branch_sync.BranchSyncError("sync broken", "usage", repo="r7")
+        self.assertEqual(err.extra, {"repo": "r7"})
+        import io
+        import delivery as delivery_mod
+        buf = io.StringIO()
+        with mock.patch.object(branch_sync, "sync_all", side_effect=err), mock.patch("sys.stdout", buf):
+            rc = delivery_mod.main(["branches", "sync"])
+        self.assertEqual(rc, 2)
+        payload = json.loads(buf.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "usage")
+        self.assertEqual(payload["error"]["repo"], "r7")
+
 
 if __name__ == "__main__":
     unittest.main()

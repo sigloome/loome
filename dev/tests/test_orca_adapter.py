@@ -230,6 +230,35 @@ class OrcaWorktreeSyncTests(unittest.TestCase):
         self.assertFalse(missing["ok"])
         self.assertEqual(missing["error"], "orca_not_found")
 
+    def test_sync_hook_contract_delegates_and_skips_cleanly(self):
+        # Missing worktree -> skipped cleanly
+        self.assertEqual(self.sync.sync({"title": "No path"})["skipped"], True)
+        # No URL/title -> skipped cleanly
+        self.assertEqual(self.sync.sync({"path": "/tmp/wt-a", "orca_bin": str(self.stub)})["reason"], "nothing_to_sync")
+        # Unavailable orca -> skipped cleanly (not an error)
+        unavail = self.sync.sync({"path": "/tmp/wt-a", "issue_ref": "IT-1", "orca_bin": str(self.tmp / "nope")})
+        self.assertTrue(unavail["ok"])
+        self.assertTrue(unavail["skipped"])
+        self.assertEqual(unavail["reason"], "orca_not_found")
+
+        # Delegates with worktree/path, issue_url/issue_ref, mr_url, title
+        res = self.sync.sync({
+            "path": "/tmp/wt-hook",
+            "issue_url": "https://gitlab.example/org/proj/-/issues/12",
+            "mr_url": "https://gitlab.example/org/proj/-/merge_requests/34",
+            "title": "Hook Sync",
+            "orca_bin": str(self.stub),
+        })
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["changed"])
+        self.assertEqual(res["worktree"], "path:/tmp/wt-hook")
+        calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls[-1][:4], ["worktree", "set", "--worktree", "path:/tmp/wt-hook"])
+        self.assertIn("--display-name", calls[-1])
+        self.assertIn("Hook Sync", calls[-1])
+        self.assertIn("--gitlab-issue", calls[-1])
+        self.assertIn("--gitlab-mr", calls[-1])
+
 
 class OrcaBrowserVerifyTests(unittest.TestCase):
     def setUp(self):

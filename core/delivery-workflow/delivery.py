@@ -2721,7 +2721,8 @@ def main(argv=None) -> int:
             autopilot_mod.AutopilotError, stops_mod.StopsError,
             ready_reconcile_mod.ReconcileError, worktree_bind_mod.WorktreeBindError,
             branch_sync_mod.BranchSyncError) as exc:
-        emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
+        extra = getattr(exc, "extra", None) or {}
+        emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **extra}})
         if exc.code in ("lease_held", "lease_needed"):
             return EXIT_CONFLICT
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR

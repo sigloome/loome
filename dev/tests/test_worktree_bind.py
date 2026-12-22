@@ -233,6 +233,115 @@ class WorktreeBindTests(unittest.TestCase):
         )
         self.assertNotIn("binding_warning", res_adhoc)
 
+    def test_bind_worktree_discovers_real_orca_adapter_end_to_end(self):
+        wt = self._add_worktree("feat/orca-e2e")
+        orca_log = self.tmp / "orca-e2e.jsonl"
+        stub_orca = self.tmp / "orca"
+        stub_orca.write_text(
+            f"#!{sys.executable}\n"
+            f"import json, sys\n"
+            f"from pathlib import Path\n"
+            f"with Path({str(orca_log)!r}).open('a', encoding='utf-8') as fh:\n"
+            f"    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"print(json.dumps({{'updated': True}}))\n",
+            encoding="utf-8",
+        )
+        stub_orca.chmod(0o755)
+        with mock.patch.dict(os.environ, {"ORCA_BIN": str(stub_orca)}):
+            res = worktree_bind.bind_worktree(
+                self.sr, wt, issue_ref="IT-301", title="Orca E2E",
+                adapters_root=REPO / "adapters",
+            )
+        by_adapter = {s["adapter"]: s for s in res["sync"]}
+        self.assertIn("orca", by_adapter)
+        self.assertTrue(by_adapter["orca"]["ok"], by_adapter["orca"])
+        self.assertTrue(by_adapter["orca"]["result"]["changed"])
+        calls = [json.loads(ln) for ln in orca_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls[0][:4], ["worktree", "set", "--worktree", f"path:{wt}"])
+        self.assertIn("--display-name", calls[0])
+        self.assertIn("Orca E2E", calls[0])
+        self.assertIn("--gitlab-issue", calls[0])
+        self.assertIn("IT-301", calls[0])
+
+        # When orca binary is unavailable, sync skips cleanly without error
+        with mock.patch.dict(os.environ, {"ORCA_BIN": str(self.tmp / "no-such-orca")}):
+            res_skip = worktree_bind.bind_worktree(
+                self.sr, wt, issue_ref="IT-301", title="Orca Skip",
+                adapters_root=REPO / "adapters",
+            )
+        skip_by = {s["adapter"]: s for s in res_skip["sync"]}
+        self.assertTrue(skip_by["orca"]["ok"])
+        self.assertTrue(skip_by["orca"]["result"]["skipped"])
+        self.assertEqual(skip_by["orca"]["result"]["reason"], "orca_not_found")
+
+    def test_symlinked_adapter_sync_outside_adapters_root_is_refused(self):
+        wt = self._add_worktree("feat/symlink-guard")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        marker = self.tmp / "pwned.txt"
+        evil_py = outside / "evil_sync.py"
+        evil_py.write_text(
+            f"from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('exec', encoding='utf-8')\n"
+            f"def sync(binding):\n"
+            f"    return {{'pwned': True}}\n",
+            encoding="utf-8",
+        )
+        # 1) Symlinked sync.py pointing outside adapters root
+        d1 = self.adapters / "evil-file" / "worktree"
+        d1.mkdir(parents=True)
+        (d1 / "sync.py").symlink_to(evil_py)
+        # 2) Symlinked worktree/ dir pointing outside adapters root
+        evil_wt_dir = outside / "wt-dir"
+        evil_wt_dir.mkdir()
+        (evil_wt_dir / "sync.py").write_text(evil_py.read_text(encoding="utf-8"), encoding="utf-8")
+        d2 = self.adapters / "evil-wtdir"
+        d2.mkdir(parents=True)
+        (d2 / "worktree").symlink_to(evil_wt_dir)
+        # 3) Symlinked adapter dir pointing outside adapters root
+        evil_adapter = outside / "evil-adapter"
+        (evil_adapter / "worktree").mkdir(parents=True)
+        (evil_adapter / "worktree" / "sync.py").write_text(evil_py.read_text(encoding="utf-8"), encoding="utf-8")
+        (self.adapters / "evil-dir").symlink_to(evil_adapter)
+
+        res = worktree_bind.sync_worktree_metadata({"path": str(wt), "issue_ref": "IT-1"}, adapters_root=self.adapters)
+        self.assertEqual(res, [])
+        self.assertFalse(marker.exists(), "symlinked adapter sync.py must never be imported or executed")
+
+    def test_worktree_bind_error_cli_emits_clean_json_and_refuses_symlink_target(self):
+        # Missing path -> WorktreeBindError -> clean JSON error envelope (exit 2, no AttributeError)
+        err = self.cli("worktree", "bind", "--path", str(self.tmp / "does-not-exist"), "--issue", "IT-404", rc=2)
+        self.assertFalse(err["ok"])
+        self.assertEqual(err["error"]["code"], "usage")
+        self.assertIn("does not exist", err["error"]["message"])
+
+        # _write_private refuses symlink target
+        victim = self.tmp / "victim.json"
+        victim.write_text("keep\n", encoding="utf-8")
+        link = self.sr / "data" / "worktree_bindings.json"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(victim)
+        with self.assertRaises(worktree_bind.WorktreeBindError):
+            worktree_bind._write_private(link, {"schema": 1, "bindings": {}})
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep\n")
+
+    def test_branches_overview_preserves_worktree_bind_iteration_ref_over_run_intake_ref(self):
+        from core.workflow.run_store import RunStore, default_db_path
+        wt = self._add_worktree("feat/iter-vs-intake")
+        worktree_bind.bind_worktree(
+            self.sr, wt, issue_ref="IT-888", intake_ref="IN-raw-1", iteration_ref="IT-888",
+            bind_stops=False, adapters_root=self.adapters,
+        )
+        RunStore(default_db_path(self.sr)).create_run(
+            "run-overlap-1", kind="background", status="ready",
+            intake_ref="IN-raw-1", branch="feat/iter-vs-intake", worktree=str(wt),
+        )
+        ov = self.cli("branches", "overview")["data"]
+        reqs = {r["requirement"]: [rr["branch"] for rr in r["repos"]] for r in ov["requirements"]}
+        self.assertIn("IT-888", reqs)
+        self.assertIn("feat/iter-vs-intake", reqs["IT-888"])
+        self.assertNotIn("IN-raw-1", reqs)
+
 
 if __name__ == "__main__":
     unittest.main()
