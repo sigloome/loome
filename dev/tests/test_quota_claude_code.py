@@ -64,6 +64,69 @@ class ResumeArgvTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--resume") + 1], "abc")
         self.assertNotIn("--session-id", argv)
 
+    def test_permission_mode_and_sandbox_across_modes(self):
+        """[IT-0390db24.AC2] [D-02a97955] Unsandboxed dev runs omit --restricted, use bypassPermissions + PreToolUse guards; opt-in sandbox=True and read-only keep --restricted + dontAsk."""
+        runner = claude_runner.ClaudeRunner()
+        dev = runner.build_argv(RunnerRequest(prompt="go", cwd=Path("/w"), write_access=True))
+        self.assertNotIn("--restricted", dev)
+        self.assertIn("--strict-mcp-config", dev)
+        self.assertEqual(dev[dev.index("--setting-sources") + 1], "")
+        self.assertEqual(dev[dev.index("--permission-mode") + 1], "bypassPermissions")
+        self.assertEqual(dev[dev.index("--permission-prompts") + 1], "none")
+        dev_settings = json.loads(dev[dev.index("--settings") + 1])
+        self.assertNotIn("sandbox", dev_settings)
+        pre = dev_settings["hooks"]["PreToolUse"]
+        self.assertEqual([e["matcher"] for e in pre],
+                         ["Bash", "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash"])
+        self.assertIn("rm_guard.py", pre[0]["hooks"][0]["command"])
+        self.assertIn("secret_guard.py", pre[1]["hooks"][0]["command"])
+        self.assertEqual(dev[dev.index("--tools") + 1], ",".join(claude_runner.DEV_TOOLS))
+        self.assertEqual(dev[dev.index("--disallowedTools") + 1], "Edit(//w/.git/**),Write(//w/.git/**)")
+
+        # Existing caller settings.hooks are preserved without mutation and disableAllHooks is stripped.
+        caller_settings = {
+            "disableAllHooks": True,
+            "hooks": {
+                "PreToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": "custom"}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "stop-cmd"}]}],
+            },
+        }
+        merged = runner.build_argv(RunnerRequest(prompt="go", cwd=Path("/w"), write_access=True,
+                                               settings=caller_settings))
+        merged_settings = json.loads(merged[merged.index("--settings") + 1])
+        self.assertNotIn("disableAllHooks", merged_settings)
+        self.assertEqual(merged_settings["hooks"]["Stop"], [{"hooks": [{"type": "command", "command": "stop-cmd"}]}])
+        self.assertEqual(len(merged_settings["hooks"]["PreToolUse"]), 3)
+        self.assertEqual(merged_settings["hooks"]["PreToolUse"][0]["matcher"], "Write")
+        self.assertIs(caller_settings["disableAllHooks"], True)
+        self.assertEqual(len(caller_settings["hooks"]["PreToolUse"]), 1)
+
+        # Non-dict pointers.json falls back cleanly to default guard hook specs.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_root = Path(tmp)
+            (bad_root / "core" / "hooks").mkdir(parents=True)
+            (bad_root / "core" / "hooks" / "pointers.json").write_text("[]")
+            fallback_hooks = claude_runner._dev_guard_hooks(bad_root)
+            self.assertEqual([h["matcher"] for h in fallback_hooks],
+                             ["Bash", "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash"])
+
+        sbx = runner.build_argv(RunnerRequest(prompt="go", cwd=Path("/w"), write_access=True, sandbox=True))
+        self.assertIn("--restricted", sbx)
+        self.assertEqual(sbx[sbx.index("--permission-mode") + 1], "dontAsk")
+        self.assertTrue(json.loads(sbx[sbx.index("--settings") + 1])["sandbox"]["enabled"])
+
+        ro = runner.build_argv(RunnerRequest(prompt="go", cwd=Path("/w"), tools=runner.read_only_tools,
+                                             write_access=False, sandbox=True))
+        self.assertIn("--restricted", ro)
+        self.assertEqual(ro[ro.index("--permission-mode") + 1], "dontAsk")
+        self.assertNotIn("--settings", ro)
+        self.assertNotIn("--disallowedTools", ro)
+
+        chat = runner.build_argv(RunnerRequest(prompt="go", cwd=Path("/w")))
+        self.assertIn("--restricted", chat)
+        self.assertEqual(chat[chat.index("--permission-mode") + 1], "dontAsk")
+        self.assertNotIn("--settings", chat)
+
 
 class ParseQuotaTest(unittest.TestCase):
     def test_startup_billing_error_is_structural(self):

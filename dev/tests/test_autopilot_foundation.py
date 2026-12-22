@@ -147,22 +147,25 @@ class SlotsProcessTests(TmpCase):
 
 class ConfigTests(TmpCase):
     def test_ap1_ac4_defaults_merge_and_errors(self):
-        """[AP1.AC4] [IT-5c37d79f] missing file gives defaults; partial file deep-merges; bad JSON raises."""
+        """[AP1.AC4] [IT-5c37d79f] [IT-0390db24.AC1] missing file gives defaults (sandbox=False); partial file deep-merges; bad JSON raises."""
         cfg = autopilot_config.load(self.root)
         self.assertFalse(cfg["enabled"])
+        self.assertFalse(cfg["sandbox"])
         self.assertEqual(cfg["slots"], {"background": 1, "chat": 2, "scheduled": 1})
         self.assertEqual(cfg["admission"]["disk_free_min_gib"], 30)
         self.assertIsNone(cfg["admission"]["compressed_max_pct_of_ram"])
         self.assertEqual((cfg["ceiling"], cfg["outlets"], cfg["notify_policy"]), ("T1", ["local"], None))
         path = self.root / "config" / "autopilot.json"
         path.parent.mkdir()
-        path.write_text(json.dumps({"enabled": True, "slots": {"background": 3}}))
+        path.write_text(json.dumps({"enabled": True, "sandbox": True, "slots": {"background": 3}}))
         cfg = autopilot_config.load(self.root)
-        self.assertEqual((cfg["enabled"], cfg["slots"]), (True, {"background": 3, "chat": 2, "scheduled": 1}))
+        self.assertEqual((cfg["enabled"], cfg["sandbox"], cfg["slots"]),
+                         (True, True, {"background": 3, "chat": 2, "scheduled": 1}))
         path.write_text("{nope")
         with self.assertRaises(autopilot_config.AutopilotConfigError):
             autopilot_config.load(self.root)
-        for bad in ({"slots": 5}, {"admission": []}, {"enabled": "yes"}, {"outlets": "local"}, [1]):
+        for bad in ({"slots": 5}, {"admission": []}, {"enabled": "yes"}, {"sandbox": "yes"},
+                    {"outlets": "local"}, [1]):
             with self.subTest(bad=bad):
                 path.write_text(json.dumps(bad))
                 with self.assertRaises(autopilot_config.AutopilotConfigError):

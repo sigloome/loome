@@ -1890,7 +1890,8 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
         ref=item.get("alias") or item["id"], kind=item.get("kind") or "work", title=item.get("title") or "",
         summary=summary))
     sa["write_access"] = True
-    sa["dev_run"] = True  # every later start or resume builds the same sandboxed development request
+    sa["dev_run"] = True  # every later start or resume builds the same development request
+    sa["sandbox"] = bool((c.cfg or {}).get("sandbox", False))  # D-02a97955: default False
     sa.setdefault("timeout", DEV_TIMEOUT)
     if item.get("kind") in ((c.sched_cfg or {}).get("kind_task_type") or {}):
         sa["kind"] = item["kind"]
@@ -1929,6 +1930,7 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
         ap["commit"] = None
     sa["write_access"] = True
     sa["dev_run"] = True
+    sa["sandbox"] = bool((c.cfg or {}).get("sandbox", False))
     sa.setdefault("timeout", DEV_TIMEOUT)
     sa["task_type"] = "repro"
 
@@ -1989,7 +1991,8 @@ def _launch_row(c: _Ctx, row: dict) -> str:
         _fail_row(c, row, "no_start_args")
         return "manual"
     if sa.get("write_access") and row.get("kind") in ("background", "scheduled"):
-        sa.setdefault("dev_run", True)  # a never-started resume must build the same sandboxed request
+        sa.setdefault("dev_run", True)  # a never-started resume must build the same development request
+        sa.setdefault("sandbox", bool((c.cfg or {}).get("sandbox", False)))
     nonce = uuid.uuid4().hex
     ap["nonce"] = nonce
     ap.pop("resume", None)

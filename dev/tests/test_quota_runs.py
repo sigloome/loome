@@ -1609,19 +1609,57 @@ class SlotLimitTest(Base):
         self.assertNotIn("queue_reason", out)
 
     def test_ap_tick_ac23_agent_pid_identity_and_dev_run_are_recorded(self):
-        """[AP-TICK.AC23] the row records pid_started_at and boot_time; a background write run is a dev run."""
+        """[AP-TICK.AC23] [IT-0390db24.AC1] the row records pid_started_at and boot_time; background write run defaults sandbox=False and honours opt-in."""
         out = self.start(write_access=True)
         row = self.store().get_run(out["run"]["run_id"])
         self.assertTrue(row["pid"])
         self.assertTrue(row["start_args"]["dev_run"])
+        self.assertFalse(row["start_args"]["sandbox"])
         req = quota_runs._start_request(row["start_args"], "p", None)
         self.assertTrue(req.restricted)
-        self.assertTrue(req.sandbox)
+        self.assertFalse(req.sandbox)
         self.assertTrue(req.write_access)
         self.assertEqual(tuple(req.tools or ()), ())  # the adapter names the tools, not the core
-        chat = quota_runs._start_request({"cwd": "/x", "dev_run": False}, "p", None)
+        chat = quota_runs._start_request({"cwd": "/x", "dev_run": False, "sandbox": True}, "p", None)
         self.assertTrue(chat.restricted)
         self.assertFalse(chat.sandbox)
+
+        # Pre-upgrade dev_run=True rows without `"sandbox"` keep sandbox=True so in-flight sessions do not downgrade.
+        legacy = quota_runs._start_request({"cwd": "/x", "dev_run": True, "write_access": True}, "p", None)
+        self.assertTrue(legacy.write_access and legacy.sandbox)
+
+        # Non-dev write_access=True callers stay sandboxed unless explicitly opted out.
+        non_dev_write = quota_runs._start_request({"cwd": "/x", "dev_run": False, "write_access": True}, "p", None)
+        self.assertTrue(non_dev_write.write_access and non_dev_write.sandbox)
+        non_dev_opt_out = quota_runs._start_request(
+            {"cwd": "/x", "dev_run": False, "write_access": True, "sandbox": False}, "p", None)
+        self.assertTrue(non_dev_opt_out.write_access and not non_dev_opt_out.sandbox)
+
+        # Explicit opt-in via autopilot.json enables sandbox for dev runs, never for read-only runs.
+        (self.state / "config").mkdir(exist_ok=True)
+        (self.state / "config" / "autopilot.json").write_text(json.dumps({"sandbox": True}))
+        out_sbx = self.start(write_access=True)
+        row_sbx = self.store().get_run(out_sbx["run"]["run_id"])
+        self.assertTrue(row_sbx["start_args"]["sandbox"])
+        req_sbx = quota_runs._start_request(row_sbx["start_args"], "p", None)
+        self.assertTrue(req_sbx.sandbox and req_sbx.write_access)
+
+        out_ro = self.start(task_type="review", write_access=False)
+        row_ro = self.store().get_run(out_ro["run"]["run_id"])
+        self.assertFalse(row_ro["start_args"]["dev_run"])
+        self.assertFalse(row_ro["start_args"]["sandbox"])
+        req_ro = quota_runs._start_request(row_ro["start_args"], "p", None)
+        self.assertFalse(req_ro.sandbox)
+        self.assertFalse(req_ro.write_access)
+
+        # Corrupt / invalid autopilot.json fails closed on dev runs instead of silently disabling sandbox.
+        (self.state / "config" / "autopilot.json").write_text("{corrupt")
+        with self.assertRaises(quota_runs.QuotaRunsError) as cm:
+            self.start(write_access=True)
+        self.assertEqual(cm.exception.code, "invalid")
+        (self.state / "config" / "autopilot.json").write_text(json.dumps({"sandbox": "yes"}))
+        with self.assertRaises(quota_runs.QuotaRunsError):
+            self.start(write_access=True)
 
 
 class BackgroundWorkspaceTest(Base):
@@ -2114,6 +2152,195 @@ class AdoptionTest(Base):
         # Moving one clone's branch fails _workspace_code
         subprocess.run(["git", "-C", entries[1]["clone"], "checkout", "-q", "-b", "other"], check=True)
         self.assertEqual(quota_runs._workspace_code(row), "head_moved")
+
+
+class SandboxIntegrationTest(Base):
+    """[IT-0390db24.AC1] [IT-0390db24.AC2] End-to-end autopilot -> quota_runs -> real runner integration and legacy resume safety."""
+
+    def _make_git_repo(self) -> Path:
+        origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+        repo = self.tmp / "project-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        (repo / "README.md").write_text("hi\n")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=repo, check=True)
+        subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=repo, check=True)
+        return repo
+
+    def test_legacy_dev_run_without_sandbox_resumes_sandboxed_across_resume_due_and_resume_run(self):
+        """[IT-0390db24.AC1] A pre-upgrade dev_run=True row without 'sandbox' in start_args resumes with sandbox=True."""
+        self.init_timer_repo()
+        self.work = self.work.resolve()
+        legacy_sa = {
+            "cwd": str(self.work),
+            "prompt_file": str(self.prompt),
+            "task_type": "implement",
+            "dev_run": True,
+            "write_access": True,
+            "autopilot": {"nonce": "n-legacy"},
+        }
+        self.store().open_background("run-legacy-due", "implement", host="hosta", pool="pa", model="m-a",
+                                     worktree=str(self.work), branch="timer", status="waiting",
+                                     wait_reason="quota", resume_after=iso(NOW - datetime.timedelta(minutes=5)),
+                                     start_args=legacy_sa)
+        self.store().record_session("run-legacy-due", session_id="sess-legacy-1")
+        seen: list[RunnerRequest] = []
+
+        def fake_exec(runner, req, on_pid):
+            seen.append(req)
+            return RunnerResult("ok", session_id="sess-legacy-1")
+
+        with mock.patch.object(quota_runs, "_execute", side_effect=fake_exec):
+            due_out = quota_runs.resume_due(self.state, self.cfg, now=NOW, rng=random.Random(1), root=self.adapters)
+        self.assertTrue(due_out["resumed"]["started"], due_out)
+        self.assertTrue(seen[0].sandbox and seen[0].write_access)
+
+        self.store().create_run("run-legacy-msg", kind="background", status="running", task_type="implement",
+                                host="hosta", pool="pa", model="m-a", worktree=str(self.work), branch="timer",
+                                session_id="sess-legacy-2", start_args={**legacy_sa, "autopilot": {"nonce": "n-msg"}})
+        with mock.patch.object(quota_runs, "_execute", side_effect=fake_exec):
+            msg_out = quota_runs.resume_run(self.state, self.cfg, "run-legacy-msg", str(self.prompt),
+                                            nonce="n-msg", now=NOW, rng=random.Random(1), root=self.adapters)
+        self.assertTrue(msg_out["resumed"]["started"], msg_out)
+        self.assertTrue(seen[1].sandbox and seen[1].write_access)
+
+    def test_autopilot_tick_to_start_run_adoption_to_real_runner_argvs(self):
+        """[IT-0390db24.AC1] [IT-0390db24.AC2] autopilot.json -> autopilot.tick (item, repro, scheduled) -> start_run adoption -> real ClaudeRunner/CodexRunner build_argv."""
+        import autopilot
+        from core.runner.registry import discover_runners
+
+        repo = self._make_git_repo()
+        real_runners = discover_runners(REPO / "adapters")
+        claude_runner = real_runners["claude-code"]
+        codex_runner = real_runners["codex"]
+        real_cfg = copy.deepcopy(self.cfg)
+        real_cfg["pools"] = {
+            "pa": {"host": "claude-code", "primary": True, "reserve_weekly": 0.1, "model": "sonnet"},
+            "pb": {"host": "codex", "model": "gpt-5"},
+        }
+        real_cfg["task_types"]["repro"] = ["pa", "pb"]
+        snapshot_buckets = [
+            bucket("pa", "weekly", 0.9, datetime.timedelta(days=3)),
+            bucket("pb", "weekly", 0.5, datetime.timedelta(days=3)),
+        ]
+        sched_dir = quota_runs.sched_dir(self.state)
+        sched_dir.mkdir(parents=True, exist_ok=True)
+        quota_runs.snapshot_path(self.state).write_text(
+            json.dumps({"schema": 1, "refreshed_at": iso(NOW), "buckets": snapshot_buckets, "errors": {}}))
+
+        for sbx_opt_in in (False, True):
+            with self.subTest(sandbox_opt_in=sbx_opt_in):
+                sr = self.tmp / f"sr-{sbx_opt_in}"
+                sr.mkdir()
+                (sr / "config").mkdir()
+                ap_cfg = {"enabled": True, "slots": {"background": 3, "scheduled": 1}}
+                if sbx_opt_in:
+                    ap_cfg["sandbox"] = True
+                (sr / "config" / "autopilot.json").write_text(json.dumps(ap_cfg))
+                sd = quota_runs.sched_dir(sr)
+                sd.mkdir(parents=True, exist_ok=True)
+                quota_runs.snapshot_path(sr).write_text(
+                    json.dumps({"schema": 1, "refreshed_at": iso(NOW), "buckets": snapshot_buckets, "errors": {}}))
+
+                # Seed a queued scheduled run alongside item + repro intake work.
+                store = quota_runs.RunStore(quota_runs.db_path(sr))
+                sched_wt = (self.tmp / f"sched-{sbx_opt_in}").resolve()
+                subprocess.run(["git", "clone", "-q", str(repo), str(sched_wt)], check=True)
+                sched_prompt = sr / "sched.md"
+                sched_prompt.write_text("scheduled chore")
+                store.open_background("run-sched-1", "chore", scheduled=True, worktree=str(sched_wt),
+                                      branch=autopilot._git_branch(str(sched_wt)), status="queued",
+                                      start_args={"cwd": str(sched_wt), "prompt_file": str(sched_prompt),
+                                                  "directory_id": autopilot._directory_id(str(sched_wt)),
+                                                  "task_type": "chore", "write_access": True})
+
+                launched: list[tuple[list[str], str]] = []
+
+                def fake_launcher(argv, run_id):
+                    launched.append((argv, run_id))
+                    return os.getpid()
+
+                reader = mock.Mock()
+                reader.read.return_value = {"disk_free": 200 * 1024 ** 3, "disk_total": 500 * 1024 ** 3,
+                                            "compressed": 1 * 1024 ** 3, "ram": 32 * 1024 ** 3,
+                                            "swap_used": 0, "pressure": "normal"}
+                item = {"id": f"in-item-{sbx_opt_in}", "alias": f"IN-ITEM-{sbx_opt_in}", "kind": "feature",
+                        "title": "impl", "repos": ["r1"]}
+                repro = {"id": f"in-repro-{sbx_opt_in}", "alias": f"IN-REPRO-{sbx_opt_in}",
+                         "title": "bug", "repos": ["r1"], "basis": "b1"}
+
+                with mock.patch("autopilot.liveness.process_started_at", return_value=123), \
+                        mock.patch("autopilot.liveness.boot_time", return_value=456):
+                    tick_out = autopilot.tick(
+                        sr, now=NOW, reader=reader, hitl_ctx={}, launcher=fake_launcher,
+                        intake_ready=lambda: [item], intake_start=lambda _i, _k: None,
+                        resolve_repo=lambda _n: repo, sched_cfg=real_cfg,
+                        intake_repro_pending=lambda: [repro],
+                    )
+                self.assertEqual(len(launched), 3, tick_out)
+
+                for argv, rid in launched:
+                    row = store.get_run(rid)
+                    self.assertIn("sandbox", row["start_args"])
+                    self.assertIs(row["start_args"]["sandbox"], sbx_opt_in)
+                    cwd = argv[argv.index("--cwd") + 1]
+                    pfile = argv[argv.index("--prompt-file") + 1]
+                    nonce = argv[argv.index("--nonce") + 1]
+                    tt = argv[argv.index("--task-type") + 1] if "--task-type" in argv else None
+                    kind = argv[argv.index("--kind") + 1] if "--kind" in argv else None
+                    is_sched = "--scheduled" in argv
+
+                    captured: list[tuple[object, RunnerRequest]] = []
+
+                    def fake_exec(runner, req, on_pid):
+                        captured.append((runner, req))
+                        return RunnerResult("done", session_id=f"sess-{runner.host}")
+
+                    for pool_name in ("pa", "pb"):
+                        # Re-arm the running row's nonce/pid before second pool adoption check.
+                        cur = store.get_run(rid)
+                        if cur["status"] != "running":
+                            sa = dict(cur["start_args"])
+                            sa["autopilot"]["nonce"] = nonce
+                            store.transition(rid, [cur["status"]], "running", pid=None,
+                                             pid_started_at=None, boot_time=None, start_args=sa)
+                        with mock.patch.object(quota_runs, "discover_runners", return_value=real_runners), \
+                                mock.patch.object(quota_runs, "_execute", side_effect=fake_exec):
+                            res = quota_runs.start_run(
+                                sr, real_cfg, task_type=tt, kind=kind, cwd=cwd, prompt_file=pfile,
+                                pool=pool_name, write_access=True, run_id=rid, nonce=nonce,
+                                scheduled=is_sched, now=NOW, rng=random.Random(1),
+                            )
+                        self.assertTrue(res["started"], res)
+
+                    self.assertEqual(len(captured), 2)
+                    c_req = captured[0][1]
+                    x_req = captured[1][1]
+                    self.assertIs(c_req.sandbox, sbx_opt_in)
+                    self.assertIs(x_req.sandbox, sbx_opt_in)
+                    c_argv = claude_runner.build_argv(c_req, binary="claude")
+                    x_argv = codex_runner.build_argv(x_req, binary="codex")
+                    if sbx_opt_in:
+                        self.assertIn("--restricted", c_argv)
+                        self.assertEqual(c_argv[c_argv.index("--permission-mode") + 1], "dontAsk")
+                        c_settings = json.loads(c_argv[c_argv.index("--settings") + 1])
+                        self.assertIs(c_settings["sandbox"]["enabled"], True)
+                        self.assertNotIn("hooks", c_settings)
+                        self.assertEqual(x_argv[x_argv.index("--sandbox") + 1], "workspace-write")
+                    else:
+                        self.assertNotIn("--restricted", c_argv)
+                        self.assertEqual(c_argv[c_argv.index("--permission-mode") + 1], "bypassPermissions")
+                        c_settings = json.loads(c_argv[c_argv.index("--settings") + 1])
+                        self.assertNotIn("sandbox", c_settings)
+                        cmds = [h["command"] for e in c_settings["hooks"]["PreToolUse"] for h in e["hooks"]]
+                        self.assertTrue(any("rm_guard.py" in c for c in cmds))
+                        self.assertTrue(any("secret_guard.py" in c for c in cmds))
+                        self.assertEqual(x_argv[x_argv.index("--sandbox") + 1], "danger-full-access")
 
 
 if __name__ == "__main__":

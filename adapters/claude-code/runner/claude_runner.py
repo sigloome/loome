@@ -16,8 +16,51 @@ from typing import Any, Iterable
 from core.runner.port import Preflight, RunnerRequest, RunnerResult
 
 
-# Tools of a sandboxed development run (the adapter maps the host-neutral `sandbox` + `write_access`).
+# Tools of a development run (the adapter maps the host-neutral `write_access` + `sandbox`).
 DEV_TOOLS = ("Bash", "Edit", "Write", "Read", "Grep", "Glob")
+LOOME_ROOT = Path(__file__).resolve().parents[3]
+_DEV_GUARD_SPECS = (
+    ("rm-guard", "Bash", "rm_guard.py"),
+    ("secret-guard", "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash", "secret_guard.py"),
+)
+
+
+def _dev_guard_hooks(loome_root: Path = LOOME_ROOT) -> list[dict[str, Any]]:
+    """PreToolUse rm-guard and secret-guard hook entries for unsandboxed dev runs (D-02a97955)."""
+    escaped_root = re.sub(r'([\\"$`])', r"\\\1", str(loome_root))
+    pointers_path = loome_root / "core" / "hooks" / "pointers.json"
+    try:
+        raw = json.loads(pointers_path.read_text(encoding="utf-8"))
+        specs = (raw.get("pointers") if isinstance(raw, dict) else None) or []
+    except (OSError, ValueError):
+        specs = []
+    if not isinstance(specs, list):
+        specs = []
+    by_id = {s.get("id"): s for s in specs if isinstance(s, dict) and s.get("event") == "pre_tool_use"}
+    entries: list[dict[str, Any]] = []
+    for hook_id, default_matcher, script in _DEV_GUARD_SPECS:
+        spec = by_id.get(hook_id)
+        matcher = spec.get("matcher") if isinstance(spec, dict) and isinstance(spec.get("matcher"), str) else default_matcher
+        cmd = (spec.get("command") if isinstance(spec, dict) and isinstance(spec.get("command"), str)
+               else f'f="{{loome}}/core/hooks/{script}"; [ -f "$f" ] || exit 0; exec python3 "$f"')
+        entries.append({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": cmd.replace("{loome}", escaped_root)}],
+        })
+    return entries
+
+
+def _with_dev_guard_hooks(settings: dict[str, Any]) -> None:
+    """Merge rm-guard and secret-guard PreToolUse entries into `settings['hooks']` without mutating caller dicts."""
+    # Ensure caller-supplied settings cannot neutralize the injected guard hooks.
+    settings.pop("disableAllHooks", None)
+    hooks = dict(settings.get("hooks")) if isinstance(settings.get("hooks"), dict) else {}
+    pre = list(hooks.get("PreToolUse")) if isinstance(hooks.get("PreToolUse"), list) else []
+    for entry in _dev_guard_hooks():
+        if entry not in pre:
+            pre.append(entry)
+    hooks["PreToolUse"] = pre
+    settings["hooks"] = hooks
 
 
 class ClaudeRunner:
@@ -32,13 +75,24 @@ class ClaudeRunner:
     def build_argv(self, request: RunnerRequest, binary: Path | str | None = None) -> list[str]:
         exe = str(binary) if binary is not None else self.binary()
         argv = [exe, "-p"]
-        if request.restricted:
+        # D-02a97955: unsandboxed write-enabled dev runs use `bypassPermissions` (dontAsk without
+        # sandbox denies Bash). Claude Code's `--restricted` refuses `bypassPermissions`, so omit
+        # `--restricted` here while keeping `--strict-mcp-config`, `--setting-sources ""`,
+        # `DEV_TOOLS`, `.git/**` `--disallowedTools`, and PreToolUse `rm-guard`/`secret-guard` hooks
+        # (autopilot item/repro runs execute inside a remote-stripped clone; standalone `run start`
+        # / `--scheduled` runs execute in `--cwd`). Under `bypassPermissions`, `--allowedTools` only
+        # auto-approves; protection comes from `--disallowedTools`, PreToolUse guard hooks, and the
+        # clone boundary. Opt-in `sandbox=True`, read-only (`write_access=False`), and restricted
+        # (`write_access=None`) runs keep `--restricted` and stay in `dontAsk`.
+        unsandboxed_dev = bool(request.write_access is True and not request.sandbox)
+        if request.restricted and not unsandboxed_dev:
             argv.append("--restricted")
         if request.strict_mcp_config:
             argv.append("--strict-mcp-config")
         argv.extend(["--setting-sources", ",".join(request.setting_sources)])
+        permission_mode = "bypassPermissions" if unsandboxed_dev else "dontAsk"
         argv.extend([
-            "--permission-mode", "dontAsk",
+            "--permission-mode", permission_mode,
             "--permission-prompts", "none",
             "--system-prompt-snapshot", "off",
             "--output-format", "stream-json",
@@ -62,11 +116,13 @@ class ClaudeRunner:
         if request.mcp_config:
             argv.extend(["--mcp-config", json.dumps(request.mcp_config)])
         settings = dict(request.settings or {})
-        if request.sandbox:
+        if request.sandbox and request.write_access is not False:
             # Sandboxed Bash is auto-allowed; a command that tries to leave the sandbox is not
             # retried unsandboxed, so `dontAsk` denies it.
             settings["sandbox"] = {**(settings.get("sandbox") or {}), "enabled": True,
                                    "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": True}
+        elif unsandboxed_dev:
+            _with_dev_guard_hooks(settings)
         if settings:
             argv.extend(["--settings", json.dumps(settings)])
         allowed = self._allowed(request)
@@ -95,16 +151,17 @@ class ClaudeRunner:
 
     @staticmethod
     def _tools(request: RunnerRequest) -> tuple[str, ...]:
-        """A sandboxed run with write access gets the development tools unless it names its own."""
-        if request.sandbox and request.write_access and not request.tools:
+        """A development run with write access gets the development tools unless it names its own."""
+        if request.write_access and not request.tools:
             return DEV_TOOLS
         return request.tools
 
     @staticmethod
     def _allowed(request: RunnerRequest) -> tuple[str, ...]:
-        """File edits are allowed inside the working directory only; Bash is covered by the sandbox."""
+        """Pre-approve file edits inside the working directory (`dontAsk`/sandboxed runs rely on
+        this; under `bypassPermissions` it is non-restrictive)."""
         allowed = tuple(request.allowed_tools)
-        if request.sandbox and request.write_access:
+        if request.write_access:
             root = str(Path(request.cwd).resolve())
             allowed += (f"Edit(/{root}/**)", f"Write(/{root}/**)")
         return allowed
@@ -112,8 +169,8 @@ class ClaudeRunner:
     @staticmethod
     def _denied(request: RunnerRequest) -> tuple[str, ...]:
         """The edit tools never touch the repository metadata of the working directory (hooks and
-        config there run outside the sandbox later); commits go through sandboxed Bash."""
-        if request.sandbox and request.write_access:
+        config there run later); commits go through Bash."""
+        if request.write_access:
             root = str(Path(request.cwd).resolve())
             return (f"Edit(/{root}/.git/**)", f"Write(/{root}/.git/**)")
         return ()

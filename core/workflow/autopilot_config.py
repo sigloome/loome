@@ -12,6 +12,9 @@ from typing import Any
 # their attempt counts and jitter belong to `delivery.scheduling.auto_continue`.
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
+    # D-02a97955: background dev runs run unsandboxed inside their remote-stripped clone by default;
+    # set true to opt back into host sandbox isolation.
+    "sandbox": False,
     "slots": {"background": 1, "chat": 2, "scheduled": 1},
     "admission": {
         "disk_free_min_gib": 30,
@@ -44,7 +47,7 @@ class AutopilotConfigSymlinkError(AutopilotConfigError):
 
 
 _SECTION_TYPES = {
-    "enabled": bool, "slots": dict, "admission": dict, "resume": dict, "models": dict,
+    "enabled": bool, "sandbox": bool, "slots": dict, "admission": dict, "resume": dict, "models": dict,
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
     "intake_collect_enabled": bool,
 }

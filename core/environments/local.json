@@ -8,6 +8,9 @@
   "extensions": {
     "person": true
   },
+  "posture": {
+    "sandbox": false
+  },
   "permissions": {
     "commands": {
       "allow": [

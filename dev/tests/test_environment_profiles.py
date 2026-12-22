@@ -137,11 +137,35 @@ class PostureTests(ProfileTestCase):
         self.assertIn("skipDangerousModePermissionPrompt already exists", proc.stdout)
 
     def test_person_overrides_single_posture_keys(self):
+        """[IT-0390db24.AC3] Single-key posture override in local inherits default sandbox=false."""
         self.profile("local", {"posture": {"permission_mode": "accept-edits"}})
         self.ok(self.restore("local"))
         self.assertEqual(self.settings()["permissions"]["defaultMode"], "acceptEdits")
-        self.assertNotIn("sandbox", self.settings())
-        self.assertNotIn("sandbox_mode", tomllib.loads(self.codex_profile("local").read_text()))
+        # D-02a97955: local defaults sandbox=false for Claude Code & Codex unless explicitly opted in.
+        self.assertIs(self.settings()["sandbox"]["enabled"], False)
+        self.assertEqual(tomllib.loads(self.codex_profile("local").read_text())["sandbox_mode"],
+                         "danger-full-access")
+
+    def test_local_default_posture_disables_sandbox_and_allows_explicit_opt_in(self):
+        """[IT-0390db24.AC3] Default local posture sets sandbox=false for Claude Code & Codex; posture.sandbox=true opts in."""
+        self.ok(self.restore("local"))
+        self.assertIs(self.settings()["sandbox"]["enabled"], False)
+        self.assertEqual(tomllib.loads(self.codex_profile("local").read_text())["sandbox_mode"],
+                         "danger-full-access")
+        self.assertEqual(tomllib.loads((self.codex / "config.toml").read_text())["sandbox_mode"],
+                         "danger-full-access")
+        agy = self.home / ".gemini/antigravity-cli/settings.json"
+        if agy.is_file():
+            self.assertNotIn("enableTerminalSandbox", json.loads(agy.read_text()))
+
+        self.profile("local", {"posture": {"sandbox": True}})
+        self.ok(self.restore("local"))
+        self.assertIs(self.settings()["sandbox"]["enabled"], True)
+        self.assertEqual(tomllib.loads(self.codex_profile("local").read_text())["sandbox_mode"],
+                         "workspace-write")
+        self.assertEqual(tomllib.loads((self.codex / "config.toml").read_text())["sandbox_mode"],
+                         "workspace-write")
+        self.assertIs(json.loads(agy.read_text())["enableTerminalSandbox"], True)
 
 
 class CodexDefaultProfileTests(ProfileTestCase):

@@ -386,12 +386,31 @@ def _jitter(cfg: dict, rng: random.Random) -> datetime.timedelta:
     return datetime.timedelta(minutes=rng.uniform(float(lo), float(hi)))
 
 
+def _dev_sandbox_enabled(state_root: Path) -> bool:
+    """Whether background dev runs opt into host sandboxing (`autopilot.json` `sandbox`, default False per D-02a97955)."""
+    try:
+        cfg = autopilot_config.load(state_root)
+    except autopilot_config.AutopilotConfigError as exc:
+        raise QuotaRunsError(f"invalid autopilot config: {exc}", "invalid") from exc
+    return bool(cfg.get("sandbox", False))
+
+
 def _start_request(args: dict, prompt: str, resume_id: str | None) -> RunnerRequest:
-    dev = bool(args.get("dev_run"))  # background development run: the host sandbox is its boundary
+    dev = bool(args.get("dev_run"))  # background development run (new runs persist sandbox per D-02a97955)
+    write = True if dev else args.get("write_access")
+    if write is False or write is None:
+        sandbox = False
+    elif "sandbox" in args:
+        sandbox = bool(args["sandbox"])
+    else:
+        # Pre-upgrade `dev_run=True` rows without a `"sandbox"` key (and non-dev `write_access=True`
+        # callers without `"sandbox"`) stay sandboxed so in-flight sessions never silently downgrade.
+        sandbox = True
     return RunnerRequest(
         prompt=prompt, cwd=Path(args["cwd"]), model=args.get("model") or "",
-        tools=tuple(args.get("tools") or ()), sandbox=dev, timeout=int(args.get("timeout") or DEFAULT_TIMEOUT),
-        write_access=True if dev else args.get("write_access"),
+        tools=tuple(args.get("tools") or ()), sandbox=sandbox,
+        timeout=int(args.get("timeout") or DEFAULT_TIMEOUT),
+        write_access=write,
         session_id=None if resume_id else args.get("session_id"), resume_session_id=resume_id)
 
 
@@ -622,8 +641,13 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
 
     `write_access` (default: true for the task types in WRITE_TASK_TYPES) tells the host whether
     the run may edit files; it does not depend on `tools`, which may be empty. A background
-    run with write access is a development run: `--restricted` stays, and the host adapter adds
-    its sandbox and the tools the sandbox makes safe (the core names no tool).
+    run with write access is a development run: by default (D-02a97955) it runs unsandboxed with
+    host-enforced guards and permissive local execution (autopilot item/repro runs use a
+    remote-stripped clone; standalone `delivery.py run start` / `--scheduled` runs execute in
+    `--cwd`), omitting any host flag incompatible with it, unless `autopilot.json` sets
+    `"sandbox": true`, in which case the host adapter adds its sandbox and restricted isolation.
+    Non-dev `write_access=True` callers stay sandboxed unless `"sandbox": false` is recorded on
+    the run.
     """
     if scheduled and out is not None:
         raise _usage("--scheduled does not support --out; read last_result with run list")
@@ -711,10 +735,19 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
     else:
         run_id = f"run-{now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
         nonce = uuid.uuid4().hex  # this process owns the row's final writes
+    dev_run = bool(dev and write)
+    if not write:
+        use_sandbox = False
+    elif adopt and "sandbox" in prior:
+        use_sandbox = bool(prior["sandbox"])
+    elif dev_run:
+        use_sandbox = _dev_sandbox_enabled(state_root)
+    else:
+        use_sandbox = True
     args = {**prior, "cwd": str(work.resolve()), "prompt_file": str(pfile.resolve()), "task_type": tt,
             "pool": sel["pool"], "host": sel["host"], "model": model, "intake": intake,
             "impl_host": impl_host, "pinned_pool": bool(pool), "timeout": timeout or DEFAULT_TIMEOUT, "tools": list(tools),
-            "write_access": write, "dev_run": bool(dev and write), "session_id": None}
+            "write_access": write, "dev_run": dev_run, "sandbox": bool(write and use_sandbox), "session_id": None}
     if has_binding or adhoc:
         args["binding"] = {
             "issue_ref": issue,

@@ -169,15 +169,22 @@ class CodexQuotaWindowTest(unittest.TestCase):
         self.assertEqual(self._stop(resets_in_seconds=3600).quota_window, "5h")  # fallback
 
     def test_write_access_sets_sandbox_independent_of_tools(self):
+        """[IT-0390db24.AC2] write_access=True uses danger-full-access unless sandbox=True; inferred tools stay workspace-write; write_access=False stays read-only."""
         runner = codex_runner.CodexRunner()
 
         def sandbox(**kw):
             argv = runner.build_argv(RunnerRequest(prompt="p", cwd=Path("/w"), **kw), binary="codex")
             return argv[argv.index("--sandbox") + 1]
         self.assertEqual(sandbox(), "read-only")
+        # Inferred write access from tools (write_access=None) stays sandboxed in workspace-write.
         self.assertEqual(sandbox(tools=("Edit",)), "workspace-write")
-        self.assertEqual(sandbox(write_access=True), "workspace-write")
+        self.assertEqual(sandbox(tools=("Write", "Bash")), "workspace-write")
+        # Explicit write_access=True uses danger-full-access unless sandbox=True opts into workspace-write.
+        self.assertEqual(sandbox(write_access=True), "danger-full-access")
+        self.assertEqual(sandbox(write_access=True, sandbox=True), "workspace-write")
+        self.assertEqual(sandbox(tools=("Edit",), sandbox=True), "workspace-write")
         self.assertEqual(sandbox(tools=("Edit",), write_access=False), "read-only")
+        self.assertEqual(sandbox(tools=("Edit",), write_access=False, sandbox=True), "read-only")
 
     def test_supports_read_only_binary_and_job_env(self):
         import os

@@ -78,7 +78,16 @@ class CodexRunner:
         argv = [exe, "exec", "--json", "-C", str(request.cwd)]
         if request.model:
             argv.extend(["-m", request.model])
-        sandbox = "workspace-write" if write else "read-only"
+        if request.write_access is True:
+            # D-02a97955: explicit write_access=True runs use danger-full-access (autopilot item/repro
+            # runs use a remote-stripped clone; standalone `run start` / `--scheduled` runs execute
+            # in `--cwd`) unless sandbox=True opts back into workspace-write.
+            sandbox = "workspace-write" if request.sandbox else "danger-full-access"
+        elif write:
+            # Inferred write access (write_access is None with write tools) stays sandboxed.
+            sandbox = "workspace-write"
+        else:
+            sandbox = "read-only"
         argv.extend(["--sandbox", sandbox])
         if not write:
             # Read-only isolation: skip $CODEX_HOME/config.toml (MCP servers run outside the

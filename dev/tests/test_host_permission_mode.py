@@ -138,8 +138,9 @@ class HostPermissionModeTests(ProfileTestCase):
         settings["sandbox"] = {"enabled": claude[1]}
         self.claude.parent.mkdir(parents=True, exist_ok=True)
         self.claude.write_text(json.dumps(settings))
-        self.profile("local", {})
-        self.ok(self.restore("local"))
+        # Capture pre-existing user-owned sandbox settings via migrate user before restore("local"):
+        # local defaults sandbox=false (D-02a97955) and restore refuses to overwrite user-owned
+        # sandbox=true / workspace-write settings.
         self.ok(self.loome("migrate", "user", "--to", str(self.person)))
         data = json.loads(self.env_file.read_text())
         data["posture"] = shared
@@ -208,3 +209,16 @@ class HostPermissionModeTests(ProfileTestCase):
                 self.assertIn("permission_mode", result.stdout + result.stderr)
         self.profile("bot", {"hosts": {"codex": {"permission_mode": "bypass"}}})
         self.assertNotEqual(self.restore("bot").returncode, 0)
+
+    def test_restore_local_refuses_to_overwrite_user_sandbox_true_before_migration(self):
+        """[IT-0390db24.AC3] restore("local") reports conflict instead of overwriting pre-existing sandbox: true."""
+        self.claude.parent.mkdir(parents=True, exist_ok=True)
+        self.claude.write_text(json.dumps({"sandbox": {"enabled": True}}))
+        self.files[0].parent.mkdir(parents=True, exist_ok=True)
+        self.files[0].write_text('sandbox_mode = "workspace-write"\n')
+        self.profile("local", {})
+        proc = self.restore("local")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("CONFLICT", proc.stdout)
+        self.assertIs(self.settings()["sandbox"]["enabled"], True)
+        self.assertEqual(tomllib.loads(self.files[0].read_text())["sandbox_mode"], "workspace-write")

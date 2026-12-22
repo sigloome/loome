@@ -716,18 +716,31 @@ class StartTests(Base):
         self.assertEqual(out["skipped"], [{"item": "i1", "reason": "no_remote_branch"}])
         self.assertEqual((self.store().list_runs(kind="background"), self.started_items, self.launched), ([], [], []))
 
-    def test_ap_tick_ac31_item_run_carries_the_sandboxed_dev_request_for_a_never_started_resume(self):
-        """[AP-TICK.AC31] the tick's start_args alone build a sandboxed write request, and the launcher pid is recorded."""
+    def test_ap_tick_ac31_item_run_carries_the_dev_request_for_a_never_started_resume(self):
+        """[AP-TICK.AC31] [IT-0390db24.AC1] the tick's start_args alone build a write request (sandbox off by default, opt-in via config)."""
         import quota_runs
         repo = self.make_repo()
         self.tick(intake_ready=lambda: self.items(1), intake_start=self.start_hook, resolve_repo=lambda n: repo)
         row = self.store().list_runs(kind="background")[0]
         sa = row["start_args"]
         self.assertTrue(sa["dev_run"])
+        self.assertFalse(sa["sandbox"])
         req = quota_runs._start_request(sa, "p", None)
-        self.assertTrue(req.sandbox and req.write_access and req.restricted)
+        self.assertFalse(req.sandbox)
+        self.assertTrue(req.write_access and req.restricted)
         self.assertEqual(req.cwd, Path(sa["cwd"]))
         self.assertEqual(sa["autopilot"]["launcher"]["pid"], os.getpid())
+
+        # Explicit opt-in via autopilot.json `sandbox: true` carries `sandbox=True` on dev runs.
+        (self.sr / "config").mkdir(exist_ok=True)
+        (self.sr / "config" / "autopilot.json").write_text(
+            json.dumps({"enabled": True, "sandbox": True, "slots": {"background": 2}}))
+        self.tick(intake_ready=lambda: self.items(2)[1:], intake_start=self.start_hook, resolve_repo=lambda n: repo)
+        rows = sorted(self.store().list_runs(kind="background"), key=lambda r: r["run_id"])
+        sa2 = [r for r in rows if r["run_id"] != row["run_id"]][0]["start_args"]
+        self.assertTrue(sa2["dev_run"] and sa2["sandbox"])
+        req2 = quota_runs._start_request(sa2, "p", None)
+        self.assertTrue(req2.sandbox and req2.write_access and req2.restricted)
 
     def test_ap_tick_ac32_three_prepare_failures_ask_the_owner_once_and_stop_retrying(self):
         """[AP-TICK.AC32] after 3 failures one item is opened; the item is not retried until it is closed."""
@@ -1615,23 +1628,56 @@ class RunnerPortTests(unittest.TestCase):
         spec.loader.exec_module(mod)
         return mod, mod.ClaudeRunner()
 
-    def test_ap_tick_ac19_background_dev_run_argv_is_restricted_and_sandboxed(self):
-        """[AP-TICK.AC19] --restricted stays; sandbox settings, adapter-chosen tools, scoped Edit/Write, no Bash rule."""
+    def test_ap_tick_ac19_background_dev_run_argv_modes(self):
+        """[AP-TICK.AC19] [IT-0390db24.AC2] default dev run omits --restricted and uses bypassPermissions + PreToolUse guards; opt-in sandbox=True uses --restricted + dontAsk + sandbox; read-only stays --restricted + dontAsk."""
         mod, runner = self.runner()
         from core.runner.port import RunnerRequest
-        dev = runner.build_argv(RunnerRequest(prompt="p", cwd=Path("/x"), sandbox=True, write_access=True))
-        self.assertIn("--restricted", dev)
-        self.assertEqual(json.loads(dev[dev.index("--settings") + 1]), {"sandbox": {
-            "enabled": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": True}})
+        # Default unsandboxed dev run (D-02a97955): omits --restricted (incompatible with bypassPermissions),
+        # keeps --strict-mcp-config, --setting-sources "", bypassPermissions, DEV_TOOLS, .git/** protected,
+        # no sandbox settings, and injects rm-guard + secret-guard PreToolUse hooks.
+        dev = runner.build_argv(RunnerRequest(prompt="p", cwd=Path("/x"), write_access=True))
+        self.assertNotIn("--restricted", dev)
+        self.assertIn("--strict-mcp-config", dev)
+        self.assertEqual(dev[dev.index("--setting-sources") + 1], "")
+        self.assertEqual(dev[dev.index("--permission-mode") + 1], "bypassPermissions")
+        self.assertEqual(dev[dev.index("--permission-prompts") + 1], "none")
+        dev_settings = json.loads(dev[dev.index("--settings") + 1])
+        self.assertNotIn("sandbox", dev_settings)
+        pre_hooks = dev_settings["hooks"]["PreToolUse"]
+        cmds = [h["command"] for entry in pre_hooks for h in entry["hooks"]]
+        self.assertTrue(any("rm_guard.py" in c for c in cmds), cmds)
+        self.assertTrue(any("secret_guard.py" in c for c in cmds), cmds)
         self.assertEqual(dev[dev.index("--tools") + 1], "Bash,Edit,Write,Read,Grep,Glob")
         allowed = dev[dev.index("--allowedTools") + 1]
         self.assertIn("Edit(//x/**)", allowed)
         self.assertIn("Write(//x/**)", allowed)
         self.assertNotIn("Bash", allowed)
-        self.assertEqual(dev[dev.index("--permission-mode") + 1], "dontAsk")
         self.assertEqual(dev[dev.index("--disallowedTools") + 1], "Edit(//x/.git/**),Write(//x/.git/**)")
+
+        # Explicit sandbox=True opt-in: --restricted + dontAsk + sandbox settings + DEV_TOOLS + scoped Edit/Write.
+        sandboxed = runner.build_argv(RunnerRequest(prompt="p", cwd=Path("/x"), sandbox=True, write_access=True))
+        self.assertIn("--restricted", sandboxed)
+        self.assertEqual(json.loads(sandboxed[sandboxed.index("--settings") + 1]), {"sandbox": {
+            "enabled": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": True}})
+        self.assertEqual(sandboxed[sandboxed.index("--tools") + 1], "Bash,Edit,Write,Read,Grep,Glob")
+        self.assertEqual(sandboxed[sandboxed.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(sandboxed[sandboxed.index("--disallowedTools") + 1], "Edit(//x/.git/**),Write(//x/.git/**)")
+
+        # Read-only review run (write_access=False): strictly --restricted + dontAsk even if sandbox=True.
+        for sbx in (False, True):
+            ro = runner.build_argv(RunnerRequest(prompt="p", cwd=Path("/x"), tools=runner.read_only_tools,
+                                                 write_access=False, sandbox=sbx))
+            self.assertIn("--restricted", ro)
+            self.assertEqual(ro[ro.index("--permission-mode") + 1], "dontAsk")
+            self.assertEqual(ro[ro.index("--tools") + 1], "Read,Grep,Glob")
+            self.assertNotIn("--settings", ro)
+            self.assertNotIn("--allowedTools", ro)
+            self.assertNotIn("--disallowedTools", ro)
+
+        # Chat / restricted unspecified write_access: --restricted + dontAsk, no settings, no disallowedTools.
         chat = runner.build_argv(RunnerRequest(prompt="p", cwd=Path("/x")))
         self.assertIn("--restricted", chat)
+        self.assertEqual(chat[chat.index("--permission-mode") + 1], "dontAsk")
         self.assertNotIn("--settings", chat)
         self.assertNotIn("--disallowedTools", chat)
 
