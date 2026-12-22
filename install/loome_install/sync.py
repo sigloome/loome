@@ -70,12 +70,22 @@ CENTRAL_RECORDS_NAME = "records.loome.jsonl"
 CENTRAL_DIRNAME = f"{LOOME_DIRNAME}/projects"
 CENTRAL_PATTERN = f"{CENTRAL_DIRNAME}/*/{CENTRAL_RECORDS_NAME}"  # one file per project slug
 CENTRAL_BRANCH = "loome-central"  # the local branch of a central worktree this module creates
+CALLBACKS_DIRNAME = "callbacks"
+CALLBACKS_ARCHIVE_REL = f"{CALLBACKS_DIRNAME}/archive.jsonl"
+CALLBACKS_RELAY_QUEUE_REL = f"{CALLBACKS_DIRNAME}/relay_queue.jsonl"
+CALLBACKS_RELAY_RECEIPTS_REL = f"{CALLBACKS_DIRNAME}/relay_receipts.jsonl"
+PERSON_CALLBACK_SPECS = (
+    (CALLBACKS_ARCHIVE_REL, ("idempotency_key", "archive_id"), ("at", "idempotency_key")),
+    (CALLBACKS_RELAY_QUEUE_REL, ("idempotency_key", "relay_id"), ("created_at", "relay_id")),
+    (CALLBACKS_RELAY_RECEIPTS_REL, ("receipt_id",), ("at", "receipt_id")),
+)
+PERSON_CALLBACK_FILES = tuple(spec[0] for spec in PERSON_CALLBACK_SPECS)
 EXIT_GUARD = 4  # a pre-commit hook refuses the commit
 BOT_CENTRAL_NOTE = ("a bot run leaves the central repo {} alone, so the project records in this "
                     "store are not exported anywhere (the bot has its own state; give it its own "
                     "central worktree to export them)")
 # Extension files belong to the specific ext action, never a project hook or a bulk sync.
-PERSON_FILES = ("connectors.json", "environments", USER_RECORDS)
+PERSON_FILES = ("connectors.json", "environments", USER_RECORDS, *PERSON_CALLBACK_FILES)
 HOOK_MARK = "# loome sync hook"
 ACTIVE = "LOOME_SYNC_ACTIVE"  # set while loome itself commits: the hooks then do nothing
 HOOKS = ("pre-commit", "pre-push")
@@ -284,9 +294,170 @@ def _is_central_records(rel: str) -> bool:
             and parts[3] == CENTRAL_RECORDS_NAME)
 
 
+def _is_person_data_file(rel: str) -> bool:
+    return rel == USER_RECORDS or rel in PERSON_CALLBACK_FILES
+
+
 def _is_records_file(rel: str, central: bool = False) -> bool:
-    """A records file a records-only sync owns: the user part, or in the central repo a project part."""
-    return rel == USER_RECORDS or (central and _is_central_records(rel))
+    """A records file a records-only sync owns: the user part, callback data, or in the central repo a project part."""
+    return _is_person_data_file(rel) or (central and _is_central_records(rel))
+
+
+def _parse_jsonl_text(text: str) -> list[dict]:
+    out: list[dict] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def _read_jsonl_safe(path: Path) -> list[dict]:
+    if path.is_symlink() or not path.is_file():
+        return []
+    try:
+        return _parse_jsonl_text(path.read_text(encoding="utf-8"))
+    except OSError:
+        return []
+
+
+def _merge_callback_rows(
+    rows_a: list[dict],
+    rows_b: list[dict],
+    key_fields: tuple[str, ...],
+    sort_fields: tuple[str, ...],
+) -> list[dict]:
+    merged: dict[str, dict] = {}
+    for row in [*rows_a, *rows_b]:
+        if not isinstance(row, dict):
+            continue
+        key = None
+        for f in key_fields:
+            val = row.get(f)
+            if isinstance(val, str) and val.strip():
+                key = f"{f}:{val.strip()}"
+                break
+        if key is None:
+            key = "raw:" + json.dumps(row, sort_keys=True, ensure_ascii=False)
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = row
+        else:
+            existing_sort = tuple(str(existing.get(f) or "") for f in sort_fields)
+            row_sort = tuple(str(row.get(f) or "") for f in sort_fields)
+            if row_sort < existing_sort:
+                merged[key] = row
+    return sorted(merged.values(), key=lambda r: tuple(str(r.get(f) or "") for f in sort_fields))
+
+
+def _dump_jsonl_rows(rows: list[dict]) -> bytes:
+    return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows).encode("utf-8")
+
+
+def _merge_callback_conflict(repo: Path, rel: str) -> bool:
+    """Resolve a git rebase conflict on a private callback JSONL file by deterministic union merge."""
+    spec = next((s for s in PERSON_CALLBACK_SPECS if s[0] == rel), None)
+    if spec is None or _linked(repo, rel) or not _inside((repo / rel).parent, repo):
+        return False
+    _, key_fields, sort_fields = spec
+    ours_p = git(repo, "show", f":2:{rel}")
+    theirs_p = git(repo, "show", f":3:{rel}")
+    ours_rows = _parse_jsonl_text(ours_p.stdout) if ours_p.returncode == 0 else []
+    theirs_rows = _parse_jsonl_text(theirs_p.stdout) if theirs_p.returncode == 0 else []
+    merged = _merge_callback_rows(ours_rows, theirs_rows, key_fields, sort_fields)
+    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+    os.chmod((repo / rel).parent, 0o700)
+    write_atomic(repo / rel, _dump_jsonl_rows(merged), mode=0o600)
+    return True
+
+
+def _sync_sent_receipts_to_handoff(user: Scope, state_root: Path) -> None:
+    """Reflect synced `sent` relay receipts into `<state-root>/handoff/sent.jsonl`."""
+    relay_mod_path = user.root / "core" / "delivery-workflow" / "callback_relay.py"
+    if not relay_mod_path.is_file():
+        return
+    import importlib.util  # noqa: PLC0415
+    wf_dir = str(relay_mod_path.parent)
+    root_str = str(user.root)
+    added_paths: list[str] = []
+    for p in (root_str, wf_dir):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+            added_paths.append(p)
+    try:
+        spec = importlib.util.spec_from_file_location("loome_sync_callback_relay", relay_mod_path)
+        if spec is None or spec.loader is None:
+            return
+        mod = importlib.util.module_from_spec(spec)
+        previous = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = previous
+        fn = getattr(mod, "sync_sent_receipts_to_handoff", None)
+        if callable(fn):
+            fn(state_root)
+    except Exception:  # noqa: BLE001 - handoff sync best effort; never blocks records sync
+        pass
+    finally:
+        for p in added_paths:
+            if p in sys.path:
+                sys.path.remove(p)
+
+
+def _sync_person_callbacks(user: Scope, repo: Path, *, export: bool = True) -> tuple[bool, list[str], list[str]]:
+    """Union-merge private callback archive/relay JSONL files between `<state-root>/callbacks/` and `env_repo`."""
+    state_root = resolve_state_root(user)[0]
+    state_cb_dir = state_root / CALLBACKS_DIRNAME
+    if state_cb_dir.is_symlink():
+        return False, [], [f"{state_cb_dir}: refusing symlinked callbacks directory"]
+
+    changed = False
+    notes: list[str] = []
+    errors: list[str] = []
+    receipts_updated = False
+
+    for rel, key_fields, sort_fields in PERSON_CALLBACK_SPECS:
+        repo_file = repo / rel
+        state_file = state_root / rel
+        if _linked(repo, rel) or not _inside(repo_file.parent, repo):
+            errors.append(f"{repo_file}: a symlink or outside the repo; not read or written")
+            continue
+        if state_file.is_symlink():
+            errors.append(f"{state_file}: refusing symlinked callback state file")
+            continue
+
+        repo_rows = _read_jsonl_safe(repo_file)
+        local_rows = _read_jsonl_safe(state_file)
+        if not repo_rows and not local_rows and not repo_file.is_file():
+            continue
+
+        merged = _merge_callback_rows(local_rows, repo_rows, key_fields, sort_fields)
+        if merged != local_rows and merged:
+            state_cb_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(state_cb_dir, 0o700)
+            write_atomic(state_file, _dump_jsonl_rows(merged), mode=0o600)
+            notes.append(f"synced {len(merged)} entry(s) into {state_file.name}")
+            if rel == CALLBACKS_RELAY_RECEIPTS_REL:
+                receipts_updated = True
+
+        if export and (merged != repo_rows) and (merged or repo_file.is_file()):
+            repo_file.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(repo_file.parent, 0o700)
+            write_atomic(repo_file, _dump_jsonl_rows(merged), mode=0o600)
+            changed = True
+
+    if receipts_updated or (state_root / CALLBACKS_RELAY_RECEIPTS_REL).is_file():
+        _sync_sent_receipts_to_handoff(user, state_root)
+
+    return changed, notes, errors
 
 
 def _safe_slug(slug: str) -> bool:
@@ -759,7 +930,7 @@ def _person_hashes(tree: Path) -> dict[str, str]:
         if p.is_symlink() or not p.is_file():
             continue
         rel = p.relative_to(tree).as_posix()
-        if rel == USER_RECORDS or ".git" in p.relative_to(tree).parts:
+        if _is_person_data_file(rel) or ".git" in p.relative_to(tree).parts:
             continue
         out[rel] = sha256_file(p)
     return out
@@ -831,9 +1002,9 @@ def _dirty_non_records(repo: Path) -> list[str] | None:
         rel = entry[3:]
         if entry[0] in "RC":
             orig = next(entries, None)
-            if orig and orig != USER_RECORDS:
+            if orig and not _is_person_data_file(orig):
                 dirty.append(orig)
-        if rel != USER_RECORDS:
+        if not _is_person_data_file(rel):
             dirty.append(rel)
     return sorted(set(dirty))
 
@@ -1077,7 +1248,12 @@ def pull(repo: Path, *, records_only: bool = False, pull_only: bool = False,
             if not unmerged or not all(rel == PROJECT_RECORDS or _is_records_file(rel, central) for rel in unmerged):
                 git(repo, "rebase", "--abort")  # not a records-only merge-driver stop
                 break
-            if not all(_records_export_ok(repo / rel) for rel in unmerged):
+            cb_unmerged = [rel for rel in unmerged if rel in PERSON_CALLBACK_FILES]
+            rec_unmerged = [rel for rel in unmerged if rel not in PERSON_CALLBACK_FILES]
+            if not all(_records_export_ok(repo / rel) for rel in rec_unmerged):
+                git(repo, "rebase", "--abort")
+                break
+            if any(not _merge_callback_conflict(repo, rel) for rel in cb_unmerged):
                 git(repo, "rebase", "--abort")
                 break
             add = git(repo, "add", "--", *unmerged)
@@ -1673,9 +1849,17 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
             mode = "pull-only" if pull_only else ("no push" if (no_push or not cfg["push"]) else "push")
             print(f"loome sync: records-only ({mode})", file=out)
         if person is not None:
+            def _person_core(export: bool) -> tuple[bool, list[str], list[str]]:
+                ch, n, e = _records_core(user, person, "user", export=export)
+                cb_ch, cb_n, cb_e = _sync_person_callbacks(user, person, export=export)
+                return (ch or cb_ch), (n + cb_n), (e + cb_e)
+
+            def _person_files() -> list[str]:
+                return [USER_RECORDS, *PERSON_CALLBACK_FILES]
+
             one(person, USER_RECORDS, USER_RECORDS,
-                lambda export: _records_core(user, person, "user", export=export),
-                lambda: [USER_RECORDS], lambda: _conflict_count(person / USER_RECORDS))
+                _person_core,
+                _person_files, lambda: _conflict_count(person / USER_RECORDS))
             if restore_person and not pull_only and res["pulled"] and not problems and not needs:
                 ar = auto_restore_person(user.root, user, person, allow_dirty=False, out=out)
                 if ar["status"] == "restored":
@@ -1899,6 +2083,10 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
             changed, notes = records(user, r, part)
             label = USER_RECORDS if part == "user" else PROJECT_RECORDS
             n_conflicts = _conflict_count(r / label)
+            if part == "user":
+                cb_ch, cb_n, cb_e = _sync_person_callbacks(user, r, export=True)
+                changed = changed or cb_ch
+                notes += cb_n + cb_e
         for note in notes:
             say(f"records {note}")
         if changed:

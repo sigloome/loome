@@ -1,0 +1,595 @@
+"""Integration & security tests for IT-0e205495 (D-99f2f3b0): all-source callbacks, dual modes, archive, and relay.
+
+Covers:
+- [IT-0e205495.AC1]: All sources (external trackers, non-owner chat/bot whole-task completion only,
+  owner manual & owner bot/chat archive fallback) emit proper completion callbacks & archive entries.
+- [IT-0e205495.AC2]: Dual delivery modes (`draft` vs `auto`) configurable globally & per-source/adapter,
+  with G1, G2, and G4 invariants strictly preserved in `auto` mode.
+- [IT-0e205495.AC3]: Cross-environment callback relay queue (`enqueue` / `list` / `ack`), G4 receipt
+  sync into `handoff/sent.jsonl`, and conflict-free union sync across two fake homes via private env repo.
+- [IT-0e205495.AC4]: `delivery.py archive list`, `callbacks outbox`, `status --view dashboard`,
+  workbench HTTP SPA & mermaid renderer «交付归档» views.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+DELIVERY = REPO / "core" / "delivery-workflow" / "delivery.py"
+WORKFLOW_DIR = REPO / "core" / "delivery-workflow"
+DATA_CLI = REPO / "core" / "store" / "loome_data.py"
+LOOME_CLI = REPO / "install" / "loome.py"
+HOST_HOME_VARS = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")
+
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+if str(WORKFLOW_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKFLOW_DIR))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import callback_relay  # noqa: E402
+import callbacks as callbacks_mod  # noqa: E402
+import config as cfg_mod  # noqa: E402
+import dashboard  # noqa: E402
+import data as data_mod  # noqa: E402
+import landscape  # noqa: E402
+import workbench_server  # noqa: E402
+from core.handoff import drafts as handoff_drafts  # noqa: E402
+from test_sync import SyncTestCase  # noqa: E402
+
+
+def _load_module(rel: str, name: str):
+    path = REPO / rel
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+mermaid_renderer = _load_module("adapters/mermaid/workbench/renderer.py", "loome_test_mermaid_renderer")
+
+
+class CallbacksArchiveRelayTestBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="loome-cb-archive-")
+        self.root = Path(self.tmp.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.state_root = self.root / "state"
+        self.state_root.mkdir()
+        self.db_path = self.root / "loome.db"
+        self.cfg_path = self.root / "project.json"
+        self.workdir = self.root / "requirements"
+        self.workdir.mkdir()
+        self.write_config({
+            "paths": {"requirements": str(self.workdir)},
+            "delivery": {
+                "project": "demo",
+                "roles": {"owner": "alice"},
+                "handoff": {
+                    "allow_origin_targets": True,
+                    "allowed_targets": {
+                        "adapters": ["dingtalk", "gitlab", "tapd", "im"],
+                        "groups": ["cid-allowed"],
+                        "users": ["u-alice", "u-bob"],
+                        "repos": ["group/proj"],
+                        "trackers": ["54321"],
+                    },
+                    "public_oss_blocklist": ["acme-private-repo"],
+                },
+            },
+        })
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def write_config(self, obj: dict) -> None:
+        self.cfg_path.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def run_cli(self, *args: str):
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("LOOME_", "GIT_")) and k not in HOST_HOME_VARS
+        }
+        env.update(
+            HOME=str(self.home),
+            GIT_CONFIG_NOSYSTEM="1",
+            PYTHONDONTWRITEBYTECODE="1",
+            LOOME_STATE_ROOT=str(self.state_root),
+            LOOME_PROJECT_CONFIG=str(self.cfg_path),
+            LOOME_DATA_DB=str(self.db_path),
+            LOOME_DATA_CLI=str(DATA_CLI),
+        )
+        cmd = [sys.executable, "-B", str(DELIVERY), "--config", str(self.cfg_path), "--db", str(self.db_path), *args]
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        payload = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
+        return proc.returncode, payload, proc.stderr
+
+    def ok(self, *args: str):
+        rc, payload, stderr = self.run_cli(*args)
+        self.assertEqual(rc, 0, f"CLI {args} failed ({rc}): {payload} stderr={stderr}")
+        self.assertTrue(payload.get("ok"), f"Envelope not ok: {payload}")
+        return payload["data"]
+
+
+class TestAC1AllSourceCompletionAndArchive(CallbacksArchiveRelayTestBase):
+    """[IT-0e205495.AC1] All-source callbacks, whole-task timing for chat/bot, and owner archive."""
+
+    def test_core_modules_remain_tool_agnostic(self) -> None:
+        core_files = [
+            REPO / "core" / "delivery-workflow" / "callback_relay.py",
+            REPO / "core" / "delivery-workflow" / "callbacks.py",
+            REPO / "core" / "delivery-workflow" / "dashboard.py",
+            REPO / "core" / "delivery-workflow" / "landscape.py",
+            REPO / "core" / "delivery-workflow" / "workbench_server.py",
+            REPO / "core" / "handoff" / "drafts.py",
+            REPO / "install" / "loome_install" / "sync.py",
+        ]
+        forbidden = re.compile(r"\b(dingtalk|gitlab|ext-suite|tapd|dws|glab)\b", re.I)
+        for path in core_files:
+            hits = forbidden.findall(path.read_text(encoding="utf-8"))
+            self.assertEqual(hits, [], f"{path.relative_to(REPO)} must not name specific tools: {hits}")
+
+    def test_non_owner_bot_replies_only_on_whole_task_completion_unless_overridden(self) -> None:
+        origin = json.dumps({
+            "adapter": "dingtalk",
+            "conversation_type": "group",
+            "conversation_id": "cid-allowed",
+            "actor_slug": "bob",
+            "display_name": "Bob",
+        })
+        item = self.ok(
+            "intake", "add",
+            "--source", "bot", "--ref", "msg:bot-1",
+            "--title", "Fix login layout", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", origin,
+        )
+        self.ok("intake", "decide", item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        started = self.ok("intake", "start", item["id"], "--key", "login-layout", "--by", "alice")
+        it_id = started["iteration"]["id"]
+
+        # Mid-flight milestones (mr_ready, test_deployed) must NOT trigger cb-builtin-origin-notify by default.
+        mr_res = self.ok("callbacks", "emit", "--event", "iteration.mr_ready", "--iteration", it_id)
+        self.assertEqual([e for e in mr_res["fired"] if e["kind"] == "notify"], [])
+        td_res = self.ok("callbacks", "emit", "--event", "iteration.test_deployed", "--iteration", it_id)
+        self.assertEqual([e for e in td_res["fired"] if e["kind"] == "notify"], [])
+        self.assertEqual(self.ok("handoff", "list"), [])
+        self.assertEqual(self.ok("archive", "list"), [])
+
+        # Whole-task completion (`iteration.released`) fires BOTH origin notify AND owner archive.
+        rel_ctx = json.dumps({
+            "summary": "Aligned login button across breakpoints",
+            "verification": ["python3 -m unittest test_login -> 5 passed"],
+            "mr_url": "https://git.example.com/group/proj/-/merge_requests/12",
+            "branch": "feat/login-layout",
+            "sha": "0123456789abcdef0123456789abcdef01234567",
+        })
+        rel_res = self.ok("callbacks", "emit", "--event", "iteration.released", "--iteration", it_id, "--context", rel_ctx)
+        kinds = {e["kind"] for e in rel_res["fired"]}
+        self.assertIn("notify", kinds)
+        self.assertIn("archive", kinds)
+        self.assertEqual(len(self.ok("handoff", "list", "--status", "pending")), 1)
+
+        arch = self.ok("archive", "list")
+        self.assertEqual(len(arch), 1)
+        self.assertEqual(arch[0]["intake_id"], item["id"])
+        self.assertEqual(arch[0]["event"], "iteration.released")
+        self.assertEqual(arch[0]["links"]["mr_urls"], ["https://git.example.com/group/proj/-/merge_requests/12"])
+        notify_cb = next(c for c in arch[0]["callbacks"] if c["kind"] == "notify")
+        self.assertEqual(notify_cb["status"], "pending")
+
+        # Explicit project override CAN re-enable `iteration.test_deployed` on cb-builtin-origin-notify.
+        cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg["delivery"]["callbacks"] = {"origin_notify_events": ["intake.done", "iteration.test_deployed", "iteration.released"]}
+        self.write_config(cfg)
+        item2 = self.ok(
+            "intake", "add", "--source", "chat", "--ref", "msg:chat-2",
+            "--title", "Mid-flight override test", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", origin,
+        )
+        self.ok("intake", "decide", item2["id"], "--decision", "accept", "--by", "alice", "--priority", "P2")
+        st2 = self.ok("intake", "start", item2["id"], "--key", "override-test", "--by", "alice")
+        td2 = self.ok("callbacks", "emit", "--event", "iteration.test_deployed", "--iteration", st2["iteration"]["id"])
+        self.assertEqual(len([e for e in td2["fired"] if e["kind"] == "notify"]), 1)
+
+    def test_owner_manual_and_owner_bot_items_write_archive_without_external_notify(self) -> None:
+        # 1. Owner manual item -> archive only, no handoff drafts or relay items.
+        m_item = self.ok(
+            "intake", "add", "--source", "manual", "--ref", "man:1",
+            "--title", "Clean up stale feature flags", "--requester", "alice", "--kind", "chore",
+        )
+        self.ok("intake", "decide", m_item["id"], "--decision", "accept", "--by", "alice", "--priority", "P2")
+        m_done = self.ok("intake", "complete", m_item["id"], "--by", "alice", "--result", "Removed 3 old flags")
+        self.assertEqual([c for c in m_done["callbacks"] if c["kind"] == "notify"], [])
+        arch_cbs = [c for c in m_done["callbacks"] if c["kind"] == "archive"]
+        self.assertEqual(len(arch_cbs), 1)
+
+        # 2. Owner's own bot/chat item (channel_origin present, requester == owner) -> archive only!
+        owner_origin = json.dumps({
+            "adapter": "dingtalk",
+            "conversation_type": "direct",
+            "conversation_id": "dm-alice",
+            "actor_id": "u-alice",
+            "actor_slug": "alice",
+            "display_name": "Alice",
+        })
+        b_item = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "run:owner-1",
+            "--title", "Owner bot chore", "--requester", "alice",
+            "--kind", "chore", "--channel-origin", owner_origin,
+        )
+        self.ok("intake", "decide", b_item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        b_done = self.ok("intake", "complete", b_item["id"], "--by", "alice", "--result", "Done via bot")
+        self.assertEqual([c for c in b_done["callbacks"] if c["kind"] == "notify"], [])
+        self.assertEqual(len([c for c in b_done["callbacks"] if c["kind"] == "archive"]), 1)
+
+        # Verify no drafts/relays created, and archive.jsonl has 0700/0600 permissions.
+        self.assertEqual(self.ok("handoff", "list"), [])
+        self.assertEqual(self.ok("callbacks", "relay", "list", "--status", "all"), [])
+        cdir = callbacks_mod.callbacks_dir(self.state_root)
+        afile = callbacks_mod.archive_path(self.state_root)
+        self.assertEqual(stat.S_IMODE(cdir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(afile.stat().st_mode), 0o600)
+
+        arch = self.ok("archive", "list")
+        self.assertEqual(len(arch), 2)
+        self.assertEqual({a["intake_id"] for a in arch}, {m_item["id"], b_item["id"]})
+
+
+class TestAC2DualModesAndInvariants(CallbacksArchiveRelayTestBase):
+    """[IT-0e205495.AC2] Dual delivery modes (`draft` vs `auto`) with G1/G2/G4 invariants preserved."""
+
+    def test_auto_mode_by_source_enqueues_relay_and_enforces_g1_g2_g4(self) -> None:
+        cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg["delivery"]["callbacks"] = {
+            "mode": "draft",
+            "mode_by_source": {"bot": "auto", "gitlab": "auto"},
+        }
+        self.write_config(cfg)
+
+        # 1. Clean non-owner bot item in auto mode -> directly enqueues G1/G2-checked relay item.
+        origin = json.dumps({
+            "adapter": "dingtalk",
+            "conversation_type": "group",
+            "conversation_id": "cid-allowed",
+            "actor_slug": "bob",
+            "display_name": "Bob",
+        })
+        clean_bot = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "bot:auto-1",
+            "--title", "Fix pagination", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", origin,
+        )
+        self.ok("intake", "decide", clean_bot["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        done_bot = self.ok("intake", "complete", clean_bot["id"], "--by", "alice", "--result", "Fixed page offset")
+        notify_bot = next(c for c in done_bot["callbacks"] if c["kind"] == "notify")
+        self.assertEqual(notify_bot["mode"], "auto")
+        self.assertEqual(notify_bot["status"], "queued")
+        self.assertTrue(notify_bot["relay_id"].startswith("cr-"))
+
+        pending_relays = self.ok("callbacks", "relay", "list", "--adapter", "dingtalk")
+        self.assertEqual(len(pending_relays), 1)
+        rel = pending_relays[0]
+        self.assertEqual(rel["mode"], "auto")
+        self.assertEqual(rel["confirmed_by"], "policy:auto")
+        self.assertEqual(rel["status"], "pending")
+        self.assertEqual(rel["mentions"], ["Bob"])
+        self.assertTrue(rel["payload_sha256"])
+
+        # G4 idempotency: re-emitting `intake.done` never creates a second relay item.
+        re_emit = self.ok("callbacks", "emit", "--event", "intake.done", "--intake", clean_bot["id"])
+        self.assertEqual(re_emit["fired"], [])
+        self.assertEqual(len(self.ok("callbacks", "relay", "list", "--status", "all")), 1)
+
+        # 2. GitLab tracker source respects `mode_by_source: {"gitlab": "auto"}` too!
+        gl_item = self.ok(
+            "intake", "add", "--source", "gitlab", "--ref", "group/proj#44",
+            "--title", "Tracker auto mode", "--requester", "bob", "--kind", "chore",
+        )
+        self.ok("intake", "decide", gl_item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        done_gl = self.ok("intake", "complete", gl_item["id"], "--by", "alice", "--result", "Closed issue cleanly")
+        notify_gl = next(c for c in done_gl["callbacks"] if c["kind"] == "notify")
+        self.assertEqual(notify_gl["adapter"], "gitlab")
+        self.assertEqual(notify_gl["mode"], "auto")
+        self.assertEqual(notify_gl["status"], "queued")
+
+        # 3. TAPD tracker stays in `draft` mode (since mode="draft" and tapd not in mode_by_source).
+        tp_item = self.ok(
+            "intake", "add", "--source", "tapd", "--ref", "54321:task:9901",
+            "--title", "Tracker draft mode", "--requester", "bob", "--kind", "chore",
+        )
+        self.ok("intake", "decide", tp_item["id"], "--decision", "accept", "--by", "alice", "--priority", "P2")
+        done_tp = self.ok("intake", "complete", tp_item["id"], "--by", "alice", "--result", "Finished task")
+        notify_tp = next(c for c in done_tp["callbacks"] if c["kind"] == "notify")
+        self.assertEqual(notify_tp["adapter"], "tapd")
+        self.assertEqual(notify_tp["mode"], "draft")
+        self.assertEqual(notify_tp["status"], "drafted")
+
+        # 4. G1 violation in auto mode MUST block (never enqueue to relay!).
+        sec_item = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "bot:g1-leak",
+            "--title", "Secret leak test", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", origin,
+        )
+        self.ok("intake", "decide", sec_item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        sec_done = self.ok(
+            "intake", "complete", sec_item["id"], "--by", "alice",
+            "--result", "Fixed using token ghp_123456789012345678901234567890123456",
+        )
+        sec_notify = next(c for c in sec_done["callbacks"] if c["kind"] == "notify")
+        self.assertEqual(sec_notify["status"], "blocked")
+        self.assertEqual(sec_notify["blocked_by"], "g1")
+        self.assertEqual(self.ok("callbacks", "relay", "list", "--intake-id", sec_item["id"], "--status", "all"), [])
+
+        # 5. G2 violation in auto mode (unallowlisted target + allow_origin_targets=False) MUST block!
+        cfg["delivery"]["handoff"]["allow_origin_targets"] = False
+        self.write_config(cfg)
+        stranger_origin = json.dumps({
+            "adapter": "dingtalk",
+            "conversation_type": "group",
+            "conversation_id": "cid-stranger",
+            "actor_slug": "bob",
+        })
+        g2_item = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "bot:g2-bad",
+            "--title", "Unallowlisted target test", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", stranger_origin,
+        )
+        self.ok("intake", "decide", g2_item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        g2_done = self.ok("intake", "complete", g2_item["id"], "--by", "alice", "--result", "Done")
+        g2_notify = next(c for c in g2_done["callbacks"] if c["kind"] == "notify")
+        self.assertEqual(g2_notify["status"], "blocked")
+        self.assertEqual(g2_notify["blocked_by"], "g2")
+        self.assertEqual(self.ok("callbacks", "relay", "list", "--intake-id", g2_item["id"], "--status", "all"), [])
+
+    def test_confirmed_draft_can_route_to_relay_with_g3_check(self) -> None:
+        origin = json.dumps({
+            "adapter": "dingtalk",
+            "conversation_type": "group",
+            "conversation_id": "cid-allowed",
+            "actor_slug": "bob",
+        })
+        item = self.ok(
+            "intake", "add", "--source", "chat", "--ref", "chat:draft-relay",
+            "--title", "Draft to relay", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", origin,
+        )
+        self.ok("intake", "decide", item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        self.ok("intake", "complete", item["id"], "--by", "alice", "--result", "Fixed draft flow")
+
+        draft = self.ok("handoff", "list", "--status", "pending", "--intake-id", item["id"])[0]
+        # Missing --confirm fails G3 even with --relay.
+        rc, err_env, _ = self.run_cli("handoff", "send", draft["id"], "--sha256", draft["payload_sha256"], "--relay")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(err_env["error"]["code"], "confirm_required")
+
+        # Valid G3 confirmation with --relay enqueues into relay queue and marks draft `queued`.
+        queued = self.ok(
+            "handoff", "send", draft["id"],
+            "--confirm", "--sha256", draft["payload_sha256"], "--relay", "--by", "alice",
+        )
+        self.assertTrue(queued["queued"])
+        self.assertEqual(self.ok("handoff", "show", draft["id"])["status"], "queued")
+        relays = self.ok("callbacks", "relay", "list", "--intake-id", item["id"])
+        self.assertEqual(len(relays), 1)
+        self.assertEqual(relays[0]["mode"], "draft")
+        self.assertEqual(relays[0]["confirmed_by"], "alice")
+
+
+class TestAC3CrossEnvRelayAndSync(SyncTestCase):
+    """[IT-0e205495.AC3] Cross-env relay queue + two-machine sync via private env repo."""
+
+    def _delivery(self, env: dict, cwd: Path, cfg_path: Path, db_path: Path, *args: str) -> dict:
+        script = Path(env["HOME"]) / ".loome" / "core" / "delivery-workflow" / "delivery.py"
+        p = subprocess.run(
+            [sys.executable, "-B", str(script), "--config", str(cfg_path), "--db", str(db_path), *args],
+            cwd=str(cwd), capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(p.returncode, 0, f"delivery {args} failed: {p.stdout} {p.stderr}")
+        out = json.loads(p.stdout)
+        self.assertTrue(out.get("ok"), out)
+        return out["data"]
+
+    def test_cross_env_relay_sync_ack_and_concurrent_merge(self) -> None:
+        self.first_machine()
+
+        # Configure Machine A (local) project config with valid rules + auto mode for bot + allow_origin_targets.
+        rules_path = self.target / "project" / "delivery" / "intake-rules.json"
+        rules_path.parent.mkdir(parents=True, exist_ok=True)
+        rules_path.write_text(json.dumps({
+            "schema_version": 1,
+            "owner": "alice",
+            "default_priority": "P2",
+            "rules": [],
+        }, indent=2) + "\n", encoding="utf-8")
+        proj_cfg_a = self.target / ".loome" / "config" / "project.json"
+        cfg_data = json.loads(proj_cfg_a.read_text(encoding="utf-8"))
+        cfg_data.setdefault("paths", {})["intake_rules"] = "project/delivery/intake-rules.json"
+        cfg_data["delivery"] = {
+            **cfg_data.get("delivery", {}),
+            "roles": {"owner": "alice"},
+            "callbacks": {"mode_by_source": {"bot": "auto"}},
+            "handoff": {
+                "allow_origin_targets": True,
+                "allowed_targets": {"adapters": ["dingtalk"], "groups": ["cid-grp-sync"]},
+            },
+        }
+        proj_cfg_a.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
+        self.g(self.target, "add", "project/delivery/intake-rules.json", ".loome/config/project.json")
+        self.g(self.target, "commit", "-qm", "enable auto bot callbacks")
+        self.g(self.target, "push", "-q")
+
+        db_a = self.home / ".loome" / "local" / "data" / "loome.db"
+        origin = json.dumps({
+            "adapter": "dingtalk", "conversation_type": "group", "conversation_id": "cid-grp-sync",
+            "actor_slug": "bob", "display_name": "Bob",
+        })
+        item = self._delivery(
+            self.env, self.target, proj_cfg_a, db_a,
+            "intake", "add", "--no-sync",
+            "--source", "bot", "--ref", "run:sync-1",
+            "--title", "Sync relay across machines", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", origin,
+        )
+        self._delivery(self.env, self.target, proj_cfg_a, db_a,
+                       "intake", "decide", item["id"], "--no-sync", "--decision", "accept", "--by", "alice", "--priority", "P1")
+        self._delivery(self.env, self.target, proj_cfg_a, db_a,
+                       "intake", "complete", item["id"], "--no-sync", "--by", "alice", "--result", "Fixed cross-host bug")
+
+        # Sync Machine A -> pushes archive.jsonl & relay_queue.jsonl strictly to env_repo (NOT project repo!).
+        p_sync_a = self.ok(self.loome("sync", "--records-only"))
+        self.assertTrue((self.env_repo / "callbacks" / "archive.jsonl").is_file())
+        self.assertTrue((self.env_repo / "callbacks" / "relay_queue.jsonl").is_file())
+        self.assertEqual(stat.S_IMODE((self.env_repo / "callbacks" / "relay_queue.jsonl").stat().st_mode), 0o600)
+        self.assertFalse((self.target / "callbacks").exists())
+        self.assertFalse((self.target / ".loome" / "callbacks").exists())
+
+        # Machine B (`bot` env) initializes from project_remote + env_remote.
+        home_b, env_b = self.home_env("home-bot")
+        target_b = home_b / "code" / "project-repo"
+        p_init = self.loome(
+            "init", "--env", "bot", "--to", str(target_b),
+            "--clone", str(self.project_remote), "--person", f"file://{self.env_remote}", "--yes",
+            env=env_b,
+        )
+        self.assertIn(p_init.returncode, (0, 3), p_init.stdout + p_init.stderr)
+        self.ok(self.loome("sync", "--records-only", "--pull-only", env=env_b))
+
+        db_b = home_b / ".loome" / "local" / "data" / "loome.db"
+        cfg_b = target_b / ".loome" / "config" / "project.json"
+        pending_b = self._delivery(self.env | env_b, target_b, cfg_b, db_b,
+                                   "callbacks", "relay", "list", "--adapter", "dingtalk")
+        self.assertEqual(len(pending_b), 1)
+        rid = pending_b[0]["relay_id"]
+
+        # Failed ack records error without writing handoff/sent.jsonl.
+        failed_ack = self._delivery(
+            self.env | env_b, target_b, cfg_b, db_b,
+            "callbacks", "relay", "ack", rid, "--status", "failed", "--by", "bot-harness", "--error", "timeout",
+        )
+        self.assertEqual(failed_ack["status"], "failed")
+        self.assertFalse((home_b / ".loome" / "local" / "handoff" / "sent.jsonl").exists())
+
+        # Successful ack writes G4 receipt to both relay_receipts.jsonl and handoff/sent.jsonl.
+        sent_ack = self._delivery(
+            self.env | env_b, target_b, cfg_b, db_b,
+            "callbacks", "relay", "ack", rid, "--status", "sent", "--by", "bot-harness", "--external-ref", "pqk-42",
+        )
+        self.assertEqual(sent_ack["status"], "sent")
+        self.assertFalse(sent_ack["already_sent"])
+        self.assertEqual(sent_ack["gate_evidence"]["reporter_notified"]["status"], "passed")
+        self.assertEqual(sent_ack["receipt"]["external_ref"], "pqk-42")
+
+        # Idempotent re-ack does not duplicate receipt.
+        re_ack = self._delivery(
+            self.env | env_b, target_b, cfg_b, db_b,
+            "callbacks", "relay", "ack", rid, "--status", "sent", "--by", "bot-harness", "--external-ref", "pqk-42",
+        )
+        self.assertTrue(re_ack["already_sent"])
+
+        # Concurrent append on Machine A before pulling Machine B's ack & second item!
+        item2 = self._delivery(
+            self.env, self.target, proj_cfg_a, db_a,
+            "intake", "add", "--no-sync",
+            "--source", "bot", "--ref", "run:sync-2",
+            "--title", "Concurrent item", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", origin,
+        )
+        self._delivery(self.env, self.target, proj_cfg_a, db_a,
+                       "intake", "decide", item2["id"], "--no-sync", "--decision", "accept", "--by", "alice", "--priority", "P1")
+        self._delivery(self.env, self.target, proj_cfg_a, db_a,
+                       "intake", "complete", item2["id"], "--no-sync", "--by", "alice", "--result", "Second concurrent fix")
+
+        # Machine B pushes its receipts first; Machine A syncs and merges cleanly!
+        self.ok(self.loome("sync", "--records-only", env=env_b))
+        self.ok(self.loome("sync", "--records-only"))
+
+        # Machine A now sees rid as `sent`, second item as `pending`, G4 receipt in sent.jsonl, and live archive status!
+        pending_a = self._delivery(self.env, self.target, proj_cfg_a, db_a, "callbacks", "relay", "list")
+        self.assertEqual(len(pending_a), 1)
+        self.assertEqual(pending_a[0]["intake_id"], item2["id"])
+        sent_a = self._delivery(self.env, self.target, proj_cfg_a, db_a, "callbacks", "relay", "list", "--status", "sent")
+        self.assertEqual(len(sent_a), 1)
+        self.assertEqual(sent_a[0]["relay_id"], rid)
+
+        state_a = self.home / ".loome" / "local"
+        self.assertIsNotNone(handoff_drafts.find_sent_receipt(state_a, sent_a[0]["idempotency_key"]))
+
+        arch_a = self._delivery(self.env, self.target, proj_cfg_a, db_a, "archive", "list")
+        self.assertEqual(len(arch_a), 2)
+        first_arch = next(a for a in arch_a if a["intake_id"] == item["id"])
+        first_notify = next(c for c in first_arch["callbacks"] if c["kind"] == "notify")
+        self.assertEqual(first_notify["status"], "sent")
+        self.assertEqual(first_notify["external_ref"], "pqk-42")
+
+        # Re-emitting on Machine A must NOT re-enqueue or re-send (G4 preserved across hosts!).
+        re_emit_a = self._delivery(
+            self.env, self.target, proj_cfg_a, db_a,
+            "callbacks", "emit", "--event", "intake.done", "--intake", item["id"],
+        )
+        self.assertEqual(re_emit_a["fired"], [])
+
+
+class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
+    """[IT-0e205495.AC4] CLI archive/outbox views and workbench dashboard/HTML/Mermaid rendering."""
+
+    def test_archive_list_outbox_dashboard_spa_and_mermaid(self) -> None:
+        origin = json.dumps({
+            "adapter": "dingtalk", "conversation_type": "group", "conversation_id": "cid-allowed",
+            "actor_slug": "bob", "display_name": "Bob",
+        })
+        i1 = self.ok("intake", "add", "--source", "manual", "--ref", "m-1", "--title", "Owner manual task", "--kind", "chore")
+        self.ok("intake", "decide", i1["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        self.ok("intake", "complete", i1["id"], "--by", "alice", "--result", "Manual task completed")
+
+        i2 = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "b-2", "--title", "Bot requester task",
+            "--requester", "bob", "--kind", "chore", "--channel-origin", origin,
+        )
+        self.ok("intake", "decide", i2["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        self.ok("intake", "complete", i2["id"], "--by", "alice", "--result", "Bot task completed")
+
+        # CLI `archive list` filters & `callbacks outbox`
+        all_arch = self.ok("archive", "list")
+        self.assertEqual(len(all_arch), 2)
+        manual_only = self.ok("archive", "list", "--source", "manual", "--limit", "1")
+        self.assertEqual(len(manual_only), 1)
+        self.assertEqual(manual_only[0]["source"], "manual")
+        outbox = self.ok("callbacks", "outbox")
+        self.assertGreaterEqual(len(outbox), 3)
+
+        # Landscape + Dashboard + Mermaid + Workbench HTML
+        db = data_mod.Data(str(self.db_path))
+        snap = landscape.snapshot(self.state_root, db=db, project="demo")
+        self.assertEqual(len(snap["archive"]), 2)
+        self.assertEqual(len(snap["callbacks_pending"]["drafts"]), 1)
+
+        dash = dashboard.from_snapshot(snap, self.state_root, adapters_root=REPO / "adapters")
+        self.assertEqual(dash["fleet"]["counts"]["archive"], 2)
+        self.assertEqual(dash["fleet"]["counts"]["pending_callbacks"], 1)
+        self.assertEqual(len(dash["archive"]), 2)
+
+        md = mermaid_renderer.render(snap)
+        self.assertIn("## 交付归档", md)
+        self.assertIn("Owner manual task", md)
+        self.assertIn("待处理回调：草稿 1 条", md)
+
+        self.assertIn("交付归档", workbench_server.INDEX_HTML)
+        self.assertIn("renderArchive", workbench_server.INDEX_HTML)
+
+
+if __name__ == "__main__":
+    unittest.main()

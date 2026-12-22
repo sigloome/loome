@@ -24,10 +24,13 @@ from typing import Any, Callable
 
 import autopilot
 import branch_sync
+import callback_relay
+import callbacks as callbacks_mod
 import intake
 import leases
 import quota_runs
 import worktree_bind
+from core.handoff import drafts as handoff_drafts
 from core.handoff import hitl
 from core.workflow import stops
 from core.workflow.run_store import RunStore, default_db_path
@@ -92,8 +95,49 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
         "lease_dir": str(lease_dir) if lease_dir and lease_dir != sr / "runtime" / "leases" else None,
         "leases": section("leases", lambda: _leases(lease_dir), []),
         "quota": section("quota", lambda: _quota(sr, now), None),
+        "archive": section("archive", lambda: callbacks_mod.list_archive(sr, limit=50), []),
+        "callbacks_pending": section("callbacks_pending", lambda: _callbacks_pending(sr), {"drafts": [], "relay": []}),
         "warnings": warnings,
     }
+
+
+def _callbacks_pending(sr: Path) -> dict[str, list[dict]]:
+    drafts_out = [
+        {
+            "id": d.get("id"),
+            "adapter": d.get("adapter"),
+            "target_kind": d.get("target_kind"),
+            "target": d.get("target"),
+            "title": d.get("title"),
+            "intake_id": d.get("intake_id"),
+            "event_name": d.get("event_name"),
+            "status": d.get("status"),
+            "g1_clean": bool((d.get("g1_scan") or {}).get("clean", True)),
+            "g2_allowed": bool((d.get("g2_allowlist") or {}).get("allowed", True)),
+            "payload_sha256": d.get("payload_sha256"),
+            "created_at": d.get("created_at"),
+        }
+        for d in handoff_drafts.list_drafts(sr, status="pending")
+    ]
+    relay_out = [
+        {
+            "relay_id": r.get("relay_id"),
+            "adapter": r.get("adapter"),
+            "target_kind": r.get("target_kind"),
+            "target": r.get("target"),
+            "title": r.get("title"),
+            "intake_id": r.get("intake_id"),
+            "iteration_id": r.get("iteration_id"),
+            "event_name": r.get("event_name"),
+            "mode": r.get("mode"),
+            "status": r.get("status"),
+            "error": r.get("error"),
+            "created_at": r.get("created_at"),
+        }
+        for r in callback_relay.list_relay(sr, status="all")
+        if r.get("status") in ("pending", "failed")
+    ]
+    return {"drafts": drafts_out, "relay": relay_out}
 
 
 def _runs(sr: Path) -> dict[str, list[dict]]:

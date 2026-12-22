@@ -219,10 +219,12 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     <button class="tab active" data-tab="needs">Needs Me (<span id="cnt-needs">0</span>)</button>
     <button class="tab" data-tab="issues">Issues &amp; Agents (<span id="cnt-issues">0</span>)</button>
     <button class="tab" data-tab="ready">Ready &amp; Upgrades (<span id="cnt-ready">0</span>)</button>
+    <button class="tab" data-tab="archive">交付归档 (<span id="cnt-archive">0</span>)</button>
   </div>
   <section id="view-needs"></section>
   <section id="view-issues" hidden></section>
   <section id="view-ready" hidden></section>
+  <section id="view-archive" hidden></section>
   <details class="notices">
     <summary>Activity &amp; Notices (<span id="cnt-notices">0</span>)</summary>
     <div id="view-notices"></div>
@@ -284,6 +286,7 @@ function renderFleet(d) {
   document.getElementById('cnt-needs').textContent = (d.needs_me || []).length;
   document.getElementById('cnt-issues').textContent = (d.issues || []).length;
   document.getElementById('cnt-ready').textContent = (d.ready_branches || []).length + (d.upgrades || []).length;
+  document.getElementById('cnt-archive').textContent = (d.archive || []).length;
   document.getElementById('cnt-notices').textContent = (d.notices || []).length;
 }
 function renderNeeds(d) {
@@ -361,6 +364,40 @@ function renderReady(d) {
   }).join('');
   el.innerHTML = (ready || '') + (ups || '') || '<div class="card muted">No ready branches or upgrades.</div>';
 }
+function renderArchive(d) {
+  const el = document.getElementById('view-archive');
+  const pending = d.callbacks_pending || {};
+  const drafts = pending.drafts || [];
+  const relays = pending.relay || [];
+  const items = d.archive || [];
+  const pendingHtml = [...drafts.map(dr =>
+    `<div class="card"><div class="row between"><div class="card-title">Pending Draft · ${esc(dr.adapter)}:${esc(dr.target)}</div>` +
+    `<span class="badge warn">${esc(dr.status || 'pending')}</span></div>` +
+    `<div class="muted">${esc(dr.title || dr.id)} · G1:${dr.g1_clean ? 'ok' : 'blocked'} · G2:${dr.g2_allowed ? 'ok' : 'blocked'}</div>` +
+    `<div class="muted"><code>delivery.py handoff send ${esc(dr.id)} --confirm --sha256 ${esc(dr.payload_sha256 || '')}</code></div></div>`
+  ), ...relays.map(r =>
+    `<div class="card"><div class="row between"><div class="card-title">Relay · ${esc(r.adapter)}:${esc(r.target)}</div>` +
+    `<span class="badge ${r.status === 'failed' ? 'bad' : 'warn'}">${esc(r.status || 'pending')}</span></div>` +
+    `<div class="muted">${esc(r.title || r.relay_id)} · mode: ${esc(r.mode || 'auto')}${r.error ? ' · ' + esc(r.error) : ''}</div></div>`
+  )].join('');
+  const archHtml = items.map(a => {
+    const label = a.intake_label || a.intake_number || a.intake_alias || a.intake_id || a.archive_id;
+    const cbs = (a.callbacks || []).map(c =>
+      `<span class="badge ${c.status === 'sent' || c.status === 'executed' ? 'ok' : 'warn'}">${esc(c.adapter || c.kind)}:${esc(c.status)}</span>`
+    ).join(' ');
+    const links = a.links || {};
+    const linkHtml = (links.mr_urls || []).filter(u => /^https?:\/\//i.test(String(u))).map(u =>
+      `<a class="btn" href="${esc(u)}" target="_blank" rel="noopener">MR</a>`
+    ).join(' ');
+    return `<div class="card"><div class="row between"><div class="card-title">${esc(label)} · ${esc(a.title)}</div>` +
+      `<span class="badge ok">${esc(a.event)}</span></div>` +
+      `<div class="muted">Source: ${esc(a.source || '-')} · Requester: ${esc(a.requester || '-')} · At: ${esc(a.at || '')}</div>` +
+      `<div>${esc(a.summary || '')}</div>` +
+      (cbs || linkHtml ? `<div class="row" style="margin-top:6px">${cbs} ${linkHtml}</div>` : '') +
+      `</div>`;
+  }).join('');
+  el.innerHTML = (pendingHtml + archHtml) || '<div class="card muted">No completed deliveries archived yet.</div>';
+}
 function renderNotices(d) {
   const el = document.getElementById('view-notices');
   const items = d.notices || [];
@@ -371,7 +408,7 @@ function renderNotices(d) {
 function render() {
   if (!state.data) return;
   renderFleet(state.data); renderNeeds(state.data); renderIssues(state.data);
-  renderReady(state.data); renderNotices(state.data);
+  renderReady(state.data); renderArchive(state.data); renderNotices(state.data);
 }
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
   state.tab = btn.dataset.tab;
@@ -379,6 +416,7 @@ document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', (
   document.getElementById('view-needs').hidden = state.tab !== 'needs';
   document.getElementById('view-issues').hidden = state.tab !== 'issues';
   document.getElementById('view-ready').hidden = state.tab !== 'ready';
+  document.getElementById('view-archive').hidden = state.tab !== 'archive';
 }));
 document.getElementById('btn-refresh').addEventListener('click', refresh);
 document.getElementById('btn-theme').addEventListener('click', () => {

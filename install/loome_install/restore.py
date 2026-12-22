@@ -74,8 +74,8 @@ GENERATED = "loome restore"
 STUB_LOG = "stub-calls.jsonl"
 CLONES = "restored-clones.json"
 PERSON_PARTS = {"connectors.json", "skills", "environments", "README.md", ".git", ".gitignore",
-                extensions.MANIFEST, "hooks", "rules", "records.loome.jsonl"}
-NOT_LANDED = (".git", "records.loome.jsonl")  # the user's records go to the store (loome sync), not the install
+                extensions.MANIFEST, "hooks", "rules", "records.loome.jsonl", "callbacks"}
+NOT_LANDED = (".git", "records.loome.jsonl", "callbacks")  # user records & callback state go to state_root (loome sync), not the install
 LANDED = "person-landed.json"  # in the user install's local/: hashes of what restore landed
 OWNER_RUN = "owner-run.json"  # in the user install's local/: the owner's skills, for owner runs
 PERSON_MODES = (True, False, "owner")

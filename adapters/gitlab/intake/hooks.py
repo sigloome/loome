@@ -88,6 +88,10 @@ def _resolve_mode(config: dict[str, Any] | None) -> str:
         gl_cfg = adapters_cfg.get("gitlab")
         if isinstance(gl_cfg, dict) and gl_cfg.get("mode") in _VALID_MODES:
             return str(gl_cfg["mode"])
+    for map_key in ("mode_by_adapter", "mode_by_source"):
+        mapping = config.get(map_key)
+        if isinstance(mapping, dict) and mapping.get("gitlab") in _VALID_MODES:
+            return str(mapping["gitlab"])
     if config.get("mode") in _VALID_MODES:
         return str(config["mode"])
     return DEFAULT_MODE

@@ -416,6 +416,34 @@ def _capacity(snap: dict) -> list[str]:
     return out
 
 
+def _archive_section(snap: dict) -> list[str]:
+    archive = snap.get("archive") or []
+    pending = snap.get("callbacks_pending") or {}
+    drafts = pending.get("drafts") or []
+    relays = pending.get("relay") or []
+    if not archive and not drafts and not relays:
+        return []
+    out: list[str] = ["", "## 交付归档", ""]
+    if drafts or relays:
+        out.append(f"- 待处理回调：草稿 {len(drafts)} 条，Relay 队列 {len(relays)} 条（`{DELIVERY} callbacks relay list`）")
+        out.append("")
+    if archive:
+        out += ["| 事项 | 来源 | 摘要 | 回调状态 | 时间 |", "| --- | --- | --- | --- | --- |"]
+        for entry in archive[:TABLE_CAP]:
+            item_lbl = entry.get("intake_label") or entry.get("intake_number") or entry.get("intake_alias") or entry.get("archive_id")
+            title = f"{item_lbl} {entry.get('title') or ''}".strip()
+            cb_str = ", ".join(
+                f"{c.get('adapter') or c.get('kind')}:{c.get('status')}"
+                for c in (entry.get("callbacks") or [])
+            ) or "archived"
+            out.append(
+                f"| {cell(title, 60)} | {cell(entry.get('source') or '-')} | {cell(entry.get('summary') or '-', 80)} "
+                f"| {cell(cb_str)} | {cell(entry.get('at') or '')} |"
+            )
+        out.extend(_more(len(archive), TABLE_CAP, "archived items", columns=5))
+    return out
+
+
 def render(snapshot: dict) -> str:
     snap = snapshot
     counts = (snap.get("intake") or {}).get("counts") or {}
@@ -457,4 +485,5 @@ def render(snapshot: dict) -> str:
     for title, note, lines in views:
         out += ["", f"## {title}", "", note, ""]
         out += _fence(lines) if lines else ["Nothing to show."]
+    out += _archive_section(snap)
     return "\n".join(out) + "\n"

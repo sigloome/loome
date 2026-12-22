@@ -50,7 +50,7 @@ SENT_LOG = "sent.jsonl"
 SUPPRESSION_LOG = "suppression.jsonl"
 LOCK_FILE = ".lock"
 DEFAULT_REJECTION_COOLDOWN_DAYS = 30
-DRAFT_STATUSES = ("pending", "deferred", "rejected", "sent")
+DRAFT_STATUSES = ("pending", "deferred", "queued", "rejected", "sent")
 TARGET_KINDS = ("group", "dm", "issue", "review", "channel")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{4,80}$")
 _SAFE_ADAPTER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -261,6 +261,16 @@ def _g1_text(
     return "\n".join(parts)
 
 
+def combined_g1_text(
+    title: str | None,
+    body: str | None,
+    mention: list[Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> str:
+    """Combine every externally delivered text field for G1 trust-zone scanning."""
+    return _g1_text(title, body, mention, metadata)
+
+
 # -- G1: Trust-zone scanner --------------------------------------------------
 
 def scan_trust_zone(
@@ -380,7 +390,8 @@ def check_allowlist(
 
 # -- G3/G4: Draft lifecycle & dynamic sender loader --------------------------
 
-def _find_sent_receipt(state_root: Path, idempotency_key: str | None) -> dict[str, Any] | None:
+def find_sent_receipt(state_root: Path, idempotency_key: str | None) -> dict[str, Any] | None:
+    """Return the recorded G4 receipt for `idempotency_key`, or None."""
     if not idempotency_key:
         return None
     for entry in _read_jsonl(sent_log_path(state_root)):
@@ -389,11 +400,16 @@ def _find_sent_receipt(state_root: Path, idempotency_key: str | None) -> dict[st
     return None
 
 
-def _find_active_suppression(
+def _find_sent_receipt(state_root: Path, idempotency_key: str | None) -> dict[str, Any] | None:
+    return find_sent_receipt(state_root, idempotency_key)
+
+
+def find_active_suppression(
     state_root: Path,
     keys: set[str],
     now_dt: dt.datetime | None = None,
 ) -> dict[str, Any] | None:
+    """Return an active rejection suppression record matching any key in `keys`, or None."""
     if not keys:
         return None
     cur = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
@@ -405,6 +421,14 @@ def _find_active_suppression(
         if until is not None and cur < until:
             return entry
     return None
+
+
+def _find_active_suppression(
+    state_root: Path,
+    keys: set[str],
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    return find_active_suppression(state_root, keys, now_dt=now_dt)
 
 
 def _draft_file(state_root: Path, draft_id: str) -> Path:
@@ -464,6 +488,7 @@ def create_draft(
     mention: list[dict[str, Any]] | list[str] | None = None,
     metadata: dict[str, Any] | None = None,
     intake_id: str | None = None,
+    iteration_id: str | None = None,
     callback_id: str | None = None,
     event_name: str | None = None,
     hitl_type: str | None = None,
@@ -535,6 +560,7 @@ def create_draft(
             "mention": norm_mention,
             "repos": norm_repos,
             "intake_id": intake_id,
+            "iteration_id": iteration_id,
             "callback_id": callback_id,
             "event_name": event_name,
             "hitl_type": hitl_type,
@@ -755,6 +781,144 @@ def load_sender(loome_root: Path, adapter: str) -> Callable[..., dict[str, Any]]
     return send_fn
 
 
+def _gate_evidence(receipt: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "reporter_notified": {
+            "status": "passed",
+            "evidence": (
+                f"handoff receipt {receipt['receipt_id']} -> "
+                f"{receipt['adapter']}:{receipt['target']}"
+            ),
+            "receipt_id": receipt["receipt_id"],
+            "sent_at": receipt["sent_at"],
+        },
+    }
+
+
+def record_external_receipt(
+    state_root: Path,
+    *,
+    adapter: str,
+    target_kind: str,
+    target: str,
+    trust_zone: str = "internal_im",
+    payload_sha256: str = "",
+    idempotency_key: str,
+    by: str = "relay",
+    draft_id: str | None = None,
+    intake_id: str | None = None,
+    callback_id: str | None = None,
+    event_name: str | None = None,
+    external_ref: str | None = None,
+    relay_id: str | None = None,
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Record a G4 idempotent delivery receipt in `sent.jsonl` after an external send succeeds."""
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise HandoffError("idempotency_key must be non-empty", "usage")
+    idem = idempotency_key.strip()
+    ts = _iso_now(now_dt)
+
+    with _handoff_lock(state_root):
+        prior = _find_sent_receipt(state_root, idem)
+        if prior is not None:
+            if draft_id:
+                try:
+                    draft = _load_draft_unlocked(state_root, draft_id)
+                    if draft.get("status") in ("pending", "deferred", "queued"):
+                        draft["status"] = "sent"
+                        draft["sent_at"] = prior.get("sent_at") or ts
+                        draft["sent_by"] = prior.get("by") or by
+                        draft["receipt_id"] = prior.get("receipt_id")
+                        draft["updated_at"] = ts
+                        _save_draft_unlocked(state_root, draft)
+                except HandoffError:
+                    pass
+            return {
+                "sent": True,
+                "already_sent": True,
+                "receipt": prior,
+                "gate_evidence": _gate_evidence(prior),
+            }
+
+        receipt_id = new_receipt_id()
+        receipt: dict[str, Any] = {
+            "receipt_id": receipt_id,
+            "draft_id": draft_id,
+            "relay_id": relay_id,
+            "idempotency_key": idem,
+            "adapter": adapter,
+            "target_kind": target_kind,
+            "target": target,
+            "trust_zone": trust_zone,
+            "payload_sha256": payload_sha256,
+            "sent_at": ts,
+            "by": by,
+            "intake_id": intake_id,
+            "callback_id": callback_id,
+            "event_name": event_name,
+            "external_ref": external_ref,
+        }
+        _append_jsonl_nofollow(sent_log_path(state_root), json.dumps(receipt, ensure_ascii=False) + "\n")
+
+        if draft_id:
+            try:
+                draft = _load_draft_unlocked(state_root, draft_id)
+                if draft.get("status") in ("pending", "deferred", "queued"):
+                    draft["status"] = "sent"
+                    draft["sent_at"] = ts
+                    draft["sent_by"] = by
+                    draft["receipt_id"] = receipt_id
+                    if relay_id:
+                        draft["relay_id"] = relay_id
+                    draft["updated_at"] = ts
+                    _save_draft_unlocked(state_root, draft)
+            except HandoffError:
+                pass
+
+        return {
+            "sent": True,
+            "already_sent": False,
+            "receipt": receipt,
+            "gate_evidence": _gate_evidence(receipt),
+        }
+
+
+def _enqueue_via_relay(
+    state_root: Path,
+    draft: dict[str, Any],
+    *,
+    by: str,
+    handoff_cfg: dict[str, Any] | None,
+    now_dt: dt.datetime | None,
+) -> dict[str, Any]:
+    import callback_relay  # noqa: PLC0415
+
+    return callback_relay.enqueue(
+        state_root,
+        adapter=draft["adapter"],
+        target_kind=draft["target_kind"],
+        target=draft["target"],
+        title=draft.get("title") or "",
+        body=draft["body"],
+        mentions=draft.get("mention") or [],
+        trust_zone=draft.get("trust_zone") or "internal_im",
+        channel_origin=draft.get("channel_origin"),
+        intake_id=draft.get("intake_id"),
+        iteration_id=draft.get("iteration_id"),
+        draft_id=draft["id"],
+        event_name=draft.get("event_name"),
+        callback_id=draft.get("callback_id"),
+        mode="draft",
+        confirmed_by=by,
+        idempotency_key=draft.get("idempotency_key") or f"draft:{draft['id']}",
+        metadata=draft.get("metadata"),
+        repos=draft.get("repos") or [],
+        handoff_cfg=handoff_cfg,
+        now_dt=now_dt,
+    )
+
+
 def send_draft(
     state_root: Path,
     draft_id: str,
@@ -762,6 +926,7 @@ def send_draft(
     confirm: bool = False,
     sha256: str | None = None,
     dry_run: bool = False,
+    relay: bool = False,
     sender: Callable[..., dict[str, Any]] | None = None,
     loome_root: Path | None = None,
     handoff_cfg: dict[str, Any] | None = None,
@@ -769,7 +934,8 @@ def send_draft(
     by: str = "user",
     now_dt: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """G1-G4 gated outbound send. Never sends without --confirm and exact --sha256."""
+    """G1-G4 gated outbound send (or relay enqueue when `--relay` / configured). Never sends without --confirm and exact --sha256."""
+    cfg = handoff_cfg if isinstance(handoff_cfg, dict) else {}
     with _handoff_lock(state_root):
         draft = _load_draft_unlocked(state_root, draft_id)
         if draft.get("status") == "sent":
@@ -777,6 +943,12 @@ def send_draft(
                 f"draft {draft_id} was already sent (receipt {draft.get('receipt_id')})",
                 "already_sent",
                 extra={"receipt_id": draft.get("receipt_id")},
+            )
+        if draft.get("status") == "queued":
+            raise HandoffError(
+                f"draft {draft_id} is already queued in callback relay ({draft.get('relay_id')})",
+                "already_queued",
+                extra={"relay_id": draft.get("relay_id")},
             )
         if draft.get("status") not in ("pending", "deferred"):
             raise HandoffError(f"draft {draft_id} is {draft.get('status')}; cannot send", "state")
@@ -826,11 +998,32 @@ def send_draft(
                 extra={"expected": current_sha, "stored": draft.get("payload_sha256")},
             )
 
+        relay_adapters = cfg.get("relay_adapters") if isinstance(cfg.get("relay_adapters"), list) else []
+        relay_fallback = bool(cfg.get("relay_fallback", False))
+        use_relay = bool(relay or (sender is None and draft["adapter"] in relay_adapters))
+
         send_fn = sender
-        if send_fn is None:
-            send_fn = load_sender(loome_root or LOOME_ROOT, draft["adapter"])
+        if send_fn is None and not use_relay:
+            try:
+                send_fn = load_sender(loome_root or LOOME_ROOT, draft["adapter"])
+            except HandoffError as exc:
+                if relay_fallback and exc.code == "adapter_missing" and not dry_run:
+                    use_relay = True
+                else:
+                    raise
 
         if dry_run:
+            if use_relay:
+                return {
+                    "dry_run": True,
+                    "relay": True,
+                    "draft_id": draft_id,
+                    "payload_sha256": current_sha,
+                    "g1_scan": g1,
+                    "g2_allowlist": g2,
+                    "preview": {"relay": True, "adapter": draft["adapter"], "target": draft["target"]},
+                }
+            assert send_fn is not None
             preview = send_fn(draft, dry_run=True)
             return {
                 "dry_run": True,
@@ -855,12 +1048,33 @@ def send_draft(
                 extra={"expected": current_sha, "got": sha256},
             )
 
-        try:
-            send_res = send_fn(draft, dry_run=False)
-        except HandoffError:
-            raise
-        except Exception as exc:
-            raise HandoffError(f"external send failed: {exc}", "send_failed") from exc
+        if not use_relay:
+            assert send_fn is not None
+            try:
+                send_res = send_fn(draft, dry_run=False)
+            except HandoffError as exc:
+                if relay_fallback and exc.code in ("adapter_missing", "client_missing"):
+                    use_relay = True
+                else:
+                    raise
+            except Exception as exc:
+                raise HandoffError(f"external send failed: {exc}", "send_failed") from exc
+
+        if use_relay:
+            relay_item = _enqueue_via_relay(state_root, draft, by=by, handoff_cfg=handoff_cfg, now_dt=now_dt)
+            ts = _iso_now(now_dt)
+            draft["status"] = "queued"
+            draft["relay_id"] = relay_item["relay_id"]
+            draft["confirmed_by"] = by
+            draft["updated_at"] = ts
+            _save_draft_unlocked(state_root, draft)
+            return {
+                "queued": True,
+                "sent": False,
+                "draft_id": draft_id,
+                "relay_id": relay_item["relay_id"],
+                "relay_item": relay_item,
+            }
 
         # G4: Record idempotent receipt and produce reporter_notified gate evidence.
         ts = _iso_now(now_dt)
@@ -895,12 +1109,5 @@ def send_draft(
             "draft_id": draft_id,
             "receipt": receipt,
             "adapter_result": send_res,
-            "gate_evidence": {
-                "reporter_notified": {
-                    "status": "passed",
-                    "evidence": f"handoff receipt {receipt_id} -> {draft['adapter']}:{draft['target']}",
-                    "receipt_id": receipt_id,
-                    "sent_at": ts,
-                },
-            },
+            "gate_evidence": _gate_evidence(receipt),
         }

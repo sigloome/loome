@@ -442,6 +442,12 @@ def from_snapshot(
         for r in sorted(runs_map.get("ready") or [], key=lambda x: x.get("updated_at") or "", reverse=True)
     ]
     upgrades = _read_evolve(sr, warn_list)
+    archive = list(linked.get("archive") or [])
+    callbacks_pending = linked.get("callbacks_pending") or {"drafts": [], "relay": []}
+    if not isinstance(callbacks_pending, dict):
+        callbacks_pending = {"drafts": [], "relay": []}
+    cb_drafts = list(callbacks_pending.get("drafts") or [])
+    cb_relay = list(callbacks_pending.get("relay") or [])
 
     quota = linked.get("quota") or {}
     pools_out: dict[str, dict] = {}
@@ -480,6 +486,8 @@ def from_snapshot(
                 "running_agents": running_agents,
                 "ready_branches": len(ready_branches),
                 "pending_upgrades": pending_upgrades,
+                "archive": len(archive),
+                "pending_callbacks": len(cb_drafts) + len(cb_relay),
             },
         },
         "needs_me": needs_me,
@@ -489,6 +497,8 @@ def from_snapshot(
         "worktrees": list(worktrees),
         "branch_sync": linked.get("branch_sync"),
         "upgrades": upgrades,
+        "archive": archive,
+        "callbacks_pending": {"drafts": cb_drafts, "relay": cb_relay},
         "warnings": warn_list,
     }
 

@@ -143,6 +143,10 @@ def _resolve_mode(config: dict[str, Any] | None) -> str:
         tp_cfg = adapters_cfg.get("tapd")
         if isinstance(tp_cfg, dict) and tp_cfg.get("mode") in _VALID_MODES:
             return str(tp_cfg["mode"])
+    for map_key in ("mode_by_adapter", "mode_by_source"):
+        mapping = config.get(map_key)
+        if isinstance(mapping, dict) and mapping.get("tapd") in _VALID_MODES:
+            return str(mapping["tapd"])
     if config.get("mode") in _VALID_MODES:
         return str(config["mode"])
     return DEFAULT_MODE

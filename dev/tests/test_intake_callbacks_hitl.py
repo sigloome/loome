@@ -493,8 +493,12 @@ class TestAC5CallbacksAndLoops(DeliveryWorktreeTestBase):
         })["record"]
         db.link(dec["id"], "applies_to", it_id)
 
-        # Emit iteration.test_deployed -> should create 1 coalesced group draft (A+B) + 1 DM draft (C).
-        emitted = self.ok("callbacks", "emit", "--event", "iteration.test_deployed", "--iteration", it_id)
+        # Emit iteration.test_deployed -> whole-task-completion-only default must NOT fire origin notify mid-flight.
+        mid_emitted = self.ok("callbacks", "emit", "--event", "iteration.test_deployed", "--iteration", it_id)
+        self.assertEqual([f for f in mid_emitted["fired"] if f["kind"] == "notify"], [])
+
+        # Emit iteration.released -> should create 1 coalesced group draft (A+B) + 1 DM draft (C).
+        emitted = self.ok("callbacks", "emit", "--event", "iteration.released", "--iteration", it_id)
         notify_entries = [f for f in emitted["fired"] if f["kind"] == "notify"]
         self.assertEqual(len(notify_entries), 2)
 
@@ -506,7 +510,7 @@ class TestAC5CallbacksAndLoops(DeliveryWorktreeTestBase):
         self.assertEqual(dm_draft["mention"], ["王五"])
 
         # Re-emitting same event is strictly idempotent (zero new drafts or outbox entries).
-        emitted2 = self.ok("callbacks", "emit", "--event", "iteration.test_deployed", "--iteration", it_id)
+        emitted2 = self.ok("callbacks", "emit", "--event", "iteration.released", "--iteration", it_id)
         self.assertEqual(emitted2["fired"], [])
         self.assertEqual(len(self.ok("handoff", "list", "--intake-id", item["id"])), 2)
 
@@ -520,7 +524,7 @@ class TestAC5CallbacksAndLoops(DeliveryWorktreeTestBase):
         # Second iteration for the same intake MUST NOT collide on idempotency key with the first iteration.
         started2 = self.ok("intake", "start", item["id"], "--key", "wx-parent-fix-part2", "--by", "alice")
         it2_id = started2["iteration"]["id"]
-        emitted_it2 = self.ok("callbacks", "emit", "--event", "iteration.test_deployed", "--iteration", it2_id)
+        emitted_it2 = self.ok("callbacks", "emit", "--event", "iteration.released", "--iteration", it2_id)
         notify_it2 = [f for f in emitted_it2["fired"] if f["kind"] == "notify"]
         self.assertEqual(len(notify_it2), 2)
         self.assertEqual(len(self.ok("handoff", "list", "--intake-id", item["id"])), 4)

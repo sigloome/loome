@@ -28,6 +28,7 @@ import autopilot as autopilot_mod  # noqa: E402
 import branches as branches_mod  # noqa: E402
 import branch_push  # noqa: E402
 import branch_sync as branch_sync_mod  # noqa: E402
+import callback_relay  # noqa: E402
 import callbacks as callbacks_mod  # noqa: E402
 import checks as checks_mod  # noqa: E402
 import config as cfg  # noqa: E402
@@ -356,6 +357,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--confirm", action="store_true")
     s.add_argument("--sha256")
     s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--relay", action="store_true",
+                   help="enqueue confirmed draft into cross-environment callback relay queue instead of local send")
     s.add_argument("--by", default="user")
 
     hitlp = sub.add_parser("hitl", help="HITL escalation routing (who to contact and where)")
@@ -396,12 +399,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--apply", action="store_true", help="actually close candidates (default is dry-run)")
     s.add_argument("--by", help="who performs the sweep (required with --apply)")
 
-    cbp = sub.add_parser("callbacks", help="declarative callback outbox and manual emission")
+    cbp = sub.add_parser("callbacks", help="declarative callback outbox, relay queue, and manual emission")
     cbsub = cbp.add_subparsers(dest="cbcmd", required=True)
-    s = cbsub.add_parser("list", help="list callback outbox records")
-    s.add_argument("--intake-id")
-    s.add_argument("--status")
-    s.add_argument("--event", choices=callbacks_mod.EVENTS)
+    for outbox_cmd in ("list", "outbox"):
+        s = cbsub.add_parser(outbox_cmd, help="list callback outbox records")
+        s.add_argument("--intake-id")
+        s.add_argument("--status")
+        s.add_argument("--event", choices=callbacks_mod.EVENTS)
     s = cbsub.add_parser("emit", help="emit a lifecycle callback event manually")
     s.add_argument("--event", required=True, choices=callbacks_mod.EVENTS)
     s.add_argument("--intake", help="intake ref")
@@ -414,6 +418,45 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--draft", action="store_true", help="draft-only: create reviewable handoff drafts and never auto-send (overrides --apply/--auto-deliver)")
     s.add_argument("--apply", action="store_true", help="respect each callback mode: auto-deliver mode='auto' after G1/G2 (when live transport is configured) and draft mode='draft'")
     s.add_argument("--auto-deliver", action="store_true", help="explicitly enable mode='auto' delivery (implies --apply unless --draft is also set)")
+
+    cbrelay = cbsub.add_parser("relay", help="cross-environment callback relay queue (list, show, ack, enqueue)")
+    cbrelaysub = cbrelay.add_subparsers(dest="cbrelaycmd", required=True)
+    s = cbrelaysub.add_parser("list", help="list relay queue items (default status: pending)")
+    s.add_argument("--adapter", help="filter by adapter name")
+    s.add_argument("--status", choices=(*callback_relay.RELAY_STATUSES, "all"), default="pending",
+                   help="filter by status (default: pending)")
+    s.add_argument("--intake-id", help="filter by intake id")
+    s.add_argument("--limit", type=int, help="maximum number of items to return")
+    s = cbrelaysub.add_parser("show", help="show a single relay queue item")
+    s.add_argument("relay_id")
+    s = cbrelaysub.add_parser("ack", help="acknowledge delivery of a relay item and record G4 receipt on sent")
+    s.add_argument("relay_id")
+    s.add_argument("--status", required=True, choices=callback_relay.RELAY_ACK_STATUSES)
+    s.add_argument("--by", required=True, help="consumer identity recording the receipt")
+    s.add_argument("--external-ref", help="optional external message/comment reference id")
+    s.add_argument("--error", help="optional error detail when --status failed")
+    s = cbrelaysub.add_parser("enqueue", help="enqueue a G1-checked, G2-checked outbound item into the relay queue")
+    s.add_argument("--adapter", required=True)
+    s.add_argument("--target-kind", required=True, choices=handoff_drafts.TARGET_KINDS)
+    s.add_argument("--target", required=True)
+    s.add_argument("--body", required=True)
+    s.add_argument("--title", default="")
+    s.add_argument("--mention", action="append")
+    s.add_argument("--trust-zone", choices=handoff_routing.TRUST_ZONES, default="internal_im")
+    s.add_argument("--intake-id")
+    s.add_argument("--iteration-id")
+    s.add_argument("--event-name", choices=callbacks_mod.EVENTS)
+    s.add_argument("--mode", choices=callback_relay.RELAY_MODES, default="auto")
+    s.add_argument("--confirmed-by", default="policy:auto")
+    s.add_argument("--idempotency-key")
+    s.add_argument("--channel-origin", help="JSON (or @file) structured channel origin envelope")
+
+    arp = sub.add_parser("archive", help="completed delivery archive")
+    arsub = arp.add_subparsers(dest="arcmd", required=True)
+    s = arsub.add_parser("list", help="list completed delivery archive entries (newest first)")
+    s.add_argument("--limit", type=int, default=50)
+    s.add_argument("--source", help="filter by intake source")
+    s.add_argument("--intake-id", help="filter by intake id")
 
     gp = sub.add_parser("gate", help="stage gates (docs/stages.md)")
     gsub = gp.add_subparsers(dest="gcmd", required=True)
@@ -1590,6 +1633,43 @@ def feedback_notify_new(conf, sr, result, *, warnings=None, now_dt=None, loome_r
     return out
 
 
+def _resolve_trusted_origin(
+    db,
+    project: str | None,
+    intake_id: str | None,
+    channel_origin_arg: str | None,
+    *,
+    delivery_cfg: dict | None = None,
+):
+    """Validate `--channel-origin` against origins stored on `intake_id` (fail-closed G2 guard)."""
+    raw_origin = intake.parse_json_arg(channel_origin_arg, "--channel-origin") if channel_origin_arg else None
+    validated_origin = inputs_mod.validate_channel_origin(raw_origin) if raw_origin is not None else None
+    trusted_origin = None
+    item_repos: list[str] = []
+    if intake_id:
+        q_ref = intake.Intake(db, project, None, delivery_cfg=delivery_cfg)
+        ref_item, _ = q_ref.load(intake_id)
+        item_repos = list(ref_item.get("repos") or [])
+        stored_origins = [o for o in [ref_item.get("channel_origin")] if isinstance(o, dict)] + [
+            r["channel_origin"] for r in (ref_item.get("reports") or [])
+            if isinstance(r, dict) and isinstance(r.get("channel_origin"), dict)
+        ]
+        if validated_origin is not None:
+            if any(
+                so.get("adapter") == validated_origin.get("adapter")
+                and so.get("conversation_type") == validated_origin.get("conversation_type")
+                and (
+                    so.get("conversation_id") == validated_origin.get("conversation_id")
+                    or (validated_origin.get("actor_id") and so.get("actor_id") == validated_origin.get("actor_id"))
+                )
+                for so in stored_origins
+            ):
+                trusted_origin = validated_origin
+        elif stored_origins:
+            trusted_origin = stored_origins[0]
+    return trusted_origin, item_repos
+
+
 def run(a):
     warnings = []
     if a.cmd in pure.COMMANDS:
@@ -1990,33 +2070,7 @@ def run(a):
             raise handoff_drafts.HandoffError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
         handoff_cfg = conf.delivery.get("handoff") if isinstance(conf.delivery.get("handoff"), dict) else {}
         if a.hcmd == "draft":
-            raw_origin = intake.parse_json_arg(a.channel_origin, "--channel-origin") if a.channel_origin else None
-            validated_origin = inputs_mod.validate_channel_origin(raw_origin) if raw_origin is not None else None
-            # Never trust an unverified CLI --channel-origin to satisfy allow_origin_targets:
-            # only origins recorded on the referenced intake item may satisfy G2 origin matching.
-            trusted_origin = None
-            draft_repos: list[str] = []
-            if a.intake_id:
-                q_h = intake.Intake(db, conf.project, None, delivery_cfg=conf.delivery)
-                ref_item, _ = q_h.load(a.intake_id)
-                draft_repos = list(ref_item.get("repos") or [])
-                stored_origins = [o for o in [ref_item.get("channel_origin")] if isinstance(o, dict)] + [
-                    r["channel_origin"] for r in (ref_item.get("reports") or [])
-                    if isinstance(r, dict) and isinstance(r.get("channel_origin"), dict)
-                ]
-                if validated_origin is not None:
-                    if any(
-                        so.get("adapter") == validated_origin.get("adapter")
-                        and so.get("conversation_type") == validated_origin.get("conversation_type")
-                        and (
-                            so.get("conversation_id") == validated_origin.get("conversation_id")
-                            or (validated_origin.get("actor_id") and so.get("actor_id") == validated_origin.get("actor_id"))
-                        )
-                        for so in stored_origins
-                    ):
-                        trusted_origin = validated_origin
-                elif stored_origins:
-                    trusted_origin = stored_origins[0]
+            trusted_origin, draft_repos = _resolve_trusted_origin(db, conf.project, a.intake_id, a.channel_origin, delivery_cfg=conf.delivery)
             return handoff_drafts.create_draft(
                 sr,
                 adapter=a.adapter,
@@ -2055,6 +2109,7 @@ def run(a):
             ), warnings
         return handoff_drafts.send_draft(
             sr, a.draft_id, confirm=a.confirm, sha256=a.sha256, dry_run=a.dry_run,
+            relay=bool(getattr(a, "relay", False)),
             loome_root=LOOME_ROOT, handoff_cfg=handoff_cfg, by=a.by,
         ), warnings
     if a.cmd == "hitl":
@@ -2072,12 +2127,50 @@ def run(a):
             interactive_active=a.interactive,
             state_root=sr,
         ), warnings
+    if a.cmd == "archive":
+        sr = cfg.state_root()
+        if sr is None:
+            raise callbacks_mod.CallbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+        return callbacks_mod.list_archive(sr, limit=a.limit, source=a.source, intake_id=a.intake_id), warnings
     if a.cmd == "callbacks":
         sr = cfg.state_root()
         if sr is None:
             raise callbacks_mod.CallbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
-        if a.cbcmd == "list":
+        if a.cbcmd in ("list", "outbox"):
             return callbacks_mod.list_outbox(sr, intake_id=a.intake_id, status=a.status, event_name=a.event), warnings
+        if a.cbcmd == "relay":
+            handoff_cfg = conf.delivery.get("handoff") if isinstance(conf.delivery.get("handoff"), dict) else {}
+            if a.cbrelaycmd == "list":
+                return callback_relay.list_relay(
+                    sr, adapter=a.adapter, status=a.status, intake_id=a.intake_id, limit=a.limit,
+                ), warnings
+            if a.cbrelaycmd == "show":
+                return callback_relay.get_relay(sr, a.relay_id), warnings
+            if a.cbrelaycmd == "ack":
+                return callback_relay.ack_relay(
+                    sr, a.relay_id, status=a.status, by=a.by,
+                    external_ref=a.external_ref, error=a.error,
+                ), warnings
+            trusted_origin, item_repos = _resolve_trusted_origin(db, conf.project, a.intake_id, a.channel_origin)
+            return callback_relay.enqueue(
+                sr,
+                adapter=a.adapter,
+                target_kind=a.target_kind,
+                target=a.target,
+                body=a.body,
+                title=a.title,
+                mentions=a.mention,
+                trust_zone=a.trust_zone,
+                channel_origin=trusted_origin,
+                intake_id=a.intake_id,
+                iteration_id=a.iteration_id,
+                event_name=a.event_name,
+                mode=a.mode,
+                confirmed_by=a.confirmed_by,
+                idempotency_key=a.idempotency_key,
+                repos=item_repos,
+                handoff_cfg=handoff_cfg,
+            ), warnings
         if a.cbcmd == "backfill":
             create_drafts = bool(a.draft or a.apply or a.auto_deliver)
             auto_deliver = False if a.draft else bool(a.apply or a.auto_deliver)
@@ -2875,7 +2968,7 @@ def main(argv=None) -> int:
     except leases.LeaseError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return {"usage": EXIT_USAGE, "busy": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
-    except (ports.PortsError, handoff_drafts.HandoffError, quota_runs.QuotaRunsError,
+    except (ports.PortsError, handoff_drafts.HandoffError, callback_relay.RelayError, quota_runs.QuotaRunsError,
             autopilot_mod.AutopilotError, stops_mod.StopsError,
             ready_reconcile_mod.ReconcileError, worktree_bind_mod.WorktreeBindError,
             branch_sync_mod.BranchSyncError) as exc:

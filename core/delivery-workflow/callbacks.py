@@ -1,16 +1,20 @@
 """Declarative post-lifecycle callbacks for intake and iteration milestones.
 
-Supports three callback kinds:
-- `notify`: compiles a G1/G2-checked `core/handoff` draft. Callbacks with `mode: "draft"`
-  stay human-gated pending drafts; adapter callbacks with `mode: "auto"` auto-deliver via
+Supports four callback kinds:
+- `notify`: compiles a G1/G2-checked `core/handoff` draft or dispatches an auto-delivery
+  when `mode: "auto"` is active. Adapter callbacks auto-deliver via
   `core/handoff/drafts.py:send_draft` (recording a G4 idempotent receipt) ONLY when G1
   secret scan passes, G2 allowlist/verified-origin passes, `trust_zone != "public_oss"`,
-  and a live transport/client is configured (otherwise failing closed or deferring cleanly
-  to a pending draft). Expands `origin_all_reporters` across `channel_origin` and N:1
-  `reports[]` while coalescing mentions per `(adapter, conversation_id)`.
+  and a live transport/client is configured (otherwise failing closed, deferring to a
+  pending draft, or routing to the cross-environment relay queue when opted in). Origin
+  callbacks (`cb-builtin-origin-notify`) in `auto` mode enforce G1/G2/G4 and deliver via
+  a configured local sender or the cross-environment relay queue. Expands
+  `origin_all_reporters` across `channel_origin` and N:1 `reports[]` while coalescing
+  mentions per `(adapter, conversation_id)`.
 - `loop`: runs internal loome closeout checks/hints (telemetry `fixed_in` check,
   dev->online decision promotion candidates, checks sync recommendation).
 - `unblock`: inspects incoming `depends_on` edges to surface newly unblocked intakes.
+- `archive`: records a structured completion entry in `<state-root>/callbacks/archive.jsonl`.
 
 Every firing is recorded idempotently in `<state-root>/callbacks/outbox.jsonl`
 (dir 0700, file 0600, O_NOFOLLOW, flock).
@@ -30,14 +34,18 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
 if str(LOOME_ROOT) not in sys.path:
     sys.path.insert(0, str(LOOME_ROOT))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
+import callback_relay  # noqa: E402
 from data import DataError, label, numbers  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
@@ -57,12 +65,16 @@ EVENTS = (
     "iteration.released",
     "iteration.completed",
 )
-CALLBACK_KINDS = ("notify", "loop", "unblock")
+CALLBACK_KINDS = ("notify", "loop", "unblock", "archive")
 CALLBACK_MODES = ("draft", "auto")
 LOOP_ACTIONS = ("record_fixed_in", "promote_decisions_preview", "checks_sync_hint")
+ORIGIN_NOTIFY_DEFAULT_EVENTS = ["intake.done", "iteration.released", "iteration.completed"]
+ARCHIVE_DEFAULT_EVENTS = ["intake.done", "iteration.released", "iteration.completed"]
 CALLBACKS_DIRNAME = "callbacks"
 OUTBOX_FILE = "outbox.jsonl"
+ARCHIVE_FILE = "archive.jsonl"
 LOCK_FILE = ".lock"
+ARCHIVE_LOCK_FILE = ".archive.lock"
 _SAFE_ADAPTER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
@@ -78,6 +90,10 @@ def callbacks_dir(state_root: Path) -> Path:
 
 def outbox_path(state_root: Path) -> Path:
     return callbacks_dir(state_root) / OUTBOX_FILE
+
+
+def archive_path(state_root: Path) -> Path:
+    return callbacks_dir(state_root) / ARCHIVE_FILE
 
 
 def _reject_symlink(path: Path) -> None:
@@ -142,6 +158,66 @@ def _read_outbox_unlocked(state_root: Path) -> list[dict[str, Any]]:
     except OSError:
         return []
     return out
+
+
+@contextmanager
+def _archive_lock(state_root: Path):
+    cdir = callbacks_dir(state_root)
+    _ensure_private_dir(cdir)
+    lock_file = cdir / ARCHIVE_LOCK_FILE
+    _reject_symlink(lock_file)
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_file), flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield cdir
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_archive_unlocked(state_root: Path) -> list[dict[str, Any]]:
+    path = archive_path(state_root)
+    _reject_symlink(callbacks_dir(state_root))
+    _reject_symlink(path)
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    out.append(obj)
+    except OSError:
+        return []
+    return out
+
+
+def _append_archive_entry(state_root: Path, entry: dict[str, Any]) -> bool:
+    """Append an archive entry idempotently (deduped by `idempotency_key` / `archive_id`)."""
+    idem = entry.get("idempotency_key") or entry.get("archive_id")
+    with _archive_lock(state_root):
+        existing = _read_archive_unlocked(state_root)
+        if any((e.get("idempotency_key") or e.get("archive_id")) == idem for e in existing):
+            return False
+        path = archive_path(state_root)
+        _reject_symlink(path.parent)
+        _reject_symlink(path)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return True
 
 
 def _iso_now(now_dt: dt.datetime | None = None) -> str:
@@ -234,6 +310,47 @@ def _has_any_channel_origin(item: dict[str, Any]) -> bool:
     for rep in item.get("reports") or []:
         if isinstance(rep, dict) and isinstance(rep.get("channel_origin"), dict) and rep["channel_origin"].get("adapter"):
             return True
+    return False
+
+
+def _has_external_channel_origin(
+    item: dict[str, Any],
+    delivery_cfg: dict[str, Any] | None = None,
+    *,
+    state_root: Path | None = None,
+) -> bool:
+    """True when `item` (or any report) has a `channel_origin` from a non-owner (or owner is unset)."""
+    if not _has_any_channel_origin(item):
+        return False
+    cfg = delivery_cfg if isinstance(delivery_cfg, dict) else {}
+    cb_cfg = cfg.get("callbacks") if isinstance(cfg.get("callbacks"), dict) else {}
+    if cb_cfg.get("notify_owner_origin") is True:
+        return True
+    roles_cfg = cfg.get("roles") if isinstance(cfg.get("roles"), dict) else {}
+    raw_owner = roles_cfg.get("owner")
+    if not isinstance(raw_owner, str) or not raw_owner.strip():
+        return True
+    try:
+        identities = handoff_routing.load_identities(state_root)
+    except handoff_routing.RoutingError:
+        identities = {}
+    owner = handoff_routing.canonical_user(raw_owner, identities)
+    if not owner:
+        return True
+
+    def _is_non_owner(actor_raw: Any, orig: dict[str, Any]) -> bool:
+        candidate = actor_raw or orig.get("actor_slug") or orig.get("actor_id")
+        canon = handoff_routing.canonical_user(candidate, identities)
+        return canon is None or canon != owner
+
+    orig = item.get("channel_origin")
+    if isinstance(orig, dict) and orig.get("adapter"):
+        if _is_non_owner(item.get("requester"), orig):
+            return True
+    for rep in item.get("reports") or []:
+        if isinstance(rep, dict) and isinstance(rep.get("channel_origin"), dict) and rep["channel_origin"].get("adapter"):
+            if _is_non_owner(rep.get("requester"), rep["channel_origin"]):
+                return True
     return False
 
 
@@ -520,6 +637,7 @@ def default_callbacks_for(
     delivery_cfg: dict[str, Any] | None = None,
     *,
     loome_root: Path | None = None,
+    state_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Build default callbacks for an intake item from project config, source adapter, and core defaults."""
     cfg = delivery_cfg if isinstance(delivery_cfg, dict) else {}
@@ -546,6 +664,16 @@ def default_callbacks_for(
             seen_ids.add(acb["id"])
             out.append(acb)
 
+    raw_origin_events = cb_cfg.get("origin_notify_events")
+    if (
+        isinstance(raw_origin_events, list)
+        and raw_origin_events
+        and all(isinstance(e, str) and e in EVENTS for e in raw_origin_events)
+    ):
+        origin_events = list(dict.fromkeys(raw_origin_events))
+    else:
+        origin_events = list(ORIGIN_NOTIFY_DEFAULT_EVENTS)
+
     # Built-in defaults when not overridden by config.
     builtins: list[dict[str, Any]] = [
         {
@@ -559,11 +687,16 @@ def default_callbacks_for(
             "kind": "loop",
             "actions": ["record_fixed_in", "promote_decisions_preview", "checks_sync_hint"],
         },
+        {
+            "id": "cb-builtin-owner-archive",
+            "on": list(ARCHIVE_DEFAULT_EVENTS),
+            "kind": "archive",
+        },
     ]
-    if _has_any_channel_origin(item):
+    if _has_external_channel_origin(item, cfg, state_root=state_root):
         builtins.append({
             "id": "cb-builtin-origin-notify",
-            "on": ["intake.done", "iteration.test_deployed", "iteration.released"],
+            "on": origin_events,
             "kind": "notify",
             "target": "origin_all_reporters",
             "mention": True,
@@ -575,6 +708,61 @@ def default_callbacks_for(
             seen_ids.add(b["id"])
             out.append(b)
     return out
+
+
+def resolve_callback_mode(
+    cb: dict[str, Any],
+    item: dict[str, Any] | None,
+    delivery_cfg: dict[str, Any] | None = None,
+    *,
+    adapter_name: str | None = None,
+    loome_root: Path | None = None,
+    force_mode: str | None = None,
+    force_draft: bool = False,
+) -> str:
+    """Resolve effective delivery mode (`draft` | `auto`) from callback spec & delivery policy."""
+    if force_draft:
+        return "draft"
+    if force_mode in CALLBACK_MODES:
+        return force_mode
+    cfg = delivery_cfg if isinstance(delivery_cfg, dict) else {}
+    cb_cfg = cfg.get("callbacks") if isinstance(cfg.get("callbacks"), dict) else {}
+
+    # Check if project `callbacks.defaults` explicitly sets a mode for this callback ID.
+    config_explicit_mode: str | None = None
+    for raw in cb_cfg.get("defaults") or []:
+        if isinstance(raw, dict) and raw.get("id") == cb.get("id") and raw.get("mode") in CALLBACK_MODES:
+            config_explicit_mode = raw["mode"]
+            break
+
+    item_source = item.get("source") if isinstance(item, dict) else None
+    eff_adapter = adapter_name or (cb.get("adapter") if isinstance(cb.get("adapter"), str) else None)
+    cfg_mode = _configured_adapter_mode(delivery_cfg, eff_adapter or "", item_source=item_source)
+
+    if config_explicit_mode is not None:
+        return config_explicit_mode
+
+    adapter_default_ids = (
+        {acb["id"] for acb in adapter_default_callbacks(item, delivery_cfg=cfg, loome_root=loome_root)}
+        if isinstance(item, dict)
+        else set()
+    )
+    spec_mode = cb.get("mode")
+
+    if cb.get("adapter"):
+        if cfg_mode == "draft":
+            return "draft"
+        if spec_mode == "auto":
+            return "auto"
+        if spec_mode == "draft":
+            if cb.get("id") in adapter_default_ids and cfg_mode == "auto":
+                return "auto"
+            return "draft"
+        return cfg_mode if cfg_mode in CALLBACK_MODES else "draft"
+
+    if spec_mode in CALLBACK_MODES:
+        return spec_mode
+    return cfg_mode if cfg_mode in CALLBACK_MODES else "draft"
 
 
 def _collect_origin_targets(
@@ -845,18 +1033,28 @@ def _resolve_auto_sender(
     return None
 
 
-def _configured_adapter_mode(delivery_cfg: dict[str, Any] | None, adapter_name: str) -> str | None:
-    """Return configured callback mode for `adapter_name` from `delivery.callbacks`, or None if unset."""
+def _configured_adapter_mode(
+    delivery_cfg: dict[str, Any] | None,
+    adapter_name: str,
+    item_source: str | None = None,
+) -> str | None:
+    """Return configured callback mode for `adapter_name`/`item_source` from `delivery.callbacks`, or None if unset."""
     if not isinstance(delivery_cfg, dict):
         return None
     cb_cfg = delivery_cfg.get("callbacks")
     if not isinstance(cb_cfg, dict):
         return None
     adapters_cfg = cb_cfg.get("adapters")
-    if isinstance(adapters_cfg, dict):
+    if isinstance(adapters_cfg, dict) and adapter_name:
         ad_cfg = adapters_cfg.get(adapter_name)
         if isinstance(ad_cfg, dict) and ad_cfg.get("mode") in CALLBACK_MODES:
             return str(ad_cfg["mode"])
+    mode_by_adapter = cb_cfg.get("mode_by_adapter")
+    if isinstance(mode_by_adapter, dict) and adapter_name and mode_by_adapter.get(adapter_name) in CALLBACK_MODES:
+        return str(mode_by_adapter[adapter_name])
+    mode_by_source = cb_cfg.get("mode_by_source")
+    if isinstance(mode_by_source, dict) and item_source and mode_by_source.get(item_source) in CALLBACK_MODES:
+        return str(mode_by_source[item_source])
     if cb_cfg.get("mode") in CALLBACK_MODES:
         return str(cb_cfg["mode"])
     return None
@@ -951,6 +1149,13 @@ def _try_auto_deliver_draft(
             "auto_deliver_reason": str(exc),
         }
 
+    if send_res.get("queued"):
+        return {
+            "status": "queued",
+            "auto_delivered": False,
+            "relay_id": send_res.get("relay_id"),
+        }
+
     receipt = send_res.get("receipt") if isinstance(send_res, dict) else None
     return {
         "status": "sent",
@@ -960,6 +1165,418 @@ def _try_auto_deliver_draft(
     }
 
 
+def _build_archive_entry(
+    sr: Path,
+    event_name: str,
+    cb_id: str,
+    idem: str,
+    ts: str,
+    item: dict[str, Any] | None,
+    iteration_rec: dict[str, Any] | None,
+    context: dict[str, Any] | None,
+    sibling_entries: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a structured completion archive entry for `callbacks/archive.jsonl`."""
+    ctx = dict(context) if isinstance(context, dict) else {}
+    if iteration_rec is not None and not ctx.get("verification"):
+        it_data = iteration_rec.get("data") or {}
+        evidences = [
+            h["evidence"]
+            for h in (it_data.get("phase_history") or [])
+            if isinstance(h, dict) and h.get("evidence")
+        ]
+        if evidences:
+            ctx["verification"] = evidences
+
+    if item is not None:
+        payload = build_completion_payload(event_name, item, iteration_rec, ctx)
+        nums = item.get("_numbers") if isinstance(item.get("_numbers"), dict) else {}
+        item_id = item.get("_id") or item.get("id")
+        item_alias = item.get("_alias") or item.get("alias")
+        it_info = payload.get("iteration")
+        links = dict(payload.get("links") or {})
+        title = payload["item"]["title"]
+        source = payload["item"]["source"]
+        ref = payload["item"]["ref"]
+        requester = payload["item"]["requester"]
+        project = item.get("project")
+        intake_label = payload["item"]["label"]
+        summary = payload["summary"]
+        verification = payload["verification"]
+    else:
+        it_data = (iteration_rec or {}).get("data") or {}
+        it_label = label(iteration_rec) if iteration_rec else None
+        it_info = {
+            "id": iteration_rec["id"],
+            "alias": iteration_rec.get("alias"),
+            "label": it_label,
+            "title": it_data.get("title"),
+            "phase": it_data.get("phase"),
+            "status": it_data.get("status"),
+            "work_type": it_data.get("work_type"),
+            "repos": list(it_data.get("repos") or []),
+            "external_refs": list(it_data.get("external_refs") or []),
+        } if iteration_rec else None
+        nums = {}
+        item_id = None
+        item_alias = None
+        intake_label = None
+        title = it_data.get("title") or ""
+        source = "iteration"
+        ref = it_label
+        requester = None
+        project = it_data.get("project")
+        summary = str(ctx.get("summary") or ctx.get("note") or f"Completed {it_label or ''}".strip())
+        verification = list(ctx.get("verification") or []) if isinstance(ctx.get("verification"), list) else []
+        links = {
+            k: v
+            for k, v in {
+                "mr_urls": [ctx["mr_url"]] if isinstance(ctx.get("mr_url"), str) and ctx["mr_url"].strip() else [],
+                "branch": ctx.get("branch"),
+                "base": ctx.get("base"),
+                "commit": ctx.get("sha") or ctx.get("commit"),
+                "repo": ctx.get("repo"),
+            }.items()
+            if v not in (None, [], "")
+        }
+
+    cb_statuses: list[dict[str, Any]] = []
+    for e in sibling_entries:
+        rec_summary: dict[str, Any] = {
+            "callback_id": e.get("callback_id"),
+            "kind": e.get("kind"),
+            "status": e.get("status"),
+        }
+        for opt in ("mode", "adapter", "target", "draft_id", "relay_id", "receipt_id", "external_ref", "blocked_by"):
+            if e.get(opt) is not None:
+                rec_summary[opt] = e[opt]
+        cb_statuses.append(rec_summary)
+
+    archive_id = f"ar-{hashlib.sha256(idem.encode('utf-8')).hexdigest()[:12]}"
+    return {
+        "archive_id": archive_id,
+        "idempotency_key": idem,
+        "at": ts,
+        "event": event_name,
+        "callback_id": cb_id,
+        "intake_id": item_id,
+        "intake_number": nums.get("number"),
+        "intake_full_number": nums.get("full_number"),
+        "intake_alias": item_alias,
+        "intake_label": intake_label,
+        "title": title,
+        "source": source,
+        "ref": ref,
+        "requester": requester,
+        "project": project,
+        "summary": summary,
+        "verification": verification,
+        "iteration": it_info,
+        "links": links,
+        "callbacks": cb_statuses,
+    }
+
+
+def _dispatch_notify(
+    sr: Path,
+    *,
+    cb: dict[str, Any],
+    eff_mode: str,
+    event_name: str,
+    idem: str,
+    ts: str,
+    item: dict[str, Any],
+    iteration_rec: dict[str, Any] | None,
+    adapter_name: str,
+    target_kind: str,
+    target_val: str,
+    title: str,
+    body: str,
+    trust_zone: str,
+    mentions: list[Any],
+    channel_origin: dict[str, Any] | None,
+    hitl_type: str | None = None,
+    draft_meta: dict[str, Any] | None = None,
+    status_check: dict[str, Any] | None = None,
+    handler: Any = None,
+    handoff_cfg: dict[str, Any] | None = None,
+    delivery_cfg: dict[str, Any] | None = None,
+    loome_root: Path | None = None,
+    auto_sender: Any = None,
+    context: dict[str, Any] | None = None,
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Dispatch one notify destination in `draft` or `auto` mode while enforcing G1, G2, and G4."""
+    intake_id = item.get("_id") or item.get("id")
+    cb_id = cb["id"]
+    repos = item.get("repos") or []
+    cb_cfg = (delivery_cfg or {}).get("callbacks") if isinstance((delivery_cfg or {}).get("callbacks"), dict) else {}
+    h_cfg = handoff_cfg if isinstance(handoff_cfg, dict) else {}
+    relay_adapters = h_cfg.get("relay_adapters") if isinstance(h_cfg.get("relay_adapters"), list) else []
+    relay_on_no_live_client = bool(cb_cfg.get("relay_on_no_live_client") or h_cfg.get("relay_fallback"))
+
+    def _base_entry(status_val: str) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "at": ts,
+            "idempotency_key": idem,
+            "event": event_name,
+            "callback_id": cb_id,
+            "kind": "notify",
+            "mode": eff_mode,
+            "intake_id": intake_id,
+            "iteration_id": iteration_rec["id"] if iteration_rec else None,
+            "status": status_val,
+            "adapter": adapter_name,
+            "target_kind": target_kind,
+            "target": target_val,
+        }
+        if status_check is not None:
+            entry["status_check"] = status_check
+        if cb.get("gate"):
+            entry["gate"] = cb["gate"]
+        return entry
+
+    if eff_mode == "draft" or cb.get("adapter"):
+        draft_res = handoff_drafts.create_draft(
+            sr,
+            adapter=adapter_name,
+            target_kind=target_kind,
+            target=target_val,
+            body=body,
+            title=title,
+            trust_zone=trust_zone,
+            mention=mentions,
+            metadata=draft_meta,
+            intake_id=intake_id,
+            iteration_id=iteration_rec["id"] if iteration_rec else None,
+            callback_id=cb_id,
+            event_name=event_name,
+            hitl_type=hitl_type,
+            channel_origin=channel_origin,
+            idempotency_key=idem,
+            handoff_cfg=handoff_cfg,
+            repos=repos,
+            by="callback",
+            now_dt=now_dt,
+        )
+        auto_info: dict[str, Any] = {}
+        if draft_res.get("suppressed"):
+            st = "suppressed"
+        elif draft_res.get("already_sent"):
+            st = "already_sent"
+        elif eff_mode == "auto":
+            auto_info = _try_auto_deliver_draft(
+                sr,
+                draft_res,
+                adapter_name=adapter_name,
+                handler=handler,
+                sender=auto_sender,
+                context=context,
+                handoff_cfg=handoff_cfg,
+                repos=repos,
+                loome_root=loome_root,
+                now_dt=now_dt,
+            )
+            st = auto_info["status"]
+            if (
+                auto_info.get("auto_deliver_deferred") == "no_live_client"
+                and (adapter_name in relay_adapters or relay_on_no_live_client or cb.get("delivery") == "relay")
+            ):
+                relay_item = callback_relay.enqueue(
+                    sr,
+                    adapter=adapter_name,
+                    target_kind=target_kind,
+                    target=target_val,
+                    title=title,
+                    body=body,
+                    mentions=mentions,
+                    trust_zone=trust_zone,
+                    channel_origin=channel_origin,
+                    intake_id=intake_id,
+                    iteration_id=iteration_rec["id"] if iteration_rec else None,
+                    draft_id=draft_res.get("id"),
+                    event_name=event_name,
+                    callback_id=cb_id,
+                    mode="auto",
+                    confirmed_by="policy:auto",
+                    idempotency_key=idem,
+                    metadata=draft_meta,
+                    repos=repos,
+                    handoff_cfg=handoff_cfg,
+                    now_dt=now_dt,
+                )
+                with handoff_drafts._handoff_lock(sr):
+                    d_loaded = handoff_drafts._load_draft_unlocked(sr, draft_res["id"])
+                    if d_loaded.get("status") in ("pending", "deferred"):
+                        d_loaded["status"] = "queued"
+                        d_loaded["relay_id"] = relay_item.get("relay_id")
+                        d_loaded["updated_at"] = ts
+                        handoff_drafts._save_draft_unlocked(sr, d_loaded)
+                entry = _base_entry("already_sent" if relay_item.get("already_sent") else "queued")
+                entry["draft_id"] = draft_res.get("id")
+                entry["payload_sha256"] = draft_res.get("payload_sha256")
+                entry["relay_id"] = relay_item.get("relay_id")
+                return entry
+        else:
+            st = "drafted"
+
+        entry = _base_entry(st)
+        entry["draft_id"] = draft_res.get("id")
+        entry["payload_sha256"] = draft_res.get("payload_sha256")
+        for k in (
+            "auto_delivered",
+            "receipt_id",
+            "external_ref",
+            "relay_id",
+            "auto_deliver_blocked",
+            "auto_deliver_deferred",
+            "auto_deliver_reason",
+        ):
+            if k in auto_info and auto_info[k] is not None:
+                entry[k] = auto_info[k]
+        return entry
+
+    # Built-in origin notify in auto mode: enforce G4, G1, public_oss guard, and G2.
+    prior_receipt = handoff_drafts.find_sent_receipt(sr, idem)
+    if prior_receipt is not None:
+        entry = _base_entry("already_sent")
+        entry["receipt_id"] = prior_receipt.get("receipt_id")
+        return entry
+
+    sup_keys = {idem}
+    if intake_id and cb_id:
+        sup_keys.add(f"{intake_id}:{cb_id}:{adapter_name}:{target_val}")
+    if handoff_drafts.find_active_suppression(sr, sup_keys, now_dt=now_dt) is not None:
+        return _base_entry("suppressed")
+
+    prior_relay = callback_relay.find_by_idempotency_key(sr, idem)
+    if prior_relay is not None:
+        if prior_relay.get("status") == "sent":
+            return _base_entry("already_sent")
+        entry = _base_entry("queued")
+        entry["relay_id"] = prior_relay.get("relay_id")
+        entry["payload_sha256"] = prior_relay.get("payload_sha256")
+        return entry
+
+    norm_repos = [r.strip() for r in repos if isinstance(r, str) and r.strip()]
+    combined = handoff_drafts.combined_g1_text(title, body, mentions, draft_meta)
+    g1 = handoff_drafts.scan_trust_zone(combined, trust_zone, handoff_cfg=handoff_cfg, repos=norm_repos)
+    g2 = handoff_drafts.check_allowlist(
+        adapter_name, target_kind, target_val, handoff_cfg=handoff_cfg, channel_origin=channel_origin,
+        trust_zone=trust_zone,
+    )
+    if not g1["clean"] or trust_zone == "public_oss" or not g2["allowed"]:
+        draft_res = handoff_drafts.create_draft(
+            sr,
+            adapter=adapter_name,
+            target_kind=target_kind,
+            target=target_val,
+            body=body,
+            title=title,
+            trust_zone=trust_zone,
+            mention=mentions,
+            metadata=draft_meta,
+            intake_id=intake_id,
+            iteration_id=iteration_rec["id"] if iteration_rec else None,
+            callback_id=cb_id,
+            event_name=event_name,
+            hitl_type=hitl_type,
+            channel_origin=channel_origin,
+            idempotency_key=idem,
+            handoff_cfg=handoff_cfg,
+            repos=repos,
+            by="callback",
+            now_dt=now_dt,
+        )
+        entry = _base_entry("blocked")
+        entry["blocked_by"] = "g1" if not g1["clean"] else ("public_oss" if trust_zone == "public_oss" else "g2")
+        entry["g1_scan"] = g1
+        entry["g2_allowlist"] = g2
+        entry["draft_id"] = draft_res.get("id")
+        entry["payload_sha256"] = draft_res.get("payload_sha256")
+        return entry
+
+    local_adapters = cb_cfg.get("local_send_adapters") if isinstance(cb_cfg.get("local_send_adapters"), list) else []
+    send_fn = _resolve_auto_sender(
+        adapter_name, handler=handler, sender=auto_sender, context=context, loome_root=loome_root,
+    )
+    if send_fn is None and adapter_name in local_adapters:
+        try:
+            send_fn = handoff_drafts.load_sender(loome_root or LOOME_ROOT, adapter_name)
+        except handoff_drafts.HandoffError:
+            send_fn = None
+
+    if send_fn is not None:
+        draft_shape: dict[str, Any] = {
+            "adapter": adapter_name,
+            "target_kind": target_kind,
+            "target": target_val,
+            "title": title,
+            "body": body,
+            "mention": mentions,
+            "trust_zone": trust_zone,
+            "idempotency_key": idem,
+            "intake_id": intake_id,
+            "callback_id": cb_id,
+            "event_name": event_name,
+            "channel_origin": channel_origin,
+        }
+        if draft_meta:
+            draft_shape["metadata"] = draft_meta
+        sha = handoff_drafts.payload_hash(draft_shape)
+        try:
+            send_res = send_fn(draft_shape, dry_run=False)
+            ext_ref = send_res.get("external_ref") if isinstance(send_res, dict) else None
+            rec_res = handoff_drafts.record_external_receipt(
+                sr,
+                adapter=adapter_name,
+                target_kind=target_kind,
+                target=target_val,
+                trust_zone=trust_zone,
+                payload_sha256=sha,
+                idempotency_key=idem,
+                by="policy:auto",
+                intake_id=intake_id,
+                callback_id=cb_id,
+                event_name=event_name,
+                external_ref=str(ext_ref) if ext_ref is not None else None,
+                now_dt=now_dt,
+            )
+            entry = _base_entry("executed")
+            entry["receipt_id"] = rec_res["receipt"]["receipt_id"]
+            entry["external_ref"] = rec_res["receipt"].get("external_ref")
+            entry["payload_sha256"] = sha
+            return entry
+        except handoff_drafts.HandoffError as exc:
+            if exc.code not in ("adapter_missing", "client_missing"):
+                raise
+
+    relay_item = callback_relay.enqueue(
+        sr,
+        adapter=adapter_name,
+        target_kind=target_kind,
+        target=target_val,
+        title=title,
+        body=body,
+        mentions=mentions,
+        trust_zone=trust_zone,
+        channel_origin=channel_origin,
+        intake_id=intake_id,
+        iteration_id=iteration_rec["id"] if iteration_rec else None,
+        event_name=event_name,
+        callback_id=cb_id,
+        mode="auto",
+        confirmed_by="policy:auto",
+        idempotency_key=idem,
+        metadata=draft_meta,
+        repos=repos,
+        handoff_cfg=handoff_cfg,
+        now_dt=now_dt,
+    )
+    entry = _base_entry("already_sent" if relay_item.get("already_sent") else "queued")
+    entry["relay_id"] = relay_item.get("relay_id")
+    entry["payload_sha256"] = relay_item.get("payload_sha256")
+    return entry
 def emit_event(
     conf,
     db,
@@ -974,6 +1591,8 @@ def emit_event(
     only_callback_ids: set[str] | None = None,
     force_draft: bool = False,
     sender: Any = None,
+    force_mode: str | None = None,
+    auto_sender: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate and execute matching callbacks for `event_name` idempotently."""
     if event_name not in EVENTS:
@@ -987,6 +1606,7 @@ def emit_event(
         delivery_cfg = {}
     handoff_cfg = delivery_cfg.get("handoff") if isinstance(delivery_cfg.get("handoff"), dict) else {}
     payload_ctx = _clean_payload_context(context)
+    eff_sender = sender if sender is not None else auto_sender
 
     target_items: list[dict[str, Any]] = []
     if intake_item is not None:
@@ -1001,17 +1621,17 @@ def emit_event(
         existing_keys = {
             e.get("idempotency_key")
             for e in _read_outbox_unlocked(sr)
-            if e.get("status") in ("executed", "drafted", "sent", "suppressed", "already_sent")
+            if e.get("status") in ("executed", "drafted", "sent", "queued", "blocked", "suppressed", "already_sent")
         }
 
-        # When an iteration fires a lifecycle event without linked intakes, still run iteration-level loop/unblock.
+        # When an iteration fires a lifecycle event without linked intakes, still run iteration-level loop/unblock/archive.
         work_pairs: list[tuple[dict[str, Any] | None, list[dict[str, Any]]]] = []
         if target_items:
             for item in target_items:
                 explicit = _safe_validate_callbacks(item.get("callbacks"))
                 explicit_ids = {c["id"] for c in explicit}
                 defaults = [
-                    c for c in default_callbacks_for(item, delivery_cfg, loome_root=loome_root)
+                    c for c in default_callbacks_for(item, delivery_cfg, loome_root=loome_root, state_root=sr)
                     if c["id"] not in explicit_ids
                 ]
                 work_pairs.append((item, explicit + defaults))
@@ -1023,6 +1643,11 @@ def emit_event(
                     "on": ["iteration.merged", "iteration.released", "iteration.completed"],
                     "kind": "loop",
                     "actions": ["promote_decisions_preview", "checks_sync_hint"],
+                },
+                {
+                    "id": "cb-builtin-owner-archive",
+                    "on": list(ARCHIVE_DEFAULT_EVENTS),
+                    "kind": "archive",
                 },
             ]))
 
@@ -1042,7 +1667,10 @@ def emit_event(
                 iteration_rec["id"] if iteration_rec else None,
             ] if s]
 
-            for cb in cbs:
+            ordered_cbs = [c for c in cbs if c.get("kind") != "archive"] + [c for c in cbs if c.get("kind") == "archive"]
+            item_fired: list[dict[str, Any]] = []
+
+            for cb in ordered_cbs:
                 if event_name not in cb.get("on", []):
                     continue
                 cb_id = cb["id"]
@@ -1069,6 +1697,7 @@ def emit_event(
                     _append_outbox_unlocked(sr, entry)
                     existing_keys.add(idem)
                     fired.append(entry)
+                    item_fired.append(entry)
 
                 elif kind == "loop":
                     idem = f"{event_name}:{scope_id}:{cb_id}"
@@ -1089,6 +1718,7 @@ def emit_event(
                     _append_outbox_unlocked(sr, entry)
                     existing_keys.add(idem)
                     fired.append(entry)
+                    item_fired.append(entry)
 
                 elif kind == "notify" and item is not None:
                     if cb.get("adapter"):
@@ -1114,9 +1744,10 @@ def emit_event(
                         idem = f"{event_name}:{scope_id}:{cb_id}:{adapter_name}:{target_val}"
                         if idem in existing_keys:
                             continue
-                        cb_mode = cb.get("mode") or "draft"
-                        cfg_mode = _configured_adapter_mode(delivery_cfg, adapter_name)
-                        eff_mode = "draft" if (force_draft or cfg_mode == "draft") else cb_mode
+                        eff_mode = resolve_callback_mode(
+                            cb, item, delivery_cfg, adapter_name=adapter_name,
+                            loome_root=loome_root, force_mode=force_mode, force_draft=force_draft,
+                        )
                         trust_zone = prepared.get("trust_zone") or cb.get("trust_zone") or "internal_git"
                         status_check = prepared.get("status_check") if isinstance(prepared.get("status_check"), dict) else {}
                         draft_meta: dict[str, Any] = {
@@ -1133,80 +1764,37 @@ def emit_event(
                         verified_origin = _verified_issue_origin(
                             item, adapter_name, target_kind, target_val, loome_root=loome_root,
                         )
-                        draft_res = handoff_drafts.create_draft(
+                        entry = _dispatch_notify(
                             sr,
-                            adapter=adapter_name,
-                            target_kind=target_kind,
-                            target=target_val,
-                            body=prepared["body"],
-                            title=prepared.get("title") or "",
-                            trust_zone=trust_zone,
-                            mention=prepared.get("mention") if cb.get("mention", True) else [],
-                            metadata=draft_meta,
-                            intake_id=item.get("_id") or item.get("id"),
-                            callback_id=cb_id,
+                            cb=cb,
+                            eff_mode=eff_mode,
                             event_name=event_name,
+                            idem=idem,
+                            ts=ts,
+                            item=item,
+                            iteration_rec=iteration_rec,
+                            adapter_name=adapter_name,
+                            target_kind=target_kind,
+                            target_val=target_val,
+                            title=prepared.get("title") or "",
+                            body=prepared["body"],
+                            trust_zone=trust_zone,
+                            mentions=prepared.get("mention") if cb.get("mention", True) else [],
                             channel_origin=verified_origin,
-                            idempotency_key=idem,
+                            draft_meta=draft_meta,
+                            status_check=status_check,
+                            handler=handler,
                             handoff_cfg=handoff_cfg,
-                            repos=item.get("repos") or [],
-                            by="callback",
+                            delivery_cfg=delivery_cfg,
+                            loome_root=loome_root,
+                            auto_sender=eff_sender,
+                            context=context,
                             now_dt=now_dt,
                         )
-                        auto_info: dict[str, Any] = {}
-                        if draft_res.get("suppressed"):
-                            st = "suppressed"
-                        elif draft_res.get("already_sent"):
-                            st = "already_sent"
-                        elif eff_mode == "auto":
-                            auto_info = _try_auto_deliver_draft(
-                                sr,
-                                draft_res,
-                                adapter_name=adapter_name,
-                                handler=handler,
-                                sender=sender,
-                                context=context,
-                                handoff_cfg=handoff_cfg,
-                                repos=item.get("repos") or [],
-                                loome_root=loome_root,
-                                now_dt=now_dt,
-                            )
-                            st = auto_info["status"]
-                        else:
-                            st = "drafted"
-                        entry = {
-                            "at": ts,
-                            "idempotency_key": idem,
-                            "event": event_name,
-                            "callback_id": cb_id,
-                            "kind": "notify",
-                            "mode": eff_mode,
-                            "intake_id": item.get("_id") or item.get("id"),
-                            "iteration_id": iteration_rec["id"] if iteration_rec else None,
-                            "status": st,
-                            "adapter": adapter_name,
-                            "target_kind": target_kind,
-                            "target": target_val,
-                            "draft_id": draft_res.get("id"),
-                            "payload_sha256": draft_res.get("payload_sha256"),
-                            "status_check": status_check,
-                        }
-                        if auto_info:
-                            for k in (
-                                "auto_delivered",
-                                "receipt_id",
-                                "external_ref",
-                                "auto_deliver_blocked",
-                                "auto_deliver_deferred",
-                                "auto_deliver_reason",
-                            ):
-                                if k in auto_info and auto_info[k] is not None:
-                                    entry[k] = auto_info[k]
-                        if cb.get("gate"):
-                            entry["gate"] = cb["gate"]
                         _append_outbox_unlocked(sr, entry)
                         existing_keys.add(idem)
                         fired.append(entry)
+                        item_fired.append(entry)
                         continue
 
                     destinations = _collect_origin_targets(
@@ -1219,53 +1807,143 @@ def emit_event(
                         idem = f"{event_name}:{scope_id}:{cb_id}:{dest['adapter']}:{dest['target']}"
                         if idem in existing_keys:
                             continue
-                        draft_res = handoff_drafts.create_draft(
+                        eff_mode = resolve_callback_mode(
+                            cb, item, delivery_cfg, adapter_name=dest["adapter"],
+                            loome_root=loome_root, force_mode=force_mode, force_draft=force_draft,
+                        )
+                        entry = _dispatch_notify(
                             sr,
-                            adapter=dest["adapter"],
-                            target_kind=dest["target_kind"],
-                            target=dest["target"],
-                            body=body,
-                            title=title,
-                            trust_zone=cb.get("trust_zone") or "internal_im",
-                            mention=dest["mentions"] if cb.get("mention", True) else [],
-                            intake_id=item.get("_id") or item.get("id"),
-                            callback_id=cb_id,
+                            cb=cb,
+                            eff_mode=eff_mode,
                             event_name=event_name,
-                            hitl_type=dest.get("hitl_type"),
+                            idem=idem,
+                            ts=ts,
+                            item=item,
+                            iteration_rec=iteration_rec,
+                            adapter_name=dest["adapter"],
+                            target_kind=dest["target_kind"],
+                            target_val=dest["target"],
+                            title=title,
+                            body=body,
+                            trust_zone=cb.get("trust_zone") or "internal_im",
+                            mentions=dest["mentions"] if cb.get("mention", True) else [],
                             channel_origin=dest.get("channel_origin"),
-                            idempotency_key=idem,
+                            hitl_type=dest.get("hitl_type"),
+                            draft_meta=None,
                             handoff_cfg=handoff_cfg,
-                            repos=item.get("repos") or [],
-                            by="callback",
+                            delivery_cfg=delivery_cfg,
+                            loome_root=loome_root,
+                            auto_sender=eff_sender,
+                            context=context,
                             now_dt=now_dt,
                         )
-                        if draft_res.get("suppressed"):
-                            st = "suppressed"
-                        elif draft_res.get("already_sent"):
-                            st = "already_sent"
-                        else:
-                            st = "drafted"
-                        entry = {
-                            "at": ts,
-                            "idempotency_key": idem,
-                            "event": event_name,
-                            "callback_id": cb_id,
-                            "kind": "notify",
-                            "intake_id": item.get("_id") or item.get("id"),
-                            "iteration_id": iteration_rec["id"] if iteration_rec else None,
-                            "status": st,
-                            "adapter": dest["adapter"],
-                            "target": dest["target"],
-                            "draft_id": draft_res.get("id"),
-                            "payload_sha256": draft_res.get("payload_sha256"),
-                        }
-                        if cb.get("gate"):
-                            entry["gate"] = cb["gate"]
                         _append_outbox_unlocked(sr, entry)
                         existing_keys.add(idem)
                         fired.append(entry)
+                        item_fired.append(entry)
+
+                elif kind == "archive":
+                    idem = f"{event_name}:{scope_id}:{cb_id}"
+                    if idem in existing_keys:
+                        continue
+                    archive_rec = _build_archive_entry(
+                        sr, event_name, cb_id, idem, ts, item, iteration_rec, context, item_fired,
+                    )
+                    _append_archive_entry(sr, archive_rec)
+                    entry = {
+                        "at": ts,
+                        "idempotency_key": idem,
+                        "event": event_name,
+                        "callback_id": cb_id,
+                        "kind": "archive",
+                        "intake_id": (item.get("_id") or item.get("id")) if item else None,
+                        "iteration_id": iteration_rec["id"] if iteration_rec else None,
+                        "status": "executed",
+                        "archive_id": archive_rec["archive_id"],
+                    }
+                    _append_outbox_unlocked(sr, entry)
+                    existing_keys.add(idem)
+                    fired.append(entry)
+                    item_fired.append(entry)
 
     return {"event": event_name, "fired": fired}
+
+
+def _enrich_archive_callbacks(
+    entry: dict[str, Any],
+    drafts_by_id: dict[str, dict[str, Any]],
+    relays_by_id: dict[str, dict[str, Any]],
+    sent_by_idem: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Overlay live draft/relay/sent status onto an archive entry's callback summaries."""
+    cbs = entry.get("callbacks")
+    if not isinstance(cbs, list) or not cbs:
+        return entry
+    updated: list[dict[str, Any]] = []
+    for cb in cbs:
+        if not isinstance(cb, dict):
+            continue
+        cur = dict(cb)
+        rid = cur.get("relay_id")
+        did = cur.get("draft_id")
+        if rid and rid in relays_by_id:
+            rel = relays_by_id[rid]
+            cur["status"] = rel.get("status") or cur.get("status")
+            if rel.get("external_ref"):
+                cur["external_ref"] = rel["external_ref"]
+            if rel.get("error"):
+                cur["error"] = rel["error"]
+        elif did and did in drafts_by_id:
+            dr = drafts_by_id[did]
+            cur["status"] = dr.get("status") or cur.get("status")
+            if dr.get("relay_id"):
+                cur["relay_id"] = dr["relay_id"]
+                rel = relays_by_id.get(dr["relay_id"])
+                if rel:
+                    cur["status"] = rel.get("status") or cur["status"]
+                    if rel.get("external_ref"):
+                        cur["external_ref"] = rel["external_ref"]
+            idem = dr.get("idempotency_key")
+            if idem and idem in sent_by_idem:
+                cur["status"] = "sent"
+                if sent_by_idem[idem].get("external_ref"):
+                    cur["external_ref"] = sent_by_idem[idem]["external_ref"]
+        updated.append(cur)
+    return {**entry, "callbacks": updated}
+
+
+def list_archive(
+    state_root: Path,
+    *,
+    limit: int | None = 50,
+    source: str | None = None,
+    intake_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Query completed delivery archive entries (newest first) with live callback statuses."""
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+        raise CallbackError("--limit must be a positive integer", "usage")
+    sr = Path(state_root)
+    rows = _read_archive_unlocked(sr)
+    if not rows:
+        return []
+    drafts_by_id = {d["id"]: d for d in handoff_drafts.list_drafts(sr) if d.get("id")}
+    relays_by_id = {r["relay_id"]: r for r in callback_relay.list_relay(sr, status="all") if r.get("relay_id")}
+    sent_by_idem = {
+        r["idempotency_key"]: r
+        for r in handoff_drafts.list_sent_receipts(sr)
+        if r.get("idempotency_key")
+    }
+    filtered: list[dict[str, Any]] = []
+    for row in rows:
+        if source and row.get("source") != source:
+            continue
+        if intake_id and row.get("intake_id") != intake_id:
+            continue
+        filtered.append(_enrich_archive_callbacks(row, drafts_by_id, relays_by_id, sent_by_idem))
+    filtered.sort(key=lambda r: (str(r.get("at") or ""), str(r.get("archive_id") or "")), reverse=True)
+    if limit is not None:
+        filtered = filtered[:limit]
+    return filtered
 
 
 def list_outbox(
@@ -1351,7 +2029,7 @@ def _already_covered_completions(
             and e.get("kind") == "notify"
             and e.get("adapter")
             and e.get("event") in completion_events
-            and e.get("status") in ("drafted", "sent", "executed", "suppressed", "already_sent")
+            and e.get("status") in ("drafted", "sent", "queued", "executed", "suppressed", "already_sent")
         ):
             ad = str(e["adapter"])
             cb_id = e.get("callback_id")
@@ -1363,7 +2041,7 @@ def _already_covered_completions(
         if (
             d.get("adapter")
             and d.get("event_name") in completion_events
-            and d.get("status") in ("pending", "deferred", "sent", "rejected")
+            and d.get("status") in ("pending", "deferred", "queued", "sent", "rejected")
         ):
             ad = str(d["adapter"])
             cb_id = d.get("callback_id")
@@ -1375,6 +2053,14 @@ def _already_covered_completions(
         if r.get("adapter") and r.get("event_name") in completion_events:
             ad = str(r["adapter"])
             cb_id = r.get("callback_id")
+            if isinstance(cb_id, str) and cb_id:
+                covered_pairs.add((ad, cb_id))
+            else:
+                covered_adapters.add(ad)
+    for rel in callback_relay.list_relay(state_root, status="all", intake_id=intake_id):
+        if rel.get("adapter") and rel.get("event_name") in completion_events:
+            ad = str(rel["adapter"])
+            cb_id = rel.get("callback_id")
             if isinstance(cb_id, str) and cb_id:
                 covered_pairs.add((ad, cb_id))
             else:
@@ -1468,7 +2154,7 @@ def backfill_completed(
                         or d_meta.get("mode") != "auto"
                     ):
                         continue
-                    if _configured_adapter_mode(delivery_cfg, ad_name) == "draft":
+                    if _configured_adapter_mode(delivery_cfg, ad_name, item_source=item.get("source")) == "draft":
                         continue
                     cb_id = pending_draft.get("callback_id")
                     if (
