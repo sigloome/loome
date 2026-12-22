@@ -1,0 +1,839 @@
+"""Orca orchestration executor adapter implementing `core.orchestration.port` (stdlib only).
+
+All Orca CLI details live in this adapter; `core/orchestration/port.py` remains host-neutral.
+Wraps verified `orca orchestration ... --json --full`, `orca status --json`, and
+`orca agent installed --json` CLI commands.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from core.orchestration.port import (  # noqa: E402
+    ExecutorPreflight,
+    MailboxEvent,
+    OrchestrationError,
+    UnsupportedRequest,
+    WorkerHandle,
+    WorkerSpec,
+    WorkerStatus,
+)
+
+DEFAULT_TIMEOUT = 60
+_INLINE_SPEC_LIMIT = 32_000
+SELECTOR_PREFIXES = ("identity:", "id:", "folder:", "name:", "branch:", "issue:", "path:")
+SPECIAL_WORKTREES = ("current", "active", "new-child", "new-top-level")
+
+
+def resolve_orca_bin(orca_bin: str | Path | None = None) -> str | None:
+    """Resolve the Orca CLI binary path from explicit override, $ORCA_BIN, or PATH."""
+    if orca_bin is not None:
+        raw = str(orca_bin).strip()
+        if not raw:
+            return None
+        path = Path(raw)
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+        return shutil.which(raw)
+    env_bin = os.environ.get("ORCA_BIN", "").strip()
+    if env_bin:
+        path = Path(env_bin)
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+        return shutil.which(env_bin)
+    return shutil.which("orca")
+
+
+def is_available(orca_bin: str | Path | None = None) -> bool:
+    """True when an executable Orca CLI binary is reachable."""
+    return resolve_orca_bin(orca_bin) is not None
+
+
+def _worktree_arg(worktree: Path | str | None) -> str | None:
+    if worktree is None:
+        return None
+    raw = str(worktree).strip()
+    if not raw:
+        return None
+    if raw in SPECIAL_WORKTREES or raw.startswith(SELECTOR_PREFIXES):
+        return raw
+    return f"path:{raw}"
+
+
+def _parse_json_stdout(stdout: str) -> Any:
+    text = stdout.strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        # `check --wait` or streamed commands may emit trailing JSON lines after keepalives.
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and (obj.get("_keepalive") or obj.get("_heartbeat")):
+                continue
+            return obj
+        return None
+
+
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _as_str(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _normalize_liveness(raw: Any, *, state_hint: str = "") -> str:
+    val = _as_str(raw).lower()
+    if val in ("live", "running", "active"):
+        return "live"
+    if val in ("exited", "stopped", "released", "dead", "done", "failed"):
+        return "exited"
+    if val in ("unverifiable", "unknown"):
+        return "unverifiable"
+    hint = state_hint.strip().lower()
+    if hint in ("stopped", "released"):
+        return "exited"
+    if hint in ("ready", "running"):
+        return "live"
+    return "unverifiable"
+
+
+def _extract_receipt_mode(result: dict[str, Any], *, default: str = "") -> str:
+    for key in ("receiptMode", "deliveryMode", "delivery_mode"):
+        val = result.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    receipt = result.get("receipt")
+    if isinstance(receipt, dict):
+        for key in ("mode", "receiptMode", "deliveryMode"):
+            val = receipt.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    mode_val = result.get("mode")
+    if isinstance(mode_val, str) and mode_val.strip():
+        return mode_val.strip()
+    msg = result.get("message")
+    if isinstance(msg, dict):
+        dc = msg.get("delivery_contract")
+        if isinstance(dc, str) and dc.strip():
+            return dc.strip()
+    if result.get("followUp") is True or result.get("follow_up") is True:
+        return "follow_up"
+    if result.get("reopened") is True:
+        return "reopened"
+    if result.get("startedFresh") is True or result.get("started_fresh") is True:
+        return "started_fresh"
+    return default
+
+
+def _extract_next(result: dict[str, Any]) -> str:
+    if isinstance(result.get("next"), str) and result["next"].strip():
+        return result["next"].strip()
+    proj = result.get("projection")
+    if isinstance(proj, dict):
+        na = proj.get("nextAction")
+        if isinstance(na, dict):
+            kind = _as_str(na.get("kind"))
+            if kind and kind != "none":
+                return kind
+        elif isinstance(na, str) and na.strip():
+            return na.strip()
+    return ""
+
+
+def _parse_worker_status(result: dict[str, Any], *, dispatch_id: str | None = None) -> WorkerStatus:
+    dispatch = result.get("dispatch") if isinstance(result.get("dispatch"), dict) else {}
+    worker = result.get("worker") if isinstance(result.get("worker"), dict) else {}
+    projection = result.get("projection") if isinstance(result.get("projection"), dict) else {}
+    observation = result.get("observation") if isinstance(result.get("observation"), dict) else {}
+    terminal_res = (
+        result.get("terminalResource")
+        if isinstance(result.get("terminalResource"), dict)
+        else (result.get("resource") if isinstance(result.get("resource"), dict) else {})
+    )
+    terminal_obj = result.get("terminal") if isinstance(result.get("terminal"), dict) else {}
+    proj_liveness = projection.get("liveness") if isinstance(projection.get("liveness"), dict) else {}
+    proj_stage = projection.get("stage") if isinstance(projection.get("stage"), dict) else {}
+    proj_resource = projection.get("resource") if isinstance(projection.get("resource"), dict) else {}
+
+    resolved_dispatch_id = (
+        _as_str(dispatch_id)
+        or _as_str(result.get("dispatchId"))
+        or _as_str(dispatch.get("id"))
+        or _as_str(worker.get("dispatchId"))
+        or _as_str(projection.get("dispatchId"))
+        or _as_str(projection.get("id"))
+    )
+    state = (
+        _as_str(result.get("state"))
+        or _as_str(worker.get("state"))
+        or _as_str(result.get("workerState"))
+        or _as_str(proj_stage.get("worker"))
+        or _as_str(dispatch.get("status"))
+        or _as_str(result.get("dispatchStatus"))
+    )
+    raw_liveness = (
+        proj_liveness.get("verdict")
+        or observation.get("status")
+        or (result.get("liveness") if isinstance(result.get("liveness"), str) else None)
+    )
+    liveness = _normalize_liveness(raw_liveness, state_hint=state)
+    if state.lower() == "abandoned" and raw_liveness is None:
+        liveness = "unverifiable"
+
+    os_pid = None
+    for candidate in (
+        terminal_obj.get("pid"),
+        terminal_obj.get("osPid"),
+        worker.get("pid"),
+        worker.get("osPid"),
+        dispatch.get("pid"),
+        proj_liveness.get("pid"),
+        result.get("pid"),
+        result.get("osPid"),
+    ):
+        os_pid = _as_int(candidate)
+        if os_pid is not None:
+            break
+
+    last_err = worker.get("lastError")
+    error_code = (
+        _as_str(dispatch.get("lastFailure"))
+        or (_as_str(last_err.get("code")) if isinstance(last_err, dict) else _as_str(last_err))
+        or _as_str(result.get("errorCode"))
+    )
+    stop_reason = (
+        _as_str(result.get("processAction"))
+        or _as_str(dispatch.get("terminationReason"))
+        or _as_str(dispatch.get("lastFailure"))
+        or _as_str(projection.get("outcome"))
+        or _as_str(worker.get("stage"))
+    )
+    terminal_state = (
+        _as_str(result.get("terminalState"))
+        or _as_str(terminal_res.get("releaseState"))
+        or _as_str(proj_resource.get("terminalState"))
+    )
+    terminal_handle = (
+        _as_str(worker.get("agentTerminalHandle"))
+        or _as_str(result.get("agentTerminalHandle"))
+        or _as_str(dispatch.get("assigneeHandle"))
+        or _as_str(terminal_res.get("terminalHandle"))
+        or None
+    )
+    agent_wait = observation.get("agentWait") if isinstance(observation.get("agentWait"), dict) else None
+
+    return WorkerStatus(
+        dispatch_id=resolved_dispatch_id,
+        liveness=liveness,
+        os_pid=os_pid,
+        state=state,
+        error_code=error_code,
+        run_id=(
+            _as_str(dispatch.get("runId"))
+            or _as_str(result.get("runId"))
+            or _as_str(projection.get("runId"))
+            or None
+        ),
+        task_id=(
+            _as_str(dispatch.get("taskId"))
+            or _as_str(dispatch.get("task_id"))
+            or _as_str(result.get("taskId"))
+            or _as_str(projection.get("taskId"))
+            or None
+        ),
+        terminal=terminal_handle,
+        terminal_state=terminal_state,
+        stop_reason=stop_reason,
+        next=_extract_next(result),
+        agent_wait=agent_wait,
+        raw=result,
+    )
+
+
+class OrcaOrchestrationExecutor:
+    """`OrchestrationExecutor` implementation backed by `orca orchestration ... --json --full`."""
+
+    host = "orca"
+
+    def __init__(
+        self,
+        *,
+        orca_bin: str | Path | None = None,
+        environment: str = "local",
+        timeout: int = DEFAULT_TIMEOUT,
+    ) -> None:
+        self.orca_bin = orca_bin
+        self.environment = environment or "local"
+        self.timeout = timeout
+
+    def _bin(self) -> str:
+        resolved = resolve_orca_bin(self.orca_bin)
+        if not resolved:
+            raise OrchestrationError("Orca CLI binary not found", code="orca_not_found")
+        return resolved
+
+    def _env_flag(self, environment: str | None) -> list[str]:
+        env = self.environment if environment is None else environment
+        if env:
+            return ["--environment", env]
+        return []
+
+    def _run_json(
+        self,
+        args: list[str],
+        *,
+        environment: str | None = None,
+        full: bool = True,
+        stdin_text: str | None = None,
+        timeout: int | None = None,
+    ) -> dict[str, Any]:
+        exe = self._bin()
+        cmd = [exe, *args, *self._env_flag(environment), "--json"]
+        if full:
+            cmd.append("--full")
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                timeout=timeout or self.timeout,
+                stdin=None if stdin_text is not None else subprocess.DEVNULL,
+            )
+        except FileNotFoundError as exc:
+            raise OrchestrationError("Orca CLI binary not found", code="orca_not_found") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise OrchestrationError(
+                f"Orca CLI timed out after {timeout or self.timeout}s",
+                code="timeout",
+                retryable=True,
+                detail={"command": cmd},
+            ) from exc
+        except OSError as exc:
+            raise OrchestrationError(str(exc), code="os_error", detail={"command": cmd}) from exc
+
+        parsed = _parse_json_stdout(proc.stdout)
+        if isinstance(parsed, dict):
+            if proc.returncode == 0 and parsed.get("ok") is True:
+                res = parsed.get("result")
+                return res if isinstance(res, dict) else {"value": res}
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                code = _as_str(err.get("code")) or f"exit_{proc.returncode}"
+                msg = _as_str(err.get("message")) or (proc.stderr or proc.stdout).strip() or code
+                data = err.get("data") if isinstance(err.get("data"), dict) else {}
+                raise OrchestrationError(
+                    msg,
+                    code=code,
+                    retryable=code in ("timeout", "runtime_unavailable", "connection_lost"),
+                    detail={**data, "command": cmd, "returncode": proc.returncode},
+                )
+
+        detail = (proc.stderr or proc.stdout or f"exit status {proc.returncode}").strip()
+        raise OrchestrationError(
+            detail,
+            code=f"exit_{proc.returncode}" if proc.returncode else "invalid_json",
+            detail={"command": cmd, "returncode": proc.returncode},
+        )
+
+    def preflight(self, agent: str | None = None, environment: str = "local") -> ExecutorPreflight:
+        env = environment or self.environment
+        resolved = resolve_orca_bin(self.orca_bin)
+        if not resolved:
+            return ExecutorPreflight(
+                ok=False,
+                kind="config",
+                cause="orca_not_found",
+                agent=agent,
+                environment=env,
+            )
+
+        serve_runtime = os.environ.get("ORCA_SERVE_RUNTIME", "").strip() or None
+        try:
+            status = self._run_json(["status"], environment=env, full=False)
+        except OrchestrationError as exc:
+            return ExecutorPreflight(
+                ok=False,
+                kind="transient" if exc.retryable or exc.code != "orca_not_found" else "config",
+                cause=exc.code or "orca_status_failed",
+                agent=agent,
+                environment=env,
+                detail={"message": str(exc), "serve_runtime": serve_runtime},
+            )
+
+        runtime = status.get("runtime") if isinstance(status.get("runtime"), dict) else {}
+        graph = status.get("graph") if isinstance(status.get("graph"), dict) else {}
+        runtime_state = _as_str(runtime.get("state"))
+        reachable = runtime.get("reachable", True)
+        graph_state = _as_str(graph.get("state")) or "ready"
+        if runtime_state != "ready" or reachable is False or graph_state != "ready":
+            return ExecutorPreflight(
+                ok=False,
+                kind="transient",
+                cause="runtime_not_ready",
+                agent=agent,
+                environment=env,
+                runtime_state=runtime_state or graph_state,
+                detail={"runtime": runtime, "graph": graph, "serve_runtime": serve_runtime},
+            )
+
+        try:
+            installed_res = self._run_json(["agent", "installed"], environment=env, full=False)
+        except OrchestrationError as exc:
+            return ExecutorPreflight(
+                ok=False,
+                kind="transient" if exc.retryable else "config",
+                cause=exc.code or "agent_probe_failed",
+                agent=agent,
+                environment=env,
+                runtime_state=runtime_state,
+                detail={"message": str(exc), "serve_runtime": serve_runtime},
+            )
+
+        agents_raw = installed_res.get("agents") if isinstance(installed_res.get("agents"), list) else []
+        installed_ids = tuple(
+            str(item["id"]).strip()
+            for item in agents_raw
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+        )
+        if agent is not None and agent.strip():
+            req_agent = agent.strip()
+            is_installed = req_agent in installed_ids
+            if not is_installed:
+                return ExecutorPreflight(
+                    ok=False,
+                    kind="config",
+                    cause="agent_not_installed",
+                    agent=req_agent,
+                    agent_installed=False,
+                    installed_agents=installed_ids,
+                    environment=env,
+                    runtime_state=runtime_state,
+                    detail={"serve_runtime": serve_runtime},
+                )
+            return ExecutorPreflight(
+                ok=True,
+                kind="config",
+                cause="",
+                agent=req_agent,
+                agent_installed=True,
+                installed_agents=installed_ids,
+                environment=env,
+                runtime_state=runtime_state,
+                detail={"serve_runtime": serve_runtime},
+            )
+
+        return ExecutorPreflight(
+            ok=True,
+            kind="config",
+            cause="",
+            agent=None,
+            agent_installed=None,
+            installed_agents=installed_ids,
+            environment=env,
+            runtime_state=runtime_state,
+            detail={"serve_runtime": serve_runtime},
+        )
+
+    def create_run(self, objective: str, environment: str = "local") -> dict[str, Any]:
+        env = environment or self.environment
+        res = self._run_json(
+            ["orchestration", "run-create", "--objective", objective],
+            environment=env,
+            full=True,
+        )
+        run_obj = res.get("run") if isinstance(res.get("run"), dict) else res
+        run_id = _as_str(run_obj.get("id")) or _as_str(res.get("runId"))
+        if not run_id:
+            raise OrchestrationError("run-create response missing run id", code="invalid_response", detail=res)
+        return {
+            "run_id": run_id,
+            "objective": _as_str(run_obj.get("objective")) or objective,
+            "environment": env,
+            "run": run_obj,
+            "raw": res,
+        }
+
+    def create_task(
+        self,
+        run_id: str,
+        spec: str,
+        deps: Sequence[str] = (),
+        title: str | None = None,
+        *,
+        display_name: str | None = None,
+        parent_task_id: str | None = None,
+        environment: str | None = None,
+    ) -> dict[str, Any]:
+        args = ["orchestration", "task-create", "--run", run_id]
+        stdin_text = None
+        if len(spec) > _INLINE_SPEC_LIMIT:
+            args.extend(["--spec-file", "-"])
+            stdin_text = spec
+        else:
+            args.extend(["--spec", spec])
+        if title:
+            args.extend(["--task-title", title])
+        if display_name:
+            args.extend(["--display-name", display_name])
+        if deps:
+            args.extend(["--deps", json.dumps(list(deps))])
+        if parent_task_id:
+            args.extend(["--parent", parent_task_id])
+
+        res = self._run_json(args, environment=environment, full=True, stdin_text=stdin_text)
+        task_obj = res.get("task") if isinstance(res.get("task"), dict) else res
+        task_id = _as_str(task_obj.get("id")) or _as_str(res.get("taskId"))
+        if not task_id:
+            raise OrchestrationError("task-create response missing task id", code="invalid_response", detail=res)
+        return {
+            "task_id": task_id,
+            "run_id": _as_str(task_obj.get("run_id")) or run_id,
+            "title": _as_str(task_obj.get("task_title")) or title or "",
+            "deps": list(deps),
+            "task": task_obj,
+            "raw": res,
+        }
+
+    def start_worker(self, spec: WorkerSpec) -> WorkerHandle:
+        # Strict safety boundary: Orca worker-start cannot enforce read_only_tools.
+        if spec.write_access is False:
+            raise UnsupportedRequest(
+                "Orca worker-start cannot enforce read_only_tools; route read-only reviews through core/runner"
+            )
+        if not spec.task_id and not spec.prompt.strip():
+            raise ValueError("WorkerSpec requires either task_id or a non-empty prompt")
+        if not spec.agent and not spec.terminal:
+            raise UnsupportedRequest("Orca worker-start requires either agent or terminal")
+        if spec.placement and str(spec.worktree or "").strip() == "current":
+            raise UnsupportedRequest("Orca remote placement (--on) cannot use worktree='current'")
+
+        args = ["orchestration", "worker-start"]
+        stdin_text = None
+        if spec.task_id:
+            args.extend(["--task", spec.task_id])
+        elif len(spec.prompt) > _INLINE_SPEC_LIMIT:
+            args.extend(["--spec-file", "-"])
+            stdin_text = spec.prompt
+        else:
+            args.extend(["--spec", spec.prompt])
+
+        if spec.run_id:
+            args.extend(["--run", spec.run_id])
+        if not spec.task_id:
+            if spec.title:
+                args.extend(["--task-title", spec.title])
+            if spec.deps:
+                args.extend(["--deps", json.dumps(list(spec.deps))])
+            if spec.parent_task_id:
+                args.extend(["--parent", spec.parent_task_id])
+
+        if spec.agent:
+            args.extend(["--agent", spec.agent])
+        elif spec.terminal:
+            args.extend(["--terminal", spec.terminal])
+
+        if spec.model:
+            args.extend(["--model", spec.model])
+        if spec.effort:
+            args.extend(["--effort", spec.effort])
+        if spec.placement:
+            args.extend(["--on", spec.placement])
+
+        wt_arg = _worktree_arg(spec.worktree)
+        if wt_arg:
+            args.extend(["--worktree", wt_arg])
+        if spec.repo:
+            args.extend(["--repo", spec.repo])
+        if spec.base_branch:
+            args.extend(["--base-branch", spec.base_branch])
+        if spec.name:
+            args.extend(["--name", spec.name])
+        if spec.display_name:
+            args.extend(["--display-name", spec.display_name])
+        if spec.comment:
+            args.extend(["--comment", spec.comment])
+        if spec.setup:
+            args.extend(["--setup", spec.setup])
+        if spec.retry_of:
+            args.extend(["--retry-of", spec.retry_of])
+        if spec.keep_open:
+            args.append("--keep-open")
+        if spec.timeout_ms is not None:
+            args.extend(["--timeout-ms", str(spec.timeout_ms)])
+
+        env = spec.environment or self.environment
+        req_timeout = None
+        if spec.timeout_ms is not None:
+            req_timeout = max(self.timeout, int(spec.timeout_ms / 1000) + 15)
+        res = self._run_json(
+            args,
+            environment=env,
+            full=True,
+            stdin_text=stdin_text,
+            timeout=req_timeout,
+        )
+
+        dispatch_obj = res.get("dispatch") if isinstance(res.get("dispatch"), dict) else {}
+        dispatch_id = (
+            _as_str(res.get("dispatchId"))
+            or _as_str(dispatch_obj.get("id"))
+            or _as_str(res.get("id"))
+        )
+        if not dispatch_id:
+            raise OrchestrationError("worker-start response missing dispatchId", code="invalid_response", detail=res)
+
+        wt_out = None
+        term_out = spec.terminal
+        for eff in res.get("effects") or []:
+            if not isinstance(eff, dict):
+                continue
+            if eff.get("kind") == "worktree" and isinstance(eff.get("id"), str):
+                eff_id = eff["id"]
+                wt_out = eff_id.split("::", 1)[1] if "::" in eff_id else eff_id
+            elif eff.get("kind") == "terminal" and isinstance(eff.get("id"), str):
+                term_out = eff["id"]
+
+        if wt_out is None:
+            if isinstance(res.get("worktree"), dict):
+                wt_out = _as_str(res["worktree"].get("path")) or _as_str(res["worktree"].get("id")) or None
+            elif isinstance(res.get("worktree"), str):
+                wt_out = res["worktree"]
+            elif spec.worktree is not None:
+                wt_out = str(spec.worktree)
+
+        run_obj = res.get("run") if isinstance(res.get("run"), dict) else {}
+        return WorkerHandle(
+            dispatch_id=dispatch_id,
+            run_id=_as_str(res.get("runId")) or _as_str(run_obj.get("id")) or spec.run_id,
+            task_id=_as_str(res.get("taskId")) or spec.task_id,
+            worktree=wt_out,
+            terminal=term_out,
+            agent=spec.agent,
+            environment=env,
+            placement=spec.placement,
+            state=_as_str(res.get("state")) or _as_str(res.get("stage")),
+            receipt_mode=_extract_receipt_mode(res, default="started_fresh"),
+            next=_extract_next(res),
+            raw=res,
+        )
+
+    def show_worker(self, dispatch_id: str) -> WorkerStatus:
+        res = self._run_json(["orchestration", "worker-show", "--dispatch", dispatch_id], full=True)
+        return _parse_worker_status(res, dispatch_id=dispatch_id)
+
+    def read_worker(
+        self,
+        dispatch_id: str,
+        limit: int | None = None,
+        *,
+        source: str = "auto",
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        args = ["orchestration", "worker-read", "--dispatch", dispatch_id, "--source", source]
+        if limit is not None:
+            args.extend(["--limit", str(limit)])
+        if cursor:
+            args.extend(["--cursor", cursor])
+        res = self._run_json(args, full=True)
+
+        transcript = res.get("transcript") if isinstance(res.get("transcript"), dict) else {}
+        terminal_out = res.get("terminal") if isinstance(res.get("terminal"), dict) else {}
+        entries = (
+            transcript.get("messages")
+            if isinstance(transcript.get("messages"), list)
+            else (terminal_out.get("lines") if isinstance(terminal_out.get("lines"), list) else res.get("entries") or [])
+        )
+        text_parts: list[str] = []
+        for entry in entries:
+            if isinstance(entry, dict):
+                for blk in entry.get("blocks") or []:
+                    if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                        text_parts.append(blk["text"])
+                if isinstance(entry.get("text"), str):
+                    text_parts.append(entry["text"])
+            elif isinstance(entry, str):
+                text_parts.append(entry)
+        return {
+            "dispatch_id": _as_str(res.get("dispatchId")) or dispatch_id,
+            "source": _as_str(res.get("source")) or source,
+            "entries": entries,
+            "text": "\n".join(text_parts),
+            "next_cursor": res.get("cursor") or transcript.get("nextCursor"),
+            "status": res.get("status") if isinstance(res.get("status"), dict) else {},
+            "raw": res,
+        }
+
+    def list_workers(
+        self,
+        run_id: str | None = None,
+        *,
+        terminal_state: str | None = None,
+        include_remote: bool = False,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> list[WorkerStatus]:
+        args = ["orchestration", "worker-list"]
+        if run_id:
+            args.extend(["--run", run_id])
+        if terminal_state:
+            args.extend(["--terminal-state", terminal_state])
+        if include_remote:
+            args.append("--include-remote")
+        if limit is not None:
+            args.extend(["--limit", str(limit)])
+        if cursor:
+            args.extend(["--cursor", cursor])
+        res = self._run_json(args, full=True)
+        rows = res.get("workers") if isinstance(res.get("workers"), list) else []
+        return [_parse_worker_status(row) for row in rows if isinstance(row, dict)]
+
+    def send_message(
+        self,
+        dispatch_id: str,
+        subject: str,
+        body: str,
+        interrupt: bool = False,
+        *,
+        delivery: str | None = None,
+        run_id: str | None = None,
+        for_message_id: str | None = None,
+    ) -> dict[str, Any]:
+        args = [
+            "orchestration", "send",
+            "--to", f"dispatch:{dispatch_id}",
+            "--subject", subject,
+            "--body", body,
+        ]
+        if interrupt:
+            args.append("--interrupt")
+        if delivery:
+            args.extend(["--delivery", delivery])
+        if run_id:
+            args.extend(["--run", run_id])
+        if for_message_id:
+            args.extend(["--for", for_message_id])
+
+        res = self._run_json(args, full=True)
+        msg = res.get("message") if isinstance(res.get("message"), dict) else {}
+        default_mode = "interrupted" if interrupt else "queued"
+        return {
+            "message_id": _as_str(msg.get("id")) or _as_str(res.get("messageId")),
+            "dispatch_id": dispatch_id,
+            "run_id": _as_str(msg.get("run_id")) or _as_str(res.get("runId")) or run_id,
+            "receipt_mode": _extract_receipt_mode(res, default=default_mode),
+            "next": _extract_next(res),
+            "raw": res,
+        }
+
+    def check_mailbox(
+        self,
+        run_id: str | None = None,
+        wait: bool = False,
+        peek: bool = False,
+        *,
+        timeout_ms: int | None = None,
+        types: Sequence[str] = (),
+        terminal: str | None = None,
+    ) -> list[MailboxEvent]:
+        args = ["orchestration", "check"]
+        if run_id:
+            args.extend(["--run", run_id])
+        if terminal:
+            args.extend(["--terminal", terminal])
+        if peek:
+            args.append("--peek")
+        if wait:
+            args.append("--wait")
+        if timeout_ms is not None:
+            args.extend(["--timeout-ms", str(timeout_ms)])
+        if types:
+            args.extend(["--types", ",".join(types)])
+
+        req_timeout = None
+        if timeout_ms is not None:
+            req_timeout = max(self.timeout, int(timeout_ms / 1000) + 15)
+        res = self._run_json(args, full=True, timeout=req_timeout)
+
+        raw_msgs = res.get("messages") if isinstance(res.get("messages"), list) else []
+        events: list[MailboxEvent] = []
+        for item in raw_msgs:
+            if not isinstance(item, dict):
+                continue
+            payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+            events.append(
+                MailboxEvent(
+                    event_id=_as_str(item.get("id")) or _as_str(item.get("messageId")),
+                    event_type=_as_str(item.get("type")) or _as_str(item.get("eventType")),
+                    run_id=_as_str(item.get("run_id")) or _as_str(item.get("runId")) or run_id,
+                    task_id=_as_str(item.get("task_id")) or _as_str(payload.get("taskId")) or None,
+                    dispatch_id=(
+                        _as_str(item.get("dispatch_id"))
+                        or _as_str(payload.get("dispatchId"))
+                        or _as_str(item.get("from_handle"))
+                        or None
+                    ),
+                    subject=_as_str(item.get("subject")),
+                    body=_as_str(item.get("body")),
+                    outcome=_as_str(item.get("outcome")) or _as_str(payload.get("outcome")),
+                    sender=_as_str(item.get("from_handle")) or _as_str(item.get("sender")),
+                    created_at=_as_str(item.get("created_at")) or _as_str(item.get("createdAt")),
+                    payload=payload,
+                    raw=item,
+                )
+            )
+        return events
+
+    def stop_worker(self, dispatch_id: str) -> WorkerStatus:
+        res = self._run_json(["orchestration", "worker-stop", "--dispatch", dispatch_id], full=True)
+        return _parse_worker_status(res, dispatch_id=dispatch_id)
+
+    def abandon_worker(self, dispatch_id: str) -> WorkerStatus:
+        res = self._run_json(["orchestration", "worker-abandon", "--dispatch", dispatch_id], full=True)
+        status = _parse_worker_status(res, dispatch_id=dispatch_id)
+        if status.liveness != "unverifiable":
+            return WorkerStatus(
+                dispatch_id=status.dispatch_id,
+                liveness="unverifiable",
+                os_pid=status.os_pid,
+                state=status.state or "abandoned",
+                error_code=status.error_code,
+                run_id=status.run_id,
+                task_id=status.task_id,
+                terminal=status.terminal,
+                terminal_state=status.terminal_state,
+                stop_reason=status.stop_reason or "abandoned",
+                next=status.next,
+                agent_wait=status.agent_wait,
+                raw=status.raw,
+            )
+        return status
+
+    def release_worker(self, dispatch_id: str) -> WorkerStatus:
+        res = self._run_json(["orchestration", "worker-release", "--dispatch", dispatch_id], full=True)
+        return _parse_worker_status(res, dispatch_id=dispatch_id)

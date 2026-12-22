@@ -417,7 +417,7 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
         for port, pid in section.get("providers", {}).items():
             if port not in EXCLUSIVE_PORTS or not isinstance(pid, str):
                 res.problems.append(f"{layer.label}: plugins.providers.{port}: only "
-                                    f"{' and '.join(EXCLUSIVE_PORTS)} are selected, by plugin id")
+                                    f"{', '.join(EXCLUSIVE_PORTS)} are selected, by plugin id")
             else:
                 selected[port] = pid
         for pid in section.get("config", {}):
