@@ -333,6 +333,19 @@ say(verdict())''')
         out = acceptance.review_branch(str(self.repo), "autopilot/none", self.base, "x")
         self.assertEqual((out["ok"], out["code"]), (False, "branch_missing"))
 
+    def test_acceptance_allows_supports_read_only_runner_with_empty_tools(self):
+        ro_empty = ReviewStub(self.tmp / "ro_empty", read_only=False)
+        init = ro_empty.dir / "__init__.py"
+        init.write_text(
+            init.read_text(encoding="utf-8").replace("    \n", "    supports_read_only = True\n    read_only_tools = ()\n"),
+            encoding="utf-8",
+        )
+        with mock.patch.object(apply_review, "ADAPTERS", ro_empty.adapters):
+            out = self.accept()
+        self.assertTrue(out["ok"], out)
+        launch, = ro_empty.launches()
+        self.assertEqual((launch["tools"], launch["write_access"], launch["restricted"]), ([], False, True))
+
 
 if __name__ == "__main__":
     unittest.main()

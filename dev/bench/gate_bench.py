@@ -5,11 +5,25 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from core.runner.port import RunnerRequest  # noqa: E402
+from core.runner.registry import discover_runners  # noqa: E402
+
+RUNNER_ALIASES = {
+    "claude": "claude-code",
+    "agy": "antigravity",
+}
 
 
 def section(path: Path, heading: str, end: str) -> str:
@@ -22,32 +36,45 @@ def digest(sources: dict[str, str]) -> dict[str, str]:
     return {name: hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] for name, text in sources.items()}
 
 
+def _resolve_runner(name: str):
+    runners = discover_runners(REPO / "adapters")
+    host = RUNNER_ALIASES.get(name, name)
+    runner = runners.get(host)
+    if runner is None:
+        raise SystemExit(f"unknown runner {name!r}; available: {', '.join(sorted(runners))}")
+    return host, runner
+
+
 def ask(prompt: str, model: str, system_prompt: str | None = None, runner: str = "claude") -> str:
-    """Invoke headless `claude -p` or `agy -p` with tools/settings disabled and return normalized text."""
-    if runner == "agy":
-        full = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
-        cmd = ["agy", f"-p={full}", "--output-format", "json", "--disable-slash-commands", "--model", model,
-               "--print-timeout", "120s"]
-        last_err = ""
-        for _ in range(3):
-            with tempfile.TemporaryDirectory() as cwd:
-                proc = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
-            if proc.returncode == 0:
-                obj = json.loads(proc.stdout)
-                text = obj.get("response") or ""
-                return text.strip().strip("`\"' .").lower()
-            last_err = (proc.stderr or proc.stdout).strip()[:300]
-        raise SystemExit(f"agy failed ({proc.returncode}): {last_err}")
-    cmd = ["claude", "-p", "--model", model, "--tools", "", "--setting-sources", "", "--no-session-persistence"]
-    if system_prompt:
-        # Benches that supply long rule tables can trigger Claude Code's built-in strict JSON format instructions;
-        # overriding the system prompt enforces one bare word without injecting task rules.
-        cmd.extend(["--system-prompt", system_prompt])
-    with tempfile.TemporaryDirectory() as cwd:
-        proc = subprocess.run(cmd, input=prompt, cwd=cwd, capture_output=True, text=True, timeout=300)
-    if proc.returncode != 0:
-        raise SystemExit(f"claude failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}")
-    return proc.stdout.strip().strip("`\"' .").lower()
+    """Invoke a headless runner via `discover_runners` with tools/settings disabled and return normalized text."""
+    host, adapter = _resolve_runner(runner)
+    scrub = set(getattr(adapter, "scrub_env", ()) or ())
+    proc_env = {k: v for k, v in os.environ.items() if k not in scrub}
+    attempts = 3 if host == "antigravity" else 1
+    last_err = ""
+    for _ in range(attempts):
+        with tempfile.TemporaryDirectory() as cwd:
+            req = RunnerRequest(
+                prompt=prompt,
+                cwd=Path(cwd),
+                model=model,
+                system_prompt=system_prompt or "",
+                write_access=False,
+                persist_session=False,
+                disable_slash_commands=True,
+                setting_sources=(),
+                timeout=180 if host == "antigravity" else 300,
+            )
+            argv = adapter.build_argv(req)
+            proc = subprocess.run(
+                argv, cwd=cwd, env=proc_env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=300,
+            )
+        res = adapter.parse_output(proc.stdout, proc.returncode)
+        if proc.returncode == 0 and not res.is_error:
+            return res.text.strip().strip("`\"' .").lower()
+        last_err = (res.error_message or proc.stderr or proc.stdout).strip()[:300]
+    raise SystemExit(f"{host} failed ({proc.returncode}): {last_err}")
 
 
 def run(
@@ -127,7 +154,9 @@ def main(
     mode.add_argument("--results")
     ap.add_argument("--out", help="where --run writes the results")
     ap.add_argument("--model", default="sonnet")
-    ap.add_argument("--runner", choices=("claude", "agy"), default="claude")
+    runners = discover_runners(REPO / "adapters")
+    runner_choices = sorted({*runners, *RUNNER_ALIASES})
+    ap.add_argument("--runner", choices=runner_choices, default="claude")
     args = ap.parse_args()
     if args.run and not args.out:
         ap.error("--run needs --out")

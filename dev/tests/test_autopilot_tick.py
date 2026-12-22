@@ -1644,11 +1644,13 @@ class RunnerPortTests(unittest.TestCase):
         return [d["kind"] for d in mod.parse_stream(lines).denials]
 
     def test_ap_tick_run_prompts_steer_away_from_shape_denials_but_never_gated_ones(self):
-        """The run prompts name the approval-free tools and keep HITL-7 for gated denials."""
+        """The run prompts name host-neutral approval-free tools and keep HITL-7 for gated denials."""
         for prompt in (autopilot.BACKGROUND_PROMPT, autopilot.REPRO_PROMPT):
             self.assertNotIn("do not look for another route", prompt)
-            for needle in ("Edit and Write", "Read, Grep", ".tmp/", "heredoc", "push, the network", "credentials",
-                           "never look for another way"):
+            for forbidden in ("Edit and Write", "Read, Grep", "Grep and Glob", "written with Write"):
+                self.assertNotIn(forbidden, prompt)
+            for needle in ("file-edit/write", "file-read/search", "file-write", ".tmp/", "heredoc",
+                           "push, the network", "credentials", "never look for another way"):
                 self.assertIn(needle, prompt)
 
     def test_ap_tick_denial_kind_shapes(self):
@@ -1768,10 +1770,20 @@ class RunnerPortTests(unittest.TestCase):
                          ["credential", "outside-path", "outside-path", "unknown"])
 
     def test_ap_tick_ac19_binary_is_absolute_from_the_adapter(self):
-        """[AP-TICK.AC19] the adapter names the absolute host binary the background job needs."""
-        mod, runner = self.runner()
+        """[AP-TICK.AC19] the adapters name the absolute host binaries the background job needs."""
+        from core.runner.registry import discover_runners
+        _, runner = self.runner()
         with mock.patch.dict(os.environ, {"LOOME_CLAUDE_BIN": sys.executable}):
             self.assertEqual(runner.job_env(), {"LOOME_CLAUDE_BIN": str(Path(sys.executable).resolve())})
+        codex_runner = discover_runners(REPO / "adapters")["codex"]
+        with mock.patch.dict(os.environ, {"LOOME_CODEX_BIN": sys.executable}):
+            self.assertEqual(codex_runner.job_env(), {"LOOME_CODEX_BIN": str(Path(sys.executable).resolve())})
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ,
+            {"LOOME_CLAUDE_BIN": sys.executable, "LOOME_CODEX_BIN": sys.executable, "LOOME_AUTOPILOT_TRIGGER": ""},
+        ):
+            rendered = autopilot.render_trigger(Path(td) / "state", workdir=Path(td), adapters_root=REPO / "adapters")
+        self.assertIn("<key>LOOME_CODEX_BIN</key>", rendered)
 
 
 class QuotaRefreshTickTests(Base):

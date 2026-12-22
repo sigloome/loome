@@ -17,6 +17,7 @@ Counting rules (only counts and identifiers leave this module, never content):
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
@@ -26,7 +27,13 @@ QUESTION_TOOL_PREFIX = "request_user_input"
 APPROVAL_SUFFIX = "_approval_request"
 QUESTION_TAIL = 400
 QUESTION_MARKS = ("?", "？")
+QUESTION_MIN, ECHO_MIN = 4, 8
+SENTENCE_END = re.compile(r"(?:[?？。!！]|\.(?=[\s*`]|$))[*`]*|(?=：|:\s)")
 SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+# Interactive Codex session originators/sources verified for human_turns(); headless `codex_exec` / `exec`
+# and subagent sessions are excluded.
+CHECKED_ORIGINATORS = ("codex-tui", "Codex Desktop", "codex_cli_rs")
+CHECKED_SOURCES = ("cli", "vscode")
 # Host-injected user items: never typed by the human.
 INJECTED_PREFIXES = ("# AGENTS.md instructions", "<environment_context", "<user_instructions",
                      "Side conversation boundary")
@@ -35,11 +42,23 @@ QUESTION_REPLY_PREFIX = "<send_user_message_question_reply>"
 # Desktop attachments that accompany a human turn.
 ATTACHMENT_PREFIXES = ("# Files mentioned by the user", "# Selected text",
                        "# Response annotations", "# Browser comments")
+_NON_HUMAN_PREFIXES = (
+    *INJECTED_PREFIXES,
+    QUESTION_REPLY_PREFIX,
+    *ATTACHMENT_PREFIXES,
+    "<codex_internal_context",
+    "<skills_instructions",
+    "<permissions",
+    "<collaboration_mode",
+    "<turn_aborted",
+    "<user_action",
+    "<task-notification",
+)
 
 
 def codex_home(env) -> Path:
     value = env.get("CODEX_HOME")
-    return Path(value).expanduser() if value else Path(os.path.expanduser("~")) / ".codex"
+    return Path(value).expanduser() if value else Path(env.get("HOME") or os.path.expanduser("~")) / ".codex"
 
 
 def read_jsonl(path):
@@ -85,6 +104,172 @@ def _text(content) -> str:
     if isinstance(content, list):
         return "".join(x.get("text", "") for x in content if isinstance(x, dict))
     return content if isinstance(content, str) else ""
+
+
+def _block_text(content) -> str:
+    """Extract text preserving line breaks between content blocks for `human_turns()`."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            x.get("text", "")
+            for x in content
+            if isinstance(x, dict) and x.get("type") in (None, "text", "input_text", "output_text")
+        ]
+        return "\n".join(p for p in parts if isinstance(p, str))
+    return ""
+
+
+def _safe_rollout(home: Path, candidate: Path) -> bool:
+    """True only when `candidate` and every segment below `home` are non-symlinks inside `home`."""
+    try:
+        if home.is_symlink():
+            return False
+        home_res = home.resolve()
+        cur = candidate
+        while True:
+            if cur.is_symlink():
+                return False
+            if cur == home:
+                break
+            if cur.parent == cur:
+                return False
+            cur = cur.parent
+        return candidate.is_file() and candidate.resolve().is_relative_to(home_res)
+    except OSError:
+        return False
+
+
+def _when(rec: dict) -> dt.datetime | None:
+    raw = rec.get("timestamp")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        at = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo else None
+
+
+def _plain(line: str) -> str:
+    """A line without list marks, emphasis and extra spaces."""
+    return " ".join(re.sub(r"^\s*(?:\d+[.)]|[-#]+)\s+|[*`]", "", line).split())
+
+
+def _questions(payload: dict) -> list[tuple[str, list[str]]]:
+    """Questions asked via `request_user_input*`, each with the labels of its offered options."""
+    try:
+        args = json.loads(payload.get("arguments") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(args, dict):
+        return []
+    qs = args.get("questions")
+    if not isinstance(qs, list):
+        return []
+    out: list[tuple[str, list[str]]] = []
+    for q in qs:
+        if not isinstance(q, dict):
+            continue
+        text = q.get("question")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        raw_opts = q.get("options")
+        labels: list[str] = []
+        if isinstance(raw_opts, list):
+            for opt in raw_opts:
+                if isinstance(opt, dict) and opt.get("label"):
+                    labels.append(str(opt["label"]))
+                elif isinstance(opt, str) and opt.strip():
+                    labels.append(opt.strip())
+        out.append((text, labels))
+    return out
+
+
+def _shown(content: str, questions: list[tuple[str, list[str]]]) -> str:
+    asked = [" ".join([text, *(f"[{label}]" for label in labels)]) for text, labels in questions]
+    return "\n".join(part for part in (content, *asked) if part.strip())
+
+
+def _agent_lines(content: str, questions: list[tuple[str, list[str]]]) -> set[str]:
+    lines = {_plain(line) for text in (content, *(q for q, _ in questions)) for line in text.splitlines()}
+    return {line for line in lines if len(line) >= (QUESTION_MIN if line.endswith(QUESTION_MARKS) else ECHO_MIN)}
+
+
+def _echoes(text: str, agent_lines: set[str]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    start = 0
+    for line in text.splitlines(keepends=True):
+        ends = [len(line.rstrip()), *(m.end() for m in reversed(list(SENTENCE_END.finditer(line))))]
+        out += [(start, start + end) for end in ends if _plain(line[:end]) in agent_lines][:1]
+        start += len(line)
+    return out
+
+
+def human_turns(session_id: str, env) -> list[dict]:
+    """Messages a person typed in an interactive Codex session (`codex-tui` or `Codex Desktop`).
+
+    Excludes headless `codex exec` (`source == "exec"` / `originator == "codex_exec"`),
+    subagent rollouts (`source` is a dict), and host-injected/attachment user items.
+    """
+    home = codex_home(env)
+    out: list[dict] = []
+    for path in locate(session_id, env):
+        if not _safe_rollout(home, path):
+            continue
+        checked: bool | None = None
+        replies: list[tuple[dt.datetime, str]] = []
+        agent_lines: set[str] = set()
+        last: dt.datetime | None = None
+        for rec in read_jsonl(path):
+            t, p = rec.get("type"), rec.get("payload")
+            if not isinstance(p, dict):
+                continue
+            if t == "session_meta":
+                orig = p.get("originator")
+                src = p.get("source")
+                sid = p.get("id") or p.get("session_id")
+                valid = (
+                    orig in CHECKED_ORIGINATORS
+                    and isinstance(src, str)
+                    and src in CHECKED_SOURCES
+                    and (sid is None or sid == session_id)
+                )
+                checked = valid if checked is None else (checked and valid)
+                continue
+            at = _when(rec)
+            if at is None or t != "response_item":
+                continue
+            pt = p.get("type")
+            if pt == "message" and p.get("role") == "assistant":
+                txt = _block_text(p.get("content"))
+                if txt.strip():
+                    agent_lines |= _agent_lines(txt, ())
+                    replies.append((at, txt))
+            elif pt in ("function_call", "custom_tool_call") and str(p.get("name") or "").startswith(QUESTION_TOOL_PREFIX):
+                qs = _questions(p)
+                if qs:
+                    agent_lines |= _agent_lines("", qs)
+                    shown = _shown("", qs)
+                    if shown:
+                        replies.append((at, shown))
+            elif pt == "message" and p.get("role") == "user":
+                if checked is not True:
+                    continue
+                text = _block_text(p.get("content"))
+                if not text.strip() or text.lstrip().startswith(_NON_HUMAN_PREFIXES):
+                    continue
+                seen = [(then, shown) for then, shown in replies if then <= at]
+                before = "\n\n".join(shown for then, shown in seen if last is None or then > last) or (seen[-1][1] if seen else "")
+                last = at
+                out.append({
+                    "text": text,
+                    "echoes": _echoes(text, agent_lines),
+                    "at": rec["timestamp"],
+                    "before": before,
+                    "queued": False,
+                })
+    return out
 
 
 def describe(path: Path) -> dict:

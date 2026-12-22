@@ -187,6 +187,37 @@ class SkillTests(unittest.TestCase):
         for pick, ok in (("haiku", True), ("sonnet-low", True), ("opus-high", False)):
             self.assertEqual(gate_bench.passes("full", "haiku|sonnet-low", pick, "", answers), ok, pick)
 
+    def test_gate_bench_discovers_all_three_runners(self):
+        """gate_bench.ask routes through discover_runners for claude-code, antigravity, and codex."""
+        import json
+        import subprocess
+        import sys
+        from unittest import mock
+        sys.path.insert(0, str(REPO / "dev/bench"))
+        import gate_bench
+
+        cases = (
+            ("claude", "claude-code", json.dumps({"type": "result", "result": "proceed"})),
+            ("agy", "antigravity", json.dumps({"status": "SUCCESS", "response": "ask"})),
+            ("codex", "codex", json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "lookup"}})),
+        )
+        for alias, host, stdout in cases:
+            with self.subTest(runner=alias):
+                seen = []
+
+                def fake_run(argv, **kw):
+                    seen.append(argv)
+                    return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+                with mock.patch.object(gate_bench.subprocess, "run", side_effect=fake_run):
+                    ans = gate_bench.ask("prompt", "test-model", system_prompt="sys", runner=alias)
+                self.assertEqual(len(seen), 1)
+                self.assertIn(ans, ("proceed", "ask", "lookup"))
+                ans2 = None
+                with mock.patch.object(gate_bench.subprocess, "run", side_effect=fake_run):
+                    ans2 = gate_bench.ask("prompt", "test-model", system_prompt="sys", runner=host)
+                self.assertEqual(ans, ans2)
+
     def test_db_write_gate_bench_passes_for_the_current_texts(self):
         # TA-10: run dev/bench/db_write_gate again when the always-on rules or the DD section changes.
         self._assert_ta10_bench_passes("db_write_gate", "results_20261216.json",

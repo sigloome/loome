@@ -26,6 +26,7 @@ class ClaudeRunner:
     host = "claude-code"
     supports_tool_filter = True  # --tools enforces an explicit list even on a resumed session
     assigns_session_id = True  # `--session-id` lets the scheduler record the session before launch
+    supports_read_only = True
     read_only_tools = ("Read", "Grep", "Glob")  # tools of a restricted run that can only read files in its cwd
 
     def build_argv(self, request: RunnerRequest, binary: Path | str | None = None) -> list[str]:

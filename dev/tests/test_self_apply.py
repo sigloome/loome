@@ -682,12 +682,14 @@ class ReviewTests(Base):
         self.assertTrue(self.apply()["ok"])
 
     def test_self_apply_ac14_the_bundled_hosts_that_can_review(self):
-        """[SELF-APPLY.AC14] with the real adapters, an eligible host starts with file-reading tools only."""
+        """[SELF-APPLY.AC14] with the real adapters, every bundled host supports read-only independent review."""
         from core.runner.port import RunnerRequest
         from core.runner.registry import discover_runners
         able = {h: r for h, r in discover_runners(REPO / "adapters").items()
-                if getattr(r, "read_only_tools", None) is not None}
-        self.assertEqual(sorted(able), ["antigravity", "claude-code"])
+                if getattr(r, "supports_read_only", False) or getattr(r, "read_only_tools", None)}
+        self.assertEqual(sorted(able), ["antigravity", "claude-code", "codex"])
+        for host in ("antigravity", "claude-code", "codex"):
+            self.assertTrue(getattr(able[host], "supports_read_only", False), host)
         runner = able["claude-code"]
         argv = runner.build_argv(RunnerRequest(prompt="p", cwd=self.tmp, tools=runner.read_only_tools, write_access=False), "x")
         self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")
@@ -713,6 +715,78 @@ class ReviewTests(Base):
              f"read_file({self.home.resolve() / '.ssh'})"}
             <= set(agy_settings["permissions"]["deny"])
         )
+        codex = able["codex"]
+        self.assertEqual(codex.read_only_tools, ())
+        codex_argv = codex.build_argv(
+            RunnerRequest(prompt="p", cwd=self.tmp, tools=codex.read_only_tools, write_access=False,
+                          restricted=True, disable_slash_commands=True),
+            "codex",
+        )
+        self.assertEqual(codex_argv[codex_argv.index("--sandbox") + 1], "read-only")
+
+    def test_apply_review_pick_and_run_support_all_three_bundled_hosts(self):
+        """apply_review._pick and review execution support claude-code, antigravity, and codex."""
+        import datetime as dt
+        import scheduling
+        from core.runner.port import RunnerResult
+        from core.runner.registry import discover_runners
+
+        self.branch()
+        head = git(self.repo, "rev-parse", "autopilot/x")
+        base = self.before
+        now = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
+        snap = {"refreshed_at": "2026-12-22T12:00:00Z", "buckets": [], "errors": {}}
+        real_runners = discover_runners(REPO / "adapters")
+
+        for pool_name, expected_host, expected_tools in (
+            ("codex", "codex", ()),
+            ("agy-gemini", "antigravity", real_runners["antigravity"].read_only_tools),
+            ("claude", "claude-code", real_runners["claude-code"].read_only_tools),
+        ):
+            with self.subTest(pool=pool_name):
+                real_cfg = scheduling.load_config(self.home / ".loome", adapters=REPO / "adapters")
+                for name, pool in real_cfg["pools"].items():
+                    pool["enabled"] = (name == pool_name)
+                seen_requests = []
+
+                def fake_exec(runner, req, _on_pid):
+                    seen_requests.append((runner.host, req))
+                    # Ensure the runner builds a valid read-only argv without raising.
+                    runner.build_argv(req, binary=expected_host)
+                    return RunnerResult(
+                        text=json.dumps({"base": base, "head": head, "complete": True, "must_fix": [], "other": []}),
+                        session_id=f"s-{pool_name}",
+                    )
+
+                with mock.patch.object(apply_review, "ADAPTERS", REPO / "adapters"), \
+                        mock.patch.object(quota_runs, "load_config", return_value=real_cfg), \
+                        mock.patch.object(quota_runs, "ensure_snapshot", return_value=snap), \
+                        mock.patch.object(quota_runs, "_execute", side_effect=fake_exec):
+                    runner, pool, model = apply_review._pick(self.tmp / "state", now)
+                    self.assertEqual((runner.host, pool), (expected_host, pool_name))
+                    res = apply_review.review(self.repo, base, head)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(len(seen_requests), 1)
+                h, req = seen_requests[0]
+                self.assertEqual(h, expected_host)
+                self.assertEqual(req.tools, tuple(expected_tools))
+                self.assertIs(req.write_access, False)
+                self.assertIs(req.restricted, True)
+
+    def test_apply_review_supports_runner_with_supports_read_only_and_empty_tools(self):
+        """A runner declaring supports_read_only = True with read_only_tools = () participates in review."""
+        ro_empty = ReviewStub(self.tmp / "ro_empty", read_only=False)
+        init = ro_empty.dir / "__init__.py"
+        init.write_text(
+            init.read_text(encoding="utf-8").replace("    \n", "    supports_read_only = True\n    read_only_tools = ()\n"),
+            encoding="utf-8",
+        )
+        self.branch()
+        with mock.patch.object(apply_review, "ADAPTERS", ro_empty.adapters):
+            out = self.apply()
+        self.assertTrue(out["ok"], out)
+        launch, = ro_empty.launches()
+        self.assertEqual((launch["tools"], launch["write_access"], launch["restricted"]), ([], False, True))
 
     def test_apply_review_pick_selects_agy_gemini_when_only_agy_enabled(self):
         """apply_review._pick selects agy-gemini using real adapters when only agy-gemini is enabled."""

@@ -88,6 +88,7 @@ class AgyRunnerTest(unittest.TestCase):
         from unittest import mock
 
         r = agy_runner.AgyRunner()
+        self.assertIs(r.supports_read_only, True)
         self.assertTrue(r.read_only_tools)
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp) / "home"

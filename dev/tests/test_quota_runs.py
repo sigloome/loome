@@ -1178,6 +1178,28 @@ class StartupRoutingTest(Base):
         self.assertEqual(result["error"], "unsupported_request")
         self.assertEqual(result["run"]["status"], "manual")
 
+    def test_require_tools_allows_read_only_across_all_three_runners(self):
+        runners = quota_runs.discover_runners(REPO / "adapters")
+        claude = runners["claude-code"]
+        agy = runners["antigravity"]
+        codex = runners["codex"]
+        # Read-only runs succeed across all three adapters.
+        quota_runs._require_tools(claude, {"write_access": False, "tools": list(claude.read_only_tools)})
+        quota_runs._require_tools(agy, {"write_access": False, "tools": list(agy.read_only_tools)})
+        quota_runs._require_tools(codex, {"write_access": False, "tools": list(codex.read_only_tools)})
+        # Write tools or foreign tool lists still reject on read-only runs and non-filter runners.
+        for runner, args in (
+            (agy, {"write_access": False, "tools": ["Read"]}),
+            (agy, {"write_access": False, "tools": ["Edit"]}),
+            (agy, {"write_access": True, "tools": list(agy.read_only_tools)}),
+            (codex, {"write_access": False, "tools": ["Read"]}),
+            (codex, {"write_access": True, "tools": ["Edit"]}),
+            (claude, {"write_access": False, "tools": ["Edit"]}),
+        ):
+            with self.subTest(host=runner.host, args=args), self.assertRaises(quota_runs.ExecFailure) as ctx:
+                quota_runs._require_tools(runner, args)
+            self.assertEqual(ctx.exception.code, "unsupported_request")
+
     def test_invalid_output_cannot_strand_a_claimed_slot(self):
         result = self.start(out=str(self.work))
         self.assertEqual(self.calls(), [])

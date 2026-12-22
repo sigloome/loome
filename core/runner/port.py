@@ -80,7 +80,10 @@ class HeadlessRunner(Protocol):
     """Protocol implemented by host adapters under adapters/<host>/runner/.
 
     Adapters may also implement optional `parse_error_stream(self, stderr: str) -> str`
-    to classify host CLI transport errors on stderr when `parse_output` has no `error_code`."""
+    to classify host CLI transport errors on stderr when `parse_output` has no `error_code`,
+    and optional `supports_read_only: bool` / `read_only_tools: tuple[str, ...]` when the host
+    enforces read-only access (`write_access=False`, `restricted=True`), plus optional
+    `binary() -> str` and `job_env() -> dict[str, str]` for unattended job environments."""
 
     host: str
 

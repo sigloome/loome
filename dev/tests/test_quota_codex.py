@@ -179,6 +179,42 @@ class CodexQuotaWindowTest(unittest.TestCase):
         self.assertEqual(sandbox(write_access=True), "workspace-write")
         self.assertEqual(sandbox(tools=("Edit",), write_access=False), "read-only")
 
+    def test_supports_read_only_binary_and_job_env(self):
+        import os
+        import stat
+        from unittest import mock
+
+        runner = codex_runner.CodexRunner()
+        self.assertIs(runner.supports_read_only, True)
+        self.assertEqual(runner.read_only_tools, ())
+        req = RunnerRequest(prompt="review", cwd=Path("/w"), tools=runner.read_only_tools,
+                            write_access=False, restricted=True)
+        argv = runner.build_argv(req, binary="codex")
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+        resumed = runner.build_resume_argv("thr-ro", "again", req, binary="codex")
+        self.assertEqual(resumed[resumed.index("--sandbox") + 1], "read-only")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            bin_dir = fake_home / "bin"
+            bin_dir.mkdir(parents=True)
+            fake_bin = bin_dir / "codex"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+            with mock.patch.dict(os.environ, {"LOOME_CODEX_BIN": str(fake_bin), "PATH": ""}):
+                self.assertEqual(runner.binary(), str(fake_bin))
+                self.assertEqual(runner.job_env(), {"LOOME_CODEX_BIN": str(fake_bin.resolve())})
+                self.assertEqual(runner.build_argv(req)[0], str(fake_bin))
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home), "LOOME_CODEX_BIN": "~/bin/codex", "PATH": ""}):
+                self.assertEqual(runner.binary(), str(fake_bin))
+                self.assertEqual(runner.job_env(), {"LOOME_CODEX_BIN": str(fake_bin.resolve())})
+            with mock.patch.dict(os.environ, {"LOOME_CODEX_BIN": "codex", "PATH": str(bin_dir)}):
+                self.assertEqual(runner.binary(), str(fake_bin))
+                self.assertEqual(runner.job_env(), {"LOOME_CODEX_BIN": str(fake_bin.resolve())})
+            with mock.patch.dict(os.environ, {"LOOME_CODEX_BIN": "", "PATH": ""}):
+                self.assertEqual(runner.binary(), "codex")
+                self.assertEqual(runner.job_env(), {})
+
 
 class CodexReaderTest(unittest.TestCase):
     def setUp(self):

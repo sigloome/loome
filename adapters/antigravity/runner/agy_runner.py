@@ -117,6 +117,7 @@ class AgyRunner:
     """Builds `agy -p` commands and parses `--output-format json` output."""
 
     host = "antigravity"
+    supports_read_only = True
     # Read-only inspection tools enforced by `agy --mode plan` + engine-level `permissions.deny`.
     read_only_tools = ("read_file", "grep_search", "find_by_name", "list_dir")
     # Strip ACP-injected isolation env vars from inherited process env before spawning `agy`.

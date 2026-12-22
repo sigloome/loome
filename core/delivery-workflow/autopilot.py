@@ -94,12 +94,12 @@ Rules for this run:
   on; run the repository's tests; commit locally.
 - Do not push, merge, deploy, or send anything outside this worktree. A request that needs one of
   those is a decision for the owner: stop and say so in your final report.
-- Edit files with the Edit and Write tools and read them with Read, Grep and Glob, not with a shell
+- Edit files with file-edit/write tools and read or search them with file-read/search tools, not with a shell
   heredoc or a one-line interpreter script. A script with several steps goes in a file under `.tmp/`
-  in this directory (written with Write, not committed) and runs as one plain command. Keep each shell
+  in this directory (written with a file-write tool, not committed) and runs as one plain command. Keep each shell
   command to one simple command, with `git -C` and paths inside this directory instead of `cd` chains.
 - If a command is denied only because of its shape (a heredoc, a chain, a pipe), redo that same work
-  with Edit, Write, Read or Grep, or as one plain command. If a denial concerns a push, the network, a
+  with file-edit/write/read/search tools, or as one plain command. If a denial concerns a push, the network, a
   path outside this directory, credentials, irreversible deletion, a permission change or any other
   gated effect, never look for another way to the same effect: stop that step, carry on with independent
   work and say so in your final report.
@@ -139,12 +139,12 @@ Rules for this run:
   build, steps too unclear to run, or a reported branch or version that is not in this directory. When in
   doubt between the two, it is `blocked`.
 - Do not change the intake item, push, merge, deploy, or send anything outside this worktree.
-- Edit files with the Edit and Write tools and read them with Read, Grep and Glob, not with a shell
+- Edit files with file-edit/write tools and read or search them with file-read/search tools, not with a shell
   heredoc or a one-line interpreter script. A script with several steps goes in a file under `.tmp/`
-  in this directory (written with Write, not committed) and runs as one plain command. Keep each shell
+  in this directory (written with a file-write tool, not committed) and runs as one plain command. Keep each shell
   command to one simple command, with `git -C` and paths inside this directory instead of `cd` chains.
 - If a command is denied only because of its shape (a heredoc, a chain, a pipe), redo that same work
-  with Edit, Write, Read or Grep, or as one plain command. If a denial concerns a push, the network, a
+  with file-edit/write/read/search tools, or as one plain command. If a denial concerns a push, the network, a
   path outside this directory, credentials, irreversible deletion, a permission change or any other
   gated effect, never look for another way to the same effect: stop that step, carry on with independent
   work and say so in your final report.

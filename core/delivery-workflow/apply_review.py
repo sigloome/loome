@@ -8,7 +8,8 @@ self_apply.py does not merge and the tick opens H4. Nothing switches the review 
 
 The reviewer gets a throwaway directory, no repository: `main/` (the tree of `base`, whose review rules
 it follows), `branch/` (the tree of `head`), `change.diff` and `commits.txt`. It runs through the runner
-port in restricted mode, only on a host whose runner declares `read_only_tools`, with those tools.
+port in restricted mode, only on a host whose runner declares `supports_read_only` or `read_only_tools`,
+with those tools.
 A self-apply review also gets `owner-decisions.json`: the owner's own messages behind the decisions the
 commit messages cite, as far as owner_decisions.py can verify them. The record keeps which were verified.
 Each review is kept as `<state-root>/autopilot/reviews/<time>-<head>.json`.
@@ -138,7 +139,10 @@ def _materials(repo: Path, base: str, head: str, work: Path, tmp: Path) -> None:
 def _pick(state_root: Path, now: dt.datetime) -> tuple[object, str, str]:
     """(runner, pool, model): the scheduler's choice for a review among hosts that can hold a run read-only."""
     cfg = copy.deepcopy(quota_runs.load_config())
-    runners = {h: r for h, r in discover_runners(ADAPTERS).items() if getattr(r, "read_only_tools", None)}
+    runners = {
+        h: r for h, r in discover_runners(ADAPTERS).items()
+        if getattr(r, "supports_read_only", False) or getattr(r, "read_only_tools", None)
+    }
     for pool in cfg["pools"].values():
         if pool.get("host") not in runners:
             pool["enabled"] = False
@@ -212,7 +216,7 @@ def _run(repo: Path, base: str, head: str, state_root: Path, rec: dict, task: st
             shutil.copytree(quota_runs.LOOME_ROOT / "core" / "skills" / "reviewing-changes",
                             work / "rules" / "reviewing-changes")
         request = RunnerRequest(prompt=(PROMPT if task is None else ACCEPT_PROMPT).format(base=base, head=head), cwd=work, model=model,
-                                tools=tuple(runner.read_only_tools), write_access=False, restricted=True,
+                                tools=tuple(getattr(runner, "read_only_tools", ()) or ()), write_access=False, restricted=True,
                                 disable_slash_commands=True, timeout=REVIEW_TIMEOUT)
         try:
             res = quota_runs._execute(runner, request, lambda _pid: None)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -14,10 +15,38 @@ from typing import Iterable
 from core.runner.port import Preflight, RunnerRequest, RunnerResult
 
 
+def _resolve_configured_bin(configured: str) -> Path | None:
+    """Resolve `LOOME_CODEX_BIN`: bare binary names look up PATH; paths expand `~`."""
+    if os.sep not in configured and (os.altsep is None or os.altsep not in configured):
+        found = shutil.which(configured)
+        return Path(found).expanduser() if found else None
+    return Path(configured).expanduser()
+
+
 class CodexRunner:
     """Builds `codex exec` commands and parses JSONL output."""
 
     host = "codex"
+    supports_read_only = True
+    read_only_tools: tuple[str, ...] = ()
+
+    @staticmethod
+    def binary() -> str:
+        """Absolute path of the host binary: $LOOME_CODEX_BIN, else the one on PATH."""
+        configured = os.environ.get("LOOME_CODEX_BIN")
+        if configured:
+            resolved = _resolve_configured_bin(configured)
+            return str(resolved) if resolved is not None else configured
+        return shutil.which("codex") or "codex"
+
+    def job_env(self) -> dict[str, str]:
+        """Environment an unattended job needs to find this host (resolved at print time)."""
+        configured = os.environ.get("LOOME_CODEX_BIN")
+        if configured:
+            resolved = _resolve_configured_bin(configured)
+            return {"LOOME_CODEX_BIN": str(resolved.resolve())} if resolved else {}
+        found = shutil.which("codex")
+        return {"LOOME_CODEX_BIN": str(Path(found).expanduser().resolve())} if found else {}
 
     def build_argv(self, request: RunnerRequest, binary: Path | str | None = None) -> list[str]:
         return self._argv(request, request.resume_session_id, binary)
@@ -29,7 +58,7 @@ class CodexRunner:
         return self._argv(replace(request, prompt=prompt), session_id, binary)
 
     def _argv(self, request: RunnerRequest, resume_id: str | None, binary: Path | str | None) -> list[str]:
-        exe = str(binary) if binary is not None else "codex"
+        exe = str(binary) if binary is not None else self.binary()
         argv = [exe, "exec", "--json", "-C", str(request.cwd)]
         if request.model:
             argv.extend(["-m", request.model])
@@ -63,7 +92,7 @@ class CodexRunner:
         a pass for a few minutes. The model catalog is not consulted: it lists models an account rejects. The
         configured model, the billing state and the network have no status command and pass."""
         try:
-            login = subprocess.run([shutil.which("codex") or "codex", "login", "status"], capture_output=True,
+            login = subprocess.run([self.binary(), "login", "status"], capture_output=True,
                                    text=True, timeout=10, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             return Preflight()
