@@ -390,7 +390,7 @@ function renderArchive(d) {
     const linkHtml = (links.mr_urls || []).filter(u => /^https?:\/\//i.test(String(u))).map(u =>
       `<a class="btn" href="${esc(u)}" target="_blank" rel="noopener">MR</a>`
     ).join(' ');
-    return `<div class="card"><div class="row between"><div class="card-title">${esc(label)} · ${esc(a.title)}</div>` +
+    return `<div class="card"><div class="row between"><div class="card-title">${esc(label)}${a.title ? ' · ' + esc(a.title) : ''}</div>` +
       `<span class="badge ok">${esc(a.event)}</span></div>` +
       `<div class="muted">Source: ${esc(a.source || '-')} · Requester: ${esc(a.requester || '-')} · At: ${esc(a.at || '')}</div>` +
       `<div>${esc(a.summary || '')}</div>` +

@@ -38,7 +38,6 @@ if str(WORKFLOW_DIR) not in sys.path:
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import callback_relay  # noqa: E402
 import callbacks as callbacks_mod  # noqa: E402
 import config as cfg_mod  # noqa: E402
 import dashboard  # noqa: E402
@@ -46,6 +45,7 @@ import data as data_mod  # noqa: E402
 import landscape  # noqa: E402
 import workbench_server  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
+from core.handoff import relay as callback_relay  # noqa: E402
 from test_sync import SyncTestCase  # noqa: E402
 
 
@@ -130,7 +130,7 @@ class TestAC1AllSourceCompletionAndArchive(CallbacksArchiveRelayTestBase):
 
     def test_core_modules_remain_tool_agnostic(self) -> None:
         core_files = [
-            REPO / "core" / "delivery-workflow" / "callback_relay.py",
+            REPO / "core" / "handoff" / "relay.py",
             REPO / "core" / "delivery-workflow" / "callbacks.py",
             REPO / "core" / "delivery-workflow" / "dashboard.py",
             REPO / "core" / "delivery-workflow" / "landscape.py",
@@ -420,7 +420,7 @@ class TestAC2DualModesAndInvariants(CallbacksArchiveRelayTestBase):
         self.assertNotEqual(rc, 0)
         self.assertEqual(err_auto["error"]["code"], "mode_not_allowed")
 
-        # --mode draft MUST fail closed (even with --confirm), directing callers to `handoff send --relay`.
+        # --mode draft MUST fail closed, directing callers to `handoff send --relay`; removed flags are rejected.
         rc, err_unconf, _ = self.run_cli(
             "callbacks", "relay", "enqueue",
             "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
@@ -429,15 +429,35 @@ class TestAC2DualModesAndInvariants(CallbacksArchiveRelayTestBase):
         self.assertNotEqual(rc, 0)
         self.assertEqual(err_unconf["error"]["code"], "confirm_required")
         self.assertIn("handoff send", err_unconf["error"]["message"])
+        self.assertIn("--sha256", err_unconf["error"]["message"])
 
-        rc, err_direct_draft, _ = self.run_cli(
+        rc_dead, err_dead, stderr_dead = self.run_cli(
             "callbacks", "relay", "enqueue",
             "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
-            "--body", "Direct draft bypass attempt", "--mode", "draft", "--confirm", "--confirmed-by", "alice",
+            "--body", "Removed flag test", "--confirm",
         )
-        self.assertNotEqual(rc, 0)
-        self.assertEqual(err_direct_draft["error"]["code"], "confirm_required")
-        self.assertIn("--sha256", err_direct_draft["error"]["message"])
+        self.assertNotEqual(rc_dead, 0)
+        self.assertIn("--confirm", f"{err_dead} {stderr_dead}")
+
+        # Spoofed group conversation_id with matching actor_id MUST NOT match stored group origin.
+        stored_grp = json.dumps({
+            "adapter": "dingtalk", "conversation_type": "group",
+            "conversation_id": "cid-allowed", "actor_id": "u-bob", "actor_slug": "bob",
+        })
+        grp_item = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "bot:spoof-grp",
+            "--title", "Group spoof guard", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", stored_grp,
+        )
+        spoof_grp = json.dumps({
+            "adapter": "dingtalk", "conversation_type": "group",
+            "conversation_id": "cid-evil-group", "actor_id": "u-bob", "actor_slug": "bob",
+        })
+        spoofed_draft = self.ok(
+            "handoff", "draft", "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
+            "--body", "Draft check", "--intake-id", grp_item["id"], "--channel-origin", spoof_grp,
+        )
+        self.assertIsNone(spoofed_draft.get("channel_origin"))
 
         # When policy resolves to auto (via mode_by_adapter), --mode auto succeeds.
         cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
@@ -794,6 +814,103 @@ class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
                 "kind": "notify", "on": ["intake.done"], "target": "origin", "delivery": "webhook",
             })
 
+        # 2b. `delivery: "relay"` vs `delivery: "local"` honored on BOTH origin and adapter auto paths.
+        cfg_before_2b = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_deliv = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_deliv["delivery"]["callbacks"] = {"mode": "auto"}
+        cfg_deliv["delivery"]["handoff"]["relay_fallback"] = True
+        self.write_config(cfg_deliv)
+        conf_deliv = cfg_mod.Config(
+            self.cfg_path, json.loads(self.cfg_path.read_text(encoding="utf-8")), self.root,
+        )
+        db = data_mod.Data(str(self.db_path))
+        import intake as intake_mod  # noqa: PLC0415
+
+        origin_raw = {
+            "adapter": "dingtalk", "conversation_type": "group", "conversation_id": "cid-allowed",
+            "actor_slug": "bob", "display_name": "Bob",
+        }
+        sent_calls: list[dict] = []
+
+        def _fake_sender(d, dry_run=False):
+            sent_calls.append({"adapter": d["adapter"], "target": d["target"]})
+            return {"external_ref": "ok-1"}
+
+        # Origin + delivery="relay" MUST skip local auto_sender and enqueue to relay!
+        o_relay = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "bot:deliv-relay",
+            "--title", "Origin relay forced", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", json.dumps(origin_raw),
+        )
+        o_relay_item, _ = intake_mod.Intake(db, conf_deliv.project, None, delivery_cfg=conf_deliv.delivery).load(o_relay["id"])
+        o_relay_item["callbacks"] = [{
+            "id": "cb-builtin-origin-notify", "kind": "notify", "on": ["intake.done"],
+            "target": "origin", "mode": "auto", "delivery": "relay",
+        }]
+        res_o_relay = callbacks_mod.emit_event(
+            conf_deliv, db, self.state_root, "intake.done", intake_item=o_relay_item, auto_sender=_fake_sender,
+        )
+        n_o_relay = next(e for e in res_o_relay["fired"] if e["kind"] == "notify")
+        self.assertEqual(n_o_relay["status"], "queued")
+        self.assertEqual(sent_calls, [])
+
+        # Origin + delivery="local" with no local sender MUST NOT enqueue to relay (defers to draft)!
+        o_local = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "bot:deliv-local",
+            "--title", "Origin local forced", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", json.dumps(origin_raw),
+        )
+        o_local_item, _ = intake_mod.Intake(db, conf_deliv.project, None, delivery_cfg=conf_deliv.delivery).load(o_local["id"])
+        o_local_item["callbacks"] = [{
+            "id": "cb-builtin-origin-notify", "kind": "notify", "on": ["intake.done"],
+            "target": "origin", "mode": "auto", "delivery": "local",
+        }]
+        res_o_local = callbacks_mod.emit_event(
+            conf_deliv, db, self.state_root, "intake.done", intake_item=o_local_item,
+        )
+        n_o_local = next(e for e in res_o_local["fired"] if e["kind"] == "notify")
+        self.assertEqual(n_o_local["status"], "drafted")
+        self.assertEqual(n_o_local["auto_deliver_deferred"], "no_live_client")
+        self.assertEqual(self.ok("callbacks", "relay", "list", "--intake-id", o_local["id"], "--status", "all"), [])
+
+        # Adapter + delivery="relay" MUST skip local auto_sender and enqueue to relay!
+        a_relay = self.ok(
+            "intake", "add", "--source", "gitlab", "--ref", "group/proj#91",
+            "--title", "Adapter relay forced", "--requester", "bob", "--kind", "chore",
+        )
+        a_relay_item, _ = intake_mod.Intake(db, conf_deliv.project, None, delivery_cfg=conf_deliv.delivery).load(a_relay["id"])
+        a_relay_item["callbacks"] = [{
+            "id": "cb-gitlab-completion", "kind": "notify", "adapter": "gitlab",
+            "target_kind": "issue", "target": "group/proj#91", "on": ["intake.done"],
+            "mode": "auto", "delivery": "relay",
+        }]
+        res_a_relay = callbacks_mod.emit_event(
+            conf_deliv, db, self.state_root, "intake.done", intake_item=a_relay_item, auto_sender=_fake_sender,
+        )
+        n_a_relay = next(e for e in res_a_relay["fired"] if e["kind"] == "notify")
+        self.assertEqual(n_a_relay["status"], "queued")
+        self.assertEqual(sent_calls, [])
+
+        # Adapter + delivery="local" with no local sender MUST suppress relay_fallback and defer to draft!
+        a_local = self.ok(
+            "intake", "add", "--source", "gitlab", "--ref", "group/proj#92",
+            "--title", "Adapter local forced", "--requester", "bob", "--kind", "chore",
+        )
+        a_local_item, _ = intake_mod.Intake(db, conf_deliv.project, None, delivery_cfg=conf_deliv.delivery).load(a_local["id"])
+        a_local_item["callbacks"] = [{
+            "id": "cb-gitlab-completion", "kind": "notify", "adapter": "gitlab",
+            "target_kind": "issue", "target": "group/proj#92", "on": ["intake.done"],
+            "mode": "auto", "delivery": "local",
+        }]
+        res_a_local = callbacks_mod.emit_event(
+            conf_deliv, db, self.state_root, "intake.done", intake_item=a_local_item,
+        )
+        n_a_local = next(e for e in res_a_local["fired"] if e["kind"] == "notify")
+        self.assertEqual(n_a_local["status"], "drafted")
+        self.assertEqual(n_a_local["auto_deliver_deferred"], "no_live_client")
+        self.assertEqual(self.ok("callbacks", "relay", "list", "--intake-id", a_local["id"], "--status", "all"), [])
+        self.write_config(cfg_before_2b)
+
         # 3. Auto local-send runtime error degrades to draft cleanly without aborting cb-builtin-owner-archive.
         cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         cfg["delivery"]["callbacks"] = {"mode": "auto"}
@@ -902,8 +1019,8 @@ class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
             sys.path.insert(0, str(REPO / "install"))
         from loome_install import common as common_mod, sync as sync_mod  # noqa: PLC0415
         fake_root = self.home / "fake_loome_root"
-        (fake_root / "core" / "delivery-workflow").mkdir(parents=True)
-        (fake_root / "core" / "delivery-workflow" / "callback_relay.py").symlink_to("/nonexistent/target.py")
+        (fake_root / "core" / "handoff").mkdir(parents=True)
+        (fake_root / "core" / "handoff" / "relay.py").symlink_to("/nonexistent/target.py")
         fake_user = common_mod.Scope("user", self.home / "fake_home", fake_root)
         errs = sync_mod._sync_sent_receipts_to_handoff(fake_user, sr_cross)
         self.assertTrue(any("symlink" in e for e in errs))

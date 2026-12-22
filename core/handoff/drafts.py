@@ -893,7 +893,7 @@ def _enqueue_via_relay(
     handoff_cfg: dict[str, Any] | None,
     now_dt: dt.datetime | None,
 ) -> dict[str, Any]:
-    import callback_relay  # noqa: PLC0415
+    from core.handoff import relay as callback_relay  # noqa: PLC0415
 
     confirmed_by = "policy:auto" if relay_mode == "auto" else by
     return callback_relay.enqueue(
@@ -1104,8 +1104,8 @@ def send_draft(
                     draft["receipt_id"] = receipt["receipt_id"]
                 if relay_item.get("relay_id"):
                     draft["relay_id"] = relay_item["relay_id"]
-                draft["sent_by"] = (receipt or {}).get("by") or by
-                draft["sent_at"] = (receipt or {}).get("sent_at") or ts
+                draft["sent_by"] = (receipt or {}).get("by") or relay_item.get("acked_by") or by
+                draft["sent_at"] = (receipt or {}).get("sent_at") or relay_item.get("acked_at") or ts
                 draft["updated_at"] = ts
                 _save_draft_unlocked(state_root, draft)
                 return {

@@ -24,7 +24,6 @@ from typing import Any, Callable
 
 import autopilot
 import branch_sync
-import callback_relay
 import callbacks as callbacks_mod
 import intake
 import leases
@@ -32,6 +31,7 @@ import quota_runs
 import worktree_bind
 from core.handoff import drafts as handoff_drafts
 from core.handoff import hitl
+from core.handoff import relay as callback_relay
 from core.workflow import stops
 from core.workflow.run_store import RunStore, default_db_path
 

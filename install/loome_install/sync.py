@@ -381,7 +381,7 @@ def _merge_callback_conflict(repo: Path, rel: str) -> bool:
 
 def _sync_sent_receipts_to_handoff(user: Scope, state_root: Path) -> list[str]:
     """Reflect synced `sent` relay receipts into `<state-root>/handoff/sent.jsonl`."""
-    relay_mod_path = user.root / "core" / "delivery-workflow" / "callback_relay.py"
+    relay_mod_path = user.root / "core" / "handoff" / "relay.py"
     if relay_mod_path.is_symlink():
         return [f"{relay_mod_path}: refusing symlinked callback relay module"]
     if not relay_mod_path.is_file():

@@ -28,7 +28,6 @@ import autopilot as autopilot_mod  # noqa: E402
 import branches as branches_mod  # noqa: E402
 import branch_push  # noqa: E402
 import branch_sync as branch_sync_mod  # noqa: E402
-import callback_relay  # noqa: E402
 import callbacks as callbacks_mod  # noqa: E402
 import checks as checks_mod  # noqa: E402
 import config as cfg  # noqa: E402
@@ -60,6 +59,7 @@ import testing  # noqa: E402
 import workbench_server  # noqa: E402
 import worktree_bind as worktree_bind_mod  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
+from core.handoff import relay as callback_relay  # noqa: E402
 from core.handoff import hitl as hitl_items  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
 from core.workflow import autopilot_config, slot_sizing, wake as wake_files  # noqa: E402
@@ -446,10 +446,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--intake-id")
     s.add_argument("--iteration-id")
     s.add_argument("--event-name", choices=callbacks_mod.EVENTS)
-    s.add_argument("--mode", choices=callback_relay.RELAY_MODES, default="auto")
-    s.add_argument("--confirm", action="store_true",
-                   help="explicit G3 confirmation required when --mode draft")
-    s.add_argument("--confirmed-by", default="policy:auto")
+    s.add_argument("--mode", choices=callback_relay.RELAY_MODES, default="auto",
+                   help="delivery policy mode ('auto' only; for draft mode use `handoff send <draft-id> --confirm --sha256 <sha> --relay`)")
     s.add_argument("--idempotency-key")
     s.add_argument("--channel-origin", help="JSON (or @file) structured channel origin envelope")
 
@@ -1658,16 +1656,25 @@ def _resolve_trusted_origin(
             if isinstance(r, dict) and isinstance(r.get("channel_origin"), dict)
         ]
         if validated_origin is not None:
-            if any(
-                so.get("adapter") == validated_origin.get("adapter")
-                and so.get("conversation_type") == validated_origin.get("conversation_type")
-                and (
-                    so.get("conversation_id") == validated_origin.get("conversation_id")
-                    or (validated_origin.get("actor_id") and so.get("actor_id") == validated_origin.get("actor_id"))
-                )
-                for so in stored_origins
-            ):
-                trusted_origin = validated_origin
+            matched_origin = None
+            for so in stored_origins:
+                if so.get("adapter") != validated_origin.get("adapter"):
+                    continue
+                if so.get("conversation_type") != validated_origin.get("conversation_type"):
+                    continue
+                conv_type = so.get("conversation_type")
+                if conv_type == "direct":
+                    if (
+                        so.get("conversation_id") == validated_origin.get("conversation_id")
+                        or (validated_origin.get("actor_id") and so.get("actor_id") == validated_origin.get("actor_id"))
+                    ):
+                        matched_origin = so
+                        break
+                elif so.get("conversation_id") == validated_origin.get("conversation_id"):
+                    matched_origin = so
+                    break
+            if matched_origin is not None:
+                trusted_origin = matched_origin
         elif stored_origins:
             trusted_origin = stored_origins[0]
     return trusted_origin, item_repos, ref_item

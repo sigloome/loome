@@ -44,9 +44,9 @@ if str(LOOME_ROOT) not in sys.path:
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import callback_relay  # noqa: E402
 from data import DataError, label, numbers  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
+from core.handoff import relay as callback_relay  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
 
 EVENTS = (
@@ -1084,6 +1084,7 @@ def _try_auto_deliver_draft(
     sender: Any = None,
     context: dict[str, Any] | None = None,
     handoff_cfg: dict[str, Any] | None = None,
+    delivery_mode: str | None = None,
     repos: list[str] | None = None,
     loome_root: Path | None = None,
     now_dt: dt.datetime | None = None,
@@ -1124,19 +1125,31 @@ def _try_auto_deliver_draft(
             "auto_deliver_reason": f"G2 allowlist blocked auto-delivery: {g2.get('reason') or 'target not allowed'}",
         }
 
+    eff_handoff_cfg = handoff_cfg
+    if delivery_mode == "local" and isinstance(handoff_cfg, dict):
+        eff_handoff_cfg = {
+            k: v for k, v in handoff_cfg.items()
+            if k not in ("relay_adapters", "relay_fallback")
+        }
+
     try:
-        resolved_sender = _resolve_auto_sender(
-            adapter_name, handler=handler, sender=sender, context=context, loome_root=loome_root,
+        resolved_sender = (
+            None
+            if delivery_mode == "relay"
+            else _resolve_auto_sender(
+                adapter_name, handler=handler, sender=sender, context=context, loome_root=loome_root,
+            )
         )
         send_res = handoff_drafts.send_draft(
             sr,
             draft["id"],
             confirm=True,
             sha256=draft["payload_sha256"],
+            relay=(delivery_mode == "relay"),
             relay_mode="auto",
             sender=resolved_sender,
             loome_root=loome_root,
-            handoff_cfg=handoff_cfg,
+            handoff_cfg=eff_handoff_cfg,
             repos=repos if repos is not None else (draft.get("repos") or []),
             by="policy:auto",
             now_dt=now_dt,
@@ -1398,6 +1411,7 @@ def _dispatch_notify(
                 sender=auto_sender,
                 context=context,
                 handoff_cfg=handoff_cfg,
+                delivery_mode=cb.get("delivery"),
                 repos=repos,
                 loome_root=loome_root,
                 now_dt=now_dt,
@@ -1553,15 +1567,44 @@ def _dispatch_notify(
         entry["payload_sha256"] = draft_res.get("payload_sha256")
         return entry
 
+    delivery_mode = cb.get("delivery")
     local_adapters = cb_cfg.get("local_send_adapters") if isinstance(cb_cfg.get("local_send_adapters"), list) else []
-    send_fn = _resolve_auto_sender(
-        adapter_name, handler=handler, sender=auto_sender, context=context, loome_root=loome_root,
-    )
-    if send_fn is None and adapter_name in local_adapters:
-        try:
-            send_fn = handoff_drafts.load_sender(loome_root or LOOME_ROOT, adapter_name)
-        except handoff_drafts.HandoffError:
-            send_fn = None
+    send_fn = None
+    if delivery_mode != "relay":
+        send_fn = _resolve_auto_sender(
+            adapter_name, handler=handler, sender=auto_sender, context=context, loome_root=loome_root,
+        )
+        if send_fn is None and adapter_name in local_adapters:
+            try:
+                send_fn = handoff_drafts.load_sender(loome_root or LOOME_ROOT, adapter_name)
+            except handoff_drafts.HandoffError as exc:
+                if exc.code != "adapter_missing":
+                    raise
+                send_fn = None
+
+    def _create_origin_fallback_draft(status_val: str = "drafted") -> dict[str, Any]:
+        return handoff_drafts.create_draft(
+            sr,
+            adapter=adapter_name,
+            target_kind=target_kind,
+            target=target_val,
+            body=body,
+            title=title,
+            trust_zone=trust_zone,
+            mention=mentions,
+            metadata=draft_meta,
+            intake_id=intake_id,
+            iteration_id=iteration_rec["id"] if iteration_rec else None,
+            callback_id=cb_id,
+            event_name=event_name,
+            hitl_type=hitl_type,
+            channel_origin=channel_origin,
+            idempotency_key=idem,
+            handoff_cfg=handoff_cfg,
+            repos=repos,
+            by="callback",
+            now_dt=now_dt,
+        )
 
     if send_fn is not None:
         draft_shape: dict[str, Any] = {
@@ -1606,34 +1649,13 @@ def _dispatch_notify(
             entry["payload_sha256"] = sha
             return entry
         except handoff_drafts.HandoffError as exc:
-            if exc.code not in ("adapter_missing", "client_missing") or cb.get("delivery") == "local":
+            if exc.code not in ("adapter_missing", "client_missing") or delivery_mode == "local":
                 send_exc = exc
         except Exception as exc:  # noqa: BLE001 - degrade cleanly so archive/sync never abort
             send_exc = exc
 
         if send_exc is not None:
-            draft_res = handoff_drafts.create_draft(
-                sr,
-                adapter=adapter_name,
-                target_kind=target_kind,
-                target=target_val,
-                body=body,
-                title=title,
-                trust_zone=trust_zone,
-                mention=mentions,
-                metadata=draft_meta,
-                intake_id=intake_id,
-                iteration_id=iteration_rec["id"] if iteration_rec else None,
-                callback_id=cb_id,
-                event_name=event_name,
-                hitl_type=hitl_type,
-                channel_origin=channel_origin,
-                idempotency_key=idem,
-                handoff_cfg=handoff_cfg,
-                repos=repos,
-                by="callback",
-                now_dt=now_dt,
-            )
+            draft_res = _create_origin_fallback_draft()
             err_code = send_exc.code if isinstance(send_exc, handoff_drafts.HandoffError) else "send_failed"
             entry = _base_entry("drafted")
             entry["draft_id"] = draft_res.get("id")
@@ -1644,6 +1666,15 @@ def _dispatch_notify(
                 entry["auto_deliver_deferred"] = err_code or "send_failed"
             entry["auto_deliver_reason"] = str(send_exc)
             return entry
+
+    if delivery_mode == "local":
+        draft_res = _create_origin_fallback_draft()
+        entry = _base_entry("drafted")
+        entry["draft_id"] = draft_res.get("id")
+        entry["payload_sha256"] = draft_res.get("payload_sha256")
+        entry["auto_deliver_deferred"] = "no_live_client"
+        entry["auto_deliver_reason"] = f"delivery='local' configured for {adapter_name!r} with no live local sender"
+        return entry
 
     relay_item = callback_relay.enqueue(
         sr,
@@ -1946,7 +1977,7 @@ def emit_event(
                     if idem in existing_keys:
                         continue
                     archive_rec = _build_archive_entry(
-                        sr, event_name, cb_id, idem, ts, item, iteration_rec, context, item_fired,
+                        sr, event_name, cb_id, idem, ts, item, iteration_rec, payload_ctx, item_fired,
                     )
                     _append_archive_entry(sr, archive_rec)
                     entry = {
