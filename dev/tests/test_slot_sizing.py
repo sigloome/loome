@@ -132,11 +132,12 @@ class FeedbackTests(Case):
         self.assertEqual(self.level(), 3)
 
     def test_slot_ac5_early_signs_halve_and_reset(self):
-        """[SLOT.AC5] warning, compressed >= 75% of the threshold and swap growth >= 50% each halve."""
-        c = cfg(background=auto(min=1, max=8, reserve_gib=0, default_run_gib=1))
-        for name, bad in (("pressure", {"pressure": "warning"}),
-                          ("compressed", {"compressed": int(0.76 * 0.40 * 64 * GIB)}),
-                          ("swap", {"swap_used": int(0.5 * GIB)})):
+        """[SLOT.AC5] warning, configured compressed >= 75% of the threshold and swap growth >= 50% each halve."""
+        base_c = cfg(background=auto(min=1, max=8, reserve_gib=0, default_run_gib=1))
+        comp_c = {**base_c, "admission": {**base_c["admission"], "compressed_max_pct_of_ram": 40}}
+        for name, c, bad in (("pressure", base_c, {"pressure": "warning"}),
+                             ("compressed", comp_c, {"compressed": int(0.76 * 0.40 * 64 * GIB)}),
+                             ("swap", base_c, {"swap_used": int(0.5 * GIB)})):
             with self.subTest(name):
                 slot_sizing.state_path(self.sr).unlink(missing_ok=True)
                 (self.sr / "workflow" / "admission-samples.jsonl").unlink(missing_ok=True)
@@ -156,10 +157,20 @@ class FeedbackTests(Case):
                 self.assertEqual(self.level(), 1)
 
     def test_slot_ac5b_below_the_early_thresholds_is_healthy(self):
-        """[SLOT.AC5] compressed just under 75% does not halve."""
+        """[SLOT.AC5] compressed just under 75% of an explicit threshold does not halve."""
         c = cfg(background=auto(min=1, max=8))
+        c = {**c, "admission": {**c["admission"], "compressed_max_pct_of_ram": 40}}
         self.tick_n(3, c)
         self.tick_n(1, c, readings={**HEALTHY, "compressed": int(0.74 * 0.40 * 64 * GIB)})
+        self.assertEqual(self.level(), 2)
+
+    def test_slot_ac5c_default_config_ignores_high_compressed_memory(self):
+        """[SLOT.AC5] with default admission config, high compressed memory does not trigger early_pressure or halve."""
+        from core.workflow import admission
+        c = cfg(background=auto(min=1, max=8, reserve_gib=0, default_run_gib=1))
+        high_comp = {**HEALTHY, "compressed": int(0.50 * 64 * GIB)}
+        self.assertEqual(admission.early_pressure(c["admission"], high_comp, self.sr, self.clock), [])
+        self.tick_n(3, c, readings=high_comp)
         self.assertEqual(self.level(), 2)
 
     def test_slot_ac6_denied_admission_halves(self):

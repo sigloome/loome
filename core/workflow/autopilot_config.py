@@ -16,7 +16,7 @@ DEFAULTS: dict[str, Any] = {
     "admission": {
         "disk_free_min_gib": 30,
         "disk_free_min_pct": 10,
-        "compressed_max_pct_of_ram": 40,
+        "compressed_max_pct_of_ram": None,
         "swap_growth_gib": 1,
         "swap_window_min": 15,
         "pause_on_pressure": "critical",

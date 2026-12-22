@@ -152,6 +152,7 @@ class ConfigTests(TmpCase):
         self.assertFalse(cfg["enabled"])
         self.assertEqual(cfg["slots"], {"background": 1, "chat": 2, "scheduled": 1})
         self.assertEqual(cfg["admission"]["disk_free_min_gib"], 30)
+        self.assertIsNone(cfg["admission"]["compressed_max_pct_of_ram"])
         self.assertEqual((cfg["ceiling"], cfg["outlets"], cfg["notify_policy"]), ("T1", ["local"], None))
         path = self.root / "config" / "autopilot.json"
         path.parent.mkdir()
@@ -219,7 +220,14 @@ class AdmissionTests(TmpCase):
         d = self.check(reading(disk_free=80 * GIB, disk_total=1000 * GIB))
         self.assertEqual(len(d.reasons), 1)
         self.assertIn("100.0 GiB", d.reasons[0])
-        d = self.check(reading(compressed=7 * GIB))  # 40% of 16 = 6.4
+        # Compressed memory is disabled by default; even 50% of RAM admits unless configured.
+        d = self.check(reading(compressed=8 * GIB))  # 50% of 16 GiB
+        self.assertTrue(d.admit)
+        self.assertEqual(d.reasons, [])
+        cfg = autopilot_config.load(self.root)
+        cfg["admission"]["compressed_max_pct_of_ram"] = 40
+        d = self.check(reading(compressed=7 * GIB), config=cfg)  # 40% of 16 = 6.4
+        self.assertFalse(d.admit)
         self.assertEqual(len(d.reasons), 1)
         self.assertIn("compressed memory 7.0 GiB", d.reasons[0])
         d = self.check(reading(pressure="critical"))
@@ -233,10 +241,19 @@ class AdmissionTests(TmpCase):
     def test_ap1_ac5_unreadable_signals_fail_closed(self):
         """[AP1.AC5] a None reading for an enabled signal is a pause reason; disabled ones skip."""
         for key, text in (("disk_free", "disk free unreadable"), ("disk_total", "disk total unreadable"),
-                          ("compressed", "compressed memory unreadable"), ("ram", "RAM size unreadable"),
                           ("swap_used", "swap usage unreadable"), ("pressure", "memory pressure unreadable")):
             with self.subTest(key=key):
                 d = self.check(reading(**{key: None}))
+                self.assertFalse(d.admit)
+                self.assertIn(text, d.reasons)
+        for key in ("compressed", "ram"):
+            with self.subTest(default_disabled=key):
+                self.assertTrue(self.check(reading(**{key: None})).admit)
+        comp_cfg = autopilot_config.load(self.root)
+        comp_cfg["admission"]["compressed_max_pct_of_ram"] = 40
+        for key, text in (("compressed", "compressed memory unreadable"), ("ram", "RAM size unreadable")):
+            with self.subTest(compressed_enabled=key):
+                d = self.check(reading(**{key: None}), config=comp_cfg)
                 self.assertFalse(d.admit)
                 self.assertIn(text, d.reasons)
         cfg = autopilot_config.load(self.root)

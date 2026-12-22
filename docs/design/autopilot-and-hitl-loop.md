@@ -120,7 +120,7 @@ Phase-1 CLI: `delivery.py autopilot tick`, `delivery.py autopilot status [--json
 | Signal | Default |
 | --- | --- |
 | Free disk on the state root's volume | < max(10% of the volume, 30 GiB) |
-| Compressed memory | ≥ 40% of RAM |
+| Compressed memory | off (`null`; configurable as % of RAM) |
 | Swap growth | ≥ 1 GiB over 15 minutes |
 | Memory pressure level | critical |
 
