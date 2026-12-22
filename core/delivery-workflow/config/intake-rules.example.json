@@ -9,6 +9,11 @@
       "then": {"priority": "P1", "auto_start": true}
     },
     {
+      "id": "owner-any",
+      "when": {"requester": ["$owner"]},
+      "then": {"auto_start": true}
+    },
+    {
       "id": "platform-assigned-to-owner",
       "when": {"source": ["<adapter source>"], "assignee": ["$owner"]},
       "then": {"auto_start": false}

@@ -1,1 +1,19 @@
-{"source": "tapd"}
+{
+  "source": "tapd",
+  "requirements_provider": "tapd",
+  "default_rules": [
+    {
+      "id": "tapd-assigned-to-owner",
+      "when": {
+        "source": ["tapd"],
+        "assignee": ["$owner"]
+      },
+      "then": {
+        "auto_start": false
+      }
+    }
+  ],
+  "default_auto_accept": true,
+  "callback_hooks": "intake/hooks.py",
+  "callback_handler": "callback/handler.py"
+}

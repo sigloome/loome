@@ -381,6 +381,9 @@ def main(argv: list[str] | None = None) -> int:
                         "their clone commands)")
     p.add_argument("--project", help="project slug for records (default: the workspace's "
                                      "project_id, else the repo directory name)")
+    p.add_argument("--owner", metavar="USERNAME",
+                   help="workflow owner username for delivery.roles.owner and intake-rules.json "
+                        "(default: existing config, git user.name, or current user)")
     p.add_argument("--drop", action="append", default=[], metavar="PATH",
                    help="also leave out this path of the workspace (repeatable)")
     p.add_argument("--keep", action="append", default=[], metavar="PATH",
@@ -487,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
                             answers_file=args.answers, scan=args.scan,
                             register_repos=args.register_repo, yes=args.yes,
                             reconcile_trigger=args.reconcile_trigger,
-                            test_trigger=args.test_trigger)
+                            test_trigger=args.test_trigger, owner=args.owner)
         if args.command == "repos":
             root = user_scope().root
             if not user_scope().ledger.is_file():

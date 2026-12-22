@@ -207,10 +207,10 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         self.assertTrue((installed_adapter / "README.md").is_file())
         channel_path = installed_adapter / "intake" / "channel.json"
         self.assertTrue(channel_path.is_file())
-        self.assertEqual(
-            json.loads(channel_path.read_text(encoding="utf-8")),
-            {"source": "gitlab", "collector": "collect.py"},
-        )
+        channel_data = json.loads(channel_path.read_text(encoding="utf-8"))
+        self.assertEqual(channel_data["source"], "gitlab")
+        self.assertEqual(channel_data["collector"], "collect.py")
+        self.assertFalse(channel_data.get("default_auto_accept", False))
         self.assertTrue((installed_adapter / "intake" / "collect.py").is_file())
         self.assertTrue((installed_adapter / "intake" / "hooks.py").is_file())
         self.assertTrue((installed_adapter / "intake" / "README.md").is_file())

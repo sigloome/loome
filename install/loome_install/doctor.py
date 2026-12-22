@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 from . import ledger as ledger_mod
@@ -17,8 +18,10 @@ from .common import (
     USER_NAME,
     LoomeError,
     Scope,
+    discover_intake_adapters,
     is_excluded,
     is_ignored,
+    is_placeholder_value,
     resolve_state_root,
     safe_git,
     sha256_file,
@@ -203,6 +206,9 @@ def diagnose(
     pipe_problems, pipe_warnings = pipeline_checks(scope)
     problems.extend(pipe_problems)
     warnings.extend(pipe_warnings)
+    wf_problems, wf_warnings = workflow_checks(scope, code_root=code_root)
+    problems.extend(wf_problems)
+    warnings.extend(wf_warnings)
     return problems, warnings
 
 
@@ -361,18 +367,19 @@ def _load_pipeline_module():
     return mod
 
 
-def _project_configs(scope: Scope) -> list[Path]:
-    """Candidate project.json files relevant to this scope (deduplicated)."""
-    import json  # noqa: PLC0415
+def _project_config_entries(scope: Scope) -> list[tuple[Path, Path]]:
+    """Candidate (project.json path, project root) pairs relevant to this scope (deduplicated)."""
     rel = Path(".loome") / CONFIG_NAME / "project.json"
 
-    def of(path: Path) -> Path:
+    def of(path: Path) -> tuple[Path, Path]:
         found = projectcfg.project_config(path, scope.root)
-        return (found.config_dir / "project.json") if found else path / rel
+        if found:
+            return found.config_dir / "project.json", found.project_root
+        return path / rel, path
 
-    candidates: list[Path] = []
+    candidates: list[tuple[Path, Path]] = []
     if scope.kind == "repo":
-        candidates.append(scope.host / rel)
+        candidates.append((scope.host / rel, scope.host))
     else:
         top = extensions.git_toplevel(Path.cwd())
         if top is not None:
@@ -384,14 +391,345 @@ def _project_configs(scope: Scope) -> list[Path]:
         for clone in clones:
             candidates.append(of(Path(clone)))
     seen: set[Path] = set()
-    out: list[Path] = []
-    for path in candidates:
+    out: list[tuple[Path, Path]] = []
+    for path, proj_root in candidates:
         if path.is_file():
             rp = path.resolve()
             if rp not in seen:
                 seen.add(rp)
-                out.append(path)
+                out.append((path, proj_root))
     return out
+
+
+def _project_configs(scope: Scope) -> list[Path]:
+    """Candidate project.json files relevant to this scope (deduplicated)."""
+    return [cfg_path for cfg_path, _ in _project_config_entries(scope)]
+
+
+_INTAKE_CONDITIONS = frozenset({"source", "requester", "assignee", "kind", "project", "text_any"})
+_INTAKE_PRIORITIES = frozenset({"P0", "P1", "P2", "P3"})
+_CALLBACK_EVENTS = frozenset({
+    "intake.created", "intake.needs_info", "intake.accepted", "intake.declined",
+    "intake.duplicate", "intake.linked", "intake.done",
+    "iteration.mr_ready", "iteration.test_deployed", "iteration.accepted",
+    "iteration.merged", "iteration.released", "iteration.completed",
+})
+_CALLBACK_KINDS = frozenset({"notify", "loop", "unblock"})
+_CALLBACK_TRUST_ZONES = frozenset({"public_oss", "internal_git", "internal_im"})
+_CALLBACK_LOOP_ACTIONS = frozenset({"record_fixed_in", "promote_decisions_preview", "checks_sync_hint"})
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _validate_intake_rule(rule: object, label: str) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(rule, dict):
+        return [f"{label}: rule must be an object"]
+    rid = rule.get("id")
+    if not isinstance(rid, str) or not rid.strip():
+        errors.append(f"{label}: rule needs a non-empty string 'id'")
+        rid_lbl = "<unnamed>"
+    else:
+        rid_lbl = rid.strip()
+    when = rule.get("when")
+    if not isinstance(when, dict) or not when:
+        errors.append(f"{label} rule {rid_lbl!r}: 'when' must be a non-empty object")
+    else:
+        for key, wanted in when.items():
+            if key not in _INTAKE_CONDITIONS:
+                errors.append(f"{label} rule {rid_lbl!r}: unknown condition {key!r}")
+            elif not (isinstance(wanted, list) and wanted and all(isinstance(w, str) and w for w in wanted)):
+                errors.append(f"{label} rule {rid_lbl!r}: condition {key!r} must be a non-empty list of strings")
+    then = rule.get("then")
+    if then is not None:
+        if not isinstance(then, dict):
+            errors.append(f"{label} rule {rid_lbl!r}: 'then' must be an object")
+        else:
+            prio = then.get("priority")
+            if prio is not None and prio not in _INTAKE_PRIORITIES:
+                errors.append(f"{label} rule {rid_lbl!r}: invalid priority {prio!r}")
+            if "auto_start" in then and not isinstance(then["auto_start"], bool):
+                errors.append(f"{label} rule {rid_lbl!r}: 'auto_start' must be true or false")
+    return errors
+
+
+def _validate_callback_spec(spec: object, label: str, code_root: Path) -> list[str]:
+    if not isinstance(spec, dict):
+        return [f"{label}: callback entry must be an object"]
+    errors: list[str] = []
+    kind = spec.get("kind")
+    if kind not in _CALLBACK_KINDS:
+        errors.append(f"{label}: callback kind must be one of {', '.join(sorted(_CALLBACK_KINDS))}")
+    raw_on = spec.get("on")
+    on_list = [raw_on.strip()] if isinstance(raw_on, str) and raw_on.strip() else (
+        [e.strip() for e in raw_on if isinstance(e, str) and e.strip()]
+        if isinstance(raw_on, list) and raw_on and all(isinstance(e, str) and e.strip() for e in raw_on)
+        else None
+    )
+    if not on_list:
+        errors.append(f"{label}: callback 'on' must be a non-empty event name or list")
+    else:
+        bad = [e for e in on_list if e not in _CALLBACK_EVENTS]
+        if bad:
+            errors.append(f"{label}: unknown callback event(s): {', '.join(bad)}")
+    if kind == "notify":
+        tz = spec.get("trust_zone", "internal_im")
+        if tz not in _CALLBACK_TRUST_ZONES:
+            errors.append(f"{label}: unknown callback trust_zone {tz!r}")
+        mode = spec.get("mode")
+        if mode is not None and mode != "draft":
+            errors.append(f"{label}: callback mode must be 'draft'")
+        adapter = spec.get("adapter")
+        if adapter is not None:
+            if not isinstance(adapter, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", adapter.strip()):
+                errors.append(f"{label}: invalid callback adapter {adapter!r}")
+            else:
+                ad_dir = code_root / "adapters" / adapter.strip()
+                if not ((ad_dir / "callback" / "handler.py").is_file() or (ad_dir / "intake" / "hooks.py").is_file()):
+                    errors.append(f"{label}: callback adapter {adapter!r} has no handler or intake hooks under {ad_dir}")
+    elif kind == "loop":
+        actions = spec.get("actions")
+        if not isinstance(actions, list) or not actions or any(a not in _CALLBACK_LOOP_ACTIONS for a in actions):
+            errors.append(f"{label}: loop callback needs valid 'actions'")
+    return errors
+
+
+def _validate_adapter_rel_file(adapter_dir: Path, rel: str) -> bool:
+    p = Path(rel)
+    if p.is_absolute():
+        return False
+    cur = adapter_dir
+    for part in p.parts:
+        if part in ("", ".", ".."):
+            return False
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    try:
+        cur.resolve().relative_to(adapter_dir.resolve())
+    except (OSError, ValueError):
+        return False
+    return cur.is_file()
+
+
+def _rule_covers_default(rules_list: list, default_rule: dict) -> bool:
+    want_id = default_rule.get("id")
+    want_when = default_rule.get("when") if isinstance(default_rule.get("when"), dict) else {}
+    for r in rules_list:
+        if not isinstance(r, dict):
+            continue
+        if want_id and r.get("id") == want_id:
+            return True
+        rw = r.get("when")
+        if not isinstance(rw, dict) or not want_when:
+            continue
+        if all(
+            isinstance(rw.get(k), list) and any(v in rw[k] for v in vals)
+            for k, vals in want_when.items()
+            if isinstance(vals, list) and vals
+        ):
+            return True
+    return False
+
+
+def workflow_checks(scope: Scope, code_root: Path | None = None) -> tuple[list[str], list[str]]:
+    """Validate intake rules, owner consistency, enabled provider rules, and adapter callback hooks."""
+    adapters_root = code_root or scope.root
+    problems: list[str] = []
+    warnings: list[str] = []
+
+    adapters = discover_intake_adapters(adapters_root)
+    for ad in adapters:
+        if ad.get("error"):
+            problems.append(f"intake adapter ({ad['channel_path']}): {ad['error']}")
+            continue
+        for idx, drule in enumerate(ad.get("default_rules") or []):
+            problems.extend(_validate_intake_rule(drule, f"intake adapter ({ad['channel_path']})[{idx}]"))
+        for key in ("callback_hooks", "callback_handler"):
+            rel = ad.get(key)
+            if rel and not _validate_adapter_rel_file(ad["adapter_dir"], rel):
+                problems.append(f"intake adapter ({ad['adapter']}): broken {key} reference {rel!r}")
+
+    for cfg_path, proj_root in _project_config_entries(scope):
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # pipeline_checks already flags invalid JSON
+        if not isinstance(data, dict):
+            continue
+        paths = data.get("paths")
+        if paths is not None and not isinstance(paths, dict):
+            problems.append(f"workflow ({cfg_path}): paths must be an object")
+            paths = {}
+        elif paths is None:
+            paths = {}
+        delivery = data.get("delivery")
+        if delivery is not None and not isinstance(delivery, dict):
+            continue  # pipeline_checks already flags delivery type errors
+        if delivery is None:
+            delivery = {}
+
+        # delivery.roles.owner
+        roles = delivery.get("roles")
+        roles_owner: str | None = None
+        if roles is not None and not isinstance(roles, dict):
+            problems.append(f"workflow ({cfg_path}): delivery.roles must be an object")
+        elif isinstance(roles, dict):
+            raw_ro = roles.get("owner")
+            if raw_ro is not None and not isinstance(raw_ro, str):
+                problems.append(f"workflow ({cfg_path}): delivery.roles.owner must be a string")
+            elif is_placeholder_value(raw_ro):
+                warnings.append(
+                    f"workflow ({cfg_path}): delivery.roles.owner is unset; set delivery.roles.owner "
+                    "or run `loome init --owner <username>`"
+                )
+            else:
+                roles_owner = raw_ro.strip()
+        else:
+            warnings.append(
+                f"workflow ({cfg_path}): delivery.roles.owner is unset; set delivery.roles.owner "
+                "or run `loome init --owner <username>`"
+            )
+
+        # delivery.intake_processor
+        ip = delivery.get("intake_processor")
+        if ip is not None:
+            if not isinstance(ip, dict) or set(ip) - {"push"}:
+                problems.append(f"workflow ({cfg_path}): delivery.intake_processor must be an object with optional 'push'")
+            else:
+                push = ip.get("push")
+                if push is not None:
+                    if not isinstance(push, dict) or set(push) - {"times", "weekdays_only"}:
+                        problems.append(f"workflow ({cfg_path}): delivery.intake_processor.push has invalid structure or unknown keys")
+                    else:
+                        times = push.get("times")
+                        if times is not None and not (isinstance(times, list) and times
+                                                      and all(isinstance(t, str) and _HHMM_RE.match(t) for t in times)):
+                            problems.append(f"workflow ({cfg_path}): delivery.intake_processor.push.times must be HH:MM strings")
+                        wdo = push.get("weekdays_only")
+                        if wdo is not None and not isinstance(wdo, bool):
+                            problems.append(f"workflow ({cfg_path}): delivery.intake_processor.push.weekdays_only must be a boolean")
+
+        # delivery.callbacks
+        cb_cfg = delivery.get("callbacks")
+        if cb_cfg is not None:
+            if not isinstance(cb_cfg, dict):
+                problems.append(f"workflow ({cfg_path}): delivery.callbacks must be an object")
+            elif "defaults" in cb_cfg:
+                defs = cb_cfg.get("defaults")
+                if not isinstance(defs, list):
+                    problems.append(f"workflow ({cfg_path}): delivery.callbacks.defaults must be a list")
+                else:
+                    for idx, spec in enumerate(defs):
+                        problems.extend(_validate_callback_spec(
+                            spec, f"workflow ({cfg_path}) callbacks.defaults[{idx}]", adapters_root,
+                        ))
+
+        # paths.intake_rules
+        raw_ir = paths.get("intake_rules")
+        ir_path: Path | None = None
+        ir_data: dict | None = None
+        ir_rules: list | None = None
+        if raw_ir is not None and not isinstance(raw_ir, str):
+            problems.append(f"workflow ({cfg_path}): paths.intake_rules must be a string")
+        elif not raw_ir or not raw_ir.strip():
+            warnings.append(
+                f"workflow ({cfg_path}): paths.intake_rules is not configured; add intake rules "
+                "or run `loome init --owner <username>`"
+            )
+        else:
+            p_ir = Path(raw_ir.strip()).expanduser()
+            ir_path = p_ir if p_ir.is_absolute() else (proj_root / p_ir)
+            if ir_path.is_symlink():
+                problems.append(f"workflow ({cfg_path}): paths.intake_rules ({ir_path}) must not be a symlink")
+            elif not ir_path.is_file():
+                warnings.append(
+                    f"workflow ({cfg_path}): intake rules file {ir_path} does not exist; create it "
+                    "or run `loome init --owner <username>`"
+                )
+            else:
+                try:
+                    loaded_ir = json.loads(ir_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    problems.append(f"workflow ({ir_path}): invalid JSON ({exc})")
+                    loaded_ir = None
+                if loaded_ir is not None and not isinstance(loaded_ir, dict):
+                    problems.append(f"workflow ({ir_path}): intake rules must be a JSON object")
+                elif isinstance(loaded_ir, dict):
+                    ir_data = loaded_ir
+                    if "schema_version" not in ir_data:
+                        warnings.append(
+                            f"workflow ({ir_path}): missing schema_version: 1; update intake-rules.json "
+                            "or run `loome init --owner <username>`"
+                        )
+                    elif ir_data.get("schema_version") != 1:
+                        problems.append(
+                            f"workflow ({ir_path}): unsupported schema_version {ir_data.get('schema_version')!r} (expected 1)"
+                        )
+                    raw_owner = ir_data.get("owner")
+                    ir_owner: str | None = None
+                    if raw_owner is not None and not isinstance(raw_owner, str):
+                        problems.append(f"workflow ({ir_path}): owner must be a string")
+                    elif is_placeholder_value(raw_owner):
+                        warnings.append(
+                            f"workflow ({ir_path}): intake rules owner is unset; set \"owner\" to your "
+                            "username or run `loome init --owner <username>`"
+                        )
+                    else:
+                        ir_owner = raw_owner.strip()
+                    if ir_owner and roles_owner and ir_owner != roles_owner:
+                        problems.append(
+                            f"workflow ({cfg_path}): delivery.roles.owner ({roles_owner!r}) conflicts "
+                            f"with intake_rules owner ({ir_owner!r})"
+                        )
+                    dp = ir_data.get("default_priority")
+                    if dp is not None and dp not in _INTAKE_PRIORITIES:
+                        problems.append(f"workflow ({ir_path}): invalid default_priority {dp!r}")
+                    if "rules" not in ir_data:
+                        warnings.append(
+                            f"workflow ({ir_path}): missing 'rules' list; add default rules "
+                            "or run `loome init --owner <username>`"
+                        )
+                    elif not isinstance(ir_data["rules"], list):
+                        problems.append(f"workflow ({ir_path}): 'rules' must be a list")
+                    else:
+                        ir_rules = ir_data["rules"]
+                        for idx, rule in enumerate(ir_rules):
+                            problems.extend(_validate_intake_rule(rule, f"workflow ({ir_path})[{idx}]"))
+
+        # delivery.entrypoints.requirements.provider & enabled adapter checks
+        eps = delivery.get("entrypoints")
+        req_ep = eps.get("requirements") if isinstance(eps, dict) else None
+        provider = req_ep.get("provider") if isinstance(req_ep, dict) else None
+        if provider is not None and not isinstance(provider, str):
+            problems.append(f"workflow ({cfg_path}): delivery.entrypoints.requirements.provider must be a string")
+        elif isinstance(provider, str) and provider.strip() and provider.strip() != "local":
+            prov = provider.strip()
+            prov_doc = adapters_root / "adapters" / prov / "requirements" / "provider.md"
+            if not prov_doc.is_file():
+                warnings.append(
+                    f"workflow ({cfg_path}): requirements provider {prov!r} has no adapter "
+                    f"requirements/provider.md under {adapters_root / 'adapters'}"
+                )
+            matched = next(
+                (a for a in adapters if not a.get("error")
+                 and (a["adapter"] == prov or a.get("requirements_provider") == prov)),
+                None,
+            )
+            if matched is not None:
+                if not (matched.get("callback_hooks") or matched.get("callback_handler")):
+                    warnings.append(
+                        f"workflow ({cfg_path}): enabled provider {prov!r} has no callback hooks/handler declared"
+                    )
+                if ir_rules is not None:
+                    label_ir = str(ir_path or cfg_path)
+                    for drule in matched.get("default_rules") or []:
+                        if isinstance(drule, dict) and not _rule_covers_default(ir_rules, drule):
+                            warnings.append(
+                                f"workflow ({label_ir}): enabled provider {prov!r} is missing rule "
+                                f"{drule.get('id')!r}; add it or run `loome init --owner <username>`"
+                            )
+
+    return problems, warnings
 
 
 def pipeline_checks(scope: Scope) -> tuple[list[str], list[str]]:

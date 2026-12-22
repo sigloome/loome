@@ -1,1 +1,8 @@
-{"source": "gitlab", "collector": "collect.py"}
+{
+  "source": "gitlab",
+  "collector": "collect.py",
+  "default_rules": [],
+  "default_auto_accept": false,
+  "callback_hooks": "intake/hooks.py",
+  "callback_handler": "callback/handler.py"
+}

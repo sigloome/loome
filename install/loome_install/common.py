@@ -214,3 +214,76 @@ def read_deferred(scope: Scope) -> dict | None:
     except (LoomeError, OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def is_placeholder_value(value: object) -> bool:
+    """True when value is empty or an unreplaced `<...>` template placeholder."""
+    if not isinstance(value, str):
+        return True
+    s = value.strip()
+    return not s or (s.startswith("<") and s.endswith(">"))
+
+
+def discover_intake_adapters(root: Path) -> list[dict]:
+    """Discover intake adapter metadata from `adapters/*/intake/channel.json` without naming tools."""
+    adapters_dir = root / "adapters"
+    if adapters_dir.is_symlink() or not adapters_dir.is_dir():
+        return []
+    out: list[dict] = []
+    for channel_path in sorted(adapters_dir.glob("*/intake/channel.json")):
+        intake_dir = channel_path.parent
+        adapter_dir = intake_dir.parent
+        if any(p.is_symlink() for p in (adapter_dir, intake_dir, channel_path)):
+            continue
+        adapter = adapter_dir.name
+        entry: dict = {
+            "adapter": adapter,
+            "adapter_dir": adapter_dir,
+            "channel_path": channel_path,
+            "source": None,
+            "requirements_provider": None,
+            "default_rules": [],
+            "default_auto_accept": False,
+            "callback_hooks": None,
+            "callback_handler": None,
+            "error": None,
+        }
+        try:
+            data = json.loads(channel_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            entry["error"] = f"invalid JSON ({exc})"
+            out.append(entry)
+            continue
+        if not isinstance(data, dict):
+            entry["error"] = "channel.json must be a JSON object"
+            out.append(entry)
+            continue
+        src = data.get("source")
+        if not isinstance(src, str) or not src.strip():
+            entry["error"] = "channel.json must declare a non-empty string 'source'"
+            out.append(entry)
+            continue
+        entry["source"] = src.strip()
+        rp = data.get("requirements_provider")
+        if rp is not None:
+            if not isinstance(rp, str) or not rp.strip():
+                entry["error"] = "channel.json 'requirements_provider' must be a non-empty string"
+                out.append(entry)
+                continue
+            entry["requirements_provider"] = rp.strip()
+        raw_rules = data.get("default_rules", [])
+        if not isinstance(raw_rules, list):
+            entry["error"] = "channel.json 'default_rules' must be a list"
+            out.append(entry)
+            continue
+        entry["default_rules"] = raw_rules
+        entry["default_auto_accept"] = bool(data.get("default_auto_accept", False))
+        for key in ("callback_hooks", "callback_handler"):
+            val = data.get(key)
+            if val is not None:
+                if not isinstance(val, str) or not val.strip():
+                    entry["error"] = f"channel.json '{key}' must be a non-empty relative path"
+                    break
+                entry[key] = val.strip()
+        out.append(entry)
+    return out
