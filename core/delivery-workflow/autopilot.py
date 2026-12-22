@@ -228,7 +228,7 @@ def _read_intake_collect_state(sr: Path) -> dict[str, Any]:
         return {"projects": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {"projects": {}}
     if not isinstance(data, dict) or not isinstance(data.get("projects"), dict):
         return {"projects": {}}
@@ -2695,15 +2695,17 @@ def _intake_collect(
 
     if not isinstance(res, dict):
         res = {}
-    for w in res.get("warnings") or []:
-        if isinstance(w, str) and w.strip() and w not in out["warnings"]:
+    raw_warnings = [w.strip() for w in (res.get("warnings") or []) if isinstance(w, str) and w.strip()]
+    for w in raw_warnings:
+        if w not in out["warnings"]:
             out["warnings"].append(w)
-    if isinstance(res.get("warning"), str) and res["warning"].strip() and res["warning"] not in out["warnings"]:
+    if isinstance(res.get("warning"), str) and res["warning"].strip() and res["warning"].strip() not in out["warnings"]:
         out["warnings"].append(res["warning"].strip())
-    if res.get("skipped") and not res.get("warning") and not (res.get("warnings") or []):
+    if res.get("skipped") and not res.get("warning") and not raw_warnings:
         out["warnings"].append(f"intake collect skipped: {res['skipped']}")
 
-    sources_map = dict(proj_state.get("sources") or {})
+    raw_sources = proj_state.get("sources")
+    sources_map = dict(raw_sources) if isinstance(raw_sources, dict) else {}
     for src_entry in res.get("sources") or []:
         if not isinstance(src_entry, dict) or not src_entry.get("source"):
             continue
@@ -2714,17 +2716,19 @@ def _intake_collect(
             "added": int(src_entry.get("added") or 0),
             "deduped": int(src_entry.get("deduped") or 0),
         }
+        already_warned = any(w.startswith(f"{src_name}:") for w in raw_warnings)
         if src_entry.get("skipped"):
             src_rec["skipped"] = src_entry["skipped"]
-            if not src_entry.get("warning"):
+            if not src_entry.get("warning") and not already_warned:
                 w_msg = f"intake collect ({src_name}) skipped: {src_entry['skipped']}"
                 if w_msg not in out["warnings"]:
                     out["warnings"].append(w_msg)
         if isinstance(src_entry.get("warning"), str) and src_entry["warning"].strip():
             src_rec["warning"] = src_entry["warning"].strip()
-            w_msg = f"{src_name}: {src_rec['warning']}"
-            if w_msg not in out["warnings"] and src_rec["warning"] not in out["warnings"]:
-                out["warnings"].append(w_msg)
+            if not already_warned:
+                w_msg = f"{src_name}: {src_rec['warning']}"
+                if w_msg not in out["warnings"] and src_rec["warning"] not in out["warnings"]:
+                    out["warnings"].append(w_msg)
         sources_map[src_name] = src_rec
 
     projects[project_key] = {

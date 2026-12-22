@@ -1325,19 +1325,30 @@ def emit_intake_callbacks(conf, db, sr, q, res: dict) -> None:
             res["callbacks"] = cb_res["fired"]
 
 
-def _emit_collected_intake_events(conf, db, sr, q, entries: list[dict]) -> None:
+def _emit_collected_intake_events(
+    conf,
+    db,
+    sr,
+    q,
+    entries: list[dict],
+    warnings: list[str] | None = None,
+) -> None:
     """Emit creation/acceptance callbacks and wake files for newly collected intake items."""
     for entry in entries:
         if entry.get("duplicate_ref"):
             continue
         if sr is not None:
-            item, _ = q.load(entry["id"])
-            fired: list[dict] = []
-            fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.created", intake_item=item).get("fired") or [])
-            if entry.get("status") == "accepted":
-                fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.accepted", intake_item=item).get("fired") or [])
-            if fired:
-                entry["callbacks"] = fired
+            try:
+                item, _ = q.load(entry["id"])
+                fired: list[dict] = []
+                fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.created", intake_item=item).get("fired") or [])
+                if entry.get("status") == "accepted":
+                    fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.accepted", intake_item=item).get("fired") or [])
+                if fired:
+                    entry["callbacks"] = fired
+            except Exception as exc:  # noqa: BLE001 - a callback issue never fails committed items
+                if warnings is not None:
+                    warnings.append(f"callbacks not emitted for {entry.get('id')}: {type(exc).__name__}: {exc}")
         if entry.get("status") == "accepted":
             wake_files.drop(sr, f"intake-{entry.get('id')}")
 
@@ -2122,8 +2133,8 @@ def run(a):
         res = q.collect(sources=a.source, dry_run=a.dry_run)
         warnings.extend(res.pop("warnings", []) or [])
         if not a.dry_run:
-            _emit_collected_intake_events(conf, db, sr, q, res.get("items") or [])
-            if do_sync and (res.get("added") or res.get("deduped")):
+            _emit_collected_intake_events(conf, db, sr, q, res.get("items") or [], warnings=warnings)
+            if do_sync and res.get("added"):
                 warnings.extend(intake_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "list":
@@ -2487,10 +2498,14 @@ def autopilot_hooks(a) -> dict:
                 intake_sync.pull_if_stale(a.db)
         except Exception:  # noqa: BLE001 - a stale local queue is still a queue
             pass
-        res = p["q"].collect()
+        with _deadline(90, "intake collect"):
+            res = p["q"].collect()
         sr_cb = cfg.state_root()
-        _emit_collected_intake_events(p["conf"], p["q"].data, sr_cb, p["q"], res.get("items") or [])
-        if res.get("added") or res.get("deduped"):
+        cb_warnings: list[str] = []
+        _emit_collected_intake_events(p["conf"], p["q"].data, sr_cb, p["q"], res.get("items") or [], warnings=cb_warnings)
+        if cb_warnings:
+            res.setdefault("warnings", []).extend(cb_warnings)
+        if res.get("added"):
             try:
                 with _deadline(60, "intake sync"):
                     intake_sync.after_write(a.db)

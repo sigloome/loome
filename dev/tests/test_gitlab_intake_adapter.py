@@ -212,6 +212,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             {"source": "gitlab", "collector": "collect.py"},
         )
         self.assertTrue((installed_adapter / "intake" / "collect.py").is_file())
+        self.assertTrue((installed_adapter / "intake" / "hooks.py").is_file())
         self.assertTrue((installed_adapter / "intake" / "README.md").is_file())
 
         installed_delivery = self.home / ".loome" / "core" / "delivery-workflow" / "delivery.py"
@@ -308,6 +309,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             self.assertIn("assignee_username=alice&scope=all&state=opened&per_page=2", cmd[2])
             self.assertEqual(kwargs["env"]["GLAB_CHECK_UPDATE"], "false")
             self.assertEqual(kwargs["env"]["GLAB_SEND_TELEMETRY"], "false")
+            self.assertEqual(kwargs["env"]["GLAB_DEBUG_HTTP"], "false")
 
         items = res["items"]
         self.assertEqual(len(items), 3)
@@ -379,6 +381,21 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         )
         self.assertEqual(res_err["items"], [])
         self.assertEqual(res_err["skipped"], "glab_error")
+
+        # Narrowed auth classification: non-auth "token" / "4010" errors stay glab_error.
+        for non_auth_msg in ("unexpected token '<' in JSON", "HTTP 4010 upstream gateway error"):
+            res_non_auth = collect_mod.collect(
+                "alice",
+                runner=lambda cmd, msg=non_auth_msg, **kw: subprocess.CompletedProcess(cmd, 1, "", msg),
+            )
+            self.assertEqual(res_non_auth["skipped"], "glab_error", non_auth_msg)
+
+        for auth_msg in ("invalid token provided", "HTTP 401 Unauthorized", "no token found"):
+            res_auth = collect_mod.collect(
+                "alice",
+                runner=lambda cmd, msg=auth_msg, **kw: subprocess.CompletedProcess(cmd, 1, "", msg),
+            )
+            self.assertEqual(res_auth["skipped"], "glab_unauthenticated", auth_msg)
 
         res_bad_json = collect_mod.collect(
             "alice",
@@ -666,6 +683,148 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             cfg_file.write_text(json.dumps(bad_cfg), encoding="utf-8")
             with self.assertRaises(autopilot_config.AutopilotConfigError):
                 autopilot_config.load(self.state_root)
+
+    def test_repeated_collect_is_no_op_preserving_rev_seen_prep_and_skipping_sync(self) -> None:
+        """[IT-743523ec] MF-1: repeated collect() does not mutate rev/seen/prep and skips intake_sync.after_write."""
+        import delivery as delivery_mod
+        import intake_sync
+
+        issue = {
+            "title": "Idempotent issue",
+            "description": "Preserve prep freshness on repeat collect.",
+            "labels": ["bug", "P1"],
+            "author": {"username": "pm_chen"},
+            "assignees": [{"username": "alice"}],
+            "references": {"full": "group/proj#301"},
+            "web_url": "https://gitlab.example.com/group/proj/-/issues/301",
+            "created_at": "2026-12-20T08:00:00Z",
+        }
+        bin_dir = self._install_fake_glab({1: (0, json.dumps([issue]), "")})
+        env_with_glab = {"PATH": f"{bin_dir}:{self.env.get('PATH', os.environ.get('PATH', ''))}"}
+
+        # 1. First collect adds the item.
+        first = self.run_delivery(
+            "intake", "collect", "--source", "gitlab", "--no-sync",
+            env_override=env_with_glab,
+        )["data"]
+        self.assertEqual((first["added"], first["deduped"]), (1, 0))
+        item_id = first["items"][0]["id"]
+
+        # 2. Record a prep on the item so prep_state becomes "fresh".
+        prep_file = self.tmp / "prep.json"
+        prep_file.write_text(json.dumps({
+            "type": "bug",
+            "summary": "Repro notes",
+            "digest": {"decision": "accept", "priority": "P1", "reason": "Confirmed"},
+        }), encoding="utf-8")
+        self.run_delivery("intake", "prep-record", item_id, "--data", f"@{prep_file}", "--by", "agent")
+        before = self.run_delivery("intake", "show", item_id)["data"]
+        self.assertEqual(before["prep_state"], "fresh")
+        before_rev = before["rev"]
+        self.assertEqual(before.get("seen", []), [])
+
+        # 3. Repeated collect (and duplicate item within the same batch) must NOT mutate the record or call after_write.
+        with mock.patch.dict(os.environ, {
+            **self.env,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        }, clear=True), mock.patch.object(intake_sync, "pull_if_stale", return_value=(False, [])), \
+                mock.patch.object(intake_sync, "after_write") as after_write_mock:
+            args = delivery_mod.build_parser().parse_args([
+                "--config", str(self.repo / ".loome" / "config" / "project.json"),
+                "--db", str(self.tmp / "data.db"),
+                "intake", "collect", "--source", "gitlab",
+            ])
+            repeat_res, _warn = delivery_mod.run(args)
+        self.assertEqual((repeat_res["added"], repeat_res["deduped"]), (0, 1))
+        self.assertTrue(repeat_res["items"][0]["duplicate_ref"])
+        self.assertEqual(after_write_mock.call_count, 0)
+
+        # Also test autopilot_hooks.collect_intake skips after_write when added == 0.
+        hooks = delivery_mod.autopilot_hooks(SimpleNamespace(
+            config=str(self.repo / ".loome" / "config" / "project.json"),
+            db=str(self.tmp / "data.db"),
+        ))
+        with mock.patch.dict(os.environ, {
+            **self.env,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        }, clear=True), mock.patch.object(intake_sync, "pull_if_stale", return_value=(False, [])), \
+                mock.patch.object(intake_sync, "after_write") as hook_after_write_mock:
+            hook_res = hooks["intake_collect"]()
+        self.assertEqual((hook_res["added"], hook_res["deduped"]), (0, 1))
+        self.assertEqual(hook_after_write_mock.call_count, 0)
+
+        after = self.run_delivery("intake", "show", item_id)["data"]
+        self.assertEqual(after["rev"], before_rev)
+        self.assertEqual(after.get("seen", []), [])
+        self.assertEqual(after["prep_state"], "fresh")
+        self.assertEqual(after["updated_at"], before["updated_at"])
+
+    def test_emit_collected_intake_events_isolates_callback_errors_and_tick_no_dup_skip_warn(self) -> None:
+        """[IT-743523ec] callback errors do not abort subsequent items; autopilot tick avoids duplicate skip warnings."""
+        import delivery as delivery_mod
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            db = data_mod.Data(str(self.tmp / "data.db"))
+            rules = intake_mod.load_rules(self.repo / "project" / "delivery" / "intake-rules.json")
+            q = intake_mod.Intake(db, "demo", rules)
+            a1 = q.add(SimpleNamespace(
+                source="gitlab", ref="group/proj#401", title="First", summary="",
+                requester="pm", assignee="alice", kind="feature", repo=[], priority="P2",
+                link=[], received_at=None, due=None, trigger=None, derived_from=[],
+                depends_on=[], subject_version=None, bucket=None, channel_origin=None,
+                callback=[], input_id=None, by="collector:gitlab",
+            ))
+            a2 = q.add(SimpleNamespace(
+                source="gitlab", ref="group/proj#402", title="Second", summary="",
+                requester="pm", assignee="alice", kind="feature", repo=[], priority="P2",
+                link=[], received_at=None, due=None, trigger=None, derived_from=[],
+                depends_on=[], subject_version=None, bucket=None, channel_origin=None,
+                callback=[], input_id=None, by="collector:gitlab",
+            ))
+            calls: list[str] = []
+
+            def flaky_emit(conf, db_arg, sr, ev_name, **kw):
+                iid = kw["intake_item"]["_id"]
+                calls.append(iid)
+                if iid == a1["id"]:
+                    raise RuntimeError("cb boom")
+                return {"fired": []}
+
+            warn_list: list[str] = []
+            with mock.patch.object(callbacks_mod, "emit_event", side_effect=flaky_emit):
+                delivery_mod._emit_collected_intake_events(
+                    SimpleNamespace(delivery={}), db, self.state_root, q, [a1, a2], warnings=warn_list,
+                )
+            self.assertEqual(calls, [a1["id"], a2["id"]])
+            self.assertEqual(len(warn_list), 1)
+            self.assertIn("cb boom", warn_list[0])
+
+        # Non-dict proj_state["sources"] and already-warned source skip should not crash or duplicate warnings.
+        cfg_file = self.state_root / "config" / "autopilot.json"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(json.dumps({"enabled": True, "intake_collect_interval_seconds": 0}), encoding="utf-8")
+        ap_state = self.state_root / "autopilot" / "intake-collect.json"
+        ap_state.parent.mkdir(parents=True, exist_ok=True)
+        ap_state.write_text(json.dumps({"projects": {"demo": {"sources": ["corrupt"]}}}), encoding="utf-8")
+
+        def warn_collect():
+            return {
+                "collected": 0, "added": 0, "deduped": 0,
+                "sources": [{"source": "gitlab", "collected": 0, "added": 0, "deduped": 0,
+                             "skipped": "glab_unavailable", "warning": "glab missing"}],
+                "warnings": ["gitlab: glab missing"],
+            }
+
+        warn_collect.project_key = "demo"
+        out = autopilot.tick(
+            self.state_root,
+            now=dt.datetime(2026, 12, 22, 9, 0, tzinfo=dt.timezone.utc),
+            reader=FakeAdmissionReader(),
+            intake_collect=warn_collect,
+        )
+        self.assertEqual(out["errors"], [])
+        gitlab_warns = [w for w in out["warnings"] if "gitlab" in w]
+        self.assertEqual(gitlab_warns, ["gitlab: glab missing"])
 
 
 if __name__ == "__main__":

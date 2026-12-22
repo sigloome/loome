@@ -2836,7 +2836,7 @@ class Intake:
                 "warnings": warnings,
             }
 
-        existing_refs = {(i.get("source"), i.get("ref")) for i in self.all()} if dry_run else set()
+        existing_by_ref = {(i.get("source"), i.get("ref")): i for i in self.all()}
         source_summaries: list[dict] = []
         results_items: list[dict] = []
 
@@ -2895,13 +2895,14 @@ class Intake:
                 cand_title = cand_title.strip()
                 src_summary["collected"] += 1
 
+                cur = existing_by_ref.get((src_name, cand_ref))
                 if dry_run:
-                    is_dup = (src_name, cand_ref) in existing_refs
+                    is_dup = cur is not None
                     if is_dup:
                         src_summary["deduped"] += 1
                     else:
                         src_summary["added"] += 1
-                        existing_refs.add((src_name, cand_ref))
+                        existing_by_ref[(src_name, cand_ref)] = cand
                     results_items.append({
                         "source": src_name,
                         "ref": cand_ref,
@@ -2909,6 +2910,19 @@ class Intake:
                         "kind": cand.get("kind"),
                         "priority": cand.get("priority"),
                         "action": "dedupe" if is_dup else "add",
+                    })
+                    continue
+
+                if cur is not None:
+                    src_summary["deduped"] += 1
+                    results_items.append({
+                        "id": cur["_id"],
+                        "alias": cur["_alias"],
+                        **cur.get("_numbers", {}),
+                        "status": cur["status"],
+                        "duplicate_ref": True,
+                        "source": src_name,
+                        "ref": cand_ref,
                     })
                     continue
 
@@ -2944,6 +2958,12 @@ class Intake:
                     src_summary["deduped"] += 1
                 else:
                     src_summary["added"] += 1
+                existing_by_ref[(src_name, cand_ref)] = {
+                    "_id": added_res["id"],
+                    "_alias": added_res["alias"],
+                    "_numbers": {k: added_res[k] for k in ("number", "full_number") if k in added_res},
+                    "status": added_res["status"],
+                }
                 results_items.append({**added_res, "source": src_name, "ref": cand_ref})
 
             source_summaries.append(src_summary)

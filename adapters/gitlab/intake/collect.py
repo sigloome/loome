@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Callable
@@ -148,7 +149,19 @@ def _map_issue(issue: dict[str, Any], owner: str) -> dict[str, Any] | None:
 def _classify_glab_failure(returncode: int, stderr: str, stdout: str) -> tuple[str, str]:
     detail = (stderr or stdout or "").strip()
     lower = detail.lower()
-    if any(tok in lower for tok in ("401", "unauth", "not logged", "auth login", "authentication", "token")):
+    if re.search(r"\b401\b", lower) or any(
+        tok in lower
+        for tok in (
+            "unauth",
+            "not logged",
+            "auth login",
+            "authentication",
+            "invalid token",
+            "token expired",
+            "token is required",
+            "no token found",
+        )
+    ):
         code = "glab_unauthenticated"
     else:
         code = "glab_error"
@@ -172,6 +185,7 @@ def collect(
     env = dict(os.environ)
     env["GLAB_CHECK_UPDATE"] = "false"
     env["GLAB_SEND_TELEMETRY"] = "false"
+    env["GLAB_DEBUG_HTTP"] = "false"
 
     items: list[dict[str, Any]] = []
     seen_refs: set[str] = set()
