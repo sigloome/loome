@@ -10,11 +10,15 @@ The record (`start_args.autopilot.outcome` of the run, `outcome` of its HITL ite
 `needs` ([{`id`, `kind`, `question`, `why`, `options`, `recommended`}]), `message` (the host's final
 message, only when unstructured), `error` ({`code`, `message`, `configuration`} of a failed host, else null).
 
-Standard library only; no file access here (`autopilot._result_file` reads the file).
+Standard library only; no file access here except `verify_observed_handoff` which inspects a
+worktree via read-only `git -C` commands (`autopilot._result_file` reads the result file).
 """
 
 from __future__ import annotations
 
+import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -272,3 +276,128 @@ def answer_message(item: dict) -> str:
         "These answers settle the questions only. They do not authorise a push, merge, deployment, sending anything "
         "outside, use of credentials, deletion or a permission change: the rules of this run stay as they are. "
         "Continue from where you stopped."])
+
+
+_TRANSIENT_RESULT_FILES = frozenset({RESULT_FILE, ".loome-repro.json"})
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
+NEUTRAL_GIT_CONFIG = (
+    "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
+    "core.alternateRefsCommand=",
+    "core.untrackedCache=false",
+    "core.sparseCheckout=false",
+    "core.splitIndex=false",
+    "commit.gpgSign=false",
+    "protocol.ext.allow=never",
+)
+
+
+def neutral_git_args() -> list[str]:
+    """Git `-c` flags neutralizing hooks, fsmonitor, filters, and alternate-refs in untrusted clones."""
+    return [arg for cfg in NEUTRAL_GIT_CONFIG for arg in ("-c", cfg)]
+
+
+def neutral_git_env(**extra: str) -> dict[str, str]:
+    """Scrubbed environment for running git on untrusted worktrees/clones."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+    env.update(extra)
+    return env
+
+
+def _parse_porcelain_z(raw: str) -> list[str]:
+    """Parse `git status --porcelain -z` into relative file paths, skipping transient result files."""
+    entries = raw.split("\0")
+    dirty: list[str] = []
+    i = 0
+    while i < len(entries):
+        rec = entries[i]
+        if not rec:
+            i += 1
+            continue
+        status = rec[:2]
+        path = rec[3:] if len(rec) > 3 else ""
+        if status[0] in ("R", "C"):
+            i += 2  # rename/copy has an extra NUL-terminated source path
+        else:
+            i += 1
+        if status == "??" and path in _TRANSIENT_RESULT_FILES:
+            continue
+        if path:
+            dirty.append(path)
+    return dirty
+
+
+def verify_observed_handoff(worktree: str | Path | None, base_sha: str | None = None) -> dict[str, Any]:
+    """Inspect git commits ahead of `base_sha` and working-tree diff to corroborate `done`.
+
+    Returns `{"commits_ahead": int, "dirty_files": list[str], "verified": bool, ...}`.
+    `verified` is True only when `worktree` is a readable git checkout, `base_sha` resolves,
+    there is at least 1 commit ahead of `base_sha`, and no uncommitted dirty files remain.
+    """
+    if not worktree:
+        return {"commits_ahead": 0, "dirty_files": [], "verified": False, "error": "worktree_missing"}
+    wt = Path(worktree)
+    if not wt.is_dir():
+        return {"commits_ahead": 0, "dirty_files": [], "verified": False, "error": "worktree_missing"}
+    neutral = neutral_git_args()
+    git_env = neutral_git_env()
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(wt), *neutral, "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, timeout=15, env=git_env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"commits_ahead": 0, "dirty_files": [], "verified": False, "error": "git_failed"}
+    if head.returncode != 0 or not head.stdout.strip():
+        return {"commits_ahead": 0, "dirty_files": [], "verified": False, "error": "head_unreadable"}
+    head_sha = head.stdout.strip()
+    try:
+        st = subprocess.run(
+            ["git", "-C", str(wt), *neutral, "status", "--porcelain", "-z"],
+            capture_output=True, text=True, timeout=15, env=git_env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"commits_ahead": 0, "dirty_files": [], "verified": False, "head_sha": head_sha, "error": "status_failed"}
+    if st.returncode != 0:
+        return {"commits_ahead": 0, "dirty_files": [], "verified": False, "head_sha": head_sha, "error": "status_failed"}
+    dirty_files = _parse_porcelain_z(st.stdout)
+    commits_ahead = 0
+    error: str | None = None
+    if base_sha is not None and base_sha != "":
+        clean_base = base_sha.strip() if isinstance(base_sha, str) else ""
+        if not clean_base or clean_base.startswith("-") or not _HEX_SHA_RE.fullmatch(clean_base):
+            error = "bad_base_sha"
+        else:
+            try:
+                cnt = subprocess.run(
+                    ["git", "-C", str(wt), *neutral, "rev-list", "--count", "--end-of-options",
+                     f"{clean_base}..HEAD"],
+                    capture_output=True, text=True, timeout=15, env=git_env,
+                )
+                if cnt.returncode == 0:
+                    commits_ahead = int((cnt.stdout or "0").strip() or 0)
+                else:
+                    error = "bad_base_sha"
+            except (OSError, subprocess.SubprocessError, ValueError):
+                error = "rev_list_failed"
+    else:
+        error = "no_base_sha"
+    verified = error is None and commits_ahead > 0 and not dirty_files
+    out: dict[str, Any] = {
+        "commits_ahead": commits_ahead,
+        "dirty_files": dirty_files[:50],
+        "verified": verified,
+        "head_sha": head_sha,
+    }
+    if base_sha:
+        out["base_sha"] = base_sha
+    if error is not None:
+        out["error"] = error
+    return out

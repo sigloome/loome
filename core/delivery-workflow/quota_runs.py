@@ -17,6 +17,7 @@ import inspect
 import random
 import signal
 import subprocess
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -356,12 +357,39 @@ def _summary(row: dict) -> dict:
     keys = ("run_id", "kind", "status", "wait_reason", "resume_after", "attempts", "task_type", "pool",
             "host", "model", "session_id", "intake_ref", "worktree", "error_detail", "updated_at")
     summary = {k: row.get(k) for k in keys}
+    sa = row.get("start_args") or {}
+    ap = sa.get("autopilot") if isinstance(sa, dict) else {}
+    if not isinstance(ap, dict):
+        ap = {}
+    if row.get("error_code") is not None:
+        summary["error_code"] = row.get("error_code")
+    if row.get("branch") is not None:
+        summary["branch"] = row.get("branch")
+    if isinstance(sa, dict) and sa.get("deps"):
+        summary["deps"] = list(sa["deps"])
+    if isinstance(sa, dict) and sa.get("parent_run_id"):
+        summary["parent_run_id"] = sa["parent_run_id"]
+    if ap.get("custody") is not None:
+        summary["custody"] = ap["custody"]
+    if ap.get("phase") is not None:
+        summary["phase"] = ap["phase"]
+    if ap.get("observed_git") is not None:
+        summary["observed_git"] = ap["observed_git"]
     if row.get("kind") == "scheduled":
-        last = (row.get("start_args") or {}).get("last_result")
+        last = sa.get("last_result") if isinstance(sa, dict) else None
         if isinstance(last, dict):
             error = last.get("error") or {}
             summary["last_result"] = run_outcome.last_result(last.get("text"), error.get("code"), error.get("message"))
     return summary
+
+
+def _checkpoint_phase(store: RunStore, run_id: str, nonce: str | None, args: dict, phase: str) -> None:
+    """Record the current execution checkpoint phase on `args` and in the run store."""
+    ap = args.setdefault("autopilot", {})
+    if isinstance(ap, dict):
+        ap["phase"] = phase
+    if nonce:
+        store.merge_autopilot(run_id, nonce, phase=phase)
 
 
 def _earliest_reset(snap: dict | None, pool: str | None, window: str | None,
@@ -496,13 +524,31 @@ def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
         proc = subprocess.Popen(argv, **popen_kwargs)
     except OSError as exc:
         raise ExecFailure("spawn_failed", f"{type(exc).__name__}: {exc}") from exc
-    on_pid(proc.pid)
+    prev_handler = None
+    installed = False
+    if threading.current_thread() is threading.main_thread():
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            _kill_group(proc)
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:  # noqa: BLE001 - best-effort reap on termination
+                pass
+            raise SystemExit(128 + signal.SIGTERM)
+
+        prev_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        installed = True
     try:
-        out, err = proc.communicate(timeout=request.timeout)
-    except subprocess.TimeoutExpired as exc:
-        _kill_group(proc)
-        proc.communicate()
-        raise ExecFailure("timeout", f"stopped after {request.timeout} seconds") from exc
+        on_pid(proc.pid)
+        try:
+            out, err = proc.communicate(timeout=request.timeout)
+        except subprocess.TimeoutExpired as exc:
+            _kill_group(proc)
+            proc.communicate()
+            raise ExecFailure("timeout", f"stopped after {request.timeout} seconds") from exc
+    finally:
+        if installed:
+            signal.signal(signal.SIGTERM, prev_handler)
     res = runner.parse_output(out, proc.returncode)
     if res.is_error and not res.error_code and (err or "").strip():
         classify = getattr(runner, "parse_error_stream", None)
@@ -597,6 +643,13 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
                error_code=code,
                error_detail=f"exit_{res.exit_code}", **extra)
     else:
+        ap = sa.setdefault("autopilot", {})
+        if isinstance(ap, dict):
+            base_sha = ap.get("base")
+            if row.get("worktree") and row.get("branch") and base_sha:
+                ap["observed_git"] = run_outcome.verify_observed_handoff(row["worktree"], base_sha)
+            if not ap.get("item"):
+                ap["phase"] = "verify"
         _final(store, run_id, nonce, "ready", **clear, error_code=None, error_detail=None, **extra)
     return _summary(store.get_run(run_id))
 
@@ -659,7 +712,9 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
               root: Path | None = None, out: str | None = None, run_id: str | None = None,
               nonce: str | None = None, scheduled: bool = False,
               issue: str | None = None, iteration: str | None = None,
-              adhoc: bool = False, require_binding: bool = False) -> dict:
+              adhoc: bool = False, require_binding: bool = False,
+              deps: list[str] | tuple[str, ...] = (), parent_run_id: str | None = None,
+              enqueue: bool = False) -> dict:
     """Pick a pool and run one task for a CLI caller, timer, tick or off-host review.
     The tick owns memory and disk admission. The launcher rechecks the target before
     starting a process. Off-host review (reviewing-changes RH-1) passes `out` for the reply.
@@ -690,7 +745,8 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
                           intake=intake, pool=pool, impl_host=impl_host, write_access=write_access,
                           dry_run=dry_run, timeout=timeout, tools=tools, now=now, rng=rng, root=root,
                           run_id=run_id, out=out, nonce=nonce, scheduled=scheduled,
-                          issue=issue, iteration=iteration, adhoc=adhoc, require_binding=require_binding)
+                          issue=issue, iteration=iteration, adhoc=adhoc, require_binding=require_binding,
+                          deps=deps, parent_run_id=parent_run_id, enqueue=enqueue)
     except QuotaRunsError as exc:
         if run_id and nonce and not dry_run and not getattr(exc, "keep_row", False):  # an adopted row must never be left `running` without a process
             # Guarded by the nonce: a launcher that lost the race must not fail the winner's row.
@@ -702,7 +758,8 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
 
 def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file, intake, pool, impl_host,
                write_access, dry_run, timeout, tools, now, rng, root, run_id, out, nonce, scheduled,
-               issue=None, iteration=None, adhoc=False, require_binding=False) -> dict:
+               issue=None, iteration=None, adhoc=False, require_binding=False,
+               deps=(), parent_run_id=None, enqueue=False) -> dict:
     now, rng = _clock(now), rng or random.Random()
     tt = scheduling.task_type_for(kind, task_type, cfg)
     if not tt:
@@ -776,10 +833,28 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         use_sandbox = _dev_sandbox_enabled(state_root)
     else:
         use_sandbox = True
+    try:
+        deps_list = store.validate_deps(
+            run_id if adopt else None,
+            [d.strip() for part in (deps or ()) for d in str(part).split(",") if d.strip()],
+        )
+    except ValueError as exc:
+        raise _usage(str(exc)) from exc
     args = {**prior, "cwd": str(work.resolve()), "prompt_file": str(pfile.resolve()), "task_type": tt,
             "pool": sel["pool"], "host": sel["host"], "model": model, "intake": intake,
             "impl_host": impl_host, "pinned_pool": bool(pool), "timeout": timeout or DEFAULT_TIMEOUT, "tools": list(tools),
             "write_access": write, "dev_run": dev_run, "sandbox": bool(write and use_sandbox), "session_id": None}
+    if deps_list:
+        args["deps"] = deps_list
+    if parent_run_id:
+        args["parent_run_id"] = str(parent_run_id).strip()
+    ap_meta = dict(args.get("autopilot") or {})
+    ap_meta["phase"] = "prepare"
+    if branch and not ap_meta.get("base"):
+        head = autopilot._git(work, "rev-parse", "--verify", "HEAD")
+        if head is not None and head.returncode == 0 and head.stdout.strip():
+            ap_meta["base"] = head.stdout.strip()
+    args["autopilot"] = ap_meta
     if has_binding or adhoc:
         args["binding"] = {
             "issue_ref": issue,
@@ -829,10 +904,42 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
             )
         except Exception:  # noqa: BLE001 - best-effort worktree binding sync never blocks a run
             pass
+    if not adopt and (enqueue or deps_list):
+        queued_args = _with_launcher(common["start_args"], _identity())
+        queued_args["autopilot"]["nonce"] = nonce
+        queued_common = {**common, "start_args": queued_args}
+        store.open_background(run_id, scheduled=scheduled, branch=branch, status="queued",
+                              intake_ref=intake, **queued_common)
+        dep_st = store.dep_status(run_id)
+        if enqueue or not dep_st["satisfied"]:
+            if dep_st["blocked"]:
+                store.set_fields(run_id, error_code="dep_blocked", error_detail="dep_blocked")
+            queue_reason = (
+                "dep_blocked" if dep_st["blocked"]
+                else ("deps_pending" if not dep_st["satisfied"] else "enqueued")
+            )
+            wake.drop(state_root, run_id)
+            res_out = {
+                "started": False,
+                "queued": True,
+                "queue_reason": queue_reason,
+                **({"deps": deps_list} if deps_list else {}),
+                **({"parent_run_id": args["parent_run_id"]} if args.get("parent_run_id") else {}),
+                **plan,
+                "run": _summary(store.get_run(run_id)),
+            }
+            if binding_warning:
+                res_out["binding_warning"] = binding_warning
+            return res_out
+        opened_row = True
+    else:
+        opened_row = False
     if sel["pool"] is None:  # waits for the earliest reset; takes no slot
         after = _wait_without_pool(sel, cfg, now, rng)
         if adopt:
             _final(store, run_id, nonce, "waiting", wait_reason="quota", resume_after=after, **common)
+        elif opened_row:
+            store.set_fields(run_id, status="waiting", wait_reason="quota", resume_after=after, **common)
         else:
             store.open_background(run_id, scheduled=scheduled, branch=branch, status="waiting", wait_reason="quota", resume_after=after,
                                   intake_ref=intake, **common)
@@ -850,7 +957,10 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
             lost.keep_row = True  # the row belongs to the launcher that won: do not fail it
             raise lost
     else:
-        store.open_background(run_id, scheduled=scheduled, branch=branch, status="queued", intake_ref=intake, **common)
+        if not opened_row:
+            store.open_background(run_id, scheduled=scheduled, branch=branch, status="queued", intake_ref=intake, **common)
+        else:
+            store.set_fields(run_id, start_args=common["start_args"])
         slot = "scheduled" if scheduled else "background"
         claimed = slots.claim(store, slot, slot_limit(state_root, slot),
                               lambda: store.transition(run_id, ["queued"], "running", **ident))
@@ -899,9 +1009,11 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
         try:
             if runner is None:
                 raise ExecFailure("no_runner")
+            _checkpoint_phase(store, run_id, nonce, args, "preflight")
             _require_tools(runner, args)
             cause = _preflight(state_root, cfg, runner, sel["pool"], args, now)
             if cause is None:
+                _checkpoint_phase(store, run_id, nonce, args, "execute")
                 res = _execute(runner, _start_request(args, prompt, None), _on_pid_for(store, run_id, nonce))
         except ExecFailure as exc:
             if exc.code not in {"no_runner", "spawn_failed", "unsupported_request"}:
@@ -1370,6 +1482,8 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
         back_crash = lambda: ap.update(crash_attempts=max(0, int(ap.get("crash_attempts", 0)) - 1)) if ap else None  # noqa: E731
     else:
         back_crash = lambda: None  # noqa: E731
+    if env_on:
+        _checkpoint_phase(store, run_id, nonce, args, "preflight")
     if env_on and (cause := _preflight(state_root, cfg, runner, pool_name, args, now)):
         if switch:
             return _restore_handoff(store, row, nonce, deadline, switch, "environment")
@@ -1378,8 +1492,11 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
             store, state_root, cfg, run_id, nonce, [f"pool:{pool_name}"], now, rng, args, cause, release_host=False,
             **back)}
     try:
+        if not env_on:
+            _checkpoint_phase(store, run_id, nonce, args, "preflight")
         _require_tools(runner, args)
         _forget_result(args)
+        _checkpoint_phase(store, run_id, nonce, args, "execute")
         res = _execute(runner, request, _on_pid_for(store, run_id, nonce))
     except ExecFailure as exc:
         if not switch or exc.code not in {"spawn_failed", "unsupported_request"}:
@@ -1422,7 +1539,57 @@ def list_runs(state_root: Path, status: str | None = None, limit: int = 50) -> d
     return {"runs": [_summary(r) for r in rows]}
 
 
+def _delegate_autopilot(fn_name: str, *args: Any, **kwargs: Any) -> dict:
+    import autopilot
+    try:
+        return getattr(autopilot, fn_name)(*args, **kwargs)
+    except autopilot.AutopilotError as exc:
+        raise QuotaRunsError(str(exc), exc.code, **exc.extra) from exc
+
+
+def abandon_run(state_root: Path, run_id: str, *, reason: str = "") -> dict:
+    """Fence a run assignment as `abandoned` without killing its process or claiming exit."""
+    return _delegate_autopilot("abandon", state_root, run_id, reason=reason)
+
+
+def release_run(state_root: Path, run_id: str) -> dict:
+    """Post-settlement cleanup for a finished, settled, or abandoned run."""
+    return _delegate_autopilot("release", state_root, run_id)
+
+
+def send_run(state_root: Path, run_id: str, text: str) -> dict:
+    """Queue a message or follow-up continuation on a run (including settled `ready`/`done` runs)."""
+    return _delegate_autopilot("send", state_root, run_id, text)
+
+
+def stop_run(state_root: Path, run_id: str, *, grace: float = 5.0) -> dict:
+    """Guarded stop for a running run (records `custody` as `stopped` or `stop_unknown`)."""
+    return _delegate_autopilot("stop", state_root, run_id, grace=grace)
+
+
 # -- CLI mapping ----------------------------------------------------------------------
+
+
+def _run_start_from_args(a, state_root: Path, cfg: dict, *, enqueue: bool = False) -> tuple[dict, list[str]]:
+    warnings: list[str] = []
+    tools = tuple(t for t in (getattr(a, "tools", "") or "").split(",") if t)
+    res = start_run(
+        state_root, cfg,
+        task_type=a.task_type, kind=a.kind, cwd=a.cwd, prompt_file=a.prompt_file,
+        intake=a.intake, pool=a.pool, scheduled=bool(getattr(a, "scheduled", False)),
+        impl_host=a.impl_host, write_access=a.write, dry_run=bool(getattr(a, "dry_run", False)),
+        timeout=a.timeout, tools=tools, out=getattr(a, "out", None),
+        run_id=getattr(a, "run_id", None), nonce=getattr(a, "nonce", None),
+        issue=getattr(a, "issue", None), iteration=getattr(a, "iteration", None),
+        adhoc=bool(getattr(a, "adhoc", False)),
+        require_binding=bool(getattr(a, "require_binding", False)),
+        deps=getattr(a, "deps", None) or (),
+        parent_run_id=getattr(a, "parent_run", None),
+        enqueue=enqueue or bool(getattr(a, "enqueue", False)),
+    )
+    if res.get("binding_warning"):
+        warnings.append(res["binding_warning"])
+    return res, warnings
 
 
 def dispatch(a, state_root: Path | None) -> tuple[dict, list[str]]:
@@ -1445,19 +1612,19 @@ def dispatch(a, state_root: Path | None) -> tuple[dict, list[str]]:
             warnings.append("no quota snapshot yet; all pools score neutral (run `quota refresh`)")
         return quota_pick(state_root, cfg, tt, a.impl_host), warnings
     if a.rcmd == "start":
-        tools = tuple(t for t in (a.tools or "").split(",") if t)
-        res = start_run(state_root, cfg, task_type=a.task_type, kind=a.kind, cwd=a.cwd,
-                        prompt_file=a.prompt_file, intake=a.intake, pool=a.pool, scheduled=a.scheduled,
-                        impl_host=a.impl_host, write_access=a.write, dry_run=a.dry_run,
-                        timeout=a.timeout, tools=tools, out=a.out, run_id=a.run_id, nonce=a.nonce,
-                        issue=getattr(a, "issue", None), iteration=getattr(a, "iteration", None),
-                        adhoc=bool(getattr(a, "adhoc", False)),
-                        require_binding=bool(getattr(a, "require_binding", False)))
-        if res.get("binding_warning"):
-            warnings.append(res["binding_warning"])
-        return res, warnings
+        return _run_start_from_args(a, state_root, cfg, enqueue=False)
+    if a.rcmd == "create":
+        return _run_start_from_args(a, state_root, cfg, enqueue=True)
     if a.rcmd == "resume":
         return resume_run(state_root, cfg, a.run_id, a.prompt_file, nonce=a.nonce, reason=a.reason), warnings
     if a.rcmd == "resume-due":
         return resume_due(state_root, cfg, dry_run=a.dry_run), warnings
+    if a.rcmd == "abandon":
+        return abandon_run(state_root, a.run_id, reason=a.reason), warnings
+    if a.rcmd == "release":
+        return release_run(state_root, a.run_id), warnings
+    if a.rcmd == "send":
+        return send_run(state_root, a.run_id, a.text), warnings
+    if a.rcmd == "stop":
+        return stop_run(state_root, a.run_id), warnings
     return list_runs(state_root, a.status, a.limit), warnings

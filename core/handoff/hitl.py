@@ -51,6 +51,7 @@ if str(LOOME_ROOT) not in sys.path:
 from core.handoff import drafts as drafts_mod  # noqa: E402
 from core.handoff import routing as routing_mod  # noqa: E402
 from core.handoff.drafts import HandoffError  # noqa: E402
+from core.workflow import wake as wake_mod  # noqa: E402
 
 signals_mod = drafts_mod.signals_mod
 
@@ -285,6 +286,7 @@ def open_item(
     hard_gate: bool = False,
     quick_replies: list[dict[str, str]] | None = None,
     outcome: dict[str, Any] | None = None,
+    callback_token: str | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Record a new open HITL item; `title`, `body`, `choices` and `quick_replies` are G1-redacted.
@@ -306,6 +308,14 @@ def open_item(
         raise HitlError(f"deadline is not a valid ISO timestamp: {deadline!r}", "usage")
     if origin is not None and not isinstance(origin, dict):
         raise HitlError("origin must be an object", "usage")
+    if callback_token is not None:
+        if not isinstance(callback_token, str) or not callback_token.strip():
+            raise HitlError("callback_token must be a non-empty string", "usage")
+        resolved_token: str | None = callback_token.strip()
+    elif (origin or {}).get("kind") == ORIGIN_RUN:
+        resolved_token = f"cb-{secrets.token_hex(6)}"
+    else:
+        resolved_token = None
     ts = _now_iso(now)
     with _lock(state_root, LOCK_FILE):
         existing = _fold(state_root)
@@ -325,6 +335,7 @@ def open_item(
             "deadline": deadline,
             "urgency": urgency,
             "origin": dict(origin or {}),
+            **({"callback_token": resolved_token} if resolved_token is not None else {}),
             "gate": gate,
             "hard_gate": bool(hard_gate),
             "status": "open",
@@ -881,7 +892,21 @@ def answer(
         # Touched on every identical re-answer too (idempotent): this closes the crash window
         # between closing the item and dropping the wake file.
         path = _touch_wake(state_root, closed["id"])
-        return {"item": closed, "dispatch": {"kind": ORIGIN_RUN, "mode": origin["mode"], "wake": str(path)}}
+        token = closed.get("callback_token") or closed["id"]
+        wake_mod.drop_run(
+            state_root, origin["run_id"], token=token, source="hitl_answer",
+            touch_wake=False, wake_name=closed["id"],
+        )
+        return {
+            "item": closed,
+            "dispatch": {
+                "kind": ORIGIN_RUN,
+                "mode": origin["mode"],
+                "run_id": origin["run_id"],
+                "callback_token": closed.get("callback_token"),
+                "wake": str(path),
+            },
+        }
     if kind == ORIGIN_RECORD:
         return {"item": closed, "dispatch": {
             "kind": ORIGIN_RECORD, "record_kind": origin["record_kind"], "ref": origin["ref"],

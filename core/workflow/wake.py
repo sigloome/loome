@@ -6,15 +6,68 @@ is best effort and never raises. Standard library only.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import datetime as dt
+import fcntl
+import hashlib
+import json
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 _SAFE = re.compile(r"[^A-Za-z0-9._-]")
 
 
 def wake_dir(state_root: Path | str) -> Path:
     return Path(state_root) / "autopilot" / "wake"
+
+
+def run_wake_dir(state_root: Path | str) -> Path:
+    return Path(state_root) / "autopilot" / "wake_runs"
+
+
+def _run_wake_path(state_root: Path | str, run_id: str) -> Path:
+    digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:24]
+    return run_wake_dir(state_root) / f"{digest}.json"
+
+
+def _now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@contextmanager
+def _run_wake_lock(state_root: Path | str):
+    d = run_wake_dir(state_root)
+    if d.parent.is_symlink() or d.is_symlink():
+        raise OSError(f"refusing symlinked wake directory: {d}")
+    d.parent.mkdir(parents=True, exist_ok=True)
+    d.mkdir(exist_ok=True)
+    os.chmod(d, 0o700)
+    lock_file = d / ".lock"
+    if lock_file.is_symlink():
+        raise OSError(f"refusing symlinked lock file: {lock_file}")
+    fd = os.open(str(lock_file), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def pending_wake_names(state_root: Path | str) -> list[str]:
+    """Return non-hidden file names currently present in `<state-root>/autopilot/wake/`."""
+    d = wake_dir(state_root)
+    try:
+        return sorted(
+            p.name for p in d.iterdir()
+            if not p.name.startswith(".consumed-") and not p.name.startswith(".")
+        )
+    except OSError:
+        return []
 
 
 def drop(state_root: Path | str | None, name: str) -> bool:
@@ -69,3 +122,158 @@ def consume(state_root: Path | str) -> int:
         except OSError:
             continue
     return n
+
+
+def drop_run(
+    state_root: Path | str | None,
+    run_id: str,
+    *,
+    token: str | None = None,
+    source: str | None = None,
+    touch_wake: bool = True,
+    wake_name: str | None = None,
+) -> bool:
+    """Drop a keyed per-run wake entry under `<state-root>/autopilot/wake_runs/` and touch wake."""
+    if state_root is None or not isinstance(run_id, str) or not run_id.strip():
+        return False
+    run_id = run_id.strip()
+    try:
+        with _run_wake_lock(state_root):
+            path = _run_wake_path(state_root, run_id)
+            if path.is_symlink():
+                return False
+            existing: dict[str, Any] = {}
+            if path.is_file():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and loaded.get("run_id") == run_id:
+                        existing = loaded
+                except (OSError, ValueError):
+                    existing = {}
+            tokens = list(existing.get("tokens") or [])
+            if token and token not in tokens:
+                tokens.append(token)
+            sources = list(existing.get("sources") or [])
+            if source and source not in sources:
+                sources.append(source)
+            wake_names = list(existing.get("wake_names") or [])
+            if wake_name and wake_name not in wake_names:
+                wake_names.append(wake_name)
+            if touch_wake:
+                wname = _SAFE.sub("_", f"run-{run_id}")[:80] or "wake"
+                if wname not in wake_names:
+                    wake_names.append(wname)
+            payload = {
+                "run_id": run_id,
+                "tokens": tokens,
+                "sources": sources,
+                "wake_names": wake_names,
+                "deferred": False,
+                "updated_at": _now_iso(),
+            }
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False))
+            os.replace(tmp, path)
+        if touch_wake:
+            drop(state_root, f"run-{run_id}")
+        return True
+    except OSError:
+        return False
+
+
+def mark_deferred(state_root: Path | str | None, run_id: str) -> bool:
+    """Mark an unconsumed keyed wake entry as deferred so subsequent ticks do not skip full scan."""
+    if state_root is None or not isinstance(run_id, str) or not run_id.strip():
+        return False
+    run_id = run_id.strip()
+    try:
+        with _run_wake_lock(state_root):
+            path = _run_wake_path(state_root, run_id)
+            if path.is_symlink() or not path.is_file():
+                return False
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("run_id") != run_id:
+                return False
+            if data.get("deferred"):
+                return True
+            data["deferred"] = True
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, ensure_ascii=False))
+            os.replace(tmp, path)
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def pending_runs(state_root: Path | str | None) -> list[dict[str, Any]]:
+    """Return all keyed per-run wake entries, oldest updated_at first."""
+    if state_root is None:
+        return []
+    d = run_wake_dir(state_root)
+    if d.is_symlink() or not d.is_dir():
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        paths = sorted(d.glob("*.json"))
+    except OSError:
+        return []
+    for p in paths:
+        if p.is_symlink() or p.name.startswith("."):
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("run_id"), str) and data["run_id"]:
+            entries.append(data)
+    entries.sort(key=lambda e: (str(e.get("updated_at") or ""), e["run_id"]))
+    return entries
+
+
+def consume_run(
+    state_root: Path | str | None,
+    run_id: str,
+    *,
+    expected_updated_at: str | None = None,
+    expected_tokens: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any] | None:
+    """Atomically remove and return the keyed per-run wake entry for `run_id`.
+
+    When `expected_updated_at` or `expected_tokens` is provided, compare-and-delete ensures a
+    concurrent `drop_run` update arriving after the caller's snapshot is not lost.
+    """
+    if state_root is None or not isinstance(run_id, str) or not run_id.strip():
+        return None
+    run_id = run_id.strip()
+    try:
+        with _run_wake_lock(state_root):
+            path = _run_wake_path(state_root, run_id)
+            if path.is_symlink():
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                return None
+            if not path.is_file():
+                return None
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                if expected_updated_at is not None and data.get("updated_at") != expected_updated_at:
+                    return None
+                if expected_tokens is not None and list(data.get("tokens") or []) != list(expected_tokens):
+                    return None
+            elif expected_updated_at is not None or expected_tokens is not None:
+                return None
+            aside = path.with_name(f".consumed-{path.name}.{os.getpid()}")
+            os.rename(path, aside)
+            os.unlink(aside)
+            return data if isinstance(data, dict) else None
+    except OSError:
+        return None

@@ -69,6 +69,8 @@ CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, updated_at);
 # Waits that end by the clock: only `claim_resume` takes them (a person's answer ends the other kind).
 TIMED_WAITS = ("quota", "environment")
 _TIMED_SQL = "(" + ", ".join(f"'{w}'" for w in TIMED_WAITS) + ")"
+SETTLED_CLEAN_STATUSES = frozenset({"ready", "done"})
+BLOCKED_DEP_STATUSES = frozenset({"failed", "manual"})
 
 # Columns a scheduler may change through `set_fields`.
 MUTABLE_FIELDS = frozenset({
@@ -483,12 +485,14 @@ class RunStore:
         *,
         kind: str | None = None,
         nonce: str | None = None,
+        exclude_custody: tuple[str, ...] | list[str] = (),
         **fields: Any,
     ) -> bool:
         """Move a run to `to_status` if its status is in `from_statuses` (and its kind is `kind`).
 
         `nonce` also requires the launch nonce in `start_args.autopilot.nonce` to match, so a
         process that was superseded by a newer launch cannot write the row any more.
+        `exclude_custody` guards against racing with custody transitions such as `'releasing'`.
 
         One conditional UPDATE, so of several concurrent claimers exactly one gets True.
         Also bumps updated_at. When `waiting` is a source status, quota-waiting rows
@@ -509,6 +513,10 @@ class RunStore:
         if nonce is not None:
             where += f" AND {_NONCE_SQL} = ?"
             params.append(nonce)
+        if exclude_custody:
+            cmarks = ", ".join("?" for _ in exclude_custody)
+            where += f" AND COALESCE(json_extract(start_args, '$.autopilot.custody'), '') NOT IN ({cmarks})"
+            params.extend(exclude_custody)
         if "waiting" in from_statuses:
             where += f" AND (wait_reason IS NULL OR wait_reason NOT IN {_TIMED_SQL})"
         with self._connect() as conn:
@@ -528,28 +536,104 @@ class RunStore:
             cur = conn.execute(f"UPDATE runs SET {sets} WHERE {where}", [_now(), *vals, *params])
             return cur.rowcount > 0
 
-    def merge_autopilot(self, run_id: str, nonce: str, **kv: Any) -> bool:
+    def merge_autopilot(self, run_id: str, nonce: str | None, **kv: Any) -> bool:
         """Set keys under `start_args.autopilot` without rewriting the rest of `start_args`, only
-        while the row is `running` with this launch nonce."""
+        while the row is `running` (and carrying `nonce` when provided)."""
+        if not kv:
+            return False
         expr = "COALESCE(start_args, '{}')"
         params: list[Any] = []
         for key, value in kv.items():
             expr = f"json_set({expr}, '$.autopilot.{key}', json(?))"
             params.append(json.dumps(value))
+        where = "run_id = ? AND status = 'running'"
+        where_params: list[Any] = [_now(), run_id]
+        if nonce is not None:
+            where += f" AND {_NONCE_SQL} = ?"
+            where_params.append(nonce)
         with self._connect() as conn:
             cur = conn.execute(
-                f"UPDATE runs SET start_args = {expr}, updated_at = ? WHERE run_id = ? AND status = 'running' "
-                f"AND {_NONCE_SQL} = ?", [*params, _now(), run_id, nonce])
+                f"UPDATE runs SET start_args = {expr}, updated_at = ? WHERE {where}",
+                [*params, *where_params],
+            )
             return cur.rowcount > 0
 
-    def mark_manual(self, run_id: str, from_status: str, **fields: Any) -> bool:
+    def claim_release(self, run_id: str, expected_status: str) -> bool:
+        """Atomically fence `$.autopilot.custody` as `'releasing'` if not already releasing/released."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE runs SET start_args = json_set(COALESCE(start_args, '{}'), '$.autopilot.custody', 'releasing'), "
+                "updated_at = ? WHERE run_id = ? AND status = ? "
+                "AND COALESCE(json_extract(start_args, '$.autopilot.custody'), '') NOT IN ('releasing', 'released')",
+                (_now(), run_id, expected_status),
+            )
+            return cur.rowcount == 1
+
+    def revert_release(self, run_id: str, expected_status: str, previous_custody: str | None) -> bool:
+        """Restore `$.autopilot.custody` if release failed while fenced as `'releasing'`."""
+        if previous_custody is None:
+            expr = "json_remove(COALESCE(start_args, '{}'), '$.autopilot.custody')"
+            params: list[Any] = [_now(), run_id, expected_status]
+        else:
+            expr = "json_set(COALESCE(start_args, '{}'), '$.autopilot.custody', ?)"
+            params = [previous_custody, _now(), run_id, expected_status]
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE runs SET start_args = {expr}, updated_at = ? "
+                "WHERE run_id = ? AND status = ? AND json_extract(start_args, '$.autopilot.custody') = 'releasing'",
+                params,
+            )
+            return cur.rowcount == 1
+
+    def finish_release(self, run_id: str, expected_status: str, start_args: dict[str, Any]) -> bool:
+        """Commit final released state only while still fenced as `'releasing'` in `expected_status`."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE runs SET start_args = ?, updated_at = ? "
+                "WHERE run_id = ? AND status = ? AND json_extract(start_args, '$.autopilot.custody') = 'releasing'",
+                (json.dumps(start_args), _now(), run_id, expected_status),
+            )
+            return cur.rowcount == 1
+
+    def mark_ready_follow_up(self, run_id: str) -> bool:
+        """Atomically mark follow-up fields on a `ready` run if custody allows continuation."""
+        expr = (
+            "json_set("
+            "json_set(COALESCE(start_args, '{}'), '$.autopilot.follow_up', json('true')), "
+            "'$.autopilot.follow_up_count', "
+            "COALESCE(CAST(json_extract(start_args, '$.autopilot.follow_up_count') AS INTEGER), 0) + 1"
+            ")"
+        )
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE runs SET start_args = {expr}, updated_at = ? "
+                "WHERE run_id = ? AND status = 'ready' "
+                "AND COALESCE(json_extract(start_args, '$.autopilot.custody'), '') "
+                "NOT IN ('abandoned', 'releasing', 'released')",
+                (_now(), run_id),
+            )
+            return cur.rowcount == 1
+
+    def mark_manual(
+        self,
+        run_id: str,
+        from_status: str,
+        *,
+        exclude_custody: tuple[str, ...] | list[str] = (),
+        **fields: Any,
+    ) -> bool:
         """`from_status` -> `manual` only while the row still has that status. Unlike `transition`
         it also takes quota-waiting rows (the quota owner's attempt cap)."""
         cols, vals = self._plain(fields, MUTABLE_FIELDS - {"status"})
-        sets = ", ".join(["status = 'manual'", "updated_at = ?", *(f"{c} = ?" for c in cols)])
+        sets = ["status = 'manual'", "updated_at = ?", *(f"{c} = ?" for c in cols)]
+        where = "run_id = ? AND status = ?"
+        params: list[Any] = [_now(), *vals, run_id, from_status]
+        if exclude_custody:
+            cmarks = ", ".join("?" for _ in exclude_custody)
+            where += f" AND COALESCE(json_extract(start_args, '$.autopilot.custody'), '') NOT IN ({cmarks})"
+            params.extend(exclude_custody)
         with self._connect() as conn:
-            cur = conn.execute(f"UPDATE runs SET {sets} WHERE run_id = ? AND status = ?",
-                               [_now(), *vals, run_id, from_status])
+            cur = conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE {where}", params)
             return cur.rowcount > 0
 
     def adopt(self, run_id: str, nonce: str, **fields: Any) -> bool:
@@ -582,3 +666,139 @@ class RunStore:
                 "SELECT COUNT(*) FROM runs WHERE kind = ? AND status = ?", (kind, status)
             ).fetchone()
         return int(row[0])
+
+    # -- lightweight intra-run Task DAG helpers (stored in start_args) ----------------
+
+    @staticmethod
+    def deps_of(row: dict[str, Any] | None) -> list[str]:
+        """Extract deduplicated dependency run_ids from `start_args.deps`."""
+        if not isinstance(row, dict):
+            return []
+        sa = row.get("start_args")
+        if not isinstance(sa, dict):
+            return []
+        raw = sa.get("deps")
+        if not isinstance(raw, list):
+            return []
+        out: list[str] = []
+        for item in raw:
+            if isinstance(item, str) and item.strip() and item.strip() not in out:
+                out.append(item.strip())
+        return out
+
+    def validate_deps(self, run_id: str | None, deps: list[str] | tuple[str, ...] | None) -> list[str]:
+        """Normalize and validate dependency run_ids (existing rows, no self-dep, no cycles)."""
+        if not deps:
+            return []
+        cleaned: list[str] = []
+        for item in deps:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("dependency run_id must be a non-empty string")
+            dep_id = item.strip()
+            if dep_id == run_id:
+                raise ValueError(f"run {run_id!r} cannot depend on itself")
+            if dep_id not in cleaned:
+                cleaned.append(dep_id)
+        for dep_id in cleaned:
+            if self.get_run(dep_id) is None:
+                raise ValueError(f"unknown dependency run_id {dep_id!r}")
+        if run_id:
+            visited: set[str] = set()
+            stack = list(cleaned)
+            while stack:
+                cur = stack.pop()
+                if cur == run_id:
+                    raise ValueError(f"dependency cycle involving {run_id!r}")
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                stack.extend(self.deps_of(self.get_run(cur)))
+        return cleaned
+
+    def dep_status(self, run_id: str) -> dict[str, Any]:
+        """Evaluate upstream dependencies of `run_id`."""
+        row = self.get_run(run_id)
+        deps = self.deps_of(row)
+        if not deps:
+            return {
+                "satisfied": True,
+                "blocked": False,
+                "reason": None,
+                "deps": [],
+                "pending": [],
+                "failed": [],
+            }
+        pending: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        for dep_id in deps:
+            dep = self.get_run(dep_id)
+            if dep is None:
+                failed.append({"run_id": dep_id, "status": "missing", "error_code": "missing"})
+                continue
+            custody = ((dep.get("start_args") or {}).get("autopilot") or {}).get("custody")
+            if dep["status"] in BLOCKED_DEP_STATUSES or custody == "abandoned":
+                failed.append({
+                    "run_id": dep_id,
+                    "status": dep["status"],
+                    "error_code": dep.get("error_code"),
+                })
+            elif dep["status"] in SETTLED_CLEAN_STATUSES:
+                continue
+            else:
+                pending.append({"run_id": dep_id, "status": dep["status"]})
+        satisfied = not failed and not pending
+        blocked = bool(failed)
+        reason = "dep_blocked" if blocked else ("deps_pending" if pending else None)
+        return {
+            "satisfied": satisfied,
+            "blocked": blocked,
+            "reason": reason,
+            "deps": deps,
+            "pending": pending,
+            "failed": failed,
+        }
+
+    def deps_satisfied(self, run_id: str) -> bool:
+        """True when all upstream `deps` of `run_id` have settled cleanly (`ready` or `done`)."""
+        return bool(self.dep_status(run_id)["satisfied"])
+
+    def ready_runs(self, kind: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
+        """Queued runs whose upstream dependencies are all satisfied, oldest created_at first."""
+        query = "SELECT * FROM runs WHERE status = 'queued'"
+        params: list[Any] = []
+        if kind is not None:
+            query += " AND kind = ?"
+            params.append(kind)
+        query += " ORDER BY created_at ASC, run_id ASC LIMIT ?"
+        params.append(limit)
+        with self._connect() as conn:
+            rows = [_decode(r) for r in conn.execute(query, params).fetchall()]
+        return [r for r in rows if self.deps_satisfied(r["run_id"])]
+
+    def blocked_dep_runs(self, kind: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
+        """Queued runs currently blocked because at least one upstream dependency failed or went manual."""
+        query = "SELECT * FROM runs WHERE status = 'queued'"
+        params: list[Any] = []
+        if kind is not None:
+            query += " AND kind = ?"
+            params.append(kind)
+        query += " ORDER BY created_at ASC, run_id ASC LIMIT ?"
+        params.append(limit)
+        with self._connect() as conn:
+            rows = [_decode(r) for r in conn.execute(query, params).fetchall()]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            st = self.dep_status(r["run_id"])
+            if st["blocked"]:
+                out.append({**r, "dep_status": st})
+        return out
+
+    def dag_children(self, parent_run_id: str, limit: int = 500) -> list[dict[str, Any]]:
+        """Return runs referencing `parent_run_id` via `start_args.parent_run_id`."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE json_extract(start_args, '$.parent_run_id') = ? "
+                "ORDER BY created_at ASC, run_id ASC LIMIT ?",
+                (parent_run_id, limit),
+            ).fetchall()
+        return [_decode(r) for r in rows]

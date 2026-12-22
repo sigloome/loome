@@ -79,6 +79,7 @@ MAX_PREPARE_FAILURES = 3        # consecutive clone or prepare failures before t
 STARTING_GRACE_S = 300          # a claimed background row may have no pid for this long
 HEARTBEAT_WARN_S = 3600         # a running row untouched for this long only warns
 OPEN_STATUSES = ("queued", "running", "waiting", "interrupted", "manual")
+CHECKPOINT_PHASES = ("prepare", "preflight", "execute", "verify", "review", "settled")
 RESUME_PREAMBLE = ("Your previous process stopped unexpectedly. Run `git status` to read the worktree "
                    "state, then continue from the step that failed.")
 NOTICE = "autopilot_notice"     # `origin.purpose` of items that are information, not a resume answer
@@ -318,6 +319,22 @@ def _rows(store: RunStore, status: str) -> list[dict]:
     rows = store.list_runs(status=status, kind="background", limit=BIG)
     rows.extend(store.list_runs(status=status, kind="scheduled", limit=BIG))
     return sorted(rows, key=lambda r: (r.get("created_at") or "", r["run_id"]))
+
+
+def _target_rows(store: RunStore, status: str, run_ids: list[str] | set[str] | None = None) -> list[dict]:
+    """Return runs in `status`, using direct primary-key lookups when keyed `run_ids` are supplied."""
+    if not run_ids:
+        return _rows(store, status)
+    out: list[dict] = []
+    seen: set[str] = set()
+    for rid in run_ids:
+        if rid in seen:
+            continue
+        seen.add(rid)
+        row = store.get_run(rid)
+        if row is not None and row.get("kind") in ("background", "scheduled") and row.get("status") == status:
+            out.append(row)
+    return sorted(out, key=lambda r: (r.get("created_at") or "", r["run_id"]))
 
 
 def _slot_kind(row: dict) -> str:
@@ -753,24 +770,51 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
         out["manual"].append({"run_id": row["run_id"], "code": code})
 
 
-def _alive(row: dict) -> bool:
-    """The agent process or the launcher is still the process recorded for the run."""
-    if row.get("pid") and liveness.same_process(row["pid"], row.get("pid_started_at")):
-        return True
+def _liveness_state(row: dict) -> str:
+    """Tri-state liveness ('live' | 'exited' | 'unverifiable') across agent and launcher processes."""
+    states: list[str] = []
+    if row.get("pid"):
+        states.append(liveness.check_process(row["pid"], row.get("pid_started_at")))
     launcher = (_sa(row).get("autopilot") or {}).get("launcher") or {}
-    return bool(launcher.get("pid")) and liveness.same_process(launcher["pid"], launcher.get("started_at"))
+    if launcher.get("pid"):
+        states.append(liveness.check_process(launcher["pid"], launcher.get("started_at")))
+    if "live" in states:
+        return "live"
+    if "unverifiable" in states:
+        return "unverifiable"
+    return "exited"
+
+
+def _alive(row: dict) -> bool:
+    """True only when a recorded agent or launcher process is verified live."""
+    return _liveness_state(row) == "live"
+
+
+def _effective_liveness(row: dict) -> str:
+    """Tri-state liveness honoring test overrides of `_alive` while preserving `'unverifiable'`."""
+    state = _liveness_state(row)
+    if state == "live" and not _alive(row):
+        return "exited"
+    return state
 
 
 def _check_liveness(store: RunStore, now: dt.datetime, reader: Any, out: dict) -> None:
-    """A running row is interrupted when no process of it lives. A changed boot identity only
-    names the reason: a live process (pid and start time still match) keeps the run."""
+    """A running row is interrupted only when its process is verified exited. Unverifiable liveness
+    never authorizes autonomous retry and is surfaced as a warning. A changed boot identity only
+    names the reason when no live process remains."""
     boot = liveness.boot_time(reader)
     for row in _rows(store, "running"):
         reason = None
         changed = bool(row.get("boot_time") and boot and row["boot_time"] != boot)
         launcher = (_sa(row).get("autopilot") or {}).get("launcher")
         if row.get("pid") or launcher:
-            if not _alive(row):
+            state = _effective_liveness(row)
+            if state == "unverifiable":
+                out["warnings"].append(
+                    f"{row['run_id']}: process liveness is unverifiable; skipping autonomous retry"
+                )
+                continue
+            if state == "exited":
                 reason = "boot_changed" if changed else "pid_gone"
         elif (_age_s(row.get("updated_at"), now) or 0) > STARTING_GRACE_S:
             reason = "boot_changed" if changed else "no_process"
@@ -816,9 +860,9 @@ def _resume_text(ap: dict, *parts: str) -> str:
     return "\n\n".join([*parts, *rules])
 
 
-def _answered_waits(sr: Path, store: RunStore, out: dict) -> None:
+def _answered_waits(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str] | None = None) -> bool:
     """Answered human waits -> `queued` with the answer as the resume prompt (launched after admission)."""
-    for row in _rows(store, "waiting"):
+    for row in _target_rows(store, "waiting", run_ids):
         if row.get("wait_reason") != "human":
             continue
         sa = _sa(row)
@@ -844,6 +888,7 @@ def _answered_waits(sr: Path, store: RunStore, out: dict) -> None:
             for a in answers:
                 hitl.mark_consumed(sr, a["id"])
             out["answered"].append({"run_id": row["run_id"], "items": [a["id"] for a in answers]})
+    return True
 
 
 def _transient_retries(sr: Path, store: RunStore, cfg: dict, now: dt.datetime, out: dict) -> None:
@@ -922,6 +967,7 @@ def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict,
         ap.pop("processed", None)
         if store.transition(row["run_id"], ["interrupted"], "queued", start_args=sa):
             out["requeued"].append({"run_id": row["run_id"], "attempt": n + 1})
+    return True
 
 
 def quota_runs_hold(sr: Path, sched_cfg: dict, row: dict, now: dt.datetime) -> str | None:
@@ -983,17 +1029,18 @@ def _h6_items(sr: Path) -> dict[str, dict]:
     return {i["id"]: i for i in hitl.list_items(sr, status=None) if i.get("gate") == "H6"}
 
 
-def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict) -> None:
+def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict,
+                        run_ids: list[str] | set[str] | None = None) -> bool:
     """`answer and continue` on a manual run's question -> one inbox message with the answers, which
     `_messages` turns into the resume. A run that cannot be resumed now gets a new question saying why, and
     the message is held for `run retry`. An answer that came in while the run was being started again
     waits in the inbox for its next stop."""
     for status in ("queued", "running", "interrupted"):
-        for row in _rows(store, status):
+        for row in _target_rows(store, status, run_ids):
             item = _take_answer(sr, row)
             if item:
                 hitl.mark_consumed(sr, item["id"])
-    for row in _rows(store, "manual"):
+    for row in _target_rows(store, "manual", run_ids):
         sa = _sa(row)
         ap = _ap(sa)
         item = _take_answer(sr, row)
@@ -1010,6 +1057,7 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict) -> 
             store.set_fields(row["run_id"], start_args=sa)
             out["answered"].append({"run_id": row["run_id"], "items": [item["id"]]})
         hitl.mark_consumed(sr, item["id"])
+    return True
 
 
 def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.datetime, out: dict) -> None:
@@ -1092,10 +1140,10 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict) -> None:
         out["closed_questions"].append({"id": item["id"], "run_id": row["run_id"], "reason": reason})
 
 
-def _messages(sr: Path, store: RunStore, out: dict) -> None:
+def _messages(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str] | None = None) -> bool:
     """Queued `run send` messages -> `queued` with them as the resume prompt (launched after admission).
 
-    Only a row that has stopped and has no live process takes them (one writer per session). Not
+    Only a row that has stopped and has an exited process takes them (one writer per session). Not
     taken here: quota waits (`quota_runs`'), human waits (the person answers through `hitl answer`),
     interrupted rows (`_interrupted` adds the messages to its crash resume, under its attempt cap)
     and rows whose delivery failed before (`hold_messages`; `run retry` clears that). A row whose
@@ -1103,12 +1151,12 @@ def _messages(sr: Path, store: RunStore, out: dict) -> None:
     has started (`_settle_messages`).
     """
     for status in ("waiting", "ready", "manual"):
-        for row in _rows(store, status):
+        for row in _target_rows(store, status, run_ids):
             if status == "waiting" and row.get("wait_reason") in (*TIMED_WAITS, "human"):
                 continue
             sa = _sa(row)
             ap = _ap(sa)
-            if ap.get("hold_messages") or _alive(row):
+            if ap.get("hold_messages") or ap.get("custody") in ("abandoned", "releasing", "released") or _effective_liveness(row) != "exited":
                 continue
             msgs = _queued_messages(sr, row["run_id"])
             if not msgs:
@@ -1117,12 +1165,14 @@ def _messages(sr: Path, store: RunStore, out: dict) -> None:
             if code:
                 out["held_messages"].append({"run_id": row["run_id"], "code": code})
                 continue
+            reason = "follow_up" if status == "ready" or ap.get("follow_up") else "message"
             ap["resume"] = {"prompt_file": _prompt_file(sr, f"{row['run_id']}-message",
                                                         _resume_text(ap, *(t for _p, t in msgs))),
-                            "reason": "message", "messages": [str(p) for p, _t in msgs]}
+                            "reason": reason, "messages": [str(p) for p, _t in msgs]}
             ap.pop("processed", None)
             if store.transition(row["run_id"], [status], "queued", wait_reason=None, start_args=sa):
                 out["messages"].append({"run_id": row["run_id"], "count": len(msgs)})
+    return True
 
 
 def _settle_messages(sr: Path, store: RunStore, out: dict) -> None:
@@ -1482,9 +1532,7 @@ MAX_SCAN_BYTES = 1 << 20                    # a file larger than this is not sca
 _ZERO = "0" * 40
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _DATE = "2000-01-01T00:00:00+0000"          # fixed, so saving the same state twice gives the same commit
-_NEUTRAL = ("core.fsmonitor=false", "core.hooksPath=/dev/null", "core.alternateRefsCommand=",
-            "core.untrackedCache=false", "core.sparseCheckout=false", "core.splitIndex=false",
-            "commit.gpgSign=false", "protocol.ext.allow=never")
+_NEUTRAL = run_outcome.NEUTRAL_GIT_CONFIG
 
 
 class _SaveError(Exception):
@@ -1494,17 +1542,19 @@ class _SaveError(Exception):
 
 
 def _save_env(**extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1",
-               GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_AUTHOR_NAME="loome autopilot",
-               GIT_AUTHOR_EMAIL="autopilot@loome.invalid", GIT_COMMITTER_NAME="loome autopilot",
-               GIT_COMMITTER_EMAIL="autopilot@loome.invalid", GIT_AUTHOR_DATE=_DATE, GIT_COMMITTER_DATE=_DATE)
-    env.update(extra)
-    return env
+    return run_outcome.neutral_git_env(
+        GIT_AUTHOR_NAME="loome autopilot",
+        GIT_AUTHOR_EMAIL="autopilot@loome.invalid",
+        GIT_COMMITTER_NAME="loome autopilot",
+        GIT_COMMITTER_EMAIL="autopilot@loome.invalid",
+        GIT_AUTHOR_DATE=_DATE,
+        GIT_COMMITTER_DATE=_DATE,
+        **extra,
+    )
 
 
 def _neutral() -> list[str]:
-    return [a for key in _NEUTRAL for a in ("-c", key)]
+    return run_outcome.neutral_git_args()
 
 
 class _Clone:
@@ -1782,6 +1832,7 @@ def _save_clone_work(run_id: str, repo: str | None, clone: str | None, brought_b
                 c.git("update-ref", SNAPSHOT_REF, commit)
                 _real_git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
                           str(c.gd), f"{SNAPSHOT_REF}:{ref}")
+                c.git("update-ref", "-d", SNAPSHOT_REF, ok=(0, 1))
                 break
             if have == commit or (not lost["tips"] and
                                   _real_git(repo, "rev-parse", "--verify", f"{ref}^{{tree}}") == snap["tree"]):
@@ -2460,9 +2511,25 @@ def _fail_row(c: _Ctx, row: dict, code: str) -> None:
 def _launch_row(c: _Ctx, row: dict) -> str:
     """Claim a queued row under its slot and start or resume it detached.
 
-    Returns "started", "no_slot" (the row stays queued) or "dropped" (a new item row that could not
-    be started: its row is deleted, nothing external is left behind) or "manual".
+    Returns "started", "no_slot", "dep_blocked", "deps_pending", "dropped" or "manual".
     """
+    dep_st = c.store.dep_status(row["run_id"])
+    if not dep_st["satisfied"]:
+        if dep_st["blocked"]:
+            if row.get("error_code") != "dep_blocked":
+                c.store.set_fields(row["run_id"], error_code="dep_blocked", error_detail="dep_blocked")
+            c.out["skipped"].append({
+                "run_id": row["run_id"],
+                "reason": "dep_blocked",
+                "failed_deps": dep_st["failed"],
+            })
+            return "dep_blocked"
+        c.out["skipped"].append({
+            "run_id": row["run_id"],
+            "reason": "deps_pending",
+            "pending_deps": dep_st["pending"],
+        })
+        return "deps_pending"
     sa = _sa(row)
     ap = _ap(sa)
     resume = ap.get("resume")
@@ -2490,6 +2557,7 @@ def _launch_row(c: _Ctx, row: dict) -> str:
         sa.setdefault("sandbox", bool((c.cfg or {}).get("sandbox", False)))
     nonce = uuid.uuid4().hex
     ap["nonce"] = nonce
+    ap["phase"] = "prepare"
     ap.pop("resume", None)
     ap.pop("delivering", None)
     if resume and resume.get("messages"):
@@ -2506,10 +2574,11 @@ def _launch_row(c: _Ctx, row: dict) -> str:
         if resume and not restart:
             if ap.get("item"):
                 _ignore_own_result(c.sr, row)
+            resume_reason = resume.get("reason")
+            include_reason = bool(resume_reason and (not resume.get("messages") or resume_reason == "follow_up"))
             pid = c.launcher(["run", "resume", "--run-id", row["run_id"], "--nonce", nonce,
                               "--prompt-file", resume["prompt_file"],
-                              *(["--reason", resume["reason"]]
-                                if resume.get("reason") and not resume.get("messages") else [])], row["run_id"])
+                              *(["--reason", resume_reason] if include_reason else [])], row["run_id"])
             _record_launcher(c, row["run_id"], nonce, pid)
             c.out["started"].append({"run_id": row["run_id"], "mode": "resume", "reason": resume.get("reason")})
         else:
@@ -3536,6 +3605,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
             if status != "waiting":
                 ap["outcome"] = _outcome(sr, row)
             if status == "ready" and ap.get("item"):
+                ap["phase"] = "verify"
                 asks = run_outcome.asks(ap["outcome"])
                 if _is_plain_workspace(row, ap):
                     code = _head_code(row)
@@ -3549,12 +3619,33 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         out["manual"].append({"run_id": row["run_id"], "code": code})
                         opened.append(items.h6(row, code)["id"])
                     else:
+                        ap["phase"] = "review"
                         ap.pop("accepted", None)
                         ap.pop("safety_paths", None)
                         folder = f"no git repository; the run directory stays at {row.get('worktree')}."
                         opened.append(items.h4(row, None, None, None, folder, None, ap["outcome"],
                                                plain_workspace=True)["id"])
                 else:
+                    entries = _repo_entries(row, ap)
+                    if entries:
+                        observed_list = [
+                            run_outcome.verify_observed_handoff(e.get("clone"), e.get("base"))
+                            for e in entries
+                        ]
+                        primary_obs = observed_list[0]
+                        if len(observed_list) > 1:
+                            ap["observed_git"] = {
+                                "commits_ahead": sum(o["commits_ahead"] for o in observed_list),
+                                "dirty_files": [f for o in observed_list for f in o["dirty_files"]],
+                                "verified": (
+                                    any(o["verified"] for o in observed_list)
+                                    and not any(o["dirty_files"] for o in observed_list)
+                                    and all(o.get("error") is None for o in observed_list)
+                                ),
+                                "repos": observed_list,
+                            }
+                        else:
+                            ap["observed_git"] = primary_obs
                     code = _branch_ready(row, ap)
                     if code in (None, "no_commits") and asks:
                         code = asks
@@ -3570,6 +3661,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         out["manual"].append({"run_id": row["run_id"], "code": code})
                         opened.append(items.h6(row, code)["id"])
                     else:  # the branch(es) are local refs in the real repo(s) now; the clone(s) are not needed
+                        ap["phase"] = "review"
                         if len(changed) == 1:
                             target = changed[0]
                             applied = _self_apply(self_apply, target["repo"], target["branch"])
@@ -3674,6 +3766,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 else:
                     opened.append(items.h6(row, code)["id"])
             ap["processed"] = final
+            if final in ("ready", "manual"):
+                ap["phase"] = "settled"
             ap["items"] = [*ap.get("items", []), *opened]
             store.set_fields(row["run_id"], start_args=sa)
 
@@ -3688,6 +3782,9 @@ def _cleanup(sr: Path, store: RunStore, out: dict) -> None:
         ap = _ap(sa)
         ids = ap.get("items") or []
         if ap.get("cleaned") or not ids or not _inside(sr, row.get("worktree")):
+            continue
+        if _effective_liveness(row) != "exited":
+            out["warnings"].append(f"{row['run_id']}: process is live or unverifiable; skipping cleanup")
             continue
         try:
             items = [hitl.get(sr, i) for i in ids]
@@ -3887,7 +3984,8 @@ def _measurable_rows(rows: list[dict]) -> list[dict]:
     out = []
     for r in rows:
         pid = r.get("pid")
-        if pid and (pid in shared or not r.get("pid_started_at") or not liveness.same_process(pid, r["pid_started_at"])):
+        if pid and (pid in shared or not r.get("pid_started_at")
+                    or liveness.check_process(pid, r["pid_started_at"]) != "live"):
             pid = None
         out.append({"run_id": r["run_id"], "kind": r["kind"], "pid": pid})
     return out
@@ -4025,6 +4123,51 @@ def _intake_collect(
     }
 
 
+def _should_defer_wake(sr: Path, row: dict | None) -> bool:
+    """True when a keyed wake entry for `row` was not handled yet and must remain pending."""
+    if row is None:
+        return False
+    sa = _sa(row)
+    ap = _ap(sa)
+    custody = ap.get("custody")
+    if row["status"] in ("queued", "done", "failed") or custody in ("abandoned", "releasing", "released"):
+        return False
+    if row["status"] == "running":
+        return True
+    if row["status"] == "waiting" and row.get("wait_reason") in TIMED_WAITS:
+        return True
+    if _effective_liveness(row) != "exited":
+        return True
+    if _queued_messages(sr, row["run_id"]):
+        return True
+    if row["status"] == "waiting" and row.get("wait_reason") == "human":
+        seen = set(ap.get("answered", []))
+        if any((a.get("origin") or {}).get("purpose") != NOTICE and a["id"] not in seen
+               for a in hitl.answers_for_run(sr, row["run_id"])):
+            return True
+    if row["status"] == "manual" and _take_answer(sr, row) is not None:
+        return True
+    return False
+
+
+def _consume_handled_wakes(sr: Path, store: RunStore, keyed_runs: list[dict[str, Any]]) -> None:
+    """Consume only keyed wakes whose run was handled, using compare-and-delete against the snapshot."""
+    for entry in keyed_runs:
+        rid = entry.get("run_id") if isinstance(entry, dict) else None
+        if not rid:
+            continue
+        row = store.get_run(rid)
+        if _should_defer_wake(sr, row):
+            wake.mark_deferred(sr, rid)
+            continue
+        wake.consume_run(
+            sr,
+            rid,
+            expected_updated_at=entry.get("updated_at"),
+            expected_tokens=entry.get("tokens"),
+        )
+
+
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
           intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
           self_apply=None, accept=None, on_completed=None, ready_reconcile_db=None,
@@ -4039,6 +4182,20 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
+    raw_wake_names = _phase(out, sr, "wake_names", wake.pending_wake_names, sr) or []
+    keyed_runs = _phase(out, sr, "wake_runs", wake.pending_runs, sr) or []
+    covered_wakes = (
+        {name for e in keyed_runs for name in (e.get("wake_names") or ())}
+        | {f"run-{e['run_id']}" for e in keyed_runs if e.get("run_id")}
+        | {f"send-{e['run_id']}" for e in keyed_runs if e.get("run_id")}
+    )
+    unkeyed_wake = any(name not in covered_wakes for name in raw_wake_names)
+    has_deferred = any(bool(e.get("deferred")) for e in keyed_runs)
+    keyed_ids = (
+        [e["run_id"] for e in keyed_runs if isinstance(e, dict) and e.get("run_id")]
+        if (keyed_runs and not unkeyed_wake and not has_deferred)
+        else None
+    )
     out["wake_consumed"] = _phase(out, sr, "wake", wake.consume, sr) or 0
     try:
         cfg = autopilot_config.load(sr)
@@ -4060,10 +4217,12 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
     _phase(out, sr, "defaults", _apply_defaults, sr, ctx, now, out)
     _phase(out, sr, "expire_notices", _expire_notices, sr, cfg, now, out)
     if out["enabled"]:
-        _phase(out, sr, "answers", _answered_waits, sr, store, out)
-        _phase(out, sr, "questions", _answered_questions, sr, store, items, out)
-        _phase(out, sr, "messages", _messages, sr, store, out)
-        _phase(out, sr, "interrupted", _interrupted, sr, store, items, cfg, out, sched_cfg, now)
+        ok_answers = _phase(out, sr, "answers", _answered_waits, sr, store, out, keyed_ids)
+        ok_questions = _phase(out, sr, "questions", _answered_questions, sr, store, items, out, keyed_ids)
+        ok_messages = _phase(out, sr, "messages", _messages, sr, store, out, keyed_ids)
+        ok_interrupted = _phase(out, sr, "interrupted", _interrupted, sr, store, items, cfg, out, sched_cfg, now)
+        if keyed_runs and ok_answers and ok_questions and ok_messages and ok_interrupted:
+            _phase(out, sr, "consume_wake_runs", _consume_handled_wakes, sr, store, keyed_runs)
         _phase(out, sr, "transient_retries", _transient_retries, sr, store, cfg, now, out)
         if not intake_only:
             _phase(out, sr, "intake_collect", _intake_collect, sr, cfg, now, out, intake_collect)
@@ -4138,34 +4297,112 @@ def _control_row(sr: Path, run_id: str) -> tuple[RunStore, dict]:
 
 
 def send(state_root: Path | str, run_id: str, text: str) -> dict:
-    """Queue a free-text message for a run; the tick delivers it by resume once the run has stopped.
+    """Queue a free-text message for a run, or re-queue a settled (`done`/`ready`) run for follow-up.
 
-    Never touches a live process. Accepted while the run is queued, running, waiting (not on a
-    person), interrupted, ready or manual. Refused: a `done` or `failed` run (over), a run waiting
-    on a person (answer the HITL item with `hitl answer`) and a stopped run whose worktree is gone
-    or off its branch (it cannot be resumed). The message file is named by the hash of the text, so
-    the same text sent again before delivery is queued once.
+    Never touches a live or unverifiable process on a settled run. Accepted while the run is queued,
+    running, waiting (not on a person), interrupted, ready, manual, or `done` (when a resumable
+    session and intact worktree exist). Refused: a `failed` run, an abandoned/released run, a `done`
+    run without a resumable session/worktree, a run waiting on a person (answer via `hitl answer`),
+    and a stopped/settled run whose worktree is missing/moved or whose process is live/unverifiable.
     """
     sr = Path(state_root)
     if not text.strip():
         raise AutopilotError("--text is empty", "usage")
-    _store, row = _control_row(sr, run_id)
-    if row["status"] in ("done", "failed"):
+    store, row = _control_row(sr, run_id)
+    sa = _sa(row)
+    ap = _ap(sa)
+    custody = ap.get("custody")
+    if custody in ("abandoned", "releasing", "released"):
+        raise AutopilotError(f"{run_id} is {custody}; cannot send a follow-up message", "invalid")
+    if row["status"] == "failed":
         raise AutopilotError(f"{run_id} is {row['status']}; a finished run takes no message", "invalid")
+    if row["status"] == "done":
+        if not _session(row) or not row.get("worktree"):
+            raise AutopilotError(f"{run_id} is {row['status']}; a finished run takes no message", "invalid")
+        if _effective_liveness(row) != "exited":
+            raise AutopilotError(
+                f"{run_id} process is live or unverifiable; cannot send follow-up", "invalid"
+            )
+    if row["status"] == "ready" and _effective_liveness(row) != "exited":
+        raise AutopilotError(
+            f"{run_id} process is live or unverifiable; cannot send follow-up", "invalid"
+        )
     if row["status"] == "waiting" and row.get("wait_reason") == "human":
         raise AutopilotError(f"{run_id} is waiting on a person; answer its HITL item with `hitl answer`",
                              "invalid")
-    if row["status"] in ("waiting", "interrupted", "ready", "manual") and _head_code(row):
+    if row["status"] in ("waiting", "interrupted", "ready", "manual", "done") and _head_code(row):
         raise AutopilotError(f"{run_id} cannot be resumed: its worktree is missing or off its branch "
                              f"({_head_code(row)})", "invalid")
     key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-    adopted = {str(p) for p in (_ap(_sa(row)).get("delivering") or [])} if row.get("pid") else set()
+    adopted = {str(p) for p in (ap.get("delivering") or [])} if row.get("pid") else set()
     waiting = [p for p in _inbox(sr, run_id).glob(f"{key}-*.msg") if str(p) not in adopted]
     duplicate = bool(waiting)  # a copy the launcher already adopted is delivered: this is a new message
+    msg_path = _inbox(sr, run_id) / f"{key}-{time.time_ns()}.msg"
     if not duplicate:
-        _write_private(_inbox(sr, run_id) / f"{key}-{time.time_ns()}.msg", text)
+        _write_private(msg_path, text)
+
+    def _rollback_msg() -> None:
+        if not duplicate:
+            try:
+                msg_path.unlink()
+            except OSError:
+                pass
+
+    if row["status"] == "done":
+        msgs = _queued_messages(sr, run_id)
+        ap["follow_up"] = True
+        ap["follow_up_count"] = int(ap.get("follow_up_count") or 0) + 1
+        ap.pop("processed", None)
+        ap.pop("hold_messages", None)
+        ap.pop("save", None)
+        ap.pop("cleaned", None)
+        ap["resume"] = {
+            "prompt_file": _prompt_file(sr, f"{run_id}-followup", _resume_text(ap, *(t for _p, t in msgs))),
+            "reason": "follow_up",
+            "messages": [str(p) for p, _t in msgs],
+        }
+        if not store.transition(run_id, ["done"], "queued", wait_reason=None, resume_after=None,
+                                error_code=None, error_detail=None, retryable=False, start_args=sa,
+                                exclude_custody=("abandoned", "releasing", "released")):
+            _rollback_msg()
+            raise AutopilotError(f"{run_id} changed while queuing follow-up; look again", "invalid")
+        wake.drop(sr, f"send-{run_id}")
+        wake.drop_run(sr, run_id, token=key, source="run_send", wake_name=f"send-{run_id}")
+        return {
+            "run_id": run_id,
+            "status": "queued",
+            "from": "done",
+            "mode": "follow_up",
+            "session_id": _session(row),
+            "worktree": row.get("worktree"),
+            "queued": True,
+            "duplicate": duplicate,
+            "key": key,
+            "note": "follow-up queued; delivered by the next tick",
+        }
+
+    if row["status"] == "ready":
+        if not store.mark_ready_follow_up(run_id):
+            _rollback_msg()
+            raise AutopilotError(f"{run_id} changed state while queuing follow-up; look again", "invalid")
+        wake.drop(sr, f"send-{run_id}")
+        wake.drop_run(sr, run_id, token=key, source="run_send", wake_name=f"send-{run_id}")
+        return {
+            "run_id": run_id,
+            "status": "ready",
+            "mode": "follow_up",
+            "session_id": _session(row),
+            "worktree": row.get("worktree"),
+            "queued": True,
+            "duplicate": duplicate,
+            "key": key,
+            "note": "queued; delivered by the next tick",
+        }
+
     wake.drop(sr, f"send-{run_id}")
-    if _ap(_sa(row)).get("hold_messages"):
+    wake.drop_run(sr, run_id, token=key, source="run_send", wake_name=f"send-{run_id}")
+
+    if ap.get("hold_messages"):
         note = ("queued but held after a failed delivery; `run retry` (manual or interrupted runs) or the "
                 "next resume delivers it")
     elif row["status"] in ("queued", "running"):
@@ -4182,17 +4419,22 @@ def retry(state_root: Path | str, run_id: str) -> dict:
     A run that never started its session is started again. Quota `attempts` are untouched; a run the
     crash-resume cap sent to manual (`resume_attempts`) gets that crash budget back, since a person
     asked for another go. Queued messages go along in the resume prompt. A run whose process is
-    still alive is refused (one writer per session).
+    live or unverifiable is refused (one writer per session).
     """
     sr = Path(state_root)
     store, row = _control_row(sr, run_id)
     if row["status"] not in RETRY_FROM:
         raise AutopilotError(f"{run_id} is {row['status']}; retry takes a run that is "
                              f"{', '.join(RETRY_FROM)}", "invalid")
-    if _alive(row):
-        raise AutopilotError(f"{run_id} still has a live process; `run stop` it first", "invalid")
     sa = _sa(row)
     ap = _ap(sa)
+    if ap.get("custody") in ("abandoned", "releasing", "released"):
+        raise AutopilotError(f"{run_id} is {ap['custody']}; cannot retry", "invalid")
+    lstate = _effective_liveness(row)
+    if lstate == "live":
+        raise AutopilotError(f"{run_id} still has a live process; `run stop` it first", "invalid")
+    if lstate == "unverifiable":
+        raise AutopilotError(f"{run_id} process liveness is unverifiable; refusing autonomous retry", "invalid")
     if ap.get("repro_done"):  # its result is on the item and its clone is gone
         ref = ap["repro"].get("alias") or ap["repro"]["id"]
         raise AutopilotError(f"{run_id} was the repro attempt of {ref}, whose result is already recorded; allow "
@@ -4213,7 +4455,8 @@ def retry(state_root: Path | str, run_id: str) -> dict:
     ap.pop("hold_messages", None)
     ap.pop("save", None)  # a kept folder may be saved when the run ends manual again
     if not store.transition(run_id, [row["status"]], "queued", wait_reason=None, resume_after=None,
-                            error_code=None, error_detail=None, retryable=False, start_args=sa):
+                            error_code=None, error_detail=None, retryable=False, start_args=sa,
+                            exclude_custody=("abandoned", "releasing", "released")):
         raise AutopilotError(f"{run_id} changed while retrying; look again", "invalid")
     wake.drop(sr, f"retry-{run_id}")
     return {"run_id": run_id, "from": row["status"], "status": "queued", "resume": "resume" in ap}
@@ -4223,12 +4466,12 @@ def _identity(pid: Any, started_at: Any) -> str:
     """Whether `pid` is the recorded process: "gone" (no such process, or another process now owns
     the pid), "ours" (the recorded start time matches) or "unknown" (it exists but there is no
     recorded or readable start time to compare, so it must not be signalled or assumed dead)."""
-    if not pid or not liveness.pid_exists(int(pid)):
+    state = liveness.check_process(int(pid) if pid else None, started_at)
+    if state == "exited":
         return "gone"
-    current = liveness.process_started_at(int(pid))
-    if not started_at or current is None:
+    if not started_at or state == "unverifiable":
         return "unknown"
-    return "ours" if current == started_at else "gone"
+    return "ours"
 
 
 def _signal(pid: int, sig: int) -> bool:
@@ -4256,55 +4499,337 @@ def _recorded(row: dict) -> list[tuple[int, Any]]:
     return [(int(pid), row.get("pid_started_at"))]
 
 
+def _wait_and_cleanup_launcher(store: RunStore, run_id: str, grace: float) -> tuple[list[int], list[int]]:
+    """Wait briefly for a verified launcher process to exit after stop, terminating it if it lingers."""
+    import signal
+    fresh = store.get_run(run_id) or {}
+    launcher = _ap(_sa(fresh)).get("launcher") or {}
+    l_pid = launcher.get("pid")
+    l_started = launcher.get("started_at")
+    if not l_pid or int(l_pid) == os.getpid():
+        return [], []
+    pid_int = int(l_pid)
+    if _identity(pid_int, l_started) != "ours":
+        return [], []
+    wait_grace = min(max(grace, 0.0), 2.0)
+    deadline = time.monotonic() + wait_grace
+    while time.monotonic() < deadline:
+        if _identity(pid_int, l_started) != "ours":
+            return [], []
+        time.sleep(0.02)
+    signalled: list[int] = []
+    killed: list[int] = []
+    if _identity(pid_int, l_started) == "ours" and _signal(pid_int, signal.SIGTERM):
+        signalled.append(pid_int)
+        kill_deadline = time.monotonic() + min(max(grace, 0.0), 1.0)
+        while time.monotonic() < kill_deadline:
+            if _identity(pid_int, l_started) != "ours":
+                return signalled, killed
+            time.sleep(0.02)
+        latest = store.get_run(run_id) or {}
+        agent_pid = latest.get("pid")
+        has_distinct_agent_pid = bool(agent_pid and int(agent_pid) != pid_int)
+        # Do not SIGKILL a launcher while `row.get("pid")` is still absent/unrecorded so its SIGTERM
+        # handler can finish killing and reaping any just-spawned agent child group.
+        if not has_distinct_agent_pid:
+            term_deadline = time.monotonic() + min(max(grace, 0.0), 2.0)
+            while time.monotonic() < term_deadline:
+                if _identity(pid_int, l_started) != "ours":
+                    return signalled, killed
+                latest = store.get_run(run_id) or {}
+                agent_pid = latest.get("pid")
+                if agent_pid and int(agent_pid) != pid_int:
+                    has_distinct_agent_pid = True
+                    break
+                time.sleep(0.02)
+        if has_distinct_agent_pid and _identity(pid_int, l_started) == "ours" and _signal(pid_int, signal.SIGKILL):
+            killed.append(pid_int)
+            # Wait briefly so waitpid/kernel cleanup completes before returning to an immediate `release`.
+            reap_deadline = time.monotonic() + 0.5
+            while time.monotonic() < reap_deadline and _identity(pid_int, l_started) == "ours":
+                time.sleep(0.02)
+    return signalled, killed
+
+
 def stop(state_root: Path | str, run_id: str, *, grace: float = 5.0) -> dict:
     """Stop a running run: mark it `manual` (code `stopped`), then SIGTERM its verified processes.
 
     A recorded process whose identity cannot be checked (no recorded or readable start time) is
-    not guessed at: the row stays `running` and the result says why (`stopped: false`). Otherwise
-    the row changes first, so the launcher's own end-state write finds it no longer `running`
+    not guessed at: the row stays `running`, records `custody = "stop_unknown"` without claiming
+    exit, and the result says why (`stopped: false`). Otherwise the row changes first, recording
+    `custody = "stopped"`, so the launcher's own end-state write finds it no longer `running`
     (and the launcher kills the agent group it has just spawned when its pid write is refused); the
-    row is then re-read for an agent pid recorded in the meantime. The launcher is never signalled. SIGKILL follows after `grace`
-    seconds for any process still ours. A run that is not running is a no-op.
+    row is then re-read for an agent pid recorded in the meantime. After agent processes exit, any
+    lingering verified launcher process is waited on briefly and signalled if still live so an
+    immediate `run release` succeeds without a race. SIGKILL follows after `grace` seconds for any
+    process still ours. A run that is not running is a no-op.
     """
     import signal
     sr = Path(state_root)
     store, row = _control_row(sr, run_id)
     if row["status"] != "running":
         return {"run_id": run_id, "stopped": False, "status": row["status"],
+                "custody": _ap(_sa(row)).get("custody"),
                 "message": f"{run_id} is {row['status']}, not running; nothing to stop"}
     states = {(p, t): _identity(p, t) for p, t in _recorded(row)}
     unknown = sorted({p for (p, _t), st in states.items() if st == "unknown"})
     if unknown:
-        return {"run_id": run_id, "stopped": False, "status": "running", "unverified": unknown,
+        store.merge_autopilot(run_id, _ap(_sa(row)).get("nonce"), custody="stop_unknown")
+        return {"run_id": run_id, "stopped": False, "status": "running", "custody": "stop_unknown",
+                "unverified": unknown,
                 "message": f"cannot verify process {unknown} (no readable start time); the run was left as it is"}
     sa = _sa(row)
-    _ap(sa)["processed"] = "manual"  # the tick must not open a manual-run item for a stop the owner asked for
+    ap = _ap(sa)
+    ap["processed"] = "manual"  # the tick must not open a manual-run item for a stop the owner asked for
+    ap["custody"] = "stopped"
+    ap["stopped_at"] = _iso(_utcnow())
     if not store.transition(run_id, ["running"], "manual", error_code="stopped", error_detail="stopped by run stop",
                             wait_reason=None, resume_after=None, start_args=sa):
         return {"run_id": run_id, "stopped": False, "status": (store.get_run(run_id) or {}).get("status"),
                 "message": f"{run_id} changed state while stopping; look again"}
-    ours = {(p, t) for (p, t), st in states.items() if st == "ours"}
+    ours = {(p, t): None for (p, t), st in states.items() if st == "ours"}
+    ours_set = set(ours)
     signalled: list[int] = []
-    for p, _t in sorted(ours):
+    for p, _t in sorted(ours_set):
         if _signal(p, signal.SIGTERM):
             signalled.append(p)
     deadline = time.monotonic() + grace
     while True:
         fresh = store.get_run(run_id) or {}
         for p, t in _recorded(fresh):  # an agent pid the launcher recorded while we were stopping
-            if (p, t) not in ours and _identity(p, t) == "ours":
-                ours.add((p, t))
+            if (p, t) not in ours_set and _identity(p, t) == "ours":
+                ours_set.add((p, t))
                 if _signal(p, signal.SIGTERM):
                     signalled.append(p)
-        if time.monotonic() >= deadline or not any(_identity(p, t) == "ours" for p, t in ours):
+        if time.monotonic() >= deadline or not any(_identity(p, t) == "ours" for p, t in ours_set):
             break
         time.sleep(0.1)
     killed = []
-    for p, t in sorted(ours):
+    for p, t in sorted(ours_set):
         if _identity(p, t) == "ours" and _signal(p, signal.SIGKILL):
             killed.append(p)
-    return {"run_id": run_id, "stopped": True, "status": "manual", "error_code": "stopped",
-            "signalled": signalled, "killed": killed}
+    launcher_signalled, launcher_killed = _wait_and_cleanup_launcher(store, run_id, grace)
+    fresh = store.get_run(run_id) or {}
+    for p, t in _recorded(fresh):
+        if (p, t) not in ours_set and _identity(p, t) == "ours":
+            ours_set.add((p, t))
+            if _signal(p, signal.SIGKILL):
+                killed.append(p)
+    return {
+        "run_id": run_id, "stopped": True, "status": "manual", "error_code": "stopped",
+        "custody": "stopped", "signalled": signalled, "killed": killed,
+        **({"launcher_signalled": launcher_signalled} if launcher_signalled else {}),
+        **({"launcher_killed": launcher_killed} if launcher_killed else {}),
+    }
+
+
+def abandon(state_root: Path | str, run_id: str, *, reason: str = "", now: dt.datetime | None = None) -> dict:
+    """Fence a run assignment as `abandoned` (`status="manual"`) without killing any process or claiming exit.
+
+    Refuses if the run is already finished (`done`, `ready`, `failed`) or `released`.
+    """
+    sr = Path(state_root)
+    store, row = _control_row(sr, run_id)
+    sa = _sa(row)
+    ap = _ap(sa)
+    custody = ap.get("custody")
+    if custody in ("releasing", "released") or row["status"] in ("done", "ready", "failed"):
+        raise AutopilotError(
+            f"{run_id} is {custody or row['status']}; cannot abandon a finished or released run",
+            "invalid",
+        )
+    if custody == "abandoned" and row["status"] == "manual":
+        return {
+            "run_id": run_id,
+            "abandoned": True,
+            "already_abandoned": True,
+            "from": "manual",
+            "status": "manual",
+            "custody": "abandoned",
+            "reason": ap.get("abandon_reason"),
+            "abandoned_at": ap.get("abandoned_at"),
+        }
+    ts = _iso(now or _utcnow())
+    reason_text = reason.strip() if isinstance(reason, str) else ""
+    prev = row["status"]
+    ap["custody"] = "abandoned"
+    ap["abandoned_at"] = ts
+    ap["processed"] = "manual"
+    if reason_text:
+        ap["abandon_reason"] = reason_text
+    if prev == "waiting":
+        ok = store.mark_manual(
+            run_id, "waiting", wait_reason=None, resume_after=None,
+            error_code="abandoned", error_detail="abandoned", start_args=sa,
+            exclude_custody=("releasing", "released"),
+        )
+    else:
+        ok = store.transition(
+            run_id, [prev], "manual", wait_reason=None, resume_after=None,
+            error_code="abandoned", error_detail="abandoned", start_args=sa,
+            exclude_custody=("releasing", "released"),
+        )
+    if not ok:
+        raise AutopilotError(f"{run_id} changed state while abandoning; look again", "invalid")
+    return {
+        "run_id": run_id,
+        "abandoned": True,
+        "already_abandoned": False,
+        "from": prev,
+        "status": "manual",
+        "custody": "abandoned",
+        "reason": reason_text or None,
+        "abandoned_at": ts,
+    }
+
+
+def release(state_root: Path | str, run_id: str, *, now: dt.datetime | None = None, reader: Any = None) -> dict:
+    """Post-settlement cleanup for a finished, settled, or abandoned run.
+
+    Verifies `check_process() == "exited"` first (refuses with `live_or_unverifiable` otherwise),
+    atomically fences custody as `'releasing'` before snapshot save/cleanup, verifies no unsaved work
+    or runs snapshot save if the worktree exists (failing closed on git verification errors), marks
+    `start_args.autopilot.custody = "released"`, and is idempotent (`already_released`).
+    """
+    sr = Path(state_root)
+    store, row = _control_row(sr, run_id)
+    sa = _sa(row)
+    ap = _ap(sa)
+    prev_custody = ap.get("custody")
+    if prev_custody == "released":
+        return {
+            "run_id": run_id,
+            "released": True,
+            "already_released": True,
+            "status": row["status"],
+            "custody": "released",
+            "released_at": ap.get("released_at"),
+            "save": ap.get("save"),
+        }
+    if prev_custody == "releasing":
+        raise AutopilotError(
+            f"{run_id} is already releasing",
+            "invalid",
+            reason="releasing",
+        )
+    current_boot = liveness.boot_time(reader)
+    recorded_boot = row.get("boot_time")
+    launcher = ap.get("launcher") or {}
+    for proc_pid, proc_started in ((row.get("pid"), row.get("pid_started_at")),
+                                   (launcher.get("pid"), launcher.get("started_at"))):
+        if proc_pid and liveness.check_process(
+            proc_pid, proc_started, recorded_boot=recorded_boot, current_boot=current_boot
+        ) != "exited":
+            raise AutopilotError(
+                f"{run_id} cannot be released: live_or_unverifiable",
+                "live_or_unverifiable",
+                reason="live_or_unverifiable",
+            )
+    expected_status = row["status"]
+    if expected_status in ("queued", "running", "waiting", "interrupted"):
+        raise AutopilotError(
+            f"{run_id} is {expected_status}; only finished, settled, or abandoned runs can be released",
+            "invalid",
+            reason="not_settled",
+        )
+    if not store.claim_release(run_id, expected_status):
+        fresh = store.get_run(run_id) or {}
+        fresh_custody = _ap(_sa(fresh)).get("custody")
+        if fresh_custody == "released":
+            return {
+                "run_id": run_id,
+                "released": True,
+                "already_released": True,
+                "status": fresh.get("status"),
+                "custody": "released",
+                "released_at": _ap(_sa(fresh)).get("released_at"),
+                "save": _ap(_sa(fresh)).get("save"),
+            }
+        raise AutopilotError(
+            f"{run_id} changed state while claiming release ({fresh_custody or fresh.get('status')})",
+            "invalid",
+            reason="releasing" if fresh_custody == "releasing" else "state_changed",
+        )
+    ts = _iso(now or _utcnow())
+    wt = row.get("worktree")
+    brought_back = expected_status in ("ready", "done")
+    try:
+        if wt and Path(wt).exists():
+            entries = _repo_entries(row, ap)
+            if _inside(sr, wt) and entries:
+                gone = _remove_clone(
+                    sr, row, ap, {"warnings": []},
+                    lambda: None,
+                    episode=f"release:{run_id}",
+                    brought_back=brought_back,
+                )
+                if not gone or (ap.get("save") or {}).get("state") == "kept":
+                    reason = (ap.get("save") or {}).get("reason") or "save_failed"
+                    raise AutopilotError(
+                        f"{run_id}: unsaved work could not be saved ({reason})",
+                        "invalid",
+                        reason=reason,
+                    )
+                ap["cleaned"] = True
+            elif entries:
+                try:
+                    save_res = _save_work(row, ap, brought_back=brought_back)
+                    ap["save"] = {**save_res, "episode": f"release:{run_id}", "at": ts}
+                except Exception as exc:  # noqa: BLE001
+                    code = exc.code if isinstance(exc, _SaveError) else "save_failed"
+                    raise AutopilotError(
+                        f"{run_id}: unsaved work could not be saved ({code})",
+                        "invalid",
+                        reason=code,
+                    ) from exc
+            elif (Path(wt) / ".git").exists():
+                base_sha = ap.get("base")
+                obs = run_outcome.verify_observed_handoff(wt, base_sha)
+                if obs.get("error") and (obs["error"] != "no_base_sha" or base_sha not in (None, "")):
+                    raise AutopilotError(
+                        f"{run_id}: git verification failed ({obs['error']})",
+                        "invalid",
+                        reason=obs["error"],
+                    )
+                if obs.get("dirty_files"):
+                    try:
+                        save_res = _save_clone_work(run_id, wt, wt, brought_back=True)
+                        ap["save"] = {**save_res, "episode": f"release:{run_id}", "at": ts}
+                    except Exception as exc:  # noqa: BLE001
+                        code = exc.code if isinstance(exc, _SaveError) else "unsaved_work"
+                        raise AutopilotError(
+                            f"{run_id}: unsaved work in {wt} could not be saved ({code})",
+                            "invalid",
+                            reason=code,
+                        ) from exc
+                else:
+                    ap.setdefault("save", {"state": "nothing", "episode": f"release:{run_id}", "at": ts})
+            else:
+                ap.setdefault("save", {"state": "nothing", "episode": f"release:{run_id}", "at": ts})
+        else:
+            ap.setdefault("save", {"state": "nothing", "episode": f"release:{run_id}", "at": ts})
+        ap["custody"] = "released"
+        ap["released_at"] = ts
+        ap["phase"] = "settled"
+        ap["processed"] = expected_status
+        if not store.finish_release(run_id, expected_status, sa):
+            raise AutopilotError(
+                f"{run_id} changed state while finalizing release",
+                "invalid",
+                reason="state_changed",
+            )
+    except Exception:
+        store.revert_release(run_id, expected_status, prev_custody)
+        raise
+    return {
+        "run_id": run_id,
+        "released": True,
+        "already_released": False,
+        "status": expected_status,
+        "custody": "released",
+        "released_at": ts,
+        "save": ap.get("save"),
+    }
 
 
 # -- status (read-only) ---------------------------------------------------------------------------

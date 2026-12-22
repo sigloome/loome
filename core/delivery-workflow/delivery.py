@@ -553,41 +553,57 @@ def build_parser() -> argparse.ArgumentParser:
 
     rp = sub.add_parser("run", help="scheduled runs on a quota pool, with auto-continue")
     rsub = rp.add_subparsers(dest="rcmd", required=True)
-    s = rsub.add_parser("start", help="pick a pool, start a headless run, record it; a quota stop becomes waiting")
-    s.add_argument("--task-type", help="task type (see delivery.scheduling.task_types)")
-    s.add_argument("--kind", help="intake kind, mapped by kind_task_type")
-    s.add_argument("--cwd", required=True, help="working directory (the run's worktree)")
-    s.add_argument("--prompt-file", required=True, help="file holding the prompt")
-    s.add_argument("--scheduled", action="store_true",
-                   help="run a standalone timer chore in its own bounded slot, outside development")
-    s.add_argument("--intake", help="intake reference the run belongs to")
-    s.add_argument("--issue", help="issue reference the run worktree binds to")
-    s.add_argument("--iteration", help="iteration reference the run worktree binds to")
-    s.add_argument("--adhoc", action="store_true", help="explicitly mark a maintenance run without issue/intake binding")
-    s.add_argument("--require-binding", action="store_true",
-                   help="refuse to start unless --intake, --issue, --iteration, or --adhoc is given")
-    s.add_argument("--pool", help="use this pool instead of selecting one")
-    s.add_argument("--impl-host", help="host of the implementer, for cross-host review")
-    s.add_argument("--tools", default="", help="comma-separated tools for the run")
-    s.add_argument("--write", action=argparse.BooleanOptionalAction, default=None,
-                   help="may the run edit files (default: yes for implement and chore, else no)")
-    s.add_argument("--timeout", type=int, help="seconds before the run is killed (default 3600)")
-    s.add_argument("--out", help="write the agent's final text to this file (e.g. an off-host review)")
-    s.add_argument("--dry-run", action="store_true", help="show the choice; start nothing, write nothing")
-    s.add_argument("--run-id", help="adopt this running row (the autopilot tick claims it first)")
-    s.add_argument("--nonce", help="the launch nonce the tick stored on that row (required with --run-id)")
+    for rcmd, rhelp in (
+        ("start", "pick a pool, start a headless run, record it; a quota stop becomes waiting"),
+        ("create", "enqueue a run (or DAG node) in queued status without launching immediately"),
+    ):
+        s = rsub.add_parser(rcmd, help=rhelp)
+        s.add_argument("--task-type", help="task type (see delivery.scheduling.task_types)")
+        s.add_argument("--kind", help="intake kind, mapped by kind_task_type")
+        s.add_argument("--cwd", required=True, help="working directory (the run's worktree)")
+        s.add_argument("--prompt-file", required=True, help="file holding the prompt")
+        s.add_argument("--scheduled", action="store_true",
+                       help="run a standalone timer chore in its own bounded slot, outside development")
+        s.add_argument("--intake", help="intake reference the run belongs to")
+        s.add_argument("--issue", help="issue reference the run worktree binds to")
+        s.add_argument("--iteration", help="iteration reference the run worktree binds to")
+        s.add_argument("--adhoc", action="store_true",
+                       help="explicitly mark a maintenance run without issue/intake binding")
+        s.add_argument("--require-binding", action="store_true",
+                       help="refuse to start unless --intake, --issue, --iteration, or --adhoc is given")
+        s.add_argument("--pool", help="use this pool instead of selecting one")
+        s.add_argument("--impl-host", help="host of the implementer, for cross-host review")
+        s.add_argument("--tools", default="", help="comma-separated tools for the run")
+        s.add_argument("--write", action=argparse.BooleanOptionalAction, default=None,
+                       help="may the run edit files (default: yes for implement and chore, else no)")
+        s.add_argument("--timeout", type=int, help="seconds before the run is killed (default 3600)")
+        s.add_argument("--deps", action="append", default=[],
+                       help="upstream dependency run_id(s) (comma-separated or repeated)")
+        s.add_argument("--parent-run", help="optional parent run_id for intra-run DAG grouping")
+        if rcmd == "start":
+            s.add_argument("--out", help="write the agent's final text to this file (e.g. an off-host review)")
+            s.add_argument("--dry-run", action="store_true", help="show the choice; start nothing, write nothing")
+            s.add_argument("--run-id", help="adopt this running row (the autopilot tick claims it first)")
+            s.add_argument("--nonce", help="the launch nonce the tick stored on that row (required with --run-id)")
+            s.add_argument("--enqueue", action="store_true",
+                           help="create the row as queued without launching immediately")
     s = rsub.add_parser("resume", help="resume a running row's session with a prompt (the autopilot tick claims it)")
     s.add_argument("--run-id", required=True)
     s.add_argument("--nonce", required=True, help="the launch nonce the tick stored on that row")
     s.add_argument("--prompt-file", required=True, help="file holding the resume prompt")
-    s.add_argument("--reason", help="why the tick resumes it (crash, answer, message, retry); only "
+    s.add_argument("--reason", help="why the tick resumes it (crash, answer, message, retry, follow_up); only "
                                     "crash is checked against the pool's health")
     s = rsub.add_parser("resume-due", help="resume one due quota-waiting run in its pinned pool and session")
     s.add_argument("--dry-run", action="store_true", help="list what is due; resume nothing")
-    s = rsub.add_parser("send", help="queue a message for a run; the tick resumes it with the text once it has stopped")
+    s = rsub.add_parser("send", help="queue a message or follow-up continuation for a run (including settled runs)")
     s.add_argument("run_id")
     s.add_argument("--text", required=True, help="the message (the same text sent twice before delivery is queued once)")
     s = rsub.add_parser("stop", help="stop a running run (verified pid and start time) and mark it manual; no-op otherwise")
+    s.add_argument("run_id")
+    s = rsub.add_parser("abandon", help="fence a run assignment as abandoned without killing its process")
+    s.add_argument("run_id")
+    s.add_argument("--reason", default="", help="reason for abandoning the run")
+    s = rsub.add_parser("release", help="post-settlement cleanup for a finished, settled, or abandoned run")
     s.add_argument("run_id")
     s = rsub.add_parser("retry", help="re-queue a failed, manual or interrupted run for the tick to resume")
     s.add_argument("run_id")

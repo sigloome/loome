@@ -54,11 +54,34 @@ def pid_exists(pid: int | None) -> bool:
     return True
 
 
+PROCESS_STATES = ("live", "exited", "unverifiable")
+
+
+def check_process(
+    pid: int | None,
+    started_at: str | None,
+    *,
+    recorded_boot: str | None = None,
+    current_boot: str | None = None,
+) -> str:
+    """Tri-state liveness check returning 'live', 'exited', or 'unverifiable'.
+
+    Unlike `same_process`, an unreadable start time for a recorded `started_at` returns
+    'unverifiable' rather than conflating uncertainty with 'live'.
+    """
+    if not pid or not pid_exists(pid):
+        return "exited"
+    if recorded_boot and current_boot and recorded_boot != current_boot:
+        return "exited"
+    if started_at:
+        current = process_started_at(pid)
+        if current is None:
+            return "unverifiable"
+        if current != started_at:
+            return "exited"
+    return "live"
+
+
 def same_process(pid: int | None, started_at: str | None) -> bool:
     """True when `pid` is alive and, if a start time was recorded, still has that start time."""
-    if not pid_exists(pid):
-        return False
-    if not started_at:
-        return True  # nothing recorded to compare with
-    current = process_started_at(pid)
-    return current is None or current == started_at
+    return check_process(pid, started_at) != "exited"
