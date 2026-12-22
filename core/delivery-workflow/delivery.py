@@ -1663,14 +1663,15 @@ def _resolve_trusted_origin(
                 if so.get("conversation_type") != validated_origin.get("conversation_type"):
                     continue
                 conv_type = so.get("conversation_type")
+                has_conv_id = bool(validated_origin.get("conversation_id"))
                 if conv_type == "direct":
                     if (
-                        so.get("conversation_id") == validated_origin.get("conversation_id")
+                        (has_conv_id and so.get("conversation_id") == validated_origin.get("conversation_id"))
                         or (validated_origin.get("actor_id") and so.get("actor_id") == validated_origin.get("actor_id"))
                     ):
                         matched_origin = so
                         break
-                elif so.get("conversation_id") == validated_origin.get("conversation_id"):
+                elif has_conv_id and so.get("conversation_id") == validated_origin.get("conversation_id"):
                     matched_origin = so
                     break
             if matched_origin is not None:

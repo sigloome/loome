@@ -848,7 +848,7 @@ class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
             "target": "origin", "mode": "auto", "delivery": "relay",
         }]
         res_o_relay = callbacks_mod.emit_event(
-            conf_deliv, db, self.state_root, "intake.done", intake_item=o_relay_item, auto_sender=_fake_sender,
+            conf_deliv, db, self.state_root, "intake.done", intake_item=o_relay_item, sender=_fake_sender,
         )
         n_o_relay = next(e for e in res_o_relay["fired"] if e["kind"] == "notify")
         self.assertEqual(n_o_relay["status"], "queued")
@@ -885,7 +885,7 @@ class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
             "mode": "auto", "delivery": "relay",
         }]
         res_a_relay = callbacks_mod.emit_event(
-            conf_deliv, db, self.state_root, "intake.done", intake_item=a_relay_item, auto_sender=_fake_sender,
+            conf_deliv, db, self.state_root, "intake.done", intake_item=a_relay_item, sender=_fake_sender,
         )
         n_a_relay = next(e for e in res_a_relay["fired"] if e["kind"] == "notify")
         self.assertEqual(n_a_relay["status"], "queued")
@@ -937,7 +937,7 @@ class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
 
         emit_res = callbacks_mod.emit_event(
             conf_obj, db, self.state_root, "intake.done",
-            intake_item=loaded_b, auto_sender=_boom_sender,
+            intake_item=loaded_b, sender=_boom_sender,
         )
         n_fired = next(e for e in emit_res["fired"] if e["kind"] == "notify")
         a_fired = next(e for e in emit_res["fired"] if e["kind"] == "archive")
@@ -1024,6 +1024,147 @@ class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
         fake_user = common_mod.Scope("user", self.home / "fake_home", fake_root)
         errs = sync_mod._sync_sent_receipts_to_handoff(fake_user, sr_cross)
         self.assertTrue(any("symlink" in e for e in errs))
+
+        # 6. `create_draft` dedupes `queued` drafts, `reject_draft` forbids `queued`, and `_dispatch_notify` respects `queued`.
+        hcfg_q = {"allowed_targets": {"adapters": ["gitlab"], "repos": ["group/proj"]}}
+        dq = handoff_drafts.create_draft(
+            self.state_root,
+            adapter="gitlab", target_kind="issue", target="group/proj#93",
+            body="Queued draft test", idempotency_key="idem:queued-93", handoff_cfg=hcfg_q,
+        )
+        handoff_drafts.mark_draft_queued(self.state_root, dq["id"], relay_id="cr-q93", confirmed_by="policy:auto")
+        dq_reuse = handoff_drafts.create_draft(
+            self.state_root,
+            adapter="gitlab", target_kind="issue", target="group/proj#93",
+            body="Queued draft retry", idempotency_key="idem:queued-93", handoff_cfg=hcfg_q,
+        )
+        self.assertTrue(dq_reuse.get("reused"))
+        self.assertEqual(dq_reuse["id"], dq["id"])
+        self.assertEqual(dq_reuse["status"], "queued")
+        with self.assertRaises(handoff_drafts.HandoffError) as rej_ctx:
+            handoff_drafts.reject_draft(self.state_root, dq["id"], reason="too late")
+        self.assertEqual(rej_ctx.exception.code, "state")
+
+        gl_q_item = self.ok(
+            "intake", "add", "--source", "gitlab", "--ref", "group/proj#93",
+            "--title", "Already queued notify", "--requester", "bob", "--kind", "chore",
+        )
+        gl_q_loaded, _ = intake_mod.Intake(db, conf_obj.project, None, delivery_cfg=conf_obj.delivery).load(gl_q_item["id"])
+        disp_q = callbacks_mod._dispatch_notify(
+            self.state_root,
+            cb={"id": "cb-gitlab-completion", "kind": "notify", "adapter": "gitlab", "mode": "auto"},
+            eff_mode="auto",
+            event_name="intake.done",
+            idem="idem:queued-93",
+            ts="2026-12-22T12:00:00Z",
+            item=gl_q_loaded,
+            iteration_rec=None,
+            adapter_name="gitlab",
+            target_kind="issue",
+            target_val="group/proj#93",
+            title="",
+            body="Queued draft test",
+            trust_zone="internal_git",
+            mentions=[],
+            channel_origin=None,
+            handoff_cfg=hcfg_q,
+            delivery_cfg=conf_obj.delivery,
+            sender=_fake_sender,
+        )
+        self.assertEqual(disp_q["status"], "queued")
+        self.assertEqual(disp_q["relay_id"], "cr-q93")
+        self.assertEqual(sent_calls, [])
+
+        # 7. `list_archive()` preserves `blocked` status while backing draft stays `pending`, then updates on `sent`.
+        sr_arch = self.home / "arch_blocked_sr"
+        blk_draft = handoff_drafts.create_draft(
+            sr_arch,
+            adapter="dingtalk", target_kind="group", target="cid-stranger",
+            body="Blocked body", idempotency_key="idem:blk-1",
+            handoff_cfg={"allow_origin_targets": False, "allowed_targets": {"adapters": ["dingtalk"], "groups": ["cid-allowed"]}},
+        )
+        callbacks_mod._append_archive_entry(sr_arch, {
+            "archive_id": "ar-blk-1",
+            "idempotency_key": "intake.done:IN-blk:cb-builtin-owner-archive",
+            "at": "2026-12-22T12:05:00Z",
+            "event": "intake.done",
+            "callback_id": "cb-builtin-owner-archive",
+            "intake_id": "IN-blk",
+            "title": "Blocked archive entry",
+            "source": "bot",
+            "callbacks": [{"callback_id": "cb-builtin-origin-notify", "kind": "notify", "status": "blocked", "draft_id": blk_draft["id"]}],
+        })
+        arch_blk = callbacks_mod.list_archive(sr_arch)
+        self.assertEqual(arch_blk[0]["callbacks"][0]["status"], "blocked")
+        handoff_drafts.record_external_receipt(
+            sr_arch,
+            adapter="dingtalk", target_kind="group", target="cid-stranger",
+            idempotency_key="idem:blk-1", draft_id=blk_draft["id"], external_ref="blk-sent-1",
+        )
+        arch_unblk = callbacks_mod.list_archive(sr_arch)
+        self.assertEqual(arch_unblk[0]["callbacks"][0]["status"], "sent")
+
+        # 8. `_resolve_trusted_origin` never matches direct origins with `None == None` when both omit `conversation_id`.
+        d_item = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "bot:direct-noid",
+            "--title", "Direct no conv_id guard", "--requester", "bob", "--kind", "chore",
+        )
+        db.update(d_item["id"], {"channel_origin": {"adapter": "dingtalk", "conversation_type": "direct", "actor_id": "u-stored"}})
+        import delivery as delivery_mod  # noqa: PLC0415
+        caller_no_conv = json.dumps({"adapter": "dingtalk", "conversation_type": "direct", "actor_id": "u-other"})
+        matched_none, _, _ = delivery_mod._resolve_trusted_origin(
+            db, conf_obj.project, d_item["id"], caller_no_conv, delivery_cfg=conf_obj.delivery,
+        )
+        self.assertIsNone(matched_none)
+        caller_match_actor = json.dumps({"adapter": "dingtalk", "conversation_type": "direct", "actor_id": "u-stored"})
+        matched_actor, _, _ = delivery_mod._resolve_trusted_origin(
+            db, conf_obj.project, d_item["id"], caller_match_actor, delivery_cfg=conf_obj.delivery,
+        )
+        self.assertEqual((matched_actor or {}).get("actor_id"), "u-stored")
+
+        # 9. `backfill_completed` forwards per-callback `delivery` ("local" blocks relay_fallback; "relay" routes to relay).
+        cfg_bf = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_bf["delivery"]["callbacks"] = {"mode": "auto"}
+        cfg_bf["delivery"]["handoff"] = {
+            "allow_origin_targets": True,
+            "allowed_targets": {"adapters": ["gitlab"], "repos": ["group/proj"]},
+            "relay_fallback": True,
+        }
+        self.write_config(cfg_bf)
+        conf_bf = cfg_mod.Config(
+            self.cfg_path, json.loads(self.cfg_path.read_text(encoding="utf-8")), self.root,
+        )
+        sr_bf = self.home / "bf_delivery_sr"
+        bf_local = self.ok(
+            "intake", "add", "--source", "gitlab", "--ref", "group/proj#94",
+            "--title", "Backfill delivery local", "--requester", "bob", "--kind", "chore",
+        )
+        self.ok("intake", "decide", bf_local["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        self.ok("intake", "complete", bf_local["id"], "--by", "alice", "--result", "Done")
+        db.update(bf_local["id"], {"callbacks": [{
+            "id": "cb-gitlab-completion", "kind": "notify", "adapter": "gitlab",
+            "target_kind": "issue", "target": "group/proj#94", "on": ["intake.done"],
+            "mode": "auto", "delivery": "local",
+        }]})
+        bf_local_loaded, _ = intake_mod.Intake(db, conf_bf.project, None, delivery_cfg=conf_bf.delivery).load(bf_local["id"])
+        # Create deferred pending draft via emit_event (local suppresses relay_fallback).
+        em_loc = callbacks_mod.emit_event(conf_bf, db, sr_bf, "intake.done", intake_item=bf_local_loaded)
+        self.assertEqual(next(e for e in em_loc["fired"] if e["kind"] == "notify")["status"], "drafted")
+        # Flush with backfill_completed(auto_deliver=True): delivery="local" MUST NOT route to relay!
+        res_bf_loc = callbacks_mod.backfill_completed(conf_bf, db, sr_bf, create_drafts=True, auto_deliver=True)
+        self.assertEqual([d for d in res_bf_loc["delivered"] if d["id"] == bf_local["id"]], [])
+        self.assertEqual(callback_relay.list_relay(sr_bf, status="all", intake_id=bf_local["id"]), [])
+        # Switch callback `delivery` to `"relay"` -> backfill_completed flushes deferred draft to relay!
+        db.update(bf_local["id"], {"callbacks": [{
+            "id": "cb-gitlab-completion", "kind": "notify", "adapter": "gitlab",
+            "target_kind": "issue", "target": "group/proj#94", "on": ["intake.done"],
+            "mode": "auto", "delivery": "relay",
+        }]})
+        res_bf_rel = callbacks_mod.backfill_completed(conf_bf, db, sr_bf, create_drafts=True, auto_deliver=True)
+        bf_rel_delivered = [d for d in res_bf_rel["delivered"] if d["id"] == bf_local["id"]]
+        self.assertEqual(len(bf_rel_delivered), 1)
+        self.assertEqual(bf_rel_delivered[0]["status"], "queued")
+        self.assertTrue(bf_rel_delivered[0]["relay_id"].startswith("cr-"))
 
 
 if __name__ == "__main__":

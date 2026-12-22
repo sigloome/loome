@@ -381,21 +381,28 @@ def _merge_callback_conflict(repo: Path, rel: str) -> bool:
 
 def _sync_sent_receipts_to_handoff(user: Scope, state_root: Path) -> list[str]:
     """Reflect synced `sent` relay receipts into `<state-root>/handoff/sent.jsonl`."""
-    relay_mod_path = user.root / "core" / "handoff" / "relay.py"
-    if relay_mod_path.is_symlink():
-        return [f"{relay_mod_path}: refusing symlinked callback relay module"]
+    core_dir = user.root / "core"
+    handoff_dir = core_dir / "handoff"
+    relay_mod_path = handoff_dir / "relay.py"
+    for p in (core_dir, handoff_dir, relay_mod_path):
+        if p.is_symlink():
+            return [f"{p}: refusing symlinked callback relay path"]
     if not relay_mod_path.is_file():
         return []
-    import importlib.util  # noqa: PLC0415
-    wf_dir = str(relay_mod_path.parent)
-    root_str = str(user.root)
-    added_paths: list[str] = []
-    for p in (root_str, wf_dir):
-        if p not in sys.path:
-            sys.path.insert(0, p)
-            added_paths.append(p)
     try:
-        spec = importlib.util.spec_from_file_location("loome_sync_callback_relay", relay_mod_path)
+        resolved_root = user.root.resolve(strict=True)
+        resolved_mod = relay_mod_path.resolve(strict=True)
+    except OSError as exc:
+        return [f"cannot resolve callback relay module {relay_mod_path}: {exc}"]
+    if not resolved_mod.is_relative_to(resolved_root):
+        return [f"{relay_mod_path}: resolves outside loome root {user.root}"]
+    import importlib.util  # noqa: PLC0415
+    root_str = str(user.root)
+    added_root = root_str not in sys.path
+    if added_root:
+        sys.path.insert(0, root_str)
+    try:
+        spec = importlib.util.spec_from_file_location("loome_sync_callback_relay", resolved_mod)
         if spec is None or spec.loader is None:
             return [f"failed to load callback relay module from {relay_mod_path}"]
         mod = importlib.util.module_from_spec(spec)
@@ -413,9 +420,8 @@ def _sync_sent_receipts_to_handoff(user: Scope, state_root: Path) -> list[str]:
     except Exception as exc:  # noqa: BLE001 - surface error to sync problems without aborting other repos
         return [f"callback relay receipt sync failed: {exc}"]
     finally:
-        for p in added_paths:
-            if p in sys.path:
-                sys.path.remove(p)
+        if added_root and root_str in sys.path:
+            sys.path.remove(root_str)
 
 
 @contextmanager
@@ -1025,7 +1031,7 @@ def _unapplied(source: Path, user: Scope) -> list[str]:
 
 
 def _dirty_non_records(repo: Path) -> list[str] | None:
-    """Uncommitted tracked or untracked paths in `repo` outside `USER_RECORDS`."""
+    """Uncommitted tracked or untracked paths in `repo` outside `USER_RECORDS` and `PERSON_CALLBACK_FILES`."""
     p = git(repo, "status", "--porcelain", "-z", "--untracked-files=all")
     if p.returncode != 0:
         return None

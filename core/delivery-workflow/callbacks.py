@@ -725,14 +725,11 @@ def resolve_callback_mode(
     *,
     adapter_name: str | None = None,
     loome_root: Path | None = None,
-    force_mode: str | None = None,
     force_draft: bool = False,
 ) -> str:
     """Resolve effective delivery mode (`draft` | `auto`) from callback spec & delivery policy."""
     if force_draft:
         return "draft"
-    if force_mode in CALLBACK_MODES:
-        return force_mode
     cfg = delivery_cfg if isinstance(delivery_cfg, dict) else {}
     cb_cfg = cfg.get("callbacks") if isinstance(cfg.get("callbacks"), dict) else {}
 
@@ -1204,7 +1201,6 @@ def _try_auto_deliver_draft(
 
 
 def _build_archive_entry(
-    sr: Path,
     event_name: str,
     cb_id: str,
     idem: str,
@@ -1340,7 +1336,7 @@ def _dispatch_notify(
     handoff_cfg: dict[str, Any] | None = None,
     delivery_cfg: dict[str, Any] | None = None,
     loome_root: Path | None = None,
-    auto_sender: Any = None,
+    sender: Any = None,
     context: dict[str, Any] | None = None,
     now_dt: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -1402,13 +1398,17 @@ def _dispatch_notify(
             st = "suppressed"
         elif draft_res.get("already_sent"):
             st = "already_sent"
+        elif draft_res.get("status") == "queued":
+            st = "queued"
+            if draft_res.get("relay_id"):
+                auto_info["relay_id"] = draft_res["relay_id"]
         elif eff_mode == "auto":
             auto_info = _try_auto_deliver_draft(
                 sr,
                 draft_res,
                 adapter_name=adapter_name,
                 handler=handler,
-                sender=auto_sender,
+                sender=sender,
                 context=context,
                 handoff_cfg=handoff_cfg,
                 delivery_mode=cb.get("delivery"),
@@ -1572,7 +1572,7 @@ def _dispatch_notify(
     send_fn = None
     if delivery_mode != "relay":
         send_fn = _resolve_auto_sender(
-            adapter_name, handler=handler, sender=auto_sender, context=context, loome_root=loome_root,
+            adapter_name, handler=handler, sender=sender, context=context, loome_root=loome_root,
         )
         if send_fn is None and adapter_name in local_adapters:
             try:
@@ -1582,7 +1582,7 @@ def _dispatch_notify(
                     raise
                 send_fn = None
 
-    def _create_origin_fallback_draft(status_val: str = "drafted") -> dict[str, Any]:
+    def _create_origin_fallback_draft() -> dict[str, Any]:
         return handoff_drafts.create_draft(
             sr,
             adapter=adapter_name,
@@ -1721,8 +1721,6 @@ def emit_event(
     only_callback_ids: set[str] | None = None,
     force_draft: bool = False,
     sender: Any = None,
-    force_mode: str | None = None,
-    auto_sender: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate and execute matching callbacks for `event_name` idempotently."""
     if event_name not in EVENTS:
@@ -1736,7 +1734,6 @@ def emit_event(
         delivery_cfg = {}
     handoff_cfg = delivery_cfg.get("handoff") if isinstance(delivery_cfg.get("handoff"), dict) else {}
     payload_ctx = _clean_payload_context(context)
-    eff_sender = sender if sender is not None else auto_sender
 
     target_items: list[dict[str, Any]] = []
     if intake_item is not None:
@@ -1876,7 +1873,7 @@ def emit_event(
                             continue
                         eff_mode = resolve_callback_mode(
                             cb, item, delivery_cfg, adapter_name=adapter_name,
-                            loome_root=loome_root, force_mode=force_mode, force_draft=force_draft,
+                            loome_root=loome_root, force_draft=force_draft,
                         )
                         trust_zone = prepared.get("trust_zone") or cb.get("trust_zone") or "internal_git"
                         status_check = prepared.get("status_check") if isinstance(prepared.get("status_check"), dict) else {}
@@ -1917,7 +1914,7 @@ def emit_event(
                             handoff_cfg=handoff_cfg,
                             delivery_cfg=delivery_cfg,
                             loome_root=loome_root,
-                            auto_sender=eff_sender,
+                            sender=sender,
                             context=context,
                             now_dt=now_dt,
                         )
@@ -1939,7 +1936,7 @@ def emit_event(
                             continue
                         eff_mode = resolve_callback_mode(
                             cb, item, delivery_cfg, adapter_name=dest["adapter"],
-                            loome_root=loome_root, force_mode=force_mode, force_draft=force_draft,
+                            loome_root=loome_root, force_draft=force_draft,
                         )
                         entry = _dispatch_notify(
                             sr,
@@ -1963,7 +1960,7 @@ def emit_event(
                             handoff_cfg=handoff_cfg,
                             delivery_cfg=delivery_cfg,
                             loome_root=loome_root,
-                            auto_sender=eff_sender,
+                            sender=sender,
                             context=context,
                             now_dt=now_dt,
                         )
@@ -1977,7 +1974,7 @@ def emit_event(
                     if idem in existing_keys:
                         continue
                     archive_rec = _build_archive_entry(
-                        sr, event_name, cb_id, idem, ts, item, iteration_rec, payload_ctx, item_fired,
+                        event_name, cb_id, idem, ts, item, iteration_rec, payload_ctx, item_fired,
                     )
                     _append_archive_entry(sr, archive_rec)
                     entry = {
@@ -2040,7 +2037,9 @@ def _enrich_archive_callbacks(
                 cur["external_ref"] = rec["external_ref"]
         elif did and did in drafts_by_id:
             dr = drafts_by_id[did]
-            cur["status"] = dr.get("status") or cur.get("status")
+            dr_st = dr.get("status")
+            if dr_st and not (cur.get("status") == "blocked" and dr_st == "pending"):
+                cur["status"] = dr_st
             if dr.get("relay_id"):
                 cur["relay_id"] = dr["relay_id"]
                 rel = relays_by_id.get(dr["relay_id"])
@@ -2300,6 +2299,7 @@ def backfill_completed(
             if create_drafts and auto_deliver:
                 allowed_adapters = {c["adapter"] for c in adapter_cbs}
                 cb_modes_by_id = {(c["adapter"], c["id"]): (c.get("mode") or "draft") for c in adapter_cbs}
+                cb_deliveries_by_id = {(c["adapter"], c["id"]): c.get("delivery") for c in adapter_cbs}
                 for pending_draft in handoff_drafts.list_drafts(sr, status="pending", intake_id=item_id):
                     if limit is not None and (len(drafted) + len(delivered)) >= limit:
                         break
@@ -2321,6 +2321,7 @@ def backfill_completed(
                     ):
                         continue
                     handler = load_callback_handler(ad_name, loome_root=loome_root)
+                    delivery_mode = cb_deliveries_by_id.get((ad_name, cb_id)) if isinstance(cb_id, str) else None
                     auto_info = _try_auto_deliver_draft(
                         sr,
                         pending_draft,
@@ -2329,6 +2330,7 @@ def backfill_completed(
                         sender=sender,
                         context=context,
                         handoff_cfg=handoff_cfg,
+                        delivery_mode=delivery_mode,
                         repos=item.get("repos") or [],
                         loome_root=loome_root,
                         now_dt=now_dt,

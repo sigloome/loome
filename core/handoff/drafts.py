@@ -1,7 +1,7 @@
 """Human-gated outbound handoff draft store enforcing invariants G1-G4.
 
 Storage under `<state-root>/handoff/` (dir 0700, files 0600, O_NOFOLLOW):
-- `drafts/<id>.json`: pending, deferred, rejected, or sent draft records.
+- `drafts/<id>.json`: pending, deferred, queued, rejected, or sent draft records.
 - `sent.jsonl`: append-only idempotent delivery receipts (G4).
 - `suppression.jsonl`: append-only rejection cooldown records (default 30d).
 
@@ -537,7 +537,7 @@ def create_draft(
 
         if idem:
             for existing in _list_drafts_unlocked(state_root):
-                if existing.get("idempotency_key") == idem and existing.get("status") in ("pending", "deferred"):
+                if existing.get("idempotency_key") == idem and existing.get("status") in ("pending", "deferred", "queued"):
                     return {**existing, "reused": True}
 
         norm_repos = [r.strip() for r in (repos or []) if isinstance(r, str) and r.strip()]
@@ -681,8 +681,8 @@ def reject_draft(
     until = (cur + dt.timedelta(days=cooldown_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with _handoff_lock(state_root):
         draft = _load_draft_unlocked(state_root, draft_id)
-        if draft.get("status") == "sent":
-            raise HandoffError(f"draft {draft_id} was already sent; cannot reject", "state")
+        if draft.get("status") in ("sent", "queued"):
+            raise HandoffError(f"draft {draft_id} is {draft.get('status')}; cannot reject", "state")
         draft["status"] = "rejected"
         draft["rejected_at"] = ts
         draft["rejected_by"] = by
@@ -896,29 +896,32 @@ def _enqueue_via_relay(
     from core.handoff import relay as callback_relay  # noqa: PLC0415
 
     confirmed_by = "policy:auto" if relay_mode == "auto" else by
-    return callback_relay.enqueue(
-        state_root,
-        adapter=draft["adapter"],
-        target_kind=draft["target_kind"],
-        target=draft["target"],
-        title=draft.get("title") or "",
-        body=draft["body"],
-        mentions=draft.get("mention") or [],
-        trust_zone=draft.get("trust_zone") or "internal_im",
-        channel_origin=draft.get("channel_origin"),
-        intake_id=draft.get("intake_id"),
-        iteration_id=draft.get("iteration_id"),
-        draft_id=draft["id"],
-        event_name=draft.get("event_name"),
-        callback_id=draft.get("callback_id"),
-        mode=relay_mode,
-        confirmed_by=confirmed_by,
-        idempotency_key=draft.get("idempotency_key") or f"draft:{draft['id']}",
-        metadata=draft.get("metadata"),
-        repos=draft.get("repos") or [],
-        handoff_cfg=handoff_cfg,
-        now_dt=now_dt,
-    )
+    try:
+        return callback_relay.enqueue(
+            state_root,
+            adapter=draft["adapter"],
+            target_kind=draft["target_kind"],
+            target=draft["target"],
+            title=draft.get("title") or "",
+            body=draft["body"],
+            mentions=draft.get("mention") or [],
+            trust_zone=draft.get("trust_zone") or "internal_im",
+            channel_origin=draft.get("channel_origin"),
+            intake_id=draft.get("intake_id"),
+            iteration_id=draft.get("iteration_id"),
+            draft_id=draft["id"],
+            event_name=draft.get("event_name"),
+            callback_id=draft.get("callback_id"),
+            mode=relay_mode,
+            confirmed_by=confirmed_by,
+            idempotency_key=draft.get("idempotency_key") or f"draft:{draft['id']}",
+            metadata=draft.get("metadata"),
+            repos=draft.get("repos") or [],
+            handoff_cfg=handoff_cfg,
+            now_dt=now_dt,
+        )
+    except callback_relay.RelayError as exc:
+        raise HandoffError(str(exc), exc.code, extra=getattr(exc, "extra", None)) from exc
 
 
 def mark_draft_queued(
