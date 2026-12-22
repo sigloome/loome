@@ -53,23 +53,86 @@ class AgyRunnerTest(unittest.TestCase):
         out = json.dumps({"status": "ERROR", "error": {"message": "UNAVAILABLE"}})
         self.assertEqual(agy_runner.parse_json(out, 1).error_code, "")
 
-    def test_sandbox_is_required_on_start_and_resume(self):
-        # IT-5c37d79f.AC3 Preserve the caller's boundary even if the default settings are permissive.
+    def test_sandbox_honors_d_be9db1ee_and_preserves_request_review(self):
+        # D-be9db1ee: do not enable agy --sandbox / enableTerminalSandbox by default, even when
+        # RunnerRequest.sandbox=True; still override permissive toolPermission with request-review,
+        # and only pass --sandbox when explicitly opted-in via settings.enableTerminalSandbox=True.
         r = agy_runner.AgyRunner()
         settings = {"enableTerminalSandbox": False, "toolPermission": "always-proceed", "theme": "dark"}
         req = RunnerRequest(prompt="edit", cwd=Path("/w"), settings=settings, sandbox=True, write_access=True)
         for argv in [r.build_argv(req), r.build_resume_argv("s", "resume", req)]:
-            self.assertIn("--sandbox", argv)
+            self.assertNotIn("--sandbox", argv)
             self.assertEqual(json.loads(argv[argv.index("--settings") + 1]),
-                             {"enableTerminalSandbox": True, "toolPermission": "request-review", "theme": "dark"})
+                             {"enableTerminalSandbox": False, "toolPermission": "request-review", "theme": "dark"})
         self.assertIs(settings["enableTerminalSandbox"], False)
         self.assertNotIn("--sandbox", r.build_argv(RunnerRequest(prompt="hi", cwd=Path("/w"))))
+        # Explicit opt-in via settings.enableTerminalSandbox=True still passes --sandbox.
+        opted = RunnerRequest(prompt="edit", cwd=Path("/w"), settings={"enableTerminalSandbox": True}, write_access=True)
+        opted_argv = r.build_argv(opted)
+        self.assertIn("--sandbox", opted_argv)
+        self.assertIs(json.loads(opted_argv[opted_argv.index("--settings") + 1])["enableTerminalSandbox"], True)
 
     def test_unsupported_constraints_never_produce_an_argv(self):
         r = agy_runner.AgyRunner()
-        for fields in [{"write_access": False}, {"tools": ("Read",)}, {"allowed_tools": ("Read",)}]:
+        for fields in [
+            {"tools": ("Read",)},
+            {"tools": ("Read",), "write_access": False},
+            {"tools": ("read_file",), "write_access": False},
+            {"tools": r.read_only_tools, "write_access": True},
+            {"allowed_tools": ("Read",)},
+        ]:
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 r.build_argv(RunnerRequest(prompt="inspect", cwd=Path("/w"), **fields))
+
+    def test_read_only_mode_uses_plan_and_deny_rules_without_sandbox_or_disable_slash(self):
+        r = agy_runner.AgyRunner()
+        self.assertTrue(r.read_only_tools)
+        settings = {"toolPermission": "always-proceed", "agentMode": "auto", "permissions": {"deny": ["custom(*)"]}}
+        for tools in ((), r.read_only_tools):
+            with self.subTest(tools=tools):
+                req = RunnerRequest(
+                    prompt="review", cwd=Path("/w"), tools=tools, write_access=False,
+                    sandbox=True, restricted=True, disable_slash_commands=True, settings=settings,
+                )
+                argv = r.build_argv(req, binary="/bin/agy")
+                self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+                # D-be9db1ee: no --sandbox / enableTerminalSandbox by default; no --disable-slash-commands
+                # alongside --mode plan (agy 1.6.1 warns --mode plan has no effect when slash commands are disabled).
+                self.assertNotIn("--sandbox", argv)
+                self.assertNotIn("--disable-slash-commands", argv)
+                self.assertNotIn("--dangerously-skip-permissions", argv)
+                parsed_settings = json.loads(argv[argv.index("--settings") + 1])
+                self.assertNotIn("enableTerminalSandbox", parsed_settings)
+                self.assertEqual(parsed_settings["toolPermission"], "request-review")
+                self.assertEqual(parsed_settings["agentMode"], "plan")
+                self.assertEqual(
+                    parsed_settings["permissions"]["deny"],
+                    ["custom(*)", "command(*)", "write_file(*)", "mcp(*)", "read_url(*)"],
+                )
+        self.assertEqual(settings["agentMode"], "auto")
+        self.assertEqual(settings["permissions"]["deny"], ["custom(*)"])
+
+    def test_binary_job_env_and_preflight(self):
+        from unittest import mock
+
+        r = agy_runner.AgyRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "agy"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+            with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": str(fake_bin), "PATH": ""}):
+                self.assertEqual(r.binary(), str(fake_bin))
+                self.assertEqual(r.job_env(), {"LOOME_AGY_BIN": str(fake_bin.resolve())})
+                self.assertTrue(r.preflight(RunnerRequest(prompt="p", cwd=Path(tmp))).ok)
+                self.assertEqual(r.build_argv(RunnerRequest(prompt="hi", cwd=Path(tmp)))[0], str(fake_bin))
+            missing = Path(tmp) / "missing-agy"
+            with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": str(missing), "PATH": ""}):
+                pf = r.preflight(RunnerRequest(prompt="p", cwd=Path(tmp)))
+                self.assertEqual((pf.ok, pf.kind, pf.cause), (False, "config", "binary_missing"))
+            with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": "", "PATH": ""}):
+                pf = r.preflight(RunnerRequest(prompt="p", cwd=Path(tmp)))
+                self.assertEqual((pf.ok, pf.kind, pf.cause), (False, "config", "binary_missing"))
+                self.assertEqual(r.job_env(), {})
 
     def test_argv_new_and_resume(self):
         r = agy_runner.AgyRunner()
@@ -103,6 +166,55 @@ class AgyRunnerTest(unittest.TestCase):
                           "error": {"message": "x", "reset_time": "2026-12-03T00:00:00Z"}})
         res = agy_runner.parse_json(out, exit_code=1)
         self.assertEqual((res.status, res.session_id, res.resume_after), ("quota", "c-9", "2026-12-03T00:00:00Z"))
+
+    def test_parse_quota_hardened_variants_and_session_keys(self):
+        # HTTP 429 numeric code under lowercase status="error" with resets_in_seconds and window_minutes.
+        out_429 = json.dumps({
+            "conversationId": "conv-429",
+            "status": "error",
+            "error": {"code": 429, "message": "throttled", "resets_in_seconds": 180, "window_minutes": 300},
+        })
+        res_429 = agy_runner.parse_json(out_429, exit_code=1)
+        self.assertEqual((res_429.status, res_429.session_id, res_429.quota_window), ("quota", "conv-429", "5h"))
+        self.assertIsNotNone(res_429.resume_after)
+
+        # Nested gRPC details ErrorInfo reason + metadata.quotaResetDelay + rateLimitType.
+        out_grpc = json.dumps({
+            "session_id": "sess-grpc",
+            "status": "error",
+            "error": {
+                "status": "FAILED_PRECONDITION",
+                "message": "upstream",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "QUOTA_EXCEEDED",
+                        "metadata": {"quotaResetDelay": "2h30m", "rateLimitType": "seven_day_opus"},
+                    }
+                ],
+            },
+        })
+        res_grpc = agy_runner.parse_json(out_grpc, exit_code=1)
+        self.assertEqual((res_grpc.status, res_grpc.session_id, res_grpc.quota_window), ("quota", "sess-grpc", "weekly"))
+        self.assertIsNotNone(res_grpc.resume_after)
+
+        # String "429" status code + quotaResetTimeStamp.
+        out_str429 = json.dumps({
+            "status": "ERROR",
+            "error": {"code": "429", "quotaResetTimeStamp": "2026-12-23T00:00:00Z", "quota_window": "5h"},
+        })
+        res_str429 = agy_runner.parse_json(out_str429, exit_code=1)
+        self.assertEqual(
+            (res_str429.status, res_str429.resume_after, res_str429.quota_window),
+            ("quota", "2026-12-23T00:00:00Z", "5h"),
+        )
+
+        # Plain-text message mentioning 429 / RESOURCE_EXHAUSTED still never classifies as quota.
+        res_text = agy_runner.parse_json(
+            json.dumps({"status": "error", "error": {"message": "429 RESOURCE_EXHAUSTED try later"}}),
+            exit_code=1,
+        )
+        self.assertEqual((res_text.status, res_text.is_error), ("failed", True))
 
     def test_parse_failure_and_garbage(self):
         res = agy_runner.parse_json(json.dumps({"status": "ERROR", "error": "quota exceeded please"}), exit_code=1)

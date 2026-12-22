@@ -1774,5 +1774,88 @@ class RunnerPortTests(unittest.TestCase):
             self.assertEqual(runner.job_env(), {"LOOME_CLAUDE_BIN": str(Path(sys.executable).resolve())})
 
 
+class QuotaRefreshTickTests(Base):
+    """Throttled automatic quota refresh during autopilot tick."""
+
+    def sched(self, *, enabled: bool = True, stale_after_min: int = 30) -> dict:
+        return {
+            **SCHED,
+            "balancing": {"enabled": enabled},
+            "stale_after_min": stale_after_min,
+            "pools": {"pa": {"host": "hosta", "enabled": True, "primary": True}},
+            "task_types": {"implement": ["pa"]},
+        }
+
+    def test_tick_refreshes_stale_snapshot_once_and_skips_when_fresh(self):
+        import quota_runs
+
+        t0 = dt.datetime(2026, 12, 22, 10, 0, tzinfo=dt.timezone.utc)
+        cfg = self.sched(enabled=True, stale_after_min=30)
+        calls = []
+
+        def fake_ensure(sr, c, now, refresh=True, root=None):
+            calls.append(now)
+            snap = {"schema": 1, "refreshed_at": quota_runs.iso(now), "buckets": [], "errors": {}}
+            d = quota_runs.sched_dir(sr)
+            d.mkdir(parents=True, exist_ok=True)
+            quota_runs.snapshot_path(sr).write_text(json.dumps(snap), encoding="utf-8")
+            return snap
+
+        with mock.patch.object(quota_runs, "ensure_snapshot", side_effect=fake_ensure):
+            out1 = self.tick(now=t0, sched_cfg=cfg)
+            self.assertTrue(out1["quota_refreshed"])
+            self.assertEqual(len(calls), 1)
+
+            # Still fresh after 15 min (< 30 min): must NOT refresh.
+            out2 = self.tick(now=t0 + dt.timedelta(minutes=15), sched_cfg=cfg)
+            self.assertFalse(out2["quota_refreshed"])
+            self.assertEqual(len(calls), 1)
+
+            # Stale after 31 min (> 30 min): refreshes again.
+            out3 = self.tick(now=t0 + dt.timedelta(minutes=31), sched_cfg=cfg)
+            self.assertTrue(out3["quota_refreshed"])
+            self.assertEqual(len(calls), 2)
+
+    def test_tick_skips_quota_refresh_when_balancing_disabled(self):
+        import quota_runs
+
+        t0 = dt.datetime(2026, 12, 22, 10, 0, tzinfo=dt.timezone.utc)
+        with mock.patch.object(quota_runs, "ensure_snapshot") as ensure:
+            out = self.tick(now=t0, sched_cfg=self.sched(enabled=False))
+        self.assertFalse(out["quota_refreshed"])
+        self.assertEqual(ensure.call_count, 0)
+
+    def test_tick_survives_quota_refresh_errors_and_pool_probe_errors(self):
+        import quota_runs
+
+        t0 = dt.datetime(2026, 12, 22, 10, 0, tzinfo=dt.timezone.utc)
+        cfg = self.sched(enabled=True, stale_after_min=30)
+
+        # Exception during refresh: warning only, tick succeeds and admission stays open.
+        with mock.patch.object(quota_runs, "ensure_snapshot", side_effect=RuntimeError("probe boom")):
+            out = self.tick(now=t0, sched_cfg=cfg)
+        self.assertFalse(out["quota_refreshed"])
+        self.assertTrue(out["admission"]["admit"])
+        self.assertEqual(out["errors"], [])
+        self.assertTrue(any("quota refresh failed" in w for w in out["warnings"]), out["warnings"])
+
+        # Per-pool error inside refreshed snapshot: warning recorded, tick succeeds, next tick throttled.
+        def fake_pool_err(sr, c, now, refresh=True, root=None):
+            snap = {"schema": 1, "refreshed_at": quota_runs.iso(now), "buckets": [], "errors": {"pa": "boom"}}
+            d = quota_runs.sched_dir(sr)
+            d.mkdir(parents=True, exist_ok=True)
+            quota_runs.snapshot_path(sr).write_text(json.dumps(snap), encoding="utf-8")
+            return snap
+
+        with mock.patch.object(quota_runs, "ensure_snapshot", side_effect=fake_pool_err) as ensure:
+            out2 = self.tick(now=t0, sched_cfg=cfg)
+            out3 = self.tick(now=t0 + dt.timedelta(minutes=5), sched_cfg=cfg)
+        self.assertTrue(out2["quota_refreshed"])
+        self.assertTrue(any("pa: boom" in w for w in out2["warnings"]), out2["warnings"])
+        self.assertEqual(out2["errors"], [])
+        self.assertFalse(out3["quota_refreshed"])
+        self.assertEqual(ensure.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1801,6 +1801,29 @@ def _blocked_items(sr: Path) -> set[str]:
     return blocked
 
 
+def _quota_refresh(sr: Path, sched_cfg: dict | None, now: dt.datetime, out: dict) -> None:
+    """Refresh a missing or stale quota snapshot once per staleness window when balancing is on.
+
+    Never fails the tick or blocks admission; per-pool probe errors stay in the snapshot and are
+    surfaced as warnings.
+    """
+    import quota_runs
+    if not sched_cfg or not quota_runs._balancing_on(sched_cfg):
+        return
+    if not quota_runs.snapshot_is_stale(quota_runs.load_snapshot(sr), sched_cfg, now):
+        return
+    try:
+        refreshed = quota_runs.ensure_snapshot(sr, sched_cfg, now, refresh=True)
+    except Exception as exc:  # noqa: BLE001 - a probe or lock error never blocks the tick
+        out["warnings"].append(f"quota refresh failed: {type(exc).__name__}: {exc}")
+        return
+    out["quota_refreshed"] = True
+    errors = (refreshed or {}).get("errors") or {}
+    if errors:
+        detail = ", ".join(f"{pool}: {msg}" for pool, msg in sorted(errors.items()))
+        out["warnings"].append(f"quota refresh pool errors: {detail}")
+
+
 def _quota_resume(c: _Ctx) -> None:
     """At most one quota resume per tick, detached. Quota attempts and jitter are not ours."""
     import quota_runs
@@ -2500,7 +2523,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [],
-        "quota_resume": None, "admission": None, "warnings": [], "errors": []}
+        "quota_refreshed": False, "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
     out["wake_consumed"] = _phase(out, sr, "wake", wake.consume, sr) or 0
@@ -2539,6 +2562,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                 sched_cfg = quota_runs.load_config()
             except Exception as exc:  # noqa: BLE001 - quota resumes are skipped, the rest goes on
                 out["warnings"].append(f"scheduling config unusable: {exc}")
+        if decision is not None and decision.admit:
+            _phase(out, sr, "quota_refresh", _quota_refresh, sr, sched_cfg, now, out)
         quota_cap = (_phase(out, sr, "quota_cap", _background_quota_cap, sr, cfg, sched_cfg, now)
                      if decision is not None and decision.admit else None)
         _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader, intake_ready,

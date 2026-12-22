@@ -1233,6 +1233,34 @@ class PickAndStatusTest(Base):
         # stale but the reset is still ahead: the reading is an upper bound and keeps scoring
         self.assertAlmostEqual(late["pools"]["pa"]["pace_surplus"], 0.9 - 0.1 - (3 - 2 / 24) / 7, places=4)
 
+    def test_status_exposes_circuit_breaker_from_env_health(self):
+        import env_health
+
+        cfg = copy.deepcopy(self.cfg)
+        cfg["preflight"] = {"enabled": True, "backoff_min": [5, 60], "owner_after_min": 60}
+        quota_runs.refresh_quota(self.state, cfg, root=self.adapters, now=NOW)
+        healthy = quota_runs.quota_status(self.state, cfg, now=NOW)
+        self.assertIsNone(healthy["pools"]["pa"]["circuit_breaker"])
+        self.assertIsNone(healthy["pools"]["pb"]["circuit_breaker"])
+
+        env_health.report(self.state, "pool:pa", "config", "billing_error", "run", NOW, cfg)
+        tripped = quota_runs.quota_status(self.state, cfg, now=NOW + datetime.timedelta(minutes=2))
+        cb = tripped["pools"]["pa"]["circuit_breaker"]
+        self.assertIsInstance(cb, dict)
+        self.assertTrue(cb["open"])
+        self.assertEqual((cb["kind"], cb["cause"], cb["source"], cb["failures"]), ("config", "billing_error", "run", 1))
+        self.assertEqual(cb["until"], iso(NOW + datetime.timedelta(minutes=5)))
+        self.assertIsNone(tripped["pools"]["pb"]["circuit_breaker"])
+
+        # Expired backoff clears circuit_breaker back to None.
+        expired = quota_runs.quota_status(self.state, cfg, now=NOW + datetime.timedelta(minutes=6))
+        self.assertIsNone(expired["pools"]["pa"]["circuit_breaker"])
+
+        # Disabled preflight reports None even while record is on disk.
+        disabled_cfg = {**cfg, "preflight": {"enabled": False}}
+        disabled = quota_runs.quota_status(self.state, disabled_cfg, now=NOW + datetime.timedelta(minutes=2))
+        self.assertIsNone(disabled["pools"]["pa"]["circuit_breaker"])
+
 
 class CliTest(Base):
     def setUp(self):

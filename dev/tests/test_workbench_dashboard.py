@@ -120,6 +120,34 @@ class DashboardProjectionTests(WorkbenchCase):
         self.assertEqual(out["upgrades"], [])
         self.assertEqual(out["fleet"]["counts"]["pending_upgrades"], 0)
 
+    def test_dashboard_and_status_expose_pool_circuit_breaker(self):
+        import datetime as dt
+        import env_health
+        import landscape
+
+        self.seed()
+        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        cfg = {"preflight": {"enabled": True, "backoff_min": [10, 60], "owner_after_min": 60}}
+        env_health.report(self.sr, "pool:agy-gemini", "config", "auth_error", "run", now, cfg)
+
+        snap = landscape.snapshot(self.sr, now=now + dt.timedelta(minutes=1))
+        cb = snap["quota"]["pools"]["agy-gemini"]["circuit_breaker"]
+        self.assertIsInstance(cb, dict)
+        self.assertTrue(cb["open"])
+        self.assertEqual(cb["cause"], "auth_error")
+
+        dash = dashboard.from_snapshot(snap, self.sr)
+        pool_view = dash["fleet"]["pools"]["agy-gemini"]
+        self.assertEqual(pool_view["health"], "circuit_open")
+        self.assertEqual(pool_view["circuit_breaker"]["cause"], "auth_error")
+
+        # After backoff expiry, circuit_breaker becomes None and health is no longer circuit_open.
+        snap_after = landscape.snapshot(self.sr, now=now + dt.timedelta(minutes=11))
+        self.assertIsNone(snap_after["quota"]["pools"]["agy-gemini"]["circuit_breaker"])
+        dash_after = dashboard.from_snapshot(snap_after, self.sr)
+        self.assertNotEqual(dash_after["fleet"]["pools"]["agy-gemini"]["health"], "circuit_open")
+        self.assertIsNone(dash_after["fleet"]["pools"]["agy-gemini"]["circuit_breaker"])
+
     def test_hitl_gate_preserved_and_user_pause_excluded(self):
         self.seed()
         # Zero-choice normal-urgency HITL item WITH gate="H4" must stay in needs_me, not notices

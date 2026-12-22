@@ -317,8 +317,32 @@ def _pace(v: dict | None, reserve: float, now: datetime.datetime) -> float | Non
     return (v["remaining"] - reserve) - ttr / WEEK_S
 
 
-def pool_summary(name: str, buckets, cfg: dict, now: datetime.datetime | None = None) -> dict:
-    """Read-only view of one pool: its buckets, reserve, weekly pace surplus and stale flag."""
+def _circuit_breaker(name: str, health: dict | None, cfg: dict, now: datetime.datetime) -> dict | None:
+    """Active backoff/circuit-breaker view for `pool:<name>`, or None when disabled, healthy or expired."""
+    if not (cfg.get("preflight") or {}).get("enabled", True) or not isinstance(health, dict):
+        return None
+    rec = health.get(f"pool:{name}")
+    if not isinstance(rec, dict):
+        return None
+    until = _parse(rec.get("until"))
+    if until is None or until <= now:
+        return None
+    return {
+        "open": True,
+        "kind": rec.get("kind"),
+        "cause": rec.get("cause"),
+        "source": rec.get("source"),
+        "model": rec.get("model"),
+        "failures": rec.get("failures"),
+        "since": rec.get("since"),
+        "last": rec.get("last"),
+        "until": rec.get("until"),
+    }
+
+
+def pool_summary(name: str, buckets, cfg: dict, now: datetime.datetime | None = None,
+                 *, health: dict | None = None) -> dict:
+    """Read-only view of one pool: its buckets, reserve, weekly pace surplus, stale flag and circuit breaker."""
     now = as_utc(now)
     pool = (cfg.get("pools") or {}).get(name) or {}
     stale_s = float(cfg.get("stale_after_min", 30)) * 60
@@ -336,7 +360,8 @@ def pool_summary(name: str, buckets, cfg: dict, now: datetime.datetime | None = 
     surplus = _pace(_view(_bucket(buckets, name, "weekly"), now, stale_s), reserve, now)
     return {"host": pool.get("host"), "enabled": bool(pool.get("enabled", True)), "reserve_weekly": reserve,
             "buckets": rows, "pace_surplus": None if surplus is None else round(surplus, 6),
-            "stale": not rows or all(r["stale"] for r in rows)}
+            "stale": not rows or all(r["stale"] for r in rows),
+            "circuit_breaker": _circuit_breaker(name, health, cfg, now)}
 
 
 def select_pool(task_type: str, buckets, cfg: dict, impl_host: str | None = None,

@@ -11,17 +11,20 @@ and a single object is simpler and safer to parse.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from core.runner.port import RunnerRequest, RunnerResult, UnsupportedRequest
+from core.runner.port import Preflight, RunnerRequest, RunnerResult, UnsupportedRequest
 
 # Structural quota signals: exact status / error-code enum values or HTTP-style
 # numeric codes, never free text.
 QUOTA_CODES = frozenset({
-    "RESOURCE_EXHAUSTED", "QUOTA_EXHAUSTED", "QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED", "TOO_MANY_REQUESTS",
+    "RESOURCE_EXHAUSTED", "QUOTA_EXHAUSTED", "QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED",
+    "TOO_MANY_REQUESTS", "429",
 })
 QUOTA_NUMERIC = frozenset({429})
 NO_WINDOW_TIME = "1970-01-01T00:00:00Z"
@@ -31,10 +34,21 @@ _TRANSPORT_RE = re.compile(
     r"unexpected eof|socket hang up|\b(?:econnreset|etimedout|econnrefused|epipe|enetunreach|eai_again)\b",
     re.IGNORECASE,
 )
+_WINDOW_ALIASES = {
+    "5h": "5h",
+    "five_hour": "5h",
+    "weekly": "weekly",
+    "seven_day": "weekly",
+    "7d": "weekly",
+}
+_WINDOW_BY_MINUTES = {300: "5h", 10080: "weekly"}
+# Engine-level deny rules enforced by `agy --settings` in read-only mode (verified on agy 1.6.1).
+READ_ONLY_DENY_RULES = ("command(*)", "write_file(*)", "mcp(*)", "read_url(*)")
 _SERVICE_CODES = {
     "UNAVAILABLE": "service_unavailable",
     "503": "service_unavailable",
     "BILLING_ERROR": "billing_error",
+    "BILLING_HARD_LIMIT_REACHED": "billing_hard_limit_reached",
     "MODEL_NOT_FOUND": "model_not_found",
     "UNSUPPORTED_MODEL": "unsupported_model",
     "UNAUTHENTICATED": "logged_out",
@@ -50,12 +64,41 @@ class AgyRunner:
     """Builds `agy -p` commands and parses `--output-format json` output."""
 
     host = "antigravity"
+    # Read-only inspection tools enforced by `agy --mode plan` + engine-level `permissions.deny`.
+    read_only_tools = ("read_file", "grep_search", "find_by_name", "list_dir")
+
+    @staticmethod
+    def binary() -> str:
+        """Absolute path of the host binary: $LOOME_AGY_BIN, else the one on PATH."""
+        return os.environ.get("LOOME_AGY_BIN") or shutil.which("agy") or "agy"
+
+    def job_env(self) -> dict[str, str]:
+        """Environment an unattended job needs to find this host (resolved at print time)."""
+        path = os.environ.get("LOOME_AGY_BIN") or shutil.which("agy")
+        return {"LOOME_AGY_BIN": str(Path(path).resolve())} if path else {}
+
+    def preflight(self, request: RunnerRequest) -> Preflight:
+        """Cheap, read-only availability check: verify `agy` exists and is executable.
+
+        Does not invoke `agy` (which binds localhost and writes log files) or read credentials.
+        """
+        configured = os.environ.get("LOOME_AGY_BIN")
+        if configured:
+            path = Path(configured).expanduser()
+            if not (path.is_file() and os.access(path, os.X_OK)):
+                return Preflight(False, "config", "binary_missing")
+            return Preflight()
+        if not shutil.which("agy"):
+            return Preflight(False, "config", "binary_missing")
+        return Preflight()
 
     def build_argv(self, request: RunnerRequest, binary: Path | str | None = None) -> list[str]:
-        # Terminal confinement cannot enforce read-only file tools or an explicit tool list.
-        if request.write_access is False or request.tools or request.allowed_tools:
-            raise UnsupportedRequest("cannot enforce read-only access or a tool list")
-        exe = str(binary) if binary is not None else "agy"
+        read_only = request.write_access is False
+        if request.allowed_tools:
+            raise UnsupportedRequest("cannot enforce allowed_tools")
+        if request.tools and not (read_only and set(request.tools) == set(self.read_only_tools)):
+            raise UnsupportedRequest("cannot enforce an arbitrary tool list")
+        exe = str(binary) if binary is not None else self.binary()
         prompt = request.prompt
         if request.slash_command:
             prompt = f"{request.slash_command} {prompt}".strip()
@@ -71,9 +114,30 @@ class AgyRunner:
         for directory in request.add_dirs:
             argv.extend(["--add-dir", str(directory)])
         settings = dict(request.settings or {})
-        if request.sandbox:
+        explicit_sandbox = settings.get("enableTerminalSandbox") is True
+        if read_only:
+            # `--disable-slash-commands` neutralizes `--mode plan` in agy 1.6.1; omit it here and
+            # enforce hard read-only at the engine permission layer via `permissions.deny`.
+            argv.extend(["--mode", "plan"])
+            settings["toolPermission"] = "request-review"
+            settings["agentMode"] = "plan"
+            perms = dict(settings["permissions"]) if isinstance(settings.get("permissions"), dict) else {}
+            raw_deny = perms.get("deny")
+            deny = list(raw_deny) if isinstance(raw_deny, list) else []
+            for rule in READ_ONLY_DENY_RULES:
+                if rule not in deny:
+                    deny.append(rule)
+            perms["deny"] = deny
+            settings["permissions"] = perms
+        else:
+            if request.disable_slash_commands and not request.slash_command:
+                argv.append("--disable-slash-commands")
+            if request.sandbox:
+                # D-be9db1ee: do not enable agy `--sandbox` / `enableTerminalSandbox` by default;
+                # still enforce `request-review` so permissive host settings cannot leak in.
+                settings["toolPermission"] = "request-review"
+        if explicit_sandbox:
             argv.append("--sandbox")
-            settings.update(enableTerminalSandbox=True, toolPermission="request-review")
         if settings:
             argv.extend(["--settings", json.dumps(settings)])
         # A Go duration: a bare number is rejected ("missing unit in duration").
@@ -141,17 +205,45 @@ def _parse_duration_seconds(value: Any) -> float | None:
     return h * 3600.0 + mins * 60.0 + s + ms / 1000.0
 
 
-def _reset_iso(obj: dict[str, Any], err: Any, now: datetime | None = None) -> str | None:
-    sources: list[dict[str, Any]] = [obj]
-    if isinstance(err, dict):
-        sources.append(err)
-        details = err.get("details")
+def _error_sources(obj: dict[str, Any], err: Any) -> list[dict[str, Any]]:
+    """Collect structured error dicts (top-level, nested `error`, gRPC `details`/`metadata`, embedded JSON)."""
+    sources: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    stack: list[Any] = [obj]
+    if err is not None:
+        stack.append(err)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str) and cur.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(cur)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                stack.append(parsed)
+            continue
+        if not isinstance(cur, dict) or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        sources.append(cur)
+        nested = cur.get("error")
+        if nested is not None and nested is not cur:
+            stack.append(nested)
+        details = cur.get("details")
         if isinstance(details, list):
             for d in details:
                 if isinstance(d, dict):
-                    sources.append(d)
-                    if isinstance(d.get("metadata"), dict):
-                        sources.append(d["metadata"])
+                    stack.append(d)
+        metadata = cur.get("metadata")
+        if isinstance(metadata, dict):
+            stack.append(metadata)
+        msg = cur.get("message")
+        if isinstance(msg, str) and msg.lstrip().startswith("{"):
+            stack.append(msg)
+    return sources
+
+
+def _reset_iso(sources: list[dict[str, Any]], now: datetime | None = None) -> str | None:
     for src in sources:
         for key in ("reset_time", "resets_at", "reset_at", "resetsAt", "resetTime", "quotaResetTimeStamp"):
             iso = _parse_ts(src.get(key))
@@ -159,22 +251,61 @@ def _reset_iso(obj: dict[str, Any], err: Any, now: datetime | None = None) -> st
                 return iso
     base = now or datetime.now(timezone.utc)
     for src in sources:
-        for key in ("retry_after", "retry_delay", "retryDelay", "resets_in_seconds", "quotaResetDelay"):
+        for key in ("retry_after", "retry_delay", "retryDelay", "resets_in_seconds", "resetsInSeconds",
+                    "quotaResetDelay", "quota_reset_delay", "retry_after_seconds"):
             secs = _parse_duration_seconds(src.get(key))
             if secs is not None:
                 return (base + timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return None
 
 
-def _is_quota(obj: dict[str, Any]) -> bool:
-    candidates: list[Any] = [obj.get("status"), obj.get("code"), obj.get("error_code")]
-    err = obj.get("error")
-    if isinstance(err, dict):
-        candidates.extend([err.get("code"), err.get("status")])
-    return any(
-        (isinstance(c, str) and c.upper() in QUOTA_CODES) or (isinstance(c, int) and c in QUOTA_NUMERIC)
-        for c in candidates
-    )
+def _quota_window(sources: list[dict[str, Any]]) -> str | None:
+    for src in sources:
+        for key in ("quota_window", "quotaWindow", "window", "rate_limit_type", "rateLimitType"):
+            val = src.get(key)
+            if isinstance(val, str):
+                low = val.strip().lower()
+                if low in _WINDOW_ALIASES:
+                    return _WINDOW_ALIASES[low]
+                if low.startswith("seven_day_"):
+                    return "weekly"
+        minutes = src.get("window_minutes")
+        if isinstance(minutes, (int, float)) and not isinstance(minutes, bool):
+            mapped = _WINDOW_BY_MINUTES.get(int(minutes))
+            if mapped is not None:
+                return mapped
+    return None
+
+
+def _is_quota(sources: list[dict[str, Any]]) -> bool:
+    for src in sources:
+        for key in ("status", "code", "error_code", "reason", "type", "status_code", "http_status", "httpStatus"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip().upper() in QUOTA_CODES:
+                return True
+            if isinstance(val, int) and not isinstance(val, bool) and val in QUOTA_NUMERIC:
+                return True
+    return False
+
+
+def _service_code(sources: list[dict[str, Any]]) -> str:
+    for src in sources:
+        for key in ("status", "code", "error_code", "reason", "type", "status_code", "http_status", "httpStatus"):
+            val = src.get(key)
+            if isinstance(val, bool) or val is None:
+                continue
+            mapped = _SERVICE_CODES.get(str(val).strip().upper(), "")
+            if mapped:
+                return mapped
+    return ""
+
+
+def _session_id(obj: dict[str, Any]) -> str | None:
+    for key in ("conversation_id", "conversationId", "session_id"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
 
 
 def parse_json(stdout: str, exit_code: int = 0) -> RunnerResult:
@@ -197,7 +328,7 @@ def parse_json(stdout: str, exit_code: int = 0) -> RunnerResult:
             text="", exit_code=exit_code, is_error=True, status="failed",
             error_message="agy produced no parseable JSON result",
         )
-    session_id = obj.get("conversation_id") if isinstance(obj.get("conversation_id"), str) else None
+    session_id = _session_id(obj)
     text = obj.get("response") if isinstance(obj.get("response"), str) else ""
     usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
     status_field = obj.get("status")
@@ -210,16 +341,15 @@ def parse_json(stdout: str, exit_code: int = 0) -> RunnerResult:
         err_msg = err
     if not ok and not err_msg:
         err_msg = str(obj.get("message") or f"agy status {status_field}")
-    if not ok and _is_quota(obj):
+    sources = _error_sources(obj, err) if not ok else []
+    if not ok and _is_quota(sources):
         return RunnerResult(
             text=text, session_id=session_id, exit_code=exit_code, is_error=True, usage=usage,
             error_message=err_msg, status="quota",
-            resume_after=_reset_iso(obj, err),
+            resume_after=_reset_iso(sources),
+            quota_window=_quota_window(sources),
         )
-    code = obj.get("error_code") or obj.get("code")
-    if isinstance(err, dict):
-        code = err.get("status") or err.get("code") or code
-    mapped = "" if ok else _SERVICE_CODES.get(str(code or status_field).upper(), "")
+    mapped = "" if ok else _service_code(sources)
     if not ok and not mapped and _TRANSPORT_RE.search(err_msg):
         mapped = "transient_network"
     return RunnerResult(

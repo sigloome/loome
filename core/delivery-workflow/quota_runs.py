@@ -322,7 +322,8 @@ def quota_status(state_root: Path, cfg: dict, refresh: bool = False,
     now = _clock(now)
     snap = refresh_quota(state_root, cfg, now=now) if refresh else load_snapshot(state_root)
     buckets = (snap or {}).get("buckets") or []
-    pools = {name: scheduling.pool_summary(name, buckets, cfg, now)
+    health = env_health.entries(state_root)
+    pools = {name: scheduling.pool_summary(name, buckets, cfg, now, health=health)
              for name in (cfg.get("pools") or {})}
     return {"refreshed": bool(refresh), "snapshot_at": (snap or {}).get("refreshed_at"),
             "snapshot_stale": snapshot_is_stale(snap, cfg, now), "pools": pools,

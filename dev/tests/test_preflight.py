@@ -391,6 +391,17 @@ class AdapterChecksTest(unittest.TestCase):
         stub_cli(self.bin, "claude", "echo garbage\n")
         self.assertTrue(self.claude.preflight(self.request()).ok)
 
+    def test_antigravity_preflight_checks_binary_without_running_cli(self):
+        agy = quota_runs.discover_runners(REPO / "adapters")["antigravity"]
+        marker = self.tmp / "agy-ran"
+        stub_cli(self.bin, "agy", f"touch {marker}\nexit 0\n")
+        with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": ""}):
+            self.assertTrue(agy.preflight(self.request()).ok)
+            self.assertFalse(marker.exists())
+            (self.bin / "agy").unlink()
+            got = agy.preflight(self.request())
+            self.assertEqual((got.ok, got.kind, got.cause), (False, "config", "binary_missing"))
+
 
 class Retention(PreflightBase):
     """Review items PF1, PF2, PF4..PF8 and the minor ones (IT-66326755)."""

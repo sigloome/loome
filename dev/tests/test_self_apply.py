@@ -687,12 +687,42 @@ class ReviewTests(Base):
         from core.runner.registry import discover_runners
         able = {h: r for h, r in discover_runners(REPO / "adapters").items()
                 if getattr(r, "read_only_tools", None) is not None}
-        self.assertEqual(sorted(able), ["claude-code"])
+        self.assertEqual(sorted(able), ["antigravity", "claude-code"])
         runner = able["claude-code"]
         argv = runner.build_argv(RunnerRequest(prompt="p", cwd=self.tmp, tools=runner.read_only_tools, write_access=False), "x")
         self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")
         self.assertIn("--restricted", argv)
         self.assertNotIn("--allowedTools", argv)
+        agy = able["antigravity"]
+        agy_argv = agy.build_argv(
+            RunnerRequest(prompt="p", cwd=self.tmp, tools=agy.read_only_tools, write_access=False,
+                          restricted=True, disable_slash_commands=True),
+            "agy",
+        )
+        self.assertEqual(agy_argv[agy_argv.index("--mode") + 1], "plan")
+        self.assertNotIn("--sandbox", agy_argv)
+        self.assertNotIn("--disable-slash-commands", agy_argv)
+        self.assertNotIn("--dangerously-skip-permissions", agy_argv)
+        agy_settings = json.loads(agy_argv[agy_argv.index("--settings") + 1])
+        self.assertEqual(agy_settings["agentMode"], "plan")
+        self.assertEqual(agy_settings["toolPermission"], "request-review")
+        self.assertTrue({"command(*)", "write_file(*)", "mcp(*)"} <= set(agy_settings["permissions"]["deny"]))
+
+    def test_apply_review_pick_selects_agy_gemini_when_only_agy_enabled(self):
+        """apply_review._pick selects agy-gemini using real adapters when only agy-gemini is enabled."""
+        import datetime as dt
+        import scheduling
+
+        real_cfg = scheduling.load_config(self.home / ".loome", adapters=REPO / "adapters")
+        for name, pool in real_cfg["pools"].items():
+            pool["enabled"] = (name == "agy-gemini")
+        now = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
+        snap = {"refreshed_at": "2026-12-22T12:00:00Z", "buckets": [], "errors": {}}
+        with mock.patch.object(apply_review, "ADAPTERS", REPO / "adapters"), \
+                mock.patch.object(quota_runs, "load_config", return_value=real_cfg), \
+                mock.patch.object(quota_runs, "ensure_snapshot", return_value=snap):
+            runner, pool, model = apply_review._pick(self.tmp / "state", now)
+        self.assertEqual((runner.host, pool, model), ("antigravity", "agy-gemini", "gemini-4-neon-high"))
 
     def test_apply_review_pick_honors_task_models_review(self):
         """apply_review._pick uses scheduling.model_for_pool(..., 'review') over pool.model."""
