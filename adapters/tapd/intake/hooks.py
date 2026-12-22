@@ -19,6 +19,8 @@ COMPLETION_EVENTS = [
     "iteration.completed",
 ]
 CALLBACK_ID = "cb-tapd-completion"
+DEFAULT_MODE = "auto"
+_VALID_MODES = ("draft", "auto")
 
 _ENTITY_TYPE_MAP = {
     "story": "story",
@@ -133,8 +135,25 @@ def parse_tapd_ref(
     return ext_info or url_info
 
 
-def default_callbacks(item: dict[str, Any]) -> list[dict[str, Any]]:
-    """Build the default human-gated completion callback descriptor for a TAPD intake item."""
+def _resolve_mode(config: dict[str, Any] | None) -> str:
+    if not isinstance(config, dict):
+        return DEFAULT_MODE
+    adapters_cfg = config.get("adapters")
+    if isinstance(adapters_cfg, dict):
+        tp_cfg = adapters_cfg.get("tapd")
+        if isinstance(tp_cfg, dict) and tp_cfg.get("mode") in _VALID_MODES:
+            return str(tp_cfg["mode"])
+    if config.get("mode") in _VALID_MODES:
+        return str(config["mode"])
+    return DEFAULT_MODE
+
+
+def default_callbacks(
+    item: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build the default completion callback descriptor for a TAPD intake item (`mode: "auto"` by default)."""
     if not isinstance(item, dict) or item.get("source") != "tapd":
         return []
     parsed = parse_tapd_ref(item.get("ref"), item.get("links"))
@@ -158,6 +177,6 @@ def default_callbacks(item: dict[str, Any]) -> list[dict[str, Any]]:
         "on": list(COMPLETION_EVENTS),
         "mention": True,
         "trust_zone": "internal_git",
-        "mode": "draft",
+        "mode": _resolve_mode(config),
         "gate": "issue_callback_reviewed",
     }]

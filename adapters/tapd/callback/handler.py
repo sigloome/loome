@@ -1,8 +1,10 @@
-"""TAPD completion callback handler (comment rendering, status/owner check, confirmed delivery).
+"""TAPD completion callback handler (comment rendering, status/owner check, delivery).
 
-By default, completion callbacks produce a human-gated `core/handoff` draft (`mode: "draft"`).
-External writes (posting TAPD comments or updating bug/story/task status & owner) run ONLY when
-`deliver()` is invoked after explicit human confirmation via `core/handoff/drafts.py:send_draft`.
+By default, completion callbacks use `mode: "auto"` (configurable to `"draft"`): a G1/G2-checked
+`core/handoff` draft is always created first, and external writes run via
+`core/handoff/drafts.py:send_draft` (recording a G4 idempotent receipt) once G1 secret scan,
+G2 allowlist/verified-origin, and non-`public_oss` checks pass and a live TAPD client is
+supplied. When no live client is available, the draft stays `pending` for later flush.
 
 Python standard library only.
 """

@@ -13,12 +13,14 @@ Covers:
 from __future__ import annotations
 
 import importlib.util
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -51,6 +53,7 @@ def _load_module(rel: str, name: str):
 
 
 gitlab_handler = _load_module("adapters/gitlab/callback/handler.py", "loome_test_gitlab_cb_handler")
+gitlab_sender = _load_module("adapters/gitlab/handoff/sender.py", "loome_test_gitlab_handoff_sender")
 tapd_handler = _load_module("adapters/tapd/callback/handler.py", "loome_test_tapd_cb_handler")
 
 
@@ -60,6 +63,23 @@ class IssueCallbackTestBase(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
+        self._saved_env = {
+            k: os.environ.get(k)
+            for k in (
+                "HOME",
+                "GITLAB_TOKEN",
+                "GITLAB_TOKEN",
+                "GITLAB_PERSONAL_ACCESS_TOKEN",
+                "GITLAB_API_URL",
+                "GITLAB_URL",
+                "GITLAB_API_URL",
+                "GITLAB_URL",
+            )
+        }
+        os.environ["HOME"] = str(self.home)
+        for k in self._saved_env:
+            if k != "HOME":
+                os.environ.pop(k, None)
         self.state_root = self.root / "state"
         self.state_root.mkdir()
         self.db_path = self.root / "loome.db"
@@ -82,9 +102,14 @@ class IssueCallbackTestBase(unittest.TestCase):
         }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def tearDown(self) -> None:
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         self.tmp.cleanup()
 
-    def run_cli(self, *args: str):
+    def run_cli(self, *args: str, extra_env: dict[str, str] | None = None):
         env = {
             k: v
             for k, v in os.environ.items()
@@ -99,13 +124,15 @@ class IssueCallbackTestBase(unittest.TestCase):
             LOOME_DATA_DB=str(self.db_path),
             LOOME_DATA_CLI=str(DATA_CLI),
         )
+        if extra_env:
+            env.update(extra_env)
         cmd = [sys.executable, "-B", str(DELIVERY), "--config", str(self.cfg_path), "--db", str(self.db_path), *args]
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
         payload = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
         return proc.returncode, payload, proc.stderr
 
-    def ok(self, *args: str):
-        rc, payload, stderr = self.run_cli(*args)
+    def ok(self, *args: str, extra_env: dict[str, str] | None = None):
+        rc, payload, stderr = self.run_cli(*args, extra_env=extra_env)
         self.assertEqual(rc, 0, f"CLI {args} failed ({rc}): {payload} stderr={stderr}")
         self.assertTrue(payload.get("ok"), f"Envelope not ok: {payload}")
         return payload["data"]
@@ -157,13 +184,13 @@ class TestGitLabCompletionCallbacks(IssueCallbackTestBase):
         self.assertEqual(cb["target"], "demo-org/prd-docs#190")
         self.assertEqual(cb["target_meta"]["project"], "demo-org/prd-docs")
         self.assertEqual(cb["target_meta"]["iid"], 190)
-        self.assertEqual(cb["mode"], "draft")
+        self.assertEqual(cb["mode"], "auto")
         self.assertEqual(cb["trust_zone"], "internal_git")
         self.assertIn("intake.done", cb["on"])
         self.assertIn("iteration.accepted", cb["on"])
         self.assertIn("iteration.released", cb["on"])
 
-        # Complete the intake -> generates a reviewable draft with comment + status/assignee check.
+        # Complete the intake in headless env (no live token/client) -> gracefully defers to pending draft.
         self.ok("intake", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
         done_res = self.ok(
             "intake", "complete", added["id"],
@@ -174,7 +201,8 @@ class TestGitLabCompletionCallbacks(IssueCallbackTestBase):
         self.assertEqual(len(notify_entries), 1)
         self.assertEqual(notify_entries[0]["status"], "drafted")
         self.assertEqual(notify_entries[0]["adapter"], "gitlab")
-        self.assertEqual(notify_entries[0]["mode"], "draft")
+        self.assertEqual(notify_entries[0]["mode"], "auto")
+        self.assertEqual(notify_entries[0]["auto_deliver_deferred"], "no_live_client")
 
         drafts = self.ok("handoff", "list", "--status", "pending", "--intake-id", added["id"])
         self.assertEqual(len(drafts), 1)
@@ -373,7 +401,7 @@ class TestTapdCompletionCallbacks(IssueCallbackTestBase):
         self.assertEqual(cb["target_meta"]["workspace_id"], "54321")
         self.assertEqual(cb["target_meta"]["entity_type"], "bug")
         self.assertEqual(cb["target_meta"]["entity_id"], "1154321001000011111")
-        self.assertEqual(cb["mode"], "draft")
+        self.assertEqual(cb["mode"], "auto")
 
         # Reproduce, accept, start iteration, and emit iteration.merged -> draft proposes resolved + tester.
         self.ok("intake", "repro", added["id"], "--evidence", "tests/test_csv.py fails on empty phone", "--by", "dev_wu")
@@ -1171,6 +1199,504 @@ class TestReviewMustFixRegressions(IssueCallbackTestBase):
         with self.assertRaises(handoff_drafts.HandoffError) as err:
             handoff_drafts.load_sender(fake_root, "evil")
         self.assertEqual(err.exception.code, "security")
+
+
+class TestAutoDeliverCallbacks(IssueCallbackTestBase):
+    """[D-272ef601] Default mode='auto' callbacks with strict G1/G2/G4 gates, live REST, and backfill flags."""
+
+    def test_adapters_default_mode_is_auto_and_configurable_to_draft(self) -> None:
+        gl_default = gitlab_handler.default_callbacks({"source": "gitlab", "ref": "group/proj#12"})
+        tp_default = tapd_handler.default_callbacks({"source": "tapd", "ref": "tapd:54321:bug:99"})
+        self.assertEqual(gl_default[0]["mode"], "auto")
+        self.assertEqual(tp_default[0]["mode"], "auto")
+
+        gl_draft = gitlab_handler.default_callbacks(
+            {"source": "gitlab", "ref": "group/proj#12"},
+            config={"adapters": {"gitlab": {"mode": "draft"}}},
+        )
+        tp_draft = tapd_handler.default_callbacks(
+            {"source": "tapd", "ref": "tapd:54321:bug:99"},
+            config={"adapters": {"tapd": {"mode": "draft"}}},
+        )
+        self.assertEqual(gl_draft[0]["mode"], "draft")
+        self.assertEqual(tp_draft[0]["mode"], "draft")
+
+    def test_mode_auto_delivers_when_g1_g2_pass_writes_g4_receipt_and_is_idempotent(self) -> None:
+        gl = self.ok(
+            "intake", "add",
+            "--source", "gitlab",
+            "--ref", "demo-org/prd-docs#190",
+            "--title", "Auto-write GitLab completion",
+            "--requester", "pm_zhang",
+            "--kind", "chore",
+            "--priority", "P1",
+        )
+        tp = self.ok(
+            "intake", "add",
+            "--source", "tapd",
+            "--ref", "tapd:54321:bug:1154321001000099999",
+            "--title", "Auto-write TAPD completion",
+            "--requester", "qa_lin",
+            "--kind", "bug",
+            "--priority", "P1",
+        )
+        conf = cfg_mod.load(str(self.cfg_path))
+        db = data_mod.Data(str(self.db_path))
+        q = intake_mod.Intake(db, conf.project, None)
+        gl_item, _ = q.load(gl["id"])
+        tp_item, _ = q.load(tp["id"])
+
+        gl_calls: list[tuple[str, dict]] = []
+        tp_calls: list[tuple[str, dict]] = []
+
+        def fake_gl_client(tool_name: str, arguments: dict):
+            gl_calls.append((tool_name, dict(arguments)))
+            if tool_name == "create_issue_note":
+                return {"id": 501, "web_url": "https://gitlab.example.com/demo-org/prd-docs/-/issues/190#note_501"}
+            return {"iid": 190, "state": "closed"}
+
+        def fake_tp_client(tool_name: str, arguments: dict):
+            tp_calls.append((tool_name, dict(arguments)))
+            return {"id": "tp-cmt-501"}
+
+        res_gl = callbacks_mod.emit_event(
+            conf, db, self.state_root, "intake.done",
+            intake_item=gl_item,
+            context={"summary": "Shipped fix", "client": fake_gl_client},
+        )
+        gl_fired = next(e for e in res_gl["fired"] if e.get("adapter") == "gitlab")
+        self.assertEqual(gl_fired["status"], "sent")
+        self.assertEqual(gl_fired["mode"], "auto")
+        self.assertTrue(gl_fired["auto_delivered"])
+        self.assertTrue(gl_fired["receipt_id"].startswith("hr-"))
+        self.assertIn("note_501", gl_fired["external_ref"])
+        self.assertEqual([c[0] for c in gl_calls], ["create_issue_note", "update_issue"])
+        self.assertEqual(handoff_drafts.get_draft(self.state_root, gl_fired["draft_id"])["status"], "sent")
+
+        res_tp = callbacks_mod.emit_event(
+            conf, db, self.state_root, "intake.done",
+            intake_item=tp_item,
+            context={"summary": "Fixed crash", "clients": {"tapd": fake_tp_client}},
+        )
+        tp_fired = next(e for e in res_tp["fired"] if e.get("adapter") == "tapd")
+        self.assertEqual(tp_fired["status"], "sent")
+        self.assertTrue(tp_fired["auto_delivered"])
+        self.assertEqual([c[0] for c in tp_calls], ["create_comments", "update_bug"])
+        self.assertEqual(handoff_drafts.get_draft(self.state_root, tp_fired["draft_id"])["status"], "sent")
+
+        # G4 receipts exist for both.
+        receipts = handoff_drafts.list_sent_receipts(self.state_root)
+        self.assertEqual(len(receipts), 2)
+
+        # Retry emit_event is strictly idempotent (zero duplicate posts).
+        res_gl_retry = callbacks_mod.emit_event(
+            conf, db, self.state_root, "intake.done",
+            intake_item=gl_item,
+            context={"summary": "Shipped fix", "client": fake_gl_client},
+        )
+        self.assertEqual([e for e in res_gl_retry["fired"] if e.get("adapter") == "gitlab"], [])
+        self.assertEqual(len(gl_calls), 2)
+
+    def test_mode_auto_passes_g2_with_verified_stored_origin_when_adapters_lists_only_im(self) -> None:
+        """Real #190 scenario: allowed_targets.adapters=['dingtalk'] with allow_origin_targets=true still allows verified stored issue origins."""
+        self.cfg_path.write_text(json.dumps({
+            "paths": {"requirements": str(self.workdir)},
+            "delivery": {
+                "project": "demo",
+                "handoff": {
+                    "allow_origin_targets": True,
+                    "allowed_targets": {
+                        "adapters": ["dingtalk"],
+                        "groups": ["cid-team-1"],
+                    },
+                },
+            },
+        }), encoding="utf-8")
+
+        gl = self.ok(
+            "intake", "add",
+            "--source", "gitlab",
+            "--ref", "demo-org/prd-docs#190",
+            "--title", "Real #190 callback with IM-only adapters list",
+            "--kind", "chore",
+            "--priority", "P1",
+        )
+        conf = cfg_mod.load(str(self.cfg_path))
+        db = data_mod.Data(str(self.db_path))
+        q = intake_mod.Intake(db, conf.project, None)
+        gl_item, _ = q.load(gl["id"])
+
+        posted: list[str] = []
+        res = callbacks_mod.emit_event(
+            conf, db, self.state_root, "intake.done",
+            intake_item=gl_item,
+            context={
+                "summary": "Delivered cleanly",
+                "client": lambda tool, args: posted.append(tool) or {"id": 1901},
+            },
+        )
+        gl_fired = next(e for e in res["fired"] if e.get("adapter") == "gitlab")
+        self.assertEqual(gl_fired["status"], "sent")
+        self.assertTrue(gl_fired["auto_delivered"])
+        self.assertEqual(posted, ["create_issue_note", "update_issue"])
+        draft = handoff_drafts.get_draft(self.state_root, gl_fired["draft_id"])
+        self.assertTrue(draft["g2_allowlist"]["allowed"])
+
+        # Non-issue adapter (e.g. IM group) MUST still fail closed when not in allowed_targets.adapters.
+        g2_other = handoff_drafts.check_allowlist(
+            "other_im", "group", "cid-team-1", conf.delivery["handoff"],
+            channel_origin={"adapter": "other_im", "conversation_type": "group", "conversation_id": "cid-team-1"},
+        )
+        self.assertFalse(g2_other["allowed"])
+
+        # Explicit empty adapters=[] MUST still fail closed even for verified issue origin.
+        g2_empty = handoff_drafts.check_allowlist(
+            "gitlab", "issue", "demo-org/prd-docs#190",
+            {"allow_origin_targets": True, "allowed_targets": {"adapters": []}},
+            channel_origin={"adapter": "gitlab", "conversation_type": "issue", "conversation_id": "demo-org/prd-docs#190"},
+            trust_zone="internal_git",
+        )
+        self.assertFalse(g2_empty["allowed"])
+
+        # public_oss MUST NOT bypass allowed_targets.adapters via verified issue origin.
+        g2_oss = handoff_drafts.check_allowlist(
+            "gitlab", "issue", "demo-org/prd-docs#190",
+            conf.delivery["handoff"],
+            channel_origin={"adapter": "gitlab", "conversation_type": "issue", "conversation_id": "demo-org/prd-docs#190"},
+            trust_zone="public_oss",
+        )
+        self.assertFalse(g2_oss["allowed"])
+
+    def test_mode_auto_blocks_on_g1_secret_g2_failure_and_public_oss(self) -> None:
+        db = data_mod.Data(str(self.db_path))
+        db.ensure()
+        conf = cfg_mod.load(str(self.cfg_path))
+        q = intake_mod.Intake(db, conf.project, None)
+        sent_calls: list[dict] = []
+
+        def spy_sender(draft, dry_run=False):
+            sent_calls.append(draft)
+            return {"ok": True, "external_ref": "should-never-happen"}
+
+        # 1. G1 secret in completion summary -> MUST block auto-delivery.
+        sec_item_rec = db.add("intake", {
+            "title": "Secret leak test",
+            "project": "demo",
+            "source": "gitlab",
+            "ref": "group/proj#401",
+            "kind": "chore",
+            "status": "done",
+            "result": "Leaked token ghp_123456789012345678901234567890123456 in summary",
+            "callbacks": [],
+            "work_items": [],
+            "repos": [],
+            "links": [],
+            "history": [],
+        })["record"]
+        sec_item, _ = q.load(sec_item_rec["id"])
+        res_sec = callbacks_mod.emit_event(
+            conf, db, self.state_root, "intake.done", intake_item=sec_item, sender=spy_sender,
+        )
+        f_sec = next(e for e in res_sec["fired"] if e.get("adapter") == "gitlab")
+        self.assertEqual(f_sec["status"], "drafted")
+        self.assertFalse(f_sec["auto_delivered"])
+        self.assertEqual(f_sec["auto_deliver_blocked"], "g1_trust_zone_violation")
+        self.assertEqual(handoff_drafts.get_draft(self.state_root, f_sec["draft_id"])["status"], "pending")
+        self.assertEqual(sent_calls, [])
+
+        # 2. public_oss trust_zone (even when G1 clean and G2 allowlisted) -> MUST block auto-delivery.
+        oss_item_rec = db.add("intake", {
+            "title": "Public OSS issue",
+            "project": "demo",
+            "source": "gitlab",
+            "ref": "group/proj#402",
+            "kind": "chore",
+            "status": "done",
+            "result": "Clean public summary",
+            "callbacks": [{
+                "id": "cb-gitlab-completion",
+                "kind": "notify",
+                "adapter": "gitlab",
+                "target_kind": "issue",
+                "target": "group/proj#402",
+                "target_meta": {"project": "group/proj", "iid": 402},
+                "on": ["intake.done"],
+                "trust_zone": "public_oss",
+                "mode": "auto",
+            }],
+            "work_items": [],
+            "repos": [],
+            "links": [],
+            "history": [],
+        })["record"]
+        oss_item, _ = q.load(oss_item_rec["id"])
+        res_oss = callbacks_mod.emit_event(
+            conf, db, self.state_root, "intake.done", intake_item=oss_item, sender=spy_sender,
+        )
+        f_oss = next(e for e in res_oss["fired"] if e.get("adapter") == "gitlab")
+        self.assertEqual(f_oss["status"], "drafted")
+        self.assertFalse(f_oss["auto_delivered"])
+        self.assertEqual(f_oss["auto_deliver_blocked"], "public_oss_requires_human_confirm")
+        self.assertEqual(handoff_drafts.get_draft(self.state_root, f_oss["draft_id"])["status"], "pending")
+        self.assertEqual(sent_calls, [])
+
+        # 3. G2 allowlist failure (allow_origin_targets=False and repo not in allowed_targets) -> MUST block.
+        self.cfg_path.write_text(json.dumps({
+            "paths": {"requirements": str(self.workdir)},
+            "delivery": {
+                "project": "demo",
+                "handoff": {
+                    "allow_origin_targets": False,
+                    "allowed_targets": {"adapters": ["gitlab"], "repos": ["other/allowed"]},
+                },
+            },
+        }), encoding="utf-8")
+        strict_conf = cfg_mod.load(str(self.cfg_path))
+        g2_item_rec = db.add("intake", {
+            "title": "Unallowlisted repo issue",
+            "project": "demo",
+            "source": "gitlab",
+            "ref": "untrusted/repo#403",
+            "kind": "chore",
+            "status": "done",
+            "result": "Clean summary",
+            "callbacks": [],
+            "work_items": [],
+            "repos": [],
+            "links": [],
+            "history": [],
+        })["record"]
+        g2_item, _ = q.load(g2_item_rec["id"])
+        res_g2 = callbacks_mod.emit_event(
+            strict_conf, db, self.state_root, "intake.done", intake_item=g2_item, sender=spy_sender,
+        )
+        f_g2 = next(e for e in res_g2["fired"] if e.get("adapter") == "gitlab")
+        self.assertEqual(f_g2["status"], "drafted")
+        self.assertFalse(f_g2["auto_delivered"])
+        self.assertEqual(f_g2["auto_deliver_blocked"], "g2_target_not_allowed")
+        self.assertEqual(handoff_drafts.get_draft(self.state_root, f_g2["draft_id"])["status"], "pending")
+        self.assertEqual(sent_calls, [])
+        self.assertFalse(handoff_drafts.sent_log_path(self.state_root).exists())
+
+    def test_mode_auto_defers_without_live_client_and_flushes_on_backfill_apply(self) -> None:
+        item = self.ok(
+            "intake", "add",
+            "--source", "gitlab",
+            "--ref", "demo-org/prd-docs#195",
+            "--title", "Deferred then flushed",
+            "--kind", "chore",
+            "--priority", "P1",
+        )
+        self.ok("intake", "decide", item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        done = self.ok("intake", "complete", item["id"], "--by", "alice", "--result", "Done headless.")
+        entry = next(c for c in done["callbacks"] if c.get("adapter") == "gitlab")
+        self.assertEqual(entry["status"], "drafted")
+        self.assertEqual(entry["auto_deliver_deferred"], "no_live_client")
+        self.assertEqual(handoff_drafts.get_draft(self.state_root, entry["draft_id"])["status"], "pending")
+        self.assertFalse(handoff_drafts.sent_log_path(self.state_root).exists())
+
+        # Later, backfill --apply with a live sender flushes the deferred pending mode='auto' draft!
+        conf = cfg_mod.load(str(self.cfg_path))
+        db = data_mod.Data(str(self.db_path))
+        calls: list[str] = []
+
+        def live_sender(draft, dry_run=False):
+            calls.append(draft["target"])
+            return {"ok": True, "external_ref": f"flushed:{draft['target']}"}
+
+        flushed = callbacks_mod.backfill_completed(
+            conf, db, self.state_root, create_drafts=True, auto_deliver=True, sender=live_sender,
+        )
+        self.assertEqual(flushed["delivered_count"], 1)
+        self.assertTrue(flushed["delivered"][0]["flushed_pending"])
+        self.assertEqual(calls, ["demo-org/prd-docs#195"])
+        self.assertEqual(handoff_drafts.get_draft(self.state_root, entry["draft_id"])["status"], "sent")
+
+        # Subsequent backfill --apply is strictly idempotent.
+        rerun = callbacks_mod.backfill_completed(
+            conf, db, self.state_root, create_drafts=True, auto_deliver=True, sender=live_sender,
+        )
+        self.assertEqual(rerun["delivered_count"], 0)
+        self.assertEqual(rerun["already_covered_count"], 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_backfill_flags_draft_override_and_apply_respects_callback_mode(self) -> None:
+        db = data_mod.Data(str(self.db_path))
+        db.ensure()
+        # Item 1: default mode='auto'.
+        auto_rec = db.add("intake", {
+            "title": "Auto item",
+            "project": "demo",
+            "source": "gitlab",
+            "ref": "group/proj#501",
+            "kind": "chore",
+            "status": "done",
+            "result": "Auto result",
+            "callbacks": [],
+            "work_items": [],
+            "repos": [],
+            "links": [],
+            "history": [],
+        })["record"]
+        # Item 2: explicit mode='draft'.
+        draft_rec = db.add("intake", {
+            "title": "Draft-only item",
+            "project": "demo",
+            "source": "gitlab",
+            "ref": "group/proj#502",
+            "kind": "chore",
+            "status": "done",
+            "result": "Draft result",
+            "callbacks": [{
+                "id": "cb-gitlab-completion",
+                "kind": "notify",
+                "adapter": "gitlab",
+                "target_kind": "issue",
+                "target": "group/proj#502",
+                "target_meta": {"project": "group/proj", "iid": 502},
+                "on": ["intake.done"],
+                "mode": "draft",
+            }],
+            "work_items": [],
+            "repos": [],
+            "links": [],
+            "history": [],
+        })["record"]
+
+        conf = cfg_mod.load(str(self.cfg_path))
+        sent_targets: list[str] = []
+
+        def live_sender(draft, dry_run=False):
+            sent_targets.append(draft["target"])
+            return {"ok": True, "external_ref": f"sent:{draft['target']}"}
+
+        # --apply respects each callback's mode: auto item is delivered, draft item stays pending!
+        res = callbacks_mod.backfill_completed(
+            conf, db, self.state_root, create_drafts=True, auto_deliver=True, sender=live_sender,
+        )
+        self.assertEqual(res["missing_count"], 2)
+        self.assertEqual(res["delivered_count"], 1)
+        self.assertEqual(res["drafted_count"], 1)
+        self.assertEqual(res["delivered"][0]["id"], auto_rec["id"])
+        self.assertEqual(res["drafted"][0]["id"], draft_rec["id"])
+        self.assertEqual(sent_targets, ["group/proj#501"])
+
+        # Add a third mode='auto' item and verify CLI --apply --draft overrides to draft-only!
+        db.add("intake", {
+            "title": "Override to draft item",
+            "project": "demo",
+            "source": "gitlab",
+            "ref": "group/proj#503",
+            "kind": "chore",
+            "status": "done",
+            "result": "Done",
+            "callbacks": [],
+            "work_items": [],
+            "repos": [],
+            "links": [],
+            "history": [],
+        })
+        overridden = self.ok("callbacks", "backfill", "--apply", "--draft")
+        self.assertEqual(overridden["drafted_count"], 1)
+        self.assertEqual(overridden["delivered_count"], 0)
+        self.assertEqual(overridden["drafted"][0]["mode"], "draft")
+
+    def test_gitlab_rest_api_transport_via_env_and_local_http_server(self) -> None:
+        """Real GitLab REST v4 transport via GITLAB_TOKEN + GITLAB_API_URL works end-to-end."""
+        received: list[tuple[str, str, str | None, dict]] = []
+
+        class FakeGitLabHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def _handle(self, method: str):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+                body = json.loads(raw) if raw else {}
+                token = self.headers.get("PRIVATE-TOKEN")
+                received.append((method, self.path, token, body))
+                if method == "POST":
+                    resp = {"id": 8801, "web_url": "http://127.0.0.1/demo-org/prd-docs/-/issues/190#note_8801"}
+                else:
+                    resp = {"iid": 190, "state": "closed"}
+                encoded = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_POST(self):
+                self._handle("POST")
+
+            def do_PUT(self):
+                self._handle("PUT")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitLabHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        live_env = {
+            "GITLAB_TOKEN": "test-pat-value-xyz",
+            "GITLAB_API_URL": base_url,
+        }
+
+        db = data_mod.Data(str(self.db_path))
+        db.ensure()
+        db.add("intake", {
+            "title": "Historical completed #190",
+            "project": "demo",
+            "source": "gitlab",
+            "ref": "demo-org/prd-docs#190",
+            "kind": "chore",
+            "status": "done",
+            "result": "Backfilled via live REST transport.",
+            "callbacks": [],
+            "work_items": [],
+            "repos": [],
+            "links": [],
+            "history": [],
+        })
+
+        # 1. CLI --draft NEVER calls HTTP even with live token configured.
+        #    Use dry-run first, then --auto-deliver to verify real HTTP POST + PUT.
+        dry = self.ok("callbacks", "backfill", extra_env=live_env)
+        self.assertEqual(dry["missing_count"], 1)
+        self.assertEqual(dry["missing"][0]["mode"], "auto")
+        self.assertEqual(received, [])
+
+        applied = self.ok("callbacks", "backfill", "--apply", extra_env=live_env)
+        self.assertEqual(applied["delivered_count"], 1)
+        self.assertEqual(applied["drafted_count"], 0)
+        self.assertTrue(applied["delivered"][0]["auto_delivered"])
+        self.assertIn("note_8801", applied["delivered"][0]["external_ref"])
+
+        self.assertEqual(len(received), 2)
+        self.assertEqual(received[0][0], "POST")
+        self.assertEqual(received[0][1], "/api/v4/projects/demo-org%2Fprd-docs/issues/190/notes")
+        self.assertEqual(received[0][2], "test-pat-value-xyz")
+        self.assertIn("Backfilled via live REST transport.", received[0][3]["body"])
+        self.assertEqual(received[1][0], "PUT")
+        self.assertEqual(received[1][1], "/api/v4/projects/demo-org%2Fprd-docs/issues/190")
+        self.assertEqual(received[1][2], "test-pat-value-xyz")
+        self.assertEqual(received[1][3]["state_event"], "close")
+
+        # 2. Second --apply is strictly idempotent: ZERO extra HTTP calls.
+        rerun = self.ok("callbacks", "backfill", "--apply", extra_env=live_env)
+        self.assertEqual(rerun["delivered_count"], 0)
+        self.assertEqual(rerun["already_covered_count"], 1)
+        self.assertEqual(len(received), 2)
+
+        # 3. URL derivation fallback from target_meta.url when only GITLAB_TOKEN is set.
+        cfg_derived = gitlab_sender.resolve_rest_config(
+            {"metadata": {"target_meta": {"url": "https://git.internal.example/org/repo/-/issues/5"}}},
+            env={"GITLAB_TOKEN": "tok-only"},
+        )
+        self.assertEqual(cfg_derived, ("https://git.internal.example/api/v4", "tok-only"))
+        self.assertIsNone(gitlab_sender.resolve_rest_config({}, env={}))
 
 
 if __name__ == "__main__":

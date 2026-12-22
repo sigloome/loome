@@ -403,11 +403,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--intake", help="intake ref")
     s.add_argument("--iteration", help="iteration ref")
     s.add_argument("--context", help="JSON (or @file) event context")
-    s = cbsub.add_parser("backfill", help="inventory or draft completion callbacks for previously completed external items")
+    s.add_argument("--draft", action="store_true", help="force draft-only mode (do not auto-deliver even for mode='auto' callbacks)")
+    s = cbsub.add_parser("backfill", help="inventory, draft, or auto-deliver completion callbacks for previously completed external items")
     s.add_argument("--source", action="append", help="filter by intake source (repeatable)")
     s.add_argument("--limit", type=int, help="maximum number of missing items to process")
-    s.add_argument("--draft", action="store_true", help="create reviewable handoff drafts for missing items (default is dry-run)")
-    s.add_argument("--apply", action="store_true", help="alias for --draft: create reviewable handoff drafts (never auto-sends)")
+    s.add_argument("--draft", action="store_true", help="draft-only: create reviewable handoff drafts and never auto-send (overrides --apply/--auto-deliver)")
+    s.add_argument("--apply", action="store_true", help="respect each callback mode: auto-deliver mode='auto' after G1/G2 (when live transport is configured) and draft mode='draft'")
+    s.add_argument("--auto-deliver", action="store_true", help="explicitly enable mode='auto' delivery (implies --apply unless --draft is also set)")
 
     gp = sub.add_parser("gate", help="stage gates (docs/stages.md)")
     gsub = gp.add_subparsers(dest="gcmd", required=True)
@@ -2043,11 +2045,14 @@ def run(a):
         if a.cbcmd == "list":
             return callbacks_mod.list_outbox(sr, intake_id=a.intake_id, status=a.status, event_name=a.event), warnings
         if a.cbcmd == "backfill":
+            create_drafts = bool(a.draft or a.apply or a.auto_deliver)
+            auto_deliver = False if a.draft else bool(a.apply or a.auto_deliver)
             return callbacks_mod.backfill_completed(
                 conf, db, sr,
                 sources=a.source,
                 limit=a.limit,
-                create_drafts=bool(a.draft or a.apply),
+                create_drafts=create_drafts,
+                auto_deliver=auto_deliver,
             ), warnings
         intake_item = None
         iteration_rec = None
@@ -2058,7 +2063,8 @@ def run(a):
             iteration_rec = db.get(a.iteration)
         ctx = intake.parse_json_arg(a.context, "--context") if a.context else None
         return callbacks_mod.emit_event(
-            conf, db, sr, a.event, intake_item=intake_item, iteration_rec=iteration_rec, context=ctx,
+            conf, db, sr, a.event, intake_item=intake_item, iteration_rec=iteration_rec,
+            context=ctx, force_draft=bool(a.draft),
         ), warnings
     rules_path = Path(a.rules) if a.rules else conf.rules_path
     rules = intake.load_rules(rules_path) if rules_path else None

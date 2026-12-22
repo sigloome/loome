@@ -304,6 +304,7 @@ def check_allowlist(
     handoff_cfg: dict[str, Any] | None = None,
     *,
     channel_origin: dict[str, Any] | None = None,
+    trust_zone: str | None = None,
 ) -> dict[str, Any]:
     """G2: Fail-closed target allowlist check."""
     cfg = handoff_cfg if isinstance(handoff_cfg, dict) else {}
@@ -311,7 +312,28 @@ def check_allowlist(
     allow_origin = bool(cfg.get("allow_origin_targets", False))
 
     adapters = allowed.get("adapters")
-    if adapters is not None and (not isinstance(adapters, list) or adapter not in adapters):
+    if adapters is not None and (not isinstance(adapters, list) or len(adapters) == 0):
+        return {"allowed": False, "reason": f"adapter {adapter!r} is not in allowed_targets.adapters"}
+
+    denied = allowed.get("denied_adapters")
+    if isinstance(denied, list) and adapter in denied:
+        return {"allowed": False, "reason": f"adapter {adapter!r} is denied by allowed_targets.denied_adapters"}
+
+    # Verified stored issue origin: replying to the exact issue record that originated the
+    # intake under allow_origin_targets=true (never for public_oss, and never when
+    # allowed_targets.adapters is explicitly empty).
+    if (
+        allow_origin
+        and trust_zone != "public_oss"
+        and target_kind == "issue"
+        and isinstance(channel_origin, dict)
+        and channel_origin.get("adapter") == adapter
+        and channel_origin.get("conversation_type") == "issue"
+        and channel_origin.get("conversation_id") == target
+    ):
+        return {"allowed": True, "reason": "matched issue channel_origin with allow_origin_targets=true"}
+
+    if adapters is not None and adapter not in adapters:
         return {"allowed": False, "reason": f"adapter {adapter!r} is not in allowed_targets.adapters"}
 
     # Check explicit lists by target_kind or generic buckets.
@@ -495,7 +517,10 @@ def create_draft(
         norm_repos = [r.strip() for r in (repos or []) if isinstance(r, str) and r.strip()]
         combined_text = _g1_text(title, body, norm_mention, norm_meta)
         g1 = scan_trust_zone(combined_text, trust_zone, handoff_cfg=handoff_cfg, repos=norm_repos)
-        g2 = check_allowlist(adapter, target_kind, target, handoff_cfg=handoff_cfg, channel_origin=channel_origin)
+        g2 = check_allowlist(
+            adapter, target_kind, target,
+            handoff_cfg=handoff_cfg, channel_origin=channel_origin, trust_zone=trust_zone,
+        )
 
         draft: dict[str, Any] = {
             "id": new_draft_id(),
@@ -783,6 +808,7 @@ def send_draft(
         g2 = check_allowlist(
             draft["adapter"], draft["target_kind"], draft["target"],
             handoff_cfg=handoff_cfg, channel_origin=draft.get("channel_origin"),
+            trust_zone=draft.get("trust_zone"),
         )
         if not g2["allowed"]:
             raise HandoffError(

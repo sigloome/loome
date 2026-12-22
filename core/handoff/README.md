@@ -14,7 +14,10 @@ handoff drafts for loome.
   enforcing four invariants:
   - **G1**: Trust-zone secret and internal-identifier scan before creation and send.
   - **G2**: Explicit target allowlist check (`delivery.handoff.allowed_targets`
-    or `allow_origin_targets`).
+    or `allow_origin_targets`; when `allow_origin_targets` is true, verified
+    stored internal `issue` origins pass G2 unless `allowed_targets.adapters`
+    is explicitly empty, the adapter is listed in `denied_adapters`, or
+    `trust_zone` is `public_oss`).
   - **G3**: Draft review with SHA-256 verification and explicit `--confirm`
     before any external send; rejected drafts enter a 30-day suppression window.
   - **G4**: Idempotent send receipt (`sent.jsonl`) that prevents duplicate

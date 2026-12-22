@@ -19,7 +19,7 @@ The GitLab channel for [`triaging-intake`](../../../core/skills/triaging-intake/
 2. Fetch full issue details with `get_issue` when needed (for example, description, labels, or `due_date`).
 3. Add each issue with `delivery.py intake add --source gitlab --ref <project_path>#<iid>` plus `--title`, `--summary`, `--requester`, `--assignee`, `--kind`, `--received-at`, `--due` (when present), `--priority`, and `--link`. The intake tool dedupes by `(source, ref)`.
 
-Collecting is strictly read-only: never write back to GitLab during collection. Importing an issue automatically attaches a `mode: "draft"` completion callback (`cb-gitlab-completion`) handled by [../callback/README.md](../callback/README.md); already-imported `source=gitlab` items resolve the same default callback on completion.
+Collecting is strictly read-only: never write back to GitLab during collection. Importing an issue automatically attaches a `mode: "auto"` completion callback (`cb-gitlab-completion`, configurable to `"draft"`) handled by [../callback/README.md](../callback/README.md); already-imported `source=gitlab` items resolve the same default callback on completion.
 
 ## Priority
 

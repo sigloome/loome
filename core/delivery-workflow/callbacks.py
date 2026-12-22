@@ -1,9 +1,13 @@
 """Declarative post-lifecycle callbacks for intake and iteration milestones.
 
 Supports three callback kinds:
-- `notify`: compiles a human-gated `core/handoff` draft (never auto-sends externally),
-  expanding `origin_all_reporters` across `channel_origin` and N:1 `reports[]` while
-  coalescing mentions per `(adapter, conversation_id)`.
+- `notify`: compiles a G1/G2-checked `core/handoff` draft. Callbacks with `mode: "draft"`
+  stay human-gated pending drafts; adapter callbacks with `mode: "auto"` auto-deliver via
+  `core/handoff/drafts.py:send_draft` (recording a G4 idempotent receipt) ONLY when G1
+  secret scan passes, G2 allowlist/verified-origin passes, `trust_zone != "public_oss"`,
+  and a live transport/client is configured (otherwise failing closed or deferring cleanly
+  to a pending draft). Expands `origin_all_reporters` across `channel_origin` and N:1
+  `reports[]` while coalescing mentions per `(adapter, conversation_id)`.
 - `loop`: runs internal loome closeout checks/hints (telemetry `fixed_in` check,
   dev->online decision promotion candidates, checks sync recommendation).
 - `unblock`: inspects incoming `depends_on` edges to surface newly unblocked intakes.
@@ -21,6 +25,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -53,7 +58,7 @@ EVENTS = (
     "iteration.completed",
 )
 CALLBACK_KINDS = ("notify", "loop", "unblock")
-CALLBACK_MODES = ("draft",)
+CALLBACK_MODES = ("draft", "auto")
 LOOP_ACTIONS = ("record_fixed_in", "promote_decisions_preview", "checks_sync_hint")
 CALLBACKS_DIRNAME = "callbacks"
 OUTBOX_FILE = "outbox.jsonl"
@@ -307,6 +312,7 @@ def load_intake_hooks(source: str, loome_root: Path | None = None):
 def adapter_default_callbacks(
     item: dict[str, Any],
     *,
+    delivery_cfg: dict[str, Any] | None = None,
     loome_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Ask the item's source adapter for default completion callbacks (for auto-attach and retro-resolution)."""
@@ -317,7 +323,16 @@ def adapter_default_callbacks(
     fn = getattr(hooks, "default_callbacks", None)
     if not callable(fn):
         return []
-    raw_list = fn(item) or []
+    cb_cfg = delivery_cfg.get("callbacks") if isinstance(delivery_cfg, dict) and isinstance(delivery_cfg.get("callbacks"), dict) else None
+    accepts_config = False
+    try:
+        sig = inspect.signature(fn)
+        accepts_config = "config" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_config = False
+    raw_list = (fn(item, config=cb_cfg) if (accepts_config and cb_cfg is not None) else fn(item)) or []
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for raw in raw_list:
@@ -461,7 +476,7 @@ def default_callbacks_for(
             out.append(norm)
 
     # Source adapter defaults (auto-resolves already-imported items that lack stored callbacks).
-    for acb in adapter_default_callbacks(item, loome_root=loome_root):
+    for acb in adapter_default_callbacks(item, delivery_cfg=cfg, loome_root=loome_root):
         if acb["id"] not in seen_ids:
             seen_ids.add(acb["id"])
             out.append(acb)
@@ -722,6 +737,147 @@ def _verified_issue_origin(
     return None
 
 
+_RUNTIME_CONTEXT_KEYS = frozenset(("sender", "senders", "client", "clients"))
+
+
+def _clean_payload_context(context: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(context, dict):
+        return None
+    return {k: v for k, v in context.items() if k not in _RUNTIME_CONTEXT_KEYS}
+
+
+def _resolve_auto_sender(
+    adapter_name: str,
+    *,
+    handler: Any = None,
+    sender: Any = None,
+    context: dict[str, Any] | None = None,
+    loome_root: Path | None = None,
+):
+    """Resolve an auto-delivery sender callable from explicit args, context, or adapter hooks."""
+    ctx = context if isinstance(context, dict) else {}
+    if callable(sender):
+        return sender
+    if isinstance(sender, dict) and callable(sender.get(adapter_name)):
+        return sender[adapter_name]
+    ctx_senders = ctx.get("senders")
+    if isinstance(ctx_senders, dict) and callable(ctx_senders.get(adapter_name)):
+        return ctx_senders[adapter_name]
+    if callable(ctx.get("sender")):
+        return ctx["sender"]
+    ctx_clients = ctx.get("clients")
+    client = None
+    if isinstance(ctx_clients, dict) and ctx_clients.get(adapter_name) is not None:
+        client = ctx_clients[adapter_name]
+    elif ctx.get("client") is not None:
+        client = ctx["client"]
+    if client is not None:
+        base_send = handoff_drafts.load_sender(loome_root or LOOME_ROOT, adapter_name)
+        return lambda d, dry_run=False, _s=base_send, _c=client: _s(d, dry_run=dry_run, client=_c)
+    auto_fn = getattr(handler, "auto_deliver", None) if handler is not None else None
+    if callable(auto_fn):
+        return lambda d, dry_run=False, _fn=auto_fn: _fn(d, dry_run=dry_run)
+    return None
+
+
+def _try_auto_deliver_draft(
+    sr: Path,
+    draft: dict[str, Any],
+    *,
+    adapter_name: str,
+    handler: Any = None,
+    sender: Any = None,
+    context: dict[str, Any] | None = None,
+    handoff_cfg: dict[str, Any] | None = None,
+    repos: list[str] | None = None,
+    loome_root: Path | None = None,
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Fail-closed G1+G2+trust-zone gated auto-delivery for a pending `mode="auto"` draft."""
+    g1 = draft.get("g1_scan") if isinstance(draft.get("g1_scan"), dict) else {}
+    if not g1.get("clean"):
+        findings = g1.get("findings") or ["sensitive content"]
+        return {
+            "status": "drafted",
+            "auto_delivered": False,
+            "auto_deliver_blocked": "g1_trust_zone_violation",
+            "auto_deliver_reason": f"G1 scan blocked auto-delivery: {', '.join(str(f) for f in findings)}",
+        }
+
+    trust_zone = draft.get("trust_zone") or "internal_git"
+    if trust_zone == "public_oss":
+        return {
+            "status": "drafted",
+            "auto_delivered": False,
+            "auto_deliver_blocked": "public_oss_requires_human_confirm",
+            "auto_deliver_reason": "Auto-delivery is disabled for trust_zone='public_oss'; human confirmation required.",
+        }
+
+    g2 = handoff_drafts.check_allowlist(
+        draft["adapter"],
+        draft["target_kind"],
+        draft["target"],
+        handoff_cfg=handoff_cfg,
+        channel_origin=draft.get("channel_origin"),
+        trust_zone=trust_zone,
+    )
+    if not g2.get("allowed"):
+        return {
+            "status": "drafted",
+            "auto_delivered": False,
+            "auto_deliver_blocked": "g2_target_not_allowed",
+            "auto_deliver_reason": f"G2 allowlist blocked auto-delivery: {g2.get('reason') or 'target not allowed'}",
+        }
+
+    try:
+        resolved_sender = _resolve_auto_sender(
+            adapter_name, handler=handler, sender=sender, context=context, loome_root=loome_root,
+        )
+        send_res = handoff_drafts.send_draft(
+            sr,
+            draft["id"],
+            confirm=True,
+            sha256=draft["payload_sha256"],
+            sender=resolved_sender,
+            loome_root=loome_root,
+            handoff_cfg=handoff_cfg,
+            repos=repos if repos is not None else (draft.get("repos") or []),
+            by="callback:auto",
+            now_dt=now_dt,
+        )
+    except handoff_drafts.HandoffError as exc:
+        if exc.code == "already_sent":
+            return {"status": "already_sent", "auto_delivered": False}
+        if exc.code in ("client_missing", "adapter_missing"):
+            return {
+                "status": "drafted",
+                "auto_delivered": False,
+                "auto_deliver_deferred": "no_live_client",
+                "auto_deliver_reason": str(exc),
+            }
+        if exc.code in ("trust_zone_violation", "target_not_allowed"):
+            return {
+                "status": "drafted",
+                "auto_delivered": False,
+                "auto_deliver_blocked": exc.code,
+                "auto_deliver_reason": str(exc),
+            }
+        return {
+            "status": "drafted",
+            "auto_delivered": False,
+            "auto_deliver_deferred": exc.code or "send_failed",
+            "auto_deliver_reason": str(exc),
+        }
+
+    receipt = send_res.get("receipt") if isinstance(send_res, dict) else None
+    return {
+        "status": "sent",
+        "auto_delivered": True,
+        "receipt_id": receipt.get("receipt_id") if isinstance(receipt, dict) else None,
+        "external_ref": receipt.get("external_ref") if isinstance(receipt, dict) else None,
+    }
+
+
 def emit_event(
     conf,
     db,
@@ -734,6 +890,8 @@ def emit_event(
     loome_root: Path | None = None,
     now_dt: dt.datetime | None = None,
     only_callback_ids: set[str] | None = None,
+    force_draft: bool = False,
+    sender: Any = None,
 ) -> dict[str, Any]:
     """Evaluate and execute matching callbacks for `event_name` idempotently."""
     if event_name not in EVENTS:
@@ -746,6 +904,7 @@ def emit_event(
     if not isinstance(delivery_cfg, dict):
         delivery_cfg = {}
     handoff_cfg = delivery_cfg.get("handoff") if isinstance(delivery_cfg.get("handoff"), dict) else {}
+    payload_ctx = _clean_payload_context(context)
 
     target_items: list[dict[str, Any]] = []
     if intake_item is not None:
@@ -760,7 +919,7 @@ def emit_event(
         existing_keys = {
             e.get("idempotency_key")
             for e in _read_outbox_unlocked(sr)
-            if e.get("status") in ("executed", "drafted", "suppressed", "already_sent")
+            if e.get("status") in ("executed", "drafted", "sent", "suppressed", "already_sent")
         }
 
         # When an iteration fires a lifecycle event without linked intakes, still run iteration-level loop/unblock.
@@ -856,13 +1015,13 @@ def emit_event(
                         prepare_fn = getattr(handler, "prepare_completion", None) if handler is not None else None
                         if not callable(prepare_fn):
                             continue
-                        payload = build_completion_payload(event_name, item, iteration_rec, context)
+                        payload = build_completion_payload(event_name, item, iteration_rec, payload_ctx)
                         prepared = prepare_fn(
                             payload,
                             callback=cb,
                             item=item,
                             iteration_rec=iteration_rec,
-                            context=context,
+                            context=payload_ctx,
                         )
                         if not isinstance(prepared, dict) or prepared.get("skip"):
                             continue
@@ -873,9 +1032,12 @@ def emit_event(
                         idem = f"{event_name}:{scope_id}:{cb_id}:{adapter_name}:{target_val}"
                         if idem in existing_keys:
                             continue
+                        cb_mode = cb.get("mode") or "draft"
+                        eff_mode = "draft" if force_draft else cb_mode
+                        trust_zone = prepared.get("trust_zone") or cb.get("trust_zone") or "internal_git"
                         status_check = prepared.get("status_check") if isinstance(prepared.get("status_check"), dict) else {}
                         draft_meta: dict[str, Any] = {
-                            "mode": cb.get("mode") or "draft",
+                            "mode": eff_mode,
                             "target_meta": prepared.get("target_meta") or cb.get("target_meta") or {},
                             "status_check": status_check,
                             "completion_payload": {
@@ -895,7 +1057,7 @@ def emit_event(
                             target=target_val,
                             body=prepared["body"],
                             title=prepared.get("title") or "",
-                            trust_zone=prepared.get("trust_zone") or cb.get("trust_zone") or "internal_git",
+                            trust_zone=trust_zone,
                             mention=prepared.get("mention") if cb.get("mention", True) else [],
                             metadata=draft_meta,
                             intake_id=item.get("_id") or item.get("id"),
@@ -908,10 +1070,25 @@ def emit_event(
                             by="callback",
                             now_dt=now_dt,
                         )
+                        auto_info: dict[str, Any] = {}
                         if draft_res.get("suppressed"):
                             st = "suppressed"
                         elif draft_res.get("already_sent"):
                             st = "already_sent"
+                        elif eff_mode == "auto":
+                            auto_info = _try_auto_deliver_draft(
+                                sr,
+                                draft_res,
+                                adapter_name=adapter_name,
+                                handler=handler,
+                                sender=sender,
+                                context=context,
+                                handoff_cfg=handoff_cfg,
+                                repos=item.get("repos") or [],
+                                loome_root=loome_root,
+                                now_dt=now_dt,
+                            )
+                            st = auto_info["status"]
                         else:
                             st = "drafted"
                         entry = {
@@ -920,7 +1097,7 @@ def emit_event(
                             "event": event_name,
                             "callback_id": cb_id,
                             "kind": "notify",
-                            "mode": cb.get("mode") or "draft",
+                            "mode": eff_mode,
                             "intake_id": item.get("_id") or item.get("id"),
                             "iteration_id": iteration_rec["id"] if iteration_rec else None,
                             "status": st,
@@ -931,6 +1108,17 @@ def emit_event(
                             "payload_sha256": draft_res.get("payload_sha256"),
                             "status_check": status_check,
                         }
+                        if auto_info:
+                            for k in (
+                                "auto_delivered",
+                                "receipt_id",
+                                "external_ref",
+                                "auto_deliver_blocked",
+                                "auto_deliver_deferred",
+                                "auto_deliver_reason",
+                            ):
+                                if k in auto_info and auto_info[k] is not None:
+                                    entry[k] = auto_info[k]
                         if cb.get("gate"):
                             entry["gate"] = cb["gate"]
                         _append_outbox_unlocked(sr, entry)
@@ -942,7 +1130,7 @@ def emit_event(
                         item, cb.get("target") or "origin", delivery_cfg, sr, now_dt,
                     )
                     title, body = _render_notify_body(
-                        event_name, item, iteration_rec, context, template=cb.get("template"),
+                        event_name, item, iteration_rec, payload_ctx, template=cb.get("template"),
                     )
                     for dest in destinations:
                         idem = f"{event_name}:{scope_id}:{cb_id}:{dest['adapter']}:{dest['target']}"
@@ -1080,7 +1268,7 @@ def _already_covered_completions(
             and e.get("kind") == "notify"
             and e.get("adapter")
             and e.get("event") in completion_events
-            and e.get("status") in ("drafted", "executed", "suppressed", "already_sent")
+            and e.get("status") in ("drafted", "sent", "executed", "suppressed", "already_sent")
         ):
             ad = str(e["adapter"])
             cb_id = e.get("callback_id")
@@ -1119,14 +1307,18 @@ def backfill_completed(
     sources: list[str] | None = None,
     limit: int | None = None,
     create_drafts: bool = False,
+    auto_deliver: bool = False,
+    sender: Any = None,
+    context: dict[str, Any] | None = None,
     loome_root: Path | None = None,
     now_dt: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Inventory (and optionally draft) completion callbacks for previously completed external items.
+    """Inventory, draft, or auto-deliver completion callbacks for previously completed external items.
 
     Platform-agnostic: discovers source adapters via `adapter_default_callbacks()` and
-    `load_callback_handler()`. Never executes external writes; `--draft`/`--apply` only creates
-    reviewable `core/handoff` drafts.
+    `load_callback_handler()`. Dry-run by default; `--draft` creates reviewable drafts only;
+    `--apply` / `--auto-deliver` respects each callback's `mode` (`"auto"` attempts G1+G2-gated
+    auto-delivery and also flushes previously deferred `mode="auto"` pending drafts).
     """
     if state_root is None:
         raise CallbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
@@ -1137,6 +1329,7 @@ def backfill_completed(
     delivery_cfg = getattr(conf, "delivery", None) if conf is not None else {}
     if not isinstance(delivery_cfg, dict):
         delivery_cfg = {}
+    handoff_cfg = delivery_cfg.get("handoff") if isinstance(delivery_cfg.get("handoff"), dict) else {}
     project = getattr(conf, "project", None) if conf is not None else None
 
     import intake as intake_mod
@@ -1146,7 +1339,9 @@ def backfill_completed(
 
     missing: list[dict[str, Any]] = []
     drafted: list[dict[str, Any]] = []
+    delivered: list[dict[str, Any]] = []
     already_covered: list[dict[str, Any]] = []
+    ts = _iso_now(now_dt)
 
     for item in all_items:
         if src_filter is not None and item.get("source") not in src_filter:
@@ -1175,27 +1370,99 @@ def backfill_completed(
             if (c["adapter"], c["id"]) not in covered_pairs and c["adapter"] not in covered_adapters
         ]
         if not pending_cbs:
-            already_covered.append({
-                **item.get("_numbers", {}),
-                "id": item_id,
-                "alias": item.get("_alias") or item.get("alias"),
-                "source": item.get("source"),
-                "ref": item.get("ref"),
-                "title": item.get("title"),
-                "event": event_name,
-                "adapters": sorted({c["adapter"] for c in adapter_cbs}),
-            })
+            flushed_any = False
+            if create_drafts and auto_deliver:
+                allowed_adapters = {c["adapter"] for c in adapter_cbs}
+                for pending_draft in handoff_drafts.list_drafts(sr, status="pending", intake_id=item_id):
+                    if limit is not None and (len(drafted) + len(delivered)) >= limit:
+                        break
+                    d_meta = pending_draft.get("metadata") if isinstance(pending_draft.get("metadata"), dict) else {}
+                    if (
+                        pending_draft.get("event_name") not in _COMPLETION_EVENTS
+                        or pending_draft.get("adapter") not in allowed_adapters
+                        or d_meta.get("mode") != "auto"
+                    ):
+                        continue
+                    ad_name = pending_draft["adapter"]
+                    handler = load_callback_handler(ad_name, loome_root=loome_root)
+                    auto_info = _try_auto_deliver_draft(
+                        sr,
+                        pending_draft,
+                        adapter_name=ad_name,
+                        handler=handler,
+                        sender=sender,
+                        context=context,
+                        handoff_cfg=handoff_cfg,
+                        repos=item.get("repos") or [],
+                        loome_root=loome_root,
+                        now_dt=now_dt,
+                    )
+                    if auto_info.get("status") == "sent":
+                        flushed_any = True
+                        with _callbacks_lock(sr):
+                            _append_outbox_unlocked(sr, {
+                                "at": ts,
+                                "idempotency_key": pending_draft.get("idempotency_key") or f"draft:{pending_draft['id']}",
+                                "event": pending_draft.get("event_name") or event_name,
+                                "callback_id": pending_draft.get("callback_id"),
+                                "kind": "notify",
+                                "mode": "auto",
+                                "intake_id": item_id,
+                                "iteration_id": it_rec["id"] if it_rec else None,
+                                "status": "sent",
+                                "adapter": ad_name,
+                                "target_kind": pending_draft.get("target_kind"),
+                                "target": pending_draft.get("target"),
+                                "draft_id": pending_draft["id"],
+                                "payload_sha256": pending_draft.get("payload_sha256"),
+                                "auto_delivered": True,
+                                "receipt_id": auto_info.get("receipt_id"),
+                                "external_ref": auto_info.get("external_ref"),
+                            })
+                        delivered.append({
+                            **item.get("_numbers", {}),
+                            "id": item_id,
+                            "alias": item.get("_alias") or item.get("alias"),
+                            "source": item.get("source"),
+                            "ref": item.get("ref"),
+                            "event": pending_draft.get("event_name") or event_name,
+                            "adapter": ad_name,
+                            "target": pending_draft.get("target"),
+                            "status": "sent",
+                            "mode": "auto",
+                            "draft_id": pending_draft["id"],
+                            "payload_sha256": pending_draft.get("payload_sha256"),
+                            "auto_delivered": True,
+                            "receipt_id": auto_info.get("receipt_id"),
+                            "external_ref": auto_info.get("external_ref"),
+                            "flushed_pending": True,
+                        })
+            if not flushed_any:
+                already_covered.append({
+                    **item.get("_numbers", {}),
+                    "id": item_id,
+                    "alias": item.get("_alias") or item.get("alias"),
+                    "source": item.get("source"),
+                    "ref": item.get("ref"),
+                    "title": item.get("title"),
+                    "event": event_name,
+                    "adapters": sorted({c["adapter"] for c in adapter_cbs}),
+                })
+            if limit is not None and (len(drafted) + len(delivered)) >= limit:
+                break
             continue
 
-        backfill_ctx: dict[str, Any] = {"backfill": True}
+        backfill_ctx: dict[str, Any] = dict(context) if isinstance(context, dict) else {}
+        backfill_ctx["backfill"] = True
         if it_rec is not None:
             it_data = it_rec.get("data") or {}
             phase_hist = it_data.get("phase_history") or []
             evidences = [h["evidence"] for h in phase_hist if isinstance(h, dict) and h.get("evidence")]
-            if evidences:
+            if evidences and "verification" not in backfill_ctx:
                 backfill_ctx["verification"] = evidences
 
-        payload = build_completion_payload(event_name, item, it_rec, backfill_ctx)
+        clean_ctx = _clean_payload_context(backfill_ctx)
+        payload = build_completion_payload(event_name, item, it_rec, clean_ctx)
         selected_cb_ids: set[str] = set()
 
         for cb in pending_cbs:
@@ -1207,7 +1474,7 @@ def backfill_completed(
             if not callable(prepare_fn):
                 continue
             prepared = prepare_fn(
-                payload, callback=cb, item=item, iteration_rec=it_rec, context=backfill_ctx,
+                payload, callback=cb, item=item, iteration_rec=it_rec, context=clean_ctx,
             )
             if not isinstance(prepared, dict) or prepared.get("skip"):
                 continue
@@ -1223,6 +1490,7 @@ def backfill_completed(
                 "event": event_name,
                 "iteration_id": it_rec["id"] if it_rec else None,
                 "adapter": adapter_name,
+                "mode": cb.get("mode") or "draft",
                 "target_kind": prepared.get("target_kind") or cb.get("target_kind") or "issue",
                 "target": prepared.get("target") or cb.get("target"),
                 "result": item.get("result"),
@@ -1239,7 +1507,7 @@ def backfill_completed(
             if limit is not None and len(missing) >= limit:
                 break
 
-        if create_drafts and selected_cb_ids and (limit is None or len(drafted) < limit):
+        if create_drafts and selected_cb_ids and (limit is None or (len(drafted) + len(delivered)) < limit):
             res = emit_event(
                 conf, db, sr, event_name,
                 intake_item=item,
@@ -1248,10 +1516,12 @@ def backfill_completed(
                 loome_root=loome_root,
                 now_dt=now_dt,
                 only_callback_ids=selected_cb_ids,
+                force_draft=(not auto_deliver),
+                sender=sender,
             )
             for fired_entry in res.get("fired") or []:
                 if fired_entry.get("kind") == "notify" and fired_entry.get("adapter"):
-                    drafted.append({
+                    rec_out: dict[str, Any] = {
                         **item.get("_numbers", {}),
                         "id": item_id,
                         "alias": item.get("_alias") or item.get("alias"),
@@ -1259,12 +1529,27 @@ def backfill_completed(
                         "ref": item.get("ref"),
                         "event": event_name,
                         "adapter": fired_entry["adapter"],
+                        "mode": fired_entry.get("mode") or "draft",
                         "target": fired_entry.get("target"),
                         "status": fired_entry.get("status"),
                         "draft_id": fired_entry.get("draft_id"),
                         "payload_sha256": fired_entry.get("payload_sha256"),
                         "status_check": fired_entry.get("status_check"),
-                    })
+                    }
+                    for k in (
+                        "auto_delivered",
+                        "receipt_id",
+                        "external_ref",
+                        "auto_deliver_blocked",
+                        "auto_deliver_deferred",
+                        "auto_deliver_reason",
+                    ):
+                        if k in fired_entry:
+                            rec_out[k] = fired_entry[k]
+                    if fired_entry.get("status") == "sent":
+                        delivered.append(rec_out)
+                    else:
+                        drafted.append(rec_out)
 
         if limit is not None and len(missing) >= limit:
             break
@@ -1273,8 +1558,10 @@ def backfill_completed(
         "dry_run": not create_drafts,
         "missing_count": len(missing),
         "drafted_count": len(drafted),
+        "delivered_count": len(delivered),
         "already_covered_count": len(already_covered),
         "missing": missing,
         "drafted": drafted,
+        "delivered": delivered,
         "already_covered": already_covered,
     }

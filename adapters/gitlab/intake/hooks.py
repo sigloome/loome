@@ -19,6 +19,8 @@ COMPLETION_EVENTS = [
     "iteration.completed",
 ]
 CALLBACK_ID = "cb-gitlab-completion"
+DEFAULT_MODE = "auto"
+_VALID_MODES = ("draft", "auto")
 
 _REF_RE = re.compile(r"^([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#(\d+)$")
 _ISSUE_URL_RE = re.compile(r"^/(.+?)(?:/-)?/issues/(\d+)(?:/|$)")
@@ -78,8 +80,25 @@ def parse_issue_ref(ref: str | None, links: list[str] | None = None) -> dict[str
     return url_parsed
 
 
-def default_callbacks(item: dict[str, Any]) -> list[dict[str, Any]]:
-    """Build the default human-gated completion callback descriptor for a GitLab intake item."""
+def _resolve_mode(config: dict[str, Any] | None) -> str:
+    if not isinstance(config, dict):
+        return DEFAULT_MODE
+    adapters_cfg = config.get("adapters")
+    if isinstance(adapters_cfg, dict):
+        gl_cfg = adapters_cfg.get("gitlab")
+        if isinstance(gl_cfg, dict) and gl_cfg.get("mode") in _VALID_MODES:
+            return str(gl_cfg["mode"])
+    if config.get("mode") in _VALID_MODES:
+        return str(config["mode"])
+    return DEFAULT_MODE
+
+
+def default_callbacks(
+    item: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build the default completion callback descriptor for a GitLab intake item (`mode: "auto"` by default)."""
     if not isinstance(item, dict) or item.get("source") != "gitlab":
         return []
     parsed = parse_issue_ref(item.get("ref"), item.get("links"))
@@ -101,6 +120,6 @@ def default_callbacks(item: dict[str, Any]) -> list[dict[str, Any]]:
         "on": list(COMPLETION_EVENTS),
         "mention": True,
         "trust_zone": "internal_git",
-        "mode": "draft",
+        "mode": _resolve_mode(config),
         "gate": "issue_callback_reviewed",
     }]
