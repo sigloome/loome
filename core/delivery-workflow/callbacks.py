@@ -309,6 +309,71 @@ def load_intake_hooks(source: str, loome_root: Path | None = None):
     return load_callback_handler(name, loome_root=loome_root)
 
 
+def resolve_intake_collector_path(
+    adapter: str,
+    collector_rel: str,
+    *,
+    loome_root: Path | None = None,
+) -> Path:
+    """Validate that `collector_rel` stays strictly inside `adapters/<adapter>/intake/`."""
+    if not isinstance(adapter, str) or not _SAFE_ADAPTER_RE.fullmatch(adapter.strip()):
+        raise CallbackError(f"invalid adapter name {adapter!r}", "security")
+    if not isinstance(collector_rel, str) or "\x00" in collector_rel or not collector_rel.strip():
+        raise CallbackError(f"invalid collector path {collector_rel!r}", "security")
+    if collector_rel.startswith(("/", "\\")):
+        raise CallbackError(f"collector path must be relative: {collector_rel!r}", "security")
+    rel = Path(collector_rel)
+    if rel.is_absolute() or not rel.parts or any(part in ("", ".", "..") for part in rel.parts):
+        raise CallbackError(f"collector path escapes adapter intake directory: {collector_rel!r}", "security")
+
+    base = Path(loome_root or LOOME_ROOT)
+    adapters_dir = base / "adapters"
+    adapter_dir = adapters_dir / adapter.strip()
+    intake_dir = adapter_dir / "intake"
+    for d in (adapters_dir, adapter_dir, intake_dir):
+        if d.is_symlink() or not d.is_dir():
+            raise CallbackError(f"{d}: invalid adapter intake directory", "security")
+
+    cur = intake_dir
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise CallbackError(f"{cur}: refusing to traverse or load symlink", "security")
+    if not cur.is_file():
+        raise CallbackError(f"{cur}: collector module not found", "not_found")
+    try:
+        resolved_intake = intake_dir.resolve(strict=True)
+        resolved_target = cur.resolve(strict=True)
+    except OSError as exc:
+        raise CallbackError(f"{cur}: cannot resolve collector path: {exc}", "security") from exc
+    if resolved_target == resolved_intake or not resolved_target.is_relative_to(resolved_intake):
+        raise CallbackError(f"collector path {collector_rel!r} escapes {intake_dir}", "security")
+    return resolved_target
+
+
+def load_intake_collector(
+    adapter: str,
+    collector_rel: str,
+    *,
+    loome_root: Path | None = None,
+):
+    """Safely load a validated collector module under `adapters/<adapter>/intake/`."""
+    resolved_target = resolve_intake_collector_path(adapter, collector_rel, loome_root=loome_root)
+    base = Path(loome_root or LOOME_ROOT)
+    intake_dir = (base / "adapters" / adapter.strip() / "intake").resolve(strict=True)
+    rel_parts = resolved_target.relative_to(intake_dir).parts
+    mod = _load_adapter_module(
+        ("adapters", adapter.strip(), "intake", *rel_parts),
+        f"loome_adapter_intake_collector_{adapter.strip()}",
+        loome_root=base,
+    )
+    if mod is None:
+        raise CallbackError(f"failed to load collector module {collector_rel!r} for {adapter!r}", "not_found")
+    if not callable(getattr(mod, "collect", None)):
+        raise CallbackError(f"collector module {collector_rel!r} for {adapter!r} lacks callable collect()", "invalid")
+    return mod
+
+
 def adapter_default_callbacks(
     item: dict[str, Any],
     *,

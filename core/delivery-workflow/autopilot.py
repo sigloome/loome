@@ -218,6 +218,27 @@ def last_tick_path(sr: Path) -> Path:
     return ap_dir(sr) / "last_tick.json"
 
 
+def intake_collect_path(sr: Path) -> Path:
+    return ap_dir(sr) / "intake-collect.json"
+
+
+def _read_intake_collect_state(sr: Path) -> dict[str, Any]:
+    path = intake_collect_path(sr)
+    if path.is_symlink() or not path.is_file():
+        return {"projects": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"projects": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("projects"), dict):
+        return {"projects": {}}
+    return data
+
+
+def _write_intake_collect_state(sr: Path, state: dict[str, Any]) -> None:
+    _write_private(intake_collect_path(sr), json.dumps(state, ensure_ascii=False, indent=2))
+
+
 def ticked_within(sr: Path, seconds: float) -> bool:
     age = _age_s((_read_last_tick(sr) or {}).get("at"), dt.datetime.now(dt.timezone.utc))
     return age is not None and age <= seconds
@@ -2549,7 +2570,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          self_apply: Callable[[str, str], dict | None] | None = None,
          accept: Callable[[str, str, str, str], dict | None] | None = None,
          on_completed: Callable[[str, str, dict], Any] | None = None,
-         ready_reconcile_db: Any = None) -> dict:
+         ready_reconcile_db: Any = None,
+         intake_collect: Callable[[], dict | None] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -2564,7 +2586,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
             return {"busy": True, "message": "another tick running"}
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
                      resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
-                     self_apply, accept, on_completed, ready_reconcile_db)
+                     self_apply, accept, on_completed, ready_reconcile_db, intake_collect)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -2639,15 +2661,99 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
     slot_sizing.sample_runs(sr, _measurable_rows(running), reader=reader, now=now)
 
 
+def _intake_collect(
+    sr: Path,
+    cfg: dict,
+    now: dt.datetime,
+    out: dict,
+    intake_collect: Callable[[], dict | None] | None,
+) -> None:
+    """Periodically run registered intake collectors subject to per-project cooldown."""
+    if intake_collect is None:
+        return
+    if cfg.get("intake_collect_enabled") is False:
+        return
+    raw_interval = cfg.get("intake_collect_interval_seconds")
+    interval = 600.0 if raw_interval is None else float(raw_interval)
+    state = _read_intake_collect_state(sr)
+    projects = state.setdefault("projects", {})
+    project_key = getattr(intake_collect, "project_key", None) or "default"
+    proj_state = projects.get(project_key) if isinstance(projects.get(project_key), dict) else {}
+    last_run_at = proj_state.get("last_run_at")
+    if interval > 0 and last_run_at:
+        age = _age_s(last_run_at, now)
+        if age is not None and 0 <= age < interval:
+            return
+
+    now_iso = _iso(now)
+    try:
+        res = intake_collect()
+    except Exception as exc:  # noqa: BLE001 - collection failure never breaks the tick
+        out["warnings"].append(f"intake collect failed: {type(exc).__name__}: {exc}")
+        _log(sr, "intake_collect_failed", error=f"{type(exc).__name__}: {exc}")
+        return
+
+    if not isinstance(res, dict):
+        res = {}
+    for w in res.get("warnings") or []:
+        if isinstance(w, str) and w.strip() and w not in out["warnings"]:
+            out["warnings"].append(w)
+    if isinstance(res.get("warning"), str) and res["warning"].strip() and res["warning"] not in out["warnings"]:
+        out["warnings"].append(res["warning"].strip())
+    if res.get("skipped") and not res.get("warning") and not (res.get("warnings") or []):
+        out["warnings"].append(f"intake collect skipped: {res['skipped']}")
+
+    sources_map = dict(proj_state.get("sources") or {})
+    for src_entry in res.get("sources") or []:
+        if not isinstance(src_entry, dict) or not src_entry.get("source"):
+            continue
+        src_name = str(src_entry["source"])
+        src_rec: dict[str, Any] = {
+            "last_run_at": now_iso,
+            "collected": int(src_entry.get("collected") or 0),
+            "added": int(src_entry.get("added") or 0),
+            "deduped": int(src_entry.get("deduped") or 0),
+        }
+        if src_entry.get("skipped"):
+            src_rec["skipped"] = src_entry["skipped"]
+            if not src_entry.get("warning"):
+                w_msg = f"intake collect ({src_name}) skipped: {src_entry['skipped']}"
+                if w_msg not in out["warnings"]:
+                    out["warnings"].append(w_msg)
+        if isinstance(src_entry.get("warning"), str) and src_entry["warning"].strip():
+            src_rec["warning"] = src_entry["warning"].strip()
+            w_msg = f"{src_name}: {src_rec['warning']}"
+            if w_msg not in out["warnings"] and src_rec["warning"] not in out["warnings"]:
+                out["warnings"].append(w_msg)
+        sources_map[src_name] = src_rec
+
+    projects[project_key] = {
+        "last_run_at": now_iso,
+        "collected": int(res.get("collected") or 0),
+        "added": int(res.get("added") or 0),
+        "deduped": int(res.get("deduped") or 0),
+        "sources": sources_map,
+    }
+    _write_intake_collect_state(sr, state)
+    out["intake_collect"] = {
+        "project": project_key,
+        "collected": int(res.get("collected") or 0),
+        "added": int(res.get("added") or 0),
+        "deduped": int(res.get("deduped") or 0),
+        **({"skipped": res["skipped"]} if res.get("skipped") else {}),
+    }
+
+
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
           intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
-          self_apply=None, accept=None, on_completed=None, ready_reconcile_db=None) -> dict:
+          self_apply=None, accept=None, on_completed=None, ready_reconcile_db=None,
+          intake_collect=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [],
-        "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
+        "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -2677,6 +2783,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "messages", _messages, sr, store, out)
         _phase(out, sr, "interrupted", _interrupted, sr, store, items, cfg, out, sched_cfg, now)
         _phase(out, sr, "transient_retries", _transient_retries, sr, store, cfg, now, out)
+        if not intake_only:
+            _phase(out, sr, "intake_collect", _intake_collect, sr, cfg, now, out, intake_collect)
         decision = _phase(out, sr, "admission", lambda: admission.check(
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
         if decision is not None:

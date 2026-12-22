@@ -124,17 +124,66 @@ class IntakeError(Exception):
         self.extra = extra or {}
 
 
-def adapter_sources() -> tuple[str, ...]:
+def adapter_sources(loome_root: Path | None = None) -> tuple[str, ...]:
     """Sources added by adapters, from adapters/*/intake/channel.json."""
     found = []
-    for path in sorted((LOOME_ROOT / "adapters").glob("*/intake/channel.json")):
+    base = Path(loome_root or LOOME_ROOT)
+    for path in sorted((base / "adapters").glob("*/intake/channel.json")):
         try:
             source = json.loads(path.read_text(encoding="utf-8")).get("source")
-        except ValueError:
+        except (OSError, ValueError):
             continue
         if isinstance(source, str) and source and source not in found:
             found.append(source)
     return tuple(found)
+
+
+def discover_collectors(loome_root: Path | None = None) -> tuple[dict[str, dict], list[str]]:
+    """Discover intake collectors declared in `adapters/*/intake/channel.json`."""
+    base = Path(loome_root or LOOME_ROOT)
+    adapters_dir = base / "adapters"
+    collectors: dict[str, dict] = {}
+    warnings: list[str] = []
+    if adapters_dir.is_symlink() or not adapters_dir.is_dir():
+        return collectors, warnings
+    for path in sorted(adapters_dir.glob("*/intake/channel.json")):
+        adapter_dir = path.parent.parent
+        intake_dir = path.parent
+        if adapter_dir.is_symlink() or intake_dir.is_symlink() or path.is_symlink():
+            warnings.append(f"skipped symlinked intake channel declaration: {path}")
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            warnings.append(f"unreadable intake channel {path}: {exc}")
+            continue
+        if not isinstance(data, dict):
+            continue
+        source = data.get("source")
+        collector = data.get("collector")
+        if collector is None:
+            continue
+        if not isinstance(source, str) or not source.strip():
+            warnings.append(f"intake channel {path} declares collector without a valid source")
+            continue
+        source = source.strip()
+        if not isinstance(collector, str) or not collector.strip():
+            warnings.append(f"intake channel {path} has invalid collector declaration")
+            continue
+        try:
+            resolved = callbacks_mod.resolve_intake_collector_path(
+                adapter_dir.name, collector, loome_root=base,
+            )
+        except callbacks_mod.CallbackError as exc:
+            warnings.append(f"rejected collector for source {source!r}: {exc}")
+            continue
+        collectors[source] = {
+            "source": source,
+            "adapter": adapter_dir.name,
+            "collector": collector,
+            "path": resolved,
+        }
+    return collectors, warnings
 
 
 def sources() -> tuple[str, ...]:
@@ -2729,3 +2778,183 @@ class Intake:
             if out and out.get("rule"):
                 changed.append(out)
         return changed
+
+    def collect(
+        self,
+        *,
+        sources: list[str] | str | None = None,
+        dry_run: bool = False,
+        by: str | None = None,
+        loome_root: Path | None = None,
+    ) -> dict:
+        """Run registered adapter intake collectors for the configured owner and record new items."""
+        owner = (self.rules or {}).get("owner")
+        if not isinstance(owner, str) or not owner.strip():
+            return {
+                "owner": None,
+                "dry_run": dry_run,
+                "sources": [],
+                "collected": 0,
+                "added": 0,
+                "deduped": 0,
+                "items": [],
+                "skipped": "no_owner",
+                "warnings": ["no intake owner configured in intake-rules.json"],
+            }
+        owner_clean = owner.strip()
+        collectors, warnings = discover_collectors(loome_root=loome_root)
+
+        if isinstance(sources, str):
+            wanted = [sources.strip()] if sources.strip() else []
+        elif isinstance(sources, list):
+            wanted = [s.strip() for s in sources if isinstance(s, str) and s.strip()]
+        else:
+            wanted = []
+
+        if wanted:
+            missing = [s for s in wanted if s not in collectors]
+            if missing:
+                available = ", ".join(sorted(collectors)) or "(none)"
+                raise IntakeError(
+                    f"no intake collector registered for source(s): {', '.join(missing)}; available: {available}",
+                    "usage",
+                )
+            selected = [collectors[s] for s in dict.fromkeys(wanted)]
+        else:
+            selected = list(collectors.values())
+
+        if not selected:
+            return {
+                "owner": owner_clean,
+                "dry_run": dry_run,
+                "sources": [],
+                "collected": 0,
+                "added": 0,
+                "deduped": 0,
+                "items": [],
+                "skipped": "no_collectors",
+                "warnings": warnings,
+            }
+
+        existing_refs = {(i.get("source"), i.get("ref")) for i in self.all()} if dry_run else set()
+        source_summaries: list[dict] = []
+        results_items: list[dict] = []
+
+        for spec in selected:
+            src_name = spec["source"]
+            src_summary: dict = {"source": src_name, "collected": 0, "added": 0, "deduped": 0}
+            try:
+                mod = callbacks_mod.load_intake_collector(
+                    spec["adapter"], spec["collector"], loome_root=loome_root,
+                )
+                raw_res = mod.collect(owner_clean)
+            except Exception as exc:  # noqa: BLE001 - one failing collector never blocks others
+                msg = f"{src_name}: collector failed ({type(exc).__name__}: {exc})"
+                warnings.append(msg)
+                src_summary["skipped"] = "collector_error"
+                src_summary["warning"] = msg
+                source_summaries.append(src_summary)
+                continue
+
+            if isinstance(raw_res, list):
+                raw_items = raw_res
+                src_skipped = None
+                src_warning = None
+            elif isinstance(raw_res, dict):
+                raw_items = raw_res.get("items") or []
+                src_skipped = raw_res.get("skipped")
+                src_warning = raw_res.get("warning")
+            else:
+                msg = f"{src_name}: collector returned unexpected {type(raw_res).__name__}"
+                warnings.append(msg)
+                src_summary["skipped"] = "invalid_collector_output"
+                src_summary["warning"] = msg
+                source_summaries.append(src_summary)
+                continue
+
+            if src_skipped:
+                src_summary["skipped"] = src_skipped
+            if isinstance(src_warning, str) and src_warning.strip():
+                src_summary["warning"] = src_warning.strip()
+                warnings.append(f"{src_name}: {src_warning.strip()}")
+            elif src_skipped:
+                warnings.append(f"{src_name}: skipped ({src_skipped})")
+
+            for cand in raw_items:
+                if not isinstance(cand, dict):
+                    continue
+                cand_ref = cand.get("ref")
+                cand_title = cand.get("title")
+                if not isinstance(cand_ref, str) or not cand_ref.strip() or not isinstance(cand_title, str) or not cand_title.strip():
+                    continue
+                cand_source = cand.get("source") or src_name
+                if cand_source != src_name:
+                    warnings.append(f"{src_name}: ignored item {cand_ref!r} with mismatched source {cand_source!r}")
+                    continue
+                cand_ref = cand_ref.strip()
+                cand_title = cand_title.strip()
+                src_summary["collected"] += 1
+
+                if dry_run:
+                    is_dup = (src_name, cand_ref) in existing_refs
+                    if is_dup:
+                        src_summary["deduped"] += 1
+                    else:
+                        src_summary["added"] += 1
+                        existing_refs.add((src_name, cand_ref))
+                    results_items.append({
+                        "source": src_name,
+                        "ref": cand_ref,
+                        "title": cand_title,
+                        "kind": cand.get("kind"),
+                        "priority": cand.get("priority"),
+                        "action": "dedupe" if is_dup else "add",
+                    })
+                    continue
+
+                add_args = SimpleNamespace(
+                    source=src_name,
+                    ref=cand_ref,
+                    title=cand_title,
+                    summary=cand.get("summary") or "",
+                    requester=cand.get("requester"),
+                    assignee=cand.get("assignee"),
+                    kind=cand.get("kind"),
+                    repo=cand.get("repos") or [],
+                    priority=cand.get("priority"),
+                    link=cand.get("links") or [],
+                    received_at=cand.get("received_at"),
+                    due=cand.get("due"),
+                    trigger=None,
+                    derived_from=[],
+                    depends_on=[],
+                    subject_version=None,
+                    bucket=cand.get("bucket"),
+                    channel_origin=None,
+                    callback=[],
+                    input_id=None,
+                    by=by or f"collector:{src_name}",
+                )
+                try:
+                    added_res = self.add(add_args)
+                except IntakeError as exc:
+                    warnings.append(f"{src_name}: skipped item {cand_ref!r} ({exc})")
+                    continue
+                if added_res.get("duplicate_ref"):
+                    src_summary["deduped"] += 1
+                else:
+                    src_summary["added"] += 1
+                results_items.append({**added_res, "source": src_name, "ref": cand_ref})
+
+            source_summaries.append(src_summary)
+
+        return {
+            "owner": owner_clean,
+            "dry_run": dry_run,
+            "sources": source_summaries,
+            "collected": sum(s["collected"] for s in source_summaries),
+            "added": sum(s["added"] for s in source_summaries),
+            "deduped": sum(s["deduped"] for s in source_summaries),
+            "items": results_items,
+            "warnings": warnings,
+        }

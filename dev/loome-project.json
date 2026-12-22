@@ -37,6 +37,8 @@
           {"from": "core/delivery-workflow/(delivery|config|data|gates|intake|leases)\\.py", "to": "dev/tests/test_ports.py"},
           {"from": "core/delivery-workflow/(delivery|intake|feedback|signals|pipeline|inputs|callbacks)\\.py", "to": "dev/tests/test_intake_callbacks_hitl.py"},
           {"from": "core/delivery-workflow/(delivery|intake|callbacks|autopilot)\\.py", "to": "dev/tests/test_issue_callbacks.py"},
+          {"from": "core/delivery-workflow/(delivery|intake|callbacks|autopilot)\\.py", "to": "dev/tests/test_gitlab_intake_adapter.py"},
+          {"from": "core/workflow/autopilot_config\\.py", "to": "dev/tests/test_gitlab_intake_adapter.py"},
           {"from": "core/handoff/drafts\\.py", "to": "dev/tests/test_issue_callbacks.py"},
           {"from": "core/delivery-workflow/(inputs|callbacks)\\.py", "to": "dev/tests/test_bot_ports.py"},
           {"from": "core/delivery-workflow/(delivery|config|data|gates|intake|leases)\\.py", "to": "dev/tests/test_observations.py"},

@@ -30,6 +30,8 @@ DEFAULTS: dict[str, Any] = {
     "outlet_settings": {},
     "notify_policy": None,
     "hitl_notice_ttl_days": 7,
+    "intake_collect_enabled": True,
+    "intake_collect_interval_seconds": 600,
 }
 
 
@@ -44,6 +46,7 @@ class AutopilotConfigSymlinkError(AutopilotConfigError):
 _SECTION_TYPES = {
     "enabled": bool, "slots": dict, "admission": dict, "resume": dict, "models": dict,
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
+    "intake_collect_enabled": bool,
 }
 
 
@@ -141,5 +144,11 @@ def load(state_root: Path | str) -> dict[str, Any]:
         if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl < 0:
             raise AutopilotConfigError(
                 f"autopilot config {path}: 'hitl_notice_ttl_days' must be a finite non-negative number or null"
+            )
+    if "intake_collect_interval_seconds" in data and data["intake_collect_interval_seconds"] is not None:
+        interval = data["intake_collect_interval_seconds"]
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not math.isfinite(interval) or interval < 0:
+            raise AutopilotConfigError(
+                f"autopilot config {path}: 'intake_collect_interval_seconds' must be a finite non-negative number or null"
             )
     return _merge(DEFAULTS, data)

@@ -1,6 +1,6 @@
 # GitLab intake channel
 
-The GitLab channel for [`triaging-intake`](../../../core/skills/triaging-intake/SKILL.md). Intake rules are in [intake.md](../../../core/delivery-workflow/docs/intake.md); [channel.json](channel.json) declares this source to the intake tool.
+The GitLab channel for [`triaging-intake`](../../../core/skills/triaging-intake/SKILL.md). Intake rules are in [intake.md](../../../core/delivery-workflow/docs/intake.md); [channel.json](channel.json) declares this source and its automatic collector ([collect.py](collect.py)) to the intake tool.
 
 | Field | Value |
 | --- | --- |
@@ -9,11 +9,21 @@ The GitLab channel for [`triaging-intake`](../../../core/skills/triaging-intake/
 | `received_at` | `created_at` |
 | `due` | `due_date` (only when present) |
 | `requester` | `author.username` |
-| `assignee` | `assignees[].username` |
-| `kind` | `bug` when the `bug` label is present; otherwise `feature` or `improvement` per project labels |
+| `assignee` | `assignees[].username` (confirmed against `owner`) |
+| `kind` | `bug` when `bug` label is present; `improvement` when `improvement` or `enhancement` label is present; otherwise `feature` |
 | `priority` | converted from GitLab priority labels (below), passed as `--priority` |
 
 ## Collect
+
+### Automatic (`collect.py` & `delivery.py intake collect`)
+
+`delivery.py intake collect [--source gitlab] [--dry-run] [--no-sync]` runs [collect.py](collect.py) for the configured `owner` in `intake-rules.json`:
+
+1. Queries open issues assigned to `owner` via read-only `glab api` (`issues?assignee_username=<owner>&scope=all&state=opened&per_page=100`, paginating up to 10 pages, with `GLAB_CHECK_UPDATE=false` and `GLAB_SEND_TELEMETRY=false`).
+2. Confirms `owner` in `assignees[].username`, builds `<project_path>#<iid>` via `hooks.py:parse_issue_ref`, maps labels/dates/links, and feeds candidates into `Intake.add(...)` (deduplicating by `(source, ref)` and auto-attaching `cb-gitlab-completion`).
+3. Returns a non-fatal skip (`glab_unavailable`, `glab_unauthenticated`, etc.) if `glab` is missing or not logged in. `autopilot tick` runs this collector periodically (cooldown `intake_collect_interval_seconds`, default 600s; `intake_collect_enabled: false` disables it).
+
+### Manual / MCP fallback
 
 1. Read open issues assigned to the intake owner via GitLab MCP `list_issues(assignee_username=[owner], scope="all", state="opened")`. Prefer `list_issues` with `assignee_username` and `scope="all"` over `my_issues`, because `my_issues` can miss cross-project or group issues depending on token and scope.
 2. Fetch full issue details with `get_issue` when needed (for example, description, labels, or `due_date`).

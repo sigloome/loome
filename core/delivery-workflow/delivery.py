@@ -267,6 +267,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     _intake_sub("apply-rules", help="re-run rules over items still in new")
 
+    s = _intake_sub("collect", help="collect open items from registered adapter intake collectors")
+    s.add_argument("--source", action="append", help="only collect from this source (repeatable)")
+    s.add_argument("--dry-run", action="store_true", help="fetch and preview candidates without writing records")
+
     inpp = sub.add_parser("inputs", help="Tier-1 private input ledger: add, q, promote, prune")
     inpsub = inpp.add_subparsers(dest="inpcmd", required=True)
     s = inpsub.add_parser("add", help="record an inbound user input to <state-root>/inputs/<yyyy-mm>.jsonl")
@@ -1321,6 +1325,23 @@ def emit_intake_callbacks(conf, db, sr, q, res: dict) -> None:
             res["callbacks"] = cb_res["fired"]
 
 
+def _emit_collected_intake_events(conf, db, sr, q, entries: list[dict]) -> None:
+    """Emit creation/acceptance callbacks and wake files for newly collected intake items."""
+    for entry in entries:
+        if entry.get("duplicate_ref"):
+            continue
+        if sr is not None:
+            item, _ = q.load(entry["id"])
+            fired: list[dict] = []
+            fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.created", intake_item=item).get("fired") or [])
+            if entry.get("status") == "accepted":
+                fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.accepted", intake_item=item).get("fired") or [])
+            if fired:
+                entry["callbacks"] = fired
+        if entry.get("status") == "accepted":
+            wake_files.drop(sr, f"intake-{entry.get('id')}")
+
+
 def resolve_repo(root: Path, name: str) -> Path | None:
     """The local checkout of a logical repo: from the project's registry, else next to the project."""
     sys.path.insert(0, str(LOOME_ROOT / "install"))
@@ -2094,6 +2115,17 @@ def run(a):
                        and res.get("status") not in PROMOTED_INTAKE_STATES)
             warnings.extend(intake_sync.after_write(a.db, raw_telemetry=raw_tel))
         return res, warnings
+    if a.icmd == "collect":
+        if do_sync and not a.dry_run:
+            _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
+            warnings.extend(sync_warn)
+        res = q.collect(sources=a.source, dry_run=a.dry_run)
+        warnings.extend(res.pop("warnings", []) or [])
+        if not a.dry_run:
+            _emit_collected_intake_events(conf, db, sr, q, res.get("items") or [])
+            if do_sync and (res.get("added") or res.get("deduped")):
+                warnings.extend(intake_sync.after_write(a.db))
+        return res, warnings
     if a.icmd == "list":
         if do_sync:
             _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
@@ -2448,10 +2480,34 @@ def autopilot_hooks(a) -> dict:
             intake_item=item, iteration_rec=it_rec, context=ctx,
         )
 
+    def collect_intake() -> dict:
+        p = project()
+        try:
+            with _deadline(60, "intake sync"):
+                intake_sync.pull_if_stale(a.db)
+        except Exception:  # noqa: BLE001 - a stale local queue is still a queue
+            pass
+        res = p["q"].collect()
+        sr_cb = cfg.state_root()
+        _emit_collected_intake_events(p["conf"], p["q"].data, sr_cb, p["q"], res.get("items") or [])
+        if res.get("added") or res.get("deduped"):
+            try:
+                with _deadline(60, "intake sync"):
+                    intake_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001 - a sync problem never undoes collected records
+                pass
+        return res
+
+    try:
+        _collect_project = cfg.load(a.config).project
+    except Exception:  # noqa: BLE001
+        _collect_project = None
+    collect_intake.project_key = _collect_project or "default"
+
     return {"intake_ready": ready, "intake_start": start, "resolve_repo": repo_path,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro, "intake_label": label,
             "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed,
-            "ready_reconcile_db": data_mod.Data(a.db)}
+            "ready_reconcile_db": data_mod.Data(a.db), "intake_collect": collect_intake}
 
 
 def run_control(a):
