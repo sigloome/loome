@@ -1,0 +1,28 @@
+{
+  "requirement": "sample",
+  "note": "Sample change-attribution list (本次要求 / 我自行补充) for stub self-test; real requirement data lives in git-ignored local/attribution.json and each repo's .proto/<name>/attribution.md.",
+  "items": [
+    {
+      "spec": "KC-01",
+      "surface": "admin",
+      "area": "课程列表与新建抽屉",
+      "requested": [
+        "课程列表「新增课程」入口与新建抽屉打上固定 data-pid（kc01.course.new、kc01.course-form.*）"
+      ],
+      "self_added": [],
+      "reasons": [
+        "使用固定 data-pid 而非 CSS 选择器，否掉了按 DOM 结构定位，便于 Playwright 用例复用"
+      ]
+    },
+    {
+      "spec": "SC-05",
+      "surface": "mini",
+      "area": "示例商城列表与详情",
+      "requested": [
+        "课程卡片与详情页主按钮加 data-pid 与 id=\"pid-...\" 以便 H5 预览标注"
+      ],
+      "self_added": [],
+      "reasons": []
+    }
+  ]
+}

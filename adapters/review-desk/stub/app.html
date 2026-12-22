@@ -1,0 +1,39 @@
+<!doctype html>
+<!-- Self-test stand-in for the course app (RN-web renders dataSet as data-*).
+     tools/serve.py replaces __REVIEW_DESK_SHELL__ with the shell origin. -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>课程</title>
+<style>
+  body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#f3f5f9;color:#111827}
+  .top{display:flex;align-items:center;justify-content:space-between;padding:14px 20px;background:#fff}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;padding:16px 20px}
+  .card{background:#fff;border-radius:12px;padding:14px}
+  .tag{display:inline-block;padding:0 8px;border-radius:10px;background:#dcfce7;color:#166534;font-size:12px}
+  button{border:0;border-radius:18px;padding:8px 16px;background:#2563eb;color:#fff;font:inherit}
+  .form{display:none;margin:0 20px;padding:16px;background:#fff;border-radius:12px}
+  .form.open{display:block}
+  .row{display:flex;gap:10px}
+  .row input{width:80px;height:34px;border:1px solid #d1d5db;border-radius:8px;padding:0 8px}
+</style>
+</head>
+<body>
+<div class="top"><b>课程</b><button data-pid="kc01.app.course.new" id="new">新建课程</button></div>
+<div class="form" id="form">
+  <div class="row" data-pid="kc03.app.hours">
+    <input placeholder="出勤"><input placeholder="请假"><input placeholder="缺勤">
+  </div>
+</div>
+<div class="cards">
+  <div class="card">少儿英语 L1<br><span class="tag" data-pid="kc04.app.status">在售</span></div>
+  <div class="card">自然拼读<br><span class="tag">停售</span></div>
+  <div class="card">阅读启蒙<br><span class="tag">在售</span></div>
+</div>
+<script>
+  document.getElementById('new').onclick = function () { document.getElementById('form').classList.toggle('open'); };
+</script>
+<script src="__REVIEW_DESK_SHELL__/overlay/overlay.js" defer></script>
+</body>
+</html>

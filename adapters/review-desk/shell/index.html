@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>三端评审台</title>
+<link rel="stylesheet" href="/shell/shell.css">
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><b>三端评审台</b><span id="generated"></span></div>
+  <div class="seg" id="surfaces" role="group" aria-label="端"></div>
+  <label class="lbl" for="viewport">画布</label>
+  <select id="viewport" class="sel"></select>
+  <div class="seg" role="group" aria-label="缩放">
+    <button id="zoom-fit" aria-pressed="true">适应</button>
+    <button id="zoom-100" aria-pressed="false">100%</button>
+  </div>
+  <button class="ghost" id="chrome" aria-pressed="true" title="手机边框、状态栏与微信胶囊按钮（仅小程序）" hidden>边框</button>
+  <button class="ghost" id="badges" aria-pressed="true">角标</button>
+  <button class="ghost" id="auto-nav" aria-pressed="true" title="点左侧功能点或右侧锚点时自动切换到对应页面">自动切页</button>
+  <select id="role-preset" class="sel" aria-label="快捷角色与场景" hidden></select>
+  <span class="grow"></span>
+  <span class="health" id="health" data-ok="true"><i></i><span>锚点</span><b id="health-n">–</b></span>
+  <button class="ghost" id="toggle-rail" aria-expanded="true">目录</button>
+  <button class="ghost" id="toggle-panel" aria-expanded="true">说明</button>
+</header>
+
+<div class="work">
+  <nav id="rail" aria-label="功能目录">
+    <div class="rail-head">
+      <b>功能目录</b>
+      <input id="search" type="search" placeholder="搜索编号或名称" autocomplete="off">
+    </div>
+    <div class="rail-tabs" role="group">
+      <button data-filter="all" aria-pressed="true">全部</button>
+      <button data-filter="here" aria-pressed="false">本端</button>
+      <button data-filter="page" aria-pressed="false">当前页</button>
+    </div>
+    <div class="rail-list" id="rail-list"></div>
+  </nav>
+
+  <main id="canvas">
+    <div id="frame">
+      <div id="device">
+        <div class="wx-bar" aria-hidden="true">
+          <span class="wx-time">9:41</span>
+          <svg class="wx-icons" width="68" height="12" viewBox="0 0 68 12" fill="#000"><rect x="0" y="8" width="3" height="4" rx=".8"/><rect x="5" y="5.5" width="3" height="6.5" rx=".8"/><rect x="10" y="3" width="3" height="9" rx=".8"/><rect x="15" y="0" width="3" height="12" rx=".8"/><path d="M29 11.2l-2.3-2.6a3.3 3.3 0 0 1 4.6 0zM24.7 6.6a6.4 6.4 0 0 1 8.6 0l-1.3 1.4a4.5 4.5 0 0 0-6 0zM22 3.8a10.3 10.3 0 0 1 14 0l-1.3 1.4a8.4 8.4 0 0 0-11.4 0z"/><rect x="41" y=".5" width="23" height="11" rx="3.2" fill="none" stroke="#000" stroke-opacity=".4"/><rect x="42.8" y="2.3" width="19.4" height="7.4" rx="1.8"/><rect x="65" y="4" width="1.6" height="4" rx=".8" fill-opacity=".4"/></svg>
+        </div>
+        <div class="wx-capsule" aria-hidden="true">
+          <svg width="87" height="32" viewBox="0 0 87 32"><rect x=".5" y=".5" width="86" height="31" rx="15.5" fill="#fff" fill-opacity=".85" stroke="#000" stroke-opacity=".12"/><path d="M43.5 7v18" stroke="#000" stroke-opacity=".12"/><circle cx="14" cy="16" r="2.3"/><circle cx="22.5" cy="16" r="2.3"/><circle cx="31" cy="16" r="2.3"/><circle cx="64.5" cy="16" r="5.5" fill="none" stroke="#000" stroke-width="2"/><circle cx="64.5" cy="16" r="1.9"/></svg>
+        </div>
+        <div class="wx-home"></div>
+      </div>
+      <div id="size-tag"></div>
+    </div>
+    <div id="canvas-note" hidden></div>
+  </main>
+
+  <aside id="panel" aria-label="规格">
+    <div class="ph">
+      <div class="meta" id="spec-meta"></div>
+      <h2 id="spec-title">选择左侧功能点</h2>
+      <div class="tabs" role="tablist">
+        <button role="tab" data-tab="spec" aria-selected="true">本条规格</button>
+        <button role="tab" data-tab="tests" aria-selected="false">验收用例 <span id="tests-n"></span></button>
+        <button role="tab" data-tab="book" aria-selected="false">本册共用</button>
+        <button role="tab" data-tab="attribution" aria-selected="false">改动归属</button>
+      </div>
+    </div>
+    <div class="pb" id="panel-body"></div>
+  </aside>
+</div>
+<script src="/shell/shell.js"></script>
+</body>
+</html>

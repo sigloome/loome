@@ -263,6 +263,9 @@
           {"from": "adapters/gitlab/.*", "to": "dev/tests/test_install.py"},
           {"from": "adapters/gitlab/.*", "to": "dev/tests/test_skills.py"},
           {"from": "dev/tests/test_gitlab_intake_adapter\\.py", "to": "dev/tests/test_gitlab_intake_adapter.py"},
+          {"from": "adapters/review-desk/.*", "to": "dev/tests/test_review_desk_plugin.py"},
+          {"from": "adapters/review-desk/.*", "to": "dev/tests/test_plugins.py"},
+          {"from": "dev/tests/test_review_desk_plugin\\.py", "to": "dev/tests/test_review_desk_plugin.py"},
           {"from": "adapters/README\\.md", "to": "dev/tests/test_install.py"},
 
           {"from": "profiles/.*", "to": "dev/tests/test_profiles.py"},

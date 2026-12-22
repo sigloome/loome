@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "review-desk plugin configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "project": {
+      "type": "string",
+      "default": "",
+      "description": "Loome project slug used when querying or recording prototype decisions."
+    },
+    "host": {
+      "type": "string",
+      "enum": ["127.0.0.1", "localhost"],
+      "default": "127.0.0.1",
+      "description": "Loopback bind host for the local review shell."
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 65535,
+      "default": 4310,
+      "description": "HTTP port for the review shell origin."
+    },
+    "stub_port": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535,
+      "default": 4311,
+      "description": "HTTP port for the cross-origin self-test stub pages (0 disables)."
+    },
+    "data_dir": {
+      "type": "string",
+      "default": "",
+      "description": "Optional workspace directory holding project-specific surfaces.json, specs.json, anchors/, and local/ overrides."
+    },
+    "surfaces": {
+      "type": "array",
+      "default": [],
+      "description": "Optional surface definitions overriding data/surfaces.json.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "repo": { "type": "string" },
+          "url": { "type": "string" },
+          "stub": { "type": "string" },
+          "rolePresets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "label"],
+              "properties": {
+                "value": { "type": "string" },
+                "label": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

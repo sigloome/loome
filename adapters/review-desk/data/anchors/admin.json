@@ -1,0 +1,13 @@
+{
+  "_comment": "Anchor table for the admin web. Keyed by data-pid; no CSS selectors. Fields: id (= data-pid), page, state, spec, title, needs (shown as 需操作后出现 when absent), note (demo vs PRD difference; fed by the change log). Numbers on badges follow this order.",
+  "pages": { "course-list": "课程管理" },
+  "anchors": [
+    { "id": "kc01.course.new", "page": "course-list", "state": "page", "spec": "KC-01", "title": "新建课程" },
+    { "id": "kc01.course.search", "page": "course-list", "state": "page", "spec": "KC-01", "title": "课程查询" },
+    { "id": "kc01.drawer.name", "page": "course-list", "state": "drawer", "spec": "KC-01", "title": "课程名称", "needs": "点“新建课程”后出现" },
+    { "id": "kc01.drawer.campus", "page": "course-list", "state": "drawer", "spec": "KC-01", "title": "上课校区", "needs": "点“新建课程”后出现" },
+    { "id": "kc02.drawer.content", "page": "course-list", "state": "drawer", "spec": "KC-02", "title": "选择教材", "needs": "点“新建课程”后出现" },
+    { "id": "kc04.course.toggle", "page": "course-list", "state": "page", "spec": "KC-04", "title": "停售" },
+    { "id": "kc04.course.delete", "page": "course-list", "state": "page", "spec": "KC-04", "title": "删除课程", "note": "示例：Demo 暂未实现删除，正文以 PRD 为准" }
+  ]
+}

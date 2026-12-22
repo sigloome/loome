@@ -1,0 +1,9 @@
+{
+  "_comment": "Anchor table for the mini program surface (H5 build). Elements carry both data-pid and id=\"pid-<pid with dots as dashes>\"; the overlay matches either. Same fields as admin.json.",
+  "pages": { "mini-shop": "示例商城", "mini-records": "购买记录" },
+  "anchors": [
+    { "id": "sc01.shop.list", "page": "mini-shop", "state": "page", "spec": "SC-01", "title": "课程列表" },
+    { "id": "sc01.shop.buy", "page": "mini-shop", "state": "page", "spec": "SC-01", "title": "购买" },
+    { "id": "sc02.records.list", "page": "mini-records", "state": "page", "spec": "SC-02", "title": "记录列表" }
+  ]
+}

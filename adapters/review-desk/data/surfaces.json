@@ -1,0 +1,57 @@
+{
+  "_comment": "Generic sample product surfaces for the review shell. Project-specific URLs, repo names, and role presets belong in a workspace's data_dir or git-ignored local/surfaces.json.",
+  "surfaces": [
+    {
+      "id": "admin",
+      "title": "管理后台",
+      "repo": "sample-admin",
+      "url": "http://localhost:5174/",
+      "stub": "/stub/admin.html",
+      "viewports": [
+        { "label": "1440×900", "w": 1440, "h": 900 },
+        { "label": "1280×800", "w": 1280, "h": 800 },
+        { "label": "1920×1080", "w": 1920, "h": 1080 }
+      ],
+      "rolePresets": [
+        { "value": "", "label": "快捷角色 / 场景…" },
+        { "value": "company:1001", "label": "示例机构：1001（有数据）" },
+        { "value": "company:1002", "label": "示例机构：1002（空态）" },
+        { "value": "page:course-list", "label": "前往：课程管理" }
+      ]
+    },
+    {
+      "id": "app",
+      "title": "移动端 App",
+      "repo": "sample-app",
+      "url": "http://localhost:8082/",
+      "stub": "/stub/app.html",
+      "viewports": [
+        { "label": "平板横屏 1194×834", "w": 1194, "h": 834 },
+        { "label": "平板横屏 1024×768", "w": 1024, "h": 768 },
+        { "label": "手机横屏 844×390", "w": 844, "h": 390 },
+        { "label": "手机 390×844", "w": 390, "h": 844 },
+        { "label": "手机 375×812", "w": 375, "h": 812 }
+      ],
+      "rolePresets": [
+        { "value": "", "label": "快捷角色 / 模块…" },
+        { "value": "page:app-courses", "label": "前往：课程管理" }
+      ]
+    },
+    {
+      "id": "mini",
+      "title": "小程序",
+      "repo": "sample-mini",
+      "url": "http://localhost:10086/",
+      "stub": "/stub/mini.html",
+      "viewports": [
+        { "label": "390×844", "w": 390, "h": 844 },
+        { "label": "375×812", "w": 375, "h": 812 }
+      ],
+      "rolePresets": [
+        { "value": "", "label": "快捷页面…" },
+        { "value": "page:mini-shop", "label": "前往：示例商城" },
+        { "value": "page:mini-records", "label": "前往：购买记录" }
+      ]
+    }
+  ]
+}

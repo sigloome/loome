@@ -1,0 +1,56 @@
+<!doctype html>
+<!-- Self-test stand-in for the admin web. Not a prototype: it only carries a
+     few data-pid elements so the shell and overlay can be checked locally.
+     tools/serve.py replaces __REVIEW_DESK_SHELL__ with the shell origin. -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>课程管理</title>
+<style>
+  body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#1f2937;background:#f5f6f8}
+  header{height:52px;display:flex;align-items:center;padding:0 20px;background:#fff;border-bottom:1px solid #e5e7eb;font-weight:600}
+  main{padding:20px}
+  .bar{display:flex;gap:10px;margin-bottom:14px}
+  input,select{height:32px;border:1px solid #d1d5db;border-radius:6px;padding:0 10px;font:inherit}
+  button{height:32px;border:1px solid #d1d5db;border-radius:6px;padding:0 14px;background:#fff;font:inherit;cursor:pointer}
+  button.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+  table{width:100%;border-collapse:collapse;background:#fff}
+  th,td{padding:10px 12px;border-bottom:1px solid #eef0f3;text-align:left}
+  aside{position:fixed;top:0;right:0;bottom:0;width:420px;background:#fff;box-shadow:-8px 0 24px rgba(0,0,0,.12);padding:20px;display:none}
+  aside.open{display:block}
+  label{display:block;margin:14px 0 6px;color:#4b5563}
+</style>
+</head>
+<body>
+<header>课程管理</header>
+<main>
+  <div class="bar">
+    <input data-pid="kc01.course.search" placeholder="课程名称">
+    <button class="primary" data-pid="kc01.course.new" id="new">新建课程</button>
+  </div>
+  <table>
+    <thead><tr><th>课程</th><th>上课校区</th><th>状态</th><th>操作</th></tr></thead>
+    <tbody>
+      <tr><td>少儿英语 L1</td><td>东区、西区</td><td>在售</td><td><button data-pid="kc04.course.toggle">停售</button></td></tr>
+      <tr><td>自然拼读</td><td>东区</td><td>停售</td><td><button>恢复</button></td></tr>
+    </tbody>
+  </table>
+</main>
+<aside id="drawer">
+  <b>新建课程</b>
+  <label>课程名称</label><input data-pid="kc01.drawer.name">
+  <label>上课校区</label>
+  <select data-pid="kc01.drawer.campus" multiple><option selected>东区</option><option selected>西区</option></select>
+  <label>教材</label><button data-pid="kc02.drawer.content">选择教材</button>
+  <p><button class="primary" id="save">保存</button> <button id="cancel">取消</button></p>
+</aside>
+<script>
+  var drawer = document.getElementById('drawer');
+  document.getElementById('new').onclick = function () { drawer.classList.add('open'); };
+  document.getElementById('cancel').onclick = function () { drawer.classList.remove('open'); };
+  document.getElementById('save').onclick = function () { drawer.classList.remove('open'); };
+</script>
+<script src="__REVIEW_DESK_SHELL__/overlay/overlay.js" defer></script>
+</body>
+</html>

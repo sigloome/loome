@@ -1,0 +1,13 @@
+{
+  "name": "review-desk",
+  "version": "0.1.0",
+  "description": "Interactive PRD-to-prototype review shell, overlay badge protocol, spec builder, anchor sync, and loome decision bridge",
+  "extensions": {
+    "loome": {
+      "id": "review-desk",
+      "requires_core": ">=1,<2",
+      "provides": [],
+      "config_schema": "config.schema.json"
+    }
+  }
+}

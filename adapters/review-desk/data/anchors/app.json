@@ -1,0 +1,9 @@
+{
+  "_comment": "Anchor table for the mobile app surface (RN-web build). RN components get data-pid through dataSet={{pid}}. Same fields as admin.json.",
+  "pages": { "app-courses": "课程管理" },
+  "anchors": [
+    { "id": "kc01.app.course.new", "page": "app-courses", "state": "page", "spec": "KC-01", "title": "新建课程" },
+    { "id": "kc03.app.hours", "page": "app-courses", "state": "form", "spec": "KC-03", "title": "课时数", "needs": "点“新建课程”后出现" },
+    { "id": "kc04.app.status", "page": "app-courses", "state": "page", "spec": "KC-04", "title": "课程状态" }
+  ]
+}
