@@ -1771,6 +1771,115 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertEqual(res_soft["pre_release_confirm"]["rel"], "warns_release")
         self.assertEqual([r["id"] for r in res_soft["warns_release"]], [it["id"]])
 
+    def test_check_gate_commit_time_stdout_verdict_and_stderr_warnings(self):
+        """[IN-4ad0a35f] check_gate.py emits warnings on stderr so stdout stays a single verdict line."""
+        it = self.make_iteration("1.1.2")
+        hard = self.ok(
+            "intake", "add", "--source", "manual", "--ref", "cg-hard",
+            "--title", "Unconfirmed hard blocker", "--priority", "P1", "--pre-release", "1.1.2",
+        )
+        soft = self.ok(
+            "intake", "add", "--source", "manual", "--ref", "cg-soft",
+            "--title", "Soft reminder", "--warns-release", "1.1.2",
+        )
+        passed = lambda **kw: {"status": "passed", "evidence": "ok", **kw}
+        base_ev = {
+            "tests": passed(repo="demo-repo", exception={
+                "kind": "no_registered_command", "reason": "no runner",
+                "approved_by": "alice", "approved_at": "2026-12-20T10:00:00Z",
+            }),
+            "review": passed(),
+            "specs": passed(),
+            "render": passed(no_ui_reason="none"),
+            "design_check": passed(no_ui_reason="none"),
+            "proposals": passed(no_ui_reason="none"),
+            "test_deploy": passed(),
+            "human_acceptance": passed(person="alice", confirmed_at="2026-12-20T10:00:00Z"),
+            "merge": passed(commit="abc1234", target="main"),
+            "production": passed(),
+        }
+        checker = REPO / "core" / "skills" / "development-workflow" / "scripts" / "check_gate.py"
+
+        ev_rel = self.repo / "local" / "requirements" / "cg" / "rel.json"
+        write_json(ev_rel, {"requirement_id": it["alias"], "phase": "released", "branches": ["main"], "evidence": base_ev})
+        proc_rel = subprocess.run(
+            [sys.executable, "-B", str(checker), "--evidence", str(ev_rel), "--commit-time"],
+            cwd=self.repo, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc_rel.returncode, 1, proc_rel.stdout + proc_rel.stderr)
+        out_lines = proc_rel.stdout.strip().splitlines()
+        self.assertEqual(len(out_lines), 1, proc_rel.stdout)
+        self.assertTrue(out_lines[-1].startswith("BLOCK released"), out_lines[-1])
+        self.assertIn(hard["alias"], out_lines[-1])
+        self.assertIn("WARN pre-release", proc_rel.stderr)
+        self.assertIn(soft["alias"], proc_rel.stderr)
+        self.assertNotIn("Traceback", proc_rel.stderr)
+
+        ev_mrg = self.repo / "local" / "requirements" / "cg" / "mrg.json"
+        write_json(ev_mrg, {"requirement_id": it["alias"], "phase": "merged", "branches": ["main"], "evidence": base_ev})
+        proc_mrg = subprocess.run(
+            [sys.executable, "-B", str(checker), "--evidence", str(ev_mrg), "--commit-time"],
+            cwd=self.repo, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc_mrg.returncode, 0, proc_mrg.stdout + proc_mrg.stderr)
+        mrg_lines = proc_mrg.stdout.strip().splitlines()
+        self.assertEqual(len(mrg_lines), 1, proc_mrg.stdout)
+        self.assertTrue(mrg_lines[-1].startswith("PASS merged"), mrg_lines[-1])
+        self.assertIn("WARN pre-release", proc_mrg.stderr)
+
+    def test_check_gate_without_loome_install_or_db(self):
+        """[IN-4ad0a35f] Missing loome install / LOOME_DATA_DB does not crash implicit check_gate.py."""
+        isolated = self.tmp / "no-install"
+        empty_home = isolated / "home"
+        bare_repo = isolated / "repo"
+        empty_home.mkdir(parents=True)
+        bare_repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=bare_repo, env={"HOME": str(empty_home), "PATH": os.environ["PATH"]}, check=True)
+        write_json(bare_repo / ".loome" / "config" / "project.json", {
+            "delivery": {"project": "bare"},
+        })
+        passed = lambda **kw: {"status": "passed", "evidence": "ok", **kw}
+        ev = bare_repo / "ev.json"
+        write_json(ev, {
+            "requirement_id": "1.1.2",
+            "phase": "released",
+            "branches": ["main"],
+            "evidence": {
+                "tests": passed(repo="demo-repo", exception={
+                    "kind": "no_registered_command", "reason": "no runner",
+                    "approved_by": "alice", "approved_at": "2026-12-20T10:00:00Z",
+                }),
+                "review": passed(),
+                "specs": passed(),
+                "render": passed(no_ui_reason="none"),
+                "design_check": passed(no_ui_reason="none"),
+                "proposals": passed(no_ui_reason="none"),
+                "test_deploy": passed(),
+                "human_acceptance": passed(person="alice", confirmed_at="2026-12-20T10:00:00Z"),
+                "merge": passed(commit="abc1234", target="main"),
+                "production": passed(),
+            },
+        })
+        env_no_db = {k: v for k, v in os.environ.items() if not k.startswith("LOOME_")}
+        env_no_db["HOME"] = str(empty_home)
+        checker = REPO / "core" / "skills" / "development-workflow" / "scripts" / "check_gate.py"
+
+        proc_implicit = subprocess.run(
+            [sys.executable, "-B", str(checker), "--evidence", str(ev)],
+            cwd=bare_repo, env=env_no_db, capture_output=True, text=True,
+        )
+        self.assertEqual(proc_implicit.returncode, 0, proc_implicit.stdout + proc_implicit.stderr)
+        self.assertTrue(proc_implicit.stdout.strip().startswith("PASS released"), proc_implicit.stdout)
+
+        proc_explicit = subprocess.run(
+            [sys.executable, "-B", str(checker), "--evidence", str(ev), "--iteration", "1.1.2"],
+            cwd=bare_repo, env=env_no_db, capture_output=True, text=True,
+        )
+        self.assertEqual(proc_explicit.returncode, 1, proc_explicit.stdout + proc_explicit.stderr)
+        self.assertTrue(proc_explicit.stdout.strip().startswith("BLOCK released: data store is not available"),
+                        proc_explicit.stdout)
+        self.assertNotIn("the gate could not be judged", proc_explicit.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

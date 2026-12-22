@@ -700,12 +700,14 @@ def brief(item: dict) -> dict:
         out["report_count"] = len(item["reports"])
     if item.get("channel_origin"):
         out["has_channel_origin"] = True
-    if item.get("pre_release_modes"):
-        modes = item["pre_release_modes"]
-        out["pre_release_mode_source"] = (
-            "explicit" if all(v.get("source") == "explicit" for v in modes.values()) else "auto"
-        )
-        out["pre_release_mode_confirmed"] = all(bool(v.get("confirmed", True)) for v in modes.values())
+    modes = item.get("pre_release_modes")
+    if isinstance(modes, dict) and modes:
+        entries = [v for v in modes.values() if isinstance(v, dict)]
+        if entries:
+            out["pre_release_mode_source"] = (
+                "explicit" if all(v.get("source") == "explicit" for v in entries) else "auto"
+            )
+            out["pre_release_mode_confirmed"] = all(bool(v.get("confirmed", True)) for v in entries)
     elif item.get("pre_release_mode_source"):
         out["pre_release_mode_source"] = item["pre_release_mode_source"]
         out["pre_release_mode_confirmed"] = bool(item.get("pre_release_mode_confirmed", False))

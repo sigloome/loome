@@ -773,10 +773,10 @@ def evaluate_pre_release_gate(db, evidence_path: str, phase: str, *,
                 ) from exc
             if exc.code == "not_found":
                 raise GateError("gate", f"BLOCK {phase}: --iteration {explicit_ref!r} not found") from exc
-            if exc.code == "uninitialized":
+            if exc.code in ("uninitialized", "usage"):
                 raise GateError(
                     "gate",
-                    f"BLOCK {phase}: data store is not initialized for --iteration {explicit_ref!r}",
+                    f"BLOCK {phase}: data store is not available for --iteration {explicit_ref!r} ({exc})",
                 ) from exc
             raise
         if it.get("kind") != "iteration":
@@ -800,7 +800,7 @@ def evaluate_pre_release_gate(db, evidence_path: str, phase: str, *,
         try:
             it = db.get(ref)
         except data_mod.DataError as exc:
-            if exc.code in ("uninitialized", "not_found"):
+            if exc.code in ("uninitialized", "not_found", "usage"):
                 return None, []
             if exc.code == "ambiguous":
                 if phase in PRE_RELEASE_BLOCK_PHASES:

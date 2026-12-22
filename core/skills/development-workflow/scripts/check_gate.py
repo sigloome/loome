@@ -48,7 +48,7 @@ def main(argv=None):
         ok, message = False, f"BLOCK: the gate could not be judged ({type(exc).__name__}: {exc})"
     print(message)
     for w in pre_warns:
-        print(w)
+        print(w, file=sys.stderr)
     return 0 if ok else 1
 
 
