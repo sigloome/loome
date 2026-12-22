@@ -484,6 +484,45 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         self.assertIn("callbacks.defaults[0]", p5.stdout)
         self.assertNotIn("PASS      workflow config", p5.stdout)
 
+    def test_ac1_registered_business_repo_does_not_mask_target_wf_issue(self):
+        """[IT-311a87b0.AC1] Registered business repo in Step 8b does not clobber target_wf_paths check."""
+        biz = self.git_init(self.tmp / "remote" / "biz_svc")
+        (biz / "README.md").write_text("# biz\n", encoding="utf-8")
+        sh(biz, "git", "add", "-A", env=self.env)
+        sh(biz, "git", "commit", "-qm", "init biz", env=self.env)
+
+        proj_reg = self.git_init(self.code / "proj-with-biz")
+        (proj_reg / "project").mkdir(parents=True)
+        (proj_reg / "project/repositories.md").write_text(
+            f"| repo | path |\n|---|---|\n| [biz_svc]({biz}) | `../biz_svc` |\n",
+            encoding="utf-8",
+        )
+        (proj_reg / ".loome/config").mkdir(parents=True)
+        (proj_reg / ".loome/config/project.json").write_text(json.dumps({
+            "paths": {
+                "repositories": "project/repositories.md",
+                "intake_rules": ".loome/config/intake-rules.json",
+            },
+            "delivery": {
+                "project": "proj-with-biz",
+                "roles": {"owner": "alice"},
+                "callbacks": {"defaults": [{"kind": "bogus", "on": ["intake.done"]}]},
+            },
+        }) + "\n", encoding="utf-8")
+        (proj_reg / ".loome/config/intake-rules.json").write_text(json.dumps({
+            "schema_version": 1,
+            "owner": "alice",
+            "default_priority": "P2",
+            "rules": [{"id": "owner-any", "when": {"requester": ["$owner"]}, "then": {"auto_start": True}}],
+        }) + "\n", encoding="utf-8")
+        sh(proj_reg, "git", "add", "-A", env=self.env)
+        sh(proj_reg, "git", "commit", "-qm", "proj with biz and invalid callbacks", env=self.env)
+
+        p = self.loome("init", "--to", str(proj_reg), "--clone-repos", "--yes")
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("callbacks.defaults[0]", p.stdout)
+        self.assertNotIn("PASS      workflow config", p.stdout)
+
     def test_ac1_invalid_intake_rule_suppresses_pass_workflow_config(self):
         """[IT-311a87b0.AC1] Invalid intake-rules.json[0] PROBLEM suppresses PASS workflow config."""
         bad_rule = self.git_init(self.code / "proj-bad-rule")

@@ -2156,7 +2156,7 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         summary.add("NOTE", f"host CLI not found on PATH: {', '.join(missing_clis)} "
                             "(config written; install the CLI to use it)")
     ir_disk_exists = False
-    target_wf_paths = [dest]
+    target_wf_paths = [target / ".loome" / "config" / "project.json"]
     if cfg_ir_rel is not None:
         p_check = Path(cfg_ir_rel).expanduser()
         ir_disk_path = p_check if p_check.is_absolute() else (target / p_check)

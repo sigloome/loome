@@ -506,7 +506,10 @@ def _validate_adapter_rel_file(adapter_dir: Path, rel: str) -> bool:
         if part in ("", ".", ".."):
             return False
         cur = cur / part
-        if cur.is_symlink():
+        try:
+            if cur.is_symlink():
+                return False
+        except (OSError, ValueError):
             return False
     try:
         cur.resolve().relative_to(adapter_dir.resolve())
@@ -605,13 +608,15 @@ def workflow_checks(scope: Scope, code_root: Path | None = None) -> tuple[list[s
                     if not isinstance(push, dict) or set(push) - {"times", "weekdays_only"}:
                         problems.append(f"workflow ({cfg_path}): delivery.intake_processor.push has invalid structure or unknown keys")
                     else:
-                        times = push.get("times")
-                        if times is not None and not (isinstance(times, list) and times
-                                                      and all(isinstance(t, str) and _HHMM_RE.match(t) for t in times)):
-                            problems.append(f"workflow ({cfg_path}): delivery.intake_processor.push.times must be HH:MM strings")
-                        wdo = push.get("weekdays_only")
-                        if wdo is not None and not isinstance(wdo, bool):
-                            problems.append(f"workflow ({cfg_path}): delivery.intake_processor.push.weekdays_only must be a boolean")
+                        if "times" in push:
+                            times = push.get("times")
+                            if not (isinstance(times, list) and times
+                                    and all(isinstance(t, str) and _HHMM_RE.match(t) for t in times)):
+                                problems.append(f"workflow ({cfg_path}): delivery.intake_processor.push.times must be HH:MM strings")
+                        if "weekdays_only" in push:
+                            wdo = push.get("weekdays_only")
+                            if not isinstance(wdo, bool):
+                                problems.append(f"workflow ({cfg_path}): delivery.intake_processor.push.weekdays_only must be a boolean")
 
         # delivery.callbacks
         cb_cfg = delivery.get("callbacks")
