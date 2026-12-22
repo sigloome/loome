@@ -89,9 +89,11 @@ class WorkerStatus:
     liveness: str = "unverifiable"  # "live" | "exited" | "unverifiable"
     os_pid: int | None = None
     state: str = ""
+    stage: str = ""
     error_code: str = ""
     run_id: str | None = None
     task_id: str | None = None
+    worktree: str | None = None
     terminal: str | None = None
     terminal_state: str = ""
     stop_reason: str = ""

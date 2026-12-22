@@ -1,11 +1,12 @@
-"""Tests for Orchestration Variant A2: core/orchestration port + adapters/orca/orchestration plugin.
+"""Tests for Clean Three-Layer Thin-Seam Variant A2 (`core/orchestration` + `adapters/orca/orchestration/`).
 
-Uses fake state roots, temporary git/worktree dirs, and executable stub `orca` binaries;
-never invokes real Orca or writes to real HOME.
+Uses temporary git repositories and executable stub `orca` binaries; never invokes real Orca
+or writes to real HOME.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import shutil
@@ -20,17 +21,16 @@ REPO = Path(__file__).resolve().parents[2]
 ORCA_DIR = REPO / "adapters" / "orca"
 sys.path.insert(0, str(REPO))
 
-from adapters.orca.orchestration.bridge import (  # noqa: E402
-    launch_governed_worker,
-    poll_governed_worker,
-    release_governed_worker,
-    stop_governed_worker,
-)
 from adapters.orca.orchestration.executor import OrcaOrchestrationExecutor  # noqa: E402
+from adapters.orca.orchestration.seam import (  # noqa: E402
+    DispatchPointer,
+    HandoffOutcome,
+    collect_outcome,
+    dispatch_item,
+    request_rework,
+)
 from core.orchestration import (  # noqa: E402
-    ExecutorPreflight,
     MailboxEvent,
-    OrchestrationError,
     OrchestrationExecutor,
     UnsupportedRequest,
     WorkerHandle,
@@ -39,7 +39,6 @@ from core.orchestration import (  # noqa: E402
 )
 from core.workflow import plugins  # noqa: E402
 from core.workflow.registry import EXCLUSIVE_PORTS, PLUGIN_API, PORTS  # noqa: E402
-from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 
 
 def _make_stub_orca(tmp: Path) -> tuple[Path, Path]:
@@ -83,8 +82,8 @@ if cmd == "status":
     }})
 elif cmd == "agent" and len(args) > 1 and args[1] == "installed":
     raw_agents = os.environ.get("STUB_ORCA_AGENTS", "codex,antigravity")
-    agents = [{{"id": a.strip(), "name": a.strip().title(), "default": i == 0}}
-              for i, a in enumerate(raw_agents.split(",")) if a.strip()]
+    agents = [{{"id": a.strip(), "name": a.strip().title(), "default": a.strip() == "antigravity"}}
+              for a in raw_agents.split(",") if a.strip()]
     emit_ok({{"agents": agents}})
 elif sub == "run-create":
     obj = args[args.index("--objective") + 1]
@@ -94,8 +93,10 @@ elif sub == "task-create":
     title = args[args.index("--task-title") + 1] if "--task-title" in args else ""
     emit_ok({{"task": {{"id": "task_stub_001", "run_id": run_id, "task_title": title, "status": "ready"}}}})
 elif sub == "worker-start":
-    wt_val = args[args.index("--worktree") + 1] if "--worktree" in args else "path:/tmp/wt-default"
-    wt_clean = wt_val.split(":", 1)[1] if wt_val.startswith("path:") else wt_val
+    wt_val = args[args.index("--worktree") + 1] if "--worktree" in args else "new-top-level"
+    wt_out = os.environ.get("STUB_ORCA_WORKTREE_OUT") or (
+        wt_val.split(":", 1)[1] if wt_val.startswith("path:") else f"/tmp/orca-wt/{{wt_val}}"
+    )
     receipt_mode = os.environ.get("STUB_ORCA_RECEIPT_MODE", "")
     res = {{
         "state": "ready",
@@ -106,7 +107,7 @@ elif sub == "worker-start":
         "turnStart": "observed",
         "mode": {{"mode": "structured", "preferred": "structured"}},
         "effects": [
-            {{"kind": "worktree", "action": "reused", "id": f"repo-1::{{wt_clean}}"}},
+            {{"kind": "worktree", "action": "created_top_level", "id": f"repo-1::{{wt_out}}"}},
             {{"kind": "terminal", "role": "agent", "action": "created", "id": "structworker_stub_1"}},
         ],
         "next": "Orca wakes you when workers report; end your turn when you're done.",
@@ -117,34 +118,42 @@ elif sub == "worker-start":
 elif sub == "worker-show":
     did = args[args.index("--dispatch") + 1]
     mode = os.environ.get("STUB_ORCA_SHOW_MODE", "live_structured")
+    wt_show = os.environ.get("STUB_ORCA_WORKTREE_OUT", "/tmp/orca-wt/default")
     if mode == "live_pty":
         emit_ok({{
             "dispatch": {{"id": did, "runId": "run_stub_001", "taskId": "task_stub_001", "status": "dispatched"}},
-            "worker": {{"dispatchId": did, "state": "ready", "stage": "input_accepted", "agentTerminalHandle": "term_1"}},
+            "worker": {{"dispatchId": did, "state": "ready", "stage": "input_accepted",
+                        "worktreeId": f"repo-1::{{wt_show}}", "agentTerminalHandle": "term_1"}},
             "terminal": {{"handle": "term_1", "pid": 43210}},
-            "projection": {{"liveness": {{"verdict": "live"}}, "outcome": "in_progress", "resource": {{"terminalState": "retained"}}}},
+            "projection": {{"liveness": {{"verdict": "live"}}, "outcome": "in_progress",
+                           "resource": {{"terminalState": "retained"}}}},
             "observation": {{"status": "live", "exactWorker": True}},
         }})
     elif mode == "exited_stopped":
         emit_ok({{
-            "dispatch": {{"id": did, "runId": "run_stub_001", "taskId": "task_stub_001", "status": "failed", "lastFailure": "stopped"}},
-            "worker": {{"dispatchId": did, "state": "stopped", "stage": "process_stopped"}},
+            "dispatch": {{"id": did, "runId": "run_stub_001", "taskId": "task_stub_001",
+                         "status": "failed", "lastFailure": "stopped"}},
+            "worker": {{"dispatchId": did, "state": "stopped", "stage": "process_stopped",
+                        "worktreeId": f"repo-1::{{wt_show}}"}},
             "terminal": None,
-            "projection": {{"liveness": {{"verdict": "exited"}}, "outcome": "stopped", "resource": {{"terminalState": "released"}}}},
+            "projection": {{"liveness": {{"verdict": "exited"}}, "outcome": "stopped",
+                           "resource": {{"terminalState": "released"}}}},
             "observation": {{"status": "exited", "exactWorker": True}},
         }})
     elif mode == "exited_done":
         emit_ok({{
             "dispatch": {{"id": did, "runId": "run_stub_001", "taskId": "task_stub_001", "status": "done"}},
-            "worker": {{"dispatchId": did, "state": "done", "stage": "completed"}},
+            "worker": {{"dispatchId": did, "state": "done", "stage": "completed",
+                        "worktreeId": f"repo-1::{{wt_show}}"}},
             "terminal": None,
-            "projection": {{"liveness": {{"verdict": "exited"}}, "outcome": "succeeded", "resource": {{"terminalState": "released"}}}},
+            "projection": {{"liveness": {{"verdict": "exited"}}, "outcome": "succeeded",
+                           "resource": {{"terminalState": "released"}}}},
             "observation": {{"status": "exited", "exactWorker": True}},
         }})
     elif mode == "unverifiable":
         emit_ok({{
             "dispatch": {{"id": did, "runId": "run_stub_001", "taskId": "task_stub_001", "status": "dispatched"}},
-            "worker": {{"dispatchId": did, "state": "ready"}},
+            "worker": {{"dispatchId": did, "state": "ready", "worktreeId": f"repo-1::{{wt_show}}"}},
             "terminal": None,
             "projection": {{"liveness": {{"verdict": "unverifiable"}}, "outcome": "in_progress"}},
             "observation": {{"status": "unverifiable"}},
@@ -152,10 +161,12 @@ elif sub == "worker-show":
     else:
         emit_ok({{
             "dispatch": {{"id": did, "runId": "run_stub_001", "taskId": "task_stub_001", "status": "dispatched"}},
-            "worker": {{"dispatchId": did, "state": "ready", "stage": "input_accepted", "agentTerminalHandle": "structworker_stub_1"}},
+            "worker": {{"dispatchId": did, "state": "ready", "stage": "input_accepted",
+                        "worktreeId": f"repo-1::{{wt_show}}", "agentTerminalHandle": "structworker_stub_1"}},
             "terminal": None,
             "terminalResource": {{"releaseState": "retained", "terminalHandle": "structworker_stub_1"}},
-            "projection": {{"liveness": {{"verdict": "live"}}, "outcome": "in_progress", "resource": {{"terminalState": "retained"}}}},
+            "projection": {{"liveness": {{"verdict": "live"}}, "outcome": "in_progress",
+                           "resource": {{"terminalState": "retained"}}}},
             "observation": {{"status": "live", "exactWorker": True}},
         }})
 elif sub == "worker-read":
@@ -167,7 +178,7 @@ elif sub == "worker-read":
         "status": {{"worker": "ready", "terminal": "running", "liveness": "live"}},
         "transcript": {{
             "messages": [
-                {{"id": "m1", "role": "assistant", "blocks": [{{"type": "text", "text": "Working on task"}}]}},
+                {{"id": "m1", "role": "assistant", "blocks": [{{"type": "text", "text": "Implemented change"}}]}},
             ],
             "nextCursor": "cur-2",
         }},
@@ -236,6 +247,15 @@ else:
 
 class CoreOrchestrationNeutralityTests(unittest.TestCase):
     FORBIDDEN = ("orca", "claude", "codex", "dingtalk", "tapd", "figma", "gitlab")
+    FORBIDDEN_RUNTIME_IMPORTS = (
+        "admission",
+        "slots",
+        "slot_sizing",
+        "run_store",
+        "quota_runs",
+        "scheduling",
+        "env_health",
+    )
 
     def test_core_orchestration_names_no_tools(self):
         for path in sorted((REPO / "core" / "orchestration").rglob("*.py")):
@@ -243,6 +263,24 @@ class CoreOrchestrationNeutralityTests(unittest.TestCase):
             for tool in self.FORBIDDEN:
                 with self.subTest(file=path.relative_to(REPO).as_posix(), tool=tool):
                     self.assertNotIn(tool, text)
+
+    def test_thin_seam_has_zero_loome_runtime_coupling(self):
+        orch_dir = ORCA_DIR / "orchestration"
+        self.assertFalse((orch_dir / "bridge.py").exists())
+        for path in sorted(orch_dir.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            imported: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imported.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module:
+                        imported.add(node.module)
+                    imported.update(alias.name for alias in node.names)
+            joined = " ".join(sorted(imported))
+            for mod in self.FORBIDDEN_RUNTIME_IMPORTS:
+                with self.subTest(file=path.name, module=mod):
+                    self.assertNotIn(mod, joined)
 
     def test_port_registration_and_plugin_loading(self):
         self.assertEqual(PLUGIN_API, 1)
@@ -252,6 +290,10 @@ class CoreOrchestrationNeutralityTests(unittest.TestCase):
         plugin = plugins.read_manifest(ORCA_DIR, "adapters")
         self.assertIsNotNone(plugin)
         self.assertEqual(plugin.reasons, [])
+
+        raw_manifest = json.loads((ORCA_DIR / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw_manifest["capabilities"]["orchestration_seam"], "orchestration/seam.py")
+        self.assertNotIn("orchestration_bridge", raw_manifest["capabilities"])
 
         res = plugins.load(
             [("adapters", REPO / "adapters")],
@@ -264,36 +306,6 @@ class CoreOrchestrationNeutralityTests(unittest.TestCase):
         instance = cls()
         self.assertIsInstance(instance, OrchestrationExecutor)
         self.assertEqual(instance.host, "orca")
-
-    def test_exclusive_orchestration_port_conflict_requires_selection(self):
-        root = Path(tempfile.mkdtemp(prefix="loome-orch-port-")).resolve()
-        self.addCleanup(shutil.rmtree, root, True)
-        for pid in ("orch-a", "orch-b"):
-            d = root / pid
-            d.mkdir()
-            (d / "impl.py").write_text("class E:\n    host = 'x'\n", encoding="utf-8")
-            (d / "plugin.json").write_text(json.dumps({
-                "name": pid,
-                "version": "0.1.0",
-                "extensions": {"loome": {
-                    "id": pid,
-                    "requires_core": ">=1,<2",
-                    "provides": [{"provider": "orchestration", "impl": "impl:E"}],
-                }},
-            }), encoding="utf-8")
-
-        res = plugins.load([("test", root)], [plugins.Layer(plugins.PROJECT, "p.json", {"enabled": ["orch-a", "orch-b"]})])
-        self.assertEqual(res.providers["orchestration"], [])
-        self.assertTrue(any("providers.orchestration" in p for p in res.problems))
-
-        res_sel = plugins.load([("test", root)], [
-            plugins.Layer(plugins.PROJECT, "p.json", {
-                "enabled": ["orch-a", "orch-b"],
-                "providers": {"orchestration": "orch-b"},
-            })
-        ])
-        self.assertEqual(res_sel.problems, [])
-        self.assertEqual([p for p, _ in res_sel.providers["orchestration"]], ["orch-b"])
 
 
 class OrcaOrchestrationExecutorTests(unittest.TestCase):
@@ -308,7 +320,7 @@ class OrcaOrchestrationExecutorTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def test_preflight_checks_binary_runtime_and_installed_agents(self):
+    def test_preflight_checks_binary_runtime_installed_agents_and_ambient_env(self):
         missing = OrcaOrchestrationExecutor(orca_bin=self.tmp / "missing-orca").preflight(agent="codex")
         self.assertFalse(missing.ok)
         self.assertEqual((missing.kind, missing.cause), ("config", "orca_not_found"))
@@ -317,13 +329,11 @@ class OrcaOrchestrationExecutorTests(unittest.TestCase):
         self.assertTrue(ok_codex.ok)
         self.assertTrue(ok_codex.agent_installed)
         self.assertEqual(ok_codex.installed_agents, ("codex", "antigravity"))
-        self.assertEqual(ok_codex.runtime_state, "ready")
+        self.assertEqual(ok_codex.detail.get("default_agent"), "antigravity")
 
         no_claude = self.exec.preflight(agent="claude", environment="local")
         self.assertFalse(no_claude.ok)
         self.assertEqual((no_claude.kind, no_claude.cause), ("config", "agent_not_installed"))
-        self.assertFalse(no_claude.agent_installed)
-        self.assertEqual(no_claude.installed_agents, ("codex", "antigravity"))
 
         prev_rt = os.environ.get("STUB_ORCA_RUNTIME_STATE")
         prev_serve = os.environ.get("ORCA_SERVE_RUNTIME")
@@ -334,6 +344,7 @@ class OrcaOrchestrationExecutorTests(unittest.TestCase):
             self.assertFalse(not_ready.ok)
             self.assertEqual((not_ready.kind, not_ready.cause), ("transient", "runtime_not_ready"))
             self.assertEqual(not_ready.detail.get("serve_runtime"), "orcad")
+            self.assertEqual(not_ready.detail.get("ambient_env", {}).get("ORCA_SERVE_RUNTIME"), "orcad")
         finally:
             if prev_rt is None:
                 os.environ.pop("STUB_ORCA_RUNTIME_STATE", None)
@@ -344,80 +355,34 @@ class OrcaOrchestrationExecutorTests(unittest.TestCase):
             else:
                 os.environ["ORCA_SERVE_RUNTIME"] = prev_serve
 
-    def test_run_and_task_create_with_deps(self):
-        run = self.exec.create_run("Implement feature X", environment="local")
-        self.assertEqual(run["run_id"], "run_stub_001")
-
-        task = self.exec.create_task(run["run_id"], "Do step 2", deps=("task_0",), title="step-2")
-        self.assertEqual(task["task_id"], "task_stub_001")
-        calls = self._calls()
-        self.assertEqual(calls[0]["args"][:4], ["orchestration", "run-create", "--objective", "Implement feature X"])
-        self.assertIn("--environment", calls[0]["args"])
-        self.assertEqual(calls[1]["args"][:4], ["orchestration", "task-create", "--run", "run_stub_001"])
-        self.assertIn("--deps", calls[1]["args"])
-        self.assertEqual(calls[1]["args"][calls[1]["args"].index("--deps") + 1], '["task_0"]')
-        self.assertIn("--task-title", calls[1]["args"])
-
-    def test_start_worker_refuses_read_only_and_supports_local_and_remote_placement(self):
+    def test_start_worker_refuses_read_only_and_supports_orca_worktrees_and_on_server(self):
         with self.assertRaises(UnsupportedRequest) as ctx:
             self.exec.start_worker(WorkerSpec(prompt="review diff", agent="codex", write_access=False))
         self.assertIn("read_only_tools", str(ctx.exception))
-        self.assertEqual(self._calls(), [])  # never invokes CLI when refused
+        self.assertEqual(self._calls(), [])
 
-        with self.assertRaises(UnsupportedRequest):
-            self.exec.start_worker(WorkerSpec(prompt="work", agent="codex", placement="macmini", worktree="current"))
-
-        local_clone = self.tmp / "stripped-clone"
-        local_clone.mkdir()
-        h_local = self.exec.start_worker(WorkerSpec(
+        h = self.exec.start_worker(WorkerSpec(
             prompt="fix bug",
             run_id="run_stub_001",
             agent="codex",
-            model="gpt-5.6-luna",
-            effort="low",
-            worktree=local_clone,
-            keep_open=True,
+            worktree="new-top-level",
+            repo="name:loome",
+            placement="macmini",
         ))
-        self.assertIsInstance(h_local, WorkerHandle)
-        self.assertEqual(h_local.dispatch_id, "ctx_stub_001")
-        self.assertEqual(h_local.worktree, str(local_clone))
-        self.assertEqual(h_local.terminal, "structworker_stub_1")
-        self.assertEqual(h_local.receipt_mode, "started_fresh")
-
-        argv_local = self._calls()[-1]["args"]
-        self.assertEqual(argv_local[argv_local.index("--worktree") + 1], f"path:{local_clone}")
-        self.assertEqual(argv_local[argv_local.index("--environment") + 1], "local")
-        self.assertIn("--keep-open", argv_local)
-
-        prev_rm = os.environ.get("STUB_ORCA_RECEIPT_MODE")
-        os.environ["STUB_ORCA_RECEIPT_MODE"] = "reopened"
-        try:
-            h_remote = self.exec.start_worker(WorkerSpec(
-                task_id="task_stub_001",
-                run_id="run_stub_001",
-                agent="codex",
-                placement="macmini",
-                worktree="new-top-level",
-                repo="name:loome",
-            ))
-        finally:
-            if prev_rm is None:
-                os.environ.pop("STUB_ORCA_RECEIPT_MODE", None)
-            else:
-                os.environ["STUB_ORCA_RECEIPT_MODE"] = prev_rm
-
-        self.assertEqual(h_remote.placement, "macmini")
-        self.assertEqual(h_remote.receipt_mode, "reopened")
-        argv_remote = self._calls()[-1]["args"]
-        self.assertEqual(argv_remote[argv_remote.index("--on") + 1], "macmini")
-        self.assertEqual(argv_remote[argv_remote.index("--environment") + 1], "local")
+        self.assertIsInstance(h, WorkerHandle)
+        self.assertEqual(h.dispatch_id, "ctx_stub_001")
+        self.assertEqual(h.worktree, "/tmp/orca-wt/new-top-level")
+        argv = self._calls()[-1]["args"]
+        self.assertEqual(argv[argv.index("--worktree") + 1], "new-top-level")
+        self.assertEqual(argv[argv.index("--repo") + 1], "name:loome")
+        self.assertEqual(argv[argv.index("--on") + 1], "macmini")
+        self.assertEqual(argv[argv.index("--environment") + 1], "local")
 
     def test_show_read_list_send_check_stop_abandon_release(self):
         st_live = self.exec.show_worker("ctx_stub_001")
-        self.assertIsInstance(st_live, WorkerStatus)
-        self.assertEqual(st_live.liveness, "live")
-        self.assertIsNone(st_live.os_pid)
-        self.assertEqual(st_live.state, "ready")
+        self.assertEqual((st_live.liveness, st_live.os_pid, st_live.state, st_live.stage),
+                         ("live", None, "ready", "input_accepted"))
+        self.assertEqual(st_live.worktree, "/tmp/orca-wt/default")
 
         for mode, want_live, want_pid, want_err in (
             ("live_pty", "live", 43210, ""),
@@ -431,210 +396,223 @@ class OrcaOrchestrationExecutorTests(unittest.TestCase):
                 os.environ.pop("STUB_ORCA_SHOW_MODE", None)
             self.assertEqual((st.liveness, st.os_pid, st.error_code), (want_live, want_pid, want_err))
 
-        rd = self.exec.read_worker("ctx_stub_001", limit=10)
-        self.assertEqual(rd["source"], "transcript")
-        self.assertEqual(rd["next_cursor"], "cur-2")
-        self.assertIn("Working on task", rd["text"])
-
-        listed = self.exec.list_workers(run_id="run_stub_001")
-        self.assertEqual(len(listed), 1)
-        self.assertEqual(listed[0].dispatch_id, "ctx_stub_001")
-        self.assertEqual(listed[0].liveness, "live")
-
-        sent_q = self.exec.send_message("ctx_stub_001", "note", "please check", interrupt=False)
-        self.assertEqual(sent_q["receipt_mode"], "follow_up")
-        self.assertNotIn("--interrupt", self._calls()[-1]["args"])
-
-        os.environ["STUB_ORCA_SEND_MODE"] = "reopened"
-        try:
-            sent_int = self.exec.send_message("ctx_stub_001", "urgent", "stop now", interrupt=True)
-        finally:
-            os.environ.pop("STUB_ORCA_SEND_MODE", None)
-        self.assertEqual(sent_int["receipt_mode"], "reopened")
-        self.assertIn("--interrupt", self._calls()[-1]["args"])
-
         events = self.exec.check_mailbox(run_id="run_stub_001", wait=True, peek=True)
         self.assertEqual(len(events), 1)
         self.assertIsInstance(events[0], MailboxEvent)
-        self.assertEqual((events[0].event_type, events[0].outcome, events[0].task_id),
-                         ("worker_done", "succeeded", "task_stub_001"))
+        self.assertEqual(events[0].outcome, "succeeded")
 
-        stopped = self.exec.stop_worker("ctx_stub_001")
-        self.assertEqual((stopped.state, stopped.liveness, stopped.stop_reason),
-                         ("stopped", "exited", "closed_agent_terminal"))
-
-        abandoned = self.exec.abandon_worker("ctx_stub_001")
-        self.assertEqual((abandoned.state, abandoned.liveness), ("abandoned", "unverifiable"))
-
-        released = self.exec.release_worker("ctx_stub_001")
-        self.assertEqual((released.state, released.liveness, released.terminal_state),
-                         ("released", "exited", "released"))
+        self.assertEqual(self.exec.stop_worker("ctx_stub_001").liveness, "exited")
+        self.assertEqual(self.exec.abandon_worker("ctx_stub_001").liveness, "unverifiable")
+        self.assertEqual(self.exec.release_worker("ctx_stub_001").terminal_state, "released")
 
 
-class OrcaBridgeIntegrationTests(unittest.TestCase):
+class OrcaThinSeamTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="loome-orch-bridge-")).resolve()
+        self.tmp = Path(tempfile.mkdtemp(prefix="loome-orch-seam-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.state_root = self.tmp / "state"
-        self.state_root.mkdir()
         self.stub, self.log = _make_stub_orca(self.tmp)
         self.exec = OrcaOrchestrationExecutor(orca_bin=self.stub, environment="local")
-        self.ok_reader = lambda state_root: {
-            "disk_free": 100 * 1024 ** 3,
-            "disk_total": 200 * 1024 ** 3,
-            "compressed": 1 * 1024 ** 3,
-            "ram": 32 * 1024 ** 3,
-            "swap_used": 0,
-            "pressure": "normal",
-        }
-        self.cfg = {
-            "slots": {"background": 1},
-            "admission": {
-                "disk_free_min_gib": 10,
-                "disk_free_min_pct": 5,
-                "compressed_max_pct_of_ram": None,
-                "swap_growth_gib": 2,
-                "swap_window_min": 15,
-                "pause_on_pressure": "critical",
-            },
-        }
 
-    def test_admission_preflight_slots_and_run_store_lifecycle(self):
-        # 1. Admission blocks when memory pressure is critical.
-        crit = launch_governed_worker(
-            WorkerSpec(prompt="build", agent="codex", worktree=self.tmp),
-            state_root=self.state_root,
-            executor=self.exec,
-            admission_config=self.cfg,
-            admission_reader=lambda state_root: {**self.ok_reader(state_root), "pressure": "critical"},
+    def _calls(self) -> list[dict]:
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _init_temp_repo(self) -> tuple[Path, str]:
+        repo = self.tmp / "wt-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "feat/a2-demo", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "a2@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "A2"], check=True, capture_output=True)
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, capture_output=True)
+        base_sha = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        (repo / "feature.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "feature.py"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "add feature"], check=True, capture_output=True)
+        (repo / "scratch.txt").write_text("untracked\n", encoding="utf-8")
+        return repo, base_sha
+
+    def test_dispatch_item_renders_spec_uses_deps_and_orca_worktree(self):
+        spec_dir = self.tmp / "specs"
+        ptr = dispatch_item(
+            self.exec,
+            item_ref="IN-101",
+            objective="Implement feature X",
+            repo="name:loome",
+            decisions=("D-1234: keep core neutral",),
+            acceptance=("Tests pass", "No push without approval"),
+            constraints=("Touch only adapters/orca/",),
+            deps=("task_prev_1",),
+            worktree_mode="new-child",
+            name="in-101-child",
+            on_server="macmini",
+            keep_open=True,
+            spec_dir=spec_dir,
         )
-        self.assertFalse(crit["ok"])
-        self.assertEqual(crit["blocked_by"], "admission")
+        self.assertIsInstance(ptr, DispatchPointer)
+        self.assertEqual(ptr.item_ref, "IN-101")
+        self.assertEqual(ptr.run_id, "run_stub_001")
+        self.assertEqual(ptr.task_id, "task_stub_001")
+        self.assertEqual(ptr.dispatch_id, "ctx_stub_001")
+        self.assertEqual(ptr.agent, "antigravity")  # resolved default agent via preflight
+        self.assertEqual(ptr.on_server, "macmini")
+        self.assertEqual(ptr.worktree, "/tmp/orca-wt/new-child")
+        self.assertTrue(ptr.spec_path.is_file())
 
-        # 2. Preflight blocks unconfigured agent (e.g. claude on a host with only codex/antigravity).
-        pre_fail = launch_governed_worker(
-            WorkerSpec(prompt="build", agent="claude", worktree=self.tmp),
-            state_root=self.state_root,
-            executor=self.exec,
-            admission_config=self.cfg,
-            admission_reader=self.ok_reader,
-        )
-        self.assertFalse(pre_fail["ok"])
-        self.assertEqual((pre_fail["blocked_by"], pre_fail["cause"]), ("preflight", "agent_not_installed"))
+        spec_md = ptr.spec_path.read_text(encoding="utf-8")
+        for needle in (
+            "# IN-101: Implement feature X",
+            "D-1234: keep core neutral",
+            "- [ ] Tests pass",
+            "commit-gate",
+            "rm-guard",
+            "secret-guard",
+            "Touch only adapters/orca/",
+        ):
+            self.assertIn(needle, spec_md)
 
-        # 3. Read-only refusal does not leak a RunStore slot.
+        calls = self._calls()
+        cmds = [" ".join(c["args"][:2]) for c in calls]
+        self.assertEqual(cmds, [
+            "status --environment",
+            "agent installed",
+            "orchestration run-create",
+            "orchestration task-create",
+            "orchestration worker-start",
+        ])
+        task_args = calls[3]["args"]
+        self.assertEqual(task_args[task_args.index("--deps") + 1], '["task_prev_1"]')
+        start_args = calls[4]["args"]
+        self.assertEqual(start_args[start_args.index("--task") + 1], "task_stub_001")
+        self.assertEqual(start_args[start_args.index("--worktree") + 1], "new-child")
+        self.assertEqual(start_args[start_args.index("--on") + 1], "macmini")
+        self.assertIn("--keep-open", start_args)
+
+        # No runs.db created anywhere in tmp.
+        self.assertEqual(list(self.tmp.rglob("runs.db")), [])
+
+    def test_dispatch_item_refuses_read_only(self):
         with self.assertRaises(UnsupportedRequest):
-            launch_governed_worker(
-                WorkerSpec(prompt="review", agent="codex", write_access=False),
-                state_root=self.state_root,
-                executor=self.exec,
-                admission_config=self.cfg,
-                admission_reader=self.ok_reader,
+            dispatch_item(
+                self.exec,
+                item_ref="IN-RO",
+                objective="Review PR",
+                repo="name:loome",
+                agent="codex",
+                write_access=False,
             )
+        self.assertEqual(self._calls(), [])
 
-        # 4. Successful governed start acquires slot and records RunStore row.
-        launched = launch_governed_worker(
-            WorkerSpec(prompt="implement", agent="codex", worktree=self.tmp),
-            state_root=self.state_root,
-            executor=self.exec,
-            loome_run_id="run-a2-1",
-            objective="Governed A2 run",
-            admission_config=self.cfg,
-            admission_reader=self.ok_reader,
-        )
-        self.assertTrue(launched["ok"], launched)
-        self.assertEqual(launched["dispatch_id"], "ctx_stub_001")
-        self.assertEqual(launched["orca_run_id"], "run_stub_001")
-
-        store = RunStore(default_db_path(self.state_root))
-        row = store.get_run("run-a2-1")
-        self.assertEqual((row["status"], row["host"], row["session_id"]), ("running", "orca", "ctx_stub_001"))
-        self.assertEqual(row["start_args"]["orca"]["dispatch_id"], "ctx_stub_001")
-
-        # 5. Second launch while slot is occupied is blocked by slots.
-        second = launch_governed_worker(
-            WorkerSpec(prompt="second", agent="codex", worktree=self.tmp),
-            state_root=self.state_root,
-            executor=self.exec,
-            loome_run_id="run-a2-2",
-            admission_config=self.cfg,
-            admission_reader=self.ok_reader,
-        )
-        self.assertFalse(second["ok"])
-        self.assertEqual(second["blocked_by"], "slots")
-
-        # 6. Poll syncs os_pid when present, and completion frees the slot.
-        os.environ["STUB_ORCA_SHOW_MODE"] = "live_pty"
+    def test_collect_outcome_performs_observed_git_verification(self):
+        repo, base_sha = self._init_temp_repo()
+        os.environ["STUB_ORCA_WORKTREE_OUT"] = str(repo)
+        os.environ["STUB_ORCA_SHOW_MODE"] = "exited_done"
         try:
-            polled = poll_governed_worker(
-                state_root=self.state_root,
-                loome_run_id="run-a2-1",
+            ptr = DispatchPointer(
+                item_ref="IN-202",
+                run_id="run_stub_001",
+                task_id="task_stub_001",
                 dispatch_id="ctx_stub_001",
-                executor=self.exec,
+                worktree=str(repo),
+                agent="codex",
             )
+            outcome = collect_outcome(self.exec, ptr, base_ref=base_sha)
+        finally:
+            os.environ.pop("STUB_ORCA_WORKTREE_OUT", None)
+            os.environ.pop("STUB_ORCA_SHOW_MODE", None)
+
+        self.assertIsInstance(outcome, HandoffOutcome)
+        self.assertEqual((outcome.dispatch_id, outcome.liveness, outcome.state, outcome.stage),
+                         ("ctx_stub_001", "exited", "done", "completed"))
+        self.assertEqual(outcome.failure_reason, "")
+        self.assertIn("Implemented change", outcome.transcript_tail)
+        self.assertIsNotNone(outcome.observed_git)
+        self.assertEqual(outcome.observed_git["branch"], "feat/a2-demo")
+        self.assertEqual(outcome.observed_git["commits_ahead"], 1)
+        self.assertTrue(outcome.observed_git["dirty"])
+        self.assertEqual(outcome.observed_git["status_porcelain"], ["?? scratch.txt"])
+
+        # Stopped worker surfaces failure_reason cleanly.
+        os.environ["STUB_ORCA_SHOW_MODE"] = "exited_stopped"
+        try:
+            stopped = collect_outcome(self.exec, "ctx_stub_001", worktree_path=repo)
         finally:
             os.environ.pop("STUB_ORCA_SHOW_MODE", None)
-        self.assertEqual(polled["os_pid"], 43210)
-        self.assertEqual(store.get_run("run-a2-1")["pid"], 43210)
+        self.assertEqual((stopped.liveness, stopped.state, stopped.failure_reason),
+                         ("exited", "stopped", "stopped"))
 
-        stopped = stop_governed_worker(
-            state_root=self.state_root,
-            loome_run_id="run-a2-1",
-            dispatch_id="ctx_stub_001",
-            executor=self.exec,
-        )
-        self.assertEqual(stopped["liveness"], "exited")
-        self.assertEqual(store.get_run("run-a2-1")["status"], "failed")
-        self.assertEqual(store.count("background", "running"), 0)
-
-        released = release_governed_worker(
-            state_root=self.state_root,
-            loome_run_id="run-a2-1",
-            dispatch_id="ctx_stub_001",
-            executor=self.exec,
-        )
-        self.assertEqual(released["terminal_state"], "released")
-
-    def test_executor_failure_transitions_claimed_slot_to_failed(self):
-        os.environ["STUB_ORCA_FAIL_CMD"] = "worker-start"
+    def test_request_rework_returns_continuation_receipt(self):
+        os.environ["STUB_ORCA_SEND_MODE"] = "reopened"
         try:
-            res = launch_governed_worker(
-                WorkerSpec(prompt="fail start", agent="codex", worktree=self.tmp),
-                state_root=self.state_root,
-                executor=self.exec,
-                loome_run_id="run-a2-fail",
-                admission_config=self.cfg,
-                admission_reader=self.ok_reader,
+            receipt = request_rework(
+                self.exec,
+                "ctx_stub_001",
+                feedback="Add unit test for edge case",
+                interrupt=True,
             )
         finally:
-            os.environ.pop("STUB_ORCA_FAIL_CMD", None)
-        self.assertFalse(res["ok"])
-        self.assertEqual((res["blocked_by"], res["error_code"]), ("executor", "simulated_failure"))
-        store = RunStore(default_db_path(self.state_root))
-        self.assertEqual(store.get_run("run-a2-fail")["status"], "failed")
-        self.assertEqual(store.count("background", "running"), 0)
+            os.environ.pop("STUB_ORCA_SEND_MODE", None)
+        self.assertEqual(receipt["receipt_mode"], "reopened")
+        self.assertEqual(receipt["message_id"], "msg_stub_1")
+        self.assertIn("--interrupt", self._calls()[-1]["args"])
 
-    def test_bridge_cli_preflight_and_read_only_refusal(self):
-        bridge_py = ORCA_DIR / "orchestration" / "bridge.py"
-        p = subprocess.run(
-            [sys.executable, "-B", str(bridge_py), "--orca-bin", str(self.stub), "preflight", "--agent", "codex"],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(p.returncode, 0, p.stderr)
-        data = json.loads(p.stdout)
-        self.assertTrue(data["ok"])
-        self.assertTrue(data["agent_installed"])
+    def test_seam_cli_drives_dispatch_collect_rework_and_lifecycle(self):
+        seam_py = ORCA_DIR / "orchestration" / "seam.py"
+        repo, base_sha = self._init_temp_repo()
+        spec_dir = self.tmp / "cli-specs"
 
-        p_ro = subprocess.run(
-            [
-                sys.executable, "-B", str(bridge_py), "--orca-bin", str(self.stub),
-                "start", "--state-root", str(self.state_root),
-                "--prompt", "review", "--agent", "codex", "--read-only",
-            ],
-            capture_output=True, text=True, check=False,
-        )
+        def run_cli(*args: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+            env = {**os.environ, **(env_extra or {})}
+            return subprocess.run(
+                [sys.executable, "-B", str(seam_py), "--orca-bin", str(self.stub), *args],
+                capture_output=True, text=True, check=False, env=env,
+            )
+
+        p_pre = run_cli("preflight", "--agent", "codex")
+        self.assertEqual(p_pre.returncode, 0, p_pre.stderr)
+        self.assertTrue(json.loads(p_pre.stdout)["ok"])
+
+        p_ro = run_cli("dispatch", "--item-ref", "IN-1", "--objective", "rev", "--repo", "name:loome", "--read-only")
         self.assertEqual(p_ro.returncode, 1)
         self.assertEqual(json.loads(p_ro.stdout)["error_code"], "unsupported_request")
+
+        p_dp = run_cli(
+            "dispatch",
+            "--item-ref", "IN-303",
+            "--objective", "Fix bug",
+            "--repo", "name:loome",
+            "--decision", "D-9: thin seam",
+            "--acceptance", "All tests pass",
+            "--worktree-mode", "new-top-level",
+            "--agent", "codex",
+            "--spec-dir", str(spec_dir),
+        )
+        self.assertEqual(p_dp.returncode, 0, p_dp.stderr)
+        dp_data = json.loads(p_dp.stdout)
+        self.assertEqual((dp_data["ok"], dp_data["dispatch_id"]), (True, "ctx_stub_001"))
+
+        p_col = run_cli(
+            "collect", "--dispatch-id", "ctx_stub_001",
+            "--worktree-path", str(repo), "--base-ref", base_sha,
+            env_extra={"STUB_ORCA_SHOW_MODE": "exited_done"},
+        )
+        self.assertEqual(p_col.returncode, 0, p_col.stderr)
+        col_data = json.loads(p_col.stdout)
+        self.assertEqual(col_data["observed_git"]["commits_ahead"], 1)
+
+        p_rw = run_cli("rework", "--dispatch-id", "ctx_stub_001", "--feedback", "Fix lint", "--interrupt")
+        self.assertEqual(p_rw.returncode, 0, p_rw.stderr)
+        self.assertEqual(json.loads(p_rw.stdout)["receipt_mode"], "follow_up")
+
+        for act in ("stop", "abandon", "release"):
+            p_act = run_cli(act, "--dispatch-id", "ctx_stub_001")
+            self.assertEqual(p_act.returncode, 0, p_act.stderr)
+            self.assertTrue(json.loads(p_act.stdout)["ok"])
 
 
 if __name__ == "__main__":

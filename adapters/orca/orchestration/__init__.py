@@ -6,20 +6,26 @@ from .executor import (
     is_available,
     resolve_orca_bin,
 )
-from .bridge import (
-    launch_governed_worker,
-    poll_governed_worker,
-    release_governed_worker,
-    stop_governed_worker,
+from .seam import (
+    DispatchPointer,
+    HandoffOutcome,
+    collect_outcome,
+    dispatch_item,
+    observe_git,
+    render_spec_markdown,
+    request_rework,
 )
 
 __all__ = [
     "DEFAULT_TIMEOUT",
+    "DispatchPointer",
+    "HandoffOutcome",
     "OrcaOrchestrationExecutor",
+    "collect_outcome",
+    "dispatch_item",
     "is_available",
-    "launch_governed_worker",
-    "poll_governed_worker",
-    "release_governed_worker",
+    "observe_git",
+    "render_spec_markdown",
+    "request_rework",
     "resolve_orca_bin",
-    "stop_governed_worker",
 ]

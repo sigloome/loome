@@ -245,6 +245,18 @@ def _parse_worker_status(result: dict[str, Any], *, dispatch_id: str | None = No
         or _as_str(terminal_res.get("terminalHandle"))
         or None
     )
+    stage = (
+        _as_str(worker.get("stage"))
+        or _as_str(proj_stage.get("detail"))
+        or _as_str(proj_stage.get("worker"))
+        or ""
+    )
+    worktree_raw = (
+        _as_str(worker.get("worktreeId"))
+        or _as_str(terminal_res.get("worktreeId"))
+        or _as_str((projection.get("workspace") if isinstance(projection.get("workspace"), dict) else {}).get("id"))
+    )
+    worktree_path = worktree_raw.split("::", 1)[1] if "::" in worktree_raw else (worktree_raw or None)
     agent_wait = observation.get("agentWait") if isinstance(observation.get("agentWait"), dict) else None
 
     return WorkerStatus(
@@ -252,6 +264,7 @@ def _parse_worker_status(result: dict[str, Any], *, dispatch_id: str | None = No
         liveness=liveness,
         os_pid=os_pid,
         state=state,
+        stage=stage,
         error_code=error_code,
         run_id=(
             _as_str(dispatch.get("runId"))
@@ -266,6 +279,7 @@ def _parse_worker_status(result: dict[str, Any], *, dispatch_id: str | None = No
             or _as_str(projection.get("taskId"))
             or None
         ),
+        worktree=worktree_path,
         terminal=terminal_handle,
         terminal_state=terminal_state,
         stop_reason=stop_reason,
@@ -374,6 +388,11 @@ class OrcaOrchestrationExecutor:
             )
 
         serve_runtime = os.environ.get("ORCA_SERVE_RUNTIME", "").strip() or None
+        ambient_env = {
+            k: os.environ.get(k, "").strip()
+            for k in ("ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE", "ORCA_SERVE_RUNTIME")
+            if os.environ.get(k, "").strip()
+        }
         try:
             status = self._run_json(["status"], environment=env, full=False)
         except OrchestrationError as exc:
@@ -383,7 +402,7 @@ class OrcaOrchestrationExecutor:
                 cause=exc.code or "orca_status_failed",
                 agent=agent,
                 environment=env,
-                detail={"message": str(exc), "serve_runtime": serve_runtime},
+                detail={"message": str(exc), "serve_runtime": serve_runtime, "ambient_env": ambient_env},
             )
 
         runtime = status.get("runtime") if isinstance(status.get("runtime"), dict) else {}
@@ -399,7 +418,7 @@ class OrcaOrchestrationExecutor:
                 agent=agent,
                 environment=env,
                 runtime_state=runtime_state or graph_state,
-                detail={"runtime": runtime, "graph": graph, "serve_runtime": serve_runtime},
+                detail={"runtime": runtime, "graph": graph, "serve_runtime": serve_runtime, "ambient_env": ambient_env},
             )
 
         try:
@@ -412,7 +431,7 @@ class OrcaOrchestrationExecutor:
                 agent=agent,
                 environment=env,
                 runtime_state=runtime_state,
-                detail={"message": str(exc), "serve_runtime": serve_runtime},
+                detail={"message": str(exc), "serve_runtime": serve_runtime, "ambient_env": ambient_env},
             )
 
         agents_raw = installed_res.get("agents") if isinstance(installed_res.get("agents"), list) else []
@@ -421,6 +440,19 @@ class OrcaOrchestrationExecutor:
             for item in agents_raw
             if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
         )
+        default_agent = next(
+            (
+                str(item["id"]).strip()
+                for item in agents_raw
+                if isinstance(item, dict) and item.get("default") is True and isinstance(item.get("id"), str)
+            ),
+            installed_ids[0] if installed_ids else None,
+        )
+        detail_base = {
+            "serve_runtime": serve_runtime,
+            "ambient_env": ambient_env,
+            "default_agent": default_agent,
+        }
         if agent is not None and agent.strip():
             req_agent = agent.strip()
             is_installed = req_agent in installed_ids
@@ -434,7 +466,7 @@ class OrcaOrchestrationExecutor:
                     installed_agents=installed_ids,
                     environment=env,
                     runtime_state=runtime_state,
-                    detail={"serve_runtime": serve_runtime},
+                    detail=detail_base,
                 )
             return ExecutorPreflight(
                 ok=True,
@@ -445,7 +477,7 @@ class OrcaOrchestrationExecutor:
                 installed_agents=installed_ids,
                 environment=env,
                 runtime_state=runtime_state,
-                detail={"serve_runtime": serve_runtime},
+                detail=detail_base,
             )
 
         return ExecutorPreflight(
@@ -457,7 +489,7 @@ class OrcaOrchestrationExecutor:
             installed_agents=installed_ids,
             environment=env,
             runtime_state=runtime_state,
-            detail={"serve_runtime": serve_runtime},
+            detail=detail_base,
         )
 
     def create_run(self, objective: str, environment: str = "local") -> dict[str, Any]:

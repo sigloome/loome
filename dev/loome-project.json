@@ -139,6 +139,8 @@
 
           {"from": "core/bench/.*", "to": "dev/tests/test_bench.py"},
           {"from": "core/(channel|connectors|runner|workflow|handoff)/.*", "to": "dev/tests/test_bot_ports.py"},
+          {"from": "core/orchestration/.*", "to": "dev/tests/test_orch_variant_a2.py"},
+          {"from": "adapters/orca/orchestration/.*", "to": "dev/tests/test_orch_variant_a2.py"},
           {"from": "core/workflow/.*", "to": "dev/tests/test_autopilot_foundation.py"},
           {"from": "core/workflow/.*", "to": "dev/tests/test_autopilot_tick.py"},
           {"from": "core/(workflow/(plugins|registry)|runner/port)\\.py", "to": "dev/tests/test_plugins.py"},

@@ -7,7 +7,7 @@ Adapter package for [Orca](https://github.com/sigloome/orca) implementing `D-490
 - **Diff review** (`workbench/links.py`): opens git-changed diffs (`orca file open-changed --mode diff --focus`) or single-file diffs (`orca file diff --path ... --focus`) directly inside Orca.
 - **Worktree metadata sync & adoption** (`worktree/sync.py`): binds loome issue/MR/title/status metadata onto Orca worktrees (`orca worktree set`, `orca reference add`) and lists/discovers manual Orca worktrees (`orca worktree list --json`) for adoption.
 - **Browser verification executor** (`verify/browser.py`): delegates URL navigation, accessibility snapshot capture, and JS assertions to Orca's embedded browser CLI (`orca tab create|list|close`, `orca goto`, `orca snapshot`, `orca eval`).
-- **Orchestration execution plugin** (`orchestration/executor.py`, `orchestration/bridge.py`): implements the host-neutral `core.orchestration.port.OrchestrationExecutor` protocol (`orchestration` provider in `plugin.json`) via `orca orchestration ... --json --full`, `orca status --json`, and `orca agent installed --json`, plus a loome-governed bridge combining `admission.check()`, `slots.acquire()`, and `RunStore` persistence.
+- **Orchestration execution plugin** (`orchestration/executor.py`, `orchestration/seam.py`): implements the host-neutral `core.orchestration.port.OrchestrationExecutor` protocol (`orchestration` provider in `plugin.json`) via `orca orchestration ... --json --full`, `orca status --json`, and `orca agent installed --json`, plus the three-layer thin seam (`dispatch_item`, `collect_outcome`, `request_rework`) keeping governance & `observed_git` verification in loome while delegating runtime concurrency, quota/backoff, and worktree lifecycle to Orca.
 
 ## Manifest
 

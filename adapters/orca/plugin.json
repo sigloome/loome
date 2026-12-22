@@ -10,7 +10,7 @@
     "cockpit_ui": "workbench/links.py",
     "workbench_plugin": "workbench-plugin/orca-plugin.json",
     "orchestration": "orchestration/executor.py",
-    "orchestration_bridge": "orchestration/bridge.py"
+    "orchestration_seam": "orchestration/seam.py"
   },
   "extensions": {
     "loome": {
