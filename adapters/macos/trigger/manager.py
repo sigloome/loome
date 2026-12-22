@@ -64,11 +64,11 @@ def resolve_launchctl(launchctl_bin: str | Path | None = None) -> str | None:
         if not raw:
             return None
         p = Path(raw)
-        return str(p) if p.is_file() else shutil.which(raw)
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else shutil.which(raw)
     env_bin = os.environ.get(LAUNCHCTL_ENV, "").strip()
     if env_bin:
         p = Path(env_bin)
-        return str(p) if p.is_file() else shutil.which(env_bin)
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else shutil.which(env_bin)
     return shutil.which("launchctl")
 
 
@@ -236,9 +236,11 @@ def install_agent(
         raise ValueError(f"plist Label {parsed.get('Label')!r} does not match {clean_label!r}")
 
     # Ensure directories referenced by QueueDirectories / StandardOutPath / StandardErrorPath exist.
-    for qdir in parsed.get("QueueDirectories") or ():
-        if isinstance(qdir, str) and qdir.strip():
-            Path(qdir).mkdir(parents=True, exist_ok=True)
+    qdirs = parsed.get("QueueDirectories")
+    if isinstance(qdirs, list):
+        for qdir in qdirs:
+            if isinstance(qdir, str) and qdir.strip():
+                Path(qdir).mkdir(parents=True, exist_ok=True)
     for key in ("StandardOutPath", "StandardErrorPath"):
         log_path = parsed.get(key)
         if isinstance(log_path, str) and log_path.strip():
@@ -340,6 +342,7 @@ def uninstall_agents(
     Never touches any plist outside the `com.loome.` prefix.
     """
     adir = agents_dir(home)
+    adir_res = adir.resolve()
     manifest = _load_manifest(state_root)
     manifest_agents = dict(manifest.get("agents") or {})
 
@@ -347,7 +350,7 @@ def uninstall_agents(
     if label is not None:
         clean_label = _validate_label(label)
         candidate = adir / f"{clean_label}.plist"
-        if candidate.exists() or candidate.is_symlink() or clean_label in manifest_agents:
+        if candidate.is_symlink() or candidate.is_file() or clean_label in manifest_agents:
             targets.append((clean_label, candidate))
     else:
         seen_paths: set[Path] = set()
@@ -358,24 +361,45 @@ def uninstall_agents(
                 if not (path.is_file() or path.is_symlink()):
                     continue
                 stem_label = path.name[:-len(".plist")]
+                if not LABEL_RE.match(stem_label):
+                    continue
+                norm = adir_res / path.name
                 targets.append((stem_label, path))
-                seen_paths.add(path)
+                seen_paths.add(norm)
         for mlabel, meta in sorted(manifest_agents.items()):
-            if not str(mlabel).startswith(LABEL_PREFIX):
+            mlabel_str = str(mlabel)
+            if not LABEL_RE.match(mlabel_str):
                 continue
-            mpath = Path(meta["plist"]) if isinstance(meta, dict) and meta.get("plist") else adir / f"{mlabel}.plist"
-            if mpath not in seen_paths and mpath.name.startswith(LABEL_PREFIX) and mpath.name.endswith(".plist"):
-                targets.append((mlabel, mpath))
-                seen_paths.add(mpath)
+            raw_plist = meta.get("plist") if isinstance(meta, dict) else None
+            mpath = (
+                Path(raw_plist).expanduser()
+                if isinstance(raw_plist, str) and raw_plist.strip()
+                else adir / f"{mlabel_str}.plist"
+            )
+            if not (mpath.name.startswith(LABEL_PREFIX) and mpath.name.endswith(".plist")):
+                continue
+            if not LABEL_RE.match(mpath.name[:-len(".plist")]):
+                continue
+            try:
+                parent_res = mpath.parent.resolve()
+            except OSError:
+                continue
+            if parent_res != adir_res:
+                continue
+            norm = parent_res / mpath.name
+            if norm not in seen_paths:
+                targets.append((mlabel_str, adir / mpath.name))
+                seen_paths.add(norm)
 
-    ctl = resolve_launchctl(launchctl_bin)
-    dom = gui_domain(uid)
+    ctl = resolve_launchctl(launchctl_bin) if targets else None
+    dom = gui_domain(uid) if (ctl and targets) else None
     removed: list[dict[str, str]] = []
     booted_out: list[dict[str, Any]] = []
     errors: list[str] = []
 
     for tgt_label, path in targets:
-        if ctl and (path.exists() or path.is_symlink()):
+        present = path.is_symlink() or path.is_file()
+        if ctl and dom and present:
             res = _run_launchctl([ctl, "bootout", dom, str(path)])
             booted_out.append({
                 "label": tgt_label,
@@ -383,7 +407,7 @@ def uninstall_agents(
                 "ok": bool(res["ok"]),
                 "returncode": res.get("returncode"),
             })
-        if path.exists() or path.is_symlink():
+        if present:
             try:
                 path.unlink()
                 removed.append({"label": tgt_label, "path": str(path)})

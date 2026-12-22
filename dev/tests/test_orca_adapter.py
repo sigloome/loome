@@ -74,6 +74,10 @@ elif args[:1] == ["eval"]:
         print(json.dumps({{"value": "loome Workbench"}}))
     elif expr == "false":
         print(json.dumps({{"value": False}}))
+    elif expr == "1":
+        print(json.dumps({{"value": 1}}))
+    elif expr == "0":
+        print(json.dumps({{"value": 0}}))
     else:
         print(json.dumps({{"value": True}}))
 else:
@@ -153,6 +157,10 @@ class OrcaWorktreeSyncTests(unittest.TestCase):
     def test_is_available_and_build_set_command_flags(self):
         self.assertTrue(self.sync.is_available(self.stub))
         self.assertFalse(self.sync.is_available(self.tmp / "nonexistent-orca"))
+        non_exec = self.tmp / "orca-nonexec"
+        non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        non_exec.chmod(0o644)
+        self.assertFalse(self.sync.is_available(non_exec))
 
         cmd = self.sync.build_set_command(
             "/tmp/wt-a",
@@ -292,6 +300,43 @@ class OrcaBrowserVerifyTests(unittest.TestCase):
                 os.environ.pop("STUB_ORCA_FAIL", None)
             else:
                 os.environ["STUB_ORCA_FAIL"] = prev
+
+    def test_resolve_orca_bin_requires_executable(self):
+        non_exec = self.tmp / "orca-browser-nonexec"
+        non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        non_exec.chmod(0o644)
+        self.assertIsNone(self.browser.resolve_orca_bin(non_exec))
+        self.assertFalse(self.browser.is_available(non_exec))
+
+    def test_verify_page_handles_empty_expression_and_strict_bool_int_equality(self):
+        res = self.browser.verify_page(
+            "http://127.0.0.1:7742/",
+            checks=[
+                {"name": "empty_expr", "expression": ""},
+                {"name": "none_expr", "expression": None},
+                "   ",
+                {"name": "int_vs_true", "expression": "1", "expected": True},
+                {"name": "zero_vs_false", "expression": "0", "expected": False},
+                {"name": "true_vs_one", "expression": "true", "expected": 1},
+                {"name": "int_matches_int", "expression": "1", "expected": 1},
+                {"name": "bool_matches_bool", "expression": "true", "expected": True},
+            ],
+            snapshot=False,
+            orca_bin=self.stub,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["passed"], 2)
+        self.assertEqual(res["failed"], 6)
+        by_name = {c["name"]: c for c in res["checks"]}
+        self.assertFalse(by_name["empty_expr"]["ok"])
+        self.assertIn("non-empty", by_name["empty_expr"]["error"])
+        self.assertFalse(by_name["none_expr"]["ok"])
+        self.assertFalse(by_name["check_3"]["ok"])
+        self.assertFalse(by_name["int_vs_true"]["ok"])
+        self.assertFalse(by_name["zero_vs_false"]["ok"])
+        self.assertFalse(by_name["true_vs_one"]["ok"])
+        self.assertTrue(by_name["int_matches_int"]["ok"])
+        self.assertTrue(by_name["bool_matches_bool"]["ok"])
 
 
 if __name__ == "__main__":

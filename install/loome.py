@@ -612,14 +612,15 @@ def main(argv: list[str] | None = None) -> int:
             root, origin = resolve_state_root(scope)
             print(f"{root}\t({origin}; {scope.kind} install)", file=out)
             return 0
-        problems, warnings = doctor.diagnose(scope, trusted_root=SOURCE_ROOT)
+        trig_info: list[str] = []
+        problems, warnings = doctor.diagnose(scope, trusted_root=SOURCE_ROOT, trigger_info_out=trig_info)
         problems += _retention_problems()
         err = sys.stderr if args.quiet else out
         if not args.quiet:
             print(f"loome doctor: {scope.label()}", file=out)
             for info in doctor.chain_info(scope, trusted_root=SOURCE_ROOT):
                 print(f"INFO    {info}", file=out)
-            for info in doctor.trigger_info(scope, trusted_root=SOURCE_ROOT):
+            for info in trig_info:
                 print(f"INFO    {info}", file=out)
             for w in warnings:
                 print(f"WARN    {w}", file=out)

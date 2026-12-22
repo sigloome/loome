@@ -26,13 +26,13 @@ def resolve_orca_bin(orca_bin: str | Path | None = None) -> str | None:
         if not raw:
             return None
         path = Path(raw)
-        if path.is_file():
+        if path.is_file() and os.access(path, os.X_OK):
             return str(path)
         return shutil.which(raw)
     env_bin = os.environ.get("ORCA_BIN", "").strip()
     if env_bin:
         path = Path(env_bin)
-        if path.is_file():
+        if path.is_file() and os.access(path, os.X_OK):
             return str(path)
         return shutil.which(env_bin)
     return shutil.which("orca")
@@ -376,14 +376,27 @@ def verify_page(
     failed = 0
     for idx, spec in enumerate(checks):
         if isinstance(spec, str):
-            name, expr, has_expected, expected = f"check_{idx + 1}", spec, False, None
+            name, expr, has_expected, expected = f"check_{idx + 1}", spec.strip(), False, None
         elif isinstance(spec, dict):
-            expr = str(spec.get("expression", "")).strip()
+            raw_expr = spec.get("expression")
+            expr = raw_expr.strip() if isinstance(raw_expr, str) else ""
             name = str(spec.get("name") or f"check_{idx + 1}")
             has_expected = "expected" in spec
             expected = spec.get("expected")
         else:
             raise ValueError(f"check {idx} must be a JS expression string or dict")
+
+        if not expr:
+            failed += 1
+            check_results.append({
+                "name": name,
+                "expression": expr,
+                "ok": False,
+                "value": None,
+                **({"expected": expected} if has_expected else {}),
+                "error": "expression must be a non-empty string",
+            })
+            continue
 
         ev = evaluate(
             expr,
@@ -396,8 +409,12 @@ def verify_page(
             ok = False
             err = ev.get("error")
         elif has_expected:
-            ok = ev["value"] == expected
-            err = None if ok else f"expected {expected!r}, got {ev['value']!r}"
+            actual = ev["value"]
+            if isinstance(actual, bool) or isinstance(expected, bool):
+                ok = (type(actual) is type(expected)) and (actual == expected)
+            else:
+                ok = actual == expected
+            err = None if ok else f"expected {expected!r}, got {actual!r}"
         else:
             ok = bool(ev["value"])
             err = None if ok else f"expression evaluated falsy: {ev['value']!r}"

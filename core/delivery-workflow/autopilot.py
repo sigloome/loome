@@ -2935,12 +2935,24 @@ def render_trigger(state_root: Path | str, *, workdir: Path | str | None = None,
 def trigger_manager(adapters_root: Path | None = None):
     """The single installed platform trigger lifecycle manager (`adapters/*/trigger/manager.py`)."""
     root = Path(adapters_root) if adapters_root else Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
-    found = sorted(p for p in root.glob("*/trigger/manager.py") if p.is_file())
+    root_res = root.resolve()
+    found: list[tuple[str, Path]] = []
+    if root.is_dir():
+        for p in sorted(root.glob("*/trigger/manager.py")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                resolved = p.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root_res):
+                continue
+            found.append((p.parents[1].name, resolved))
     if len(found) != 1:
-        names = ", ".join(str(p) for p in found) or "(none installed)"
+        names = ", ".join(str(path) for _name, path in found) or "(none installed)"
         raise AutopilotError(f"expected exactly one trigger manager, found: {names}")
-    path = found[0]
-    spec = importlib.util.spec_from_file_location(f"loome_trigger_mgr_{path.parents[1].name}", path)
+    pkg_name, path = found[0]
+    spec = importlib.util.spec_from_file_location(f"loome_trigger_mgr_{pkg_name}", path)
     if spec is None or spec.loader is None:
         raise AutopilotError(f"cannot load trigger manager: {path}")
     mod = importlib.util.module_from_spec(spec)

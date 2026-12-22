@@ -30,13 +30,13 @@ def resolve_orca_bin(orca_bin: str | Path | None = None) -> str | None:
         if not raw:
             return None
         path = Path(raw)
-        if path.is_file():
+        if path.is_file() and os.access(path, os.X_OK):
             return str(path)
         return shutil.which(raw)
     env_bin = os.environ.get("ORCA_BIN", "").strip()
     if env_bin:
         path = Path(env_bin)
-        if path.is_file():
+        if path.is_file() and os.access(path, os.X_OK):
             return str(path)
         return shutil.which(env_bin)
     return shutil.which("orca")

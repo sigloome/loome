@@ -343,6 +343,11 @@ def _drop_toml(p: Plan, file: str, path) -> None:
 
 def apply_plan(source: Path, scope: Scope, p: Plan, uninstall: bool = False) -> None:
     root = scope.root
+    if uninstall and scope.kind == "user" and p.trigger_removals:
+        trees = [source] if source.resolve() == root.resolve() else [source, root]
+        trig_res = pointers.uninstall_triggers(scope, trees)
+        for err in trig_res.get("errors") or ():
+            p.notes.append(f"trigger cleanup error: {err}")
     for rel, src, exe, _reason in p.writes:
         write_atomic(root / rel, src.read_bytes(), executable=exe)
     for rel, exe in p.chmods:
@@ -356,10 +361,6 @@ def apply_plan(source: Path, scope: Scope, p: Plan, uninstall: bool = False) -> 
 
     record = scope.local / SOURCE_RECORD
     if uninstall:
-        if scope.kind == "user" and p.trigger_removals:
-            trig_res = pointers.uninstall_triggers(scope, [source])
-            for err in trig_res.get("errors") or ():
-                p.notes.append(f"trigger cleanup error: {err}")
         record.unlink(missing_ok=True)
         (scope.local / SKIPPED_RECORD).unlink(missing_ok=True)
         if scope.local.is_dir():

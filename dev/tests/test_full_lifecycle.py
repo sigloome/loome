@@ -7,6 +7,7 @@ Nothing touches the real `$HOME` or real macOS launchd domain.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import plistlib
@@ -15,9 +16,13 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "install"))
 from test_install import LoomeTestCase  # noqa: E402
+from loome_install import installer as installer_mod  # noqa: E402
+from loome_install.common import Scope  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 MANAGER_PATH = REPO / "adapters" / "macos" / "trigger" / "manager.py"
@@ -108,6 +113,95 @@ class LaunchdManagerUnitTests(LoomeTestCase):
         self.assertFalse(self.mgr.manifest_path(sr).exists())
         # Non-loome plist is completely untouched.
         self.assertEqual(other_plist.read_bytes(), other_bytes)
+
+    def test_manifest_path_traversal_and_invalid_labels_rejected(self):
+        agents_dir = self.home / "Library" / "LaunchAgents"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+
+        outside_dir = self.tmp / "outside"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        outside_plist = outside_dir / "com.loome.outside.plist"
+        outside_plist.write_text("outside\n", encoding="utf-8")
+
+        parent_plist = self.home / "Library" / "com.loome.parent.plist"
+        parent_plist.write_text("parent\n", encoding="utf-8")
+
+        nested_dir = agents_dir / "nested"
+        nested_dir.mkdir(parents=True, exist_ok=True)
+        nested_plist = nested_dir / "com.loome.nested.plist"
+        nested_plist.write_text("nested\n", encoding="utf-8")
+
+        external_target = self.tmp / "external-target.plist"
+        external_target.write_text("external-target\n", encoding="utf-8")
+        symlink_plist = agents_dir / "com.loome.symlink.plist"
+        symlink_plist.symlink_to(external_target)
+
+        sr = self.home / ".loome" / "local"
+        mpath = self.mgr.manifest_path(sr)
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        mpath.write_text(
+            json.dumps({
+                "agents": {
+                    "com.loome.outside": {"label": "com.loome.outside", "plist": str(outside_plist)},
+                    "com.loome.parent": {
+                        "label": "com.loome.parent",
+                        "plist": str(agents_dir / ".." / "com.loome.parent.plist"),
+                    },
+                    "com.loome.nested": {"label": "com.loome.nested", "plist": str(nested_plist)},
+                    "com.loome.bad/label": {"label": "com.loome.bad/label", "plist": str(outside_plist)},
+                    "com.loome.symlink": {"label": "com.loome.symlink", "plist": str(symlink_plist)},
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        un = self.mgr.uninstall_agents(home=self.home, state_root=sr, launchctl_bin=self.stub_ctl)
+        self.assertTrue(un["ok"], un)
+
+        # Outside / traversal / nested files are NEVER deleted.
+        self.assertTrue(outside_plist.is_file())
+        self.assertTrue(parent_plist.is_file())
+        self.assertTrue(nested_plist.is_file())
+        # Symlink inside LaunchAgents is unlinked without touching its external target.
+        self.assertFalse(symlink_plist.exists() or symlink_plist.is_symlink())
+        self.assertTrue(external_target.is_file())
+
+        calls = [json.loads(line) for line in self.ctl_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        bootout_paths = [c[2] for c in calls if c[:1] == ["bootout"]]
+        self.assertEqual(bootout_paths, [str(symlink_plist)])
+        for forbidden in (outside_plist, parent_plist, nested_plist, external_target):
+            self.assertNotIn(str(forbidden), bootout_paths)
+
+    def test_uninstall_when_launchagents_dir_missing_succeeds_cleanly(self):
+        agents_dir = self.home / "Library" / "LaunchAgents"
+        self.assertFalse(agents_dir.exists())
+        sr = self.home / ".loome" / "local"
+        with mock.patch.object(self.mgr, "gui_domain", side_effect=AssertionError("gui_domain should not be called")):
+            un = self.mgr.uninstall_agents(home=self.home, state_root=sr, launchctl_bin=self.stub_ctl)
+        self.assertTrue(un["ok"], un)
+        self.assertEqual(un["removed"], [])
+        self.assertEqual(un["booted_out"], [])
+        self.assertEqual(un["errors"], [])
+
+    def test_resolve_launchctl_requires_executable_and_queue_dirs_guard(self):
+        non_exec = self.tmp / "launchctl-nonexec"
+        non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        non_exec.chmod(0o644)
+        self.assertIsNone(self.mgr.resolve_launchctl(non_exec))
+
+        plist_str = plistlib.dumps({
+            "Label": "com.loome.qdir.guard",
+            "ProgramArguments": [sys.executable, "-c", "pass"],
+            "QueueDirectories": "not-a-list",
+        }).decode("utf-8")
+        res = self.mgr.install_agent(
+            "com.loome.qdir.guard",
+            plist_str,
+            home=self.home,
+            load=False,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertFalse((Path.cwd() / "n").exists())
 
 
 class FullLifecycleTests(LoomeTestCase):
@@ -275,6 +369,80 @@ class FullLifecycleTests(LoomeTestCase):
         self.assertTrue(data["ok"])
         self.assertEqual([r["label"] for r in data["removed"]], ["com.loome.autopilot.tick"])
         self.assertFalse(plist.exists())
+
+    def test_uninstall_with_root_only_trigger_manager_removes_trigger_before_deleting_root(self):
+        self.ok(self.install_user("--user"))
+        self.assertEqual(self._delivery("autopilot", "trigger", "--install").returncode, 0)
+        plist = self.home / "Library" / "LaunchAgents" / "com.loome.autopilot.tick.plist"
+        self.assertTrue(plist.is_file())
+        root = self.home / ".loome"
+        root_mgr = root / "adapters" / "macos" / "trigger" / "manager.py"
+        self.assertTrue(root_mgr.is_file())
+
+        # Construct a source checkout that does NOT contain adapters/macos/trigger/manager.py
+        # so trigger discovery & cleanup MUST use root's copy BEFORE p.deletes removes root.
+        source_without_mgr = self.tmp / "source-no-trigger-mgr"
+        (source_without_mgr / "install").mkdir(parents=True, exist_ok=True)
+        (source_without_mgr / "install" / "loome.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+        scope = Scope("user", self.home, root)
+        buf = io.StringIO()
+        prev_ctl = os.environ.get("LOOME_LAUNCHCTL_BIN")
+        os.environ["LOOME_LAUNCHCTL_BIN"] = str(self.stub_ctl)
+        try:
+            rc = installer_mod.run(
+                source_without_mgr,
+                scope,
+                skip_conflicts=False,
+                dry_run=False,
+                uninstall=True,
+                out=buf,
+            )
+        finally:
+            if prev_ctl is None:
+                os.environ.pop("LOOME_LAUNCHCTL_BIN", None)
+            else:
+                os.environ["LOOME_LAUNCHCTL_BIN"] = prev_ctl
+
+        self.assertEqual(rc, installer_mod.EXIT_OK, buf.getvalue())
+        self.assertIn("trigger  - com.loome.autopilot.tick", buf.getvalue())
+        self.assertFalse(plist.exists())
+        self.assertFalse(root_mgr.exists())
+        bootouts = [c for c in self._ctl_calls() if c[:1] == ["bootout"]]
+        self.assertTrue(any(c[2] == str(plist) for c in bootouts), bootouts)
+
+    def test_autopilot_trigger_uninstall_failure_returns_nonzero_and_ok_false(self):
+        self.ok(self.install_user("--user"))
+        self.assertEqual(self._delivery("autopilot", "trigger", "--install").returncode, 0)
+        agents_dir = self.home / "Library" / "LaunchAgents"
+        plist = agents_dir / "com.loome.autopilot.tick.plist"
+        self.assertTrue(plist.is_file())
+
+        # Make LaunchAgents directory read-only so unlinking the plist fails with PermissionError.
+        agents_dir.chmod(0o555)
+        try:
+            un = self._delivery("autopilot", "trigger", "--uninstall")
+            self.assertNotEqual(un.returncode, 0, un.stdout + un.stderr)
+            payload = json.loads(un.stdout)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"]["code"], "runtime")
+            self.assertTrue(plist.is_file())
+        finally:
+            agents_dir.chmod(0o755)
+
+    def test_autopilot_trigger_manager_rejects_escaped_symlink(self):
+        sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+        import autopilot as autopilot_mod  # noqa: PLC0415
+
+        adapters_root = self.tmp / "fake-adapters"
+        trig_dir = adapters_root / "evil" / "trigger"
+        trig_dir.mkdir(parents=True, exist_ok=True)
+        outside = self.tmp / "outside-manager.py"
+        outside.write_text("def status_triggers(**kw): return {}\n", encoding="utf-8")
+        (trig_dir / "manager.py").symlink_to(outside)
+
+        with self.assertRaises(autopilot_mod.AutopilotError):
+            autopilot_mod.trigger_manager(adapters_root=adapters_root)
 
 
 if __name__ == "__main__":

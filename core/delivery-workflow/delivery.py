@@ -2327,7 +2327,12 @@ def run_autopilot(a):
         if a.status_job:
             return autopilot_mod.status_trigger(sr), warnings
         if a.uninstall_job:
-            return autopilot_mod.uninstall_trigger(sr, label=a.label), warnings
+            res = autopilot_mod.uninstall_trigger(sr, label=a.label)
+            if not res.get("ok"):
+                errs = res.get("errors") or []
+                detail = res.get("error") or ("; ".join(str(e) for e in errs) if errs else "trigger uninstall failed")
+                raise autopilot_mod.AutopilotError(detail, "runtime")
+            return res, warnings
         if a.install_job:
             try:
                 workdir = cfg.load(a.config).root

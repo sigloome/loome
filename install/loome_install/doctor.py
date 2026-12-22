@@ -65,7 +65,12 @@ def _repo_adapters_match(repo_root: Path, trusted_root: Path) -> bool:
     return True
 
 
-def diagnose(scope: Scope, trusted_root: Path | None = None) -> tuple[list[str], list[str]]:
+def diagnose(
+    scope: Scope,
+    trusted_root: Path | None = None,
+    *,
+    trigger_info_out: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
     """Return (problems, warnings). Raises LoomeError when it cannot check.
 
     When checking a repo install from another launcher (trusted_root != scope.root),
@@ -146,9 +151,11 @@ def diagnose(scope: Scope, trusted_root: Path | None = None) -> tuple[list[str],
                     lambda item: any(pattern.search(c) for c in pointers.commands_in(item))))
 
         if scope.kind == "user":
-            trig_problems, trig_warnings, _trig_info = pointers.doctor_triggers(code_root, scope)
+            trig_problems, trig_warnings, trig_info = pointers.doctor_triggers(code_root, scope)
             problems.extend(trig_problems)
             warnings.extend(trig_warnings)
+            if trigger_info_out is not None:
+                trigger_info_out.extend(trig_info)
     else:
         warnings.append(
             f"repo install at {root} has adapter code or pointer specs differing from this "
@@ -510,16 +517,8 @@ def chain_info(scope: Scope, trusted_root: Path | None = None) -> list[str]:
 
 def trigger_info(scope: Scope, trusted_root: Path | None = None) -> list[str]:
     """Info lines describing healthy installed platform triggers for `loome doctor`."""
-    if scope.kind != "user":
+    del trusted_root
+    if scope.kind != "user" or ledger_mod.load(scope) is None:
         return []
-    led = ledger_mod.load(scope)
-    if led is None:
-        return []
-    root = scope.root
-    foreign_repo = (scope.kind == "repo" and trusted_root is not None
-                    and root.resolve() != trusted_root.resolve())
-    if foreign_repo and not _repo_adapters_match(root, trusted_root):
-        return []
-    code_root = trusted_root if foreign_repo else root
-    _problems, _warnings, info = pointers.doctor_triggers(code_root, scope)
+    _problems, _warnings, info = pointers.doctor_triggers(scope.root, scope)
     return info
