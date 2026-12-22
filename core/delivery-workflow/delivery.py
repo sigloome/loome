@@ -368,6 +368,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--rules", help="intake item: rules file (default: config paths.intake_rules)")
     s.add_argument("--by", required=True, help="who answers")
     s.add_argument("--confirm", action="store_true", help="G3 confirmation for a reply into a non-owner thread")
+    s = hitlsub.add_parser("sweep", help="sweep stale HITL notices and obsolete run items")
+    s.add_argument("--older-than-days", type=float, default=7,
+                   help="only sweep items at least N days old (default: 7; 0 includes today's)")
+    s.add_argument("--notices", action="store_true",
+                   help="include zero-choice notices and noted-only empty-origin notices (default when no category flag is given)")
+    s.add_argument("--stale-runs", action="store_true",
+                   help="include stale manual run H6 items without structured questions or for finished runs")
+    s.add_argument("--apply", action="store_true", help="actually close candidates (default is dry-run)")
+    s.add_argument("--by", help="who performs the sweep (required with --apply)")
 
     cbp = sub.add_parser("callbacks", help="declarative callback outbox and manual emission")
     cbsub = cbp.add_subparsers(dest="cbcmd", required=True)
@@ -1483,7 +1492,7 @@ def run(a):
         return quota_runs.dispatch(a, cfg.state_root())
     if a.cmd == "lease":
         return leases.run(lease_dir(a), a.lcmd, a), warnings
-    if a.cmd == "hitl" and a.hitlcmd in ("list", "flush", "show", "answer"):
+    if a.cmd == "hitl" and a.hitlcmd in ("list", "flush", "show", "answer", "sweep"):
         return run_hitl(a), warnings
     if a.cmd == "observe":
         sr = cfg.state_root()
@@ -2146,6 +2155,15 @@ def run_hitl(a):
             sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, meta=meta, **ctx)
     if a.hitlcmd == "flush":
         return {"flushed": hitl_items.flush(sr, **ctx)}
+    if a.hitlcmd == "sweep":
+        include_notices = a.notices or (not a.notices and not a.stale_runs)
+        db_path = autopilot_mod.default_db_path(sr)
+        store = autopilot_mod.RunStore(db_path, read_only=True) if db_path.is_file() else None
+        run_status = (lambda rid: (store.get_run(rid) or {}).get("status")) if store is not None else None
+        return hitl_items.sweep(
+            sr, older_than_days=a.older_than_days, notices=include_notices,
+            stale_runs=bool(a.stale_runs), apply=bool(a.apply), by=a.by, run_status=run_status,
+        )
     items = hitl_items.list_items(sr, status=None if a.all else "open")
     notices = [i for i in items if hitl_items.is_notice(i)]
     shown = items if getattr(a, "include_notices", False) else [i for i in items if not hitl_items.is_notice(i)]

@@ -606,6 +606,17 @@ def _apply_defaults(sr: Path, ctx: dict, now: dt.datetime, out: dict) -> None:
             out["warnings"].append(f"default for {item['id']} not applied: {type(exc).__name__}: {exc}")
 
 
+def _expire_notices(sr: Path, cfg: dict, now: dt.datetime, out: dict) -> None:
+    ttl = cfg.get("hitl_notice_ttl_days", autopilot_config.DEFAULTS["hitl_notice_ttl_days"])
+    if ttl is None:
+        return
+    res = hitl.sweep(
+        sr, older_than_days=ttl, notices=True, noted_notices=False,
+        stale_runs=False, apply=True, by="autopilot", now=now,
+    )
+    out["expired_notices"] = res["closed"]
+
+
 def _answer_prompt(a: dict) -> str:
     text = (a.get("answer_text") or a.get("answer") or "").strip()
     if (a.get("origin") or {}).get("mode") == "deferred_tool":  # the run needs the question it asked
@@ -2488,7 +2499,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "applied": [], "accepted": [],
-        "auto_declined": [], "repro_open": [], "closed_questions": [],
+        "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [],
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -2511,6 +2522,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "liveness", _check_liveness, store, now, reader, out)
         _phase(out, sr, "settle_messages", _settle_messages, sr, store, out)
     _phase(out, sr, "defaults", _apply_defaults, sr, ctx, now, out)
+    _phase(out, sr, "expire_notices", _expire_notices, sr, cfg, now, out)
     if out["enabled"]:
         _phase(out, sr, "answers", _answered_waits, sr, store, out)
         _phase(out, sr, "questions", _answered_questions, sr, store, items, out)

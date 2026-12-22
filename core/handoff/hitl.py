@@ -751,6 +751,9 @@ ORIGIN_CHAT = "chat_thread"
 # A record owned by another CLI (for example an intake item): answering only closes the item
 # and hands the answer back; the owning CLI applies it.
 ORIGIN_RECORD = "record"
+ORIGIN_NOTICE = "notice"
+ORIGIN_SUMMARY = "summary"
+EMPTY_ORIGIN_KINDS = (None, "", ORIGIN_NOTICE, ORIGIN_SUMMARY)
 # The intake overview (`origin` kind and record_kind): nothing to answer, so it closes once every configured
 # outlet took it. Other notices are closed by whoever opened them.
 INTAKE_OVERVIEW = ("notice", "intake")
@@ -759,6 +762,8 @@ RUN_MODES = ("deferred_tool", "question")
 
 def _check_origin(origin: dict[str, Any]) -> str:
     kind = origin.get("kind")
+    if kind in EMPTY_ORIGIN_KINDS:
+        return kind or ORIGIN_NOTICE
     if kind == ORIGIN_RUN:
         if origin.get("mode") not in RUN_MODES or not origin.get("run_id"):
             raise HitlError("run origin needs mode (deferred_tool|question) and run_id", "invalid")
@@ -881,6 +886,8 @@ def answer(
             "kind": ORIGIN_RECORD, "record_kind": origin["record_kind"], "ref": origin["ref"],
             "basis": origin.get("basis"), "answer": closed.get("answer"), "text": closed.get("answer_text"),
             "meta": closed.get("answer_meta")}}
+    if kind in EMPTY_ORIGIN_KINDS:
+        return {"item": closed, "dispatch": {"kind": ORIGIN_NOTICE if kind == ORIGIN_NOTICE else "none"}}
     if kind != ORIGIN_CHAT:
         return {"item": closed, "dispatch": {"kind": "none", "note": "already answered"}}
     prior = closed.get("reply")
@@ -890,3 +897,82 @@ def answer(
     dispatch = _reply(state_root, closed["id"], root, handoff_cfg, delivery_cfg, redact(text if text else choice),
                       confirmed)
     return {"item": get(state_root, closed["id"]), "dispatch": dispatch}
+
+
+def _item_age_days(item: dict[str, Any], cur: dt.datetime) -> float | None:
+    ts = _parse_iso(item.get("created_at")) or _parse_iso(item.get("updated_at"))
+    if ts is None:
+        return None
+    return max(0.0, (cur - ts).total_seconds() / 86400.0)
+
+
+def _is_noted_notice(item: dict[str, Any]) -> bool:
+    origin = item.get("origin") or {}
+    return origin.get("kind") in EMPTY_ORIGIN_KINDS and list(item.get("choices") or []) == ["noted"]
+
+
+def sweep(
+    state_root: Path,
+    *,
+    older_than_days: float = 7,
+    notices: bool = True,
+    noted_notices: bool = True,
+    stale_runs: bool = False,
+    apply: bool = False,
+    by: str | None = None,
+    now: dt.datetime | None = None,
+    run_status: Any = None,
+) -> dict[str, Any]:
+    """Find (and optionally close) stale HITL notices and obsolete manual-run H6 items."""
+    if isinstance(older_than_days, bool) or older_than_days < 0:
+        raise HitlError("--older-than-days must be >= 0", "usage")
+    if apply and (not isinstance(by, str) or not by.strip()):
+        raise HitlError("sweep --apply needs --by", "usage")
+    cur = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    candidates: list[dict[str, Any]] = []
+    closed: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for item in list_items(state_root, status="open"):
+        age = _item_age_days(item, cur)
+        if age is None or age < older_than_days:
+            continue
+        age_rounded = round(age, 2)
+        if item.get("hard_gate"):
+            skipped.append({"id": item["id"], "title": item["title"], "reason": "hard_gate"})
+            continue
+        if (item.get("outcome") or {}).get("needs"):
+            skipped.append({"id": item["id"], "title": item["title"], "reason": "has_outcome_needs"})
+            continue
+        category = action = close_reason = close_answer = None
+        if notices and is_notice(item):
+            category, action, close_reason = "notice", "close:expired_notice", "expired_notice"
+        elif notices and noted_notices and _is_noted_notice(item):
+            category, action, close_reason, close_answer = "noted_notice", "answer:noted", "answered", "noted"
+        elif stale_runs and item.get("gate") == "H6" and (item.get("origin") or {}).get("kind") == ORIGIN_RUN:
+            run_id = (item.get("origin") or {}).get("run_id")
+            status = run_status(run_id) if callable(run_status) and run_id else None
+            choices = list(item.get("choices") or [])
+            if status in ("done", "ready", "closed", "failed") or "answer and continue" not in choices:
+                category, action, close_reason = "stale_run", "close:swept_stale", "swept_stale"
+        if category is None:
+            continue
+        entry = {
+            "id": item["id"],
+            "title": item["title"],
+            "category": category,
+            "age_days": age_rounded,
+            "action": action,
+        }
+        candidates.append(entry)
+        if apply:
+            try:
+                res = close_item(state_root, item["id"], reason=close_reason, answer=close_answer, by=by.strip())
+                closed.append({**entry, "status": res["status"], "close_reason": res["close_reason"]})
+            except HitlError as exc:
+                skipped.append({"id": item["id"], "title": item["title"], "reason": str(exc)})
+    return {
+        "dry_run": not apply,
+        "candidates": candidates,
+        "closed": closed,
+        "skipped": skipped,
+    }

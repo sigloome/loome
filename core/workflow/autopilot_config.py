@@ -28,6 +28,7 @@ DEFAULTS: dict[str, Any] = {
     # Per-outlet settings, keyed by outlet name; each outlet sees only its own entry.
     "outlet_settings": {},
     "notify_policy": None,
+    "hitl_notice_ttl_days": 7,
 }
 
 
@@ -134,4 +135,10 @@ def load(state_root: Path | str) -> dict[str, Any]:
     if "notify_policy" in data and data["notify_policy"] is not None and not isinstance(
             data["notify_policy"], (str, dict, list)):
         raise AutopilotConfigError(f"autopilot config {path}: 'notify_policy' has an unsupported type")
+    if "hitl_notice_ttl_days" in data and data["hitl_notice_ttl_days"] is not None:
+        ttl = data["hitl_notice_ttl_days"]
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl < 0:
+            raise AutopilotConfigError(
+                f"autopilot config {path}: 'hitl_notice_ttl_days' must be a non-negative number or null"
+            )
     return _merge(DEFAULTS, data)
