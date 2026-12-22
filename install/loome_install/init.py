@@ -1604,7 +1604,7 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     if cfg is not None:
         if project:
             cfg["delivery"]["project"] = project
-        force_cfg_owner = bool(copied_ir_owner) or (bool(explicit_owner) and not has_src_intake_rules)
+        force_cfg_owner = bool(copied_ir_owner or explicit_owner)
         cfg["delivery"] = _apply_workflow_defaults(cfg["delivery"], desired_owner, force_owner=force_cfg_owner)
         if not has_src_intake_rules and (
                 "intake_rules" not in cfg["paths"]
@@ -1679,7 +1679,8 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     ir_rel_str = cfg_ir_rel or DEFAULT_INTAKE_RULES_PATH
     remote_clone_existing = bool((clone is not None or env_name in ("cloud", "bot", "colleague"))
                                  and existing_proj_before)
-    ir_cfg = _default_intake_rules(source, effective_owner)
+    ir_owner = cfg_owner if cfg_owner is not None else resolved_owner
+    ir_cfg = _default_intake_rules(source, ir_owner)
     want_ir_bytes = dump_json(ir_cfg)
     ir_proposed = False
     if not has_src_intake_rules and not remote_clone_existing and (proj_owned or explicit_ir_rel):
@@ -2061,14 +2062,17 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     if missing_clis:
         summary.add("NOTE", f"host CLI not found on PATH: {', '.join(missing_clis)} "
                             "(config written; install the CLI to use it)")
-    wf_warned = any(line.startswith("WARN") and line[4:].strip().startswith("workflow (")
-                    for line in doc_out.splitlines())
+    wf_issue = any(
+        (line.startswith("WARN") and line[4:].strip().startswith(("workflow (", "intake adapter (")))
+        or (line.startswith("PROBLEM") and line[7:].strip().startswith(("workflow (", "intake adapter (")))
+        for line in doc_out.splitlines()
+    )
     ir_disk_exists = False
     if cfg_ir_rel is not None:
         p_check = Path(cfg_ir_rel).expanduser()
         ir_disk_path = p_check if p_check.is_absolute() else (target / p_check)
         ir_disk_exists = ir_disk_path.is_file() and not ir_disk_path.is_symlink()
-    if (target / ".loome/config/project.json").is_file() and cfg_owner and cfg_ir_rel and ir_disk_exists and not wf_warned:
+    if (target / ".loome/config/project.json").is_file() and cfg_owner and cfg_ir_rel and ir_disk_exists and not wf_issue:
         summary.add("PASS", f"workflow config (owner {cfg_owner}, provider {eff_provider}, "
                             f"intake_rules {cfg_ir_rel})")
     elif env_name == "local" and resolved_owner is None and cfg_owner is None:

@@ -309,7 +309,25 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         self.assertNotIn("PASS      workflow config", p1.stdout)
         self.assertIn("NOTE      workflow (", p1.stdout)
 
-        # 2. Malformed non-dict fields inside hand-written project.json must not raise AttributeError.
+        # 2. Kept project.json declaring paths.intake_rules without roles.owner scaffolds intake-rules
+        # with resolved --owner ('alice', not '<username>') and still avoids false PASS workflow config.
+        no_role_owner = self.git_init(self.code / "proj-ir-path-only")
+        (no_role_owner / ".loome/config").mkdir(parents=True)
+        (no_role_owner / ".loome/config/project.json").write_text(json.dumps({
+            "paths": {"intake_rules": ".loome/config/intake-rules.json"},
+            "delivery": {"project": "proj-ir-path-only"},
+        }) + "\n", encoding="utf-8")
+        sh(no_role_owner, "git", "add", "-A", env=self.env)
+        sh(no_role_owner, "git", "commit", "-qm", "intake_rules without roles.owner", env=self.env)
+
+        p4 = self.loome("init", "--to", str(no_role_owner), "--owner", "alice", "--yes")
+        self.assertEqual(p4.returncode, 0, p4.stdout + p4.stderr)
+        ir_written = json.loads((no_role_owner / ".loome/config/intake-rules.json").read_text(encoding="utf-8"))
+        self.assertEqual(ir_written["owner"], "alice")
+        self.assertNotIn("PASS      workflow config", p4.stdout)
+        self.assertIn("NOTE      workflow (", p4.stdout)
+
+        # 3. Malformed non-dict fields inside hand-written project.json must not raise AttributeError.
         malformed = self.git_init(self.code / "proj-malformed")
         (malformed / ".loome/config").mkdir(parents=True)
         (malformed / ".loome/config/project.json").write_text(
@@ -322,6 +340,27 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         self.assertEqual(p2.returncode, 3, p2.stdout + p2.stderr)  # doctor --user flags PROBLEM
         self.assertIn("KEPT    .loome/config/project.json", p2.stdout)
         self.assertNotIn("PASS      workflow config", p2.stdout)
+
+        # 4. Kept project.json + conflicting intake-rules.json owner triggers PROBLEM workflow (...) -> no PASS.
+        conflict = self.git_init(self.code / "proj-conflict")
+        (conflict / ".loome/config").mkdir(parents=True)
+        (conflict / ".loome/config/project.json").write_text(json.dumps({
+            "paths": {"intake_rules": ".loome/config/intake-rules.json"},
+            "delivery": {"project": "proj-conflict", "roles": {"owner": "alice"}},
+        }) + "\n", encoding="utf-8")
+        (conflict / ".loome/config/intake-rules.json").write_text(json.dumps({
+            "schema_version": 1,
+            "owner": "bob",
+            "default_priority": "P2",
+            "rules": [{"id": "owner-any", "when": {"requester": ["$owner"]}, "then": {"auto_start": True}}],
+        }) + "\n", encoding="utf-8")
+        sh(conflict, "git", "add", "-A", env=self.env)
+        sh(conflict, "git", "commit", "-qm", "conflicting owners", env=self.env)
+
+        p3 = self.loome("init", "--to", str(conflict), "--yes")
+        self.assertEqual(p3.returncode, 3, p3.stdout + p3.stderr)
+        self.assertIn("PROBLEM workflow", p3.stdout)
+        self.assertNotIn("PASS      workflow config", p3.stdout)
 
     def test_ac1_owner_fallback_git_user_name_and_provider_detection(self):
         """[IT-311a87b0.AC1] Owner falls back to git config user.name; provider auto-detects from connectors."""
