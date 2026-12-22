@@ -1266,7 +1266,7 @@ def hitl_answer_intake(a, conf, db, sr, ctx) -> dict:
         raise intake.IntakeError(f"{a.choice!r} is not a decision; expected: {', '.join(intake.DECISIONS)}", "usage")
     rules_path = Path(a.rules) if getattr(a, "rules", None) else conf.rules_path
     rules = intake.load_rules(rules_path) if rules_path else None
-    q = intake.Intake(db, conf.project, rules)
+    q = intake.Intake(db, conf.project, rules, delivery_cfg=conf.delivery)
     was_open = item.get("status") == "open"
     apply_args = SimpleNamespace(id=origin["ref"], by=a.by, decision=a.choice, priority=a.priority,
                                  reason=a.reason or a.text, expect_basis=origin.get("basis"),
@@ -1896,7 +1896,7 @@ def run(a):
         inp = inputs_mod.get_input(sr, a.input_id)
         rules_path = conf.rules_path
         rules = intake.load_rules(rules_path) if rules_path else None
-        q = intake.Intake(db, conf.project, rules)
+        q = intake.Intake(db, conf.project, rules, delivery_cfg=conf.delivery)
         origin = inp.get("channel_origin")
         if a.target_intake:
             rep = q.attach_report(
@@ -1963,7 +1963,7 @@ def run(a):
             trusted_origin = None
             draft_repos: list[str] = []
             if a.intake_id:
-                q_h = intake.Intake(db, conf.project, None)
+                q_h = intake.Intake(db, conf.project, None, delivery_cfg=conf.delivery)
                 ref_item, _ = q_h.load(a.intake_id)
                 draft_repos = list(ref_item.get("repos") or [])
                 stored_origins = [o for o in [ref_item.get("channel_origin")] if isinstance(o, dict)] + [
@@ -2027,7 +2027,7 @@ def run(a):
         sr = cfg.state_root()
         intake_item = None
         if a.intake:
-            q = intake.Intake(db, conf.project, None)
+            q = intake.Intake(db, conf.project, None, delivery_cfg=conf.delivery)
             intake_item, _ = q.load(a.intake)
         return handoff_routing.resolve_hitl_route(
             conf.delivery,
@@ -2057,7 +2057,7 @@ def run(a):
         intake_item = None
         iteration_rec = None
         if a.intake:
-            q = intake.Intake(db, conf.project, None)
+            q = intake.Intake(db, conf.project, None, delivery_cfg=conf.delivery)
             intake_item, _ = q.load(a.intake)
         if a.iteration:
             iteration_rec = db.get(a.iteration)
@@ -2068,7 +2068,7 @@ def run(a):
         ), warnings
     rules_path = Path(a.rules) if a.rules else conf.rules_path
     rules = intake.load_rules(rules_path) if rules_path else None
-    q = intake.Intake(db, conf.project, rules)
+    q = intake.Intake(db, conf.project, rules, delivery_cfg=conf.delivery)
     try:
         sr = cfg.state_root()
     except Exception as exc:  # noqa: BLE001 - callbacks are optional when loome.json is malformed
@@ -2360,7 +2360,7 @@ def autopilot_hooks(a) -> dict:
         if not parts:
             conf = cfg.load(a.config)
             rules = intake.load_rules(conf.rules_path) if conf.rules_path else None
-            parts.update(conf=conf, q=intake.Intake(data_mod.Data(a.db), conf.project, rules))
+            parts.update(conf=conf, q=intake.Intake(data_mod.Data(a.db), conf.project, rules, delivery_cfg=conf.delivery))
         return parts
 
     def ready() -> list[dict]:

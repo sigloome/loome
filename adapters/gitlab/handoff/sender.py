@@ -2,9 +2,10 @@
 
 Resolves live REST credentials from environment variables (`GITLAB_TOKEN`,
 `GITLAB_TOKEN`, `GITLAB_PERSONAL_ACCESS_TOKEN`) or loome's configured secret resolver
-(`install/loome_install/secrets.py`), together with host URL (`GITLAB_API_URL`,
-`GITLAB_URL`, `GITLAB_API_URL`, `GITLAB_URL`, or the issue URL's origin in
-`target_meta.url`). When no client and no live credentials are available, delegates to
+(`install/loome_install/secrets.py`), together with an explicitly configured host URL
+(`base_url` argument or `GITLAB_API_URL`, `GITLAB_URL`, `GITLAB_API_URL`,
+`GITLAB_URL`). Never derives a target host from untrusted draft metadata or issue links.
+When no client and no live credentials/URL are available, delegates to
 `handler.deliver(..., client=None)` which raises `HandoffError(..., "client_missing")`
 so `mode: "auto"` callbacks defer cleanly to a pending draft.
 
@@ -33,6 +34,20 @@ from core.handoff.drafts import HandoffError  # noqa: E402
 DEFAULT_TIMEOUT = 30
 TOKEN_ENV_KEYS = ("GITLAB_TOKEN", "GITLAB_TOKEN", "GITLAB_PERSONAL_ACCESS_TOKEN")
 URL_ENV_KEYS = ("GITLAB_API_URL", "GITLAB_URL", "GITLAB_API_URL", "GITLAB_URL")
+_LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    if not isinstance(hostname, str):
+        return False
+    return hostname.strip().lower() in _LOOPBACK_HOSTS
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP 3xx redirects so PRIVATE-TOKEN is never forwarded elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HandoffError(f"GitLab REST redirect refused (HTTP {code})", "send_failed")
 
 
 def _load_handler():
@@ -55,44 +70,50 @@ def _default_secrets_lookup() -> Callable[[str], str | None] | None:
     try:
         from loome_install import secrets as secrets_mod  # noqa: PLC0415
 
-        return secrets_mod.resolver_chain(Path.home() / ".loome", commands=False)
+        loome_home = Path(os.environ.get("LOOME_HOME") or Path.home() / ".loome").expanduser()
+        return secrets_mod.resolver_chain(loome_home, commands=False)
     except Exception:  # noqa: BLE001 - missing or unreadable secret store degrades cleanly to no_live_client
         return None
 
 
 def _normalize_api_base(raw_url: str) -> str | None:
-    if not isinstance(raw_url, str) or not raw_url.strip():
+    if not isinstance(raw_url, str):
         return None
-    cleaned = raw_url.strip().rstrip("/")
+    stripped = raw_url.strip()
+    if not stripped:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in stripped):
+        return None
+    if "?" in stripped or "#" in stripped or ";" in stripped:
+        return None
+    cleaned = stripped.rstrip("/")
     parsed = urllib.parse.urlparse(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if parsed.params or parsed.query or parsed.fragment:
+        return None
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname):
         return None
     if cleaned.endswith("/api/v4"):
         return cleaned
     return f"{cleaned}/api/v4"
 
 
-def _origin_from_issue_url(draft: dict[str, Any] | None) -> str | None:
-    if not isinstance(draft, dict):
-        return None
-    meta = draft.get("metadata") if isinstance(draft.get("metadata"), dict) else {}
-    tm = meta.get("target_meta") if isinstance(meta.get("target_meta"), dict) else {}
-    raw_url = tm.get("url")
-    if not isinstance(raw_url, str) or not raw_url.strip():
-        return None
-    parsed = urllib.parse.urlparse(raw_url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return None
-    return f"{parsed.scheme}://{parsed.netloc}"
-
-
 def resolve_rest_config(
     draft: dict[str, Any] | None = None,
     *,
+    base_url: str | None = None,
     env: Mapping[str, str] | None = None,
     secrets_lookup: Callable[[str], str | None] | None = None,
 ) -> tuple[str, str] | None:
-    """Resolve `(api_base_url, token)` from env/loome secrets + host URL, or return None if unconfigured."""
+    """Resolve `(api_base_url, token)` from env/loome secrets + explicit host URL, or return None if unconfigured."""
+    del draft  # Never derive target host from untrusted draft metadata or issue links.
     environ: Mapping[str, str] = os.environ if env is None else env
     lookup = secrets_lookup
     if lookup is None and env is None:
@@ -115,7 +136,11 @@ def resolve_rest_config(
     if not token:
         return None
 
-    raw_url = next((v for k in URL_ENV_KEYS if (v := _get(k))), None) or _origin_from_issue_url(draft)
+    raw_url = (
+        base_url.strip()
+        if isinstance(base_url, str) and base_url.strip()
+        else next((v for k in URL_ENV_KEYS if (v := _get(k))), None)
+    )
     api_base = _normalize_api_base(raw_url) if raw_url else None
     if not api_base:
         return None
@@ -141,7 +166,17 @@ class GitLabRestClient:
         self.api_base = norm
         self._token = token.strip()
         self.timeout = timeout
-        self._urlopen = urlopen_fn or urllib.request.urlopen
+        parsed = urllib.parse.urlparse(self.api_base)
+        handlers: list[Any] = [_NoRedirectHandler()]
+        if _is_loopback_host(parsed.hostname):
+            handlers.append(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
+        self._urlopen = urlopen_fn or self._opener.open
+
+    def _scrub(self, text: str) -> str:
+        if self._token and self._token in text:
+            return text.replace(self._token, "[REDACTED]")
+        return text
 
     def _request(self, method: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.api_base}{path}"
@@ -158,16 +193,18 @@ class GitLabRestClient:
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
-                detail = exc.read().decode("utf-8", errors="replace").strip()[:300]
+                detail = exc.read().decode("utf-8", errors="replace").strip()
             except Exception:  # noqa: BLE001
                 detail = str(exc.reason)
+            detail = self._scrub(detail)[:300]
             raise HandoffError(
                 f"GitLab REST {method} {path} failed (HTTP {exc.code}): {detail}",
                 "send_failed",
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            detail = self._scrub(str(exc))
             raise HandoffError(
-                f"GitLab REST {method} {path} connection failed: {exc}",
+                f"GitLab REST {method} {path} connection failed: {detail}",
                 "send_failed",
             ) from None
         text = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, (bytes, bytearray)) else str(raw).strip()
@@ -199,12 +236,13 @@ class GitLabRestClient:
 def build_rest_client(
     draft: dict[str, Any] | None = None,
     *,
+    base_url: str | None = None,
     env: Mapping[str, str] | None = None,
     secrets_lookup: Callable[[str], str | None] | None = None,
     urlopen_fn: Callable[..., Any] | None = None,
     timeout: int = DEFAULT_TIMEOUT,
 ) -> GitLabRestClient | None:
-    cfg = resolve_rest_config(draft, env=env, secrets_lookup=secrets_lookup)
+    cfg = resolve_rest_config(draft, base_url=base_url, env=env, secrets_lookup=secrets_lookup)
     if cfg is None:
         return None
     api_base, token = cfg
@@ -217,6 +255,7 @@ def send(
     dry_run: bool = False,
     client: Any = None,
     apply_updates: bool | None = None,
+    base_url: str | None = None,
     env: Mapping[str, str] | None = None,
     secrets_lookup: Callable[[str], str | None] | None = None,
     urlopen_fn: Callable[..., Any] | None = None,
@@ -227,6 +266,7 @@ def send(
     if not dry_run and eff_client is None:
         eff_client = build_rest_client(
             draft,
+            base_url=base_url,
             env=env,
             secrets_lookup=secrets_lookup,
             urlopen_fn=urlopen_fn,

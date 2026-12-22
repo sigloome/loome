@@ -602,7 +602,10 @@ def reconcile(
     intake_needed = stages["intake"]["mode"] != "off" or stages["regression"]["mode"] != "off"
     rules = (intake_mod.load_rules(conf.rules_path)
              if intake_needed and getattr(conf, "rules_path", None) else None)
-    intake_q = intake_mod.Intake(db, getattr(conf, "project", None), rules) if intake_needed else None
+    intake_q = (
+        intake_mod.Intake(db, getattr(conf, "project", None), rules, delivery_cfg=getattr(conf, "delivery", None))
+        if intake_needed else None
+    )
     existing_intake = intake_q.all() if intake_q is not None else []
     existing_by_fp = {
         i.get("ref"): i for i in existing_intake

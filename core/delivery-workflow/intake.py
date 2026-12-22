@@ -1017,8 +1017,9 @@ def sort_key(item: dict):
 
 
 class Intake:
-    def __init__(self, data: Data, project: str | None, rules: dict | None):
+    def __init__(self, data: Data, project: str | None, rules: dict | None, delivery_cfg: dict | None = None):
         self.data, self.project, self.rules = data, project, rules
+        self.delivery_cfg = delivery_cfg if isinstance(delivery_cfg, dict) else None
         self.notes: list[str] = []  # warnings for the caller to show next to the result
         self.held: list[dict] = []  # bugs the last decide view left out until the autopilot has reproduced them
 
@@ -1282,7 +1283,7 @@ class Intake:
             item["seen_versions"] = [sv]
         # Auto-attach source adapter default callbacks (e.g. issue completion drafts) without duplicating explicit IDs.
         explicit_cb_ids = {c["id"] for c in callbacks_list}
-        for acb in callbacks_mod.adapter_default_callbacks(item):
+        for acb in callbacks_mod.adapter_default_callbacks(item, delivery_cfg=self.delivery_cfg):
             if acb["id"] not in explicit_cb_ids:
                 callbacks_list.append(acb)
                 explicit_cb_ids.add(acb["id"])

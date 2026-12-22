@@ -780,6 +780,23 @@ def _resolve_auto_sender(
     return None
 
 
+def _configured_adapter_mode(delivery_cfg: dict[str, Any] | None, adapter_name: str) -> str | None:
+    """Return configured callback mode for `adapter_name` from `delivery.callbacks`, or None if unset."""
+    if not isinstance(delivery_cfg, dict):
+        return None
+    cb_cfg = delivery_cfg.get("callbacks")
+    if not isinstance(cb_cfg, dict):
+        return None
+    adapters_cfg = cb_cfg.get("adapters")
+    if isinstance(adapters_cfg, dict):
+        ad_cfg = adapters_cfg.get(adapter_name)
+        if isinstance(ad_cfg, dict) and ad_cfg.get("mode") in CALLBACK_MODES:
+            return str(ad_cfg["mode"])
+    if cb_cfg.get("mode") in CALLBACK_MODES:
+        return str(cb_cfg["mode"])
+    return None
+
+
 def _try_auto_deliver_draft(
     sr: Path,
     draft: dict[str, Any],
@@ -1033,7 +1050,8 @@ def emit_event(
                         if idem in existing_keys:
                             continue
                         cb_mode = cb.get("mode") or "draft"
-                        eff_mode = "draft" if force_draft else cb_mode
+                        cfg_mode = _configured_adapter_mode(delivery_cfg, adapter_name)
+                        eff_mode = "draft" if (force_draft or cfg_mode == "draft") else cb_mode
                         trust_zone = prepared.get("trust_zone") or cb.get("trust_zone") or "internal_git"
                         status_check = prepared.get("status_check") if isinstance(prepared.get("status_check"), dict) else {}
                         draft_meta: dict[str, Any] = {
@@ -1333,7 +1351,7 @@ def backfill_completed(
     project = getattr(conf, "project", None) if conf is not None else None
 
     import intake as intake_mod
-    q = intake_mod.Intake(db, project, None)
+    q = intake_mod.Intake(db, project, None, delivery_cfg=delivery_cfg)
     all_items = q.all()
     src_filter = set(sources) if sources else None
 
@@ -1373,17 +1391,27 @@ def backfill_completed(
             flushed_any = False
             if create_drafts and auto_deliver:
                 allowed_adapters = {c["adapter"] for c in adapter_cbs}
+                cb_modes_by_id = {(c["adapter"], c["id"]): (c.get("mode") or "draft") for c in adapter_cbs}
                 for pending_draft in handoff_drafts.list_drafts(sr, status="pending", intake_id=item_id):
                     if limit is not None and (len(drafted) + len(delivered)) >= limit:
                         break
                     d_meta = pending_draft.get("metadata") if isinstance(pending_draft.get("metadata"), dict) else {}
+                    ad_name = pending_draft.get("adapter")
                     if (
                         pending_draft.get("event_name") not in _COMPLETION_EVENTS
-                        or pending_draft.get("adapter") not in allowed_adapters
+                        or ad_name not in allowed_adapters
                         or d_meta.get("mode") != "auto"
                     ):
                         continue
-                    ad_name = pending_draft["adapter"]
+                    if _configured_adapter_mode(delivery_cfg, ad_name) == "draft":
+                        continue
+                    cb_id = pending_draft.get("callback_id")
+                    if (
+                        isinstance(cb_id, str)
+                        and (ad_name, cb_id) in cb_modes_by_id
+                        and cb_modes_by_id[(ad_name, cb_id)] != "auto"
+                    ):
+                        continue
                     handler = load_callback_handler(ad_name, loome_root=loome_root)
                     auto_info = _try_auto_deliver_draft(
                         sr,

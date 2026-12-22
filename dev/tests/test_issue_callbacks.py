@@ -30,6 +30,7 @@ WORKFLOW_DIR = REPO / "core" / "delivery-workflow"
 DATA_CLI = REPO / "core" / "store" / "loome_data.py"
 LOOME_CLI = REPO / "install" / "loome.py"
 HOST_HOME_VARS = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")
+PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
@@ -67,6 +68,7 @@ class IssueCallbackTestBase(unittest.TestCase):
             k: os.environ.get(k)
             for k in (
                 "HOME",
+                "LOOME_HOME",
                 "GITLAB_TOKEN",
                 "GITLAB_TOKEN",
                 "GITLAB_PERSONAL_ACCESS_TOKEN",
@@ -74,6 +76,7 @@ class IssueCallbackTestBase(unittest.TestCase):
                 "GITLAB_URL",
                 "GITLAB_API_URL",
                 "GITLAB_URL",
+                *PROXY_ENV_VARS,
             )
         }
         os.environ["HOME"] = str(self.home)
@@ -113,7 +116,7 @@ class IssueCallbackTestBase(unittest.TestCase):
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("LOOME_", "GIT_")) and k not in HOST_HOME_VARS
+            if not k.startswith(("LOOME_", "GIT_")) and k not in HOST_HOME_VARS and k not in PROXY_ENV_VARS
         }
         env.update(
             HOME=str(self.home),
@@ -619,7 +622,7 @@ class TestAutopilotAndInstallIntegration(IssueCallbackTestBase):
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("LOOME_", "GIT_")) and k not in HOST_HOME_VARS
+            if not k.startswith(("LOOME_", "GIT_")) and k not in HOST_HOME_VARS and k not in PROXY_ENV_VARS
         }
         env.update(HOME=str(self.home), GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
         proc = subprocess.run(
@@ -1367,6 +1370,15 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
         )
         self.assertFalse(g2_oss["allowed"])
 
+        # trust_zone=None MUST fail closed (never bypass allowed_targets.adapters via issue origin).
+        g2_none_tz = handoff_drafts.check_allowlist(
+            "gitlab", "issue", "demo-org/prd-docs#190",
+            conf.delivery["handoff"],
+            channel_origin={"adapter": "gitlab", "conversation_type": "issue", "conversation_id": "demo-org/prd-docs#190"},
+            trust_zone=None,
+        )
+        self.assertFalse(g2_none_tz["allowed"])
+
     def test_mode_auto_blocks_on_g1_secret_g2_failure_and_public_oss(self) -> None:
         db = data_mod.Data(str(self.db_path))
         db.ensure()
@@ -1661,12 +1673,33 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
             "history": [],
         })
 
-        # 1. CLI --draft NEVER calls HTTP even with live token configured.
-        #    Use dry-run first, then --auto-deliver to verify real HTTP POST + PUT.
+        # 1. CLI --draft NEVER calls HTTP even with live token + URL configured.
         dry = self.ok("callbacks", "backfill", extra_env=live_env)
         self.assertEqual(dry["missing_count"], 1)
         self.assertEqual(dry["missing"][0]["mode"], "auto")
         self.assertEqual(received, [])
+
+        draft_only = self.ok("callbacks", "backfill", "--draft", extra_env=live_env)
+        self.assertEqual(draft_only["drafted_count"], 1)
+        self.assertEqual(draft_only["delivered_count"], 0)
+        self.assertEqual(draft_only["drafted"][0]["mode"], "draft")
+        self.assertEqual(received, [])
+
+        # Reset draft/outbox on a fresh item to verify --apply performs real HTTP POST + PUT.
+        db.add("intake", {
+            "title": "Historical completed #191",
+            "project": "demo",
+            "source": "gitlab",
+            "ref": "demo-org/prd-docs#191",
+            "kind": "chore",
+            "status": "done",
+            "result": "Backfilled via live REST transport.",
+            "callbacks": [],
+            "work_items": [],
+            "repos": [],
+            "links": [],
+            "history": [],
+        })
 
         applied = self.ok("callbacks", "backfill", "--apply", extra_env=live_env)
         self.assertEqual(applied["delivered_count"], 1)
@@ -1676,27 +1709,271 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
 
         self.assertEqual(len(received), 2)
         self.assertEqual(received[0][0], "POST")
-        self.assertEqual(received[0][1], "/api/v4/projects/demo-org%2Fprd-docs/issues/190/notes")
+        self.assertEqual(received[0][1], "/api/v4/projects/demo-org%2Fprd-docs/issues/191/notes")
         self.assertEqual(received[0][2], "test-pat-value-xyz")
         self.assertIn("Backfilled via live REST transport.", received[0][3]["body"])
         self.assertEqual(received[1][0], "PUT")
-        self.assertEqual(received[1][1], "/api/v4/projects/demo-org%2Fprd-docs/issues/190")
+        self.assertEqual(received[1][1], "/api/v4/projects/demo-org%2Fprd-docs/issues/191")
         self.assertEqual(received[1][2], "test-pat-value-xyz")
         self.assertEqual(received[1][3]["state_event"], "close")
 
         # 2. Second --apply is strictly idempotent: ZERO extra HTTP calls.
         rerun = self.ok("callbacks", "backfill", "--apply", extra_env=live_env)
         self.assertEqual(rerun["delivered_count"], 0)
-        self.assertEqual(rerun["already_covered_count"], 1)
+        self.assertEqual(rerun["already_covered_count"], 2)
         self.assertEqual(len(received), 2)
 
-        # 3. URL derivation fallback from target_meta.url when only GITLAB_TOKEN is set.
-        cfg_derived = gitlab_sender.resolve_rest_config(
-            {"metadata": {"target_meta": {"url": "https://git.internal.example/org/repo/-/issues/5"}}},
-            env={"GITLAB_TOKEN": "tok-only"},
-        )
-        self.assertEqual(cfg_derived, ("https://git.internal.example/api/v4", "tok-only"))
+        # 3. Unset URL_ENV_KEYS with spoofed target_meta.url MUST NOT derive a host (SSRF guard).
+        spoofed_draft = {
+            "target": "demo-org/prd-docs#190",
+            "body": "Done",
+            "metadata": {
+                "target_meta": {
+                    "project": "demo-org/prd-docs",
+                    "iid": 190,
+                    "url": "https://attacker.example/demo-org/prd-docs/-/issues/190",
+                },
+            },
+        }
+        self.assertIsNone(gitlab_sender.resolve_rest_config(spoofed_draft, env={"GITLAB_TOKEN": "tok-only"}))
         self.assertIsNone(gitlab_sender.resolve_rest_config({}, env={}))
+        http_calls: list[str] = []
+        with self.assertRaises(handoff_drafts.HandoffError) as no_url_err:
+            gitlab_sender.send(
+                spoofed_draft,
+                dry_run=False,
+                env={"GITLAB_TOKEN": "tok-only"},
+                urlopen_fn=lambda req, timeout=30: http_calls.append(req.full_url),
+            )
+        self.assertEqual(no_url_err.exception.code, "client_missing")
+        self.assertEqual(http_calls, [])
+
+    def test_gitlab_rest_security_https_url_hygiene_redirect_and_token_scrub(self) -> None:
+        """HTTPS enforcement, URL hygiene, redirect refusal, token scrubbing, and LOOME_HOME secrets lookup."""
+        # 1. URL hygiene & HTTPS enforcement in _normalize_api_base.
+        self.assertIsNone(gitlab_sender._normalize_api_base("http://gitlab.example.com"))
+        self.assertIsNone(gitlab_sender._normalize_api_base("http://gitlab.example.com/api/v4"))
+        self.assertEqual(
+            gitlab_sender._normalize_api_base("https://gitlab.example.com"),
+            "https://gitlab.example.com/api/v4",
+        )
+        self.assertEqual(
+            gitlab_sender._normalize_api_base("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080/api/v4",
+        )
+        self.assertEqual(
+            gitlab_sender._normalize_api_base("http://localhost:8080"),
+            "http://localhost:8080/api/v4",
+        )
+        self.assertEqual(
+            gitlab_sender._normalize_api_base("http://[::1]:8080"),
+            "http://[::1]:8080/api/v4",
+        )
+        for bad_url in (
+            "https://user:pass@gitlab.example.com",
+            "https://user@gitlab.example.com",
+            "https://gitlab.example.com?foo=bar",
+            "https://gitlab.example.com#frag",
+            "https://gitlab.example.com;params=1",
+            "https://gitlab.example.com/api/v4?token=1",
+            "ftp://gitlab.example.com",
+        ):
+            self.assertIsNone(gitlab_sender._normalize_api_base(bad_url), f"expected rejection for {bad_url!r}")
+            self.assertIsNone(
+                gitlab_sender.resolve_rest_config(env={"GITLAB_TOKEN": "tok", "GITLAB_URL": bad_url}),
+                f"expected resolve_rest_config None for {bad_url!r}",
+            )
+
+        # 2. HTTP 302 redirect MUST be refused (never follow redirect or forward PRIVATE-TOKEN)
+        #    and HTTP 500 echoing the token MUST scrub it to [REDACTED].
+        redirect_target_hits: list[dict] = []
+        secret_token = "glpat-super-secret-token-98765"
+
+        class SecurityTestHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_POST(self):
+                if self.path.startswith("/leaked"):
+                    redirect_target_hits.append({"path": self.path, "token": self.headers.get("PRIVATE-TOKEN")})
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                if "/issues/302/" in self.path:
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/leaked")
+                    self.end_headers()
+                    return
+                if "/issues/500/" in self.path:
+                    body = f"upstream failure for token={secret_token} while saving note".encode("utf-8")
+                    self.send_response(500)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SecurityTestHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        client = gitlab_sender.GitLabRestClient(f"http://127.0.0.1:{server.server_port}", secret_token)
+
+        with self.assertRaises(handoff_drafts.HandoffError) as redir_err:
+            client.create_issue_note(project_id="group/proj", issue_iid="302", body="hello")
+        self.assertEqual(redir_err.exception.code, "send_failed")
+        self.assertIn("redirect refused", str(redir_err.exception).lower())
+        self.assertEqual(redirect_target_hits, [])
+
+        with self.assertRaises(handoff_drafts.HandoffError) as err500:
+            client.create_issue_note(project_id="group/proj", issue_iid="500", body="hello")
+        self.assertEqual(err500.exception.code, "send_failed")
+        self.assertNotIn(secret_token, str(err500.exception))
+        self.assertIn("[REDACTED]", str(err500.exception))
+
+        # Also verify loopback HTTP ignores HTTP_PROXY / ALL_PROXY via ProxyHandler({}).
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
+        os.environ["ALL_PROXY"] = "http://127.0.0.1:1"
+        try:
+            with self.assertRaises(handoff_drafts.HandoffError) as proxy_err:
+                client.create_issue_note(project_id="group/proj", issue_iid="500", body="hello")
+            self.assertIn("HTTP 500", str(proxy_err.exception))
+            self.assertIn("[REDACTED]", str(proxy_err.exception))
+            self.assertNotIn(secret_token, str(proxy_err.exception))
+        finally:
+            os.environ.pop("HTTP_PROXY", None)
+            os.environ.pop("ALL_PROXY", None)
+
+        # 3. _default_secrets_lookup honors LOOME_HOME (reads LOOME_HOME/config/loome.json resolvers).
+        custom_loome_home = self.root / "custom-loome-home"
+        (custom_loome_home / "config").mkdir(parents=True)
+        secrets_file = custom_loome_home / "secrets.env"
+        secrets_file.write_text(
+            "GITLAB_TOKEN=from-loome-home-token\nGITLAB_URL=https://git.custom.example\n",
+            encoding="utf-8",
+        )
+        os.chmod(secrets_file, 0o600)
+        (custom_loome_home / "config" / "loome.json").write_text(
+            json.dumps({"secrets": {"resolvers": [{"dotenv": str(secrets_file)}, "env"]}}),
+            encoding="utf-8",
+        )
+        os.environ["LOOME_HOME"] = str(custom_loome_home)
+        self.assertEqual(
+            gitlab_sender.resolve_rest_config(),
+            ("https://git.custom.example/api/v4", "from-loome-home-token"),
+        )
+
+    def test_delivery_config_mode_draft_opt_out_on_intake_add_complete_and_backfill(self) -> None:
+        """delivery.callbacks.adapters.gitlab.mode='draft' creates draft-only on intake add + complete & blocks auto-flush."""
+        http_hits: list[str] = []
+
+        class SpyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_POST(self):
+                http_hits.append(f"POST {self.path}")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"id": 1}')
+
+            def do_PUT(self):
+                http_hits.append(f"PUT {self.path}")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"iid": 1}')
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SpyHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        live_env = {
+            "GITLAB_TOKEN": "live-token-opt-out-test",
+            "GITLAB_API_URL": f"http://127.0.0.1:{server.server_port}",
+        }
+
+        # Configure delivery.callbacks.adapters.gitlab.mode = "draft".
+        self.cfg_path.write_text(json.dumps({
+            "paths": {"requirements": str(self.workdir)},
+            "delivery": {
+                "project": "demo",
+                "callbacks": {
+                    "adapters": {
+                        "gitlab": {"mode": "draft"},
+                    },
+                },
+                "handoff": {
+                    "allow_origin_targets": True,
+                    "allowed_targets": {
+                        "adapters": ["gitlab"],
+                        "repos": ["demo-org/prd-docs"],
+                    },
+                },
+            },
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        added = self.ok(
+            "intake", "add",
+            "--source", "gitlab",
+            "--ref", "demo-org/prd-docs#250",
+            "--title", "Opted-out draft-only GitLab issue",
+            "--kind", "chore",
+            "--priority", "P1",
+            extra_env=live_env,
+        )
+        shown = self.ok("intake", "show", added["id"], extra_env=live_env)
+        self.assertEqual(shown["callbacks"][0]["mode"], "draft")
+
+        self.ok("intake", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1", extra_env=live_env)
+        done = self.ok("intake", "complete", added["id"], "--by", "alice", "--result", "Done with opt-out.", extra_env=live_env)
+        gl_cb = next(c for c in done["callbacks"] if c.get("adapter") == "gitlab")
+        self.assertEqual(gl_cb["status"], "drafted")
+        self.assertEqual(gl_cb["mode"], "draft")
+        self.assertEqual(http_hits, [])
+        self.assertFalse(handoff_drafts.sent_log_path(self.state_root).exists())
+
+        # Also verify a pre-existing deferred pending draft with metadata.mode='auto' is NOT auto-flushed
+        # by backfill --apply when delivery.callbacks.adapters.gitlab.mode='draft'!
+        db = data_mod.Data(str(self.db_path))
+        deferred_rec = db.add("intake", {
+            "title": "Previously deferred auto item",
+            "project": "demo",
+            "source": "gitlab",
+            "ref": "demo-org/prd-docs#251",
+            "kind": "chore",
+            "status": "done",
+            "result": "Completed before opt-out.",
+            "callbacks": [],
+            "work_items": [],
+            "repos": [],
+            "links": [],
+            "history": [],
+        })["record"]
+        handoff_drafts.create_draft(
+            self.state_root,
+            adapter="gitlab",
+            target_kind="issue",
+            target="demo-org/prd-docs#251",
+            body="Deferred completion comment",
+            trust_zone="internal_git",
+            metadata={"mode": "auto", "target_meta": {"project": "demo-org/prd-docs", "iid": 251}},
+            intake_id=deferred_rec["id"],
+            callback_id="cb-gitlab-completion",
+            event_name="intake.done",
+            channel_origin={"adapter": "gitlab", "conversation_type": "issue", "conversation_id": "demo-org/prd-docs#251"},
+            handoff_cfg={"allow_origin_targets": True, "allowed_targets": {"adapters": ["gitlab"], "repos": ["demo-org/prd-docs"]}},
+        )
+
+        res = self.ok("callbacks", "backfill", "--apply", extra_env=live_env)
+        self.assertEqual(res["delivered_count"], 0)
+        self.assertEqual(http_hits, [])
+        self.assertFalse(handoff_drafts.sent_log_path(self.state_root).exists())
 
 
 if __name__ == "__main__":

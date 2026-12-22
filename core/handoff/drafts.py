@@ -320,10 +320,11 @@ def check_allowlist(
         return {"allowed": False, "reason": f"adapter {adapter!r} is denied by allowed_targets.denied_adapters"}
 
     # Verified stored issue origin: replying to the exact issue record that originated the
-    # intake under allow_origin_targets=true (never for public_oss, and never when
-    # allowed_targets.adapters is explicitly empty).
+    # intake under allow_origin_targets=true (never when trust_zone is None or public_oss,
+    # and never when allowed_targets.adapters is explicitly empty).
     if (
         allow_origin
+        and trust_zone is not None
         and trust_zone != "public_oss"
         and target_kind == "issue"
         and isinstance(channel_origin, dict)
