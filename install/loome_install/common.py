@@ -243,7 +243,6 @@ def discover_intake_adapters(root: Path) -> list[dict]:
             "source": None,
             "requirements_provider": None,
             "default_rules": [],
-            "default_auto_accept": False,
             "callback_hooks": None,
             "callback_handler": None,
             "error": None,
@@ -277,7 +276,6 @@ def discover_intake_adapters(root: Path) -> list[dict]:
             out.append(entry)
             continue
         entry["default_rules"] = raw_rules
-        entry["default_auto_accept"] = bool(data.get("default_auto_accept", False))
         for key in ("callback_hooks", "callback_handler"):
             val = data.get(key)
             if val is not None:

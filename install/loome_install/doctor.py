@@ -446,7 +446,7 @@ def _validate_intake_rule(rule: object, label: str) -> list[str]:
             errors.append(f"{label} rule {rid_lbl!r}: 'then' must be an object")
         else:
             prio = then.get("priority")
-            if prio is not None and prio not in _INTAKE_PRIORITIES:
+            if prio is not None and (not isinstance(prio, str) or prio not in _INTAKE_PRIORITIES):
                 errors.append(f"{label} rule {rid_lbl!r}: invalid priority {prio!r}")
             if "auto_start" in then and not isinstance(then["auto_start"], bool):
                 errors.append(f"{label} rule {rid_lbl!r}: 'auto_start' must be true or false")
@@ -458,7 +458,7 @@ def _validate_callback_spec(spec: object, label: str, code_root: Path) -> list[s
         return [f"{label}: callback entry must be an object"]
     errors: list[str] = []
     kind = spec.get("kind")
-    if kind not in _CALLBACK_KINDS:
+    if not isinstance(kind, str) or kind not in _CALLBACK_KINDS:
         errors.append(f"{label}: callback kind must be one of {', '.join(sorted(_CALLBACK_KINDS))}")
     raw_on = spec.get("on")
     on_list = [raw_on.strip()] if isinstance(raw_on, str) and raw_on.strip() else (
@@ -473,11 +473,11 @@ def _validate_callback_spec(spec: object, label: str, code_root: Path) -> list[s
         if bad:
             errors.append(f"{label}: unknown callback event(s): {', '.join(bad)}")
     if kind == "notify":
-        tz = spec.get("trust_zone", "internal_im")
-        if tz not in _CALLBACK_TRUST_ZONES:
+        tz = spec.get("trust_zone")
+        if tz is not None and (not isinstance(tz, str) or tz not in _CALLBACK_TRUST_ZONES):
             errors.append(f"{label}: unknown callback trust_zone {tz!r}")
         mode = spec.get("mode")
-        if mode is not None and mode not in ("draft", "auto"):
+        if mode is not None and (not isinstance(mode, str) or mode not in ("draft", "auto")):
             errors.append(f"{label}: callback mode must be one of: draft, auto")
         adapter = spec.get("adapter")
         if adapter is not None:
@@ -491,7 +491,8 @@ def _validate_callback_spec(spec: object, label: str, code_root: Path) -> list[s
                     errors.append(f"{label}: callback adapter {adapter!r} has no valid handler under {ad_dir}")
     elif kind == "loop":
         actions = spec.get("actions")
-        if not isinstance(actions, list) or not actions or any(a not in _CALLBACK_LOOP_ACTIONS for a in actions):
+        if not isinstance(actions, list) or not actions or any(
+                not isinstance(a, str) or a not in _CALLBACK_LOOP_ACTIONS for a in actions):
             errors.append(f"{label}: loop callback needs valid 'actions'")
     return errors
 
@@ -687,7 +688,7 @@ def workflow_checks(scope: Scope, code_root: Path | None = None) -> tuple[list[s
                             f"with intake_rules owner ({ir_owner!r})"
                         )
                     dp = ir_data.get("default_priority")
-                    if dp is not None and dp not in _INTAKE_PRIORITIES:
+                    if dp is not None and (not isinstance(dp, str) or dp not in _INTAKE_PRIORITIES):
                         problems.append(f"workflow ({ir_path}): invalid default_priority {dp!r}")
                     if "rules" not in ir_data:
                         warnings.append(

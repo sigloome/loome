@@ -1,7 +1,7 @@
 """loome init: set up or recover a whole loome environment in one rerun-safe command.
 
     python3 install/loome.py init [--to DIR] [--from WORKSPACE | --clone URL] [--person DIR|URL] [--central DIR]
-                                  [--env ENV] [--project SLUG] [--drop PATH ...] [--keep PATH ...]
+                                  [--env ENV] [--project SLUG] [--owner USERNAME] [--drop PATH ...] [--keep PATH ...]
                                   [--person-skill PATH ...] [--rules FILE] [--answers FILE]
                                   [--scan DIR ...] [--register-repo NAME ...] [--clone-repos]
                                   [--reconcile-trigger MODE] [--test-trigger MODE]
@@ -380,7 +380,8 @@ def _resolve_owner(target: Path, src: Path | None, explicit_owner: str | None,
         pj = _read_json_dict(pj_path)
         if not pj:
             continue
-        delivery = pj.get("delivery") if isinstance(pj.get("delivery"), dict) else pj
+        raw_del = pj.get("delivery")
+        delivery = raw_del if isinstance(raw_del, dict) else ({} if "delivery" in pj else pj)
         roles = delivery.get("roles") if isinstance(delivery.get("roles"), dict) else {}
         cand = roles.get("owner")
         if cand and not is_placeholder_value(cand):
@@ -490,12 +491,12 @@ def _default_intake_rules(source: Path, owner: str | None) -> dict:
     }
 
 
-def _apply_workflow_defaults(delivery: dict, owner: str | None) -> dict:
+def _apply_workflow_defaults(delivery: dict, owner: str | None, *, force_owner: bool = False) -> dict:
     """Fill missing workflow defaults (roles.owner, intake_processor, callbacks) on delivery config."""
     out = dict(delivery)
     if owner:
         roles = dict(out.get("roles")) if isinstance(out.get("roles"), dict) else {}
-        if not roles.get("owner") or is_placeholder_value(roles.get("owner")):
+        if force_owner or not roles.get("owner") or is_placeholder_value(roles.get("owner")):
             roles["owner"] = owner
         out["roles"] = roles
     if "intake_processor" not in out:
@@ -1358,6 +1359,9 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
             raise LoomeError(f"--rules {rules}: starts with migrate's marker line; remove it")
     interactive = sys.stdin.isatty() and not dry_run
     pskills: list[str] = []
+    plan: dict | None = None
+    copied_ir_owner: str | None = None
+    has_src_intake_rules = False
     if src is not None:  # bad --drop/--keep/--person-skill exit 2 before anything is written
         pskills = person_skills(src, person_skill)
         plan = plan_copy(src, loome_skill_names(source), drop, keep, person=pskills)
@@ -1365,6 +1369,19 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
             drop, keep, changed = _settle_reviews(plan, drop, keep, interactive and not yes, yes, out)
             if changed:
                 plan = plan_copy(src, loome_skill_names(source), drop, keep, person=pskills)
+        ir_rel_ws = "project/delivery/intake-rules.json"
+        has_src_intake_rules = (ir_rel_ws in plan["copy"]) or (target / ir_rel_ws).is_file()
+        if has_src_intake_rules:
+            src_ir_path = (target / ir_rel_ws) if (target / ir_rel_ws).is_file() else (src / ir_rel_ws)
+            src_ir_data = _read_json_dict(src_ir_path)
+            raw_copied_owner = src_ir_data.get("owner") if isinstance(src_ir_data, dict) else None
+            if isinstance(raw_copied_owner, str) and not is_placeholder_value(raw_copied_owner):
+                copied_ir_owner = raw_copied_owner.strip()
+                if explicit_owner and explicit_owner != copied_ir_owner:
+                    raise LoomeError(
+                        f"--owner {explicit_owner!r} conflicts with copied {ir_rel_ws} owner "
+                        f"{copied_ir_owner!r}; pass --owner {copied_ir_owner} or update {ir_rel_ws}"
+                    )
     elif person_skill:
         raise LoomeError("--person-skill needs --from (the workspace the skill comes from)")
     summary = Summary()
@@ -1583,29 +1600,32 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     existing_proj_before = dest.is_file()
     cfg = delivery_config(src) if src is not None else None
     resolved_owner = _resolve_owner(target, src, explicit_owner, saved_answers.get("owner"))
-    has_src_intake_rules = src is not None and (src / "project/delivery/intake-rules.json").is_file()
+    desired_owner = copied_ir_owner or resolved_owner
     if cfg is not None:
         if project:
             cfg["delivery"]["project"] = project
-        cfg["delivery"] = _apply_workflow_defaults(cfg["delivery"], resolved_owner)
-        if not has_src_intake_rules and "intake_rules" not in cfg["paths"]:
+        force_cfg_owner = bool(copied_ir_owner) or (bool(explicit_owner) and not has_src_intake_rules)
+        cfg["delivery"] = _apply_workflow_defaults(cfg["delivery"], desired_owner, force_owner=force_cfg_owner)
+        if not has_src_intake_rules and (
+                "intake_rules" not in cfg["paths"]
+                or cfg["paths"].get("intake_rules") == "project/delivery/intake-rules.json"):
             cfg["paths"]["intake_rules"] = DEFAULT_INTAKE_RULES_PATH
         slug = slug or cfg["delivery"].get("project")
     else:
         existing_cfg = _read_json_dict(dest)
-        existing_slug = ((existing_cfg.get("delivery") or {}).get("project")
-                         if isinstance(existing_cfg, dict) else None)
-        slug = slug or existing_slug or target.name
+        existing_del = existing_cfg.get("delivery") if isinstance(existing_cfg, dict) else None
+        existing_slug = existing_del.get("project") if isinstance(existing_del, dict) else None
+        slug = slug or (existing_slug if isinstance(existing_slug, str) and existing_slug else None) or target.name
         provider = _detect_requirements_provider(source, target, env_repo)
         has_reg = (target / REGISTRY).is_file() or (src is not None and (src / REGISTRY).is_file())
         intake_rules_rel = "project/delivery/intake-rules.json" if has_src_intake_rules else DEFAULT_INTAKE_RULES_PATH
-        cfg = _default_project_config(slug, resolved_owner, provider, intake_rules_rel,
+        cfg = _default_project_config(slug, desired_owner, provider, intake_rules_rel,
                                       has_repo_registry=has_reg)
 
     cfg_ledger = _load_config_ledger(target) if is_repo else {}
     last_proj_sha = cfg_ledger.get(".loome/config/project.json")
     proj_owned = False
-    effective_proj = cfg
+    effective_proj: dict = cfg
     if dest.is_file():
         cur_proj_bytes = dest.read_bytes()
         cur_proj_sha = sha256_bytes(cur_proj_bytes)
@@ -1617,9 +1637,11 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         if not proj_owned:
             reason = "edited in the project repo" if last_proj_sha is not None else "written by hand"
             print(f"  KEPT    .loome/config/project.json: {reason}, not replaced", file=out)
-            if isinstance(cur_proj_json, dict):
-                effective_proj = cur_proj_json
-                slug = project or ((cur_proj_json.get("delivery") or {}).get("project")) or slug
+            effective_proj = cur_proj_json if isinstance(cur_proj_json, dict) else {}
+            kept_del = effective_proj.get("delivery")
+            kept_slug = kept_del.get("project") if isinstance(kept_del, dict) else None
+            if isinstance(kept_slug, str) and kept_slug:
+                slug = project or kept_slug
         else:
             want_proj_bytes = dump_json(cfg)
             if cur_proj_bytes == want_proj_bytes:
@@ -1639,18 +1661,22 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         wrote.append(".loome/config/project.json")
         proj_owned = True
 
-    effective_owner = resolved_owner
-    if not proj_owned and isinstance(effective_proj, dict):
-        kept_delivery = effective_proj.get("delivery")
-        kept_roles = kept_delivery.get("roles") if isinstance(kept_delivery, dict) else None
-        kept_owner = kept_roles.get("owner") if isinstance(kept_roles, dict) else None
-        if isinstance(kept_owner, str) and not is_placeholder_value(kept_owner):
-            effective_owner = kept_owner.strip()
+    raw_delivery = effective_proj.get("delivery") if isinstance(effective_proj, dict) else None
+    eff_delivery = raw_delivery if isinstance(raw_delivery, dict) else {}
+    raw_roles = eff_delivery.get("roles")
+    eff_roles = raw_roles if isinstance(raw_roles, dict) else {}
+    raw_role_owner = eff_roles.get("owner")
+    cfg_owner = (raw_role_owner.strip()
+                 if isinstance(raw_role_owner, str) and not is_placeholder_value(raw_role_owner)
+                 else None)
+    effective_owner = cfg_owner if cfg_owner is not None else (resolved_owner if proj_owned else None)
 
-    eff_paths = effective_proj.get("paths") if isinstance(effective_proj, dict) else None
-    ir_rel = eff_paths.get("intake_rules") if isinstance(eff_paths, dict) else None
+    raw_paths = effective_proj.get("paths") if isinstance(effective_proj, dict) else None
+    eff_paths = raw_paths if isinstance(raw_paths, dict) else {}
+    ir_rel = eff_paths.get("intake_rules")
     explicit_ir_rel = isinstance(ir_rel, str) and bool(ir_rel.strip())
-    ir_rel_str = ir_rel.strip() if explicit_ir_rel else DEFAULT_INTAKE_RULES_PATH
+    cfg_ir_rel = ir_rel.strip() if explicit_ir_rel else None
+    ir_rel_str = cfg_ir_rel or DEFAULT_INTAKE_RULES_PATH
     remote_clone_existing = bool((clone is not None or env_name in ("cloud", "bot", "colleague"))
                                  and existing_proj_before)
     ir_cfg = _default_intake_rules(source, effective_owner)
@@ -1688,12 +1714,16 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     if not dry_run and is_repo and cfg_ledger:
         _save_config_ledger(target, cfg_ledger)
 
-    eff_delivery = effective_proj.get("delivery") if isinstance(effective_proj, dict) else {}
-    eff_provider = (((eff_delivery or {}).get("entrypoints") or {}).get("requirements") or {}).get("provider") or "local"
+    raw_eps = eff_delivery.get("entrypoints")
+    eff_eps = raw_eps if isinstance(raw_eps, dict) else {}
+    raw_req = eff_eps.get("requirements")
+    eff_req = raw_req if isinstance(raw_req, dict) else {}
+    raw_prov = eff_req.get("provider")
+    eff_provider = raw_prov.strip() if isinstance(raw_prov, str) and raw_prov.strip() else "local"
     eff_rules = [r.get("id") for r in (ir_cfg.get("rules") or []) if isinstance(r, dict) and r.get("id")]
     if dry_run:
         print(f"  workflow defaults: project={slug} owner={effective_owner or '<unset>'} "
-              f"provider={eff_provider} intake_rules={ir_rel_str} "
+              f"provider={eff_provider} intake_rules={cfg_ir_rel or '<unset>'} "
               f"rules={','.join(eff_rules)}", file=out)
         if ".loome/config/project.json" in wrote:
             print("  proposed .loome/config/project.json:", file=out)
@@ -2031,11 +2061,17 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     if missing_clis:
         summary.add("NOTE", f"host CLI not found on PATH: {', '.join(missing_clis)} "
                             "(config written; install the CLI to use it)")
-    if effective_owner:
-        if (target / ".loome/config/project.json").is_file():
-            summary.add("PASS", f"workflow config (owner {effective_owner}, provider {eff_provider}, "
-                                f"intake_rules {ir_rel_str})")
-    elif env_name == "local":
+    wf_warned = any(line.startswith("WARN") and line[4:].strip().startswith("workflow (")
+                    for line in doc_out.splitlines())
+    ir_disk_exists = False
+    if cfg_ir_rel is not None:
+        p_check = Path(cfg_ir_rel).expanduser()
+        ir_disk_path = p_check if p_check.is_absolute() else (target / p_check)
+        ir_disk_exists = ir_disk_path.is_file() and not ir_disk_path.is_symlink()
+    if (target / ".loome/config/project.json").is_file() and cfg_owner and cfg_ir_rel and ir_disk_exists and not wf_warned:
+        summary.add("PASS", f"workflow config (owner {cfg_owner}, provider {eff_provider}, "
+                            f"intake_rules {cfg_ir_rel})")
+    elif env_name == "local" and resolved_owner is None and cfg_owner is None:
         summary.add("NEEDS YOU", "workflow owner is unset: rerun init with --owner <username>")
     summary.add("PASS" if p.returncode == 0 else "NEEDS YOU",
                 "doctor --user" + ("" if p.returncode == 0 else ": see the problems above"))

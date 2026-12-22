@@ -13,7 +13,6 @@
       }
     }
   ],
-  "default_auto_accept": true,
   "callback_hooks": "intake/hooks.py",
   "callback_handler": "callback/handler.py"
 }

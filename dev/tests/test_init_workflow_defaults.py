@@ -210,11 +210,118 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         proj_cfg = json.loads((self.proj / ".loome/config/project.json").read_text(encoding="utf-8"))
         self.assertEqual(proj_cfg["paths"]["intake_rules"], "project/delivery/intake-rules.json")
+        self.assertEqual(proj_cfg["delivery"]["roles"]["owner"], "ws_owner")
         self.assertTrue((self.proj / "project/delivery/intake-rules.json").is_file())
         self.assertFalse((self.proj / ".loome/config/intake-rules.json").exists())
         doc = self.ok(self.loome("doctor", "--user"))
         self.assertNotIn("PROBLEM", doc.stdout)
         self.assertNotIn("WARN    workflow", doc.stdout)
+
+        # --drop project/delivery/intake-rules.json scaffolds .loome/config/intake-rules.json instead of dangling.
+        proj_drop = self.code / "proj-drop-ir"
+        p_drop = self.loome("init", "--to", str(proj_drop), "--from", str(ws),
+                            "--drop", "project/delivery/intake-rules.json", "--owner", "alice", "--yes")
+        self.assertEqual(p_drop.returncode, 0, p_drop.stdout + p_drop.stderr)
+        drop_cfg = json.loads((proj_drop / ".loome/config/project.json").read_text(encoding="utf-8"))
+        self.assertEqual(drop_cfg["paths"]["intake_rules"], ".loome/config/intake-rules.json")
+        self.assertTrue((proj_drop / ".loome/config/intake-rules.json").is_file())
+        self.assertFalse((proj_drop / "project/delivery/intake-rules.json").exists())
+
+    def test_ac1_from_workspace_owner_alignment_both_directions(self):
+        """[IT-311a87b0.AC1] --from + --owner aligns project.json and intake-rules.json in both directions."""
+        # Case A: ws project.json sets roles.owner='ws_owner' and has no intake-rules.json -> --owner alice wins.
+        ws_a = self.git_init(self.tmp / "ws-proj-owner")
+        (ws_a / "AGENTS.md").write_text("# ws a\n", encoding="utf-8")
+        pj_a = ws_a / "project/delivery/project.json"
+        pj_a.parent.mkdir(parents=True, exist_ok=True)
+        pj_a.write_text(json.dumps({
+            "schema_version": 1,
+            "project_id": "ws-a",
+            "roles": {"owner": "ws_owner"},
+        }), encoding="utf-8")
+        sh(ws_a, "git", "add", "-A", env=self.env)
+        sh(ws_a, "git", "commit", "-qm", "ws a", env=self.env)
+
+        proj_a = self.code / "proj-a"
+        pa = self.loome("init", "--to", str(proj_a), "--from", str(ws_a), "--owner", "alice", "--yes")
+        self.assertEqual(pa.returncode, 0, pa.stdout + pa.stderr)
+        self.assertEqual(
+            json.loads((proj_a / ".loome/config/project.json").read_text(encoding="utf-8"))["delivery"]["roles"]["owner"],
+            "alice",
+        )
+        self.assertEqual(
+            json.loads((proj_a / ".loome/config/intake-rules.json").read_text(encoding="utf-8"))["owner"],
+            "alice",
+        )
+        doc_a = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("PROBLEM", doc_a.stdout)
+        self.assertNotIn("WARN    workflow", doc_a.stdout)
+
+        # Case B: ws intake-rules.json sets owner='ws_owner' and ws project.json omits roles.owner.
+        ws_b = self.git_init(self.tmp / "ws-ir-owner")
+        (ws_b / "AGENTS.md").write_text("# ws b\n", encoding="utf-8")
+        (ws_b / "project/delivery").mkdir(parents=True, exist_ok=True)
+        (ws_b / "project/delivery/project.json").write_text(json.dumps({
+            "schema_version": 1,
+            "project_id": "ws-b",
+        }), encoding="utf-8")
+        (ws_b / "project/delivery/intake-rules.json").write_text(json.dumps({
+            "schema_version": 1,
+            "owner": "ws_owner",
+            "default_priority": "P2",
+            "rules": [{"id": "owner-any", "when": {"requester": ["$owner"]}, "then": {"auto_start": True}}],
+        }), encoding="utf-8")
+        sh(ws_b, "git", "add", "-A", env=self.env)
+        sh(ws_b, "git", "commit", "-qm", "ws b", env=self.env)
+
+        # Explicit conflicting --owner bob exits 2 cleanly before writing.
+        proj_b = self.code / "proj-b"
+        pb_bad = self.loome("init", "--to", str(proj_b), "--from", str(ws_b), "--owner", "bob", "--yes")
+        self.assertEqual(pb_bad.returncode, 2, pb_bad.stdout + pb_bad.stderr)
+        self.assertIn("conflicts with copied project/delivery/intake-rules.json owner", pb_bad.stderr)
+        self.assertFalse(proj_b.exists())
+
+        # Without conflicting --owner, project.json aligns roles.owner with copied intake-rules.json ('ws_owner').
+        pb = self.loome("init", "--to", str(proj_b), "--from", str(ws_b), "--yes")
+        self.assertEqual(pb.returncode, 0, pb.stdout + pb.stderr)
+        self.assertEqual(
+            json.loads((proj_b / ".loome/config/project.json").read_text(encoding="utf-8"))["delivery"]["roles"]["owner"],
+            "ws_owner",
+        )
+        doc_b = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("PROBLEM", doc_b.stdout)
+        self.assertNotIn("WARN    workflow", doc_b.stdout)
+
+    def test_ac1_hand_edited_nondict_or_incomplete_project_json_no_crash_and_no_false_pass(self):
+        """[IT-311a87b0.AC1] Non-dict or incomplete kept project.json never crashes and never emits false PASS."""
+        # 1. Incomplete hand-written project.json (omits roles.owner and paths.intake_rules).
+        incomplete = self.git_init(self.code / "proj-incomplete")
+        (incomplete / ".loome/config").mkdir(parents=True)
+        (incomplete / ".loome/config/project.json").write_text(
+            json.dumps({"delivery": {"project": "proj-incomplete"}}) + "\n", encoding="utf-8",
+        )
+        sh(incomplete, "git", "add", "-A", env=self.env)
+        sh(incomplete, "git", "commit", "-qm", "incomplete project.json", env=self.env)
+
+        p1 = self.loome("init", "--to", str(incomplete), "--owner", "alice", "--yes")
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        self.assertIn("KEPT    .loome/config/project.json", p1.stdout)
+        self.assertNotIn("PASS      workflow config", p1.stdout)
+        self.assertIn("NOTE      workflow (", p1.stdout)
+
+        # 2. Malformed non-dict fields inside hand-written project.json must not raise AttributeError.
+        malformed = self.git_init(self.code / "proj-malformed")
+        (malformed / ".loome/config").mkdir(parents=True)
+        (malformed / ".loome/config/project.json").write_text(
+            json.dumps({"delivery": [], "paths": "not-an-object"}) + "\n", encoding="utf-8",
+        )
+        sh(malformed, "git", "add", "-A", env=self.env)
+        sh(malformed, "git", "commit", "-qm", "malformed project.json", env=self.env)
+
+        p2 = self.loome("init", "--to", str(malformed), "--owner", "alice", "--yes")
+        self.assertEqual(p2.returncode, 3, p2.stdout + p2.stderr)  # doctor --user flags PROBLEM
+        self.assertIn("KEPT    .loome/config/project.json", p2.stdout)
+        self.assertNotIn("PASS      workflow config", p2.stdout)
 
     def test_ac1_owner_fallback_git_user_name_and_provider_detection(self):
         """[IT-311a87b0.AC1] Owner falls back to git config user.name; provider auto-detects from connectors."""
@@ -368,7 +475,35 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         self.assertIn("invalid requirements provider '../evil'", d.stdout)
         self.assertIn("callback adapter 'hooksonly' has no valid handler", d.stdout)
 
-        # 6. Broken adapter callback reference in installed copy -> PROBLEM (exit 1).
+        # 6. Unhashable JSON values (lists/dicts) in rule/callback enums produce PROBLEM, never TypeError;
+        # trust_zone=None is allowed per callbacks.py default.
+        ir_unhash = json.loads(json.dumps(base_ir))
+        ir_unhash["default_priority"] = ["P1"]
+        ir_unhash["rules"] = [{
+            "id": "bad-prio-obj",
+            "when": {"requester": ["$owner"]},
+            "then": {"priority": {"bad": 1}},
+        }]
+        ir_path.write_text(json.dumps(ir_unhash), encoding="utf-8")
+        pj = json.loads(json.dumps(base_pj))
+        pj["delivery"]["callbacks"]["defaults"] = [
+            {"kind": ["notify"], "on": ["intake.done"]},
+            {"kind": "notify", "trust_zone": {"bad": 1}, "mode": ["draft"], "on": ["intake.done"]},
+            {"kind": "loop", "actions": [{"bad": 1}], "on": ["iteration.merged"]},
+            {"kind": "notify", "trust_zone": None, "on": ["intake.done"]},
+        ]
+        pj_path.write_text(json.dumps(pj), encoding="utf-8")
+        d = run_doc()
+        self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
+        self.assertIn("invalid default_priority", d.stdout)
+        self.assertIn("invalid priority {'bad': 1}", d.stdout)
+        self.assertIn("callback kind must be one of", d.stdout)
+        self.assertIn("unknown callback trust_zone {'bad': 1}", d.stdout)
+        self.assertIn("callback mode must be one of", d.stdout)
+        self.assertIn("loop callback needs valid 'actions'", d.stdout)
+        self.assertNotIn("TypeError", d.stderr)
+
+        # 7. Broken adapter callback reference in installed copy -> PROBLEM (exit 1).
         pj_path.write_text(json.dumps(base_pj), encoding="utf-8")
         ir_path.write_text(json.dumps(base_ir), encoding="utf-8")
         installed_ch = self.home / ".loome/adapters/tapd/intake/channel.json"
