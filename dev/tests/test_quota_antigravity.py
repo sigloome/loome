@@ -85,31 +85,68 @@ class AgyRunnerTest(unittest.TestCase):
                 r.build_argv(RunnerRequest(prompt="inspect", cwd=Path("/w"), **fields))
 
     def test_read_only_mode_uses_plan_and_deny_rules_without_sandbox_or_disable_slash(self):
+        from unittest import mock
+
         r = agy_runner.AgyRunner()
         self.assertTrue(r.read_only_tools)
-        settings = {"toolPermission": "always-proceed", "agentMode": "auto", "permissions": {"deny": ["custom(*)"]}}
-        for tools in ((), r.read_only_tools):
-            with self.subTest(tools=tools):
-                req = RunnerRequest(
-                    prompt="review", cwd=Path("/w"), tools=tools, write_access=False,
-                    sandbox=True, restricted=True, disable_slash_commands=True, settings=settings,
-                )
-                argv = r.build_argv(req, binary="/bin/agy")
-                self.assertEqual(argv[argv.index("--mode") + 1], "plan")
-                # D-be9db1ee: no --sandbox / enableTerminalSandbox by default; no --disable-slash-commands
-                # alongside --mode plan (agy 1.6.1 warns --mode plan has no effect when slash commands are disabled).
-                self.assertNotIn("--sandbox", argv)
-                self.assertNotIn("--disable-slash-commands", argv)
-                self.assertNotIn("--dangerously-skip-permissions", argv)
-                parsed_settings = json.loads(argv[argv.index("--settings") + 1])
-                self.assertNotIn("enableTerminalSandbox", parsed_settings)
-                self.assertEqual(parsed_settings["toolPermission"], "request-review")
-                self.assertEqual(parsed_settings["agentMode"], "plan")
-                self.assertEqual(
-                    parsed_settings["permissions"]["deny"],
-                    ["custom(*)", "command(*)", "write_file(*)", "mcp(*)", "read_url(*)"],
-                )
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            cli_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+            cli_settings.parent.mkdir(parents=True)
+            cli_settings.write_text(json.dumps({
+                "permissions": {
+                    "allow": ["command(python3)", "read_file(/Users/someone/.loome)"],
+                    "deny": ["read_file(/user/private.key)", "command(git push --force)"],
+                },
+            }))
+            settings = {
+                "toolPermission": "always-proceed",
+                "agentMode": "auto",
+                "permissions": {"allow": ["command(python3)"], "deny": ["custom(*)"]},
+            }
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                resolved_home = fake_home.resolve()
+                expected_deny = [
+                    "custom(*)",
+                    "read_file(/user/private.key)",
+                    "command(git push --force)",
+                    "command(regex:.*)",
+                    "command(*)",
+                    "write_file(*)",
+                    "mcp(*)",
+                    "read_url(*)",
+                    *[f"read_file({resolved_home / rel})" for rel in agy_runner._READ_ONLY_SENSITIVE_HOME_PATHS],
+                ]
+                for tools in ((), r.read_only_tools):
+                    with self.subTest(tools=tools):
+                        req = RunnerRequest(
+                            prompt="review", cwd=Path("/w"), tools=tools, write_access=False,
+                            sandbox=True, restricted=True, disable_slash_commands=True, settings=settings,
+                        )
+                        for argv in (r.build_argv(req, binary="/bin/agy"),
+                                     r.build_resume_argv("conv-ro", "continue", req, binary="/bin/agy")):
+                            self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+                            # D-be9db1ee: no --sandbox / enableTerminalSandbox by default; no --disable-slash-commands
+                            # alongside --mode plan (agy 1.6.1 warns --mode plan has no effect when slash commands are disabled).
+                            self.assertNotIn("--sandbox", argv)
+                            self.assertNotIn("--disable-slash-commands", argv)
+                            self.assertNotIn("--dangerously-skip-permissions", argv)
+                            parsed_settings = json.loads(argv[argv.index("--settings") + 1])
+                            self.assertNotIn("enableTerminalSandbox", parsed_settings)
+                            self.assertEqual(parsed_settings["toolPermission"], "request-review")
+                            self.assertEqual(parsed_settings["agentMode"], "plan")
+                            self.assertEqual(parsed_settings["permissions"]["allow"], [])
+                            self.assertEqual(parsed_settings["permissions"]["deny"], expected_deny)
+                # slash_command must be rejected when write_access=False (cannot pass --disable-slash-commands with --mode plan).
+                with self.assertRaises(agy_runner.UnsupportedRequest):
+                    r.build_argv(RunnerRequest(prompt="review", cwd=Path("/w"), write_access=False, slash_command="/plan"))
+                with self.assertRaises(agy_runner.UnsupportedRequest):
+                    r.build_resume_argv(
+                        "conv-ro", "continue",
+                        RunnerRequest(prompt="review", cwd=Path("/w"), write_access=False, slash_command="/plan"),
+                    )
         self.assertEqual(settings["agentMode"], "auto")
+        self.assertEqual(settings["permissions"]["allow"], ["command(python3)"])
         self.assertEqual(settings["permissions"]["deny"], ["custom(*)"])
 
     def test_binary_job_env_and_preflight(self):
@@ -117,7 +154,10 @@ class AgyRunnerTest(unittest.TestCase):
 
         r = agy_runner.AgyRunner()
         with tempfile.TemporaryDirectory() as tmp:
-            fake_bin = Path(tmp) / "agy"
+            fake_home = Path(tmp) / "home"
+            bin_dir = fake_home / "bin"
+            bin_dir.mkdir(parents=True)
+            fake_bin = bin_dir / "agy"
             fake_bin.write_text("#!/bin/sh\nexit 0\n")
             fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
             with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": str(fake_bin), "PATH": ""}):
@@ -125,6 +165,23 @@ class AgyRunnerTest(unittest.TestCase):
                 self.assertEqual(r.job_env(), {"LOOME_AGY_BIN": str(fake_bin.resolve())})
                 self.assertTrue(r.preflight(RunnerRequest(prompt="p", cwd=Path(tmp))).ok)
                 self.assertEqual(r.build_argv(RunnerRequest(prompt="hi", cwd=Path(tmp)))[0], str(fake_bin))
+            # Tilde path in LOOME_AGY_BIN expands HOME in both job_env() and preflight().
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home), "LOOME_AGY_BIN": "~/bin/agy", "PATH": ""}):
+                self.assertEqual(r.job_env(), {"LOOME_AGY_BIN": str(fake_bin.resolve())})
+                self.assertTrue(r.preflight(RunnerRequest(prompt="p", cwd=Path(tmp))).ok)
+            # Bare binary name resolves via PATH (not CWD).
+            with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": "agy", "PATH": str(bin_dir)}):
+                self.assertTrue(r.preflight(RunnerRequest(prompt="p", cwd=Path(tmp))).ok)
+                self.assertEqual(r.job_env(), {"LOOME_AGY_BIN": str(fake_bin.resolve())})
+            cwd_before = os.getcwd()
+            try:
+                os.chdir(bin_dir)
+                with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": "agy", "PATH": ""}):
+                    pf = r.preflight(RunnerRequest(prompt="p", cwd=bin_dir))
+                    self.assertEqual((pf.ok, pf.kind, pf.cause), (False, "config", "binary_missing"))
+                    self.assertEqual(r.job_env(), {})
+            finally:
+                os.chdir(cwd_before)
             missing = Path(tmp) / "missing-agy"
             with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": str(missing), "PATH": ""}):
                 pf = r.preflight(RunnerRequest(prompt="p", cwd=Path(tmp)))
@@ -215,6 +272,30 @@ class AgyRunnerTest(unittest.TestCase):
             exit_code=1,
         )
         self.assertEqual((res_text.status, res_text.is_error), ("failed", True))
+
+    def test_parse_quota_nan_infinity_huge_duration_and_non_integer_minutes_never_raise(self):
+        # JSON with NaN/Infinity (Python json.loads accepts them by default), huge durations,
+        # non-integer window_minutes (300.9), and non-str/int service code values.
+        cases = [
+            ('{"status": "RESOURCE_EXHAUSTED", "error": {"retry_after": NaN, "window_minutes": NaN}}', None, None),
+            ('{"status": "RESOURCE_EXHAUSTED", "error": {"retry_after": Infinity, "window_minutes": Infinity}}', None, None),
+            ('{"status": "RESOURCE_EXHAUSTED", "error": {"retry_after": -Infinity, "window_minutes": -Infinity}}', None, None),
+            ('{"status": "RESOURCE_EXHAUSTED", "error": {"retry_after": "NaN", "reset_time": NaN}}', None, None),
+            ('{"status": "RESOURCE_EXHAUSTED", "error": {"retry_after": "Infinity", "reset_time": Infinity}}', None, None),
+            ('{"status": "RESOURCE_EXHAUSTED", "error": {"retry_after": "999999999h"}}', None, None),
+            ('{"status": "RESOURCE_EXHAUSTED", "error": {"retry_after": 1e18}}', None, None),
+            ('{"status": "RESOURCE_EXHAUSTED", "error": {"window_minutes": 300.9}}', None, None),
+            ('{"status": "RESOURCE_EXHAUSTED", "error": {"window_minutes": 300.0}}', None, "5h"),
+        ]
+        for payload, exp_resume, exp_window in cases:
+            with self.subTest(payload=payload):
+                res = agy_runner.parse_json(payload, exit_code=1)
+                self.assertEqual(res.status, "quota")
+                self.assertEqual(res.resume_after, exp_resume)
+                self.assertEqual(res.quota_window, exp_window)
+        # Non-str/int values on error code keys never crash or misclassify _service_code().
+        weird_err = json.dumps({"status": "ERROR", "error": {"code": {"nested": "UNAVAILABLE"}, "reason": ["UNAVAILABLE"]}})
+        self.assertEqual(agy_runner.parse_json(weird_err, exit_code=1).error_code, "")
 
     def test_parse_failure_and_garbage(self):
         res = agy_runner.parse_json(json.dumps({"status": "ERROR", "error": "quota exceeded please"}), exit_code=1)

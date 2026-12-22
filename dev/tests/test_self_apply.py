@@ -706,7 +706,13 @@ class ReviewTests(Base):
         agy_settings = json.loads(agy_argv[agy_argv.index("--settings") + 1])
         self.assertEqual(agy_settings["agentMode"], "plan")
         self.assertEqual(agy_settings["toolPermission"], "request-review")
-        self.assertTrue({"command(*)", "write_file(*)", "mcp(*)"} <= set(agy_settings["permissions"]["deny"]))
+        self.assertEqual(agy_settings["permissions"]["allow"], [])
+        self.assertTrue(
+            {"command(regex:.*)", "command(*)", "write_file(*)", "mcp(*)", "read_url(*)",
+             f"read_file({self.home.resolve() / '.loome' / 'secrets.env'})",
+             f"read_file({self.home.resolve() / '.ssh'})"}
+            <= set(agy_settings["permissions"]["deny"])
+        )
 
     def test_apply_review_pick_selects_agy_gemini_when_only_agy_enabled(self):
         """apply_review._pick selects agy-gemini using real adapters when only agy-gemini is enabled."""

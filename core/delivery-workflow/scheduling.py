@@ -244,7 +244,7 @@ def model_for_pool(cfg: dict, pool: str | None, task_type: str | None = None) ->
 
 
 def _parse(ts: str | None) -> datetime.datetime | None:
-    if not ts:
+    if not isinstance(ts, str) or not ts:
         return None
     try:
         d = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))

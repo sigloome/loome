@@ -1982,6 +1982,17 @@ class AdoptionTest(Base):
         self.assertTrue(res_same["resumed"]["started"], res_same)
         self.assertEqual(self.calls()[-1]["model"], "m-a-old-rev")
 
+    def test_scheduling_parse_ignores_non_string_timestamps(self):
+        for bad in (None, "", 123, 45.6, True, ["2026-12-22T00:00:00Z"], {"until": "2026-12-22T00:00:00Z"}):
+            with self.subTest(bad=bad):
+                self.assertIsNone(scheduling._parse(bad))
+        # pool_summary with a malformed non-string circuit-breaker `until` does not raise.
+        summary = scheduling.pool_summary(
+            "pa", [], self.cfg, now=NOW,
+            health={"pool:pa": {"until": 9999999999, "kind": "transient", "cause": "network"}},
+        )
+        self.assertIsNone(summary["circuit_breaker"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -398,6 +398,19 @@ class AdapterChecksTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": ""}):
             self.assertTrue(agy.preflight(self.request()).ok)
             self.assertFalse(marker.exists())
+        # Bare binary name in LOOME_AGY_BIN resolves via PATH (not CWD).
+        with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": "agy"}):
+            self.assertTrue(agy.preflight(self.request()).ok)
+            self.assertFalse(marker.exists())
+        cwd_before = os.getcwd()
+        try:
+            os.chdir(self.bin)
+            with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": "agy", "PATH": ""}):
+                got = agy.preflight(self.request())
+                self.assertEqual((got.ok, got.kind, got.cause), (False, "config", "binary_missing"))
+        finally:
+            os.chdir(cwd_before)
+        with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": ""}):
             (self.bin / "agy").unlink()
             got = agy.preflight(self.request())
             self.assertEqual((got.ok, got.kind, got.cause), (False, "config", "binary_missing"))

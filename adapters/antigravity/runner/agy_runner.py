@@ -11,6 +11,7 @@ and a single object is simpler and safer to parse.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -43,7 +44,23 @@ _WINDOW_ALIASES = {
 }
 _WINDOW_BY_MINUTES = {300: "5h", 10080: "weekly"}
 # Engine-level deny rules enforced by `agy --settings` in read-only mode (verified on agy 1.6.1).
-READ_ONLY_DENY_RULES = ("command(*)", "write_file(*)", "mcp(*)", "read_url(*)")
+# `command(regex:.*)` and `command(*)` both hard-block shell commands even when user settings.json
+# has `permissions.allow` entries (which are also cleared via `permissions.allow: []`).
+READ_ONLY_DENY_RULES = ("command(regex:.*)", "command(*)", "write_file(*)", "mcp(*)", "read_url(*)")
+# Sensitive paths under `$HOME` blocked via resolved absolute `read_file(<abs-path>)` prefix rules
+# (verified on agy 1.6.1: `read_file(...)` matches resolved absolute path prefixes, not `~` or globs).
+_READ_ONLY_SENSITIVE_HOME_PATHS = (
+    ".loome/secrets.env",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".config/gcloud",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+)
 _SERVICE_CODES = {
     "UNAVAILABLE": "service_unavailable",
     "503": "service_unavailable",
@@ -60,6 +77,42 @@ _SERVICE_CODES = {
 }
 
 
+def _resolve_configured_bin(configured: str) -> Path | None:
+    """Resolve `LOOME_AGY_BIN`: bare binary names look up PATH; paths expand `~`."""
+    if os.sep not in configured and (os.altsep is None or os.altsep not in configured):
+        found = shutil.which(configured)
+        return Path(found).expanduser() if found else None
+    return Path(configured).expanduser()
+
+
+def _user_deny_rules() -> list[str]:
+    """Read `permissions.deny` from `~/.gemini/antigravity-cli/settings.json` when present.
+
+    Verified on agy 1.6.1: `--settings` replaces `permissions.deny` instead of merging it,
+    so read-only runs carry forward user-configured deny rules alongside loome's own rules.
+    """
+    path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    perms = data.get("permissions")
+    if not isinstance(perms, dict):
+        return []
+    raw = perms.get("deny")
+    if not isinstance(raw, list):
+        return []
+    return [r for r in raw if isinstance(r, str) and r.strip()]
+
+
+def _read_only_sensitive_deny_rules() -> list[str]:
+    """Resolved absolute `read_file(...)` prefix deny rules for sensitive paths under `$HOME`."""
+    home = Path.home().resolve()
+    return [f"read_file({home / rel})" for rel in _READ_ONLY_SENSITIVE_HOME_PATHS]
+
+
 class AgyRunner:
     """Builds `agy -p` commands and parses `--output-format json` output."""
 
@@ -74,8 +127,12 @@ class AgyRunner:
 
     def job_env(self) -> dict[str, str]:
         """Environment an unattended job needs to find this host (resolved at print time)."""
-        path = os.environ.get("LOOME_AGY_BIN") or shutil.which("agy")
-        return {"LOOME_AGY_BIN": str(Path(path).resolve())} if path else {}
+        configured = os.environ.get("LOOME_AGY_BIN")
+        if configured:
+            resolved = _resolve_configured_bin(configured)
+            return {"LOOME_AGY_BIN": str(resolved.resolve())} if resolved else {}
+        found = shutil.which("agy")
+        return {"LOOME_AGY_BIN": str(Path(found).expanduser().resolve())} if found else {}
 
     def preflight(self, request: RunnerRequest) -> Preflight:
         """Cheap, read-only availability check: verify `agy` exists and is executable.
@@ -84,8 +141,8 @@ class AgyRunner:
         """
         configured = os.environ.get("LOOME_AGY_BIN")
         if configured:
-            path = Path(configured).expanduser()
-            if not (path.is_file() and os.access(path, os.X_OK)):
+            path = _resolve_configured_bin(configured)
+            if path is None or not (path.is_file() and os.access(path, os.X_OK)):
                 return Preflight(False, "config", "binary_missing")
             return Preflight()
         if not shutil.which("agy"):
@@ -94,6 +151,8 @@ class AgyRunner:
 
     def build_argv(self, request: RunnerRequest, binary: Path | str | None = None) -> list[str]:
         read_only = request.write_access is False
+        if read_only and request.slash_command:
+            raise UnsupportedRequest("cannot run slash_command in read-only mode")
         if request.allowed_tools:
             raise UnsupportedRequest("cannot enforce allowed_tools")
         if request.tools and not (read_only and set(request.tools) == set(self.read_only_tools)):
@@ -117,14 +176,16 @@ class AgyRunner:
         explicit_sandbox = settings.get("enableTerminalSandbox") is True
         if read_only:
             # `--disable-slash-commands` neutralizes `--mode plan` in agy 1.6.1; omit it here and
-            # enforce hard read-only at the engine permission layer via `permissions.deny`.
+            # enforce hard read-only at the engine permission layer via `permissions.allow: []`
+            # (clears inherited user allow rules) and `permissions.deny`.
             argv.extend(["--mode", "plan"])
             settings["toolPermission"] = "request-review"
             settings["agentMode"] = "plan"
             perms = dict(settings["permissions"]) if isinstance(settings.get("permissions"), dict) else {}
+            perms["allow"] = []
             raw_deny = perms.get("deny")
-            deny = list(raw_deny) if isinstance(raw_deny, list) else []
-            for rule in READ_ONLY_DENY_RULES:
+            deny = [r for r in raw_deny if isinstance(r, str)] if isinstance(raw_deny, list) else []
+            for rule in (*_user_deny_rules(), *READ_ONLY_DENY_RULES, *_read_only_sensitive_deny_rules()):
                 if rule not in deny:
                     deny.append(rule)
             perms["deny"] = deny
@@ -163,6 +224,8 @@ def _parse_ts(value: Any) -> str | None:
     if isinstance(value, bool) or value is None or value == NO_WINDOW_TIME:
         return None
     if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return None
         secs = value / 1000.0 if value > 1e11 else float(value)
         try:
             return datetime.fromtimestamp(secs, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -186,8 +249,9 @@ def _parse_ts(value: Any) -> str | None:
 
 
 def _parse_duration_seconds(value: Any) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
-        return float(value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        secs = float(value)
+        return secs if math.isfinite(secs) and secs >= 0 else None
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -195,14 +259,15 @@ def _parse_duration_seconds(value: Any) -> float | None:
         return None
     try:
         val = float(text)
-        return val if val >= 0 else None
+        return val if math.isfinite(val) and val >= 0 else None
     except ValueError:
         pass
     m = _GO_DURATION_RE.fullmatch(text)
     if not m or not any(m.groups()):
         return None
     h, mins, s, ms = (float(g) if g else 0.0 for g in m.groups())
-    return h * 3600.0 + mins * 60.0 + s + ms / 1000.0
+    total = h * 3600.0 + mins * 60.0 + s + ms / 1000.0
+    return total if math.isfinite(total) and total >= 0 else None
 
 
 def _error_sources(obj: dict[str, Any], err: Any) -> list[dict[str, Any]]:
@@ -254,8 +319,11 @@ def _reset_iso(sources: list[dict[str, Any]], now: datetime | None = None) -> st
         for key in ("retry_after", "retry_delay", "retryDelay", "resets_in_seconds", "resetsInSeconds",
                     "quotaResetDelay", "quota_reset_delay", "retry_after_seconds"):
             secs = _parse_duration_seconds(src.get(key))
-            if secs is not None:
-                return (base + timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if secs is not None and math.isfinite(secs):
+                try:
+                    return (base + timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                except (OverflowError, ValueError):
+                    return None
     return None
 
 
@@ -270,7 +338,8 @@ def _quota_window(sources: list[dict[str, Any]]) -> str | None:
                 if low.startswith("seven_day_"):
                     return "weekly"
         minutes = src.get("window_minutes")
-        if isinstance(minutes, (int, float)) and not isinstance(minutes, bool):
+        if (isinstance(minutes, (int, float)) and not isinstance(minutes, bool)
+                and math.isfinite(minutes) and minutes == int(minutes)):
             mapped = _WINDOW_BY_MINUTES.get(int(minutes))
             if mapped is not None:
                 return mapped
@@ -292,7 +361,7 @@ def _service_code(sources: list[dict[str, Any]]) -> str:
     for src in sources:
         for key in ("status", "code", "error_code", "reason", "type", "status_code", "http_status", "httpStatus"):
             val = src.get(key)
-            if isinstance(val, bool) or val is None:
+            if isinstance(val, bool) or not isinstance(val, (str, int)):
                 continue
             mapped = _SERVICE_CODES.get(str(val).strip().upper(), "")
             if mapped:
