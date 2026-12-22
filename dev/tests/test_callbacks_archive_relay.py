@@ -420,32 +420,24 @@ class TestAC2DualModesAndInvariants(CallbacksArchiveRelayTestBase):
         self.assertNotEqual(rc, 0)
         self.assertEqual(err_auto["error"]["code"], "mode_not_allowed")
 
-        # --mode draft without --confirm MUST fail closed (G3).
+        # --mode draft MUST fail closed (even with --confirm), directing callers to `handoff send --relay`.
         rc, err_unconf, _ = self.run_cli(
             "callbacks", "relay", "enqueue",
             "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
-            "--body", "Unconfirmed draft", "--mode", "draft", "--confirmed-by", "alice",
+            "--body", "Unconfirmed draft", "--mode", "draft",
         )
         self.assertNotEqual(rc, 0)
         self.assertEqual(err_unconf["error"]["code"], "confirm_required")
+        self.assertIn("handoff send", err_unconf["error"]["message"])
 
-        # --mode draft with --confirm but --confirmed-by policy:auto MUST fail closed.
-        rc, err_by, _ = self.run_cli(
+        rc, err_direct_draft, _ = self.run_cli(
             "callbacks", "relay", "enqueue",
             "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
-            "--body", "Auto spoof attempt", "--mode", "draft", "--confirm", "--confirmed-by", "policy:auto",
+            "--body", "Direct draft bypass attempt", "--mode", "draft", "--confirm", "--confirmed-by", "alice",
         )
         self.assertNotEqual(rc, 0)
-        self.assertEqual(err_by["error"]["code"], "usage")
-
-        # --mode draft WITH --confirm and human --confirmed-by succeeds.
-        ok_draft = self.ok(
-            "callbacks", "relay", "enqueue",
-            "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
-            "--body", "Confirmed manual relay", "--mode", "draft", "--confirm", "--confirmed-by", "alice",
-        )
-        self.assertEqual(ok_draft["status"], "pending")
-        self.assertEqual(ok_draft["confirmed_by"], "alice")
+        self.assertEqual(err_direct_draft["error"]["code"], "confirm_required")
+        self.assertIn("--sha256", err_direct_draft["error"]["message"])
 
         # When policy resolves to auto (via mode_by_adapter), --mode auto succeeds.
         cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
@@ -487,6 +479,10 @@ class TestAC2DualModesAndInvariants(CallbacksArchiveRelayTestBase):
         notify_origin = next(c for c in done_origin["callbacks"] if c["kind"] == "notify")
         self.assertEqual(notify_origin["status"], "queued")
         self.assertEqual(notify_origin["target"], "group/proj#77")
+        gl_relays = self.ok("callbacks", "relay", "list", "--intake-id", gl_origin_item["id"])
+        self.assertEqual(len(gl_relays), 1)
+        self.assertEqual(gl_relays[0]["mode"], "auto")
+        self.assertEqual(gl_relays[0]["confirmed_by"], "policy:auto")
 
         # Direct callback_relay.enqueue also allows verified issue origin when trust_zone != public_oss.
         direct_issue = callback_relay.enqueue(
@@ -760,6 +756,157 @@ class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
 
         self.assertIn("交付归档", workbench_server.INDEX_HTML)
         self.assertIn("renderArchive", workbench_server.INDEX_HTML)
+        self.assertIn("pendingArch", workbench_server.INDEX_HTML)
+        self.assertIn("c.status === 'failed' || c.status === 'blocked'", workbench_server.INDEX_HTML)
+
+    def test_security_review_regressions_modes_delivery_fallback_and_receipt_sync(self) -> None:
+        # 1. resolve_callback_mode: unnamed cb never matches unnamed defaults; non-matching `when` never overrides.
+        dcfg_unnamed = {
+            "callbacks": {
+                "mode": "draft",
+                "defaults": [
+                    {"mode": "auto"},  # missing id
+                    {"id": "cb-x", "when": {"source": "bot"}, "mode": "auto"},
+                ],
+            },
+        }
+        item_manual = {"id": "IN-man", "source": "manual"}
+        self.assertEqual(
+            callbacks_mod.resolve_callback_mode({"mode": None}, item_manual, dcfg_unnamed),
+            "draft",
+        )
+        self.assertEqual(
+            callbacks_mod.resolve_callback_mode({"id": "cb-x", "mode": None}, item_manual, dcfg_unnamed),
+            "draft",
+        )
+        self.assertEqual(
+            callbacks_mod.resolve_callback_mode({"id": "cb-x", "mode": None}, {"id": "IN-bot", "source": "bot"}, dcfg_unnamed),
+            "auto",
+        )
+
+        # 2. validate_callback: preserves valid `delivery` ("local" | "relay") and rejects invalid values.
+        v_rel = callbacks_mod.validate_callback({
+            "kind": "notify", "on": ["intake.done"], "target": "origin", "delivery": "relay",
+        })
+        self.assertEqual(v_rel["delivery"], "relay")
+        with self.assertRaises(callbacks_mod.CallbackError):
+            callbacks_mod.validate_callback({
+                "kind": "notify", "on": ["intake.done"], "target": "origin", "delivery": "webhook",
+            })
+
+        # 3. Auto local-send runtime error degrades to draft cleanly without aborting cb-builtin-owner-archive.
+        cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg["delivery"]["callbacks"] = {"mode": "auto"}
+        self.write_config(cfg)
+        origin = json.dumps({
+            "adapter": "dingtalk", "conversation_type": "group", "conversation_id": "cid-allowed",
+            "actor_slug": "bob", "display_name": "Bob",
+        })
+        b_item = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "bot:send-fail",
+            "--title", "Degrade local send error", "--requester", "bob",
+            "--kind", "chore", "--channel-origin", origin,
+        )
+        self.ok("intake", "decide", b_item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        import intake as intake_mod  # noqa: PLC0415
+        conf_obj = cfg_mod.Config(
+            self.cfg_path, json.loads(self.cfg_path.read_text(encoding="utf-8")), self.root,
+        )
+        db = data_mod.Data(str(self.db_path))
+        loaded_b, _ = intake_mod.Intake(db, conf_obj.project, None, delivery_cfg=conf_obj.delivery).load(b_item["id"])
+
+        def _boom_sender(_draft, dry_run=False):
+            raise RuntimeError("transient socket timeout")
+
+        emit_res = callbacks_mod.emit_event(
+            conf_obj, db, self.state_root, "intake.done",
+            intake_item=loaded_b, auto_sender=_boom_sender,
+        )
+        n_fired = next(e for e in emit_res["fired"] if e["kind"] == "notify")
+        a_fired = next(e for e in emit_res["fired"] if e["kind"] == "archive")
+        self.assertEqual(n_fired["status"], "drafted")
+        self.assertEqual(n_fired["auto_deliver_deferred"], "send_failed")
+        self.assertEqual(a_fired["status"], "executed")
+        self.assertEqual(len(self.ok("archive", "list", "--intake-id", b_item["id"])), 1)
+
+        # 4. enqueue reuse on already-sent queue row returns already_sent=True, and backfill --apply flushes to relay ("queued").
+        cfg_gl = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_gl["delivery"]["handoff"] = {
+            "allow_origin_targets": True,
+            "allowed_targets": {"adapters": ["gitlab"], "repos": ["group/proj"]},
+        }
+        cfg_gl["delivery"]["callbacks"] = {"mode": "auto"}
+        self.write_config(cfg_gl)
+        gl_def = self.ok(
+            "intake", "add", "--source", "gitlab", "--ref", "group/proj#88",
+            "--title", "Deferred flush to relay", "--requester", "bob", "--kind", "chore",
+        )
+        self.ok("intake", "decide", gl_def["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        done_def = self.ok("intake", "complete", gl_def["id"], "--by", "alice", "--result", "Initial defer")
+        n_def = next(c for c in done_def["callbacks"] if c["kind"] == "notify")
+        self.assertEqual(n_def["status"], "drafted")
+        self.assertEqual(n_def["auto_deliver_deferred"], "no_live_client")
+
+        cfg_gl["delivery"]["handoff"]["relay_adapters"] = ["gitlab"]
+        self.write_config(cfg_gl)
+        flushed = self.ok("callbacks", "backfill", "--apply")
+        self.assertEqual(flushed["delivered_count"], 1)
+        self.assertEqual(flushed["delivered"][0]["status"], "queued")
+        rid_flushed = flushed["delivered"][0]["relay_id"]
+        self.assertTrue(rid_flushed.startswith("cr-"))
+        rel_flushed = callback_relay.get_relay(self.state_root, rid_flushed)
+        self.assertEqual(rel_flushed["mode"], "auto")
+        self.assertEqual(rel_flushed["confirmed_by"], "policy:auto")
+
+        # Ack as sent -> reusing idempotency_key in callback_relay.enqueue returns already_sent=True.
+        self.ok("callbacks", "relay", "ack", rid_flushed, "--status", "sent", "--by", "gl-relay", "--external-ref", "note-88")
+        reused_sent = callback_relay.enqueue(
+            self.state_root,
+            adapter="gitlab", target_kind="issue", target="group/proj#88",
+            body="Duplicate", idempotency_key=rel_flushed["idempotency_key"],
+            handoff_cfg=cfg_gl["delivery"]["handoff"],
+        )
+        self.assertTrue(reused_sent.get("already_sent"))
+        self.assertEqual(reused_sent.get("status"), "sent")
+
+        # 5. Cross-host deduped relay_id receipt sync matches via idempotency_key and skips malformed rows;
+        #    sync._sync_sent_receipts_to_handoff surfaces errors cleanly.
+        sr_cross = self.home / "cross_receipt_sr"
+        q_item = callback_relay.enqueue(
+            sr_cross,
+            adapter="im", target_kind="group", target="cid-x",
+            body="Cross host item", idempotency_key="idem:cross-1",
+            handoff_cfg={"allowed_targets": {"adapters": ["im"], "groups": ["cid-x"]}},
+        )
+        # Inject malformed queue row + sent receipt with a different relay_id (deduped peer host) sharing idempotency_key.
+        q_path = callback_relay.relay_queue_path(sr_cross)
+        with q_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"relay_id": "cr-broken-missing-adapter"}) + "\n")
+        r_path = callback_relay.relay_receipts_path(sr_cross)
+        with r_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "relay_id": "cr-deduped-other-host",
+                "idempotency_key": "idem:cross-1",
+                "status": "sent",
+                "by": "peer-consumer",
+                "external_ref": "ext-cross-1",
+                "at": "2026-12-22T12:00:00Z",
+            }) + "\n")
+        synced_n = callback_relay.sync_sent_receipts_to_handoff(sr_cross)
+        self.assertEqual(synced_n, 1)
+        self.assertIsNotNone(handoff_drafts.find_sent_receipt(sr_cross, "idem:cross-1"))
+        self.assertEqual(q_item["idempotency_key"], "idem:cross-1")
+
+        # Error propagation in sync._sync_sent_receipts_to_handoff when relay module path is a symlink.
+        if str(REPO / "install") not in sys.path:
+            sys.path.insert(0, str(REPO / "install"))
+        from loome_install import common as common_mod, sync as sync_mod  # noqa: PLC0415
+        fake_root = self.home / "fake_loome_root"
+        (fake_root / "core" / "delivery-workflow").mkdir(parents=True)
+        (fake_root / "core" / "delivery-workflow" / "callback_relay.py").symlink_to("/nonexistent/target.py")
+        fake_user = common_mod.Scope("user", self.home / "fake_home", fake_root)
+        errs = sync_mod._sync_sent_receipts_to_handoff(fake_user, sr_cross)
+        self.assertTrue(any("symlink" in e for e in errs))
 
 
 if __name__ == "__main__":

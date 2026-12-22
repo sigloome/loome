@@ -286,7 +286,8 @@ function renderFleet(d) {
   document.getElementById('cnt-needs').textContent = (d.needs_me || []).length;
   document.getElementById('cnt-issues').textContent = (d.issues || []).length;
   document.getElementById('cnt-ready').textContent = (d.ready_branches || []).length + (d.upgrades || []).length;
-  document.getElementById('cnt-archive').textContent = (d.archive || []).length;
+  const pendingArch = ((d.callbacks_pending || {}).drafts || []).length + ((d.callbacks_pending || {}).relay || []).length;
+  document.getElementById('cnt-archive').textContent = (d.archive || []).length + pendingArch;
   document.getElementById('cnt-notices').textContent = (d.notices || []).length;
 }
 function renderNeeds(d) {
@@ -383,7 +384,7 @@ function renderArchive(d) {
   const archHtml = items.map(a => {
     const label = a.intake_label || a.intake_number || a.intake_alias || a.intake_id || a.archive_id;
     const cbs = (a.callbacks || []).map(c =>
-      `<span class="badge ${c.status === 'sent' || c.status === 'executed' ? 'ok' : 'warn'}">${esc(c.adapter || c.kind)}:${esc(c.status)}</span>`
+      `<span class="badge ${c.status === 'sent' || c.status === 'executed' ? 'ok' : (c.status === 'failed' || c.status === 'blocked' ? 'bad' : 'warn')}">${esc(c.adapter || c.kind)}:${esc(c.status)}</span>`
     ).join(' ');
     const links = a.links || {};
     const linkHtml = (links.mr_urls || []).filter(u => /^https?:\/\//i.test(String(u))).map(u =>

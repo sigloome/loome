@@ -66,6 +66,7 @@ EVENTS = (
 )
 CALLBACK_KINDS = ("notify", "loop", "unblock", "archive")
 CALLBACK_MODES = ("draft", "auto")
+CALLBACK_DELIVERIES = ("local", "relay")
 LOOP_ACTIONS = ("record_fixed_in", "promote_decisions_preview", "checks_sync_hint")
 ORIGIN_NOTIFY_DEFAULT_EVENTS = ["intake.done", "iteration.released", "iteration.completed"]
 ARCHIVE_DEFAULT_EVENTS = ["intake.done", "iteration.released", "iteration.completed"]
@@ -281,6 +282,14 @@ def validate_callback(spec: Any) -> dict[str, Any]:
                     "usage",
                 )
             out["mode"] = mode
+        if spec.get("delivery") is not None:
+            delivery = spec.get("delivery")
+            if not isinstance(delivery, str) or delivery not in CALLBACK_DELIVERIES:
+                raise CallbackError(
+                    f"callback delivery must be one of: {', '.join(CALLBACK_DELIVERIES)}",
+                    "usage",
+                )
+            out["delivery"] = delivery
         if isinstance(spec.get("gate"), str) and spec["gate"].strip():
             out["gate"] = spec["gate"].strip()
         if isinstance(spec.get("template"), str) and spec["template"].strip():
@@ -729,10 +738,17 @@ def resolve_callback_mode(
 
     # Check if project `callbacks.defaults` explicitly sets a mode for this callback ID.
     config_explicit_mode: str | None = None
-    for raw in cb_cfg.get("defaults") or []:
-        if isinstance(raw, dict) and raw.get("id") == cb.get("id") and raw.get("mode") in CALLBACK_MODES:
-            config_explicit_mode = raw["mode"]
-            break
+    cb_id = cb.get("id")
+    if isinstance(cb_id, str) and cb_id and item is not None:
+        for raw in cb_cfg.get("defaults") or []:
+            if (
+                isinstance(raw, dict)
+                and raw.get("id") == cb_id
+                and _default_matches(raw, item)
+                and raw.get("mode") in CALLBACK_MODES
+            ):
+                config_explicit_mode = raw["mode"]
+                break
 
     item_source = item.get("source") if isinstance(item, dict) else None
     eff_adapter = adapter_name or (cb.get("adapter") if isinstance(cb.get("adapter"), str) else None)
@@ -1117,11 +1133,12 @@ def _try_auto_deliver_draft(
             draft["id"],
             confirm=True,
             sha256=draft["payload_sha256"],
+            relay_mode="auto",
             sender=resolved_sender,
             loome_root=loome_root,
             handoff_cfg=handoff_cfg,
             repos=repos if repos is not None else (draft.get("repos") or []),
-            by="callback:auto",
+            by="policy:auto",
             now_dt=now_dt,
         )
     except handoff_drafts.HandoffError as exc:
@@ -1146,6 +1163,15 @@ def _try_auto_deliver_draft(
             "auto_delivered": False,
             "auto_deliver_deferred": exc.code or "send_failed",
             "auto_deliver_reason": str(exc),
+        }
+
+    if send_res.get("already_sent"):
+        receipt = send_res.get("receipt") if isinstance(send_res.get("receipt"), dict) else None
+        return {
+            "status": "already_sent",
+            "auto_delivered": False,
+            "receipt_id": receipt.get("receipt_id") if receipt else None,
+            "relay_id": send_res.get("relay_id"),
         }
 
     if send_res.get("queued"):
@@ -1379,6 +1405,7 @@ def _dispatch_notify(
             st = auto_info["status"]
             if (
                 auto_info.get("auto_deliver_deferred") == "no_live_client"
+                and cb.get("delivery") != "local"
                 and (adapter_name in relay_adapters or relay_on_no_live_client or cb.get("delivery") == "relay")
             ):
                 relay_item = callback_relay.enqueue(
@@ -1404,14 +1431,43 @@ def _dispatch_notify(
                     handoff_cfg=handoff_cfg,
                     now_dt=now_dt,
                 )
-                with handoff_drafts._handoff_lock(sr):
-                    d_loaded = handoff_drafts._load_draft_unlocked(sr, draft_res["id"])
-                    if d_loaded.get("status") in ("pending", "deferred"):
-                        d_loaded["status"] = "queued"
-                        d_loaded["relay_id"] = relay_item.get("relay_id")
-                        d_loaded["updated_at"] = ts
-                        handoff_drafts._save_draft_unlocked(sr, d_loaded)
-                entry = _base_entry("already_sent" if relay_item.get("already_sent") else "queued")
+                is_sent = bool(relay_item.get("already_sent") or relay_item.get("status") == "sent")
+                if is_sent:
+                    rec_info = relay_item.get("receipt") if isinstance(relay_item.get("receipt"), dict) else {}
+                    if draft_res.get("id"):
+                        handoff_drafts.record_external_receipt(
+                            sr,
+                            adapter=adapter_name,
+                            target_kind=target_kind,
+                            target=target_val,
+                            trust_zone=trust_zone,
+                            payload_sha256=draft_res.get("payload_sha256") or "",
+                            idempotency_key=idem,
+                            by=str(rec_info.get("by") or "relay"),
+                            draft_id=draft_res.get("id"),
+                            intake_id=intake_id,
+                            callback_id=cb_id,
+                            event_name=event_name,
+                            external_ref=rec_info.get("external_ref"),
+                            relay_id=relay_item.get("relay_id"),
+                            now_dt=now_dt,
+                        )
+                    entry = _base_entry("already_sent")
+                    entry["draft_id"] = draft_res.get("id")
+                    entry["payload_sha256"] = draft_res.get("payload_sha256")
+                    entry["relay_id"] = relay_item.get("relay_id")
+                    if rec_info.get("receipt_id"):
+                        entry["receipt_id"] = rec_info["receipt_id"]
+                    return entry
+                if draft_res.get("id") and relay_item.get("relay_id"):
+                    handoff_drafts.mark_draft_queued(
+                        sr,
+                        draft_res["id"],
+                        relay_id=relay_item["relay_id"],
+                        confirmed_by="policy:auto",
+                        now_dt=now_dt,
+                    )
+                entry = _base_entry("queued")
                 entry["draft_id"] = draft_res.get("id")
                 entry["payload_sha256"] = draft_res.get("payload_sha256")
                 entry["relay_id"] = relay_item.get("relay_id")
@@ -1451,7 +1507,9 @@ def _dispatch_notify(
     prior_relay = callback_relay.find_by_idempotency_key(sr, idem)
     if prior_relay is not None:
         if prior_relay.get("status") == "sent":
-            return _base_entry("already_sent")
+            entry = _base_entry("already_sent")
+            entry["relay_id"] = prior_relay.get("relay_id")
+            return entry
         entry = _base_entry("queued")
         entry["relay_id"] = prior_relay.get("relay_id")
         entry["payload_sha256"] = prior_relay.get("payload_sha256")
@@ -1523,6 +1581,7 @@ def _dispatch_notify(
         if draft_meta:
             draft_shape["metadata"] = draft_meta
         sha = handoff_drafts.payload_hash(draft_shape)
+        send_exc: Exception | None = None
         try:
             send_res = send_fn(draft_shape, dry_run=False)
             ext_ref = send_res.get("external_ref") if isinstance(send_res, dict) else None
@@ -1547,8 +1606,44 @@ def _dispatch_notify(
             entry["payload_sha256"] = sha
             return entry
         except handoff_drafts.HandoffError as exc:
-            if exc.code not in ("adapter_missing", "client_missing"):
-                raise
+            if exc.code not in ("adapter_missing", "client_missing") or cb.get("delivery") == "local":
+                send_exc = exc
+        except Exception as exc:  # noqa: BLE001 - degrade cleanly so archive/sync never abort
+            send_exc = exc
+
+        if send_exc is not None:
+            draft_res = handoff_drafts.create_draft(
+                sr,
+                adapter=adapter_name,
+                target_kind=target_kind,
+                target=target_val,
+                body=body,
+                title=title,
+                trust_zone=trust_zone,
+                mention=mentions,
+                metadata=draft_meta,
+                intake_id=intake_id,
+                iteration_id=iteration_rec["id"] if iteration_rec else None,
+                callback_id=cb_id,
+                event_name=event_name,
+                hitl_type=hitl_type,
+                channel_origin=channel_origin,
+                idempotency_key=idem,
+                handoff_cfg=handoff_cfg,
+                repos=repos,
+                by="callback",
+                now_dt=now_dt,
+            )
+            err_code = send_exc.code if isinstance(send_exc, handoff_drafts.HandoffError) else "send_failed"
+            entry = _base_entry("drafted")
+            entry["draft_id"] = draft_res.get("id")
+            entry["payload_sha256"] = draft_res.get("payload_sha256")
+            if err_code in ("trust_zone_violation", "target_not_allowed"):
+                entry["auto_deliver_blocked"] = err_code
+            else:
+                entry["auto_deliver_deferred"] = err_code or "send_failed"
+            entry["auto_deliver_reason"] = str(send_exc)
+            return entry
 
     relay_item = callback_relay.enqueue(
         sr,
@@ -1572,9 +1667,14 @@ def _dispatch_notify(
         handoff_cfg=handoff_cfg,
         now_dt=now_dt,
     )
-    entry = _base_entry("already_sent" if relay_item.get("already_sent") else "queued")
+    is_sent = bool(relay_item.get("already_sent") or relay_item.get("status") == "sent")
+    entry = _base_entry("already_sent" if is_sent else "queued")
     entry["relay_id"] = relay_item.get("relay_id")
     entry["payload_sha256"] = relay_item.get("payload_sha256")
+    if is_sent:
+        rec_info = relay_item.get("receipt") if isinstance(relay_item.get("receipt"), dict) else {}
+        if rec_info.get("receipt_id"):
+            entry["receipt_id"] = rec_info["receipt_id"]
     return entry
 def emit_event(
     conf,
@@ -2202,10 +2302,11 @@ def backfill_completed(
                         loome_root=loome_root,
                         now_dt=now_dt,
                     )
-                    if auto_info.get("status") == "sent":
+                    if auto_info.get("status") in ("sent", "queued"):
+                        st = auto_info["status"]
                         flushed_any = True
                         with _callbacks_lock(sr):
-                            _append_outbox_unlocked(sr, {
+                            outbox_rec: dict[str, Any] = {
                                 "at": ts,
                                 "idempotency_key": pending_draft.get("idempotency_key") or f"draft:{pending_draft['id']}",
                                 "event": pending_draft.get("event_name") or event_name,
@@ -2214,17 +2315,20 @@ def backfill_completed(
                                 "mode": "auto",
                                 "intake_id": item_id,
                                 "iteration_id": it_rec["id"] if it_rec else None,
-                                "status": "sent",
+                                "status": st,
                                 "adapter": ad_name,
                                 "target_kind": pending_draft.get("target_kind"),
                                 "target": pending_draft.get("target"),
                                 "draft_id": pending_draft["id"],
                                 "payload_sha256": pending_draft.get("payload_sha256"),
-                                "auto_delivered": True,
+                                "auto_delivered": st == "sent",
                                 "receipt_id": auto_info.get("receipt_id"),
                                 "external_ref": auto_info.get("external_ref"),
-                            })
-                        delivered.append({
+                            }
+                            if auto_info.get("relay_id"):
+                                outbox_rec["relay_id"] = auto_info["relay_id"]
+                            _append_outbox_unlocked(sr, outbox_rec)
+                        deliv_rec: dict[str, Any] = {
                             **item.get("_numbers", {}),
                             "id": item_id,
                             "alias": item.get("_alias") or item.get("alias"),
@@ -2233,15 +2337,18 @@ def backfill_completed(
                             "event": pending_draft.get("event_name") or event_name,
                             "adapter": ad_name,
                             "target": pending_draft.get("target"),
-                            "status": "sent",
+                            "status": st,
                             "mode": "auto",
                             "draft_id": pending_draft["id"],
                             "payload_sha256": pending_draft.get("payload_sha256"),
-                            "auto_delivered": True,
+                            "auto_delivered": st == "sent",
                             "receipt_id": auto_info.get("receipt_id"),
                             "external_ref": auto_info.get("external_ref"),
                             "flushed_pending": True,
-                        })
+                        }
+                        if auto_info.get("relay_id"):
+                            deliv_rec["relay_id"] = auto_info["relay_id"]
+                        delivered.append(deliv_rec)
             if not flushed_any:
                 already_covered.append({
                     **item.get("_numbers", {}),
@@ -2345,13 +2452,14 @@ def backfill_completed(
                         "auto_delivered",
                         "receipt_id",
                         "external_ref",
+                        "relay_id",
                         "auto_deliver_blocked",
                         "auto_deliver_deferred",
                         "auto_deliver_reason",
                     ):
                         if k in fired_entry:
                             rec_out[k] = fired_entry[k]
-                    if fired_entry.get("status") == "sent":
+                    if fired_entry.get("status") in ("sent", "queued"):
                         delivered.append(rec_out)
                     else:
                         drafted.append(rec_out)

@@ -379,11 +379,13 @@ def _merge_callback_conflict(repo: Path, rel: str) -> bool:
     return True
 
 
-def _sync_sent_receipts_to_handoff(user: Scope, state_root: Path) -> None:
+def _sync_sent_receipts_to_handoff(user: Scope, state_root: Path) -> list[str]:
     """Reflect synced `sent` relay receipts into `<state-root>/handoff/sent.jsonl`."""
     relay_mod_path = user.root / "core" / "delivery-workflow" / "callback_relay.py"
+    if relay_mod_path.is_symlink():
+        return [f"{relay_mod_path}: refusing symlinked callback relay module"]
     if not relay_mod_path.is_file():
-        return
+        return []
     import importlib.util  # noqa: PLC0415
     wf_dir = str(relay_mod_path.parent)
     root_str = str(user.root)
@@ -395,7 +397,7 @@ def _sync_sent_receipts_to_handoff(user: Scope, state_root: Path) -> None:
     try:
         spec = importlib.util.spec_from_file_location("loome_sync_callback_relay", relay_mod_path)
         if spec is None or spec.loader is None:
-            return
+            return [f"failed to load callback relay module from {relay_mod_path}"]
         mod = importlib.util.module_from_spec(spec)
         previous = sys.dont_write_bytecode
         sys.dont_write_bytecode = True
@@ -404,10 +406,12 @@ def _sync_sent_receipts_to_handoff(user: Scope, state_root: Path) -> None:
         finally:
             sys.dont_write_bytecode = previous
         fn = getattr(mod, "sync_sent_receipts_to_handoff", None)
-        if callable(fn):
-            fn(state_root)
-    except Exception:  # noqa: BLE001 - handoff sync best effort; never blocks records sync
-        pass
+        if not callable(fn):
+            return [f"{relay_mod_path}: missing sync_sent_receipts_to_handoff()"]
+        fn(state_root)
+        return []
+    except Exception as exc:  # noqa: BLE001 - surface error to sync problems without aborting other repos
+        return [f"callback relay receipt sync failed: {exc}"]
     finally:
         for p in added_paths:
             if p in sys.path:
@@ -485,7 +489,7 @@ def _sync_person_callbacks(user: Scope, repo: Path, *, export: bool = True) -> t
                 changed = True
 
     if receipts_updated or (state_root / CALLBACKS_RELAY_RECEIPTS_REL).is_file():
-        _sync_sent_receipts_to_handoff(user, state_root)
+        errors.extend(_sync_sent_receipts_to_handoff(user, state_root))
 
     return changed, notes, errors
 

@@ -372,7 +372,10 @@ def enqueue(
         for existing in queue:
             if existing.get("idempotency_key") == idem:
                 folded = _with_status(existing, sent_r, sent_i, failed_r)
-                return {**folded, "reused": True}
+                out = {**folded, "reused": True}
+                if folded.get("status") == "sent":
+                    out["already_sent"] = True
+                return out
 
         record: dict[str, Any] = {
             "relay_id": relay_id,
@@ -592,28 +595,41 @@ def ack_relay(
 def sync_sent_receipts_to_handoff(state_root: Path) -> int:
     """Ensure every `sent` entry in `relay_receipts.jsonl` is reflected in `handoff/sent.jsonl`."""
     sr = Path(state_root)
-    queue = {
-        str(item["relay_id"]): item
-        for item in _read_jsonl(relay_queue_path(sr))
-        if item.get("relay_id")
-    }
+    queue_by_rid: dict[str, dict[str, Any]] = {}
+    queue_by_idem: dict[str, dict[str, Any]] = {}
+    for item in _read_jsonl(relay_queue_path(sr)):
+        if not isinstance(item, dict):
+            continue
+        if not (
+            isinstance(item.get("adapter"), str) and item["adapter"].strip()
+            and isinstance(item.get("target_kind"), str) and item["target_kind"].strip()
+            and isinstance(item.get("target"), str) and item["target"].strip()
+        ):
+            continue
+        rid_val = item.get("relay_id")
+        if isinstance(rid_val, str) and rid_val:
+            queue_by_rid[rid_val] = item
+        idem_val = item.get("idempotency_key")
+        if isinstance(idem_val, str) and idem_val:
+            queue_by_idem[idem_val] = item
     receipts = _read_jsonl(relay_receipts_path(sr))
     synced = 0
     for rec in receipts:
-        if rec.get("status") != "sent":
+        if not isinstance(rec, dict) or rec.get("status") != "sent":
             continue
         rid = str(rec.get("relay_id") or "")
-        item = queue.get(rid)
+        rec_idem = str(rec.get("idempotency_key") or "")
+        item = (queue_by_rid.get(rid) if rid else None) or (queue_by_idem.get(rec_idem) if rec_idem else None)
         if item is None:
             continue
-        idem = str(rec.get("idempotency_key") or item.get("idempotency_key") or f"relay:{rid}")
-        if handoff_drafts.find_sent_receipt(sr, idem) is not None:
+        idem = rec_idem or str(item.get("idempotency_key") or (f"relay:{rid}" if rid else ""))
+        if not idem or handoff_drafts.find_sent_receipt(sr, idem) is not None:
             continue
         res = handoff_drafts.record_external_receipt(
             sr,
-            adapter=item["adapter"],
-            target_kind=item["target_kind"],
-            target=item["target"],
+            adapter=item["adapter"].strip(),
+            target_kind=item["target_kind"].strip(),
+            target=item["target"].strip(),
             trust_zone=item.get("trust_zone") or "internal_im",
             payload_sha256=item.get("payload_sha256") or "",
             idempotency_key=idem,
@@ -623,7 +639,7 @@ def sync_sent_receipts_to_handoff(state_root: Path) -> int:
             callback_id=item.get("callback_id"),
             event_name=item.get("event_name"),
             external_ref=rec.get("external_ref"),
-            relay_id=rid,
+            relay_id=rid or item.get("relay_id"),
         )
         if not res.get("already_sent"):
             synced += 1

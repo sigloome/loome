@@ -2156,31 +2156,24 @@ def run(a):
                     sr, a.relay_id, status=a.status, by=a.by,
                     external_ref=a.external_ref, error=a.error,
                 ), warnings
+            if a.mode != "auto":
+                raise callback_relay.RelayError(
+                    "direct `callbacks relay enqueue --mode draft` is disallowed without a reviewed draft and payload_sha256; "
+                    "create a draft and confirm with `delivery.py handoff send <draft-id> --confirm --sha256 <sha256> --by <user> --relay`",
+                    "confirm_required",
+                )
             trusted_origin, item_repos, ref_item = _resolve_trusted_origin(
                 db, conf.project, a.intake_id, a.channel_origin, delivery_cfg=conf.delivery,
             )
-            if a.mode == "auto":
-                eff_mode = callbacks_mod.resolve_callback_mode(
-                    {"mode": None}, ref_item, conf.delivery, adapter_name=a.adapter, loome_root=LOOME_ROOT,
+            eff_mode = callbacks_mod.resolve_callback_mode(
+                {"mode": None}, ref_item, conf.delivery, adapter_name=a.adapter, loome_root=LOOME_ROOT,
+            )
+            if eff_mode != "auto":
+                raise callback_relay.RelayError(
+                    f"callbacks relay enqueue --mode auto rejected: project callback policy resolves to {eff_mode!r}; "
+                    "create a draft and confirm with `delivery.py handoff send <draft-id> --confirm --sha256 <sha256> --by <user> --relay`",
+                    "mode_not_allowed",
                 )
-                if eff_mode != "auto":
-                    raise callback_relay.RelayError(
-                        f"callbacks relay enqueue --mode auto rejected: project callback policy resolves to {eff_mode!r}; "
-                        "create a draft and confirm with `delivery.py handoff send <draft-id> --confirm --sha256 <sha> --relay`",
-                        "mode_not_allowed",
-                    )
-            else:
-                if not a.confirm:
-                    raise callback_relay.RelayError(
-                        "G3 confirmation required for --mode draft relay enqueue: pass --confirm --confirmed-by <user>, "
-                        "or use `delivery.py handoff send <draft-id> --confirm --sha256 <sha> --relay`",
-                        "confirm_required",
-                    )
-                if not isinstance(a.confirmed_by, str) or not a.confirmed_by.strip() or a.confirmed_by.strip() == "policy:auto":
-                    raise callback_relay.RelayError(
-                        "draft relay enqueue requires a human --confirmed-by (cannot be empty or 'policy:auto')",
-                        "usage",
-                    )
             return callback_relay.enqueue(
                 sr,
                 adapter=a.adapter,
@@ -2195,7 +2188,7 @@ def run(a):
                 iteration_id=a.iteration_id,
                 event_name=a.event_name,
                 mode=a.mode,
-                confirmed_by=a.confirmed_by,
+                confirmed_by="policy:auto",
                 idempotency_key=a.idempotency_key,
                 repos=item_repos,
                 handoff_cfg=handoff_cfg,

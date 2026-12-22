@@ -889,11 +889,13 @@ def _enqueue_via_relay(
     draft: dict[str, Any],
     *,
     by: str,
+    relay_mode: str = "draft",
     handoff_cfg: dict[str, Any] | None,
     now_dt: dt.datetime | None,
 ) -> dict[str, Any]:
     import callback_relay  # noqa: PLC0415
 
+    confirmed_by = "policy:auto" if relay_mode == "auto" else by
     return callback_relay.enqueue(
         state_root,
         adapter=draft["adapter"],
@@ -909,14 +911,35 @@ def _enqueue_via_relay(
         draft_id=draft["id"],
         event_name=draft.get("event_name"),
         callback_id=draft.get("callback_id"),
-        mode="draft",
-        confirmed_by=by,
+        mode=relay_mode,
+        confirmed_by=confirmed_by,
         idempotency_key=draft.get("idempotency_key") or f"draft:{draft['id']}",
         metadata=draft.get("metadata"),
         repos=draft.get("repos") or [],
         handoff_cfg=handoff_cfg,
         now_dt=now_dt,
     )
+
+
+def mark_draft_queued(
+    state_root: Path,
+    draft_id: str,
+    *,
+    relay_id: str,
+    confirmed_by: str = "policy:auto",
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Mark a pending/deferred draft as `queued` in the callback relay (G3-locked)."""
+    ts = _iso_now(now_dt)
+    with _handoff_lock(state_root):
+        draft = _load_draft_unlocked(state_root, draft_id)
+        if draft.get("status") in ("pending", "deferred"):
+            draft["status"] = "queued"
+            draft["relay_id"] = relay_id
+            draft["confirmed_by"] = confirmed_by
+            draft["updated_at"] = ts
+            _save_draft_unlocked(state_root, draft)
+        return draft
 
 
 def send_draft(
@@ -927,6 +950,7 @@ def send_draft(
     sha256: str | None = None,
     dry_run: bool = False,
     relay: bool = False,
+    relay_mode: str = "draft",
     sender: Callable[..., dict[str, Any]] | None = None,
     loome_root: Path | None = None,
     handoff_cfg: dict[str, Any] | None = None,
@@ -935,6 +959,8 @@ def send_draft(
     now_dt: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """G1-G4 gated outbound send (or relay enqueue when `--relay` / configured). Never sends without --confirm and exact --sha256."""
+    if relay_mode not in ("draft", "auto"):
+        raise HandoffError(f"invalid relay_mode {relay_mode!r}; expected 'draft' or 'auto'", "usage")
     cfg = handoff_cfg if isinstance(handoff_cfg, dict) else {}
     with _handoff_lock(state_root):
         draft = _load_draft_unlocked(state_root, draft_id)
@@ -1067,11 +1093,33 @@ def send_draft(
                 raise HandoffError(f"external send failed: {exc}", "send_failed") from exc
 
         if use_relay:
-            relay_item = _enqueue_via_relay(state_root, draft, by=by, handoff_cfg=handoff_cfg, now_dt=now_dt)
+            relay_item = _enqueue_via_relay(
+                state_root, draft, by=by, relay_mode=relay_mode, handoff_cfg=handoff_cfg, now_dt=now_dt,
+            )
             ts = _iso_now(now_dt)
+            if relay_item.get("already_sent") or relay_item.get("status") == "sent":
+                receipt = relay_item.get("receipt") if isinstance(relay_item.get("receipt"), dict) else None
+                draft["status"] = "sent"
+                if receipt and receipt.get("receipt_id"):
+                    draft["receipt_id"] = receipt["receipt_id"]
+                if relay_item.get("relay_id"):
+                    draft["relay_id"] = relay_item["relay_id"]
+                draft["sent_by"] = (receipt or {}).get("by") or by
+                draft["sent_at"] = (receipt or {}).get("sent_at") or ts
+                draft["updated_at"] = ts
+                _save_draft_unlocked(state_root, draft)
+                return {
+                    "sent": True,
+                    "already_sent": True,
+                    "queued": False,
+                    "draft_id": draft_id,
+                    "relay_id": relay_item.get("relay_id"),
+                    "receipt": receipt,
+                    "relay_item": relay_item,
+                }
             draft["status"] = "queued"
             draft["relay_id"] = relay_item["relay_id"]
-            draft["confirmed_by"] = by
+            draft["confirmed_by"] = "policy:auto" if relay_mode == "auto" else by
             draft["updated_at"] = ts
             _save_draft_unlocked(state_root, draft)
             return {
