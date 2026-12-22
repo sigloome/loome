@@ -23,9 +23,11 @@ from types import SimpleNamespace
 from typing import Any, Callable
 
 import autopilot
+import branch_sync
 import intake
 import leases
 import quota_runs
+import worktree_bind
 from core.handoff import hitl
 from core.workflow import stops
 from core.workflow.run_store import RunStore, default_db_path
@@ -85,6 +87,8 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
                    if db else empty_intake),
         "iterations": section("iterations", lambda: _iterations(db, project), []) if db else [],
         "session_issues": section("session_issues", lambda: stops.work_rows(sr, project=project), []),
+        "worktrees": section("worktrees", lambda: worktree_bind.list_bindings(sr), []),
+        "branch_sync": section("branch_sync", lambda: branch_sync.read_status(sr), None),
         "lease_dir": str(lease_dir) if lease_dir and lease_dir != sr / "runtime" / "leases" else None,
         "leases": section("leases", lambda: _leases(lease_dir), []),
         "quota": section("quota", lambda: _quota(sr, now), None),
@@ -119,12 +123,23 @@ def _intake(db: Any, project: str | None, full: bool, keep: set) -> dict:
     live = sorted((i for i in items if i["status"] in (*intake.OPEN_STATES, LINKED_STATE)), key=intake.sort_key)
     shown: list[dict] = []
     per_state: dict[str, int] = {}
+    keep_refs = {k for k in keep if k}
     for item in live:
         per_state[item["status"]] = per_state.get(item["status"], 0) + 1
-        if full or per_state[item["status"]] <= INTAKE_PER_STATE or item["_id"] in keep:
+        keys = {item.get("_id"), item.get("_alias"), (item.get("_numbers") or {}).get("number"),
+                (item.get("_numbers") or {}).get("full_number")} - {None}
+        if full or per_state[item["status"]] <= INTAKE_PER_STATE or bool(keys & keep_refs):
             shown.append(item)
+    shown_ids = {i["_id"] for i in shown}
+    referenced = [
+        intake.brief(i) for i in items
+        if i["_id"] not in shown_ids
+        and bool(({i.get("_id"), i.get("_alias"), (i.get("_numbers") or {}).get("number"),
+                   (i.get("_numbers") or {}).get("full_number")} - {None}) & keep_refs)
+    ]
     return {"counts": counts, "open_total": len(live), "truncated": len(shown) < len(live),
             "open": [intake.brief(i) for i in shown],
+            **({"referenced": referenced} if referenced else {}),
             # Bugs declined because the autopilot could not reproduce them, newest first.
             "auto_declined": [intake.brief(i) for i in sorted(
                 (i for i in items if intake.auto_declined(i)), key=lambda i: i.get("decided_at") or "", reverse=True)]}

@@ -46,8 +46,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+import branch_sync
 import personal_main
 import stops as stops_mod
+import worktree_bind
 from core.handoff import hitl
 from core.workflow.run_store import RunStore, default_db_path
 
@@ -1267,6 +1269,11 @@ def overview(conf: Any, sr: Path, db: Any, *, roots=None, limit: int | None = No
 
     issues = store.load_issues(sr)
     placed = {b["branch"]: ref for ref, i in issues.items() for b in i["sessions"] if b.get("branch")}
+    for binding in worktree_bind.load_bindings(sr).values():
+        bname = binding.get("branch")
+        bref = binding.get("iteration_ref") or binding.get("issue_ref") or binding.get("intake_ref")
+        if bname and bref:
+            placed.setdefault(bname, bref)
     path = default_db_path(sr)
     if path.is_file():
         placed.update({r["branch"]: r["intake_ref"] for r in RunStore(path, read_only=True).list_runs(limit=10 ** 6)
@@ -1327,8 +1334,10 @@ def overview(conf: Any, sr: Path, db: Any, *, roots=None, limit: int | None = No
     if limit is not None and total > limit:
         warnings.append(f"showing {limit} of {total} requirements; pass --limit {total} for all")
         rows = rows[:limit]
+    sync_info = branch_sync.read_status(sr)
     return {"generated_at": _iso(time.time()), "total": total, "requirements": rows,
-            "unregistered": {"branches": sum(unknown.values()), "repos": unknown}}, warnings
+            "unregistered": {"branches": sum(unknown.values()), "repos": unknown},
+            **({"branch_sync": sync_info} if sync_info is not None else {})}, warnings
 
 
 def _repo_row(name: str, heads: list[dict], patterns: list[str]) -> dict:

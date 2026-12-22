@@ -61,8 +61,11 @@ for _path in (str(HERE), str(LOOME_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+import branch_sync  # noqa: E402
 import env_health  # noqa: E402
+import ready_reconcile  # noqa: E402
 import run_outcome  # noqa: E402
+import worktree_bind  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 from core.workflow import admission, autopilot_config, liveness, slot_sizing, slots, wake  # noqa: E402
 from core.runner.registry import discover_runners  # noqa: E402
@@ -1572,6 +1575,20 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
         raise AutopilotError(f"intake start failed: {type(exc).__name__}", "intake_start_failed") from exc
     c.out["t2_exceptions"].append({"what": "intake start", "item": item["id"]})
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
+    try:
+        worktree_bind.bind_worktree(
+            c.sr,
+            path,
+            issue_ref=item.get("alias") or item["id"],
+            intake_ref=item["id"],
+            run_id=row["run_id"],
+            title=item.get("title"),
+            source="loome",
+            bind_stops=False,
+            now=c.now,
+        )
+    except Exception:  # noqa: BLE001 - best-effort binding/adapter sync never blocks item prep
+        pass
     _ignore_result(path)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
     summary += f"{item['answers']}\n" if item.get("answers") else ""
@@ -2444,6 +2461,77 @@ def _prune(sr: Path, store: RunStore, now: dt.datetime, out: dict | None = None)
                 continue
 
 
+# -- periodic throttled phases (ready reconcile, branch sync) ----------------------------------
+
+
+def _periodic_path(sr: Path) -> Path:
+    return ap_dir(sr) / "periodic.json"
+
+
+def _load_periodic(sr: Path) -> dict:
+    try:
+        data = json.loads(_periodic_path(sr).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _periodic_due(sr: Path, name: str, interval_s: float, now: dt.datetime) -> bool:
+    if interval_s <= 0:
+        return True
+    last = (_load_periodic(sr).get(name) or {}).get("at")
+    if not last:
+        return True
+    age = _age_s(last, now)
+    return age is None or age >= interval_s
+
+
+def _record_periodic(sr: Path, name: str, now: dt.datetime, summary: dict) -> None:
+    data = _load_periodic(sr)
+    data[name] = {"at": _iso(now), "summary": summary}
+    _write_private(_periodic_path(sr), json.dumps(data, ensure_ascii=False))
+
+
+def _periodic_cfg(cfg: dict, key: str, default_interval_s: int) -> tuple[bool, float]:
+    section = cfg.get(key)
+    enabled = True
+    interval_s = float(default_interval_s)
+    if isinstance(section, bool):
+        enabled = section
+    elif isinstance(section, dict):
+        if section.get("enabled") is False:
+            enabled = False
+        if isinstance(section.get("interval_s"), (int, float)):
+            interval_s = float(section["interval_s"])
+    override = cfg.get(f"{key}_interval_s")
+    if isinstance(override, (int, float)):
+        interval_s = float(override)
+    return enabled, interval_s
+
+
+def _ready_reconcile_phase(
+    sr: Path, cfg: dict, now: dt.datetime, out: dict,
+    ready_reconcile_db: Any = None, resolve_repo: Callable[[str], Path | None] | None = None,
+) -> None:
+    enabled, interval_s = _periodic_cfg(cfg, "ready_reconcile", ready_reconcile.DEFAULT_INTERVAL_S)
+    if not enabled or not _periodic_due(sr, "ready_reconcile", interval_s, now):
+        return
+    res = ready_reconcile.reconcile(sr, db=ready_reconcile_db, apply=True, now=now, resolve_repo=resolve_repo)
+    summary = {"counts": res["counts"], "archived": [a["run_id"] for a in res["archived"]]}
+    _record_periodic(sr, "ready_reconcile", now, summary)
+    out["ready_reconcile"] = summary
+
+
+def _branch_sync_phase(sr: Path, cfg: dict, now: dt.datetime, out: dict) -> None:
+    enabled, interval_s = _periodic_cfg(cfg, "branch_sync", branch_sync.DEFAULT_INTERVAL_S)
+    if not enabled or not _periodic_due(sr, "branch_sync", interval_s, now):
+        return
+    res = branch_sync.sync_all(sr, check_only=False, now=now)
+    summary = {"total": res["total"], "counts": res["counts"]}
+    _record_periodic(sr, "branch_sync", now, summary)
+    out["branch_sync"] = summary
+
+
 # -- the tick ---------------------------------------------------------------------------------
 
 
@@ -2459,7 +2547,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          intake_label: Callable[[str], str | None] | None = None,
          self_apply: Callable[[str, str], dict | None] | None = None,
          accept: Callable[[str, str, str, str], dict | None] | None = None,
-         on_completed: Callable[[str, str, dict], Any] | None = None) -> dict:
+         on_completed: Callable[[str, str, dict], Any] | None = None,
+         ready_reconcile_db: Any = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -2474,7 +2563,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
             return {"busy": True, "message": "another tick running"}
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
                      resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
-                     self_apply, accept, on_completed)
+                     self_apply, accept, on_completed, ready_reconcile_db)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -2551,13 +2640,14 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
 
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
           intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
-          self_apply=None, accept=None, on_completed=None) -> dict:
+          self_apply=None, accept=None, on_completed=None, ready_reconcile_db=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [],
-        "quota_refreshed": False, "quota_resume": None, "admission": None, "warnings": [], "errors": []}
+        "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
+        "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
     out["wake_consumed"] = _phase(out, sr, "wake", wake.consume, sr) or 0
@@ -2621,6 +2711,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
         _phase(out, sr, "obsolete", _close_obsolete, sr, store, out)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
+        _phase(out, sr, "ready_reconcile", _ready_reconcile_phase, sr, cfg, now, out, ready_reconcile_db, resolve_repo)
+        _phase(out, sr, "branch_sync", _branch_sync_phase, sr, cfg, now, out)
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         out["items_opened"] = items.opened
     if intake_only and not out["enabled"]:

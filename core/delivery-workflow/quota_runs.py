@@ -25,6 +25,7 @@ import env_health
 import leases
 import run_outcome
 import scheduling
+import worktree_bind
 from core.runner.port import RunnerRequest, RunnerResult, UnsupportedRequest
 from core.runner.quota import discover_readers_with_errors
 from core.runner.registry import discover_runners
@@ -590,7 +591,9 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
               dry_run: bool = False, timeout: int | None = None, tools: tuple[str, ...] = (),
               now: datetime.datetime | None = None, rng: random.Random | None = None,
               root: Path | None = None, out: str | None = None, run_id: str | None = None,
-              nonce: str | None = None, scheduled: bool = False) -> dict:
+              nonce: str | None = None, scheduled: bool = False,
+              issue: str | None = None, iteration: str | None = None,
+              adhoc: bool = False, require_binding: bool = False) -> dict:
     """Pick a pool and run one task for a CLI caller, timer, tick or off-host review.
     The tick owns memory and disk admission. The launcher rechecks the target before
     starting a process. Off-host review (reviewing-changes RH-1) passes `out` for the reply.
@@ -615,7 +618,8 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
         return _start_run(state_root, cfg, task_type=task_type, kind=kind, cwd=cwd, prompt_file=prompt_file,
                           intake=intake, pool=pool, impl_host=impl_host, write_access=write_access,
                           dry_run=dry_run, timeout=timeout, tools=tools, now=now, rng=rng, root=root,
-                          run_id=run_id, out=out, nonce=nonce, scheduled=scheduled)
+                          run_id=run_id, out=out, nonce=nonce, scheduled=scheduled,
+                          issue=issue, iteration=iteration, adhoc=adhoc, require_binding=require_binding)
     except QuotaRunsError as exc:
         if run_id and nonce and not dry_run and not getattr(exc, "keep_row", False):  # an adopted row must never be left `running` without a process
             # Guarded by the nonce: a launcher that lost the race must not fail the winner's row.
@@ -626,7 +630,8 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
 
 
 def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file, intake, pool, impl_host,
-               write_access, dry_run, timeout, tools, now, rng, root, run_id, out, nonce, scheduled) -> dict:
+               write_access, dry_run, timeout, tools, now, rng, root, run_id, out, nonce, scheduled,
+               issue=None, iteration=None, adhoc=False, require_binding=False) -> dict:
     now, rng = _clock(now), rng or random.Random()
     tt = scheduling.task_type_for(kind, task_type, cfg)
     if not tt:
@@ -666,6 +671,14 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         return {"dry_run": True, **plan}
 
     adopt = run_id is not None
+    has_binding = bool(intake or issue or iteration)
+    must_bind = bool(require_binding or (cfg.get("worktree_binding") or {}).get("required", False))
+    if not adopt and not scheduled and not has_binding and not adhoc and must_bind:
+        raise _usage("worktree binding required: pass --intake, --issue, or --iteration (or --adhoc for maintenance runs)")
+    binding_warning = (
+        "run has no issue/intake binding; pass --intake/--issue/--iteration or --adhoc"
+        if (not adopt and not scheduled and not has_binding and not adhoc) else None
+    )
     store = RunStore(db_path(state_root))
     prior: dict = {}
     dev = True
@@ -687,6 +700,13 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
             "pool": sel["pool"], "host": sel["host"], "model": model, "intake": intake,
             "impl_host": impl_host, "pinned_pool": bool(pool), "timeout": timeout or DEFAULT_TIMEOUT, "tools": list(tools),
             "write_access": write, "dev_run": bool(dev and write), "session_id": None}
+    if has_binding or adhoc:
+        args["binding"] = {
+            "issue_ref": issue,
+            "intake_ref": intake,
+            "iteration_ref": iteration,
+            "adhoc": bool(adhoc),
+        }
     if not adopt or row["kind"] == "background":
         if not directory_id:
             raise _usage("cannot identify the working directory")
@@ -702,6 +722,24 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         _fresh_session(runner, args)
     common = dict(task_type=tt, host=sel["host"], pool=sel["pool"], model=model or None,
                   worktree=args["cwd"], start_args=args)
+    if has_binding and branch:
+        try:
+            worktree_bind.bind_worktree(
+                state_root,
+                work,
+                issue_ref=issue or iteration or intake,
+                intake_ref=intake,
+                iteration_ref=iteration,
+                run_id=run_id,
+                session_id=args.get("session_id"),
+                host=sel.get("host"),
+                source="loome",
+                bind_stops=False,
+                adapters_root=root,
+                now=now,
+            )
+        except Exception:  # noqa: BLE001 - best-effort worktree binding sync never blocks a run
+            pass
     if sel["pool"] is None:  # waits for the earliest reset; takes no slot
         after = _wait_without_pool(sel, cfg, now, rng)
         if adopt:
@@ -709,7 +747,10 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         else:
             store.open_background(run_id, scheduled=scheduled, branch=branch, status="waiting", wait_reason="quota", resume_after=after,
                                   intake_ref=intake, **common)
-        return {"started": False, **plan, "run": _summary(store.get_run(run_id))}
+        res_out = {"started": False, **plan, "run": _summary(store.get_run(run_id))}
+        if binding_warning:
+            res_out["binding_warning"] = binding_warning
+        return res_out
     ident = _identity()  # the launcher's identity until the agent pid is known
     common["start_args"] = _with_launcher(common["start_args"], ident)
     if not adopt:
@@ -725,8 +766,11 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         claimed = slots.claim(store, slot, slot_limit(state_root, slot),
                               lambda: store.transition(run_id, ["queued"], "running", **ident))
         if not claimed:  # a missing slot is not a failure: the row stays queued for the tick
-            return {"started": False, "queued": True, "queue_reason": "no_slot", **plan,
-                    "run": _summary(store.get_run(run_id))}
+            res_out = {"started": False, "queued": True, "queue_reason": "no_slot", **plan,
+                       "run": _summary(store.get_run(run_id))}
+            if binding_warning:
+                res_out["binding_warning"] = binding_warning
+            return res_out
     try:
         if out:  # never let an old file pass for this run's output
             Path(out).expanduser().unlink(missing_ok=True)
@@ -737,6 +781,8 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
     except Exception as exc:  # noqa: BLE001 - never leave a claimed row `running`
         result = {"started": False, **plan, "error": "start_failed",
                   "run": _manual(store, run_id, "start_failed", nonce, f"{type(exc).__name__}: {exc}")}
+    if binding_warning:
+        result["binding_warning"] = binding_warning
     wake.drop(state_root, run_id)
     return result
 
@@ -1311,10 +1357,16 @@ def dispatch(a, state_root: Path | None) -> tuple[dict, list[str]]:
         return quota_pick(state_root, cfg, tt, a.impl_host), warnings
     if a.rcmd == "start":
         tools = tuple(t for t in (a.tools or "").split(",") if t)
-        return start_run(state_root, cfg, task_type=a.task_type, kind=a.kind, cwd=a.cwd,
-                         prompt_file=a.prompt_file, intake=a.intake, pool=a.pool, scheduled=a.scheduled,
-                         impl_host=a.impl_host, write_access=a.write, dry_run=a.dry_run,
-                         timeout=a.timeout, tools=tools, out=a.out, run_id=a.run_id, nonce=a.nonce), warnings
+        res = start_run(state_root, cfg, task_type=a.task_type, kind=a.kind, cwd=a.cwd,
+                        prompt_file=a.prompt_file, intake=a.intake, pool=a.pool, scheduled=a.scheduled,
+                        impl_host=a.impl_host, write_access=a.write, dry_run=a.dry_run,
+                        timeout=a.timeout, tools=tools, out=a.out, run_id=a.run_id, nonce=a.nonce,
+                        issue=getattr(a, "issue", None), iteration=getattr(a, "iteration", None),
+                        adhoc=bool(getattr(a, "adhoc", False)),
+                        require_binding=bool(getattr(a, "require_binding", False)))
+        if res.get("binding_warning"):
+            warnings.append(res["binding_warning"])
+        return res, warnings
     if a.rcmd == "resume":
         return resume_run(state_root, cfg, a.run_id, a.prompt_file, nonce=a.nonce, reason=a.reason), warnings
     if a.rcmd == "resume-due":

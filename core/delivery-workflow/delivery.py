@@ -27,6 +27,7 @@ sys.path.append(str(HERE.parent / "store"))
 import autopilot as autopilot_mod  # noqa: E402
 import branches as branches_mod  # noqa: E402
 import branch_push  # noqa: E402
+import branch_sync as branch_sync_mod  # noqa: E402
 import callbacks as callbacks_mod  # noqa: E402
 import checks as checks_mod  # noqa: E402
 import config as cfg  # noqa: E402
@@ -48,6 +49,7 @@ import pipeline as pipeline_mod  # noqa: E402
 import ports  # noqa: E402
 import pure  # noqa: E402
 import quota_runs  # noqa: E402
+import ready_reconcile as ready_reconcile_mod  # noqa: E402
 import run_outcome  # noqa: E402
 import self_apply as self_apply_mod  # noqa: E402
 import acceptance  # noqa: E402
@@ -55,6 +57,7 @@ import signals as signals_mod  # noqa: E402
 import stops as stops_mod  # noqa: E402
 import testing  # noqa: E402
 import workbench_server  # noqa: E402
+import worktree_bind as worktree_bind_mod  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import hitl as hitl_items  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
@@ -493,6 +496,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--scheduled", action="store_true",
                    help="run a standalone timer chore in its own bounded slot, outside development")
     s.add_argument("--intake", help="intake reference the run belongs to")
+    s.add_argument("--issue", help="issue reference the run worktree binds to")
+    s.add_argument("--iteration", help="iteration reference the run worktree binds to")
+    s.add_argument("--adhoc", action="store_true", help="explicitly mark a maintenance run without issue/intake binding")
+    s.add_argument("--require-binding", action="store_true",
+                   help="refuse to start unless --intake, --issue, --iteration, or --adhoc is given")
     s.add_argument("--pool", help="use this pool instead of selecting one")
     s.add_argument("--impl-host", help="host of the implementer, for cross-host review")
     s.add_argument("--tools", default="", help="comma-separated tools for the run")
@@ -928,6 +936,40 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--run", action="append", metavar="TESTRUN",
                    help="testrun alias that passed on this commit, from `test run` (repeatable, needed to push)")
     s.add_argument("--dry-run", action="store_true", help="run every check and list the commits, without pushing")
+    s = brsub.add_parser(
+        "reconcile",
+        help="classify ready runs (ghost, merged, cancelled, undecided) and optionally archive settled ones",
+    )
+    s.add_argument("--apply", action="store_true", help="archive settled ready runs (default: dry-run preview)")
+    s = brsub.add_parser(
+        "sync",
+        help="safely fast-forward local default branches for registered or explicit repos",
+    )
+    s.add_argument("--repo", action="append", metavar="PATH", help="repository path to sync (repeatable)")
+    s.add_argument("--check-only", action="store_true", help="report behind/ahead without modifying local branches")
+
+    wtp = sub.add_parser("worktree", help="bind worktrees to issues/intakes and adopt manual external-agent tasks")
+    wtsub = wtp.add_subparsers(dest="wtcmd", required=True)
+    s = wtsub.add_parser("adopt", help="adopt an existing git worktree from any agent into loome tracking")
+    s.add_argument("--path", required=True, help="worktree directory path")
+    s.add_argument("--issue", help="existing issue or iteration ref to link")
+    s.add_argument("--intake", help="existing intake ref to link")
+    s.add_argument("--iteration", help="iteration ref to link")
+    s.add_argument("--title", help="title for a new intake/tracking record when no ref is given")
+    s.add_argument("--session", help="external agent session id")
+    s.add_argument("--host", help="external host/agent identifier")
+    s = wtsub.add_parser("bind", help="bind a git worktree to an issue, intake, or iteration ref")
+    s.add_argument("--path", required=True, help="worktree directory path")
+    s.add_argument("--issue", help="issue ref")
+    s.add_argument("--intake", help="intake ref")
+    s.add_argument("--iteration", help="iteration ref")
+    s.add_argument("--session", help="session id")
+    s.add_argument("--host", help="host identifier")
+    s.add_argument("--title", help="optional display title")
+    s = wtsub.add_parser("list-unbound", help="list git worktrees not bound to any loome issue, run, or stop record")
+    s.add_argument("--root", action="append", help="repository or folder of repositories (repeatable)")
+    s.add_argument("--include-main", action="store_true", help="also include main checkouts")
+    wtsub.add_parser("list", help="list all bound worktrees")
 
     s = sub.add_parser(
         "self-apply",
@@ -1494,6 +1536,8 @@ def run(a):
         )
     if a.cmd == "branches":
         return run_branches(a)
+    if a.cmd == "worktree":
+        return run_worktree(a), warnings
     if a.cmd == "self-apply":
         kw = {"origin": a.origin} if a.origin != "accepted" else {}
         return self_apply_mod.for_command(feedback_mod._loome_source_checkout(), a.branch, **kw), warnings
@@ -2325,7 +2369,8 @@ def autopilot_hooks(a) -> dict:
 
     return {"intake_ready": ready, "intake_start": start, "resolve_repo": repo_path,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro, "intake_label": label,
-            "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed}
+            "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed,
+            "ready_reconcile_db": data_mod.Data(a.db)}
 
 
 def run_control(a):
@@ -2452,6 +2497,15 @@ def run_branches(a):
         raise branches_mod.BranchesError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
     if a.brcmd == "restore":
         return branches_mod.restore(sr, a.record_id, a.branch)
+    if a.brcmd == "reconcile":
+        try:
+            conf = cfg.load(a.config)
+            rr = lambda name: resolve_repo(conf.root, name)  # noqa: E731
+        except cfg.ConfigError:
+            rr = None
+        return ready_reconcile_mod.reconcile(sr, db=data_mod.Data(a.db), apply=a.apply, resolve_repo=rr), []
+    if a.brcmd == "sync":
+        return branch_sync_mod.sync_all(sr, repos=a.repo, check_only=a.check_only), []
     if a.brcmd == "push":
         return branch_push.push(sr, testing.RunLookup(data_mod.Data(a.db)), repo_arg=a.repo, branch=a.branch,
                                 remote=a.remote, run_refs=a.run, dry_run=a.dry_run)
@@ -2464,6 +2518,37 @@ def run_branches(a):
     return branches_mod.plan(conf, sr, db, lease_dir(a), roots=a.root, exclude_branch=a.exclude_branch,
                              exclude_path=a.exclude_path, count_only=a.count_only, idle_days=a.idle_days,
                              sizes=not a.no_sizes, limit=a.limit, out=Path(a.out).expanduser() if a.out else None)
+
+
+def run_worktree(a):
+    """`worktree adopt|bind|list-unbound|list`: worktree <-> issue/intake binding and adoption."""
+    sr = cfg.state_root()
+    if sr is None:
+        raise worktree_bind_mod.WorktreeBindError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    if a.wtcmd == "list":
+        return {"bindings": worktree_bind_mod.list_bindings(sr)}
+    if a.wtcmd == "list-unbound":
+        roots = a.root
+        if not roots:
+            try:
+                conf = cfg.load(a.config)
+                roots = (conf.delivery.get("branches") or {}).get("roots") or None
+            except cfg.ConfigError:
+                roots = None
+        return worktree_bind_mod.list_unbound(sr, roots=roots, include_main=a.include_main)
+    if a.wtcmd == "bind":
+        return worktree_bind_mod.bind_worktree(
+            sr, a.path, issue_ref=a.issue, intake_ref=a.intake, iteration_ref=a.iteration,
+            session_id=a.session, host=a.host, title=a.title, source="bind",
+        )
+    try:
+        project = cfg.load(a.config).project
+    except cfg.ConfigError:
+        project = None
+    return worktree_bind_mod.adopt_worktree(
+        sr, a.path, issue=a.issue, intake_ref=a.intake, iteration=a.iteration,
+        title=a.title, session=a.session, host=a.host, db=data_mod.Data(a.db), project=project,
+    )
 
 
 def run_stops(a):
@@ -2633,7 +2718,9 @@ def main(argv=None) -> int:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return {"usage": EXIT_USAGE, "busy": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
     except (ports.PortsError, handoff_drafts.HandoffError, quota_runs.QuotaRunsError,
-            autopilot_mod.AutopilotError, stops_mod.StopsError) as exc:
+            autopilot_mod.AutopilotError, stops_mod.StopsError,
+            ready_reconcile_mod.ReconcileError, worktree_bind_mod.WorktreeBindError,
+            branch_sync_mod.BranchSyncError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         if exc.code in ("lease_held", "lease_needed"):
             return EXIT_CONFLICT

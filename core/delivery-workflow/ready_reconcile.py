@@ -1,0 +1,705 @@
+"""Reconcile and auto-archive settled `ready` runs (D-588fd77d).
+
+Standard library only; no tool names and no natural-language heuristics.
+Every classification uses pure git facts and store states:
+- `ghost`: worktree does not exist AND local branch does not exist (and no open HITL).
+- `merged`: local branch tip is an ancestor of default/remote main (`git merge-base --is-ancestor`)
+  OR patch-equivalent (`git cherry` has zero `+` commits on a shared history).
+- `cancelled`: linked intake or iteration has a settled/closed status (`cancelled`, `declined`,
+  `duplicate`, `done`, `released`, `archived`) AND no open HITL item remains.
+- `undecided`: local branch still exists with unmerged unique commits and active/open work (or
+  cannot be safely settled yet); kept in `ready` with rich structured decision context.
+
+Safe archival (`apply=True`):
+- Never force-removes dirty worktrees (preserves them and skips archival for that run).
+- Saves a private ref backup (`refs/loome/saved/ready/<slug(run_id)>`) before deleting any
+  branch whose commits are not yet in `HEAD` (including patch-equivalent and cancelled branches).
+- Removes clean non-main worktrees safely (unforced) and deletes merged/cancelled branches.
+- Transitions settled runs in `runs.db` from `ready` -> `done` with `archive_reason` metadata.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+
+from core.handoff import hitl
+from core.workflow.run_store import RunStore, default_db_path
+
+SAVED_READY_PREFIX = "refs/loome/saved/ready/"
+SETTLED_WORK_STATUSES = frozenset({"cancelled", "declined", "duplicate", "done", "released", "archived"})
+PROTECTED_BRANCHES = frozenset({"main", "master", "develop", "dev", "HEAD"})
+DEFAULT_INTERVAL_S = 3600
+MAX_RUNS = 100000
+MAX_SUBJECTS = 20
+
+
+class ReconcileError(Exception):
+    def __init__(self, message: str, code: str = "state"):
+        super().__init__(message)
+        self.code = code
+
+
+def _utcnow(now: dt.datetime | None = None) -> dt.datetime:
+    return (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+
+
+def _iso(t: dt.datetime) -> str:
+    return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-.") or "run"
+
+
+def _git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k.startswith("GIT_CONFIG")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
+    return env
+
+
+def _git(cwd: Path | str, *args: str, gitdir: Path | None = None, timeout: int = 30) -> subprocess.CompletedProcess | None:
+    where = [f"--git-dir={gitdir}"] if gitdir else ["-C", str(cwd)]
+    try:
+        return subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *where, *args],
+            capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+            env=_git_env(), timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _sa(row: dict) -> dict:
+    sa = row.get("start_args")
+    return dict(sa) if isinstance(sa, dict) else {}
+
+
+def _ap(sa: dict) -> dict:
+    ap = sa.get("autopilot")
+    sa["autopilot"] = dict(ap) if isinstance(ap, dict) else {}
+    return sa["autopilot"]
+
+
+def _is_autopilot_clone(sr: Path, path: str | None) -> bool:
+    if not path:
+        return False
+    root = (Path(sr) / "autopilot" / "worktrees").resolve()
+    try:
+        p = Path(path).resolve()
+    except OSError:
+        return False
+    return p != root and root in p.parents
+
+
+def _repo_from_worktree(wt: Path) -> Path | None:
+    proc = _git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if proc is None or proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    common = Path(proc.stdout.strip()).resolve()
+    return common.parent if common.name == ".git" else common
+
+
+def _resolve_repo_for_run(
+    row: dict,
+    ap: dict,
+    resolve_repo: Callable[[str], Path | None] | None = None,
+) -> Path | None:
+    for candidate in (ap.get("repo"),):
+        if isinstance(candidate, str) and candidate:
+            p = Path(candidate).expanduser()
+            if p.is_dir() and (_git(p, "rev-parse", "--git-dir") or _failed()).returncode == 0:
+                return p.resolve()
+    wt = row.get("worktree")
+    if isinstance(wt, str) and wt and Path(wt).is_dir():
+        found = _repo_from_worktree(Path(wt))
+        if found is not None:
+            return found
+    item = ap.get("item") if isinstance(ap.get("item"), dict) else {}
+    repos = item.get("repos") or []
+    if resolve_repo is not None and repos:
+        try:
+            p = resolve_repo(repos[0])
+            if p is not None and Path(p).is_dir():
+                return Path(p).resolve()
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def _failed() -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess([], 1, "", "")
+
+
+def _default_refs(repo: Path) -> list[str]:
+    """Candidate default branch refs in priority order (remote default first, then local default)."""
+    refs: list[str] = []
+    sym = _git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
+    if sym is not None and sym.returncode == 0 and sym.stdout.strip():
+        target = sym.stdout.strip()
+        if (_git(repo, "rev-parse", "--verify", "-q", f"{target}^{{commit}}") or _failed()).returncode == 0:
+            refs.append(target)
+            if target.startswith("refs/remotes/origin/"):
+                short = target[len("refs/remotes/origin/"):]
+                local = f"refs/heads/{short}"
+                if (_git(repo, "rev-parse", "--verify", "-q", f"{local}^{{commit}}") or _failed()).returncode == 0:
+                    refs.append(local)
+    for cand in ("refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master"):
+        if cand not in refs and (_git(repo, "rev-parse", "--verify", "-q", f"{cand}^{{commit}}") or _failed()).returncode == 0:
+            refs.append(cand)
+    return refs
+
+
+def _worktrees(repo: Path) -> list[dict[str, Any]]:
+    proc = _git(repo, "worktree", "list", "--porcelain", "-z")
+    if proc is None or proc.returncode != 0:
+        return []
+    out: list[dict[str, Any]] = []
+    for block in proc.stdout.split("\0\0"):
+        fields = dict((f.split(" ", 1) + [""])[:2] for f in block.split("\0") if f)
+        if "worktree" in fields:
+            br = fields.get("branch", "")
+            out.append({
+                "path": fields["worktree"],
+                "resolved": str(Path(fields["worktree"]).resolve()),
+                "main": not out,
+                "branch": br[len("refs/heads/"):] if br.startswith("refs/heads/") else None,
+                "locked": "locked" in fields,
+            })
+    return out
+
+
+def _worktree_dirty(wt: Path) -> tuple[bool, list[str]]:
+    """Return (is_dirty, dirty_files). Unreadable worktrees count as dirty so nothing is lost."""
+    proc = _git(wt, "status", "--porcelain", "--untracked-files=normal")
+    if proc is None or proc.returncode != 0:
+        return True, ["<unreadable>"]
+    files = [line for line in proc.stdout.splitlines() if line.strip()]
+    gd = _git(wt, "rev-parse", "--absolute-git-dir")
+    if gd is not None and gd.returncode == 0 and gd.stdout.strip():
+        own = Path(gd.stdout.strip())
+        for marker in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"):
+            if (own / marker).exists():
+                files.append(f"<in_progress:{marker}>")
+    return bool(files), files
+
+
+def _check_merged(repo: Path, branch_sha: str, target_refs: list[str]) -> tuple[bool, str | None, str | None]:
+    """Return (is_merged, merge_reason, merged_into_ref)."""
+    for ref in target_refs:
+        anc = _git(repo, "merge-base", "--is-ancestor", branch_sha, ref)
+        if anc is not None and anc.returncode == 0:
+            return True, "ancestor", ref
+    for ref in target_refs:
+        # Ensure they share history before trusting `git cherry`.
+        mb = _git(repo, "merge-base", ref, branch_sha)
+        if mb is None or mb.returncode != 0 or not mb.stdout.strip():
+            continue
+        cherry = _git(repo, "cherry", ref, branch_sha)
+        if cherry is None or cherry.returncode != 0:
+            continue
+        lines = [ln.strip() for ln in cherry.stdout.splitlines() if ln.strip()]
+        if lines and all(ln.startswith("- ") for ln in lines):
+            return True, "patch_equivalent", ref
+    return False, None, None
+
+
+class _WorkIndex:
+    """Read-only lookup of intake and iteration records from `data.Data` (or a callable)."""
+
+    def __init__(self, db: Any = None):
+        self.intakes: dict[str, dict] = {}
+        self.iterations: dict[str, dict] = {}
+        self._lookup_fn: Callable[[str], dict | None] | None = db if callable(db) else None
+        if db is None or self._lookup_fn is not None:
+            return
+        for kind, bucket in (("intake", self.intakes), ("iteration", self.iterations)):
+            try:
+                rows = db.q(kind=kind, limit=2000) or []
+            except Exception:  # noqa: BLE001
+                rows = []
+            for rec in rows:
+                if not isinstance(rec, dict):
+                    continue
+                for key in (rec.get("id"), rec.get("alias"), rec.get("number"), rec.get("full_number")):
+                    if key:
+                        bucket[str(key)] = rec
+
+    def lookup(self, intake_ref: str | None) -> dict[str, Any]:
+        empty = {"intake_ref": intake_ref, "intake_status": None, "iteration_ref": None, "iteration_status": None}
+        if not intake_ref:
+            return empty
+        if self._lookup_fn is not None:
+            try:
+                got = self._lookup_fn(str(intake_ref))
+                if isinstance(got, dict):
+                    return {**empty, **got}
+            except Exception:  # noqa: BLE001
+                return empty
+            return empty
+        rec = self.intakes.get(str(intake_ref))
+        if rec is None:
+            it_rec = self.iterations.get(str(intake_ref))
+            if it_rec is not None:
+                data = it_rec.get("data") or {}
+                iref = it_rec.get("number") or it_rec.get("alias") or it_rec.get("id")
+                return {
+                    "intake_ref": str(intake_ref),
+                    "intake_status": None,
+                    "iteration_ref": str(iref) if iref else None,
+                    "iteration_status": data.get("status"),
+                }
+            return empty
+        data = rec.get("data") or {}
+        display_ref = rec.get("number") or rec.get("alias") or rec.get("id")
+        intake_status = data.get("status") or data.get("state")
+        iter_ref = None
+        iter_status = None
+        for wi in data.get("work_items") or []:
+            key = wi.get("id") or wi.get("ref") if isinstance(wi, dict) else wi
+            if not key:
+                continue
+            it = self.iterations.get(str(key))
+            if it is not None:
+                idata = it.get("data") or {}
+                iter_ref = str(it.get("number") or it.get("alias") or it.get("id"))
+                iter_status = idata.get("status")
+                break
+        return {
+            "intake_ref": str(display_ref) if display_ref else str(intake_ref),
+            "intake_status": str(intake_status) if intake_status else None,
+            "iteration_ref": iter_ref,
+            "iteration_status": str(iter_status) if iter_status else None,
+        }
+
+
+def _hitl_by_run(sr: Path) -> dict[str, list[dict]]:
+    by_run: dict[str, list[dict]] = {}
+    try:
+        items = hitl.list_items(sr, status=None)
+    except Exception:  # noqa: BLE001
+        return by_run
+    for item in items:
+        if hitl.is_notice(item):
+            continue
+        rid = (item.get("origin") or {}).get("run_id")
+        if rid:
+            by_run.setdefault(str(rid), []).append(item)
+    return by_run
+
+
+def _decision_context(
+    repo: Path | None,
+    branch: str | None,
+    branch_sha: str | None,
+    base_ref: str | None,
+    work_info: dict[str, Any],
+    hitl_status: str,
+    hitl_ids: list[str],
+    wt_exists: bool,
+    branch_exists: bool,
+    dirty_files: list[str],
+) -> dict[str, Any]:
+    commits_ahead: int | None = None
+    commits_behind: int | None = None
+    shortstat = ""
+    subjects: list[str] = []
+    if repo is not None and branch_sha and base_ref:
+        lr = _git(repo, "rev-list", "--left-right", "--count", f"{base_ref}...{branch_sha}")
+        if lr is not None and lr.returncode == 0:
+            parts = lr.stdout.strip().split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                commits_behind, commits_ahead = int(parts[0]), int(parts[1])
+        st = _git(repo, "diff", "--shortstat", f"{base_ref}...{branch_sha}")
+        if st is not None and st.returncode == 0:
+            shortstat = st.stdout.strip()
+        lg = _git(repo, "log", f"--max-count={MAX_SUBJECTS}", "--format=%s", f"{base_ref}..{branch_sha}")
+        if lg is not None and lg.returncode == 0:
+            subjects = [ln for ln in lg.stdout.splitlines() if ln.strip()]
+    elif repo is not None and branch_sha:
+        lg = _git(repo, "log", f"--max-count={MAX_SUBJECTS}", "--format=%s", branch_sha)
+        if lg is not None and lg.returncode == 0:
+            subjects = [ln for ln in lg.stdout.splitlines() if ln.strip()]
+    return {
+        "commits_ahead": commits_ahead,
+        "commits_behind": commits_behind,
+        "base_ref": base_ref,
+        "shortstat": shortstat,
+        "commit_subjects": subjects,
+        "intake_ref": work_info.get("intake_ref"),
+        "intake_status": work_info.get("intake_status"),
+        "iteration_ref": work_info.get("iteration_ref"),
+        "iteration_status": work_info.get("iteration_status"),
+        "hitl_status": hitl_status,
+        "hitl_ids": hitl_ids,
+        "dirty_files": dirty_files,
+        "worktree_exists": wt_exists,
+        "branch_exists": branch_exists,
+        "repo": str(repo) if repo is not None else None,
+        "branch": branch,
+    }
+
+
+def _save_ready_backup(repo: Path, run_id: str, sha: str) -> str:
+    base = SAVED_READY_PREFIX + _slug(run_id)
+    for n in range(1, 20):
+        ref = base if n == 1 else f"{base}-{n}"
+        existing = _git(repo, "rev-parse", "--verify", "-q", ref)
+        if existing is not None and existing.returncode == 0:
+            if existing.stdout.strip() == sha:
+                return ref
+            continue
+        made = _git(repo, "update-ref", ref, sha, "0" * 40)
+        verify = _git(repo, "rev-parse", "--verify", "-q", ref)
+        if made is not None and made.returncode == 0 and verify is not None and verify.stdout.strip() == sha:
+            return ref
+        raise ReconcileError(f"failed to save backup ref {ref}: {(made.stderr if made else '').strip()[:200]}")
+    raise ReconcileError(f"could not find unused backup ref under {base}")
+
+
+def _delete_branch_safely(repo: Path, branch: str, *, ancestor_ref: str | None = None, force: bool = False) -> bool:
+    if branch in PROTECTED_BRANCHES:
+        return False
+    if force:
+        proc = _git(repo, "branch", "-D", branch)
+        return proc is not None and proc.returncode == 0
+    if ancestor_ref:
+        # Use a throwaway gitdir whose HEAD is `ancestor_ref` so `git branch -d` verifies containment
+        # without touching any real checkout.
+        common_p = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        target_p = _git(repo, "rev-parse", "--verify", f"{ancestor_ref}^{{commit}}")
+        if common_p and common_p.returncode == 0 and target_p and target_p.returncode == 0:
+            tmp = Path(tempfile.mkdtemp(prefix="loome-ready-branch-"))
+            try:
+                (tmp / "commondir").write_text(f"{common_p.stdout.strip()}\n", encoding="utf-8")
+                (tmp / "HEAD").write_text(f"{target_p.stdout.strip()}\n", encoding="utf-8")
+                proc = _git(repo, "branch", "-d", branch, gitdir=tmp)
+                return proc is not None and proc.returncode == 0
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+    proc = _git(repo, "branch", "-d", branch)
+    return proc is not None and proc.returncode == 0
+
+
+def _pending_messages(sr: Path, run_id: str) -> int:
+    inbox = Path(sr) / "autopilot" / "inbox" / hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:20]
+    try:
+        return sum(1 for p in inbox.glob("*.msg") if p.is_file() and not p.is_symlink())
+    except OSError:
+        return 0
+
+
+def _inspect_run(
+    sr: Path,
+    row: dict,
+    work_index: _WorkIndex,
+    hitl_map: dict[str, list[dict]],
+    resolve_repo: Callable[[str], Path | None] | None,
+) -> dict[str, Any]:
+    run_id = row["run_id"]
+    sa = _sa(row)
+    ap = _ap(sa)
+    branch = row.get("branch")
+    wt_str = row.get("worktree")
+    wt_path = Path(wt_str).expanduser() if isinstance(wt_str, str) and wt_str else None
+    wt_exists = bool(wt_path and wt_path.is_dir())
+    repo = _resolve_repo_for_run(row, ap, resolve_repo)
+
+    work_info = work_index.lookup(row.get("intake_ref"))
+    run_hitl = hitl_map.get(run_id, [])
+    open_hitl = [i for i in run_hitl if i.get("status") == "open"]
+    hitl_status = "open" if open_hitl else ("closed" if run_hitl else "none")
+    hitl_ids = [i["id"] for i in open_hitl] if open_hitl else [i["id"] for i in run_hitl]
+    pending_msgs = _pending_messages(sr, run_id)
+
+    branch_sha: str | None = None
+    branch_exists = False
+    if repo is not None and branch:
+        bp = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}")
+        if bp is not None and bp.returncode == 0 and bp.stdout.strip():
+            branch_exists = True
+            branch_sha = bp.stdout.strip()
+
+    wt_is_main = False
+    wt_is_linked = False
+    is_dirty = False
+    dirty_files: list[str] = []
+    if wt_exists and wt_path is not None:
+        is_dirty, dirty_files = _worktree_dirty(wt_path)
+        if repo is not None:
+            wt_resolved = str(wt_path.resolve())
+            for info in _worktrees(repo):
+                if info["resolved"] == wt_resolved:
+                    wt_is_main = bool(info["main"])
+                    wt_is_linked = not wt_is_main
+                    break
+
+    target_refs = _default_refs(repo) if repo is not None else []
+    base_ref = target_refs[0] if target_refs else ap.get("base")
+
+    is_merged = False
+    merge_reason: str | None = None
+    merged_into: str | None = None
+    if repo is not None and branch_exists and branch_sha and target_refs:
+        is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
+
+    work_settled = (
+        work_info.get("intake_status") in SETTLED_WORK_STATUSES
+        or work_info.get("iteration_status") in SETTLED_WORK_STATUSES
+    )
+
+    can_verify_absent = (wt_path is not None) or (repo is not None)
+    if pending_msgs > 0:
+        classification = "undecided"
+    elif can_verify_absent and not wt_exists and not branch_exists:
+        classification = "ghost" if not open_hitl else "undecided"
+    elif branch_exists and is_merged:
+        classification = "merged"
+    elif work_settled and not open_hitl:
+        classification = "cancelled"
+    else:
+        classification = "undecided"
+
+    return {
+        "run_id": run_id,
+        "row": row,
+        "sa": sa,
+        "ap": ap,
+        "repo": repo,
+        "branch": branch,
+        "branch_sha": branch_sha,
+        "branch_exists": branch_exists,
+        "wt_path": wt_path,
+        "wt_exists": wt_exists,
+        "wt_is_main": wt_is_main,
+        "wt_is_linked": wt_is_linked,
+        "is_dirty": is_dirty,
+        "dirty_files": dirty_files,
+        "target_refs": target_refs,
+        "base_ref": base_ref,
+        "merge_reason": merge_reason,
+        "merged_into": merged_into,
+        "work_info": work_info,
+        "hitl_status": hitl_status,
+        "hitl_ids": hitl_ids,
+        "open_hitl": open_hitl,
+        "pending_messages": pending_msgs,
+        "classification": classification,
+    }
+
+
+def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime) -> tuple[str, dict[str, Any]]:
+    """Archive a single settled run safely. Returns (bucket, summary_entry)."""
+    run_id = info["run_id"]
+    cls = info["classification"]
+    repo: Path | None = info["repo"]
+    branch: str | None = info["branch"]
+    branch_sha: str | None = info["branch_sha"]
+    wt_path: Path | None = info["wt_path"]
+
+    base_entry: dict[str, Any] = {
+        "run_id": run_id,
+        "classification": cls,
+        "branch": branch,
+        "worktree": str(wt_path) if wt_path else None,
+        "repo": str(repo) if repo else None,
+        "intake_ref": info["work_info"].get("intake_ref"),
+        "iteration_ref": info["work_info"].get("iteration_ref"),
+    }
+    if info["merge_reason"]:
+        base_entry["merge_reason"] = info["merge_reason"]
+        base_entry["merged_into"] = info["merged_into"]
+
+    # Never force-remove a dirty worktree or delete its checked-out branch.
+    if info["wt_exists"] and not info["wt_is_main"] and info["is_dirty"]:
+        return "skipped", {
+            **base_entry,
+            "reason": "dirty_worktree",
+            "dirty_files": info["dirty_files"],
+            "worktree_preserved": True,
+        }
+
+    saved_ref: str | None = None
+    if repo is not None and info["branch_exists"] and branch_sha:
+        head_anc = _git(repo, "merge-base", "--is-ancestor", branch_sha, "HEAD")
+        in_head = head_anc is not None and head_anc.returncode == 0
+        need_backup = (not in_head) or (cls == "cancelled") or (info["merge_reason"] == "patch_equivalent")
+        if need_backup:
+            try:
+                saved_ref = _save_ready_backup(repo, run_id, branch_sha)
+            except ReconcileError as exc:
+                return "skipped", {**base_entry, "reason": "backup_failed", "error": str(exc)}
+
+    worktree_removed = False
+    if info["wt_exists"] and wt_path is not None and not info["wt_is_main"]:
+        if info["wt_is_linked"] and repo is not None:
+            rm = _git(repo, "worktree", "remove", str(wt_path))
+            if rm is None or rm.returncode != 0:
+                return "skipped", {
+                    **base_entry,
+                    "reason": "worktree_remove_failed",
+                    "error": (rm.stderr if rm else "git error").strip()[:200],
+                    **({"saved_ref": saved_ref} if saved_ref else {}),
+                }
+            worktree_removed = True
+        elif _is_autopilot_clone(sr, str(wt_path)):
+            shutil.rmtree(wt_path, ignore_errors=True)
+            if wt_path.exists():
+                return "skipped", {
+                    **base_entry,
+                    "reason": "worktree_remove_failed",
+                    **({"saved_ref": saved_ref} if saved_ref else {}),
+                }
+            worktree_removed = True
+
+    branch_deleted = False
+    if repo is not None and info["branch_exists"] and branch and branch not in PROTECTED_BRANCHES:
+        still_checked_out = any(w["branch"] == branch for w in _worktrees(repo))
+        if not still_checked_out:
+            if cls == "merged" and info["merge_reason"] == "ancestor":
+                branch_deleted = _delete_branch_safely(repo, branch, ancestor_ref=info["merged_into"], force=False)
+            elif saved_ref is not None:
+                branch_deleted = _delete_branch_safely(repo, branch, force=True)
+
+    sa = info["sa"]
+    ap = _ap(sa)
+    ap["archive_reason"] = cls
+    ap["archived_at"] = _iso(now)
+    if info["merge_reason"]:
+        ap["merge_reason"] = info["merge_reason"]
+    if saved_ref:
+        ap["saved_ref"] = saved_ref
+    if worktree_removed:
+        ap["cleaned"] = True
+
+    transitioned = store.transition(run_id, ["ready"], "done", start_args=sa)
+    if not transitioned:
+        return "skipped", {**base_entry, "reason": "status_changed"}
+
+    closed_hitl: list[str] = []
+    for item in info["open_hitl"]:
+        if item.get("gate") == "H4":
+            try:
+                hitl.close_item(sr, item["id"], reason=f"ready_archived:{cls}", by="ready_reconcile")
+                closed_hitl.append(item["id"])
+            except Exception:  # noqa: BLE001
+                pass
+
+    return "archived", {
+        **base_entry,
+        "status": "done",
+        "archive_reason": cls,
+        "worktree_removed": worktree_removed,
+        "branch_deleted": branch_deleted,
+        **({"saved_ref": saved_ref} if saved_ref else {}),
+        **({"closed_hitl": closed_hitl} if closed_hitl else {}),
+    }
+
+
+def reconcile(
+    state_root: Path | str,
+    *,
+    db: Any = None,
+    apply: bool = False,
+    now: dt.datetime | None = None,
+    resolve_repo: Callable[[str], Path | None] | None = None,
+) -> dict[str, Any]:
+    """Scan all `ready` runs, classify deterministically, and optionally archive settled ones."""
+    sr = Path(state_root)
+    ts = _utcnow(now)
+    db_path = default_db_path(sr)
+    if not db_path.is_file():
+        return {
+            "applied": bool(apply),
+            "at": _iso(ts),
+            "counts": {"total": 0, "ghost": 0, "merged": 0, "cancelled": 0, "undecided": 0, "archived": 0, "skipped": 0},
+            "archived": [],
+            "would_archive": [],
+            "undecided": [],
+            "skipped": [],
+        }
+
+    store = RunStore(db_path, read_only=not apply)
+    ready_rows = [
+        r for r in store.list_runs(status="ready", limit=MAX_RUNS)
+        if r.get("kind") in ("background", "scheduled")
+        and not _ap(_sa(r)).get("repro")
+        and (r.get("branch") or r.get("worktree"))
+    ]
+    work_index = _WorkIndex(db)
+    hitl_map = _hitl_by_run(sr)
+
+    counts = {"total": len(ready_rows), "ghost": 0, "merged": 0, "cancelled": 0, "undecided": 0, "archived": 0, "skipped": 0}
+    archived: list[dict[str, Any]] = []
+    would_archive: list[dict[str, Any]] = []
+    undecided: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    for row in ready_rows:
+        info = _inspect_run(sr, row, work_index, hitl_map, resolve_repo)
+        cls = info["classification"]
+        counts[cls] += 1
+
+        if cls == "undecided":
+            ctx = _decision_context(
+                info["repo"], info["branch"], info["branch_sha"], info["base_ref"],
+                info["work_info"], info["hitl_status"], info["hitl_ids"],
+                info["wt_exists"], info["branch_exists"], info["dirty_files"],
+            )
+            if info["pending_messages"]:
+                ctx["pending_messages"] = info["pending_messages"]
+            undecided.append({
+                "run_id": info["run_id"],
+                "classification": "undecided",
+                "branch": info["branch"],
+                "worktree": str(info["wt_path"]) if info["wt_path"] else None,
+                "context": ctx,
+            })
+            continue
+
+        if not apply:
+            entry: dict[str, Any] = {
+                "run_id": info["run_id"],
+                "classification": cls,
+                "branch": info["branch"],
+                "worktree": str(info["wt_path"]) if info["wt_path"] else None,
+                "repo": str(info["repo"]) if info["repo"] else None,
+                "intake_ref": info["work_info"].get("intake_ref"),
+                "iteration_ref": info["work_info"].get("iteration_ref"),
+            }
+            if info["merge_reason"]:
+                entry["merge_reason"] = info["merge_reason"]
+                entry["merged_into"] = info["merged_into"]
+            if info["wt_exists"] and not info["wt_is_main"] and info["is_dirty"]:
+                entry["would_skip"] = "dirty_worktree"
+                entry["dirty_files"] = info["dirty_files"]
+                skipped.append({**entry, "reason": "dirty_worktree", "worktree_preserved": True})
+                counts["skipped"] += 1
+            else:
+                would_archive.append(entry)
+            continue
+
+        bucket, result = _apply_one(sr, store, info, ts)
+        if bucket == "archived":
+            archived.append(result)
+            counts["archived"] += 1
+        else:
+            skipped.append(result)
+            counts["skipped"] += 1
+
+    return {
+        "applied": bool(apply),
+        "at": _iso(ts),
+        "counts": counts,
+        "archived": archived,
+        "would_archive": would_archive,
+        "undecided": undecided,
+        "skipped": skipped,
+    }
