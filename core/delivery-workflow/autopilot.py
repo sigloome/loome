@@ -2328,8 +2328,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     "verification": [v for v in [applied.get("check"), applied.get("review")] if v],
                                     "verified": True,
                                 })
-                            except Exception:  # noqa: BLE001 - a callback issue never blocks autopilot completion
-                                pass
+                            except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
+                                _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
+                                     event="iteration.merged", error=f"{type(exc).__name__}: {exc}")
                     elif accepted is not None and accepted.get("ok"):
                         ap["accepted"] = "agent"
                         out["accepted"].append({"run_id": row["run_id"], "review": accepted.get("review")})
@@ -2345,8 +2346,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     "verification": [v for v in [accepted.get("review")] if v],
                                     "verified": True,
                                 })
-                            except Exception:  # noqa: BLE001 - a callback issue never blocks autopilot completion
-                                pass
+                            except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
+                                _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
+                                     event="iteration.accepted", error=f"{type(exc).__name__}: {exc}")
                     else:
                         opened.append(items.h4(row, ap["repo"], ap["base"], applied, folder, accepted,
                                                ap["outcome"])["id"])

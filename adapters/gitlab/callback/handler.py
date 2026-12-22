@@ -215,6 +215,32 @@ def render_comment(
     return title, "\n".join(lines)
 
 
+_SUPPORTED_UPDATE_FIELDS = (
+    "state_event",
+    "labels",
+    "assignee_ids",
+    "title",
+    "description",
+    "confidential",
+    "discussion_locked",
+    "due_date",
+    "issue_type",
+    "milestone_id",
+    "weight",
+)
+
+
+def _parse_positive_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str) and val.strip().isdigit():
+        num = int(val.strip())
+        return num if num > 0 else None
+    return None
+
+
 def prepare_completion(
     payload: dict[str, Any],
     *,
@@ -228,18 +254,23 @@ def prepare_completion(
     src_item = item if isinstance(item, dict) else (payload.get("item") if isinstance(payload.get("item"), dict) else {})
     ctx = context if isinstance(context, dict) else (payload.get("context") if isinstance(payload.get("context"), dict) else {})
 
-    target_meta = dict(cb.get("target_meta") or {})
-    if not (target_meta.get("project") and target_meta.get("iid")):
+    raw_tm = cb.get("target_meta")
+    target_meta = dict(raw_tm) if isinstance(raw_tm, dict) else {}
+    raw_project = target_meta.get("project")
+    project = raw_project.strip() if isinstance(raw_project, str) and raw_project.strip() else ""
+    iid = _parse_positive_int(target_meta.get("iid"))
+
+    if not (project and iid is not None):
         parsed = parse_issue_ref(src_item.get("ref") or cb.get("target"), src_item.get("links"))
         if parsed is None:
             return None
-        target_meta.setdefault("project", parsed["project"])
-        target_meta.setdefault("iid", parsed["iid"])
+        project = project or parsed["project"]
+        iid = iid if iid is not None else parsed["iid"]
         if parsed.get("url"):
             target_meta.setdefault("url", parsed["url"])
 
-    project = str(target_meta["project"]).strip()
-    iid = int(target_meta["iid"])
+    if not project or iid is None:
+        return None
     canonical_target = f"{project}#{iid}"
     target_meta["project"] = project
     target_meta["iid"] = iid
@@ -263,12 +294,23 @@ def prepare_completion(
         "mention": mentions,
         "target_meta": target_meta,
         "status_check": status_check,
-        "channel_origin": {
-            "adapter": "gitlab",
-            "conversation_type": "issue",
-            "conversation_id": canonical_target,
-        },
     }
+
+
+def _validate_client_tools(client: Any, operations: list[dict[str, Any]]) -> None:
+    if callable(client):
+        return
+    missing = [
+        tool
+        for tool in dict.fromkeys(op["tool"] for op in operations)
+        if not callable(getattr(client, tool, None))
+    ]
+    if missing:
+        tools_str = ", ".join(f"`{t}`" for t in missing)
+        raise HandoffError(
+            f"GitLab client does not support required tool(s): {tools_str}",
+            "client_invalid",
+        )
 
 
 def _invoke_client(client: Any, tool_name: str, arguments: dict[str, Any]) -> Any:
@@ -280,6 +322,42 @@ def _invoke_client(client: Any, tool_name: str, arguments: dict[str, Any]) -> An
     raise HandoffError(f"GitLab client does not support `{tool_name}`", "client_invalid")
 
 
+def _build_mcp_update_args(project: str, iid: int, proposed: dict[str, Any]) -> dict[str, Any] | None:
+    """Build GitLab MCP `update_issue` arguments using strictly schema-supported fields."""
+    args: dict[str, Any] = {"project_id": project, "issue_iid": str(iid)}
+    for key in _SUPPORTED_UPDATE_FIELDS:
+        if key not in proposed:
+            continue
+        val = proposed[key]
+        if val in (None, "", []):
+            continue
+        if key == "state_event":
+            if val in ("close", "reopen"):
+                args[key] = val
+        elif key == "labels":
+            if isinstance(val, list):
+                cleaned = [str(x).strip() for x in val if isinstance(x, str) and x.strip()]
+                if cleaned:
+                    args[key] = cleaned
+        elif key == "assignee_ids":
+            if isinstance(val, list):
+                ids = [x for x in val if not isinstance(x, bool) and isinstance(x, (int, float))]
+                if ids:
+                    args[key] = ids
+        elif key in ("confidential", "discussion_locked"):
+            if isinstance(val, bool):
+                args[key] = val
+        elif key == "weight":
+            if not isinstance(val, bool) and isinstance(val, (int, float)):
+                args[key] = val
+        elif key == "issue_type":
+            if val in ("issue", "incident", "test_case", "task"):
+                args[key] = val
+        elif isinstance(val, str) and val.strip():
+            args[key] = val.strip()
+    return args if len(args) > 2 else None
+
+
 def deliver(
     draft: dict[str, Any],
     *,
@@ -287,42 +365,44 @@ def deliver(
     dry_run: bool = False,
     apply_updates: bool | None = None,
 ) -> dict[str, Any]:
-    """Deliver a human-confirmed GitLab completion draft (comment + optional state/label/assignee update)."""
+    """Deliver a human-confirmed GitLab completion draft (comment + optional schema-supported issue update)."""
     body = str(draft.get("body") or "").strip()
     if not body:
         raise HandoffError("GitLab completion draft has empty body", "usage")
 
     meta = draft.get("metadata") if isinstance(draft.get("metadata"), dict) else {}
-    target_meta = dict(meta.get("target_meta") or {})
-    if not (target_meta.get("project") and target_meta.get("iid")):
+    raw_tm = meta.get("target_meta")
+    target_meta = dict(raw_tm) if isinstance(raw_tm, dict) else {}
+
+    raw_project = target_meta.get("project")
+    project = raw_project.strip() if isinstance(raw_project, str) and raw_project.strip() else ""
+    raw_iid = target_meta.get("iid")
+    iid = _parse_positive_int(raw_iid)
+    if raw_iid is not None and iid is None:
+        raise HandoffError(f"invalid GitLab issue iid: {raw_iid!r}", "usage")
+
+    if not (project and iid is not None):
         parsed = parse_issue_ref(draft.get("target"))
         if parsed is None:
             raise HandoffError(f"cannot resolve GitLab project/iid from target {draft.get('target')!r}", "usage")
-        target_meta["project"] = parsed["project"]
-        target_meta["iid"] = parsed["iid"]
+        project = project or parsed["project"]
+        iid = iid if iid is not None else parsed["iid"]
 
-    project = str(target_meta["project"]).strip()
-    try:
-        iid = int(target_meta["iid"])
-    except (TypeError, ValueError) as exc:
-        raise HandoffError(f"invalid GitLab issue iid: {target_meta.get('iid')!r}", "usage") from exc
+    if not project or iid is None:
+        raise HandoffError(f"invalid GitLab target metadata: {target_meta!r}", "usage")
 
     status_check = meta.get("status_check") if isinstance(meta.get("status_check"), dict) else {}
     proposed = status_check.get("proposed_updates") if isinstance(status_check.get("proposed_updates"), dict) else {}
     should_update = bool(proposed) if apply_updates is None else (bool(apply_updates) and bool(proposed))
 
-    comment_args = {"project_id": project, "issue_iid": iid, "body": body}
+    # GitLab MCP schemas require `issue_iid` as a string.
+    comment_args = {"project_id": project, "issue_iid": str(iid), "body": body}
     operations: list[dict[str, Any]] = [{"tool": "create_issue_note", "arguments": comment_args}]
     update_args: dict[str, Any] | None = None
     if should_update:
-        update_args = {"project_id": project, "issue_iid": iid}
-        for key in ("state_event", "add_labels", "remove_labels", "labels", "assignee_usernames", "assignee_ids"):
-            if key in proposed and proposed[key] not in (None, [], ""):
-                update_args[key] = proposed[key]
-        if len(update_args) > 2:
+        update_args = _build_mcp_update_args(project, iid, proposed)
+        if update_args is not None:
             operations.append({"tool": "update_issue", "arguments": update_args})
-        else:
-            update_args = None
 
     target_str = f"{project}#{iid}"
     if dry_run:
@@ -341,6 +421,9 @@ def deliver(
             "GitLab callback delivery requires an explicit confirmed client (use GitLab MCP tools or pass client=...)",
             "client_missing",
         )
+
+    # Preflight-validate all required tools before executing any external write.
+    _validate_client_tools(client, operations)
 
     comment_res = _invoke_client(client, "create_issue_note", comment_args)
     update_res = _invoke_client(client, "update_issue", update_args) if update_args is not None else None

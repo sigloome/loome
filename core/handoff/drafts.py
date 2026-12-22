@@ -217,12 +217,27 @@ def payload_hash(draft: dict[str, Any]) -> str:
 
 
 def _collect_strings(value: Any, parts: list[str]) -> None:
-    if isinstance(value, str) and value.strip():
-        parts.append(value.strip())
+    if isinstance(value, (str, int, float, bool)):
+        s = str(value).strip()
+        if s:
+            parts.append(s)
     elif isinstance(value, dict):
-        for v in value.values():
-            _collect_strings(v, parts)
-    elif isinstance(value, list):
+        for k, v in value.items():
+            k_str = str(k).strip()
+            if isinstance(v, (str, int, float, bool)):
+                v_str = str(v).strip()
+                if k_str and v_str:
+                    parts.append(f"{k_str}: {v_str}")
+                elif k_str:
+                    parts.append(k_str)
+                elif v_str:
+                    parts.append(v_str)
+            else:
+                if k_str:
+                    parts.append(k_str)
+                if v is not None:
+                    _collect_strings(v, parts)
+    elif isinstance(value, (list, tuple)):
         for v in value:
             _collect_strings(v, parts)
 
@@ -296,7 +311,7 @@ def check_allowlist(
     allow_origin = bool(cfg.get("allow_origin_targets", False))
 
     adapters = allowed.get("adapters")
-    if isinstance(adapters, list) and adapter not in adapters:
+    if adapters is not None and (not isinstance(adapters, list) or adapter not in adapters):
         return {"allowed": False, "reason": f"adapter {adapter!r} is not in allowed_targets.adapters"}
 
     # Check explicit lists by target_kind or generic buckets.
@@ -316,8 +331,10 @@ def check_allowlist(
             return {"allowed": True, "reason": f"matched allowed_targets.{key}"}
         if target_kind == "issue":
             for v in vals:
-                if isinstance(v, str) and v and (target.startswith(f"{v}#") or target.startswith(f"{v}:")):
-                    return {"allowed": True, "reason": f"matched allowed_targets.{key} scope"}
+                if isinstance(v, str):
+                    prefix = v.strip()
+                    if prefix and (target.startswith(f"{prefix}#") or target.startswith(f"{prefix}:")):
+                        return {"allowed": True, "reason": f"matched allowed_targets.{key} scope"}
 
     # Origin target allowlist: replying back to the exact conversation/DM/issue that originated the intake.
     if allow_origin and isinstance(channel_origin, dict) and channel_origin.get("adapter") == adapter:
@@ -666,15 +683,42 @@ def defer_draft(
 
 def load_sender(loome_root: Path, adapter: str) -> Callable[..., dict[str, Any]]:
     """Dynamically load `adapters/<adapter>/handoff/sender.py:send` without naming adapters in core."""
-    if not _SAFE_ADAPTER_RE.fullmatch(adapter):
+    if not isinstance(adapter, str) or not _SAFE_ADAPTER_RE.fullmatch(adapter):
         raise HandoffError(f"invalid adapter name {adapter!r}", "usage")
-    sender_path = Path(loome_root) / "adapters" / adapter / "handoff" / "sender.py"
-    if sender_path.is_symlink() or not sender_path.is_file():
+    base = Path(loome_root)
+    adapters_dir = base / "adapters"
+    if adapters_dir.is_symlink() or not adapters_dir.is_dir():
         raise HandoffError(
-            f"no handoff sender adapter found for {adapter!r} at {sender_path}",
+            f"no handoff sender adapter found for {adapter!r} under {adapters_dir}",
             "adapter_missing",
         )
-    spec = importlib.util.spec_from_file_location(f"loome_handoff_sender_{adapter}", sender_path)
+    cur = base
+    for part in ("adapters", adapter, "handoff", "sender.py"):
+        cur = cur / part
+        if cur.is_symlink():
+            raise HandoffError(
+                f"refusing to load symlinked handoff sender path for {adapter!r}: {cur}",
+                "security",
+            )
+    if not cur.is_file():
+        raise HandoffError(
+            f"no handoff sender adapter found for {adapter!r} at {cur}",
+            "adapter_missing",
+        )
+    try:
+        resolved_root = adapters_dir.resolve(strict=True)
+        resolved_path = cur.resolve(strict=True)
+    except OSError as exc:
+        raise HandoffError(
+            f"cannot resolve handoff sender path for {adapter!r}: {exc}",
+            "adapter_missing",
+        ) from exc
+    if not resolved_path.is_relative_to(resolved_root):
+        raise HandoffError(
+            f"refusing to load handoff sender outside adapters root for {adapter!r}",
+            "security",
+        )
+    spec = importlib.util.spec_from_file_location(f"loome_handoff_sender_{adapter}", resolved_path)
     if spec is None or spec.loader is None:
         raise HandoffError(f"cannot load sender module for {adapter!r}", "adapter_missing")
     mod = importlib.util.module_from_spec(spec)

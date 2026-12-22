@@ -252,10 +252,24 @@ def _default_matches(rule: dict[str, Any], item: dict[str, Any]) -> bool:
 def _load_adapter_module(rel_parts: tuple[str, ...], module_name: str, loome_root: Path | None = None):
     """Safely load a Python module under `adapters/` without naming any specific adapter in core."""
     base = Path(loome_root or LOOME_ROOT)
-    path = base.joinpath(*rel_parts)
-    if path.is_symlink() or not path.is_file():
+    adapters_dir = base / "adapters"
+    if adapters_dir.is_symlink() or not adapters_dir.is_dir():
         return None
-    spec = importlib.util.spec_from_file_location(module_name, path)
+    cur = base
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    if not cur.is_file():
+        return None
+    try:
+        resolved_root = adapters_dir.resolve(strict=True)
+        resolved_path = cur.resolve(strict=True)
+        if not resolved_path.is_relative_to(resolved_root):
+            return None
+    except OSError:
+        return None
+    spec = importlib.util.spec_from_file_location(module_name, resolved_path)
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
@@ -660,6 +674,54 @@ def _linked_intakes_for_iteration(db, iteration_rec: dict[str, Any]) -> list[dic
     return items
 
 
+def _safe_validate_callbacks(raw_list: Any) -> list[dict[str, Any]]:
+    """Validate stored callback specs while skipping corrupt legacy entries."""
+    out: list[dict[str, Any]] = []
+    for raw in raw_list or []:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            out.append(validate_callback(raw))
+        except CallbackError:
+            continue
+    return out
+
+
+def _verified_issue_origin(
+    item: dict[str, Any],
+    adapter_name: str,
+    target_kind: str,
+    target_val: str,
+    *,
+    loome_root: Path | None = None,
+) -> dict[str, Any] | None:
+    """Derive a trusted issue channel_origin strictly from the stored intake record's source + ref.
+
+    Never trusts mutable caller context (`workspace_id`), callback `target_meta`, or `links`:
+    returns a channel_origin only when `target_val` equals the canonical target derived purely
+    from `(item['source'], item['ref'])`. Otherwise returns None so G2 requires explicit allowlisting.
+    """
+    if target_kind != "issue":
+        return None
+    source = item.get("source")
+    ref = item.get("ref")
+    if source != adapter_name or not isinstance(ref, str) or not ref.strip():
+        return None
+    canonical_cbs = adapter_default_callbacks({"source": source, "ref": ref.strip()}, loome_root=loome_root)
+    for ccb in canonical_cbs:
+        if (
+            ccb.get("adapter") == adapter_name
+            and (ccb.get("target_kind") or "issue") == "issue"
+            and ccb.get("target") == target_val
+        ):
+            return {
+                "adapter": adapter_name,
+                "conversation_type": "issue",
+                "conversation_id": target_val,
+            }
+    return None
+
+
 def emit_event(
     conf,
     db,
@@ -671,6 +733,7 @@ def emit_event(
     context: dict[str, Any] | None = None,
     loome_root: Path | None = None,
     now_dt: dt.datetime | None = None,
+    only_callback_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate and execute matching callbacks for `event_name` idempotently."""
     if event_name not in EVENTS:
@@ -704,7 +767,7 @@ def emit_event(
         work_pairs: list[tuple[dict[str, Any] | None, list[dict[str, Any]]]] = []
         if target_items:
             for item in target_items:
-                explicit = [validate_callback(c) for c in (item.get("callbacks") or []) if isinstance(c, dict)]
+                explicit = _safe_validate_callbacks(item.get("callbacks"))
                 explicit_ids = {c["id"] for c in explicit}
                 defaults = [
                     c for c in default_callbacks_for(item, delivery_cfg, loome_root=loome_root)
@@ -742,6 +805,8 @@ def emit_event(
                 if event_name not in cb.get("on", []):
                     continue
                 cb_id = cb["id"]
+                if only_callback_ids is not None and cb_id not in only_callback_ids:
+                    continue
                 kind = cb["kind"]
 
                 if kind == "unblock":
@@ -820,6 +885,9 @@ def emit_event(
                                 "links": payload["links"],
                             },
                         }
+                        verified_origin = _verified_issue_origin(
+                            item, adapter_name, target_kind, target_val, loome_root=loome_root,
+                        )
                         draft_res = handoff_drafts.create_draft(
                             sr,
                             adapter=adapter_name,
@@ -833,7 +901,7 @@ def emit_event(
                             intake_id=item.get("_id") or item.get("id"),
                             callback_id=cb_id,
                             event_name=event_name,
-                            channel_origin=prepared.get("channel_origin"),
+                            channel_origin=verified_origin,
                             idempotency_key=idem,
                             handoff_cfg=handoff_cfg,
                             repos=item.get("repos") or [],
@@ -951,6 +1019,7 @@ def list_outbox(
 
 _COMPLETED_ITERATION_STATUSES = ("released", "done")
 _COMPLETED_ITERATION_PHASES = ("released", "completed", "merged")
+_COMPLETION_EVENTS = frozenset(("intake.done", "iteration.merged", "iteration.released", "iteration.completed"))
 
 
 def _completion_state_for_item(db, item: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
@@ -991,24 +1060,55 @@ def _completion_state_for_item(db, item: dict[str, Any]) -> tuple[str | None, di
     return resolved[-1]
 
 
-def _already_covered_adapters(state_root: Path, intake_id: str) -> set[str]:
-    """Adapters that already have a recorded callback outbox entry, draft, or sent receipt for `intake_id`."""
-    covered: set[str] = set()
+def _already_covered_completions(
+    state_root: Path,
+    intake_id: str,
+    *,
+    completion_events: frozenset[str] = _COMPLETION_EVENTS,
+) -> tuple[set[tuple[str, str]], set[str]]:
+    """Return completion-event coverage for `intake_id` as `((adapter, callback_id) pairs, adapter-only set)`.
+
+    Only entries for events in `completion_events` count as covering a completion callback so
+    earlier non-completion drafts (such as `iteration.mr_ready` or `iteration.test_deployed`)
+    never suppress a missing completion callback.
+    """
+    covered_pairs: set[tuple[str, str]] = set()
+    covered_adapters: set[str] = set()
     for e in _read_outbox_unlocked(state_root):
         if (
             e.get("intake_id") == intake_id
             and e.get("kind") == "notify"
             and e.get("adapter")
+            and e.get("event") in completion_events
             and e.get("status") in ("drafted", "executed", "suppressed", "already_sent")
         ):
-            covered.add(str(e["adapter"]))
+            ad = str(e["adapter"])
+            cb_id = e.get("callback_id")
+            if isinstance(cb_id, str) and cb_id:
+                covered_pairs.add((ad, cb_id))
+            else:
+                covered_adapters.add(ad)
     for d in handoff_drafts.list_drafts(state_root, intake_id=intake_id):
-        if d.get("adapter") and d.get("status") in ("pending", "deferred", "sent", "rejected"):
-            covered.add(str(d["adapter"]))
+        if (
+            d.get("adapter")
+            and d.get("event_name") in completion_events
+            and d.get("status") in ("pending", "deferred", "sent", "rejected")
+        ):
+            ad = str(d["adapter"])
+            cb_id = d.get("callback_id")
+            if isinstance(cb_id, str) and cb_id:
+                covered_pairs.add((ad, cb_id))
+            else:
+                covered_adapters.add(ad)
     for r in handoff_drafts.list_sent_receipts(state_root, intake_id=intake_id):
-        if r.get("adapter"):
-            covered.add(str(r["adapter"]))
-    return covered
+        if r.get("adapter") and r.get("event_name") in completion_events:
+            ad = str(r["adapter"])
+            cb_id = r.get("callback_id")
+            if isinstance(cb_id, str) and cb_id:
+                covered_pairs.add((ad, cb_id))
+            else:
+                covered_adapters.add(ad)
+    return covered_pairs, covered_adapters
 
 
 def backfill_completed(
@@ -1055,7 +1155,7 @@ def backfill_completed(
         if event_name is None:
             continue
 
-        explicit = [validate_callback(c) for c in (item.get("callbacks") or []) if isinstance(c, dict)]
+        explicit = _safe_validate_callbacks(item.get("callbacks"))
         explicit_ids = {c["id"] for c in explicit}
         defaults = [
             c for c in default_callbacks_for(item, delivery_cfg, loome_root=loome_root)
@@ -1069,8 +1169,11 @@ def backfill_completed(
             continue
 
         item_id = item.get("_id") or item.get("id")
-        covered_adapters = _already_covered_adapters(sr, item_id)
-        pending_cbs = [c for c in adapter_cbs if c["adapter"] not in covered_adapters]
+        covered_pairs, covered_adapters = _already_covered_completions(sr, item_id)
+        pending_cbs = [
+            c for c in adapter_cbs
+            if (c["adapter"], c["id"]) not in covered_pairs and c["adapter"] not in covered_adapters
+        ]
         if not pending_cbs:
             already_covered.append({
                 **item.get("_numbers", {}),
@@ -1093,8 +1196,11 @@ def backfill_completed(
                 backfill_ctx["verification"] = evidences
 
         payload = build_completion_payload(event_name, item, it_rec, backfill_ctx)
+        selected_cb_ids: set[str] = set()
 
         for cb in pending_cbs:
+            if limit is not None and len(missing) >= limit:
+                break
             adapter_name = cb["adapter"]
             handler = load_callback_handler(adapter_name, loome_root=loome_root)
             prepare_fn = getattr(handler, "prepare_completion", None) if handler is not None else None
@@ -1129,10 +1235,11 @@ def backfill_completed(
                 "status_check": prepared.get("status_check") or {},
             }
             missing.append(entry)
+            selected_cb_ids.add(cb["id"])
             if limit is not None and len(missing) >= limit:
                 break
 
-        if create_drafts and (limit is None or len(drafted) < limit):
+        if create_drafts and selected_cb_ids and (limit is None or len(drafted) < limit):
             res = emit_event(
                 conf, db, sr, event_name,
                 intake_item=item,
@@ -1140,6 +1247,7 @@ def backfill_completed(
                 context=backfill_ctx,
                 loome_root=loome_root,
                 now_dt=now_dt,
+                only_callback_ids=selected_cb_ids,
             )
             for fired_entry in res.get("fired") or []:
                 if fired_entry.get("kind") == "notify" and fired_entry.get("adapter"):

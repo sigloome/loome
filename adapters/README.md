@@ -36,3 +36,6 @@ Existing adapters:
 - `test-runners/`: recipes for `delivery.tests` in project config (naming tests after items, selection commands, count patterns) for common runners; config only, no code. See [test-runners/README.md](test-runners/README.md).
 - `macos/`: platform adapter for autopilot. The `admission/` port reads disk, memory and swap state for `core/workflow/admission.py`; `notify/` sends desktop alerts; `trigger/` provides the launchd job template and managed LaunchAgent lifecycle (`trigger/manager.py`). See [macos/README.md](macos/README.md).
 - An adapter that adds an intake source declares it in `<tool>/intake/channel.json` (`{"source": "<name>"}`); `core/delivery-workflow/delivery.py` reads these.
+- Optional intake and completion callback ports loaded dynamically by `core/delivery-workflow/callbacks.py` and `core/handoff/drafts.py`:
+  - `intake/hooks.py`: `default_callbacks(item) -> list[dict]` parses source refs and returns default human-gated completion callback specs for auto-attach on intake import and retro-resolution on already-imported items.
+  - `callback/handler.py`: `prepare_completion(payload, ...)` renders reviewable completion drafts (comment + status/assignee check) and `deliver(draft, client=..., dry_run=...)` executes confirmed external updates; `handoff/sender.py` delegates `send()` to `deliver()`.

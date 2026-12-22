@@ -25,9 +25,15 @@ def send(
     dry_run: bool = False,
     client: Any = None,
     apply_updates: bool | None = None,
-    workspace_id: str | None = None,
+    workspace_id: str | int | None = None,
+    author: str | None = None,
 ) -> dict[str, Any]:
     """Deliver (or dry-run) a confirmed TAPD issue callback draft."""
     return _load_handler().deliver(
-        draft, client=client, dry_run=dry_run, apply_updates=apply_updates, workspace_id=workspace_id,
+        draft,
+        client=client,
+        dry_run=dry_run,
+        apply_updates=apply_updates,
+        workspace_id=workspace_id,
+        author=author,
     )

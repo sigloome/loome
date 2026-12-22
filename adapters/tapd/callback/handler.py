@@ -235,6 +235,34 @@ def render_comment(
     return title, "\n".join(lines)
 
 
+_COMMENT_ENTRY_TYPES = {
+    "bug": "bug",
+    "story": "stories",
+    "task": "tasks",
+}
+
+
+def _parse_workspace_id(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str) and val.strip().isdigit():
+        num = int(val.strip())
+        return num if num > 0 else None
+    return None
+
+
+def _parse_entity_id(val: Any) -> str:
+    if isinstance(val, bool) or val is None or isinstance(val, (dict, list)):
+        return ""
+    if isinstance(val, int):
+        return str(val) if val > 0 else ""
+    if isinstance(val, str):
+        return val.strip()
+    return ""
+
+
 def prepare_completion(
     payload: dict[str, Any],
     *,
@@ -250,27 +278,40 @@ def prepare_completion(
     it_data = iteration_rec.get("data") if isinstance(iteration_rec, dict) and isinstance(iteration_rec.get("data"), dict) else {}
     ext_refs = list(it_data.get("external_refs") or [])
 
-    target_meta = dict(cb.get("target_meta") or {})
+    raw_tm = cb.get("target_meta")
+    target_meta = dict(raw_tm) if isinstance(raw_tm, dict) else {}
     parsed = parse_tapd_ref(src_item.get("ref") or cb.get("target"), src_item.get("links"), external_refs=ext_refs)
     if parsed is not None:
-        target_meta.setdefault("entity_type", parsed["entity_type"])
-        target_meta.setdefault("entity_id", parsed["entity_id"])
-        if parsed.get("workspace_id") and not target_meta.get("workspace_id"):
+        if not isinstance(target_meta.get("entity_type"), str) or target_meta.get("entity_type", "").strip().lower() not in _COMMENT_ENTRY_TYPES:
+            target_meta["entity_type"] = parsed["entity_type"]
+        if not _parse_entity_id(target_meta.get("entity_id")):
+            target_meta["entity_id"] = parsed["entity_id"]
+        if parsed.get("workspace_id") and _parse_workspace_id(target_meta.get("workspace_id")) is None:
             target_meta["workspace_id"] = parsed["workspace_id"]
         if parsed.get("url") and not target_meta.get("url"):
             target_meta["url"] = parsed["url"]
-    if ctx.get("workspace_id") and not target_meta.get("workspace_id"):
-        target_meta["workspace_id"] = str(ctx["workspace_id"]).strip()
 
-    etype = target_meta.get("entity_type")
-    eid = target_meta.get("entity_id")
-    if not (etype and eid):
+    ws_int = _parse_workspace_id(target_meta.get("workspace_id"))
+    if ws_int is None:
+        ws_int = _parse_workspace_id(ctx.get("workspace_id"))
+    if ws_int is not None:
+        target_meta["workspace_id"] = str(ws_int)
+    else:
+        target_meta.pop("workspace_id", None)
+
+    raw_etype = target_meta.get("entity_type")
+    etype = raw_etype.strip().lower() if isinstance(raw_etype, str) else ""
+    eid = _parse_entity_id(target_meta.get("entity_id"))
+    if etype not in _COMMENT_ENTRY_TYPES or not eid:
         return None
+    target_meta["entity_type"] = etype
+    target_meta["entity_id"] = eid
+
     ws = target_meta.get("workspace_id")
     canonical_target = f"{ws}:{etype}:{eid}" if ws else f"{etype}:{eid}"
 
     current_entity = ctx.get("current_entity") if isinstance(ctx.get("current_entity"), dict) else None
-    status_check = evaluate_status_check(payload, entity_type=str(etype), current_entity=current_entity)
+    status_check = evaluate_status_check(payload, entity_type=etype, current_entity=current_entity)
     title, body = render_comment(payload, status_check, target_meta)
 
     mentions: list[str] = []
@@ -288,12 +329,23 @@ def prepare_completion(
         "mention": mentions,
         "target_meta": target_meta,
         "status_check": status_check,
-        "channel_origin": {
-            "adapter": "tapd",
-            "conversation_type": "issue",
-            "conversation_id": canonical_target,
-        },
     }
+
+
+def _validate_client_tools(client: Any, operations: list[dict[str, Any]]) -> None:
+    if callable(client):
+        return
+    missing = [
+        tool
+        for tool in dict.fromkeys(op["tool"] for op in operations)
+        if not callable(getattr(client, tool, None))
+    ]
+    if missing:
+        tools_str = ", ".join(f"`{t}`" for t in missing)
+        raise HandoffError(
+            f"TAPD client does not support required tool(s): {tools_str}",
+            "client_invalid",
+        )
 
 
 def _invoke_client(client: Any, tool_name: str, arguments: dict[str, Any]) -> Any:
@@ -311,7 +363,8 @@ def deliver(
     client: Any = None,
     dry_run: bool = False,
     apply_updates: bool | None = None,
-    workspace_id: str | None = None,
+    workspace_id: str | int | None = None,
+    author: str | None = None,
 ) -> dict[str, Any]:
     """Deliver a human-confirmed TAPD completion draft (comment + optional status/owner update)."""
     body = str(draft.get("body") or "").strip()
@@ -319,30 +372,54 @@ def deliver(
         raise HandoffError("TAPD completion draft has empty body", "usage")
 
     meta = draft.get("metadata") if isinstance(draft.get("metadata"), dict) else {}
-    target_meta = dict(meta.get("target_meta") or {})
-    if not (target_meta.get("entity_type") and target_meta.get("entity_id")):
+    raw_tm = meta.get("target_meta")
+    target_meta = dict(raw_tm) if isinstance(raw_tm, dict) else {}
+
+    raw_etype = target_meta.get("entity_type")
+    etype = raw_etype.strip().lower() if isinstance(raw_etype, str) else ""
+    eid = _parse_entity_id(target_meta.get("entity_id"))
+    if etype not in _COMMENT_ENTRY_TYPES or not eid:
         parsed = parse_tapd_ref(draft.get("target"))
         if parsed is None:
             raise HandoffError(f"cannot resolve TAPD entity from target {draft.get('target')!r}", "usage")
-        target_meta.update(parsed)
+        etype = etype if etype in _COMMENT_ENTRY_TYPES else parsed["entity_type"]
+        eid = eid or parsed["entity_id"]
+        if parsed.get("workspace_id") and target_meta.get("workspace_id") is None:
+            target_meta["workspace_id"] = parsed["workspace_id"]
 
-    etype = str(target_meta.get("entity_type") or "").strip().lower()
-    eid = str(target_meta.get("entity_id") or "").strip()
-    ws = str(workspace_id or target_meta.get("workspace_id") or "").strip()
-    if etype not in ("bug", "story", "task") or not eid:
+    if etype not in _COMMENT_ENTRY_TYPES or not eid:
         raise HandoffError(f"invalid TAPD target metadata: {target_meta!r}", "usage")
+
+    raw_ws = workspace_id if workspace_id is not None else target_meta.get("workspace_id")
+    ws_int: int | None = None
+    if raw_ws is not None and raw_ws != "":
+        ws_int = _parse_workspace_id(raw_ws)
+        if ws_int is None:
+            raise HandoffError(f"invalid TAPD workspace_id: {raw_ws!r}", "usage")
+
+    resolved_author = next(
+        (
+            str(cand).strip()
+            for cand in (author, meta.get("author"), draft.get("sent_by"), draft.get("created_by"), "loome")
+            if isinstance(cand, str) and cand.strip()
+        ),
+        "loome",
+    )
 
     status_check = meta.get("status_check") if isinstance(meta.get("status_check"), dict) else {}
     proposed = status_check.get("proposed_updates") if isinstance(status_check.get("proposed_updates"), dict) else {}
     should_update = bool(proposed) if apply_updates is None else (bool(apply_updates) and bool(proposed))
 
-    comment_args: dict[str, Any] = {
-        "entry_type": etype,
+    # Align with mcp-server-tapd schemas: `(workspace_id: int, options: {...})`.
+    comment_options: dict[str, Any] = {
+        "entry_type": _COMMENT_ENTRY_TYPES[etype],
         "entry_id": eid,
+        "author": resolved_author,
         "description": body,
     }
-    if ws:
-        comment_args["workspace_id"] = ws
+    comment_args: dict[str, Any] = {"options": comment_options}
+    if ws_int is not None:
+        comment_args["workspace_id"] = ws_int
 
     operations: list[dict[str, Any]] = [{"tool": "create_comments", "arguments": comment_args}]
     update_tool: str | None = None
@@ -350,32 +427,34 @@ def deliver(
     if should_update:
         if etype == "bug":
             update_tool = "update_bug"
-            update_args = {"id": eid}
-            if ws:
-                update_args["workspace_id"] = ws
-            base_len = len(update_args)
-            for key in ("status", "current_owner", "resolution"):
+            update_options: dict[str, Any] = {"id": eid}
+            for key in ("status", "v_status", "current_owner", "resolution"):
                 if key in proposed and proposed[key] not in (None, ""):
-                    update_args[key] = proposed[key]
+                    update_options[key] = proposed[key]
+            if len(update_options) > 1:
+                update_args = {"options": update_options}
+                if ws_int is not None:
+                    update_args["workspace_id"] = ws_int
         else:
             update_tool = "update_story_or_task"
-            update_args = {
+            update_options = {
                 "entity_type": "stories" if etype == "story" else "tasks",
                 "id": eid,
             }
-            if ws:
-                update_args["workspace_id"] = ws
-            base_len = len(update_args)
-            for key in ("status", "owner"):
+            for key in ("status", "v_status", "owner"):
                 if key in proposed and proposed[key] not in (None, ""):
-                    update_args[key] = proposed[key]
-        if update_args is not None and len(update_args) > base_len:
+                    update_options[key] = proposed[key]
+            if len(update_options) > 2:
+                update_args = {"options": update_options}
+                if ws_int is not None:
+                    update_args["workspace_id"] = ws_int
+        if update_args is not None and update_tool is not None:
             operations.append({"tool": update_tool, "arguments": update_args})
         else:
             update_tool = None
             update_args = None
 
-    target_str = f"{ws}:{etype}:{eid}" if ws else f"{etype}:{eid}"
+    target_str = f"{ws_int}:{etype}:{eid}" if ws_int is not None else f"{etype}:{eid}"
     if dry_run:
         return {
             "ok": True,
@@ -387,7 +466,7 @@ def deliver(
             "proposed_updates": proposed,
         }
 
-    if not ws:
+    if ws_int is None:
         raise HandoffError(
             f"TAPD delivery for {target_str} requires workspace_id (set in target_meta, external_refs, or workspace_id=...)",
             "usage",
@@ -397,6 +476,9 @@ def deliver(
             "TAPD callback delivery requires an explicit confirmed client (use TAPD MCP tools or pass client=...)",
             "client_missing",
         )
+
+    # Preflight-validate all required tools before executing any external write.
+    _validate_client_tools(client, operations)
 
     comment_res = _invoke_client(client, "create_comments", comment_args)
     update_res = (
