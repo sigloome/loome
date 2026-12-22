@@ -459,6 +459,49 @@ class TestAC2DualModesAndInvariants(CallbacksArchiveRelayTestBase):
         self.assertEqual(ok_auto["status"], "pending")
         self.assertEqual(ok_auto["mode"], "auto")
 
+        # --mode auto with --trust-zone public_oss MUST fail closed (D-272ef601 invariant).
+        rc, err_pub, _ = self.run_cli(
+            "callbacks", "relay", "enqueue",
+            "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
+            "--body", "Public OSS auto relay attempt", "--mode", "auto", "--trust-zone", "public_oss",
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(err_pub["error"]["code"], "trust_zone_violation")
+
+        # Verified-origin issue relay with allow_origin_targets=True and empty allowed_targets
+        # MUST pass G2 when trust_zone != public_oss (requires trust_zone passed to check_allowlist).
+        cfg_issue = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_issue["delivery"]["handoff"] = {
+            "allow_origin_targets": True,
+            "allowed_targets": {},
+            "relay_adapters": ["gitlab"],
+        }
+        cfg_issue["delivery"]["callbacks"] = {"mode_by_adapter": {"gitlab": "auto"}}
+        self.write_config(cfg_issue)
+        gl_origin_item = self.ok(
+            "intake", "add", "--source", "gitlab", "--ref", "group/proj#77",
+            "--title", "Verified issue relay", "--requester", "bob", "--kind", "chore",
+        )
+        self.ok("intake", "decide", gl_origin_item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        done_origin = self.ok("intake", "complete", gl_origin_item["id"], "--by", "alice", "--result", "Verified issue fix")
+        notify_origin = next(c for c in done_origin["callbacks"] if c["kind"] == "notify")
+        self.assertEqual(notify_origin["status"], "queued")
+        self.assertEqual(notify_origin["target"], "group/proj#77")
+
+        # Direct callback_relay.enqueue also allows verified issue origin when trust_zone != public_oss.
+        direct_issue = callback_relay.enqueue(
+            self.state_root,
+            adapter="gitlab",
+            target_kind="issue",
+            target="group/proj#79",
+            body="Direct verified issue relay",
+            trust_zone="internal_git",
+            channel_origin={"adapter": "gitlab", "conversation_type": "issue", "conversation_id": "group/proj#79"},
+            handoff_cfg={"allow_origin_targets": True, "allowed_targets": {}},
+        )
+        self.assertEqual(direct_issue["status"], "pending")
+        self.assertEqual(direct_issue["target"], "group/proj#79")
+
     def test_relay_fallback_dry_run_and_cross_host_archive_draft_id_enrichment(self) -> None:
         # relay_fallback=True reports relay preview cleanly on --dry-run when adapter_missing.
         hcfg = {

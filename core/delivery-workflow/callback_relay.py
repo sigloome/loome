@@ -303,6 +303,8 @@ def enqueue(
         raise RelayError(f"unknown trust_zone {trust_zone!r}", "usage")
     if mode not in RELAY_MODES:
         raise RelayError(f"invalid relay mode {mode!r}; expected: {', '.join(RELAY_MODES)}", "usage")
+    if mode == "auto" and trust_zone == "public_oss":
+        raise RelayError("auto relay is forbidden for public_oss trust zone", "trust_zone_violation")
     if metadata is not None and not isinstance(metadata, dict):
         raise RelayError("metadata must be a JSON object", "usage")
 
@@ -327,7 +329,8 @@ def enqueue(
 
     # G2: Fail-closed target allowlist check.
     g2 = handoff_drafts.check_allowlist(
-        adapter, target_kind, target, handoff_cfg=handoff_cfg, channel_origin=channel_origin,
+        adapter, target_kind, target, handoff_cfg=handoff_cfg,
+        channel_origin=channel_origin, trust_zone=trust_zone,
     )
     if not g2["allowed"]:
         raise RelayError(
