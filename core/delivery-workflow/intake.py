@@ -1007,6 +1007,12 @@ class Intake:
             sv = subject_version.strip()
             item["subject_version"] = sv
             item["seen_versions"] = [sv]
+        # Auto-attach source adapter default callbacks (e.g. issue completion drafts) without duplicating explicit IDs.
+        explicit_cb_ids = {c["id"] for c in callbacks_list}
+        for acb in callbacks_mod.adapter_default_callbacks(item):
+            if acb["id"] not in explicit_cb_ids:
+                callbacks_list.append(acb)
+                explicit_cb_ids.add(acb["id"])
         matched = apply_rules(item, self.rules, at=received)
         # Shared deterministic key: JSON array is injective and safe as a POSIX CLI argument.
         det_key = json.dumps([self.project or "", a.source, a.ref], ensure_ascii=False, separators=(",", ":"))

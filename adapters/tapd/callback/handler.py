@@ -1,0 +1,423 @@
+"""TAPD completion callback handler (comment rendering, status/owner check, confirmed delivery).
+
+By default, completion callbacks produce a human-gated `core/handoff` draft (`mode: "draft"`).
+External writes (posting TAPD comments or updating bug/story/task status & owner) run ONLY when
+`deliver()` is invoked after explicit human confirmation via `core/handoff/drafts.py:send_draft`.
+
+Python standard library only.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+LOOME_ROOT = HERE.parents[2]
+if str(LOOME_ROOT) not in sys.path:
+    sys.path.insert(0, str(LOOME_ROOT))
+
+from core.handoff.drafts import HandoffError  # noqa: E402
+
+
+def _load_intake_hooks():
+    hooks_path = HERE.parent / "intake" / "hooks.py"
+    spec = importlib.util.spec_from_file_location("loome_tapd_intake_hooks", hooks_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {hooks_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_HOOKS = _load_intake_hooks()
+CALLBACK_ID = _HOOKS.CALLBACK_ID
+COMPLETION_EVENTS = _HOOKS.COMPLETION_EVENTS
+parse_tapd_ref = _HOOKS.parse_tapd_ref
+default_callbacks = _HOOKS.default_callbacks
+
+
+def _owner_name(val: Any) -> str | None:
+    if isinstance(val, str) and val.strip():
+        # TAPD owner fields may be semicolon-separated; pick first non-empty token.
+        parts = [p.strip() for p in val.split(";") if p.strip()]
+        return parts[0] if parts else None
+    return None
+
+
+def evaluate_status_check(
+    payload: dict[str, Any],
+    *,
+    entity_type: str = "story",
+    current_entity: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate TAPD status & owner transition for a bug, story, or task."""
+    event = str(payload.get("event") or "")
+    item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+    ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+    cur = current_entity if isinstance(current_entity, dict) else (
+        ctx.get("current_entity") if isinstance(ctx.get("current_entity"), dict) else {}
+    )
+
+    etype = str(entity_type or "story").lower()
+    default_status = {"bug": "new", "task": "open", "story": "planning"}.get(etype, "open")
+    current_status = str(cur.get("status") or ctx.get("current_status") or default_status).strip()
+    tester = (
+        _owner_name(ctx.get("tester"))
+        or _owner_name(cur.get("te"))
+        or _owner_name(cur.get("reporter"))
+        or _owner_name(item.get("requester"))
+    )
+    end_states = {str(s).strip() for s in (ctx.get("workflow_end_states") or ("closed", "done", "rejected"))}
+    allowed_transitions = ctx.get("allowed_transitions")
+    allowed_set = (
+        {str(s).strip() for s in allowed_transitions if str(s).strip()}
+        if isinstance(allowed_transitions, list)
+        else None
+    )
+
+    suggested_status = current_status
+    suggested_assignee: str | None = None
+    proposed_updates: dict[str, Any] = {}
+    status_reason = "No TAPD status change needed; post update comment."
+
+    if etype == "bug":
+        if event in ("iteration.released", "iteration.completed") and ctx.get("verified") is True:
+            suggested_status = "closed"
+            if current_status != "closed":
+                proposed_updates["status"] = "closed"
+                status_reason = "Bug fix released and verified; propose closing TAPD bug."
+            else:
+                status_reason = "TAPD bug is already closed; post completion comment only."
+        elif event in ("intake.done", "iteration.accepted", "iteration.merged", "iteration.test_deployed", "iteration.released", "iteration.completed"):
+            suggested_status = "resolved"
+            suggested_assignee = tester
+            if current_status not in ("resolved", "verified", "closed"):
+                proposed_updates["status"] = "resolved"
+            if tester:
+                proposed_updates["current_owner"] = tester
+            status_reason = "Bug fix is ready for verification; propose marking TAPD bug `resolved` and assigning tester."
+        elif event == "iteration.mr_ready":
+            suggested_status = "in_progress"
+            if current_status in ("new", "reopened"):
+                proposed_updates["status"] = "in_progress"
+            status_reason = "MR is ready for review; keep TAPD bug in progress until merged and verified."
+
+    elif etype == "task":
+        # TAPD tasks use open / progressing / done (adapters/tapd/requirements/provider.md).
+        if event in ("intake.done", "iteration.accepted", "iteration.merged", "iteration.released", "iteration.completed"):
+            suggested_status = "done"
+            if current_status != "done":
+                proposed_updates["status"] = "done"
+                status_reason = f"Task work verified on `{event}`; propose marking TAPD task `done`."
+            else:
+                status_reason = "TAPD task is already `done`; post completion comment only."
+        elif event in ("iteration.mr_ready", "iteration.test_deployed"):
+            suggested_status = "progressing"
+            if current_status == "open":
+                proposed_updates["status"] = "progressing"
+            status_reason = "Task work is in review/test; keep TAPD task `progressing` until accepted."
+
+    else:  # story
+        explicit_target = str(ctx.get("target_status")).strip() if ctx.get("target_status") else None
+        if event in ("intake.done", "iteration.released", "iteration.completed"):
+            suggested_status = explicit_target or ("done" if ctx.get("verified") is True else "resolved")
+            if current_status not in end_states and current_status != suggested_status:
+                proposed_updates["status"] = suggested_status
+                status_reason = f"Story reached `{event}`; propose transitioning TAPD story from `{current_status}` to `{suggested_status}` (verify workflow transitions)."
+            else:
+                status_reason = f"TAPD story is already `{current_status}`; post completion comment only."
+        elif event == "iteration.test_deployed":
+            suggested_status = explicit_target or "testing"
+            suggested_assignee = tester
+            if current_status not in end_states and current_status != suggested_status:
+                proposed_updates["status"] = suggested_status
+            if tester:
+                proposed_updates["owner"] = tester
+            status_reason = "Deployed to test; propose moving TAPD story to `testing` and assigning tester."
+        elif event == "iteration.merged":
+            suggested_status = explicit_target or "resolved"
+            suggested_assignee = tester
+            if current_status not in end_states and current_status != suggested_status:
+                proposed_updates["status"] = suggested_status
+            if tester:
+                proposed_updates["owner"] = tester
+            status_reason = "MR merged; propose moving TAPD story to `resolved` for verification."
+        elif event in ("iteration.mr_ready", "iteration.accepted"):
+            suggested_status = explicit_target or "developing"
+            if current_status not in end_states and current_status != suggested_status:
+                proposed_updates["status"] = suggested_status
+            status_reason = f"Work reached `{event}`; verify TAPD story status (`{current_status}` -> `{suggested_status}`) before moving to test/done."
+
+    # Respect explicit workflow transition list when supplied.
+    if allowed_set is not None and "status" in proposed_updates and proposed_updates["status"] not in allowed_set:
+        blocked_target = proposed_updates.pop("status")
+        status_reason = (
+            f"Suggested status `{blocked_target}` is not in allowed workflow transitions "
+            f"({', '.join(sorted(allowed_set))}); review manually."
+        )
+
+    return {
+        "entity_type": etype,
+        "current_status": current_status,
+        "suggested_status": suggested_status,
+        "suggested_assignee": suggested_assignee,
+        "status_reason": status_reason,
+        "needs_status_change": bool(proposed_updates),
+        "proposed_updates": proposed_updates,
+    }
+
+
+def render_comment(
+    payload: dict[str, Any],
+    status_check: dict[str, Any],
+    target_meta: dict[str, Any],
+) -> tuple[str, str]:
+    """Render the TAPD completion comment body and title."""
+    event = str(payload.get("event") or "completed")
+    item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+    it_info = payload.get("iteration") if isinstance(payload.get("iteration"), dict) else None
+    links = payload.get("links") if isinstance(payload.get("links"), dict) else {}
+    verification = payload.get("verification") if isinstance(payload.get("verification"), list) else []
+
+    etype = target_meta.get("entity_type") or "story"
+    eid = target_meta.get("entity_id") or ""
+    ws = target_meta.get("workspace_id")
+    ref_display = f"{ws}:{etype}:{eid}" if ws else f"{etype}:{eid}"
+    title = f"[{event}] TAPD {ref_display}: {item.get('title') or ''}".strip()
+
+    lines = [
+        f"### Completion Update (`{event}`)",
+        "",
+        f"- **Work Item**: {item.get('label') or ''} — {item.get('title') or ''}".strip(),
+        f"- **TAPD Entity**: `{ref_display}`",
+        f"- **Summary**: {payload.get('summary') or 'Completed.'}",
+    ]
+    if it_info:
+        lines.append(f"- **Iteration**: {it_info.get('label') or it_info.get('id')} (phase: {it_info.get('phase') or '-'})")
+
+    link_lines: list[str] = []
+    for mr in links.get("mr_urls") or []:
+        link_lines.append(f"- MR: {mr}")
+    if links.get("branch"):
+        branch_str = f"`{links['branch']}`"
+        if links.get("base"):
+            branch_str += f" (base: `{links['base']}`)"
+        link_lines.append(f"- Branch: {branch_str}")
+    if links.get("commit"):
+        link_lines.append(f"- Commit: `{links['commit']}`")
+    if link_lines:
+        lines.extend(["", "#### References", *link_lines])
+
+    lines.extend(["", "#### Verification"])
+    if verification:
+        lines.extend(f"- {v}" for v in verification)
+    else:
+        lines.append("- No automated verification log attached in callback context.")
+
+    lines.extend([
+        "",
+        "#### Status & Owner Check",
+        f"- Current status: `{status_check.get('current_status') or '-'}`",
+        f"- Suggested status: `{status_check.get('suggested_status') or '-'}`",
+        f"- Suggested owner: `{status_check.get('suggested_assignee') or '(unchanged)'}`",
+        f"- Reason: {status_check.get('status_reason') or ''}",
+    ])
+    proposed = status_check.get("proposed_updates") or {}
+    if proposed:
+        parts = [f"`{k}={v}`" for k, v in proposed.items()]
+        lines.append(f"- Proposed updates (requires confirmation): {', '.join(parts)}")
+    else:
+        lines.append("- Proposed updates: comment only (no status/owner change).")
+
+    return title, "\n".join(lines)
+
+
+def prepare_completion(
+    payload: dict[str, Any],
+    *,
+    callback: dict[str, Any] | None = None,
+    item: dict[str, Any] | None = None,
+    iteration_rec: dict[str, Any] | None = None,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve TAPD target metadata, evaluate status/owner check, and render a reviewable draft."""
+    cb = callback if isinstance(callback, dict) else {}
+    src_item = item if isinstance(item, dict) else (payload.get("item") if isinstance(payload.get("item"), dict) else {})
+    ctx = context if isinstance(context, dict) else (payload.get("context") if isinstance(payload.get("context"), dict) else {})
+    it_data = iteration_rec.get("data") if isinstance(iteration_rec, dict) and isinstance(iteration_rec.get("data"), dict) else {}
+    ext_refs = list(it_data.get("external_refs") or [])
+
+    target_meta = dict(cb.get("target_meta") or {})
+    parsed = parse_tapd_ref(src_item.get("ref") or cb.get("target"), src_item.get("links"), external_refs=ext_refs)
+    if parsed is not None:
+        target_meta.setdefault("entity_type", parsed["entity_type"])
+        target_meta.setdefault("entity_id", parsed["entity_id"])
+        if parsed.get("workspace_id") and not target_meta.get("workspace_id"):
+            target_meta["workspace_id"] = parsed["workspace_id"]
+        if parsed.get("url") and not target_meta.get("url"):
+            target_meta["url"] = parsed["url"]
+    if ctx.get("workspace_id") and not target_meta.get("workspace_id"):
+        target_meta["workspace_id"] = str(ctx["workspace_id"]).strip()
+
+    etype = target_meta.get("entity_type")
+    eid = target_meta.get("entity_id")
+    if not (etype and eid):
+        return None
+    ws = target_meta.get("workspace_id")
+    canonical_target = f"{ws}:{etype}:{eid}" if ws else f"{etype}:{eid}"
+
+    current_entity = ctx.get("current_entity") if isinstance(ctx.get("current_entity"), dict) else None
+    status_check = evaluate_status_check(payload, entity_type=str(etype), current_entity=current_entity)
+    title, body = render_comment(payload, status_check, target_meta)
+
+    mentions: list[str] = []
+    for candidate in (status_check.get("suggested_assignee"), _owner_name(src_item.get("requester"))):
+        if candidate and candidate not in mentions:
+            mentions.append(candidate)
+
+    return {
+        "adapter": "tapd",
+        "target_kind": cb.get("target_kind") or "issue",
+        "target": canonical_target,
+        "trust_zone": cb.get("trust_zone") or "internal_git",
+        "title": title,
+        "body": body,
+        "mention": mentions,
+        "target_meta": target_meta,
+        "status_check": status_check,
+        "channel_origin": {
+            "adapter": "tapd",
+            "conversation_type": "issue",
+            "conversation_id": canonical_target,
+        },
+    }
+
+
+def _invoke_client(client: Any, tool_name: str, arguments: dict[str, Any]) -> Any:
+    if callable(client):
+        return client(tool_name, arguments)
+    method = getattr(client, tool_name, None)
+    if callable(method):
+        return method(**arguments)
+    raise HandoffError(f"TAPD client does not support `{tool_name}`", "client_invalid")
+
+
+def deliver(
+    draft: dict[str, Any],
+    *,
+    client: Any = None,
+    dry_run: bool = False,
+    apply_updates: bool | None = None,
+    workspace_id: str | None = None,
+) -> dict[str, Any]:
+    """Deliver a human-confirmed TAPD completion draft (comment + optional status/owner update)."""
+    body = str(draft.get("body") or "").strip()
+    if not body:
+        raise HandoffError("TAPD completion draft has empty body", "usage")
+
+    meta = draft.get("metadata") if isinstance(draft.get("metadata"), dict) else {}
+    target_meta = dict(meta.get("target_meta") or {})
+    if not (target_meta.get("entity_type") and target_meta.get("entity_id")):
+        parsed = parse_tapd_ref(draft.get("target"))
+        if parsed is None:
+            raise HandoffError(f"cannot resolve TAPD entity from target {draft.get('target')!r}", "usage")
+        target_meta.update(parsed)
+
+    etype = str(target_meta.get("entity_type") or "").strip().lower()
+    eid = str(target_meta.get("entity_id") or "").strip()
+    ws = str(workspace_id or target_meta.get("workspace_id") or "").strip()
+    if etype not in ("bug", "story", "task") or not eid:
+        raise HandoffError(f"invalid TAPD target metadata: {target_meta!r}", "usage")
+
+    status_check = meta.get("status_check") if isinstance(meta.get("status_check"), dict) else {}
+    proposed = status_check.get("proposed_updates") if isinstance(status_check.get("proposed_updates"), dict) else {}
+    should_update = bool(proposed) if apply_updates is None else (bool(apply_updates) and bool(proposed))
+
+    comment_args: dict[str, Any] = {
+        "entry_type": etype,
+        "entry_id": eid,
+        "description": body,
+    }
+    if ws:
+        comment_args["workspace_id"] = ws
+
+    operations: list[dict[str, Any]] = [{"tool": "create_comments", "arguments": comment_args}]
+    update_tool: str | None = None
+    update_args: dict[str, Any] | None = None
+    if should_update:
+        if etype == "bug":
+            update_tool = "update_bug"
+            update_args = {"id": eid}
+            if ws:
+                update_args["workspace_id"] = ws
+            base_len = len(update_args)
+            for key in ("status", "current_owner", "resolution"):
+                if key in proposed and proposed[key] not in (None, ""):
+                    update_args[key] = proposed[key]
+        else:
+            update_tool = "update_story_or_task"
+            update_args = {
+                "entity_type": "stories" if etype == "story" else "tasks",
+                "id": eid,
+            }
+            if ws:
+                update_args["workspace_id"] = ws
+            base_len = len(update_args)
+            for key in ("status", "owner"):
+                if key in proposed and proposed[key] not in (None, ""):
+                    update_args[key] = proposed[key]
+        if update_args is not None and len(update_args) > base_len:
+            operations.append({"tool": update_tool, "arguments": update_args})
+        else:
+            update_tool = None
+            update_args = None
+
+    target_str = f"{ws}:{etype}:{eid}" if ws else f"{etype}:{eid}"
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "adapter": "tapd",
+            "target": target_str,
+            "operations": operations,
+            "comment_body": body,
+            "proposed_updates": proposed,
+        }
+
+    if not ws:
+        raise HandoffError(
+            f"TAPD delivery for {target_str} requires workspace_id (set in target_meta, external_refs, or workspace_id=...)",
+            "usage",
+        )
+    if client is None:
+        raise HandoffError(
+            "TAPD callback delivery requires an explicit confirmed client (use TAPD MCP tools or pass client=...)",
+            "client_missing",
+        )
+
+    comment_res = _invoke_client(client, "create_comments", comment_args)
+    update_res = (
+        _invoke_client(client, update_tool, update_args)
+        if (update_tool is not None and update_args is not None)
+        else None
+    )
+
+    external_ref = None
+    if isinstance(comment_res, dict):
+        external_ref = comment_res.get("id") or comment_res.get("comment_id") or comment_res.get("url")
+        if external_ref is not None:
+            external_ref = str(external_ref)
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "adapter": "tapd",
+        "target": target_str,
+        "operations": operations,
+        "comment_result": comment_res,
+        "update_result": update_res,
+        "external_ref": external_ref or target_str,
+    }

@@ -2245,7 +2245,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               intake_repro: Callable[[str, dict], Any] | None = None,
               self_apply: Callable[[str, str], dict | None] | None = None,
               accept: Callable[[str, str, str, str], dict | None] | None = None,
-              sched_cfg: dict | None = None, now: dt.datetime | None = None) -> None:
+              sched_cfg: dict | None = None, now: dt.datetime | None = None,
+              on_completed: Callable[[str, str, dict], Any] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
     committed. A ready branch of loome's own repository is applied by `self_apply`
@@ -2314,9 +2315,38 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         if applied.get("safety_paths"):
                             notes = {**notes, "safety_paths": applied["safety_paths"]}
                         out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"], **notes})
+                        if on_completed is not None:
+                            try:
+                                on_completed(ap["item"]["id"], "iteration.merged", {
+                                    "run_id": row["run_id"],
+                                    "repo": ap.get("repo"),
+                                    "branch": row.get("branch"),
+                                    "base": ap.get("base"),
+                                    "sha": applied.get("sha"),
+                                    "review": applied.get("review"),
+                                    "summary": (ap.get("outcome") or {}).get("summary"),
+                                    "verification": [v for v in [applied.get("check"), applied.get("review")] if v],
+                                    "verified": True,
+                                })
+                            except Exception:  # noqa: BLE001 - a callback issue never blocks autopilot completion
+                                pass
                     elif accepted is not None and accepted.get("ok"):
                         ap["accepted"] = "agent"
                         out["accepted"].append({"run_id": row["run_id"], "review": accepted.get("review")})
+                        if on_completed is not None:
+                            try:
+                                on_completed(ap["item"]["id"], "iteration.accepted", {
+                                    "run_id": row["run_id"],
+                                    "repo": ap.get("repo"),
+                                    "branch": row.get("branch"),
+                                    "base": ap.get("base"),
+                                    "review": accepted.get("review"),
+                                    "summary": (ap.get("outcome") or {}).get("summary"),
+                                    "verification": [v for v in [accepted.get("review")] if v],
+                                    "verified": True,
+                                })
+                            except Exception:  # noqa: BLE001 - a callback issue never blocks autopilot completion
+                                pass
                     else:
                         opened.append(items.h4(row, ap["repo"], ap["base"], applied, folder, accepted,
                                                ap["outcome"])["id"])
@@ -2426,7 +2456,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          intake_only: str | None = None,
          intake_label: Callable[[str], str | None] | None = None,
          self_apply: Callable[[str, str], dict | None] | None = None,
-         accept: Callable[[str, str, str, str], dict | None] | None = None) -> dict:
+         accept: Callable[[str, str, str, str], dict | None] | None = None,
+         on_completed: Callable[[str, str, dict], Any] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -2441,7 +2472,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
             return {"busy": True, "message": "another tick running"}
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
                      resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
-                     self_apply, accept)
+                     self_apply, accept, on_completed)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -2518,7 +2549,7 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
 
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
           intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
-          self_apply=None, accept=None) -> dict:
+          self_apply=None, accept=None, on_completed=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
@@ -2582,7 +2613,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
-        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed)
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)

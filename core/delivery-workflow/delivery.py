@@ -389,6 +389,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--intake", help="intake ref")
     s.add_argument("--iteration", help="iteration ref")
     s.add_argument("--context", help="JSON (or @file) event context")
+    s = cbsub.add_parser("backfill", help="inventory or draft completion callbacks for previously completed external items")
+    s.add_argument("--source", action="append", help="filter by intake source (repeatable)")
+    s.add_argument("--limit", type=int, help="maximum number of missing items to process")
+    s.add_argument("--draft", action="store_true", help="create reviewable handoff drafts for missing items (default is dry-run)")
+    s.add_argument("--apply", action="store_true", help="alias for --draft: create reviewable handoff drafts (never auto-sends)")
 
     gp = sub.add_parser("gate", help="stage gates (docs/stages.md)")
     gsub = gp.add_subparsers(dest="gcmd", required=True)
@@ -1095,7 +1100,10 @@ def advance(conf, db, a):
     sr = cfg.state_root()
     if sr is not None and ev_name in callbacks_mod.EVENTS:
         full_rec = db.get(rec["id"])
-        cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, iteration_rec=full_rec)
+        adv_ctx = {"phase": a.phase, "by": a.by}
+        if entry.get("evidence"):
+            adv_ctx["evidence"] = entry["evidence"]
+        cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, iteration_rec=full_rec, context=adv_ctx)
         if cb_res.get("fired"):
             res["callbacks"] = cb_res["fired"]
     return res
@@ -1917,6 +1925,13 @@ def run(a):
             raise callbacks_mod.CallbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
         if a.cbcmd == "list":
             return callbacks_mod.list_outbox(sr, intake_id=a.intake_id, status=a.status, event_name=a.event), warnings
+        if a.cbcmd == "backfill":
+            return callbacks_mod.backfill_completed(
+                conf, db, sr,
+                sources=a.source,
+                limit=a.limit,
+                create_drafts=bool(a.draft or a.apply),
+            ), warnings
         intake_item = None
         iteration_rec = None
         if a.intake:
@@ -2289,9 +2304,28 @@ def autopilot_hooks(a) -> dict:
         p = project()
         return acceptance.for_tick(p["conf"], data_mod.Data(a.db), item_id, repo, branch, base)
 
+    def on_completed(item_id: str, event_name: str, ctx: dict) -> dict | None:
+        sr_cb = cfg.state_root()
+        if sr_cb is None or event_name not in callbacks_mod.EVENTS:
+            return None
+        p = project()
+        db_cb = data_mod.Data(a.db)
+        item, _ = p["q"].load(item_id)
+        it_rec = None
+        work_items = item.get("work_items") or []
+        if work_items:
+            try:
+                it_rec = db_cb.get(work_items[-1])
+            except data_mod.DataError:
+                it_rec = None
+        return callbacks_mod.emit_event(
+            p["conf"], db_cb, sr_cb, event_name,
+            intake_item=item, iteration_rec=it_rec, context=ctx,
+        )
+
     return {"intake_ready": ready, "intake_start": start, "resolve_repo": repo_path,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro, "intake_label": label,
-            "self_apply": self_apply_mod.for_tick, "accept": accept}
+            "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed}
 
 
 def run_control(a):

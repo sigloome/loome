@@ -20,8 +20,10 @@ from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -51,10 +53,12 @@ EVENTS = (
     "iteration.completed",
 )
 CALLBACK_KINDS = ("notify", "loop", "unblock")
+CALLBACK_MODES = ("draft",)
 LOOP_ACTIONS = ("record_fixed_in", "promote_decisions_preview", "checks_sync_hint")
 CALLBACKS_DIRNAME = "callbacks"
 OUTBOX_FILE = "outbox.jsonl"
 LOCK_FILE = ".lock"
+_SAFE_ADAPTER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
 class CallbackError(ValueError):
@@ -172,6 +176,31 @@ def validate_callback(spec: Any) -> dict[str, Any]:
         if tz not in handoff_routing.TRUST_ZONES:
             raise CallbackError(f"unknown trust_zone {tz!r}", "usage")
         out["trust_zone"] = tz
+        if isinstance(spec.get("adapter"), str) and spec["adapter"].strip():
+            adapter_name = spec["adapter"].strip()
+            if not _SAFE_ADAPTER_RE.fullmatch(adapter_name):
+                raise CallbackError(f"invalid callback adapter {adapter_name!r}", "usage")
+            out["adapter"] = adapter_name
+        if spec.get("target_kind") is not None:
+            tk = spec.get("target_kind")
+            if not isinstance(tk, str) or tk not in handoff_drafts.TARGET_KINDS:
+                raise CallbackError(
+                    f"callback target_kind must be one of: {', '.join(handoff_drafts.TARGET_KINDS)}",
+                    "usage",
+                )
+            out["target_kind"] = tk
+        if spec.get("target_meta") is not None:
+            if not isinstance(spec["target_meta"], dict):
+                raise CallbackError("callback target_meta must be a JSON object", "usage")
+            out["target_meta"] = dict(spec["target_meta"])
+        if spec.get("mode") is not None:
+            mode = spec.get("mode")
+            if not isinstance(mode, str) or mode not in CALLBACK_MODES:
+                raise CallbackError(
+                    f"callback mode must be one of: {', '.join(CALLBACK_MODES)}",
+                    "usage",
+                )
+            out["mode"] = mode
         if isinstance(spec.get("gate"), str) and spec["gate"].strip():
             out["gate"] = spec["gate"].strip()
         if isinstance(spec.get("template"), str) and spec["template"].strip():
@@ -220,8 +249,185 @@ def _default_matches(rule: dict[str, Any], item: dict[str, Any]) -> bool:
     return True
 
 
-def default_callbacks_for(item: dict[str, Any], delivery_cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Build default callbacks for an intake item from project config + core defaults."""
+def _load_adapter_module(rel_parts: tuple[str, ...], module_name: str, loome_root: Path | None = None):
+    """Safely load a Python module under `adapters/` without naming any specific adapter in core."""
+    base = Path(loome_root or LOOME_ROOT)
+    path = base.joinpath(*rel_parts)
+    if path.is_symlink() or not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_callback_handler(adapter: str, loome_root: Path | None = None):
+    """Dynamically load `adapters/<adapter>/callback/handler.py` when present."""
+    if not isinstance(adapter, str) or not _SAFE_ADAPTER_RE.fullmatch(adapter.strip()):
+        return None
+    name = adapter.strip()
+    return _load_adapter_module(
+        ("adapters", name, "callback", "handler.py"),
+        f"loome_adapter_callback_{name}",
+        loome_root=loome_root,
+    )
+
+
+def load_intake_hooks(source: str, loome_root: Path | None = None):
+    """Dynamically load `adapters/<source>/intake/hooks.py`, else `adapters/<source>/callback/handler.py`."""
+    if not isinstance(source, str) or not _SAFE_ADAPTER_RE.fullmatch(source.strip()):
+        return None
+    name = source.strip()
+    mod = _load_adapter_module(
+        ("adapters", name, "intake", "hooks.py"),
+        f"loome_adapter_intake_hooks_{name}",
+        loome_root=loome_root,
+    )
+    if mod is not None:
+        return mod
+    return load_callback_handler(name, loome_root=loome_root)
+
+
+def adapter_default_callbacks(
+    item: dict[str, Any],
+    *,
+    loome_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Ask the item's source adapter for default completion callbacks (for auto-attach and retro-resolution)."""
+    source = item.get("source")
+    hooks = load_intake_hooks(source, loome_root=loome_root) if isinstance(source, str) else None
+    if hooks is None:
+        return []
+    fn = getattr(hooks, "default_callbacks", None)
+    if not callable(fn):
+        return []
+    raw_list = fn(item) or []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in raw_list:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            norm = validate_callback(raw)
+        except CallbackError:
+            continue
+        if norm["id"] not in seen:
+            seen.add(norm["id"])
+            out.append(norm)
+    return out
+
+
+def build_completion_payload(
+    event_name: str,
+    item: dict[str, Any],
+    iteration_rec: dict[str, Any] | None = None,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a platform-agnostic structured completion payload for adapter callback handlers."""
+    ctx = dict(context) if isinstance(context, dict) else {}
+    item_id = item.get("_id") or item.get("id")
+    item_alias = item.get("_alias") or item.get("alias")
+    item_label = label({**item.get("_numbers", {}), "id": item_id, "alias": item_alias})
+
+    it_info: dict[str, Any] | None = None
+    if isinstance(iteration_rec, dict):
+        it_data = iteration_rec.get("data") or {}
+        it_info = {
+            "id": iteration_rec.get("id"),
+            "alias": iteration_rec.get("alias"),
+            "label": label(iteration_rec),
+            "title": it_data.get("title"),
+            "phase": it_data.get("phase"),
+            "status": it_data.get("status"),
+            "work_type": it_data.get("work_type"),
+            "repos": list(it_data.get("repos") or []),
+            "external_refs": list(it_data.get("external_refs") or []),
+        }
+
+    summary = (
+        ctx.get("summary")
+        or item.get("result")
+        or ctx.get("note")
+        or (f"Completed {item_label}: {item.get('title') or ''}".strip())
+    )
+
+    verification: list[str] = []
+    raw_ver = ctx.get("verification")
+    if isinstance(raw_ver, str) and raw_ver.strip():
+        verification.append(raw_ver.strip())
+    elif isinstance(raw_ver, list):
+        verification.extend(str(v).strip() for v in raw_ver if str(v).strip())
+    for key in ("tests", "test_summary", "evidence", "review"):
+        val = ctx.get(key)
+        if isinstance(val, str) and val.strip() and val.strip() not in verification:
+            verification.append(val.strip())
+    repro = item.get("repro")
+    if isinstance(repro, dict) and isinstance(repro.get("evidence"), str) and repro["evidence"].strip():
+        entry = f"Repro verified: {repro['evidence'].strip()}"
+        if entry not in verification:
+            verification.append(entry)
+
+    mr_urls: list[str] = []
+    if isinstance(ctx.get("mr_url"), str) and ctx["mr_url"].strip():
+        mr_urls.append(ctx["mr_url"].strip())
+    if isinstance(ctx.get("mr_urls"), list):
+        for u in ctx["mr_urls"]:
+            if isinstance(u, str) and u.strip() and u.strip() not in mr_urls:
+                mr_urls.append(u.strip())
+
+    links_info = {
+        "mr_urls": mr_urls,
+        "branch": ctx.get("branch"),
+        "base": ctx.get("base"),
+        "commit": ctx.get("sha") or ctx.get("commit"),
+        "repo": ctx.get("repo"),
+        "item_links": list(item.get("links") or []),
+    }
+
+    return {
+        "event": event_name,
+        "item": {
+            "id": item_id,
+            "alias": item_alias,
+            "label": item_label,
+            "title": item.get("title") or "",
+            "kind": item.get("kind"),
+            "source": item.get("source"),
+            "ref": item.get("ref"),
+            "status": item.get("status"),
+            "priority": item.get("priority"),
+            "requester": item.get("requester"),
+            "assignee": item.get("assignee"),
+            "repos": list(item.get("repos") or []),
+            "links": list(item.get("links") or []),
+            "result": item.get("result"),
+            "done_at": item.get("done_at"),
+            "fixed_in": item.get("fixed_in"),
+        },
+        "iteration": it_info,
+        "summary": str(summary).strip(),
+        "verification": verification,
+        "links": {k: v for k, v in links_info.items() if v not in (None, [], "")},
+        "context": ctx,
+        "status_check": {
+            "current_status": ctx.get("current_status"),
+            "suggested_status": None,
+            "suggested_assignee": None,
+            "status_reason": None,
+            "proposed_updates": {},
+        },
+    }
+
+
+def default_callbacks_for(
+    item: dict[str, Any],
+    delivery_cfg: dict[str, Any] | None = None,
+    *,
+    loome_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Build default callbacks for an intake item from project config, source adapter, and core defaults."""
     cfg = delivery_cfg if isinstance(delivery_cfg, dict) else {}
     cb_cfg = cfg.get("callbacks") if isinstance(cfg.get("callbacks"), dict) else {}
     out: list[dict[str, Any]] = []
@@ -239,6 +445,12 @@ def default_callbacks_for(item: dict[str, Any], delivery_cfg: dict[str, Any] | N
         if norm["id"] not in seen_ids:
             seen_ids.add(norm["id"])
             out.append(norm)
+
+    # Source adapter defaults (auto-resolves already-imported items that lack stored callbacks).
+    for acb in adapter_default_callbacks(item, loome_root=loome_root):
+        if acb["id"] not in seen_ids:
+            seen_ids.add(acb["id"])
+            out.append(acb)
 
     # Built-in defaults when not overridden by config.
     builtins: list[dict[str, Any]] = [
@@ -457,6 +669,7 @@ def emit_event(
     intake_item: dict[str, Any] | None = None,
     iteration_rec: dict[str, Any] | None = None,
     context: dict[str, Any] | None = None,
+    loome_root: Path | None = None,
     now_dt: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Evaluate and execute matching callbacks for `event_name` idempotently."""
@@ -493,7 +706,10 @@ def emit_event(
             for item in target_items:
                 explicit = [validate_callback(c) for c in (item.get("callbacks") or []) if isinstance(c, dict)]
                 explicit_ids = {c["id"] for c in explicit}
-                defaults = [c for c in default_callbacks_for(item, delivery_cfg) if c["id"] not in explicit_ids]
+                defaults = [
+                    c for c in default_callbacks_for(item, delivery_cfg, loome_root=loome_root)
+                    if c["id"] not in explicit_ids
+                ]
                 work_pairs.append((item, explicit + defaults))
         elif iteration_rec is not None:
             work_pairs.append((None, [
@@ -569,6 +785,91 @@ def emit_event(
                     fired.append(entry)
 
                 elif kind == "notify" and item is not None:
+                    if cb.get("adapter"):
+                        adapter_name = cb["adapter"]
+                        handler = load_callback_handler(adapter_name, loome_root=loome_root)
+                        prepare_fn = getattr(handler, "prepare_completion", None) if handler is not None else None
+                        if not callable(prepare_fn):
+                            continue
+                        payload = build_completion_payload(event_name, item, iteration_rec, context)
+                        prepared = prepare_fn(
+                            payload,
+                            callback=cb,
+                            item=item,
+                            iteration_rec=iteration_rec,
+                            context=context,
+                        )
+                        if not isinstance(prepared, dict) or prepared.get("skip"):
+                            continue
+                        target_kind = prepared.get("target_kind") or cb.get("target_kind") or "issue"
+                        target_val = str(prepared.get("target") or cb.get("target") or "").strip()
+                        if not target_val:
+                            continue
+                        idem = f"{event_name}:{scope_id}:{cb_id}:{adapter_name}:{target_val}"
+                        if idem in existing_keys:
+                            continue
+                        status_check = prepared.get("status_check") if isinstance(prepared.get("status_check"), dict) else {}
+                        draft_meta: dict[str, Any] = {
+                            "mode": cb.get("mode") or "draft",
+                            "target_meta": prepared.get("target_meta") or cb.get("target_meta") or {},
+                            "status_check": status_check,
+                            "completion_payload": {
+                                "event": payload["event"],
+                                "summary": payload["summary"],
+                                "verification": payload["verification"],
+                                "links": payload["links"],
+                            },
+                        }
+                        draft_res = handoff_drafts.create_draft(
+                            sr,
+                            adapter=adapter_name,
+                            target_kind=target_kind,
+                            target=target_val,
+                            body=prepared["body"],
+                            title=prepared.get("title") or "",
+                            trust_zone=prepared.get("trust_zone") or cb.get("trust_zone") or "internal_git",
+                            mention=prepared.get("mention") if cb.get("mention", True) else [],
+                            metadata=draft_meta,
+                            intake_id=item.get("_id") or item.get("id"),
+                            callback_id=cb_id,
+                            event_name=event_name,
+                            channel_origin=prepared.get("channel_origin"),
+                            idempotency_key=idem,
+                            handoff_cfg=handoff_cfg,
+                            repos=item.get("repos") or [],
+                            by="callback",
+                            now_dt=now_dt,
+                        )
+                        if draft_res.get("suppressed"):
+                            st = "suppressed"
+                        elif draft_res.get("already_sent"):
+                            st = "already_sent"
+                        else:
+                            st = "drafted"
+                        entry = {
+                            "at": ts,
+                            "idempotency_key": idem,
+                            "event": event_name,
+                            "callback_id": cb_id,
+                            "kind": "notify",
+                            "mode": cb.get("mode") or "draft",
+                            "intake_id": item.get("_id") or item.get("id"),
+                            "iteration_id": iteration_rec["id"] if iteration_rec else None,
+                            "status": st,
+                            "adapter": adapter_name,
+                            "target_kind": target_kind,
+                            "target": target_val,
+                            "draft_id": draft_res.get("id"),
+                            "payload_sha256": draft_res.get("payload_sha256"),
+                            "status_check": status_check,
+                        }
+                        if cb.get("gate"):
+                            entry["gate"] = cb["gate"]
+                        _append_outbox_unlocked(sr, entry)
+                        existing_keys.add(idem)
+                        fired.append(entry)
+                        continue
+
                     destinations = _collect_origin_targets(
                         item, cb.get("target") or "origin", delivery_cfg, sr, now_dt,
                     )
@@ -646,3 +947,226 @@ def list_outbox(
             continue
         out.append(e)
     return out
+
+
+_COMPLETED_ITERATION_STATUSES = ("released", "done")
+_COMPLETED_ITERATION_PHASES = ("released", "completed", "merged")
+
+
+def _completion_state_for_item(db, item: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    """Return `(event_name, iteration_rec)` when an intake item is completed/released, else `(None, None)`."""
+    status = item.get("status")
+    if status == "done":
+        return "intake.done", None
+    if status != "linked":
+        return None, None
+
+    it_ids: list[str] = list(item.get("work_items") or [])
+    try:
+        rec = db.get(item["_id"])
+        for edge in (rec.get("links") or {}).get("out", []):
+            if edge.get("rel") == "led_to" and edge.get("dst") not in it_ids:
+                it_ids.append(edge["dst"])
+    except DataError:
+        pass
+
+    resolved: list[tuple[str, dict[str, Any]]] = []
+    for iid in it_ids:
+        try:
+            it_rec = db.get(iid)
+        except DataError:
+            continue
+        it_data = it_rec.get("data") or {}
+        phase = it_data.get("phase")
+        it_status = it_data.get("status")
+        if phase == "released" or it_status == "released":
+            resolved.append(("iteration.released", it_rec))
+        elif phase == "completed" or it_status == "done":
+            resolved.append(("iteration.completed", it_rec))
+        elif phase == "merged":
+            resolved.append(("iteration.merged", it_rec))
+
+    if not resolved:
+        return None, None
+    return resolved[-1]
+
+
+def _already_covered_adapters(state_root: Path, intake_id: str) -> set[str]:
+    """Adapters that already have a recorded callback outbox entry, draft, or sent receipt for `intake_id`."""
+    covered: set[str] = set()
+    for e in _read_outbox_unlocked(state_root):
+        if (
+            e.get("intake_id") == intake_id
+            and e.get("kind") == "notify"
+            and e.get("adapter")
+            and e.get("status") in ("drafted", "executed", "suppressed", "already_sent")
+        ):
+            covered.add(str(e["adapter"]))
+    for d in handoff_drafts.list_drafts(state_root, intake_id=intake_id):
+        if d.get("adapter") and d.get("status") in ("pending", "deferred", "sent", "rejected"):
+            covered.add(str(d["adapter"]))
+    for r in handoff_drafts.list_sent_receipts(state_root, intake_id=intake_id):
+        if r.get("adapter"):
+            covered.add(str(r["adapter"]))
+    return covered
+
+
+def backfill_completed(
+    conf,
+    db,
+    state_root: Path | None,
+    *,
+    sources: list[str] | None = None,
+    limit: int | None = None,
+    create_drafts: bool = False,
+    loome_root: Path | None = None,
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Inventory (and optionally draft) completion callbacks for previously completed external items.
+
+    Platform-agnostic: discovers source adapters via `adapter_default_callbacks()` and
+    `load_callback_handler()`. Never executes external writes; `--draft`/`--apply` only creates
+    reviewable `core/handoff` drafts.
+    """
+    if state_root is None:
+        raise CallbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+        raise CallbackError("--limit must be a positive integer", "usage")
+
+    sr = Path(state_root)
+    delivery_cfg = getattr(conf, "delivery", None) if conf is not None else {}
+    if not isinstance(delivery_cfg, dict):
+        delivery_cfg = {}
+    project = getattr(conf, "project", None) if conf is not None else None
+
+    import intake as intake_mod
+    q = intake_mod.Intake(db, project, None)
+    all_items = q.all()
+    src_filter = set(sources) if sources else None
+
+    missing: list[dict[str, Any]] = []
+    drafted: list[dict[str, Any]] = []
+    already_covered: list[dict[str, Any]] = []
+
+    for item in all_items:
+        if src_filter is not None and item.get("source") not in src_filter:
+            continue
+        event_name, it_rec = _completion_state_for_item(db, item)
+        if event_name is None:
+            continue
+
+        explicit = [validate_callback(c) for c in (item.get("callbacks") or []) if isinstance(c, dict)]
+        explicit_ids = {c["id"] for c in explicit}
+        defaults = [
+            c for c in default_callbacks_for(item, delivery_cfg, loome_root=loome_root)
+            if c["id"] not in explicit_ids
+        ]
+        adapter_cbs = [
+            c for c in (explicit + defaults)
+            if c.get("kind") == "notify" and c.get("adapter") and event_name in (c.get("on") or [])
+        ]
+        if not adapter_cbs:
+            continue
+
+        item_id = item.get("_id") or item.get("id")
+        covered_adapters = _already_covered_adapters(sr, item_id)
+        pending_cbs = [c for c in adapter_cbs if c["adapter"] not in covered_adapters]
+        if not pending_cbs:
+            already_covered.append({
+                **item.get("_numbers", {}),
+                "id": item_id,
+                "alias": item.get("_alias") or item.get("alias"),
+                "source": item.get("source"),
+                "ref": item.get("ref"),
+                "title": item.get("title"),
+                "event": event_name,
+                "adapters": sorted({c["adapter"] for c in adapter_cbs}),
+            })
+            continue
+
+        backfill_ctx: dict[str, Any] = {"backfill": True}
+        if it_rec is not None:
+            it_data = it_rec.get("data") or {}
+            phase_hist = it_data.get("phase_history") or []
+            evidences = [h["evidence"] for h in phase_hist if isinstance(h, dict) and h.get("evidence")]
+            if evidences:
+                backfill_ctx["verification"] = evidences
+
+        payload = build_completion_payload(event_name, item, it_rec, backfill_ctx)
+
+        for cb in pending_cbs:
+            adapter_name = cb["adapter"]
+            handler = load_callback_handler(adapter_name, loome_root=loome_root)
+            prepare_fn = getattr(handler, "prepare_completion", None) if handler is not None else None
+            if not callable(prepare_fn):
+                continue
+            prepared = prepare_fn(
+                payload, callback=cb, item=item, iteration_rec=it_rec, context=backfill_ctx,
+            )
+            if not isinstance(prepared, dict) or prepared.get("skip"):
+                continue
+
+            entry: dict[str, Any] = {
+                **item.get("_numbers", {}),
+                "id": item_id,
+                "alias": item.get("_alias") or item.get("alias"),
+                "source": item.get("source"),
+                "ref": item.get("ref"),
+                "title": item.get("title"),
+                "status": item.get("status"),
+                "event": event_name,
+                "iteration_id": it_rec["id"] if it_rec else None,
+                "adapter": adapter_name,
+                "target_kind": prepared.get("target_kind") or cb.get("target_kind") or "issue",
+                "target": prepared.get("target") or cb.get("target"),
+                "result": item.get("result"),
+                "summary": payload["summary"],
+                "verification": payload["verification"],
+                "proposed_comment": {
+                    "title": prepared.get("title") or "",
+                    "body": prepared.get("body") or "",
+                },
+                "status_check": prepared.get("status_check") or {},
+            }
+            missing.append(entry)
+            if limit is not None and len(missing) >= limit:
+                break
+
+        if create_drafts and (limit is None or len(drafted) < limit):
+            res = emit_event(
+                conf, db, sr, event_name,
+                intake_item=item,
+                iteration_rec=it_rec,
+                context=backfill_ctx,
+                loome_root=loome_root,
+                now_dt=now_dt,
+            )
+            for fired_entry in res.get("fired") or []:
+                if fired_entry.get("kind") == "notify" and fired_entry.get("adapter"):
+                    drafted.append({
+                        **item.get("_numbers", {}),
+                        "id": item_id,
+                        "alias": item.get("_alias") or item.get("alias"),
+                        "source": item.get("source"),
+                        "ref": item.get("ref"),
+                        "event": event_name,
+                        "adapter": fired_entry["adapter"],
+                        "target": fired_entry.get("target"),
+                        "status": fired_entry.get("status"),
+                        "draft_id": fired_entry.get("draft_id"),
+                        "payload_sha256": fired_entry.get("payload_sha256"),
+                        "status_check": fired_entry.get("status_check"),
+                    })
+
+        if limit is not None and len(missing) >= limit:
+            break
+
+    return {
+        "dry_run": not create_drafts,
+        "missing_count": len(missing),
+        "drafted_count": len(drafted),
+        "already_covered_count": len(already_covered),
+        "missing": missing,
+        "drafted": drafted,
+        "already_covered": already_covered,
+    }

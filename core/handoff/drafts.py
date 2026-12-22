@@ -201,7 +201,7 @@ def _validate_draft_id(draft_id: str) -> str:
 
 def payload_hash(draft: dict[str, Any]) -> str:
     """Canonical SHA-256 over every field delivered externally."""
-    canonical = {
+    canonical: dict[str, Any] = {
         "adapter": draft.get("adapter") or "",
         "target_kind": draft.get("target_kind") or "",
         "target": draft.get("target") or "",
@@ -210,11 +210,29 @@ def payload_hash(draft: dict[str, Any]) -> str:
         "mention": draft.get("mention") or [],
         "trust_zone": draft.get("trust_zone") or "internal_im",
     }
+    if isinstance(draft.get("metadata"), dict) and draft["metadata"]:
+        canonical["metadata"] = draft["metadata"]
     blob = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
 
 
-def _g1_text(title: str | None, body: str | None, mention: list[Any] | None = None) -> str:
+def _collect_strings(value: Any, parts: list[str]) -> None:
+    if isinstance(value, str) and value.strip():
+        parts.append(value.strip())
+    elif isinstance(value, dict):
+        for v in value.values():
+            _collect_strings(v, parts)
+    elif isinstance(value, list):
+        for v in value:
+            _collect_strings(v, parts)
+
+
+def _g1_text(
+    title: str | None,
+    body: str | None,
+    mention: list[Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> str:
     """Combine every externally delivered text field for G1 trust-zone scanning."""
     parts: list[str] = []
     if title:
@@ -222,12 +240,9 @@ def _g1_text(title: str | None, body: str | None, mention: list[Any] | None = No
     if body:
         parts.append(str(body))
     for m in mention or []:
-        if isinstance(m, dict):
-            for v in m.values():
-                if isinstance(v, str) and v.strip():
-                    parts.append(v.strip())
-        elif isinstance(m, str) and m.strip():
-            parts.append(m.strip())
+        _collect_strings(m, parts)
+    if isinstance(metadata, dict) and metadata:
+        _collect_strings(metadata, parts)
     return "\n".join(parts)
 
 
@@ -295,10 +310,16 @@ def check_allowlist(
 
     for key in key_candidates:
         vals = allowed.get(key)
-        if isinstance(vals, list) and target in vals:
+        if not isinstance(vals, list):
+            continue
+        if target in vals:
             return {"allowed": True, "reason": f"matched allowed_targets.{key}"}
+        if target_kind == "issue":
+            for v in vals:
+                if isinstance(v, str) and v and (target.startswith(f"{v}#") or target.startswith(f"{v}:")):
+                    return {"allowed": True, "reason": f"matched allowed_targets.{key} scope"}
 
-    # Origin target allowlist: replying back to the exact conversation/DM that originated the intake.
+    # Origin target allowlist: replying back to the exact conversation/DM/issue that originated the intake.
     if allow_origin and isinstance(channel_origin, dict) and channel_origin.get("adapter") == adapter:
         conv_type = channel_origin.get("conversation_type")
         if target_kind == "group" and conv_type == "group" and channel_origin.get("conversation_id") == target:
@@ -308,6 +329,8 @@ def check_allowlist(
             channel_origin.get("conversation_id"),
         ):
             return {"allowed": True, "reason": "matched direct channel_origin with allow_origin_targets=true"}
+        if target_kind == "issue" and conv_type == "issue" and channel_origin.get("conversation_id") == target:
+            return {"allowed": True, "reason": "matched issue channel_origin with allow_origin_targets=true"}
 
     return {
         "allowed": False,
@@ -399,6 +422,7 @@ def create_draft(
     trust_zone: str = "internal_im",
     title: str = "",
     mention: list[dict[str, Any]] | list[str] | None = None,
+    metadata: dict[str, Any] | None = None,
     intake_id: str | None = None,
     callback_id: str | None = None,
     event_name: str | None = None,
@@ -423,9 +447,12 @@ def create_draft(
         raise HandoffError("body must be a non-empty string", "usage")
     if trust_zone not in TRUST_ZONES:
         raise HandoffError(f"unknown trust_zone {trust_zone!r}", "usage")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise HandoffError("metadata must be a JSON object", "usage")
 
     ts = _iso_now(now_dt)
     norm_mention = list(mention) if isinstance(mention, list) else []
+    norm_meta = dict(metadata) if isinstance(metadata, dict) and metadata else None
     idem = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
 
     suppression_keys: set[str] = set()
@@ -449,7 +476,7 @@ def create_draft(
                     return {**existing, "reused": True}
 
         norm_repos = [r.strip() for r in (repos or []) if isinstance(r, str) and r.strip()]
-        combined_text = _g1_text(title, body, norm_mention)
+        combined_text = _g1_text(title, body, norm_mention, norm_meta)
         g1 = scan_trust_zone(combined_text, trust_zone, handoff_cfg=handoff_cfg, repos=norm_repos)
         g2 = check_allowlist(adapter, target_kind, target, handoff_cfg=handoff_cfg, channel_origin=channel_origin)
 
@@ -476,9 +503,25 @@ def create_draft(
             "updated_at": ts,
             "created_by": by,
         }
+        if norm_meta is not None:
+            draft["metadata"] = norm_meta
         draft["payload_sha256"] = payload_hash(draft)
         _save_draft_unlocked(state_root, draft)
         return draft
+
+
+def list_sent_receipts(
+    state_root: Path,
+    *,
+    intake_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return recorded delivery receipts from `sent.jsonl`, optionally filtered by `intake_id`."""
+    out: list[dict[str, Any]] = []
+    for entry in _read_jsonl(sent_log_path(state_root)):
+        if intake_id and entry.get("intake_id") != intake_id:
+            continue
+        out.append(entry)
+    return out
 
 
 def list_drafts(
@@ -512,13 +555,16 @@ def edit_draft(
     body: str | None = None,
     title: str | None = None,
     mention: list[Any] | None = None,
+    metadata: dict[str, Any] | None = None,
     handoff_cfg: dict[str, Any] | None = None,
     repos: list[str] | None = None,
     by: str = "user",
     now_dt: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    if body is None and title is None and mention is None:
-        raise HandoffError("edit needs at least one of --body, --title, or --mention", "usage")
+    if body is None and title is None and mention is None and metadata is None:
+        raise HandoffError("edit needs at least one of --body, --title, --mention, or metadata", "usage")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise HandoffError("metadata must be a JSON object", "usage")
     with _handoff_lock(state_root):
         draft = _load_draft_unlocked(state_root, draft_id)
         if draft.get("status") not in ("pending", "deferred"):
@@ -531,8 +577,13 @@ def edit_draft(
             draft["title"] = title
         if mention is not None:
             draft["mention"] = list(mention)
+        if metadata is not None:
+            if metadata:
+                draft["metadata"] = dict(metadata)
+            else:
+                draft.pop("metadata", None)
         eff_repos = repos if repos is not None else draft.get("repos")
-        combined = _g1_text(draft.get("title"), draft.get("body"), draft.get("mention"))
+        combined = _g1_text(draft.get("title"), draft.get("body"), draft.get("mention"), draft.get("metadata"))
         draft["g1_scan"] = scan_trust_zone(
             combined, draft.get("trust_zone") or "internal_im", handoff_cfg=handoff_cfg, repos=eff_repos,
         )
@@ -671,9 +722,9 @@ def send_draft(
                 extra={"receipt": prior},
             )
 
-        # Re-verify G1 trust-zone scan on live content (including title, body, mention, and stored repos).
+        # Re-verify G1 trust-zone scan on live content (including title, body, mention, metadata, and stored repos).
         eff_repos = repos if repos is not None else draft.get("repos")
-        combined = _g1_text(draft.get("title"), draft.get("body"), draft.get("mention"))
+        combined = _g1_text(draft.get("title"), draft.get("body"), draft.get("mention"), draft.get("metadata"))
         g1 = scan_trust_zone(
             combined, draft.get("trust_zone") or "internal_im", handoff_cfg=handoff_cfg, repos=eff_repos,
         )

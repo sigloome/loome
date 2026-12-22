@@ -15,7 +15,7 @@ The TAPD channel for [`triaging-intake`](../../../core/skills/triaging-intake/SK
 1. Read open stories and bugs whose owner is the intake owner with the TAPD tools, following [../requirements/provider.md](../requirements/provider.md) (defaults, workflow end states, paging, owner matching).
 2. Add each with `delivery.py intake add --source tapd --ref story:<ID>` (or `bug:<ID>`) plus `--received-at`, `--due` and `--priority`. The intake tool dedupes by source and ref.
 
-Collecting never writes to TAPD.
+Collecting never writes to TAPD. Importing a story, bug, or task automatically attaches a `mode: "draft"` completion callback (`cb-tapd-completion`) handled by [../callback/README.md](../callback/README.md); already-imported `source=tapd` items resolve the same default callback on completion.
 
 ## Priority
 

@@ -1,0 +1,1 @@
+"""TAPD completion callback adapter."""

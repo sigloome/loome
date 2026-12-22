@@ -4,4 +4,5 @@ Generic GitLab adapter (works with any GitLab MCP server, including ExternalSuit
 
 | Port | What it provides |
 | --- | --- |
-| [intake/](intake/README.md) | the `gitlab` intake source for `triaging-intake` |
+| [intake/](intake/README.md) | the `gitlab` intake source for `triaging-intake` (auto-attaches completion callback) |
+| [callback/](callback/README.md) | human-gated completion comment + status/assignee check and confirmed delivery |
