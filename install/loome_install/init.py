@@ -1398,6 +1398,46 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
                     )
     elif person_skill:
         raise LoomeError("--person-skill needs --from (the workspace the skill comes from)")
+
+    # Fail before Step 1 (zero writes anywhere) if explicit --owner conflicts with a kept
+    # non-owned target intake-rules.json while project.json is new or init-owned.
+    if not has_src_intake_rules and explicit_owner and target.is_dir() and _is_repo_root(target):
+        pre_dest = target / ".loome/config/project.json"
+        pre_ledger = _load_config_ledger(target)
+        pre_last_proj_sha = pre_ledger.get(".loome/config/project.json")
+        pre_proj_json = _read_json_dict(pre_dest) if pre_dest.is_file() else None
+        if not pre_dest.is_file():
+            pre_proj_owned = True
+        elif pre_last_proj_sha is not None:
+            pre_proj_owned = sha256_bytes(pre_dest.read_bytes()) == pre_last_proj_sha
+        else:
+            pre_proj_owned = (
+                src is not None and isinstance(pre_proj_json, dict)
+                and pre_proj_json.get("generated_by") == GENERATED
+            )
+        if pre_proj_owned:
+            pre_paths = pre_proj_json.get("paths") if isinstance(pre_proj_json, dict) else None
+            pre_ir = pre_paths.get("intake_rules") if isinstance(pre_paths, dict) else None
+            pre_ir_rel = pre_ir.strip() if isinstance(pre_ir, str) and pre_ir.strip() else DEFAULT_INTAKE_RULES_PATH
+            pre_ir_p = Path(pre_ir_rel).expanduser()
+            if not pre_ir_p.is_absolute():
+                pre_ir_path = target / pre_ir_p
+                if _inside(pre_ir_path, target) and not pre_ir_path.is_symlink() and pre_ir_path.is_file():
+                    pre_last_ir_sha = pre_ledger.get(pre_ir_rel)
+                    pre_ir_owned = (
+                        pre_last_ir_sha is not None
+                        and sha256_bytes(pre_ir_path.read_bytes()) == pre_last_ir_sha
+                    )
+                    if not pre_ir_owned:
+                        pre_ir_data = _read_json_dict(pre_ir_path)
+                        raw_pre_ir_owner = pre_ir_data.get("owner") if isinstance(pre_ir_data, dict) else None
+                        if isinstance(raw_pre_ir_owner, str) and not is_placeholder_value(raw_pre_ir_owner):
+                            pre_kept_owner = raw_pre_ir_owner.strip()
+                            if explicit_owner != pre_kept_owner:
+                                raise LoomeError(
+                                    f"--owner {explicit_owner!r} conflicts with existing kept {pre_ir_rel} owner "
+                                    f"{pre_kept_owner!r}; pass --owner {pre_kept_owner} or update {pre_ir_rel}"
+                                )
     summary = Summary()
     # The env repo is settled before anything is written (read-only, also in a dry run).
     recorded = None if person is not None else recorded0
@@ -1623,7 +1663,7 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     if cfg is not None:
         if project:
             cfg["delivery"]["project"] = project
-        force_cfg_owner = bool(copied_ir_owner or explicit_owner)
+        force_cfg_owner = bool(copied_ir_owner or owner_choice)
         cfg["delivery"] = _apply_workflow_defaults(cfg["delivery"], desired_owner, force_owner=force_cfg_owner)
         if not has_src_intake_rules and (
                 "intake_rules" not in cfg["paths"]
@@ -1736,7 +1776,7 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     ir_cfg = _default_intake_rules(source, ir_owner)
     want_ir_bytes = dump_json(ir_cfg)
     ir_proposed = False
-    if not has_src_intake_rules and not remote_clone_existing and (proj_owned or explicit_ir_rel):
+    if not has_src_intake_rules and (proj_owned or (explicit_ir_rel and not remote_clone_existing)):
         ir_p = Path(ir_rel_str).expanduser()
         if not ir_p.is_absolute():
             ir_path = target / ir_p
@@ -2133,7 +2173,7 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
             return False
         if body.startswith("intake adapter ("):
             return True
-        m = re.match(r"^workflow \((.+?)\):", body)
+        m = re.match(r"^workflow \((.+?)\)(?::|\[| )", body)
         if not m:
             return False
         issue_p = Path(m.group(1))

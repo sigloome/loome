@@ -202,12 +202,18 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         sh(self.proj, "git", "add", "-A", env=self.env)
         sh(self.proj, "git", "commit", "-qm", "edit intake-rules.json owner only", env=self.env)
 
-        # Conflicting explicit --owner fails with exit 2 before modifying project.json.
+        # Conflicting explicit --owner fails with exit 2 before writing anything to target, env repo, or HOME.
         pj_before = pj_path.read_bytes()
+        snap_proj = self.snapshot(self.proj)
+        snap_env_repo = self.snapshot(self.code / "loome-env")
+        snap_home_loome = self.snapshot(self.home / ".loome")
         p_bad = self.loome("init", "--to", str(self.proj), "--owner", "other_owner", "--yes")
         self.assertEqual(p_bad.returncode, 2, p_bad.stdout + p_bad.stderr)
         self.assertIn("conflicts with existing kept .loome/config/intake-rules.json owner", p_bad.stderr)
         self.assertEqual(pj_path.read_bytes(), pj_before)
+        self.assertEqual(self.snapshot(self.proj), snap_proj)
+        self.assertEqual(self.snapshot(self.code / "loome-env"), snap_env_repo)
+        self.assertEqual(self.snapshot(self.home / ".loome"), snap_home_loome)
 
         # Rerun without conflicting --owner aligns owned project.json to kept intake-rules.json owner.
         p_ok = self.loome("init", "--to", str(self.proj), "--yes")
@@ -285,6 +291,20 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         doc_a = self.ok(self.loome("doctor", "--user"))
         self.assertNotIn("PROBLEM", doc_a.stdout)
         self.assertNotIn("WARN    workflow", doc_a.stdout)
+
+        # Plain rerun without --owner replays saved owner ('alice') instead of reverting to 'ws_owner'.
+        head_a = sh(proj_a, "git", "rev-parse", "HEAD", env=self.env).stdout
+        pa_rerun = self.loome("init", "--to", str(proj_a), "--from", str(ws_a), "--yes")
+        self.assertEqual(pa_rerun.returncode, 0, pa_rerun.stdout + pa_rerun.stderr)
+        self.assertEqual(
+            json.loads((proj_a / ".loome/config/project.json").read_text(encoding="utf-8"))["delivery"]["roles"]["owner"],
+            "alice",
+        )
+        self.assertEqual(
+            json.loads((proj_a / ".loome/config/intake-rules.json").read_text(encoding="utf-8"))["owner"],
+            "alice",
+        )
+        self.assertEqual(sh(proj_a, "git", "rev-parse", "HEAD", env=self.env).stdout, head_a)
 
         # Case B: ws intake-rules.json sets owner='ws_owner' and ws project.json omits roles.owner.
         ws_b = self.git_init(self.tmp / "ws-ir-owner")
@@ -437,6 +457,77 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         self.assertEqual(p3.returncode, 3, p3.stdout + p3.stderr)
         self.assertIn("PROBLEM workflow", p3.stdout)
         self.assertNotIn("PASS      workflow config", p3.stdout)
+
+    def test_ac1_invalid_callbacks_suppresses_pass_workflow_config(self):
+        """[IT-311a87b0.AC1] Invalid callbacks.defaults[0] PROBLEM suppresses PASS workflow config."""
+        bad_cb = self.git_init(self.code / "proj-bad-cb")
+        (bad_cb / ".loome/config").mkdir(parents=True)
+        (bad_cb / ".loome/config/project.json").write_text(json.dumps({
+            "paths": {"intake_rules": ".loome/config/intake-rules.json"},
+            "delivery": {
+                "project": "proj-bad-cb",
+                "roles": {"owner": "alice"},
+                "callbacks": {"defaults": [{"kind": "bogus", "on": ["intake.done"]}]},
+            },
+        }) + "\n", encoding="utf-8")
+        (bad_cb / ".loome/config/intake-rules.json").write_text(json.dumps({
+            "schema_version": 1,
+            "owner": "alice",
+            "default_priority": "P2",
+            "rules": [{"id": "owner-any", "when": {"requester": ["$owner"]}, "then": {"auto_start": True}}],
+        }) + "\n", encoding="utf-8")
+        sh(bad_cb, "git", "add", "-A", env=self.env)
+        sh(bad_cb, "git", "commit", "-qm", "bad callbacks.defaults[0]", env=self.env)
+
+        p5 = self.loome("init", "--to", str(bad_cb), "--yes")
+        self.assertEqual(p5.returncode, 3, p5.stdout + p5.stderr)
+        self.assertIn("callbacks.defaults[0]", p5.stdout)
+        self.assertNotIn("PASS      workflow config", p5.stdout)
+
+    def test_ac1_invalid_intake_rule_suppresses_pass_workflow_config(self):
+        """[IT-311a87b0.AC1] Invalid intake-rules.json[0] PROBLEM suppresses PASS workflow config."""
+        bad_rule = self.git_init(self.code / "proj-bad-rule")
+        (bad_rule / ".loome/config").mkdir(parents=True)
+        (bad_rule / ".loome/config/project.json").write_text(json.dumps({
+            "paths": {"intake_rules": ".loome/config/intake-rules.json"},
+            "delivery": {"project": "proj-bad-rule", "roles": {"owner": "alice"}},
+        }) + "\n", encoding="utf-8")
+        (bad_rule / ".loome/config/intake-rules.json").write_text(json.dumps({
+            "schema_version": 1,
+            "owner": "alice",
+            "default_priority": "P2",
+            "rules": [{"id": "bad-cond", "when": {"unknown_key": ["x"]}}],
+        }) + "\n", encoding="utf-8")
+        sh(bad_rule, "git", "add", "-A", env=self.env)
+        sh(bad_rule, "git", "commit", "-qm", "bad intake-rules.json[0]", env=self.env)
+
+        p6 = self.loome("init", "--to", str(bad_rule), "--yes")
+        self.assertEqual(p6.returncode, 3, p6.stdout + p6.stderr)
+        self.assertIn("intake-rules.json)[0]", p6.stdout)
+        self.assertNotIn("PASS      workflow config", p6.stdout)
+
+    def test_ac1_bot_env_rerun_with_new_owner_updates_owned_intake_rules(self):
+        """[IT-311a87b0.AC1] Rerunning fresh --env bot init with a new --owner updates owned intake-rules.json."""
+        bot_proj = self.code / "bot-proj"
+        p1 = self.loome("init", "--env", "bot", "--to", str(bot_proj), "--owner", "alice", "--yes")
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        self.assertEqual(
+            json.loads((bot_proj / ".loome/config/intake-rules.json").read_text(encoding="utf-8"))["owner"],
+            "alice",
+        )
+        p2 = self.loome("init", "--env", "bot", "--to", str(bot_proj), "--owner", "bob", "--yes")
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertEqual(
+            json.loads((bot_proj / ".loome/config/project.json").read_text(encoding="utf-8"))["delivery"]["roles"]["owner"],
+            "bob",
+        )
+        self.assertEqual(
+            json.loads((bot_proj / ".loome/config/intake-rules.json").read_text(encoding="utf-8"))["owner"],
+            "bob",
+        )
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("PROBLEM", doc.stdout)
+        self.assertNotIn("WARN    workflow", doc.stdout)
 
     def test_ac1_owner_fallback_git_user_name_and_provider_detection(self):
         """[IT-311a87b0.AC1] Owner falls back to git config user.name; provider auto-detects from connectors."""
