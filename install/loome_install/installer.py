@@ -55,6 +55,7 @@ class Plan:
     ptr_write: list = field(default_factory=list)  # every desired pointer
     ptr_added: list = field(default_factory=list)  # net additions, for the report
     ptr_dropped: list = field(default_factory=list)  # net removals, for the report
+    trigger_removals: list = field(default_factory=list)  # managed triggers removed on uninstall
     conflicts: list = field(default_factory=list)
     notes: list = field(default_factory=list)
     skipped: list = field(default_factory=list)  # wanted pointers left out because something else is in the way
@@ -63,7 +64,8 @@ class Plan:
 
     def changes(self) -> int:
         return sum(len(x) for x in (self.writes, self.chmods, self.deletes,
-                                    self.user_creates, self.ptr_added, self.ptr_dropped))
+                                    self.user_creates, self.ptr_added, self.ptr_dropped,
+                                    self.trigger_removals))
 
 
 # --- source enumeration -----------------------------------------------------
@@ -198,6 +200,9 @@ def plan(source: Path, scope: Scope, uninstall: bool = False, *, hooks_only: boo
         new_files[rel] = {"owner": "user"}
 
     _plan_pointers(source, scope, p, uninstall=uninstall)
+    if uninstall and scope.kind == "user":
+        trees = [source] if source.resolve() == root.resolve() else [source, root]
+        p.trigger_removals = pointers.discover_triggers(scope, trees)
     return p
 
 
@@ -351,6 +356,10 @@ def apply_plan(source: Path, scope: Scope, p: Plan, uninstall: bool = False) -> 
 
     record = scope.local / SOURCE_RECORD
     if uninstall:
+        if scope.kind == "user" and p.trigger_removals:
+            trig_res = pointers.uninstall_triggers(scope, [source])
+            for err in trig_res.get("errors") or ():
+                p.notes.append(f"trigger cleanup error: {err}")
         record.unlink(missing_ok=True)
         (scope.local / SKIPPED_RECORD).unlink(missing_ok=True)
         if scope.local.is_dir():
@@ -410,6 +419,8 @@ def report(p: Plan, out) -> None:
         print(f"  pointer  + {pointers.describe(rec)}", file=out)
     for rec in p.ptr_dropped:
         print(f"  pointer  - {pointers.describe(rec)}", file=out)
+    for rec in p.trigger_removals:
+        print(f"  trigger  - {rec['label']} ({rec['path']})", file=out)
 
 
 def run(source: Path, scope: Scope, *, skip_conflicts: bool, dry_run: bool,
@@ -418,7 +429,9 @@ def run(source: Path, scope: Scope, *, skip_conflicts: bool, dry_run: bool,
     if hooks_only and skip_conflicts:
         raise LoomeError("--hooks-only cannot be combined with --skip-conflicts")
     verb = "uninstall" if uninstall else "install"
-    if uninstall and ledger_mod.load(scope) is None and not pointers.discover(scope, [source]):
+    if (uninstall and ledger_mod.load(scope) is None
+            and not pointers.discover(scope, [source])
+            and not (scope.kind == "user" and pointers.discover_triggers(scope, [source]))):
         print(f"nothing to uninstall at {scope.root}", file=out)
         return EXIT_OK
     p = plan(source, scope, uninstall=uninstall, hooks_only=hooks_only)

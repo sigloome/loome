@@ -40,6 +40,7 @@ from collections import Counter
 import datetime as dt
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -2929,3 +2930,50 @@ def render_trigger(state_root: Path | str, *, workdir: Path | str | None = None,
     for key, value in values.items():
         text = text.replace(f"@{key}@", value if key == "EXTRA_ENV" else escape(value))
     return text
+
+
+def trigger_manager(adapters_root: Path | None = None):
+    """The single installed platform trigger lifecycle manager (`adapters/*/trigger/manager.py`)."""
+    root = Path(adapters_root) if adapters_root else Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
+    found = sorted(p for p in root.glob("*/trigger/manager.py") if p.is_file())
+    if len(found) != 1:
+        names = ", ".join(str(p) for p in found) or "(none installed)"
+        raise AutopilotError(f"expected exactly one trigger manager, found: {names}")
+    path = found[0]
+    spec = importlib.util.spec_from_file_location(f"loome_trigger_mgr_{path.parents[1].name}", path)
+    if spec is None or spec.loader is None:
+        raise AutopilotError(f"cannot load trigger manager: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def install_trigger(state_root: Path | str, *, workdir: Path | str | None = None,
+                    adapters_root: Path | None = None, label: str | None = None,
+                    load: bool = True) -> dict:
+    """Render and install the platform trigger via the installed trigger manager adapter."""
+    sr = Path(state_root).resolve()
+    job_text = render_trigger(sr, workdir=workdir, adapters_root=adapters_root)
+    mgr = trigger_manager(adapters_root)
+    try:
+        return mgr.install_trigger(job_text, home=Path.home(), state_root=sr, label=label, load=load)
+    except ValueError as exc:
+        raise AutopilotError(str(exc), "usage") from exc
+
+
+def status_trigger(state_root: Path | str, *, adapters_root: Path | None = None) -> dict:
+    """Inspect installed managed platform triggers via the installed trigger manager adapter."""
+    sr = Path(state_root).resolve()
+    mgr = trigger_manager(adapters_root)
+    return mgr.status_triggers(home=Path.home(), state_root=sr, loome_root=LOOME_ROOT)
+
+
+def uninstall_trigger(state_root: Path | str, *, adapters_root: Path | None = None,
+                      label: str | None = None) -> dict:
+    """Unload and remove managed platform triggers via the installed trigger manager adapter."""
+    sr = Path(state_root).resolve()
+    mgr = trigger_manager(adapters_root)
+    try:
+        return mgr.uninstall_triggers(home=Path.home(), state_root=sr, label=label)
+    except ValueError as exc:
+        raise AutopilotError(str(exc), "usage") from exc

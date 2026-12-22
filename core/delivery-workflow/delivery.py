@@ -523,8 +523,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--intake", dest="intake_ref", help="start new work for this intake item (id or alias) only")
     s = apsub.add_parser("status", help="admission, slots, runs by status, open HITL items; writes nothing")
     s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
-    s = apsub.add_parser("trigger", help="print the platform job that runs the tick (never installs it)")
-    s.add_argument("--print", dest="print_job", action="store_true", help="required: print the job text")
+    s = apsub.add_parser("trigger", help="print, install, inspect, or uninstall the platform job that runs the tick")
+    tg = s.add_mutually_exclusive_group()
+    tg.add_argument("--print", dest="print_job", action="store_true",
+                    help="print the rendered job text without installing it")
+    tg.add_argument("--install", dest="install_job", action="store_true",
+                    help="explicitly install and load the managed platform trigger")
+    tg.add_argument("--uninstall", dest="uninstall_job", action="store_true",
+                    help="unload and remove managed platform trigger(s)")
+    tg.add_argument("--status", dest="status_job", action="store_true",
+                    help="inspect installed managed platform trigger(s)")
+    s.add_argument("--no-load", action="store_true",
+                   help="with --install: write the trigger file without loading it into the scheduler")
+    s.add_argument("--label", help="with --install or --uninstall: target a specific trigger label")
 
     s = sub.add_parser("status", help="one read-only snapshot of admission, slots, runs, HITL, intake, "
                                       "iterations, leases and quota; writes nothing, no sync")
@@ -2313,14 +2324,29 @@ def run_autopilot(a):
     if a.apcmd == "status":
         return autopilot_mod.status(sr), warnings
     if a.apcmd == "trigger":
+        if a.status_job:
+            return autopilot_mod.status_trigger(sr), warnings
+        if a.uninstall_job:
+            return autopilot_mod.uninstall_trigger(sr, label=a.label), warnings
+        if a.install_job:
+            try:
+                workdir = cfg.load(a.config).root
+            except cfg.ConfigError:
+                workdir = None
+            res = autopilot_mod.install_trigger(sr, workdir=workdir, label=a.label, load=not a.no_load)
+            if not res.get("ok"):
+                raise autopilot_mod.AutopilotError(res.get("error") or "trigger install failed", "runtime")
+            return res, warnings
         if not a.print_job:
-            raise autopilot_mod.AutopilotError("trigger only prints the job; pass --print", "usage")
+            raise autopilot_mod.AutopilotError(
+                "pass --print, --install, --uninstall, or --status", "usage"
+            )
         try:
             workdir = cfg.load(a.config).root
         except cfg.ConfigError:
             workdir = None
         return {"job": autopilot_mod.render_trigger(sr, workdir=workdir),
-                "note": "printed only; install it yourself (launchctl bootstrap)"}, warnings
+                "note": "printed only; nothing was installed (pass --install to opt in)"}, warnings
     out = autopilot_mod.tick(sr, hitl_ctx=_hitl_ctx(a), intake_only=a.intake_ref, **autopilot_hooks(a))
     return out, warnings
 

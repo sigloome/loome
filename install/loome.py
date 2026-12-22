@@ -619,6 +619,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"loome doctor: {scope.label()}", file=out)
             for info in doctor.chain_info(scope, trusted_root=SOURCE_ROOT):
                 print(f"INFO    {info}", file=out)
+            for info in doctor.trigger_info(scope, trusted_root=SOURCE_ROOT):
+                print(f"INFO    {info}", file=out)
             for w in warnings:
                 print(f"WARN    {w}", file=out)
         # --quiet is what hooks and scripts read, so it stays complete.

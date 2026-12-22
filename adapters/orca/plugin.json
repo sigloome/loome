@@ -1,0 +1,19 @@
+{
+  "name": "orca",
+  "version": "0.1.0",
+  "description": "Orca adapter: workbench cockpit links, diff review, worktree metadata sync, and browser verification (D-4904b03c)",
+  "capabilities": {
+    "workbench_links": "workbench/links.py",
+    "diff_review": "workbench/links.py",
+    "worktree_sync": "worktree/sync.py",
+    "browser_verify": "verify/browser.py",
+    "cockpit_ui": "workbench/links.py"
+  },
+  "extensions": {
+    "loome": {
+      "id": "orca",
+      "requires_core": ">=1,<2",
+      "provides": []
+    }
+  }
+}

@@ -144,6 +144,11 @@ def diagnose(scope: Scope, trusted_root: Path | None = None) -> tuple[list[str],
                 warnings.extend(mod.doctor_warnings(
                     pointers.adapter_context(scope),
                     lambda item: any(pattern.search(c) for c in pointers.commands_in(item))))
+
+        if scope.kind == "user":
+            trig_problems, trig_warnings, _trig_info = pointers.doctor_triggers(code_root, scope)
+            problems.extend(trig_problems)
+            warnings.extend(trig_warnings)
     else:
         warnings.append(
             f"repo install at {root} has adapter code or pointer specs differing from this "
@@ -501,3 +506,20 @@ def chain_info(scope: Scope, trusted_root: Path | None = None) -> list[str]:
         else:
             lines.append(f"chain ({host}): degraded ({reason}; reconcile only); last reconcile: {reconciled}")
     return lines
+
+
+def trigger_info(scope: Scope, trusted_root: Path | None = None) -> list[str]:
+    """Info lines describing healthy installed platform triggers for `loome doctor`."""
+    if scope.kind != "user":
+        return []
+    led = ledger_mod.load(scope)
+    if led is None:
+        return []
+    root = scope.root
+    foreign_repo = (scope.kind == "repo" and trusted_root is not None
+                    and root.resolve() != trusted_root.resolve())
+    if foreign_repo and not _repo_adapters_match(root, trusted_root):
+        return []
+    code_root = trusted_root if foreign_repo else root
+    _problems, _warnings, info = pointers.doctor_triggers(code_root, scope)
+    return info

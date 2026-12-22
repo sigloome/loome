@@ -2215,3 +2215,102 @@ def clone_permissions(tree: Path, scope: Scope, policy: dict) -> tuple[list, lis
                 continue  # nothing this host can express (e.g. only allow rules for Codex)
             want.append(rec)
     return want, found
+
+
+# --- platform trigger lifecycle managers (adapters/*/trigger/manager.py) ---------
+
+
+def trigger_managers(trees: list[Path]) -> list[tuple[str, object]]:
+    """Load optional trigger lifecycle managers (`adapters/*/trigger/manager.py`) from `trees`.
+
+    Deduplicates by adapter package name (`adapters/<name>`), preferring earlier trees.
+    """
+    seen: dict[str, object] = {}
+    for tree in trees:
+        adapters_dir = tree / "adapters"
+        if not adapters_dir.is_dir():
+            continue
+        tree_res = tree.resolve()
+        for path in sorted(adapters_dir.glob("*/trigger/manager.py")):
+            rel = path.relative_to(tree)
+            if is_excluded(rel) or path.is_symlink() or not path.is_file():
+                continue
+            pkg = f"adapters/{path.parents[1].name}"
+            if pkg in seen:
+                continue
+            resolved = path.resolve()
+            if not resolved.is_relative_to(tree_res):
+                continue
+            mod_name = "loome_trigger_" + re.sub(r"\W", "_", pkg)
+            spec = importlib.util.spec_from_file_location(mod_name, resolved)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            seen[pkg] = mod
+    return sorted(seen.items())
+
+
+def discover_triggers(scope: Scope, trees: list[Path]) -> list[dict]:
+    """List installed loome-owned platform triggers for a user scope (read-only)."""
+    if scope.kind != "user":
+        return []
+    state_root, _ = resolve_state_root(scope)
+    found: list[dict] = []
+    for pkg, mod in trigger_managers(trees):
+        fn = getattr(mod, "status_triggers", None)
+        if fn is None:
+            continue
+        res = fn(home=scope.host, state_root=state_root, loome_root=scope.root)
+        for item in (res or {}).get("triggers") or ():
+            found.append({
+                "adapter": pkg,
+                "label": str(item.get("label") or ""),
+                "path": str(item.get("path") or ""),
+            })
+    return found
+
+
+def uninstall_triggers(scope: Scope, trees: list[Path]) -> dict:
+    """Unload and remove loome-owned platform triggers for a user scope."""
+    if scope.kind != "user":
+        return {"removed": [], "unloaded": [], "errors": []}
+    state_root, _ = resolve_state_root(scope)
+    removed: list[dict] = []
+    unloaded: list[dict] = []
+    errors: list[str] = []
+    for _pkg, mod in trigger_managers(trees):
+        fn = getattr(mod, "uninstall_triggers", None)
+        if fn is None:
+            continue
+        res = fn(home=scope.host, state_root=state_root) or {}
+        removed.extend(res.get("removed") or ())
+        unloaded.extend(res.get("unloaded") or ())
+        errors.extend(res.get("errors") or ())
+    return {"removed": removed, "unloaded": unloaded, "errors": errors}
+
+
+def doctor_triggers(tree: Path, scope: Scope) -> tuple[list[str], list[str], list[str]]:
+    """Run platform trigger health checks for `loome doctor`: `(problems, warnings, info)`."""
+    if scope.kind != "user":
+        return [], [], []
+    state_root, _ = resolve_state_root(scope)
+    ctx = {
+        "kind": scope.kind,
+        "root": str(scope.root),
+        "host": str(scope.host),
+        "state_root": str(state_root),
+    }
+    problems: list[str] = []
+    warnings: list[str] = []
+    info: list[str] = []
+    for _pkg, mod in trigger_managers([tree]):
+        fn = getattr(mod, "doctor_check", None)
+        if fn is None:
+            continue
+        p_list, w_list, i_list = fn(ctx)
+        problems.extend(p_list or ())
+        warnings.extend(w_list or ())
+        info.extend(i_list or ())
+    return problems, warnings, info
+
