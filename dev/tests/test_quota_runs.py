@@ -2075,6 +2075,46 @@ class AdoptionTest(Base):
         )
         self.assertIsNone(summary["circuit_breaker"])
 
+    def test_multi_repo_workspace_code_and_adopt(self):
+        import autopilot
+        parent = (self.tmp / "multi-ws").resolve()
+        parent.mkdir()
+        entries = []
+        for name in ("ra", "rb"):
+            r = self.tmp / f"src-{name}"
+            r.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(r)], check=True)
+            (r / "f.txt").write_text("x", encoding="utf-8")
+            subprocess.run(["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@e.invalid",
+                            "add", "."], check=True)
+            subprocess.run(["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@e.invalid",
+                            "commit", "-q", "-m", "init"], check=True)
+            c = parent / name
+            subprocess.run(["git", "clone", "-q", str(r), str(c)], check=True)
+            subprocess.run(["git", "-C", str(c), "checkout", "-q", "-b", "autopilot/IN-M"], check=True)
+            entries.append({"name": name, "repo": str(r), "clone": str(c), "base": "HEAD", "branch": "autopilot/IN-M"})
+
+        self.store().create_run(
+            "run-multi", kind="background", status="running", task_type="implement", intake_ref="IN-M",
+            worktree=str(parent), branch="autopilot/IN-M",
+            start_args={"autopilot": {"nonce": "nm", "repos": entries}, "cwd": str(parent),
+                        "directory_id": autopilot._directory_id(parent),
+                        "prompt_file": str(self.prompt), "task_type": "implement"},
+        )
+        self.set_plan([{"out": {"text": "done", "session_id": "s-multi"}}])
+        out = quota_runs.start_run(
+            self.state, self.cfg, task_type="implement", cwd=str(parent), prompt_file=str(self.prompt),
+            run_id="run-multi", nonce="nm", intake="IN-M", now=NOW, rng=random.Random(1), root=self.adapters,
+        )
+        self.assertTrue(out["started"])
+        row = self.store().get_run("run-multi")
+        self.assertNotIn("plain_directory", row["start_args"])
+        self.assertIsNone(quota_runs._workspace_code(row))
+
+        # Moving one clone's branch fails _workspace_code
+        subprocess.run(["git", "-C", entries[1]["clone"], "checkout", "-q", "-b", "other"], check=True)
+        self.assertEqual(quota_runs._workspace_code(row), "head_moved")
+
 
 if __name__ == "__main__":
     unittest.main()

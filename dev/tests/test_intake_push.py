@@ -767,13 +767,27 @@ class ReproFirstTests(PushBase):
 
     def test_a_bug_the_autopilot_cannot_take_is_asked_about(self):
         self.autopilot_on()
-        item = self.ok("intake", "add", "--source", "manual", "--ref", "b3", "--title", "no repo", "--kind", "bug")
-        self.record(item["alias"], SUGGEST, ptype="bug")
+        # 0-repo and 2-repo resolvable bugs are eligible for autopilot repro (held in decide view).
+        item0 = self.ok("intake", "add", "--source", "manual", "--ref", "b3", "--title", "no repo", "--kind", "bug")
+        self.record(item0["alias"], SUGGEST, ptype="bug")
+        multi_ok = self.bug("b3m")
+        (self.tmp / "other").mkdir(exist_ok=True)
+        self.ok("intake", "edit", multi_ok["alias"], "--repo", "svc", "--repo", "other", "--by", "alice")
+        self.record(multi_ok["alias"], SUGGEST, ptype="bug")
+        # 1-repo unresolvable and 2-repo with one unresolvable fail with repo_not_resolvable.
         gone = self.bug("b4")
         self.ok("intake", "edit", gone["alias"], "--repo", "nowhere", "--by", "alice")
         self.record(gone["alias"], SUGGEST, ptype="bug")
+        gone_multi = self.bug("b5")
+        self.ok("intake", "edit", gone_multi["alias"], "--repo", "svc", "--repo", "nowhere", "--by", "alice")
+        self.record(gone_multi["alias"], SUGGEST, ptype="bug")
         codes = {r["id"]: r["repro"]["code"] for r in self.decide_rows()}
-        self.assertEqual(codes, {item["id"]: "needs_one_repo", gone["id"]: "repo_not_resolvable"})
+        self.assertEqual(codes, {gone["id"]: "repo_not_resolvable", gone_multi["id"]: "repo_not_resolvable"})
+        conf, q = self.inproc()
+        import delivery
+        q.list(None, None, view="decide", repro_cannot=delivery.repro_cannot(conf, self.state))
+        held_ids = {h["id"] for h in q.held}
+        self.assertEqual(held_ids, {item0["id"], multi_ok["id"]})
 
     def test_push_prep_apply_and_decide_agree_on_what_works(self):
         kept, closed = self.add("k1", "kept"), self.add("k2", "closed")

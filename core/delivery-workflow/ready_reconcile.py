@@ -522,6 +522,102 @@ def _pending_messages(sr: Path, run_id: str) -> int | None:
         return None
 
 
+def _inspect_repo_entry(
+    entry: dict,
+    row_branch: str | None,
+    resolve_repo: Callable[[str], Path | None] | None,
+) -> dict[str, Any]:
+    name = entry.get("name")
+    clone_str = entry.get("clone")
+    clone_path = Path(clone_str).expanduser() if isinstance(clone_str, str) and clone_str else None
+    clone_exists = bool(clone_path and clone_path.is_dir())
+    clone_res = clone_path.resolve() if clone_exists else None
+    clone_standalone = bool(clone_exists and clone_path is not None and _is_standalone_clone(clone_path))
+    branch = entry.get("branch") or row_branch
+
+    def _usable(cand: Path) -> Path | None:
+        if not cand.is_dir():
+            return None
+        if (_git(cand, "rev-parse", "--git-dir") or _failed()).returncode != 0:
+            return None
+        res = cand.resolve()
+        if clone_res is not None and clone_standalone and res == clone_res:
+            return None
+        return res
+
+    repo: Path | None = None
+    if isinstance(entry.get("repo"), str) and entry["repo"]:
+        repo = _usable(Path(entry["repo"]).expanduser())
+    if repo is None and clone_res is not None and not clone_standalone:
+        found = _repo_from_worktree(clone_res)
+        if found is not None:
+            repo = _usable(found)
+    if repo is None and resolve_repo is not None and isinstance(name, str) and name:
+        try:
+            cand = resolve_repo(name)
+            if cand is not None:
+                repo = _usable(Path(cand))
+        except Exception:  # noqa: BLE001
+            pass
+
+    branch_sha: str | None = None
+    branch_exists = False
+    branch_absent = False
+    if repo is not None and branch:
+        bp = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}")
+        if bp is not None and bp.returncode == 0 and bp.stdout.strip():
+            branch_exists = True
+            branch_sha = bp.stdout.strip()
+        elif bp is not None and bp.returncode == 1:
+            branch_absent = True
+
+    is_dirty = False
+    dirty_files: list[str] = []
+    if clone_exists and clone_path is not None:
+        is_dirty, dirty_files = _worktree_dirty(clone_path)
+
+    target_refs = _default_refs(repo) if repo is not None else []
+    base_ref = target_refs[0] if target_refs else entry.get("base")
+    is_merged = False
+    merge_reason: str | None = None
+    merged_into: str | None = None
+    if repo is not None and branch_exists and branch_sha and target_refs:
+        is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
+
+    clone_unmerged = False
+    if clone_exists and clone_path is not None and branch_absent and repo is not None:
+        if not target_refs:
+            clone_unmerged = True
+        else:
+            ch = _git(clone_path, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+            if ch is None or ch.returncode != 0 or not ch.stdout.strip():
+                clone_unmerged = True
+            else:
+                c_merged, _, _ = _check_merged(repo, ch.stdout.strip(), target_refs)
+                if not c_merged:
+                    clone_unmerged = True
+
+    return {
+        "name": name or (repo.name if repo is not None else None),
+        "repo": repo,
+        "clone_path": clone_path,
+        "clone_exists": clone_exists,
+        "clone_standalone": clone_standalone,
+        "branch": branch,
+        "branch_sha": branch_sha,
+        "branch_exists": branch_exists,
+        "branch_absent": branch_absent,
+        "is_dirty": is_dirty,
+        "dirty_files": dirty_files,
+        "target_refs": target_refs,
+        "base_ref": base_ref,
+        "is_merged": is_merged,
+        "merge_reason": merge_reason,
+        "merged_into": merged_into,
+        "clone_unmerged": clone_unmerged,
+    }
+
+
 def _inspect_run(
     sr: Path,
     row: dict,
@@ -536,7 +632,6 @@ def _inspect_run(
     wt_str = row.get("worktree")
     wt_path = Path(wt_str).expanduser() if isinstance(wt_str, str) and wt_str else None
     wt_exists = bool(wt_path and wt_path.is_dir())
-    repo = _resolve_repo_for_run(row, ap, resolve_repo)
 
     work_info = work_index.lookup(row.get("intake_ref"))
     run_hitl = hitl_map.get(run_id, [])
@@ -544,7 +639,115 @@ def _inspect_run(
     hitl_status = "open" if open_hitl else ("closed" if run_hitl else "none")
     hitl_ids = [i["id"] for i in open_hitl] if open_hitl else [i["id"] for i in run_hitl]
     pending_msgs = _pending_messages(sr, run_id)
+    work_settled = (
+        work_info.get("intake_status") in SETTLED_WORK_STATUSES
+        or work_info.get("iteration_status") in SETTLED_WORK_STATUSES
+    )
+    open_non_h4 = [i for i in open_hitl if i.get("gate") != "H4"]
 
+    raw_repos = ap.get("repos")
+    if isinstance(raw_repos, list) and any(isinstance(e, dict) for e in raw_repos):
+        repo_infos = [
+            _inspect_repo_entry(e, branch, resolve_repo)
+            for e in raw_repos if isinstance(e, dict)
+        ]
+        all_repos_resolved = bool(repo_infos) and all(ri["repo"] is not None for ri in repo_infos)
+        all_branches_absent = all_repos_resolved and all(ri["branch_absent"] for ri in repo_infos)
+        existing_branches = [ri for ri in repo_infos if ri["branch_exists"]]
+        all_existing_merged = (
+            all_repos_resolved
+            and all(ri["branch_exists"] or ri["branch_absent"] for ri in repo_infos)
+            and bool(existing_branches)
+            and all(ri["is_merged"] for ri in existing_branches)
+            and not any(ri["clone_unmerged"] for ri in repo_infos)
+        )
+        is_dirty = any(ri["is_dirty"] for ri in repo_infos)
+        dirty_files = [f"{ri['name'] or ri['repo']}: {f}" for ri in repo_infos for f in ri["dirty_files"]]
+        primary = next((ri for ri in repo_infos if ri["branch_exists"]), repo_infos[0])
+        if pending_msgs is None or pending_msgs > 0:
+            classification = "undecided"
+        elif all_repos_resolved and all_branches_absent and not wt_exists:
+            classification = "ghost" if not open_hitl else "undecided"
+        elif all_existing_merged:
+            classification = "merged" if not open_non_h4 else "undecided"
+        elif work_settled and not open_hitl:
+            classification = "cancelled"
+        else:
+            classification = "undecided"
+        return {
+            "run_id": run_id,
+            "row": row,
+            "sa": sa,
+            "ap": ap,
+            "multi": True,
+            "plain_directory": False,
+            "repo_infos": repo_infos,
+            "all_repos_resolved": all_repos_resolved,
+            "repo": primary["repo"],
+            "branch": branch,
+            "branch_sha": primary["branch_sha"],
+            "branch_exists": bool(existing_branches),
+            "wt_path": wt_path,
+            "wt_exists": wt_exists,
+            "wt_is_main": False,
+            "wt_is_linked": False,
+            "wt_is_standalone": False,
+            "is_dirty": is_dirty,
+            "dirty_files": dirty_files,
+            "target_refs": primary["target_refs"],
+            "base_ref": primary["base_ref"],
+            "merge_reason": primary["merge_reason"] if classification == "merged" else None,
+            "merged_into": primary["merged_into"] if classification == "merged" else None,
+            "work_info": work_info,
+            "hitl_status": hitl_status,
+            "hitl_ids": hitl_ids,
+            "open_hitl": open_hitl,
+            "pending_messages": pending_msgs,
+            "classification": classification,
+        }
+
+    if not branch and sa.get("plain_directory") and raw_repos == []:
+        if pending_msgs is None or pending_msgs > 0:
+            classification = "undecided"
+        elif not wt_exists:
+            classification = "ghost" if not open_hitl else "undecided"
+        elif work_settled and not open_hitl:
+            classification = "cancelled"
+        else:
+            classification = "undecided"
+        return {
+            "run_id": run_id,
+            "row": row,
+            "sa": sa,
+            "ap": ap,
+            "multi": False,
+            "plain_directory": True,
+            "repo_infos": [],
+            "all_repos_resolved": True,
+            "repo": None,
+            "branch": None,
+            "branch_sha": None,
+            "branch_exists": False,
+            "wt_path": wt_path,
+            "wt_exists": wt_exists,
+            "wt_is_main": False,
+            "wt_is_linked": False,
+            "wt_is_standalone": False,
+            "is_dirty": False,
+            "dirty_files": [],
+            "target_refs": [],
+            "base_ref": None,
+            "merge_reason": None,
+            "merged_into": None,
+            "work_info": work_info,
+            "hitl_status": hitl_status,
+            "hitl_ids": hitl_ids,
+            "open_hitl": open_hitl,
+            "pending_messages": pending_msgs,
+            "classification": classification,
+        }
+
+    repo = _resolve_repo_for_run(row, ap, resolve_repo)
     branch_sha: str | None = None
     branch_exists = False
     branch_absent = False
@@ -560,7 +763,7 @@ def _inspect_run(
     wt_is_linked = False
     wt_is_standalone = bool(wt_exists and wt_path is not None and _is_standalone_clone(wt_path))
     is_dirty = False
-    dirty_files: list[str] = []
+    dirty_files = []
     if wt_exists and wt_path is not None:
         is_dirty, dirty_files = _worktree_dirty(wt_path)
         if repo is not None:
@@ -575,17 +778,11 @@ def _inspect_run(
     base_ref = target_refs[0] if target_refs else ap.get("base")
 
     is_merged = False
-    merge_reason: str | None = None
-    merged_into: str | None = None
+    merge_reason = None
+    merged_into = None
     if repo is not None and branch_exists and branch_sha and target_refs:
         is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
 
-    work_settled = (
-        work_info.get("intake_status") in SETTLED_WORK_STATUSES
-        or work_info.get("iteration_status") in SETTLED_WORK_STATUSES
-    )
-
-    open_non_h4 = [i for i in open_hitl if i.get("gate") != "H4"]
     if pending_msgs is None or pending_msgs > 0:
         classification = "undecided"
     elif repo is not None and branch_absent and not wt_exists:
@@ -602,6 +799,10 @@ def _inspect_run(
         "row": row,
         "sa": sa,
         "ap": ap,
+        "multi": False,
+        "plain_directory": False,
+        "repo_infos": [],
+        "all_repos_resolved": repo is not None,
         "repo": repo,
         "branch": branch,
         "branch_sha": branch_sha,
@@ -626,6 +827,140 @@ def _inspect_run(
     }
 
 
+def _apply_multi(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime,
+                 base_entry: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    run_id = info["run_id"]
+    cls = info["classification"]
+    wt_path: Path | None = info["wt_path"]
+    repo_infos: list[dict[str, Any]] = info["repo_infos"]
+
+    if info["wt_exists"] and info["is_dirty"]:
+        return "skipped", {
+            **base_entry,
+            "reason": "dirty_worktree",
+            "dirty_files": info["dirty_files"],
+            "worktree_preserved": True,
+        }
+
+    if info["wt_exists"] and not info["all_repos_resolved"]:
+        return "skipped", {**base_entry, "reason": "no_distinct_repo", "worktree_preserved": True}
+
+    if any(ri["clone_exists"] and (ri["repo"] is None or ri["repo"].resolve() == ri["clone_path"].resolve())
+           for ri in repo_infos):
+        return "skipped", {**base_entry, "reason": "no_distinct_repo", "worktree_preserved": True}
+
+    saved_repos: list[dict[str, Any]] = []
+    for ri in repo_infos:
+        ri["saved_ref"] = None
+        if ri["repo"] is not None and ri["branch_exists"] and ri["branch_sha"]:
+            head_anc = _git(ri["repo"], "merge-base", "--is-ancestor", ri["branch_sha"], "HEAD")
+            in_head = head_anc is not None and head_anc.returncode == 0
+            need_backup = (not in_head) or (cls == "cancelled") or (ri["merge_reason"] == "patch_equivalent")
+            if need_backup:
+                try:
+                    ri["saved_ref"] = _save_ready_backup(ri["repo"], run_id, ri["branch_sha"])
+                    saved_repos.append({"name": ri["name"], "repo": str(ri["repo"]), "ref": ri["saved_ref"]})
+                except ReconcileError as exc:
+                    return "skipped", {**base_entry, "reason": "backup_failed", "error": str(exc)}
+
+    worktree_removed = False
+    if info["wt_exists"] and wt_path is not None and _is_autopilot_clone(sr, str(wt_path)):
+        for ri in repo_infos:
+            if not ri["clone_exists"]:
+                continue
+            clone_p: Path = ri["clone_path"]
+            r_repo: Path = ri["repo"]
+            if not ri["clone_standalone"]:
+                return "skipped", {
+                    **base_entry,
+                    "reason": "clone_unreadable",
+                    "worktree_preserved": True,
+                }
+            hp = _git(clone_p, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+            if hp is None or hp.returncode != 0 or not hp.stdout.strip():
+                return "skipped", {
+                    **base_entry,
+                    "reason": "clone_head_unreadable",
+                    "worktree_preserved": True,
+                }
+            clone_head = hp.stdout.strip()
+            if not _commit_reachable_in_repo(r_repo, clone_head, exclude_branch=ri["branch"]):
+                try:
+                    clone_saved = _save_clone_head_backup(r_repo, clone_p, run_id, clone_head)
+                except ReconcileError as exc:
+                    return "skipped", {
+                        **base_entry,
+                        "reason": "clone_backup_failed",
+                        "error": str(exc),
+                        "worktree_preserved": True,
+                    }
+                if not _commit_reachable_in_repo(r_repo, clone_head, exclude_branch=ri["branch"]):
+                    return "skipped", {
+                        **base_entry,
+                        "reason": "clone_backup_unverified",
+                        "worktree_preserved": True,
+                    }
+                if ri["saved_ref"] is None:
+                    ri["saved_ref"] = clone_saved
+                    saved_repos.append({"name": ri["name"], "repo": str(r_repo), "ref": clone_saved})
+                elif clone_saved != ri["saved_ref"]:
+                    saved_repos.append({"name": ri["name"], "repo": str(r_repo), "ref": clone_saved})
+        shutil.rmtree(wt_path, ignore_errors=True)
+        if wt_path.exists():
+            return "skipped", {**base_entry, "reason": "worktree_remove_failed"}
+        worktree_removed = True
+
+    deleted_count = 0
+    for ri in repo_infos:
+        r_repo = ri["repo"]
+        br = ri["branch"]
+        if r_repo is not None and ri["branch_exists"] and br and br not in PROTECTED_BRANCHES:
+            still_checked_out = any(w["branch"] == br for w in _worktrees(r_repo))
+            if not still_checked_out:
+                if cls == "merged" and ri["merge_reason"] == "ancestor":
+                    if _delete_branch_safely(r_repo, br, ancestor_ref=ri["merged_into"], force=False):
+                        deleted_count += 1
+                elif ri["saved_ref"] is not None:
+                    if _delete_branch_safely(r_repo, br, force=True):
+                        deleted_count += 1
+    branch_deleted = deleted_count > 0
+
+    sa = info["sa"]
+    ap = _ap(sa)
+    ap["archive_reason"] = cls
+    ap["archived_at"] = _iso(now)
+    if info["merge_reason"]:
+        ap["merge_reason"] = info["merge_reason"]
+    if saved_repos:
+        ap["saved_ref"] = saved_repos[0]["ref"]
+        ap["saved_repos"] = saved_repos
+    if worktree_removed:
+        ap["cleaned"] = True
+
+    transitioned = store.transition(run_id, ["ready"], "done", start_args=sa)
+    if not transitioned:
+        return "skipped", {**base_entry, "reason": "status_changed"}
+
+    closed_hitl: list[str] = []
+    for item in info["open_hitl"]:
+        if item.get("gate") == "H4":
+            try:
+                hitl.close_item(sr, item["id"], reason=f"ready_archived:{cls}", by="ready_reconcile")
+                closed_hitl.append(item["id"])
+            except Exception:  # noqa: BLE001
+                pass
+
+    return "archived", {
+        **base_entry,
+        "status": "done",
+        "archive_reason": cls,
+        "worktree_removed": worktree_removed,
+        "branch_deleted": branch_deleted,
+        **({"saved_ref": saved_repos[0]["ref"], "saved_repos": saved_repos} if saved_repos else {}),
+        **({"closed_hitl": closed_hitl} if closed_hitl else {}),
+    }
+
+
 def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime) -> tuple[str, dict[str, Any]]:
     """Archive a single settled run safely. Returns (bucket, summary_entry)."""
     run_id = info["run_id"]
@@ -647,6 +982,9 @@ def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime
     if info["merge_reason"]:
         base_entry["merge_reason"] = info["merge_reason"]
         base_entry["merged_into"] = info["merged_into"]
+
+    if info.get("multi"):
+        return _apply_multi(sr, store, info, now, base_entry)
 
     # Never force-remove a dirty worktree or delete its checked-out branch.
     if info["wt_exists"] and not info["wt_is_main"] and info["is_dirty"]:
@@ -835,6 +1173,17 @@ def reconcile(
                 info["work_info"], info["hitl_status"], info["hitl_ids"],
                 info["wt_exists"], info["branch_exists"], info["dirty_files"],
             )
+            if info.get("multi"):
+                ctx["repos"] = [
+                    {
+                        "name": ri["name"],
+                        "repo": str(ri["repo"]) if ri["repo"] else None,
+                        "branch_exists": ri["branch_exists"],
+                        "is_merged": ri["is_merged"],
+                        "merge_reason": ri["merge_reason"],
+                    }
+                    for ri in info["repo_infos"]
+                ]
             if info["pending_messages"] is None:
                 ctx["pending_messages_unreadable"] = True
             elif info["pending_messages"]:
@@ -861,14 +1210,22 @@ def reconcile(
             if info["merge_reason"]:
                 entry["merge_reason"] = info["merge_reason"]
                 entry["merged_into"] = info["merged_into"]
+            no_distinct = (
+                (info["wt_exists"] and not info["all_repos_resolved"])
+                or any(
+                    ri["clone_exists"] and (ri["repo"] is None or ri["repo"].resolve() == ri["clone_path"].resolve())
+                    for ri in info["repo_infos"]
+                )
+                if info.get("multi")
+                else (info["wt_exists"] and not info["wt_is_main"]
+                      and (info["repo"] is None or info["repo"].resolve() == info["wt_path"].resolve()))
+            )
             if info["wt_exists"] and not info["wt_is_main"] and info["is_dirty"]:
                 entry["would_skip"] = "dirty_worktree"
                 entry["dirty_files"] = info["dirty_files"]
                 skipped.append({**entry, "reason": "dirty_worktree", "worktree_preserved": True})
                 counts["skipped"] += 1
-            elif info["wt_exists"] and not info["wt_is_main"] and (
-                info["repo"] is None or info["repo"].resolve() == info["wt_path"].resolve()
-            ):
+            elif no_distinct:
                 entry["would_skip"] = "no_distinct_repo"
                 skipped.append({**entry, "reason": "no_distinct_repo", "worktree_preserved": True})
                 counts["skipped"] += 1

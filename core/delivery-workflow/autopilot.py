@@ -337,6 +337,9 @@ class _Items:
             if row.get("kind") == "scheduled":
                 head += " This job uses a project directory. It stays in place."
                 choices, recommended = [KEEP_FOLDER], KEEP_FOLDER
+            elif _is_plain_workspace(row, _ap(_sa(row))):
+                head += " This run uses a plain workspace directory (no git repository); it stays in place."
+                choices, recommended = [KEEP_FOLDER], KEEP_FOLDER
             else:
                 report = _work_report(row, _ap(_sa(row)))
                 state = ("unknown (the folder could not be read)" if report is None else
@@ -363,8 +366,9 @@ class _Items:
             choices=choices, recommended=recommended, urgency="normal",
             origin=_item_origin(row["run_id"]), gate="H6", outcome=outcome)
 
-    def h4(self, row: dict, repo: str, base: str, applied: dict | None = None, folder: str | None = None,
-           accepted: dict | None = None, outcome: dict | None = None) -> dict:
+    def h4(self, row: dict, repo: str | None, base: str | None, applied: dict | None = None,
+           folder: str | None = None, accepted: dict | None = None, outcome: dict | None = None,
+           *, changed: list[dict] | None = None, plain_workspace: bool = False) -> dict:
         """`outcome`: what the run says it did, shown first. `applied`: the failed self-apply result of a loome
         branch (`self_apply.apply`), `accepted`: the failed acceptance of another one (`acceptance.for_tick`);
         either is said in the body.
@@ -375,7 +379,10 @@ class _Items:
             state = (f"loome did not accept it: {accepted.get('code')} ({accepted.get('detail') or '-'}); "
                      f"nothing was pushed, merged or deployed; {gone}")
         elif applied is None:
-            state = f"It has commits and nothing was pushed, merged or deployed; {gone}"
+            if plain_workspace:
+                state = f"Nothing was pushed, merged or deployed; {gone}"
+            else:
+                state = f"It has commits and nothing was pushed, merged or deployed; {gone}"
         elif applied.get("sha"):
             state = (f"It was merged to main as {applied['sha']}, but applying it stopped: {applied.get('code')}"
                      f" ({applied.get('detail') or '-'}). Finish or undo that step by hand."
@@ -385,11 +392,19 @@ class _Items:
         else:
             state = (f"It was not applied automatically: {applied.get('code')} ({applied.get('detail') or '-'}); "
                      f"nothing was pushed, merged or deployed; {gone}")
+        if plain_workspace:
+            details = f"Run {row['run_id']} finished in plain workspace {row.get('worktree') or '-'} (no git repository). "
+        elif changed and len(changed) > 1:
+            desc = ", ".join(
+                f"{e['repo']} (branch {e.get('branch') or row.get('branch') or '-'}, base {e.get('base') or '-'})"
+                for e in changed
+            )
+            details = f"Run {row['run_id']} finished: branches in {desc}. "
+        else:
+            details = f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, base {base}. "
         return self.open(
             hitl_type="acceptance_release", title=f"Branch ready for {ref}",
-            body=run_outcome.body(outcome or _outcome(self.sr, row), None,
-                                  f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, "
-                                  f"base {base}. " + state),
+            body=run_outcome.body(outcome or _outcome(self.sr, row), None, details + state),
             choices=["accept", "rework"], urgency="normal", origin=_item_origin(row["run_id"]), gate="H4",
             outcome=outcome)
 
@@ -531,15 +546,74 @@ def _directory_id(worktree: str | Path) -> list[int] | None:
     return [info.st_dev, info.st_ino]
 
 
+def _repo_entries(row: dict, ap: dict | None = None) -> list[dict]:
+    """Normalized repo clone entries for single-repo (legacy or new) and multi-repo runs."""
+    ap = ap if ap is not None else _ap(_sa(row))
+    raw = ap.get("repos")
+    if isinstance(raw, list):
+        return [{**e, "branch": e.get("branch") or row.get("branch")} for e in raw if isinstance(e, dict)]
+    if ap.get("repo"):
+        return [{
+            "name": Path(ap["repo"]).name,
+            "repo": ap["repo"],
+            "clone": ap.get("clone") or row.get("worktree"),
+            "base": ap.get("base"),
+            "branch": row.get("branch"),
+        }]
+    return []
+
+
+def _is_plain_workspace(row: dict, ap: dict | None = None) -> bool:
+    """True when a background row targets a 0-repo non-git workspace directory."""
+    sa = _sa(row)
+    ap = ap if ap is not None else _ap(sa)
+    return (row.get("kind") != "scheduled" and not row.get("branch")
+            and bool(sa.get("plain_directory")) and not _repo_entries(row, ap))
+
+
 def _head_code(row: dict) -> str | None:
-    """None when the worktree's HEAD is on the row's branch; else why a resume is not safe."""
+    """None when the worktree's HEAD is on the row's branch (or plain workspace is intact); else why a resume is not safe."""
+    sa = _sa(row)
+    ap = _ap(sa)
+    if row.get("kind") == "scheduled":
+        current = _git_branch(row.get("worktree"))
+        if current is None or not row.get("branch"):
+            return "head_unreadable"
+        saved = sa.get("directory_id")
+        if not saved or saved != _directory_id(row["worktree"]) or sa.get("cwd") != row["worktree"]:
+            return "head_unreadable"
+        return None if current == row["branch"] else "head_moved"
+    if _is_plain_workspace(row, ap):
+        wt = row.get("worktree")
+        saved = sa.get("directory_id")
+        if not wt or not Path(wt).is_dir() or not saved or saved != _directory_id(wt):
+            return "head_unreadable"
+        if sa.get("cwd") and sa.get("cwd") != wt:
+            return "head_unreadable"
+        if os.path.lexists(Path(wt) / ".git") or _git_branch(wt) is not None:
+            return "head_unreadable"
+        return None
+    if isinstance(ap.get("repos"), list) and ap["repos"]:
+        wt = row.get("worktree")
+        if not wt or not Path(wt).is_dir() or not row.get("branch"):
+            return "head_unreadable"
+        saved = sa.get("directory_id")
+        if saved and (saved != _directory_id(wt) or (sa.get("cwd") and sa.get("cwd") != wt)):
+            return "head_unreadable"
+        entries = _repo_entries(row, ap)
+        if not entries:
+            return "head_unreadable"
+        for entry in entries:
+            branch = entry.get("branch")
+            current = _git_branch(entry.get("clone"))
+            if current is None or not branch:
+                return "head_unreadable"
+            if current != branch:
+                return "head_moved"
+        return None
     current = _git_branch(row.get("worktree"))
     if current is None or not row.get("branch"):
         return "head_unreadable"
-    if row.get("kind") == "scheduled":
-        saved = _sa(row).get("directory_id")
-        if not saved or saved != _directory_id(row["worktree"]) or _sa(row).get("cwd") != row["worktree"]:
-            return "head_unreadable"
     return None if current == row["branch"] else "head_moved"
 
 
@@ -548,24 +622,61 @@ def _session(row: dict) -> str | None:
     return row.get("session_id") or _sa(row).get("session_id")
 
 
-def _branch_ready(row: dict, ap: dict) -> str | None:
-    """None when the branch has commits ahead of its base and nothing says it was pushed."""
-    wt, branch, base = row.get("worktree"), row.get("branch"), ap.get("base")
-    code = _head_code(row)
-    if code or not base:
-        return code or "head_unreadable"
-    ahead = _git(wt, "rev-list", "--count", f"{base}..HEAD")
+def _ahead_count(clone: str | Path | None, base: str | None) -> int | None:
+    if not clone or not base:
+        return None
+    ahead = _git(clone, "rev-list", "--count", f"{base}..HEAD")
     if ahead is None or ahead.returncode != 0:
+        return None
+    try:
+        return int(ahead.stdout.strip() or 0)
+    except ValueError:
+        return None
+
+
+def _changed_entries(row: dict, ap: dict) -> list[dict] | None:
+    """Repo clone entries with >= 1 commit ahead of their `base`; None if any clone cannot be read."""
+    changed: list[dict] = []
+    for entry in _repo_entries(row, ap):
+        ahead = _ahead_count(entry.get("clone"), entry.get("base"))
+        if ahead is None:
+            return None
+        if ahead > 0:
+            changed.append(entry)
+    return changed
+
+
+def _branch_ready(row: dict, ap: dict) -> str | None:
+    """None when >= 1 repo clone has commits ahead of its base and 0 clones are moved/unreadable/pushed/conflicting."""
+    code = _head_code(row)
+    if code:
+        return code
+    entries = _repo_entries(row, ap)
+    if not entries:
         return "head_unreadable"
-    if int(ahead.stdout.strip() or 0) < 1:
+    total_ahead = 0
+    push_or_conflict: str | None = None
+    for entry in entries:
+        clone, branch, base, repo = entry.get("clone"), entry.get("branch"), entry.get("base"), entry.get("repo")
+        ahead = _ahead_count(clone, base)
+        if ahead is None or not branch:
+            return "head_unreadable"
+        total_ahead += ahead
+        up = _git(clone, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}")
+        remotes = _git(clone, "for-each-ref", "--format=%(refname)", "refs/remotes")
+        if up is None or remotes is None:
+            return "head_unreadable"
+        if push_or_conflict is None and (up.returncode == 0 or remotes.stdout.strip()):
+            push_or_conflict = "branch_pushed"
+        if push_or_conflict is None and repo and Path(repo).is_dir():
+            head = _git(clone, "rev-parse", "HEAD")
+            have = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
+            if head is not None and head.returncode == 0 and have is not None and have.returncode == 0:
+                if have.stdout.strip() != head.stdout.strip():
+                    push_or_conflict = "branch_exists"
+    if total_ahead < 1:
         return "no_commits"
-    up = _git(wt, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}")
-    remotes = _git(wt, "for-each-ref", "--format=%(refname)", "refs/remotes")
-    if up is None or remotes is None:
-        return "head_unreadable"
-    if up.returncode == 0 or remotes.stdout.strip():
-        return "branch_pushed"
-    return None
+    return push_or_conflict
 
 
 def _prompt_file(sr: Path, name: str, text: str) -> str:
@@ -1142,19 +1253,33 @@ def _inside(sr: Path, path: str | None) -> bool:
 
 
 def _bring_back(row: dict, ap: dict) -> str | None:
-    """Fetch the finished branch into the real repository as a local ref (no push). None on
-    success; else a code. An existing ref with other commits is never overwritten."""
-    repo, clone, branch = ap.get("repo"), row.get("worktree"), row.get("branch")
-    if not (repo and clone and branch):
+    """Fetch finished branches (with commits ahead of base) into their real repositories as local refs (no push).
+    None on success; else a code. An existing ref with other commits is never overwritten."""
+    entries = _repo_entries(row, ap)
+    if not entries:
         return "head_unreadable"
-    head = _git(clone, "rev-parse", "HEAD")
-    have = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
-    if head is None or head.returncode != 0 or have is None:
-        return "fetch_back_failed"
-    if have.returncode == 0:
-        return None if have.stdout.strip() == head.stdout.strip() else "branch_exists"
-    got = _git(repo, "fetch", "--quiet", str(clone), f"{branch}:{branch}", timeout=300)
-    return None if got is not None and got.returncode == 0 else "fetch_back_failed"
+    for entry in entries:
+        repo, clone, branch, base = entry.get("repo"), entry.get("clone"), entry.get("branch"), entry.get("base")
+        if not (repo and clone and branch):
+            return "head_unreadable"
+        if base is not None:
+            ahead = _ahead_count(clone, base)
+            if ahead is None:
+                return "head_unreadable"
+            if ahead < 1:
+                continue
+        head = _git(clone, "rev-parse", "HEAD")
+        have = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
+        if head is None or head.returncode != 0 or have is None:
+            return "fetch_back_failed"
+        if have.returncode == 0:
+            if have.stdout.strip() != head.stdout.strip():
+                return "branch_exists"
+            continue
+        got = _git(repo, "fetch", "--quiet", str(clone), f"{branch}:{branch}", timeout=300)
+        if got is None or got.returncode != 0:
+            return "fetch_back_failed"
+    return None
 
 
 # -- saving a run folder's work before it is deleted (D-0795a2fe) -----------------------------
@@ -1435,8 +1560,8 @@ def _unsaved(c: _Clone, repo: str, handled_head: bool) -> dict:
             "names": names}
 
 
-def _save_work(row: dict, ap: dict, brought_back: bool = False) -> dict:
-    """Save the clone's commits and uncommitted state in the real repository under a private ref.
+def _save_clone_work(run_id: str, repo: str | None, clone: str | None, brought_back: bool = False) -> dict:
+    """Save one clone's commits and uncommitted state in its real repository under a private ref.
 
     The ref's commit has the clone's HEAD as its first parent, then the tips of any other local branch,
     tag or stash the repository lacks; its tree is the folder's working state. Returns
@@ -1445,7 +1570,6 @@ def _save_work(row: dict, ap: dict, brought_back: bool = False) -> dict:
     creates no ref) otherwise. Nothing is pushed; the clone's index and working tree are not touched.
     `brought_back`: the HEAD branch is already in the repository (a ready run), so only the uncommitted
     state and the other refs count."""
-    repo, clone = ap.get("repo"), row.get("worktree")
     if not (repo and clone and Path(clone).is_dir() and Path(repo).is_dir()):
         raise _SaveError("clone_unreadable", "no repository or folder recorded")
     _real_git(repo, "rev-parse", "--git-dir")
@@ -1461,13 +1585,13 @@ def _save_work(row: dict, ap: dict, brought_back: bool = False) -> dict:
             raise _SaveError("too_large", f"{snap['bytes']} bytes of new or changed files")
         snap = _snapshot(c, write=True)
         parents = [p for p in ([head] if head else []) + [t for t in lost["tips"] if t != head]]
-        msg = f"loome autopilot: saved work of run {row['run_id']}\n\nparents:\n" + "".join(
+        msg = f"loome autopilot: saved work of run {run_id}\n\nparents:\n" + "".join(
             f"{p} {', '.join(lost['names'].get(p, ['HEAD'] if p == head else []))}\n" for p in parents)
         commit = c.git("commit-tree", snap["tree"], *[a for p in parents for a in ("-p", p)], "-m", msg).decode().strip()
         why = _secret_reason(c, commit, lost["excl"], head, lost["new"])
         if why:
             raise _SaveError(why, "the saved copy would contain a credential-looking file")
-        base_ref = SAVED_PREFIX + _slug(str(row["run_id"]))
+        base_ref = SAVED_PREFIX + _slug(str(run_id))
         for n in range(1, 10):  # an existing ref with other work is never overwritten: the next free name is used
             ref = base_ref if n == 1 else f"{base_ref}-{n}"
             have = _real_git(repo, "rev-parse", "--verify", "-q", ref, ok=(0, 1))
@@ -1491,18 +1615,57 @@ def _save_work(row: dict, ap: dict, brought_back: bool = False) -> dict:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _save_work(row: dict, ap: dict, brought_back: bool | set[str] = False) -> dict:
+    """Save the run folder's commits and uncommitted state into each real repository under a private ref."""
+    entries = _repo_entries(row, ap)
+    if not isinstance(ap.get("repos"), list):
+        repo = entries[0]["repo"] if entries else ap.get("repo")
+        clone = entries[0]["clone"] if entries else row.get("worktree")
+        is_brought = brought_back if isinstance(brought_back, bool) else (clone in brought_back)
+        return _save_clone_work(row["run_id"], repo, clone, is_brought)
+    if not entries:
+        return {"state": "nothing"}
+    saved_list: list[dict] = []
+    for entry in entries:
+        clone = entry.get("clone")
+        is_brought = brought_back if isinstance(brought_back, bool) else (clone in brought_back)
+        res = _save_clone_work(row["run_id"], entry.get("repo"), clone, is_brought)
+        if res["state"] == "saved":
+            saved_list.append({**res, "name": entry.get("name"), "repo": entry.get("repo")})
+    if not saved_list:
+        return {"state": "nothing"}
+    return {
+        "state": "saved",
+        "ref": saved_list[0]["ref"],
+        "commit": saved_list[0]["commit"],
+        "files": sum(s["files"] for s in saved_list),
+        "repos": saved_list,
+    }
+
+
 def _work_report(row: dict, ap: dict) -> dict | None:
     """What a folder holds that is not in the repository yet, for the H6 question; None if unreadable."""
-    clone = row.get("worktree")
-    if not clone or not Path(clone).is_dir():
+    entries = _repo_entries(row, ap)
+    if not entries:
         return None
+    total_commits = 0
+    total_files = 0
+    ignored: list[str] = []
     scratch = None
     try:
         scratch = Path(tempfile.mkdtemp(prefix="loome-save-"))
-        c = _Clone(clone, scratch / "index", timeout=120)  # the tick holds its lock meanwhile
-        snap = _snapshot(c, write=False)
-        return {"commits": _unsaved(c, ap["repo"], False)["count"], "files": len(snap["changes"]),
-                "ignored": [n for n in snap["ignored"] if n != run_outcome.RESULT_FILE][:5]}
+        for idx, entry in enumerate(entries):
+            clone, repo = entry.get("clone"), entry.get("repo")
+            if not clone or not Path(clone).is_dir() or not repo or not Path(repo).is_dir():
+                return None
+            c = _Clone(clone, scratch / f"index-{idx}", timeout=120)  # the tick holds its lock meanwhile
+            snap = _snapshot(c, write=False)
+            total_commits += _unsaved(c, repo, False)["count"]
+            total_files += len(snap["changes"])
+            for name in snap["ignored"]:
+                if name != run_outcome.RESULT_FILE and name not in ignored:
+                    ignored.append(name)
+        return {"commits": total_commits, "files": total_files, "ignored": ignored[:5]}
     except Exception:  # noqa: BLE001 - a question is still opened; its body says the folder was not read
         return None
     finally:
@@ -1511,7 +1674,7 @@ def _work_report(row: dict, ap: dict) -> dict | None:
 
 
 def _remove_clone(sr: Path, row: dict, ap: dict, out: dict, persist: Callable[[], None],
-                  episode: str | None = None, brought_back: bool = False) -> bool:
+                  episode: str | None = None, brought_back: bool | set[str] = False) -> bool:
     """Save the run folder's work, then delete the folder. True when it is gone. A failed save keeps
     the folder and records the reason on the run; the tick does not try it again. `persist` writes `ap`
     to the run row; it runs once the save is recorded and before anything is deleted, so a crash
@@ -1548,12 +1711,13 @@ class _Ctx:
     """Everything the launch phase shares."""
 
     def __init__(self, sr, store, cfg, items, ctx, launcher, intake_start, resolve_repo, intake_ready,
-                 sched_cfg, now, out, intake_repro_pending=None, intake_only=None):
+                 sched_cfg, now, out, intake_repro_pending=None, intake_only=None, project_root=None):
         self.sr, self.store, self.cfg, self.items, self.hitl_ctx = sr, store, cfg, items, ctx
         self.launcher, self.intake_start, self.resolve_repo = launcher, intake_start, resolve_repo
         self.intake_ready, self.sched_cfg, self.now, self.out = intake_ready, sched_cfg, now, out
         self.intake_repro_pending = intake_repro_pending
         self.intake_only = intake_only
+        self.project_root = project_root
         self.reserved = dict.fromkeys(autopilot_config.DEFAULTS["slots"], 0)
         self.readings: dict | None = None  # this tick's admission readings (auto slot sizing)
         self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
@@ -1562,9 +1726,117 @@ class _Ctx:
         return slot_sizing.limit(kind, state_root=self.sr, config=self.cfg, readings=self.readings,
                                  quota_cap=self.quota_cap) - self.reserved[kind]
 
+    def get_project_root(self) -> Path | None:
+        raw = self.project_root() if callable(self.project_root) else self.project_root
+        if not raw:
+            return None
+        try:
+            p = Path(raw).expanduser().resolve()
+        except OSError:
+            return None
+        return p if p.is_dir() else None
+
+
+def _unique_slug(name: str, used: set[str]) -> str:
+    base = _slug(name)
+    cand = base
+    n = 2
+    while cand in used:
+        cand = f"{base}-{n}"
+        n += 1
+    used.add(cand)
+    return cand
+
+
+def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: str, *, repro: bool) -> dict:
+    """Prepare an isolated workspace: 1-repo clone, multi-repo parent dir of clones, or 0-repo workspace."""
+    ap = _ap(sa)
+    if any(not r for r in raw_repos):
+        raise AutopilotError("repo not resolvable", "no_repo")
+    repos = list(dict.fromkeys(raw_repos))
+    wt_root = (ap_dir(c.sr) / "worktrees").resolve()
+    suffix = f"repro-{key}" if repro else key
+    branch = f"autopilot/{suffix}"
+
+    if not repos:
+        root = c.get_project_root()
+        if root is not None and (root / ".git").exists():
+            resolved_pairs: list[tuple[str, Path]] = [(root.name or "workspace", root)]
+        else:
+            path = wt_root / f"ws-{suffix}-{row['run_id'][-6:]}"
+            path.mkdir(parents=True, exist_ok=True)
+            dir_id = _directory_id(path)
+            if not dir_id:
+                shutil.rmtree(path, ignore_errors=True)
+                raise AutopilotError("cannot identify the new run directory", "head_unreadable")
+            sa["directory_id"] = dir_id
+            sa["plain_directory"] = True
+            ap["repos"] = []
+            return {"cwd": path, "branch": None, "entries": [], "plain": True}
+    else:
+        seen_paths: set[Path] = set()
+        resolved_pairs = []
+        for name in repos:
+            p = c.resolve_repo(name) if c.resolve_repo else None
+            if p is None:
+                raise AutopilotError("repo not resolvable", "no_repo")
+            rp = p.resolve()
+            if rp not in seen_paths:
+                seen_paths.add(rp)
+                resolved_pairs.append((name, p))
+
+    if len(resolved_pairs) == 1:
+        name, real_repo = resolved_pairs[0]
+        path = wt_root / f"{_slug(name)}-{suffix}-{row['run_id'][-6:]}"
+        ap["base"] = _clone_checked(c, real_repo, path, branch)
+        dir_id = _directory_id(path)
+        if not dir_id:
+            shutil.rmtree(path, ignore_errors=True)
+            raise AutopilotError("cannot identify the new run directory", "head_unreadable")
+        sa["directory_id"] = dir_id
+        ap["repo"], ap["clone"] = str(real_repo), str(path)
+        entries = [{"name": name, "repo": str(real_repo), "clone": str(path), "base": ap["base"], "branch": branch}]
+        return {"cwd": path, "branch": branch, "entries": entries, "plain": False}
+
+    cwd = wt_root / f"multi-{suffix}-{row['run_id'][-6:]}"
+    cwd.mkdir(parents=True, exist_ok=True)
+    entries: list[dict] = []
+    used_slugs: set[str] = set()
+    try:
+        for name, real_repo in resolved_pairs:
+            clone_dir = cwd / _unique_slug(name, used_slugs)
+            base = _clone_checked(c, real_repo, clone_dir, branch)
+            if not repro:
+                _ignore_result(clone_dir)
+            entries.append({
+                "name": name,
+                "repo": str(real_repo),
+                "clone": str(clone_dir),
+                "base": base,
+                "branch": branch,
+            })
+        dir_id = _directory_id(cwd)
+        if not dir_id:
+            raise AutopilotError("cannot identify the new run directory", "head_unreadable")
+    except Exception:
+        shutil.rmtree(cwd, ignore_errors=True)
+        raise
+    sa["directory_id"] = dir_id
+    ap["repos"] = entries
+    return {"cwd": cwd, "branch": branch, "entries": entries, "plain": False}
+
+
+def _multi_repo_prompt_block(entries: list[dict], result_file: str) -> str:
+    lines = [f"- {e['name']}: {e['clone']} (branch: {e['branch']})" for e in entries]
+    return (
+        "Repositories cloned in this workspace (commit changes locally inside each affected "
+        f"repository directory; write {result_file} in this workspace root):\n"
+        + "\n".join(lines) + "\n"
+    )
+
 
 def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
-    """Re-check the item, clone and branch, `intake start` (the T2 exception), prompt file.
+    """Re-check the item, clone and branch (or workspace), `intake start` (the T2 exception), prompt file.
 
     Raises AutopilotError before anything external stays behind (the caller deletes the row); the
     clone is removed again when `intake start` fails.
@@ -1573,17 +1845,9 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     item = ap["item"]
     if c.intake_ready is None or item["id"] not in {i["id"] for i in c.intake_ready()}:
         raise AutopilotError("the item is no longer accepted, auto-start and ready", "item_not_ready")
-    repo = c.resolve_repo(item["repos"][0]) if c.resolve_repo else None
-    if repo is None:
-        raise AutopilotError("repo not resolvable", "no_repo")
     key = _slug(str(item.get("alias") or item["id"]))
-    branch = f"autopilot/{key}"
-    path = (ap_dir(c.sr) / "worktrees").resolve() / f"{_slug(item['repos'][0])}-{key}-{row['run_id'][-6:]}"
-    ap["base"] = _clone_checked(c, repo, path, branch)
-    sa["directory_id"] = _directory_id(path)
-    if not sa["directory_id"]:
-        raise AutopilotError("cannot identify the new run directory", "head_unreadable")
-    ap["repo"], ap["clone"] = str(repo), str(path)
+    prep = _prepare_workspace(c, row, sa, item.get("repos") or [], key, repro=False)
+    path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
     if c.intake_start is None:
         shutil.rmtree(path, ignore_errors=True)
         raise AutopilotError("no intake start hook", "intake_start_failed")
@@ -1596,23 +1860,31 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
         raise AutopilotError(f"intake start failed: {type(exc).__name__}", "intake_start_failed") from exc
     c.out["t2_exceptions"].append({"what": "intake start", "item": item["id"]})
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
-    try:
-        worktree_bind.bind_worktree(
-            c.sr,
-            path,
-            issue_ref=item.get("alias") or item["id"],
-            intake_ref=item["id"],
-            run_id=row["run_id"],
-            title=item.get("title"),
-            source="loome",
-            bind_stops=False,
-            now=c.now,
-        )
-    except Exception:  # noqa: BLE001 - best-effort binding/adapter sync never blocks item prep
-        pass
-    _ignore_result(path)
+    if not prep["plain"]:
+        for entry in entries:
+            try:
+                worktree_bind.bind_worktree(
+                    c.sr,
+                    entry["clone"],
+                    issue_ref=item.get("alias") or item["id"],
+                    intake_ref=item["id"],
+                    run_id=row["run_id"],
+                    title=item.get("title"),
+                    source="loome",
+                    bind_stops=False,
+                    now=c.now,
+                )
+            except Exception:  # noqa: BLE001 - best-effort binding/adapter sync never blocks item prep
+                pass
+        if len(entries) == 1:
+            _ignore_result(path)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
     summary += f"{item['answers']}\n" if item.get("answers") else ""
+    if prep["plain"]:
+        summary += (f"Workspace note: this directory is not a git repository; "
+                    f"write {run_outcome.RESULT_FILE} in this directory.\n")
+    elif len(entries) >= 2:
+        summary += _multi_repo_prompt_block(entries, run_outcome.RESULT_FILE)
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], BACKGROUND_PROMPT.format(
         ref=item.get("alias") or item["id"], kind=item.get("kind") or "work", title=item.get("title") or "",
@@ -1627,27 +1899,34 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
 
 
 def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
-    """Clone and branch for a repro run, and its prompt. No `intake start`: the item is still `new`."""
+    """Clone and branch (or workspace) for a repro run, and its prompt. No `intake start`: the item is still `new`."""
     ap = _ap(sa)
     item = ap["repro"]
-    repo = c.resolve_repo(item["repos"][0]) if c.resolve_repo else None
-    if repo is None:
-        raise AutopilotError("repo not resolvable", "no_repo")
     key = _slug(str(item.get("alias") or item["id"]))
-    branch = f"autopilot/repro-{key}"
-    path = (ap_dir(c.sr) / "worktrees").resolve() / f"{_slug(item['repos'][0])}-repro-{key}-{row['run_id'][-6:]}"
-    ap["base"] = _clone_checked(c, repo, path, branch)
-    sa["directory_id"] = _directory_id(path)
-    if not sa["directory_id"]:
-        raise AutopilotError("cannot identify the new run directory", "head_unreadable")
-    ap["repo"], ap["clone"] = str(repo), str(path)
+    prep = _prepare_workspace(c, row, sa, item.get("repos") or [], key, repro=True)
+    path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
+    if prep["plain"]:
+        summary += f"Workspace note: this directory is not a git repository; write {REPRO_RESULT} in this directory.\n"
+    elif len(entries) >= 2:
+        summary += _multi_repo_prompt_block(entries, REPRO_RESULT)
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], REPRO_PROMPT.format(
         ref=item.get("alias") or item["id"], title=item.get("title") or "", summary=summary, result=REPRO_RESULT))
-    head = _git(path, "rev-parse", "HEAD")
-    ap["commit"] = head.stdout.strip() if head is not None and head.returncode == 0 else None
+    if len(entries) == 1:
+        head = _git(entries[0]["clone"], "rev-parse", "HEAD")
+        ap["commit"] = head.stdout.strip() if head is not None and head.returncode == 0 else None
+    elif len(entries) >= 2:
+        commits = {}
+        for entry in entries:
+            head = _git(entry["clone"], "rev-parse", "HEAD")
+            if head is not None and head.returncode == 0 and head.stdout.strip():
+                commits[entry["name"]] = head.stdout.strip()
+        ap["commits"] = commits
+        ap["commit"] = ", ".join(f"{n}:{s[:12]}" for n, s in commits.items()) if commits else None
+    else:
+        ap["commit"] = None
     sa["write_access"] = True
     sa["dev_run"] = True
     sa.setdefault("timeout", DEV_TIMEOUT)
@@ -1896,17 +2175,17 @@ def _busy(store: RunStore) -> set:
 
 
 def _unstartable(resolve_repo: Callable[[str], Path | None] | None, item: dict) -> str | None:
-    """Why the tick can never start `item` (a skip reason), None when it names exactly one resolvable repo."""
+    """Why the tick can never start `item` (a skip reason), None when all listed repos resolve (0 repos allowed)."""
     repos = item.get("repos") or []
-    if len(repos) != 1:
-        return "needs_exactly_one_repo"
-    if resolve_repo is None or resolve_repo(repos[0]) is None:
+    if not repos:
+        return None
+    if resolve_repo is None or any(not r or resolve_repo(r) is None for r in repos):
         return "repo_not_resolvable"
     return None
 
 
 def _pick(c: _Ctx, candidates: list[dict], busy: set, tried: set[str]) -> dict | None:
-    """The first candidate not busy or tried that names exactly one resolvable repo; the others are
+    """The first candidate not busy or tried whose listed repos (if any) all resolve; the others are
     skipped with a reason and added to `tried`."""
     for item in candidates:
         if item["id"] in busy or item["id"] in tried:
@@ -2070,6 +2349,9 @@ def _ignore_own_result(sr: Path, row: dict) -> None:
     """Before a resume: a clone made by an earlier loome does not ignore the result file yet."""
     if _inside(sr, row.get("worktree")):
         _ignore_result(Path(row["worktree"]))
+        for entry in _repo_entries(row):
+            if entry.get("clone") and _inside(sr, entry["clone"]):
+                _ignore_result(Path(entry["clone"]))
 
 
 def _outcome(sr: Path, row: dict) -> dict:
@@ -2259,24 +2541,39 @@ def _raise_denials(row: dict, sa: dict, items: _Items, out: dict) -> list[str]:
     return [items.gate(row, raised)["id"]] if raised else []
 
 
-def _self_apply(self_apply: Callable[[str, str], dict | None] | None, row: dict, ap: dict) -> dict | None:
+def _self_apply(self_apply: Callable[[str, str], dict | None] | None, repo: str, branch: str) -> dict | None:
     """The self-apply hook's result for a ready branch (None: not loome's repository, the owner accepts)."""
     if self_apply is None:
         return None
     try:
-        return self_apply(ap["repo"], row["branch"])
+        return self_apply(repo, branch)
     except Exception as exc:  # noqa: BLE001 - a failed apply falls back to the acceptance item
         return {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
 
 
-def _accept(accept: Callable[[str, str, str, str], dict | None] | None, row: dict, ap: dict) -> dict | None:
+def _accept(accept: Callable[[str, str, str, str], dict | None] | None, row: dict, entry: dict) -> dict | None:
     """The acceptance hook's result for a ready branch (None: a person accepts it)."""
     if accept is None:
         return None
     try:
-        return accept(ap["item"]["id"], ap["repo"], row["branch"], ap["base"])
+        return accept(_ap(_sa(row))["item"]["id"], entry["repo"], entry["branch"], entry["base"])
     except Exception as exc:  # noqa: BLE001 - a failed acceptance falls back to the person
         return {"ok": False, "code": "accept_error", "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _accept_many(accept: Callable[[str, str, str, str], dict | None] | None, row: dict,
+                 changed: list[dict]) -> dict | None:
+    """Run acceptance per changed repo when multiple repos changed; returns None if any requires a person."""
+    if accept is None:
+        return None
+    reviews: list[str] = []
+    for entry in changed:
+        res = _accept(accept, row, entry)
+        if res is None or res.get("ok") is not True:
+            return res
+        if res.get("review"):
+            reviews.append(res["review"])
+    return {"ok": True, "review": reviews[-1] if reviews else None, "reviews": reviews}
 
 
 def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
@@ -2315,81 +2612,132 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
             if status != "waiting":
                 ap["outcome"] = _outcome(sr, row)
             if status == "ready" and ap.get("item"):
-                code, asks = _branch_ready(row, ap), run_outcome.asks(ap["outcome"])
-                if code in (None, "no_commits") and asks:
-                    code = asks
-                elif code == "no_commits" and ap["outcome"]["outcome"] == "nothing_to_do":
-                    code = "nothing_to_do"
-                code = code or _bring_back(row, ap)
-                if code:
-                    final = "manual"
-                    store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code)
-                    out["manual"].append({"run_id": row["run_id"], "code": code})
-                    opened.append(items.h6(row, code)["id"])
-                else:  # the branch is a local ref in the real repository now; the clone is not needed
-                    applied = _self_apply(self_apply, row, ap)
-                    ap.pop("accepted", None)  # an earlier verdict was on other commits
-                    accepted = _accept(accept, row, ap) if applied is None else None
-                    for res in (applied, accepted):
-                        if res and res.get("review"):  # the kept verdict, relative to the state root
-                            ap["review"] = res["review"]
-                    ap.pop("safety_paths", None)
-                    if applied and applied.get("sha") and applied.get("safety_paths"):  # merged; `status` shows them
-                        ap["safety_paths"] = applied["safety_paths"]
-                    folder = None
-                    if _inside(sr, row.get("worktree")):  # uncommitted leftovers are saved first (D-0795a2fe)
-                        if _remove_clone(sr, row, ap, out, lambda: None, brought_back=True):  # row is written below
-                            ap["cleaned"] = True
-                            if ap["save"].get("state") == "saved":
-                                folder = (f"its uncommitted work was saved as {ap['save']['ref']} "
-                                          "and the run directory was removed.")
-                        else:
-                            folder = f"the run directory was kept ({ap['save']['reason']})."
-                    if applied is not None and applied.get("ok"):
-                        ap["applied"] = applied["sha"]
-                        notes = {k: applied[k] for k in ("host_settings_kept", "doctor_problems") if applied.get(k)}
-                        if notes:  # what the install left alone in the host's settings
-                            ap["install"] = notes
-                        if applied.get("safety_paths"):
-                            notes = {**notes, "safety_paths": applied["safety_paths"]}
-                        out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"], **notes})
-                        if on_completed is not None:
-                            try:
-                                on_completed(ap["item"]["id"], "iteration.merged", {
-                                    "run_id": row["run_id"],
-                                    "repo": ap.get("repo"),
-                                    "branch": row.get("branch"),
-                                    "base": ap.get("base"),
-                                    "sha": applied.get("sha"),
-                                    "review": applied.get("review"),
-                                    "summary": (ap.get("outcome") or {}).get("summary"),
-                                    "verification": [v for v in [applied.get("check"), applied.get("review")] if v],
-                                    "verified": True,
-                                })
-                            except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
-                                _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                     event="iteration.merged", error=f"{type(exc).__name__}: {exc}")
-                    elif accepted is not None and accepted.get("ok"):
-                        ap["accepted"] = "agent"
-                        out["accepted"].append({"run_id": row["run_id"], "review": accepted.get("review")})
-                        if on_completed is not None:
-                            try:
-                                on_completed(ap["item"]["id"], "iteration.accepted", {
-                                    "run_id": row["run_id"],
-                                    "repo": ap.get("repo"),
-                                    "branch": row.get("branch"),
-                                    "base": ap.get("base"),
-                                    "review": accepted.get("review"),
-                                    "summary": (ap.get("outcome") or {}).get("summary"),
-                                    "verification": [v for v in [accepted.get("review")] if v],
-                                    "verified": True,
-                                })
-                            except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
-                                _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                     event="iteration.accepted", error=f"{type(exc).__name__}: {exc}")
+                asks = run_outcome.asks(ap["outcome"])
+                if _is_plain_workspace(row, ap):
+                    code = _head_code(row)
+                    if code in (None, "no_commits") and asks:
+                        code = asks
+                    elif code is None and ap["outcome"]["outcome"] == "nothing_to_do":
+                        code = "nothing_to_do"
+                    if code:
+                        final = "manual"
+                        store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code)
+                        out["manual"].append({"run_id": row["run_id"], "code": code})
+                        opened.append(items.h6(row, code)["id"])
                     else:
-                        opened.append(items.h4(row, ap["repo"], ap["base"], applied, folder, accepted,
-                                               ap["outcome"])["id"])
+                        ap.pop("accepted", None)
+                        ap.pop("safety_paths", None)
+                        folder = f"no git repository; the run directory stays at {row.get('worktree')}."
+                        opened.append(items.h4(row, None, None, None, folder, None, ap["outcome"],
+                                               plain_workspace=True)["id"])
+                else:
+                    code = _branch_ready(row, ap)
+                    if code in (None, "no_commits") and asks:
+                        code = asks
+                    elif code == "no_commits" and ap["outcome"]["outcome"] == "nothing_to_do":
+                        code = "nothing_to_do"
+                    code = code or _bring_back(row, ap)
+                    changed = _changed_entries(row, ap) if not code else None
+                    if not code and not changed:
+                        code = "head_unreadable"
+                    if code:
+                        final = "manual"
+                        store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code)
+                        out["manual"].append({"run_id": row["run_id"], "code": code})
+                        opened.append(items.h6(row, code)["id"])
+                    else:  # the branch(es) are local refs in the real repo(s) now; the clone(s) are not needed
+                        if len(changed) == 1:
+                            target = changed[0]
+                            applied = _self_apply(self_apply, target["repo"], target["branch"])
+                            ap.pop("accepted", None)  # an earlier verdict was on other commits
+                            accepted = _accept(accept, row, target) if applied is None else None
+                        else:
+                            target = changed[0]
+                            applied = None  # NEVER do partial self_apply when multiple repos changed
+                            ap.pop("accepted", None)
+                            accepted = _accept_many(accept, row, changed)
+                        for res in (applied, accepted):
+                            if res and res.get("review"):  # the kept verdict, relative to the state root
+                                ap["review"] = res["review"]
+                            if res and res.get("reviews"):
+                                ap["reviews"] = res["reviews"]
+                        ap.pop("safety_paths", None)
+                        if applied and applied.get("sha") and applied.get("safety_paths"):  # merged; `status` shows them
+                            ap["safety_paths"] = applied["safety_paths"]
+                        folder = None
+                        if _inside(sr, row.get("worktree")):  # uncommitted leftovers are saved first (D-0795a2fe)
+                            brought = {e["clone"] for e in changed if e.get("clone")}
+                            if _remove_clone(sr, row, ap, out, lambda: None, brought_back=brought):  # row is written below
+                                ap["cleaned"] = True
+                                if ap["save"].get("state") == "saved":
+                                    if ap["save"].get("repos"):
+                                        refs_desc = ", ".join(
+                                            f"{s.get('name') or s.get('repo')}:{s['ref']}" for s in ap["save"]["repos"]
+                                        )
+                                        folder = (f"its uncommitted work was saved ({refs_desc}) "
+                                                  "and the run directory was removed.")
+                                    else:
+                                        folder = (f"its uncommitted work was saved as {ap['save']['ref']} "
+                                                  "and the run directory was removed.")
+                            else:
+                                folder = f"the run directory was kept ({ap['save']['reason']})."
+                        if applied is not None and applied.get("ok"):
+                            ap["applied"] = applied["sha"]
+                            notes = {k: applied[k] for k in ("host_settings_kept", "doctor_problems") if applied.get(k)}
+                            if notes:  # what the install left alone in the host's settings
+                                ap["install"] = notes
+                            if applied.get("safety_paths"):
+                                notes = {**notes, "safety_paths": applied["safety_paths"]}
+                            out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"], **notes})
+                            if on_completed is not None:
+                                try:
+                                    on_completed(ap["item"]["id"], "iteration.merged", {
+                                        "run_id": row["run_id"],
+                                        "repo": target["repo"],
+                                        "branch": target["branch"],
+                                        "base": target["base"],
+                                        "sha": applied.get("sha"),
+                                        "review": applied.get("review"),
+                                        "summary": (ap.get("outcome") or {}).get("summary"),
+                                        "verification": [v for v in [applied.get("check"), applied.get("review")] if v],
+                                        "verified": True,
+                                    })
+                                except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
+                                    _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
+                                         event="iteration.merged", error=f"{type(exc).__name__}: {exc}")
+                        elif accepted is not None and accepted.get("ok"):
+                            ap["accepted"] = "agent"
+                            out["accepted"].append({
+                                "run_id": row["run_id"],
+                                "review": accepted.get("review"),
+                                **({"reviews": accepted["reviews"]} if accepted.get("reviews") else {}),
+                            })
+                            if on_completed is not None:
+                                try:
+                                    cb_repo = (target["repo"] if len(changed) == 1
+                                               else ", ".join(e["name"] for e in changed))
+                                    on_completed(ap["item"]["id"], "iteration.accepted", {
+                                        "run_id": row["run_id"],
+                                        "repo": cb_repo,
+                                        **({"repos": [
+                                            {"name": e["name"], "repo": e["repo"], "branch": e["branch"], "base": e["base"]}
+                                            for e in changed
+                                        ]} if len(changed) > 1 else {}),
+                                        "branch": target["branch"],
+                                        "base": target["base"],
+                                        "review": accepted.get("review"),
+                                        "summary": (ap.get("outcome") or {}).get("summary"),
+                                        "verification": [v for v in [accepted.get("review")] if v],
+                                        "verified": True,
+                                    })
+                                except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
+                                    _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
+                                         event="iteration.accepted", error=f"{type(exc).__name__}: {exc}")
+                        else:
+                            opened.append(items.h4(
+                                row, target["repo"], target["base"], applied, folder, accepted,
+                                ap["outcome"], changed=changed if len(changed) > 1 else None,
+                            )["id"])
             elif status == "manual":
                 code = row.get("error_code") or "manual"
                 pool = row.get("pool")
@@ -2571,7 +2919,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          accept: Callable[[str, str, str, str], dict | None] | None = None,
          on_completed: Callable[[str, str, dict], Any] | None = None,
          ready_reconcile_db: Any = None,
-         intake_collect: Callable[[], dict | None] | None = None) -> dict:
+         intake_collect: Callable[[], dict | None] | None = None,
+         project_root: Path | str | Callable[[], Path | str | None] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -2586,7 +2935,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
             return {"busy": True, "message": "another tick running"}
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
                      resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
-                     self_apply, accept, on_completed, ready_reconcile_db, intake_collect)
+                     self_apply, accept, on_completed, ready_reconcile_db, intake_collect, project_root)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -2751,7 +3100,7 @@ def _intake_collect(
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
           intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
           self_apply=None, accept=None, on_completed=None, ready_reconcile_db=None,
-          intake_collect=None) -> dict:
+          intake_collect=None, project_root=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
@@ -2807,7 +3156,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                resolve_repo, quota_cap)
         if decision is not None and decision.admit:
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
-                     intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only)
+                     intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only, project_root)
             c.readings = decision.readings
             c.quota_cap = quota_cap
             _phase(out, sr, "quota_resume", _quota_resume, c)
@@ -3034,6 +3383,10 @@ def _save_line(row: dict) -> str | None:
     """Where a run folder's work was saved, or why the folder was kept (`start_args.autopilot.save`)."""
     save = _ap(_sa(row)).get("save") or {}
     if save.get("state") == "saved":
+        if save.get("repos"):
+            refs_desc = ", ".join(f"{s.get('name') or s.get('repo')}:{s['ref']}" for s in save["repos"])
+            return (f"saved ({refs_desc})"
+                    + (f"; folder kept: {save['reason']}" if save.get("reason") else ""))
         return (f"saved as {save.get('ref')} (restore: git branch <name> {save.get('ref')})"
                 + (f"; folder kept: {save['reason']}" if save.get("reason") else ""))
     if save.get("state") == "kept":

@@ -726,7 +726,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         if not directory_id:
             raise _usage("cannot identify the working directory")
         args.setdefault("directory_id", directory_id)
-        if not branch:
+        if not branch and not (prior.get("autopilot") or {}).get("repos"):
             args["plain_directory"] = _plain_directory(work)
     runner = None
     if sel["pool"] is not None:
@@ -737,11 +737,20 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         _fresh_session(runner, args)
     common = dict(task_type=tt, host=sel["host"], pool=sel["pool"], model=model or None,
                   worktree=args["cwd"], start_args=args)
-    if has_binding and branch:
+    ap_repos = (prior.get("autopilot") or {}).get("repos")
+    bind_targets: list[Path] = []
+    if has_binding and isinstance(ap_repos, list) and ap_repos:
+        bind_targets = [
+            Path(e["clone"]) for e in ap_repos
+            if isinstance(e, dict) and e.get("clone") and Path(e["clone"]).is_dir()
+        ]
+    elif has_binding and branch:
+        bind_targets = [work]
+    for target_wt in bind_targets:
         try:
             worktree_bind.bind_worktree(
                 state_root,
-                work,
+                target_wt,
                 issue_ref=issue or iteration or intake,
                 intake_ref=intake,
                 iteration_ref=iteration,

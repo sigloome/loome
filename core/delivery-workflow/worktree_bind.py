@@ -435,6 +435,18 @@ def _bound_paths_and_branches(sr: Path) -> tuple[set[str], set[str]]:
                         pass
                 if row.get("branch"):
                     bound_branches.add(str(row["branch"]))
+                ap_repos = ((row.get("start_args") or {}).get("autopilot") or {}).get("repos")
+                if isinstance(ap_repos, list):
+                    for entry in ap_repos:
+                        if not isinstance(entry, dict):
+                            continue
+                        if entry.get("clone"):
+                            try:
+                                bound_paths.add(str(Path(entry["clone"]).resolve()))
+                            except OSError:
+                                pass
+                        if entry.get("branch"):
+                            bound_branches.add(str(entry["branch"]))
         except Exception:  # noqa: BLE001
             pass
     try:

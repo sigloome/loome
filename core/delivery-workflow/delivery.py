@@ -1388,10 +1388,12 @@ def repro_cannot(conf, sr):
         off = "autopilot_off"
 
     def why(item: dict) -> str | None:
+        if off:
+            return off
         repos = item.get("repos") or []
-        if off or len(repos) != 1:
-            return off or "needs_one_repo"
-        return None if resolve_repo(conf.root, repos[0]) else "repo_not_resolvable"
+        if any(not r or resolve_repo(conf.root, r) is None for r in repos):
+            return "repo_not_resolvable"
+        return None
     return why
 
 
@@ -2429,6 +2431,9 @@ def autopilot_hooks(a) -> dict:
     def repo_path(name: str):
         return resolve_repo(project()["conf"].root, name)
 
+    def project_root() -> Path:
+        return project()["conf"].root
+
     def repro_pending() -> list[dict]:
         """Bugs waiting for their one repro attempt: a rule will accept and start them once reproduced, their
         question would otherwise go to the owner now, or new information allowed another attempt."""
@@ -2520,6 +2525,7 @@ def autopilot_hooks(a) -> dict:
     collect_intake.project_key = _collect_project or "default"
 
     return {"intake_ready": ready, "intake_start": start, "resolve_repo": repo_path,
+            "project_root": project_root,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro, "intake_label": label,
             "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed,
             "ready_reconcile_db": data_mod.Data(a.db), "intake_collect": collect_intake}

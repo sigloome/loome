@@ -590,12 +590,22 @@ class StartTests(Base):
         self.assertEqual(self.store().count("background"), 1)
 
     def test_ap_tick_ac10_unstartable_items_do_not_block_the_queue(self):
-        """[AP-TICK.AC10] an item without exactly one resolvable repo is skipped, the next one starts."""
+        """[AP-TICK.AC10] an item with an unresolvable repo (1 or multi) is skipped, the next one starts."""
         repo = self.make_repo()
-        items = [{"id": "i0", "alias": "IN-0", "title": "x", "kind": "feature", "repos": []},
-                 *self.items(1)]
-        out = self.tick(intake_ready=lambda: items, intake_start=self.start_hook, resolve_repo=lambda n: repo)
-        self.assertEqual(out["skipped"], [{"item": "i0", "reason": "needs_exactly_one_repo"}])
+        items = [
+            {"id": "i0", "alias": "IN-0", "title": "x", "kind": "feature", "repos": ["missing"]},
+            {"id": "i0b", "alias": "IN-0b", "title": "y", "kind": "feature", "repos": ["repo", "missing"]},
+            *self.items(1),
+        ]
+        out = self.tick(
+            intake_ready=lambda: items,
+            intake_start=self.start_hook,
+            resolve_repo=lambda n: None if n == "missing" else repo,
+        )
+        self.assertEqual(
+            out["skipped"],
+            [{"item": "i0", "reason": "repo_not_resolvable"}, {"item": "i0b", "reason": "repo_not_resolvable"}],
+        )
         self.assertEqual(self.started_items, [("i1", "IN-1")])
 
     def test_queued_launch_keeps_pin_and_review_constraint(self):
@@ -1869,6 +1879,317 @@ class QuotaRefreshTickTests(Base):
         self.assertFalse(out3["quota_refreshed"])
         self.assertTrue(out4["quota_refreshed"])
         self.assertEqual(ensure.call_count, 2)
+
+
+class MultiAndZeroRepoTests(Base):
+    """[D-06e43b52] autopilot supports 0-repo (git root or plain workspace) and 2+ repo items."""
+
+    def start_hook(self, item_id, key):
+        self.started_items.append((item_id, key))
+
+    def _make_loome_repo(self, name="loome") -> Path:
+        repo = self.make_repo(name=name)
+        (repo / "install").mkdir()
+        (repo / "core").mkdir()
+        (repo / "install" / "loome.py").write_text("# loome\n", encoding="utf-8")
+        (repo / "core" / "router.md").write_text("# router\n", encoding="utf-8")
+        git("add", ".", cwd=repo)
+        git("commit", "-q", "-m", "loome files", cwd=repo)
+        git("push", "-q", "origin", "main", cwd=repo)
+        return repo
+
+    def _multi_ready_row(self, run_id="rmulti", commits_by_idx=(1, 1), repos=None, pushed_idx=(), branch="autopilot/IN-M"):
+        repos = repos or [self.make_repo(name=f"{run_id}-a"), self.make_repo(name=f"{run_id}-b")]
+        cwd = self.sr / "autopilot" / "worktrees" / f"multi-IN-M-{run_id}"
+        cwd.mkdir(parents=True, exist_ok=True)
+        entries = []
+        for idx, (repo, commits) in enumerate(zip(repos, commits_by_idx)):
+            clone = cwd / repo.name
+            subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", str(repo), str(clone)], check=True)
+            git("checkout", "-q", "-b", branch, cwd=clone)
+            base = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+            if idx not in pushed_idx:
+                git("remote", "remove", "origin", cwd=clone)
+            for n in range(commits):
+                (clone / f"f{idx}_{n}.txt").write_text(f"v{n}\n", encoding="utf-8")
+                git("add", ".", cwd=clone)
+                git("commit", "-q", "-m", f"commit {idx}-{n}", cwd=clone)
+            entries.append({"name": repo.name, "repo": str(repo), "clone": str(clone), "base": base, "branch": branch})
+        self.mk(run_id, "ready", intake_ref="im1", worktree=str(cwd), branch=branch,
+                start_args={"cwd": str(cwd), "directory_id": autopilot._directory_id(cwd),
+                            "autopilot": {"item": {"id": "im1", "alias": "IN-M"}, "repos": entries}})
+        return cwd, entries
+
+    def test_zero_repo_on_git_project_root_clones_project_root(self):
+        root_repo = self._make_loome_repo("ws-git")
+        items = [{"id": "i0", "alias": "IN-0", "title": "ws task", "kind": "feature", "summary": "s", "repos": []}]
+        out = self.tick(intake_ready=lambda: items, intake_start=self.start_hook,
+                        resolve_repo=lambda _n: None, project_root=root_repo)
+        self.assertEqual(out["skipped"], [])
+        self.assertEqual(self.started_items, [("i0", "IN-0")])
+        row, = self.store().list_runs(kind="background")
+        self.assertEqual(row["branch"], "autopilot/IN-0")
+        ap = row["start_args"]["autopilot"]
+        self.assertEqual(ap["repo"], str(root_repo.resolve()))
+        self.assertTrue(Path(row["worktree"]).is_dir())
+        self.assertEqual(autopilot._git_branch(row["worktree"]), "autopilot/IN-0")
+
+    def test_zero_repo_on_non_git_project_root_uses_plain_workspace_and_settles_via_result(self):
+        plain_root = self.tmp / "plain-ws"
+        plain_root.mkdir()
+        items = [{"id": "i0", "alias": "IN-0", "title": "docs", "kind": "chore", "summary": "s", "repos": []}]
+        out = self.tick(intake_ready=lambda: items, intake_start=self.start_hook,
+                        resolve_repo=lambda _n: None, project_root=plain_root)
+        self.assertEqual(out["skipped"], [])
+        self.assertEqual(self.started_items, [("i0", "IN-0")])
+        row, = self.store().list_runs(kind="background")
+        ws = Path(row["worktree"])
+        self.assertTrue(ws.is_dir())
+        self.assertTrue(ws.name.startswith("ws-IN-0-"))
+        self.assertIsNone(row["branch"])
+        self.assertTrue(row["start_args"]["plain_directory"])
+        self.assertEqual(row["start_args"]["autopilot"]["repos"], [])
+        self.assertIsNone(autopilot._head_code(row))
+
+        # Resume / message send works on plain workspace without git
+        autopilot.send(self.sr, row["run_id"], "also check section 2")
+        # Finish ready with .loome-result.json -> skips git/self_apply/acceptance, opens H4, keeps ws
+        (ws / "artifact.txt").write_text("report\n", encoding="utf-8")
+        (ws / ".loome-result.json").write_text(json.dumps({
+            "outcome": "done", "summary": "Prepared workspace artifact.", "done": ["wrote artifact.txt"], "left": []
+        }), encoding="utf-8")
+        self.store().transition(row["run_id"], ["running"], "ready")
+        self_apply_calls, accept_calls = [], []
+        out2 = self.tick(
+            self_apply=lambda *a: self_apply_calls.append(a),
+            accept=lambda *a: accept_calls.append(a),
+        )
+        self.assertEqual((self_apply_calls, accept_calls), ([], []))
+        self.assertEqual(out2["applied"], [])
+        self.assertEqual(out2["accepted"], [])
+        self.assertTrue(ws.is_dir())
+        h4, = self.open_items("H4")
+        self.assertIn("Prepared workspace artifact.", h4["body"])
+        self.assertIn("plain workspace", h4["body"])
+
+    def test_zero_repo_plain_workspace_blocked_goes_manual_h6_without_save_and_remove(self):
+        plain_root = self.tmp / "plain-ws2"
+        plain_root.mkdir()
+        items = [{"id": "i0b", "alias": "IN-0B", "title": "blocked", "kind": "chore", "summary": "s", "repos": []}]
+        self.tick(intake_ready=lambda: items, intake_start=self.start_hook, project_root=plain_root)
+        row, = self.store().list_runs(kind="background")
+        ws = Path(row["worktree"])
+        (ws / ".loome-result.json").write_text(json.dumps({
+            "outcome": "blocked", "summary": "Need API key.", "needs": [{"kind": "access", "question": "key?"}]
+        }), encoding="utf-8")
+        self.store().transition(row["run_id"], ["running"], "ready")
+        self.tick()
+        self.assertEqual(self.row(row["run_id"])["status"], "manual")
+        h6, = self.open_items("H6")
+        self.assertNotIn("save and remove", h6["choices"])
+        self.assertIn("keep folder", h6["choices"])
+
+    def test_multi_repo_prepare_head_code_branch_ready_and_bring_back(self):
+        r1 = self.make_repo("svc-a")
+        r2 = self.make_repo("svc-b")
+        by_name = {"svc-a": r1, "svc-b": r2}
+        items = [{"id": "im1", "alias": "IN-M1", "title": "cross repo", "kind": "feature",
+                  "summary": "sync api", "repos": ["svc-a", "svc-b"]}]
+        self.tick(intake_ready=lambda: items, intake_start=self.start_hook, resolve_repo=by_name.get)
+        row, = self.store().list_runs(kind="background")
+        cwd = Path(row["worktree"])
+        self.assertTrue(cwd.name.startswith("multi-IN-M1-"))
+        self.assertEqual(row["branch"], "autopilot/IN-M1")
+        entries = row["start_args"]["autopilot"]["repos"]
+        self.assertEqual(len(entries), 2)
+        for e in entries:
+            self.assertTrue(Path(e["clone"]).is_dir())
+            self.assertEqual(autopilot._git_branch(e["clone"]), "autopilot/IN-M1")
+            remotes = subprocess.run(["git", "-C", e["clone"], "remote"], capture_output=True, text=True).stdout
+            self.assertEqual(remotes.strip(), "")
+        prompt = Path(row["start_args"]["prompt_file"]).read_text(encoding="utf-8")
+        for e in entries:
+            self.assertIn(e["clone"], prompt)
+            self.assertIn(e["name"], prompt)
+        self.assertIsNone(autopilot._head_code(row))
+
+        # Moving one clone's branch breaks _head_code
+        git("checkout", "-q", "-b", "other", cwd=entries[1]["clone"])
+        self.assertEqual(autopilot._head_code(row), "head_moved")
+
+    def test_multi_repo_branch_ready_and_partial_bring_back(self):
+        # 0 commits in both -> no_commits
+        _, entries0 = self._multi_ready_row("r0", commits_by_idx=(0, 0))
+        self.assertEqual(autopilot._branch_ready(self.row("r0"), self.row("r0")["start_args"]["autopilot"]), "no_commits")
+
+        # 1 pushed clone -> branch_pushed even if other is clean
+        self._multi_ready_row("rpush", commits_by_idx=(1, 0), pushed_idx=(1,))
+        self.assertEqual(autopilot._branch_ready(self.row("rpush"), self.row("rpush")["start_args"]["autopilot"]), "branch_pushed")
+
+        # 1 real repo already has branch with other commits -> branch_exists
+        r1 = self.make_repo("ex-a")
+        r2 = self.make_repo("ex-b")
+        self._multi_ready_row("rex", commits_by_idx=(1, 0), repos=[r1, r2])
+        git("branch", "autopilot/IN-M", cwd=r2)
+        # Move branch in r2 to a different commit
+        (r2 / "extra.txt").write_text("x", encoding="utf-8")
+        git("add", ".", cwd=r2)
+        git("commit", "-q", "-m", "diverge", cwd=r2)
+        git("branch", "-f", "autopilot/IN-M", "HEAD", cwd=r2)
+        git("reset", "--hard", "HEAD~1", cwd=r2)
+        self.assertEqual(autopilot._branch_ready(self.row("rex"), self.row("rex")["start_args"]["autopilot"]), "branch_exists")
+
+        # 1 of 2 repos changed -> passes _branch_ready, brings back ONLY changed repo
+        ra = self.make_repo("chg-a")
+        rb = self.make_repo("unt-b")
+        cwd, entries = self._multi_ready_row("r1only", commits_by_idx=(2, 0), repos=[ra, rb])
+        out = self.tick()
+        self.assertEqual([m for m in out["manual"] if m["run_id"] == "r1only"], [])
+        self.assertFalse(cwd.exists())
+        # ra has autopilot/IN-M, rb does NOT!
+        got_a = subprocess.run(["git", "-C", str(ra), "rev-parse", "--verify", "-q", "refs/heads/autopilot/IN-M"],
+                               capture_output=True, text=True)
+        got_b = subprocess.run(["git", "-C", str(rb), "rev-parse", "--verify", "-q", "refs/heads/autopilot/IN-M"],
+                               capture_output=True, text=True)
+        self.assertEqual(got_a.returncode, 0)
+        self.assertNotEqual(got_b.returncode, 0)
+        h4, = self.open_items("H4")
+        self.assertIn(str(ra), h4["body"])
+        self.assertNotIn(str(rb), h4["body"])
+        self.assertEqual({m["run_id"]: m["code"] for m in out["manual"]},
+                         {"r0": "no_commits", "rpush": "branch_pushed", "rex": "branch_exists"})
+
+    def test_multi_repo_mixed_loome_and_business_never_partial_self_applies(self):
+        import self_apply as self_apply_mod
+        loome_repo = self._make_loome_repo("loome-mix")
+        biz_repo = self.make_repo("biz-mix")
+
+        # Both changed -> NEVER calls self_apply, runs acceptance per changed repo
+        self._multi_ready_row("rmix2", commits_by_idx=(1, 1), repos=[loome_repo, biz_repo])
+        self_apply_calls, accept_calls = [], []
+
+        def fake_self_apply(r, b):
+            self_apply_calls.append((r, b))
+            return self_apply_mod.for_tick(r, b)
+
+        def fake_accept(item_id, repo, branch, base):
+            accept_calls.append((item_id, repo, branch, base))
+            return {"ok": True, "review": f"autopilot/reviews/{Path(repo).name}.json"}
+
+        out = self.tick(self_apply=fake_self_apply, accept=fake_accept)
+        self.assertEqual(self_apply_calls, [])
+        self.assertEqual(len(accept_calls), 2)
+        self.assertEqual({c[1] for c in accept_calls}, {str(loome_repo), str(biz_repo)})
+        self.assertEqual(out["applied"], [])
+        self.assertEqual(len(out["accepted"]), 1)
+        self.assertEqual(self.open_items("H4"), [])
+
+        # Both changed + acceptance requires human (None) -> H4 lists BOTH changed repos
+        self._multi_ready_row("rmixh4", commits_by_idx=(1, 1), repos=[loome_repo, biz_repo], branch="autopilot/IN-M2")
+        self.tick(self_apply=fake_self_apply, accept=lambda *_a: None)
+        self.assertEqual(self_apply_calls, [])
+        h4, = self.open_items("H4")
+        self.assertIn(str(loome_repo), h4["body"])
+        self.assertIn(str(biz_repo), h4["body"])
+
+        # ONLY loome had commits ahead -> normal self_apply path applies!
+        self._multi_ready_row("rloomeonly", commits_by_idx=(1, 0), repos=[loome_repo, biz_repo], branch="autopilot/IN-M3")
+        out_only = self.tick(
+            self_apply=lambda r, b: {"ok": True, "sha": "deadbeef"} if r == str(loome_repo) else None,
+        )
+        self.assertEqual(out_only["applied"], [{"run_id": "rloomeonly", "sha": "deadbeef"}])
+
+    def test_multi_repo_and_zero_repo_repro_prepare_and_finish(self):
+        r1 = self.make_repo("rep-a")
+        r2 = self.make_repo("rep-b")
+        by_name = {"rep-a": r1, "rep-b": r2}
+        recorded = []
+        pending = [
+            {"id": "bm", "alias": "IN-BM", "title": "multi bug", "kind": "bug",
+             "summary": "s", "repos": ["rep-a", "rep-b"], "released": [], "basis": "b1"},
+        ]
+        self.tick(
+            intake_repro_pending=lambda: pending if not recorded else [],
+            intake_repro=lambda iid, res: recorded.append((iid, res)) or {"recorded": True, "status": "new"},
+            resolve_repo=by_name.get,
+        )
+        row, = self.store().list_runs(kind="background")
+        cwd = Path(row["worktree"])
+        self.assertTrue(cwd.name.startswith("multi-repro-IN-BM-"))
+        self.assertEqual(row["branch"], "autopilot/repro-IN-BM")
+        prompt = Path(row["start_args"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn(str(cwd / "rep-a"), prompt)
+        self.assertIn(str(cwd / "rep-b"), prompt)
+        (cwd / autopilot.REPRO_RESULT).write_text(
+            json.dumps({"outcome": "reproduced", "evidence": "multi repro fails"}), encoding="utf-8"
+        )
+        self.store().transition(row["run_id"], ["running"], "ready")
+        self.tick(
+            intake_repro_pending=lambda: [],
+            intake_repro=lambda iid, res: recorded.append((iid, res)) or {"recorded": True, "status": "new"},
+        )
+        self.assertFalse(cwd.exists())
+        self.assertEqual(recorded[0][1]["outcome"], "reproduced")
+
+        # 0-repo repro on non-git project_root
+        self.launched.clear()
+        recorded.clear()
+        plain = self.tmp / "non-git-repro"
+        plain.mkdir()
+        pending0 = [{"id": "b0", "alias": "IN-B0", "title": "ws bug", "kind": "bug",
+                     "summary": "s", "repos": [], "released": [], "basis": "b0"}]
+        self.tick(
+            intake_repro_pending=lambda: pending0 if not recorded else [],
+            intake_repro=lambda iid, res: recorded.append((iid, res)) or {"recorded": True, "status": "new"},
+            project_root=plain,
+        )
+        row0 = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "b0")
+        ws0 = Path(row0["worktree"])
+        self.assertTrue(ws0.name.startswith("ws-repro-IN-B0-"))
+        self.assertIsNone(row0["branch"])
+        (ws0 / autopilot.REPRO_RESULT).write_text(
+            json.dumps({"outcome": "reproduced", "evidence": "ws repro fails"}), encoding="utf-8"
+        )
+        self.store().transition(row0["run_id"], ["running"], "ready")
+        self.tick(
+            intake_repro_pending=lambda: [],
+            intake_repro=lambda iid, res: recorded.append((iid, res)) or {"recorded": True, "status": "new"},
+        )
+        self.assertFalse(ws0.exists())
+        self.assertEqual(recorded[0][1]["outcome"], "reproduced")
+
+    def test_changed_entries_fails_closed_when_ahead_count_returns_none(self):
+        loome_repo = self._make_loome_repo("loome-fc")
+        biz_repo = self.make_repo("biz-fc")
+        self._multi_ready_row("rfc", commits_by_idx=(1, 1), repos=[loome_repo, biz_repo])
+        orig_ahead = autopilot._ahead_count
+        calls = {"n": 0}
+        self_apply_calls = []
+
+        def flaky_ahead(clone, base):
+            calls["n"] += 1
+            # Fail closed on biz clone only during _changed_entries (after _branch_ready and _bring_back)
+            if Path(clone).name == "biz-fc" and calls["n"] >= 5:
+                return None
+            return orig_ahead(clone, base)
+
+        with mock.patch.object(autopilot, "_ahead_count", side_effect=flaky_ahead):
+            out = self.tick(self_apply=lambda r, b: self_apply_calls.append((r, b)) or {"ok": True, "sha": "bad"})
+        self.assertEqual(self_apply_calls, [])
+        self.assertEqual(out["applied"], [])
+        self.assertEqual(self.row("rfc")["status"], "manual")
+        self.assertEqual(self.row("rfc")["error_code"], "head_unreadable")
+
+    def test_duplicate_repo_aliases_deduplicate_by_resolved_path(self):
+        repo = self.make_repo("shared-target")
+        items = [{"id": "idup", "alias": "IN-DUP", "title": "dup alias", "kind": "feature",
+                  "summary": "s", "repos": ["alias-1", "alias-2"]}]
+        self.tick(intake_ready=lambda: items, intake_start=self.start_hook, resolve_repo=lambda _n: repo)
+        row, = self.store().list_runs(kind="background")
+        ap = row["start_args"]["autopilot"]
+        self.assertEqual(ap["repo"], str(repo))
+        self.assertNotIn("repos", ap)
 
 
 if __name__ == "__main__":

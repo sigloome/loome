@@ -685,21 +685,28 @@ class TickTests(unittest.TestCase):
         self.assertEqual(self.level(), 1)
 
     def test_slot_ac39_unstartable_or_unmoved_work_is_not_demand(self):
-        """[SLOT.AC39] an item naming two repos, or one startable item with a free slot, never raises the level."""
+        """[SLOT.AC39] an item with an unresolvable repo, or one startable item with a free slot, never raises the level; 2 resolvable repos count as demand."""
         b = self.base
         b.config(enabled=True, slots={"background": auto(min=1, max=8, grow_after_ticks=1)})
-        two = {"id": "i2", "repos": ["a", "b"], "title": "two repos"}
-        for i in range(4):
-            self.tick_at(i, **self.work(two))
-        self.assertEqual(self.level(), 1)
-        for i in range(4, 8):  # one startable item, nothing running: the free slot takes it, no more is needed
+        for i in range(4):  # one startable item, nothing running: the free slot takes it, no more is needed
             self.tick_at(i, **self.work(self.ONE_REPO))
         self.assertEqual(self.level(), 1)
         unresolved = {"intake_ready": lambda: [dict(self.ONE_REPO)], "resolve_repo": lambda name: None}
         self.running()
-        for i in range(8, 12):
+        for i in range(4, 8):
             self.tick_at(i, **unresolved)
         self.assertEqual(self.level(), 1)
+        partial_unresolved = {
+            "intake_ready": lambda: [{"id": "im", "repos": ["a", "missing"], "title": "partial"}],
+            "resolve_repo": lambda name: None if name == "missing" else Path("/nonexistent"),
+        }
+        for i in range(8, 12):
+            self.tick_at(i, **partial_unresolved)
+        self.assertEqual(self.level(), 1)
+        # 2 resolvable repos DO count as demand when 1 run is already running
+        two = {"id": "i2", "repos": ["a", "b"], "title": "two repos"}
+        self.tick_at(12, **self.work(two))
+        self.assertEqual(self.level(), 2)
 
     def test_slot_ac43_full_chat_grows_although_chat_never_queues(self):
         """[SLOT.AC43] a full chat slot denies instead of queueing, so chat grows when its level is full."""

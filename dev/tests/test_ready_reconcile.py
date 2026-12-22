@@ -478,6 +478,128 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertTrue(enabled)
         self.assertEqual(interval, 3600.0)
 
+    def _make_multi_ready_run(self, run_id: str, repos: list[Path], branch: str,
+                              commits: tuple[int, ...], intake_ref: str | None = None):
+        cwd = self.sr / "autopilot" / "worktrees" / f"multi-{run_id}"
+        cwd.mkdir(parents=True, exist_ok=True)
+        entries = []
+        for idx, (repo, n_commits) in enumerate(zip(repos, commits)):
+            clone = cwd / repo.name
+            subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", str(repo), str(clone)],
+                           check=True, env=self.env)
+            self.git(clone, "checkout", "-q", "-b", branch)
+            base = self.git(clone, "rev-parse", "HEAD")
+            self.git(clone, "remote", "remove", "origin")
+            for n in range(n_commits):
+                self._commit(clone, f"{run_id}_{idx}_{n}.txt", f"v{n}\n", f"m{idx}-{n}")
+            if n_commits > 0:
+                self.git(repo, "fetch", "-q", str(clone), f"{branch}:{branch}")
+            entries.append({"name": repo.name, "repo": str(repo), "clone": str(clone),
+                            "base": base, "branch": branch})
+        self._store().create_run(
+            run_id, kind="background", status="ready", intake_ref=intake_ref,
+            branch=branch, worktree=str(cwd),
+            start_args={"autopilot": {"repos": entries}},
+        )
+        return cwd, entries
+
+    def test_multi_repo_merged_partial_and_dirty_and_cancelled_reconcile(self):
+        repo_b, _ = self._make_repo("svc-b")
+        # 1. Partial change (only self.repo changed & merged; repo_b never had branch brought back)
+        cwd1, _ = self._make_multi_ready_run("run-multi-merged", [self.repo, repo_b],
+                                             "autopilot/m-merged", (1, 0))
+        self.git(self.repo, "merge", "--ff-only", "autopilot/m-merged")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        h4 = hitl.open_item(
+            self.sr, hitl_type="acceptance_release", title="Multi ready",
+            choices=["accept", "rework"], gate="H4",
+            origin={"kind": "run", "mode": "question", "run_id": "run-multi-merged"},
+        )
+        res1 = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual([a["run_id"] for a in res1["archived"]], ["run-multi-merged"])
+        self.assertFalse(cwd1.exists())
+        self.assertEqual(self._store().get_run("run-multi-merged")["status"], "done")
+        self.assertEqual(hitl.get(self.sr, h4["id"])["status"], "closed")
+        self.assertNotEqual(
+            subprocess.run(["git", "-C", str(self.repo), "rev-parse", "--verify", "-q",
+                            "refs/heads/autopilot/m-merged"], capture_output=True, env=self.env).returncode,
+            0,
+        )
+
+        # 2. Dirty clone in multi-repo run preserves entire parent folder
+        cwd2, entries2 = self._make_multi_ready_run("run-multi-dirty", [self.repo, repo_b],
+                                                  "autopilot/m-dirty", (1, 1))
+        self.git(self.repo, "merge", "--ff-only", "autopilot/m-dirty")
+        self.git(repo_b, "merge", "--ff-only", "autopilot/m-dirty")
+        (Path(entries2[1]["clone"]) / "dirty.txt").write_text("keep\n", encoding="utf-8")
+        res2 = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res2["counts"]["archived"], 0)
+        self.assertEqual(res2["skipped"][0]["reason"], "dirty_worktree")
+        self.assertTrue(cwd2.is_dir())
+
+        # Clean up dirty file, then verify both-merged archives cleanly
+        (Path(entries2[1]["clone"]) / "dirty.txt").unlink()
+        res2b = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual([a["run_id"] for a in res2b["archived"]], ["run-multi-dirty"])
+        self.assertFalse(cwd2.exists())
+
+        # 3. Cancelled multi-repo run backs up both branches before deleting
+        inc = self.cli("intake", "add", "--source", "manual", "--ref", "c-m", "--title", "cancel multi")["data"]
+        self.cli("intake", "decide", inc["alias"], "--decision", "decline", "--reason", "no", "--by", "owner")
+        cwd3, _ = self._make_multi_ready_run("run-multi-cancel", [self.repo, repo_b],
+                                             "autopilot/m-cancel", (1, 1), intake_ref=inc["id"])
+        res3 = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual([a["run_id"] for a in res3["archived"]], ["run-multi-cancel"])
+        self.assertFalse(cwd3.exists())
+        self.assertEqual(len(res3["archived"][0]["saved_repos"]), 2)
+        self.assertEqual(self.git(self.repo, "rev-parse", "--verify", "-q",
+                                  "refs/loome/saved/ready/run-multi-cancel") != "", True)
+        self.assertEqual(self.git(repo_b, "rev-parse", "--verify", "-q",
+                                  "refs/loome/saved/ready/run-multi-cancel") != "", True)
+
+    def test_zero_repo_plain_workspace_ghost_archives(self):
+        missing = self.tmp / "missing-ws"
+        self._store().create_run(
+            "run-ws-ghost", kind="background", status="ready",
+            branch=None, worktree=str(missing),
+            start_args={"plain_directory": True, "autopilot": {"repos": []}},
+        )
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual([a["run_id"] for a in res["archived"]], ["run-ws-ghost"])
+        self.assertEqual(self._store().get_run("run-ws-ghost")["status"], "done")
+
+    def test_multi_repo_merged_fails_closed_on_missing_refs_or_branch_lookup_error(self):
+        repo_b, _ = self._make_repo("svc-failclosed")
+        # Case A: repo A merged, repo B has empty branch (neither branch_exists nor branch_absent)
+        cwd_a, entries_a = self._make_multi_ready_run("run-fc-a", [self.repo, repo_b],
+                                                      "autopilot/fc-a", (1, 0))
+        self.git(self.repo, "merge", "--ff-only", "autopilot/fc-a")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        entries_a[1]["branch"] = ""
+        row_a = self._store().get_run("run-fc-a")
+        sa_a = dict(row_a["start_args"])
+        sa_a["autopilot"]["repos"] = entries_a
+        self._store().set_fields("run-fc-a", branch=None, start_args=sa_a)
+        res_a = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res_a["counts"]["undecided"], 1)
+        self.assertEqual(res_a["counts"]["archived"], 0)
+        self.assertEqual(len(res_a["undecided"][0]["context"]["repos"]), 2)
+        self.assertTrue(cwd_a.is_dir())
+        self._store().transition("run-fc-a", ["ready"], "done")
+
+        # Case B: repo A merged, repo B has branch_absent and existing clone while repo_b has empty target_refs
+        cwd_b, _ = self._make_multi_ready_run("run-fc-b", [self.repo, repo_b],
+                                              "autopilot/fc-b", (1, 0))
+        self.git(self.repo, "merge", "--ff-only", "autopilot/fc-b")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(repo_b, "checkout", "-q", "-b", "custom-trunk")
+        self.git(repo_b, "branch", "-D", "main")
+        self.git(repo_b, "remote", "rm", "origin")
+        res_b = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res_b["counts"]["undecided"], 1)
+        self.assertEqual(res_b["counts"]["archived"], 0)
+        self.assertTrue(cwd_b.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -738,5 +738,58 @@ class ReadyPathTests(SaveBase):
         self.assertEqual(self.save_of()["state"], "kept")
 
 
+class MultiRepoSaveTests(SaveBase):
+    """[D-06e43b52] multi-repo save/report/remove handles every clone safely and fails safe keeping cwd."""
+
+    def _multi_manual(self, run_id="rm1", commits=(1, 0)):
+        ra = self.make_repo(f"{run_id}-a")
+        rb = self.make_repo(f"{run_id}-b")
+        cwd = self.sr / "autopilot" / "worktrees" / f"multi-{run_id}"
+        cwd.mkdir(parents=True, exist_ok=True)
+        entries = []
+        for idx, (repo, n_commits) in enumerate(zip((ra, rb), commits)):
+            clone = cwd / repo.name
+            subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", str(repo), str(clone)], check=True)
+            git("checkout", "-q", "-b", "autopilot/m", cwd=clone)
+            base = out("rev-parse", "HEAD", cwd=clone).strip()
+            for n in range(n_commits):
+                (clone / f"c{idx}_{n}.txt").write_text("x\n", encoding="utf-8")
+                git("add", ".", cwd=clone)
+                git("commit", "-q", "-m", f"c{idx}-{n}", cwd=clone)
+            entries.append({"name": repo.name, "repo": str(repo), "clone": str(clone),
+                            "base": base, "branch": "autopilot/m"})
+        self.mk(run_id, "manual", intake_ref="im1", worktree=str(cwd), branch="autopilot/m",
+                error_code="branch_pushed",
+                start_args={"cwd": str(cwd), "directory_id": autopilot._directory_id(cwd),
+                            "autopilot": {"item": {"id": "im1", "alias": "IN-M"}, "repos": entries}})
+        return cwd, ra, rb, entries
+
+    def test_multi_repo_work_report_and_save_and_remove(self):
+        cwd, ra, rb, entries = self._multi_manual("rm1", commits=(2, 0))
+        (Path(entries[1]["clone"]) / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        self.tick()
+        h6, = self.open_items("H6")
+        self.assertIn("2 commit(s) not in the repository, 1 uncommitted or untracked file(s)", h6["body"])
+        hitl.answer(self.sr, h6["id"], SAVE, by="owner")
+        res = self.tick()
+        self.assertFalse(cwd.exists())
+        self.assertEqual(res["cleaned"], ["rm1"])
+        self.assertEqual(self.refs(ra), ["refs/loome/saved/rm1"])
+        self.assertEqual(self.refs(rb), ["refs/loome/saved/rm1"])
+        self.assertEqual(show_bytes(rb, "refs/loome/saved/rm1", "dirty.txt"), b"dirty\n")
+        self.assertEqual(len(self.save_of("rm1")["repos"]), 2)
+
+    def test_multi_repo_save_fails_safe_keeping_cwd_when_one_clone_fails(self):
+        cwd, ra, rb, entries = self._multi_manual("rm2", commits=(1, 0))
+        (Path(entries[1]["clone"]) / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        self.tick()
+        h6, = self.open_items("H6")
+        hitl.answer(self.sr, h6["id"], SAVE, by="owner")
+        self.tick()
+        self.assertTrue(cwd.exists())
+        self.assertEqual(self.save_of("rm2")["state"], "kept")
+        self.assertEqual(self.save_of("rm2")["reason"], "secret_path")
+
+
 if __name__ == "__main__":
     unittest.main()

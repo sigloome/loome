@@ -342,6 +342,22 @@ class WorktreeBindTests(unittest.TestCase):
         self.assertIn("feat/iter-vs-intake", reqs["IT-888"])
         self.assertNotIn("IN-raw-1", reqs)
 
+    def test_list_unbound_treats_multi_repo_autopilot_clones_as_bound(self):
+        from core.workflow.run_store import RunStore, default_db_path
+        wt1 = self._add_worktree("autopilot/IN-MULTI-1")
+        wt2 = self._add_worktree("autopilot/IN-MULTI-2")
+        RunStore(default_db_path(self.sr)).create_run(
+            "run-multi-bind", kind="background", status="running",
+            intake_ref="IN-M", branch="autopilot/IN-MULTI", worktree=str(self.tmp / "multi-dir"),
+            start_args={"autopilot": {"repos": [
+                {"name": "app", "repo": str(self.repo), "clone": str(wt1), "branch": "autopilot/IN-MULTI-1"},
+                {"name": "app", "repo": str(self.repo), "clone": str(wt2), "branch": "autopilot/IN-MULTI-2"},
+            ]}},
+        )
+        res = self.cli("worktree", "list-unbound")["data"]
+        self.assertEqual(res["bound_count"], 2)
+        self.assertEqual(res["unbound_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
