@@ -29,6 +29,7 @@ Existing adapters:
 - `iteration-record/`: the `store/` importer reads a workspace that follows the iteration-record convention into the data store. See [iteration-record/README.md](iteration-record/README.md).
 - `git/store_merge.py`: clone-local registration of the data store's merge driver, and where merge reports go inside a work tree.
 - `tapd/`: requirements provider, intake channel (`source` `tapd`) and timesheet notes for the delivery workflow. See [tapd/README.md](tapd/README.md).
+- `gitlab/`: generic GitLab intake channel (`source` `gitlab`) for the delivery workflow. See [gitlab/README.md](gitlab/README.md).
 - `dingtalk/`: chat intake channel, document sync for the delivery workflow, and `channel/` outbound pipeline (humanizer + sanitize) for `core/channel/`. See [dingtalk/README.md](dingtalk/README.md).
 - `test-runners/`: recipes for `delivery.tests` in project config (naming tests after items, selection commands, count patterns) for common runners; config only, no code. See [test-runners/README.md](test-runners/README.md).
 - `macos/`: platform adapter for autopilot. The `admission/` port reads disk, memory and swap state for `core/workflow/admission.py`; `notify/` and `trigger/` (desktop notice, launchd job template) arrive in phase 1. See [macos/README.md](macos/README.md).

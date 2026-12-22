@@ -255,6 +255,10 @@
           {"from": "adapters/sqlite/.*", "to": "dev/tests/test_machine_data.py"},
           {"from": "adapters/(tapd|test-runners)/.*", "to": "dev/tests/test_install.py"},
           {"from": "adapters/(tapd|test-runners)/.*", "to": "dev/tests/test_skills.py"},
+          {"from": "adapters/gitlab/.*", "to": "dev/tests/test_gitlab_intake_adapter.py"},
+          {"from": "adapters/gitlab/.*", "to": "dev/tests/test_install.py"},
+          {"from": "adapters/gitlab/.*", "to": "dev/tests/test_skills.py"},
+          {"from": "dev/tests/test_gitlab_intake_adapter\\.py", "to": "dev/tests/test_gitlab_intake_adapter.py"},
           {"from": "adapters/README\\.md", "to": "dev/tests/test_install.py"},
 
           {"from": "profiles/.*", "to": "dev/tests/test_profiles.py"},
