@@ -42,6 +42,8 @@
           {"from": "core/handoff/drafts\\.py", "to": "dev/tests/test_issue_callbacks.py"},
           {"from": "core/delivery-workflow/(callbacks|callback_relay|delivery|intake|landscape|dashboard|workbench_server)\\.py", "to": "dev/tests/test_callbacks_archive_relay.py"},
           {"from": "core/delivery-workflow/callback_relay\\.py", "to": "dev/tests/test_issue_callbacks.py"},
+          {"from": "core/delivery-workflow/callback_relay\\.py", "to": "dev/tests/test_sync.py"},
+          {"from": "core/delivery-workflow/callback_relay\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/handoff/drafts\\.py", "to": "dev/tests/test_callbacks_archive_relay.py"},
           {"from": "install/loome_install/(sync|restore)\\.py", "to": "dev/tests/test_callbacks_archive_relay.py"},
           {"from": "core/delivery-workflow/(inputs|callbacks)\\.py", "to": "dev/tests/test_bot_ports.py"},
