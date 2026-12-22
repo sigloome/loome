@@ -76,7 +76,8 @@ class ClaudeRunner:
         if denied:
             argv.extend(["--disallowedTools", ",".join(denied)])
         if request.system_prompt:
-            argv.extend(["--append-system-prompt", request.system_prompt])
+            flag = "--system-prompt" if request.replace_system_prompt else "--append-system-prompt"
+            argv.extend([flag, request.system_prompt])
         prompt = f"{request.slash_command} {request.prompt}".strip() if request.slash_command else request.prompt
         argv.extend(["--", prompt])
         return argv

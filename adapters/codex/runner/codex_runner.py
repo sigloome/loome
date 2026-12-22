@@ -23,6 +23,11 @@ def _resolve_configured_bin(configured: str) -> Path | None:
     return Path(configured).expanduser()
 
 
+def _in_git_repo(cwd: Path) -> bool:
+    """True when `cwd` or any ancestor contains a `.git` entry."""
+    return any(os.path.lexists(p / ".git") for p in (cwd, *cwd.parents))
+
+
 class CodexRunner:
     """Builds `codex exec` commands and parses JSONL output."""
 
@@ -32,7 +37,7 @@ class CodexRunner:
 
     @staticmethod
     def binary() -> str:
-        """Absolute path of the host binary: $LOOME_CODEX_BIN, else the one on PATH."""
+        """Path of the host binary: $LOOME_CODEX_BIN, else the one on PATH."""
         configured = os.environ.get("LOOME_CODEX_BIN")
         if configured:
             resolved = _resolve_configured_bin(configured)
@@ -58,15 +63,33 @@ class CodexRunner:
         return self._argv(replace(request, prompt=prompt), session_id, binary)
 
     def _argv(self, request: RunnerRequest, resume_id: str | None, binary: Path | str | None) -> list[str]:
+        from core.runner.port import UnsupportedRequest
+
+        if request.allowed_tools:
+            raise UnsupportedRequest("cannot enforce allowed_tools")
+        write = request.write_access
+        if write is None:  # not stated: infer from the requested tools
+            write = any(t in ("Edit", "Write", "Bash") for t in request.tools)
+        if not write and request.slash_command:
+            raise UnsupportedRequest("cannot run slash_command in read-only mode")
+        if not write and request.add_dirs:
+            raise UnsupportedRequest("cannot grant writable add_dirs in read-only mode")
         exe = str(binary) if binary is not None else self.binary()
         argv = [exe, "exec", "--json", "-C", str(request.cwd)]
         if request.model:
             argv.extend(["-m", request.model])
-        write = request.write_access
-        if write is None:  # not stated: infer from the requested tools
-            write = any(t in ("Edit", "Write", "Bash") for t in request.tools)
         sandbox = "workspace-write" if write else "read-only"
         argv.extend(["--sandbox", sandbox])
+        if not write:
+            # Read-only isolation: skip $CODEX_HOME/config.toml (MCP servers run outside the
+            # sandbox) and execpolicy .rules files (allow rules run commands outside the sandbox).
+            argv.extend(["--ignore-user-config", "--ignore-rules"])
+            if not resume_id:
+                argv.append("--no-subagents")
+        if not request.persist_session:
+            argv.append("--ephemeral")
+        if not write or not _in_git_repo(request.cwd):
+            argv.append("--skip-git-repo-check")
         for directory in request.add_dirs:
             argv.extend(["--add-dir", str(directory)])
         prompt = request.prompt

@@ -182,19 +182,43 @@ class CodexQuotaWindowTest(unittest.TestCase):
     def test_supports_read_only_binary_and_job_env(self):
         import os
         import stat
+        import subprocess
         from unittest import mock
+        from core.runner.port import UnsupportedRequest
 
         runner = codex_runner.CodexRunner()
         self.assertIs(runner.supports_read_only, True)
         self.assertEqual(runner.read_only_tools, ())
         req = RunnerRequest(prompt="review", cwd=Path("/w"), tools=runner.read_only_tools,
-                            write_access=False, restricted=True)
+                            write_access=False, restricted=True, persist_session=False)
         argv = runner.build_argv(req, binary="codex")
         self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+        for flag in ("--ignore-user-config", "--ignore-rules", "--no-subagents", "--ephemeral", "--skip-git-repo-check"):
+            self.assertIn(flag, argv)
         resumed = runner.build_resume_argv("thr-ro", "again", req, binary="codex")
         self.assertEqual(resumed[resumed.index("--sandbox") + 1], "read-only")
+        for flag in ("--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check"):
+            self.assertIn(flag, resumed)
+        self.assertNotIn("--no-subagents", resumed)
+
+        # Unsupported constraints in read-only mode / allowed_tools fail closed.
+        for bad in (
+            RunnerRequest(prompt="p", cwd=Path("/w"), allowed_tools=("Read",)),
+            RunnerRequest(prompt="p", cwd=Path("/w"), write_access=False, slash_command="/review"),
+            RunnerRequest(prompt="p", cwd=Path("/w"), write_access=False, add_dirs=(Path("/extra"),)),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(UnsupportedRequest):
+                runner.build_argv(bad, binary="codex")
 
         with tempfile.TemporaryDirectory() as tmp:
+            git_dir = Path(tmp) / "repo"
+            git_dir.mkdir()
+            subprocess.run(["git", "init", "-q", str(git_dir)], check=True)
+            self.assertNotIn("--skip-git-repo-check",
+                             runner.build_argv(RunnerRequest(prompt="w", cwd=git_dir, write_access=True), binary="codex"))
+            self.assertIn("--skip-git-repo-check",
+                          runner.build_argv(RunnerRequest(prompt="r", cwd=git_dir, write_access=False), binary="codex"))
+
             fake_home = Path(tmp) / "home"
             bin_dir = fake_home / "bin"
             bin_dir.mkdir(parents=True)

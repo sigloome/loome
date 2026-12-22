@@ -19,6 +19,7 @@ class RunnerRequest:
     cwd: Path
     model: str = ""
     system_prompt: str = ""
+    replace_system_prompt: bool = False  # replace the host's built-in system prompt rather than appending
     tools: tuple[str, ...] = ()
     allowed_tools: tuple[str, ...] = ()
     plugin_dirs: tuple[Path, ...] = ()

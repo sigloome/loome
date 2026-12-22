@@ -428,9 +428,8 @@ def _require_tools(runner, args: dict) -> None:
         return
     if args.get("write_access") is False:
         ro_tools = getattr(runner, "read_only_tools", ()) or ()
-        if (getattr(runner, "supports_read_only", False)
-                or getattr(runner, "supports_tool_filter", False)
-                or ro_tools) and set(tools) <= set(ro_tools):
+        if (getattr(runner, "supports_read_only", None) is not False
+                and set(tools) <= set(ro_tools)):
             return
         raise ExecFailure("unsupported_request", "runner cannot enforce the requested tool list and access")
     if not getattr(runner, "supports_tool_filter", False):

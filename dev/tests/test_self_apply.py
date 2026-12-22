@@ -723,6 +723,8 @@ class ReviewTests(Base):
             "codex",
         )
         self.assertEqual(codex_argv[codex_argv.index("--sandbox") + 1], "read-only")
+        for flag in ("--ignore-user-config", "--ignore-rules", "--no-subagents", "--skip-git-repo-check"):
+            self.assertIn(flag, codex_argv)
 
     def test_apply_review_pick_and_run_support_all_three_bundled_hosts(self):
         """apply_review._pick and review execution support claude-code, antigravity, and codex."""

@@ -54,16 +54,20 @@ def ask(prompt: str, model: str, system_prompt: str | None = None, runner: str =
     last_err = ""
     for _ in range(attempts):
         with tempfile.TemporaryDirectory() as cwd:
+            # Leave write_access=None with tools=(): Claude keeps --tools "", Codex uses --sandbox read-only,
+            # and Agy stays in bare single-turn -p --disable-slash-commands mode without loading user settings.
             req = RunnerRequest(
                 prompt=prompt,
                 cwd=Path(cwd),
                 model=model,
                 system_prompt=system_prompt or "",
-                write_access=False,
+                replace_system_prompt=True,
+                tools=(),
+                write_access=None,
                 persist_session=False,
                 disable_slash_commands=True,
                 setting_sources=(),
-                timeout=180 if host == "antigravity" else 300,
+                timeout=120,
             )
             argv = adapter.build_argv(req)
             proc = subprocess.run(

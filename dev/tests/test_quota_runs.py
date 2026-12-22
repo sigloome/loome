@@ -1186,8 +1186,9 @@ class StartupRoutingTest(Base):
         # Read-only runs succeed across all three adapters.
         quota_runs._require_tools(claude, {"write_access": False, "tools": list(claude.read_only_tools)})
         quota_runs._require_tools(agy, {"write_access": False, "tools": list(agy.read_only_tools)})
-        quota_runs._require_tools(codex, {"write_access": False, "tools": list(codex.read_only_tools)})
-        # Write tools or foreign tool lists still reject on read-only runs and non-filter runners.
+        quota_runs._require_tools(codex, {"write_access": False, "tools": []})
+        # Write tools, foreign tool lists, or explicit supports_read_only=False reject.
+        disabled_ro = type("DisabledRO", (), {"host": "x", "supports_read_only": False, "read_only_tools": ("Look",)})()
         for runner, args in (
             (agy, {"write_access": False, "tools": ["Read"]}),
             (agy, {"write_access": False, "tools": ["Edit"]}),
@@ -1195,6 +1196,7 @@ class StartupRoutingTest(Base):
             (codex, {"write_access": False, "tools": ["Read"]}),
             (codex, {"write_access": True, "tools": ["Edit"]}),
             (claude, {"write_access": False, "tools": ["Edit"]}),
+            (disabled_ro, {"write_access": False, "tools": ["Look"]}),
         ):
             with self.subTest(host=runner.host, args=args), self.assertRaises(quota_runs.ExecFailure) as ctx:
                 quota_runs._require_tools(runner, args)

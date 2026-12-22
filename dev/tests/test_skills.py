@@ -197,11 +197,34 @@ class SkillTests(unittest.TestCase):
         import gate_bench
 
         cases = (
-            ("claude", "claude-code", json.dumps({"type": "result", "result": "proceed"})),
-            ("agy", "antigravity", json.dumps({"status": "SUCCESS", "response": "ask"})),
-            ("codex", "codex", json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "lookup"}})),
+            ("claude", "claude-code", "proceed",
+             json.dumps({"type": "result", "result": "proceed"}),
+             lambda argv: (
+                 self.assertIn("--system-prompt", argv),
+                 self.assertNotIn("--append-system-prompt", argv),
+                 self.assertEqual(argv[argv.index("--tools") + 1], ""),
+                 self.assertIn("--no-session-persistence", argv),
+             )),
+            ("agy", "antigravity", "ask",
+             json.dumps({"status": "SUCCESS", "response": "ask"}),
+             lambda argv: (
+                 self.assertIn("-p=sys\n\nprompt", argv),
+                 self.assertIn("--disable-slash-commands", argv),
+                 self.assertEqual(argv[argv.index("--print-timeout") + 1], "120s"),
+                 self.assertNotIn("--mode", argv),
+             )),
+            ("codex", "codex", "lookup",
+             json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "lookup"}}),
+             lambda argv: (
+                 self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only"),
+                 self.assertIn("--ignore-user-config", argv),
+                 self.assertIn("--ignore-rules", argv),
+                 self.assertIn("--no-subagents", argv),
+                 self.assertIn("--ephemeral", argv),
+                 self.assertIn("--skip-git-repo-check", argv),
+             )),
         )
-        for alias, host, stdout in cases:
+        for alias, host, expected, stdout, check_argv in cases:
             with self.subTest(runner=alias):
                 seen = []
 
@@ -212,11 +235,11 @@ class SkillTests(unittest.TestCase):
                 with mock.patch.object(gate_bench.subprocess, "run", side_effect=fake_run):
                     ans = gate_bench.ask("prompt", "test-model", system_prompt="sys", runner=alias)
                 self.assertEqual(len(seen), 1)
-                self.assertIn(ans, ("proceed", "ask", "lookup"))
-                ans2 = None
+                self.assertEqual(ans, expected)
+                check_argv(seen[0])
                 with mock.patch.object(gate_bench.subprocess, "run", side_effect=fake_run):
                     ans2 = gate_bench.ask("prompt", "test-model", system_prompt="sys", runner=host)
-                self.assertEqual(ans, ans2)
+                self.assertEqual(ans2, expected)
 
     def test_db_write_gate_bench_passes_for_the_current_texts(self):
         # TA-10: run dev/bench/db_write_gate again when the always-on rules or the DD section changes.

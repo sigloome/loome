@@ -30,9 +30,12 @@ QUESTION_MARKS = ("?", "？")
 QUESTION_MIN, ECHO_MIN = 4, 8
 SENTENCE_END = re.compile(r"(?:[?？。!！]|\.(?=[\s*`]|$))[*`]*|(?=：|:\s)")
 SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
-# Interactive Codex session originators/sources verified for human_turns(); headless `codex_exec` / `exec`
-# and subagent sessions are excluded.
-CHECKED_ORIGINATORS = ("codex-tui", "Codex Desktop", "codex_cli_rs")
+# Interactive Codex session originators/sources checked on 2026-12-22 (codex-cli 0.178.0 / 0.179.0)
+# across 435 local rollouts (217 interactive sessions / 556 user messages vs 218 exec/subagent
+# sessions / 259 user messages): only `codex-tui` and `Codex Desktop` with string `source` in
+# `("cli", "vscode")` hold person-typed turns; headless `codex_exec` / `source == "exec"` and
+# subagent rollouts (`source` dict) are excluded.
+CHECKED_ORIGINATORS = ("codex-tui", "Codex Desktop")
 CHECKED_SOURCES = ("cli", "vscode")
 # Host-injected user items: never typed by the human.
 INJECTED_PREFIXES = ("# AGENTS.md instructions", "<environment_context", "<user_instructions",
@@ -42,10 +45,9 @@ QUESTION_REPLY_PREFIX = "<send_user_message_question_reply>"
 # Desktop attachments that accompany a human turn.
 ATTACHMENT_PREFIXES = ("# Files mentioned by the user", "# Selected text",
                        "# Response annotations", "# Browser comments")
-_NON_HUMAN_PREFIXES = (
+_USER_INJECTED_PREFIXES = (
     *INJECTED_PREFIXES,
     QUESTION_REPLY_PREFIX,
-    *ATTACHMENT_PREFIXES,
     "<codex_internal_context",
     "<skills_instructions",
     "<permissions",
@@ -106,18 +108,44 @@ def _text(content) -> str:
     return content if isinstance(content, str) else ""
 
 
-def _block_text(content) -> str:
-    """Extract text preserving line breaks between content blocks for `human_turns()`."""
+def _assistant_text(content) -> str:
+    """Extract assistant text preserving line breaks between content blocks for `human_turns()`."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
         parts = [
             x.get("text", "")
             for x in content
-            if isinstance(x, dict) and x.get("type") in (None, "text", "input_text", "output_text")
+            if isinstance(x, dict) and x.get("type") in (None, "text", "output_text")
         ]
         return "\n".join(p for p in parts if isinstance(p, str))
     return ""
+
+
+def _user_text(content) -> str:
+    """Extract human-typed user text per block, rejecting injected blocks and dropping attachment blocks."""
+    if isinstance(content, str):
+        blocks = [content]
+    elif isinstance(content, list):
+        blocks = [
+            x.get("text", "")
+            for x in content
+            if isinstance(x, dict) and x.get("type") in (None, "text", "input_text")
+            and isinstance(x.get("text"), str)
+        ]
+    else:
+        return ""
+    kept: list[str] = []
+    for block in blocks:
+        stripped = block.lstrip()
+        if not stripped:
+            continue
+        if stripped.startswith(_USER_INJECTED_PREFIXES):
+            return ""
+        if stripped.startswith(ATTACHMENT_PREFIXES):
+            continue
+        kept.append(block)
+    return "\n".join(kept)
 
 
 def _safe_rollout(home: Path, candidate: Path) -> bool:
@@ -221,6 +249,7 @@ def human_turns(session_id: str, env) -> list[dict]:
         replies: list[tuple[dt.datetime, str]] = []
         agent_lines: set[str] = set()
         last: dt.datetime | None = None
+        file_turns: list[dict] = []
         for rec in read_jsonl(path):
             t, p = rec.get("type"), rec.get("payload")
             if not isinstance(p, dict):
@@ -228,13 +257,18 @@ def human_turns(session_id: str, env) -> list[dict]:
             if t == "session_meta":
                 orig = p.get("originator")
                 src = p.get("source")
-                sid = p.get("id") or p.get("session_id")
-                valid = (
-                    orig in CHECKED_ORIGINATORS
-                    and isinstance(src, str)
-                    and src in CHECKED_SOURCES
-                    and (sid is None or sid == session_id)
-                )
+                raw_id, raw_sid = p.get("id"), p.get("session_id")
+                if raw_id is not None and raw_sid is not None and raw_id != raw_sid:
+                    valid = False
+                else:
+                    sid = raw_id if raw_id is not None else raw_sid
+                    valid = (
+                        orig in CHECKED_ORIGINATORS
+                        and isinstance(src, str)
+                        and src in CHECKED_SOURCES
+                        and isinstance(sid, str)
+                        and sid == session_id
+                    )
                 checked = valid if checked is None else (checked and valid)
                 continue
             at = _when(rec)
@@ -242,7 +276,7 @@ def human_turns(session_id: str, env) -> list[dict]:
                 continue
             pt = p.get("type")
             if pt == "message" and p.get("role") == "assistant":
-                txt = _block_text(p.get("content"))
+                txt = _assistant_text(p.get("content"))
                 if txt.strip():
                     agent_lines |= _agent_lines(txt, ())
                     replies.append((at, txt))
@@ -254,21 +288,21 @@ def human_turns(session_id: str, env) -> list[dict]:
                     if shown:
                         replies.append((at, shown))
             elif pt == "message" and p.get("role") == "user":
-                if checked is not True:
-                    continue
-                text = _block_text(p.get("content"))
-                if not text.strip() or text.lstrip().startswith(_NON_HUMAN_PREFIXES):
+                text = _user_text(p.get("content"))
+                if not text.strip():
                     continue
                 seen = [(then, shown) for then, shown in replies if then <= at]
                 before = "\n\n".join(shown for then, shown in seen if last is None or then > last) or (seen[-1][1] if seen else "")
                 last = at
-                out.append({
+                file_turns.append({
                     "text": text,
                     "echoes": _echoes(text, agent_lines),
                     "at": rec["timestamp"],
                     "before": before,
                     "queued": False,
                 })
+        if checked is True:
+            out.extend(file_turns)
     return out
 
 
