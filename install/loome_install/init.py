@@ -1598,7 +1598,8 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         slug = slug or existing_slug or target.name
         provider = _detect_requirements_provider(source, target, env_repo)
         has_reg = (target / REGISTRY).is_file() or (src is not None and (src / REGISTRY).is_file())
-        cfg = _default_project_config(slug, resolved_owner, provider, DEFAULT_INTAKE_RULES_PATH,
+        intake_rules_rel = "project/delivery/intake-rules.json" if has_src_intake_rules else DEFAULT_INTAKE_RULES_PATH
+        cfg = _default_project_config(slug, resolved_owner, provider, intake_rules_rel,
                                       has_repo_registry=has_reg)
 
     cfg_ledger = _load_config_ledger(target) if is_repo else {}
@@ -1638,13 +1639,21 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         wrote.append(".loome/config/project.json")
         proj_owned = True
 
+    effective_owner = resolved_owner
+    if not proj_owned and isinstance(effective_proj, dict):
+        kept_delivery = effective_proj.get("delivery")
+        kept_roles = kept_delivery.get("roles") if isinstance(kept_delivery, dict) else None
+        kept_owner = kept_roles.get("owner") if isinstance(kept_roles, dict) else None
+        if isinstance(kept_owner, str) and not is_placeholder_value(kept_owner):
+            effective_owner = kept_owner.strip()
+
     eff_paths = effective_proj.get("paths") if isinstance(effective_proj, dict) else None
     ir_rel = eff_paths.get("intake_rules") if isinstance(eff_paths, dict) else None
     explicit_ir_rel = isinstance(ir_rel, str) and bool(ir_rel.strip())
     ir_rel_str = ir_rel.strip() if explicit_ir_rel else DEFAULT_INTAKE_RULES_PATH
     remote_clone_existing = bool((clone is not None or env_name in ("cloud", "bot", "colleague"))
                                  and existing_proj_before)
-    ir_cfg = _default_intake_rules(source, resolved_owner)
+    ir_cfg = _default_intake_rules(source, effective_owner)
     want_ir_bytes = dump_json(ir_cfg)
     ir_proposed = False
     if not has_src_intake_rules and not remote_clone_existing and (proj_owned or explicit_ir_rel):
@@ -1683,7 +1692,7 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     eff_provider = (((eff_delivery or {}).get("entrypoints") or {}).get("requirements") or {}).get("provider") or "local"
     eff_rules = [r.get("id") for r in (ir_cfg.get("rules") or []) if isinstance(r, dict) and r.get("id")]
     if dry_run:
-        print(f"  workflow defaults: project={slug} owner={resolved_owner or '<unset>'} "
+        print(f"  workflow defaults: project={slug} owner={effective_owner or '<unset>'} "
               f"provider={eff_provider} intake_rules={ir_rel_str} "
               f"rules={','.join(eff_rules)}", file=out)
         if ".loome/config/project.json" in wrote:
@@ -2022,9 +2031,9 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     if missing_clis:
         summary.add("NOTE", f"host CLI not found on PATH: {', '.join(missing_clis)} "
                             "(config written; install the CLI to use it)")
-    if resolved_owner:
+    if effective_owner:
         if (target / ".loome/config/project.json").is_file():
-            summary.add("PASS", f"workflow config (owner {resolved_owner}, provider {eff_provider}, "
+            summary.add("PASS", f"workflow config (owner {effective_owner}, provider {eff_provider}, "
                                 f"intake_rules {ir_rel_str})")
     elif env_name == "local":
         summary.add("NEEDS YOU", "workflow owner is unset: rerun init with --owner <username>")

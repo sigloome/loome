@@ -418,6 +418,7 @@ _CALLBACK_KINDS = frozenset({"notify", "loop", "unblock"})
 _CALLBACK_TRUST_ZONES = frozenset({"public_oss", "internal_git", "internal_im"})
 _CALLBACK_LOOP_ACTIONS = frozenset({"record_fixed_in", "promote_decisions_preview", "checks_sync_hint"})
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_SAFE_ADAPTER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
 def _validate_intake_rule(rule: object, label: str) -> list[str]:
@@ -476,16 +477,18 @@ def _validate_callback_spec(spec: object, label: str, code_root: Path) -> list[s
         if tz not in _CALLBACK_TRUST_ZONES:
             errors.append(f"{label}: unknown callback trust_zone {tz!r}")
         mode = spec.get("mode")
-        if mode is not None and mode != "draft":
-            errors.append(f"{label}: callback mode must be 'draft'")
+        if mode is not None and mode not in ("draft", "auto"):
+            errors.append(f"{label}: callback mode must be one of: draft, auto")
         adapter = spec.get("adapter")
         if adapter is not None:
-            if not isinstance(adapter, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", adapter.strip()):
+            if not isinstance(adapter, str) or not _SAFE_ADAPTER_RE.fullmatch(adapter.strip()):
                 errors.append(f"{label}: invalid callback adapter {adapter!r}")
             else:
-                ad_dir = code_root / "adapters" / adapter.strip()
-                if not ((ad_dir / "callback" / "handler.py").is_file() or (ad_dir / "intake" / "hooks.py").is_file()):
-                    errors.append(f"{label}: callback adapter {adapter!r} has no handler or intake hooks under {ad_dir}")
+                adapters_dir = code_root / "adapters"
+                ad_dir = adapters_dir / adapter.strip()
+                if (adapters_dir.is_symlink() or ad_dir.is_symlink()
+                        or not _validate_adapter_rel_file(ad_dir, "callback/handler.py")):
+                    errors.append(f"{label}: callback adapter {adapter!r} has no valid handler under {ad_dir}")
     elif kind == "loop":
         actions = spec.get("actions")
         if not isinstance(actions, list) or not actions or any(a not in _CALLBACK_LOOP_ACTIONS for a in actions):
@@ -661,10 +664,12 @@ def workflow_checks(scope: Scope, code_root: Path | None = None) -> tuple[list[s
                             f"workflow ({ir_path}): missing schema_version: 1; update intake-rules.json "
                             "or run `loome init --owner <username>`"
                         )
-                    elif ir_data.get("schema_version") != 1:
-                        problems.append(
-                            f"workflow ({ir_path}): unsupported schema_version {ir_data.get('schema_version')!r} (expected 1)"
-                        )
+                    else:
+                        sv = ir_data.get("schema_version")
+                        if isinstance(sv, bool) or sv != 1:
+                            problems.append(
+                                f"workflow ({ir_path}): unsupported schema_version {sv!r} (expected 1)"
+                            )
                     raw_owner = ir_data.get("owner")
                     ir_owner: str | None = None
                     if raw_owner is not None and not isinstance(raw_owner, str):
@@ -704,30 +709,38 @@ def workflow_checks(scope: Scope, code_root: Path | None = None) -> tuple[list[s
             problems.append(f"workflow ({cfg_path}): delivery.entrypoints.requirements.provider must be a string")
         elif isinstance(provider, str) and provider.strip() and provider.strip() != "local":
             prov = provider.strip()
-            prov_doc = adapters_root / "adapters" / prov / "requirements" / "provider.md"
-            if not prov_doc.is_file():
-                warnings.append(
-                    f"workflow ({cfg_path}): requirements provider {prov!r} has no adapter "
-                    f"requirements/provider.md under {adapters_root / 'adapters'}"
-                )
-            matched = next(
-                (a for a in adapters if not a.get("error")
-                 and (a["adapter"] == prov or a.get("requirements_provider") == prov)),
-                None,
-            )
-            if matched is not None:
-                if not (matched.get("callback_hooks") or matched.get("callback_handler")):
-                    warnings.append(
-                        f"workflow ({cfg_path}): enabled provider {prov!r} has no callback hooks/handler declared"
+            adapters_dir = adapters_root / "adapters"
+            if not _SAFE_ADAPTER_RE.fullmatch(prov):
+                problems.append(f"workflow ({cfg_path}): invalid requirements provider {prov!r}")
+            else:
+                prov_dir = adapters_dir / prov
+                if adapters_dir.is_symlink() or prov_dir.is_symlink():
+                    problems.append(
+                        f"workflow ({cfg_path}): requirements provider {prov!r} resolves through a symlink"
                     )
-                if ir_rules is not None:
-                    label_ir = str(ir_path or cfg_path)
-                    for drule in matched.get("default_rules") or []:
-                        if isinstance(drule, dict) and not _rule_covers_default(ir_rules, drule):
-                            warnings.append(
-                                f"workflow ({label_ir}): enabled provider {prov!r} is missing rule "
-                                f"{drule.get('id')!r}; add it or run `loome init --owner <username>`"
-                            )
+                elif not _validate_adapter_rel_file(prov_dir, "requirements/provider.md"):
+                    warnings.append(
+                        f"workflow ({cfg_path}): requirements provider {prov!r} has no adapter "
+                        f"requirements/provider.md under {adapters_dir}"
+                    )
+                matched = next(
+                    (a for a in adapters if not a.get("error")
+                     and (a["adapter"] == prov or a.get("requirements_provider") == prov)),
+                    None,
+                )
+                if matched is not None:
+                    if not (matched.get("callback_hooks") or matched.get("callback_handler")):
+                        warnings.append(
+                            f"workflow ({cfg_path}): enabled provider {prov!r} has no callback hooks/handler declared"
+                        )
+                    if ir_rules is not None:
+                        label_ir = str(ir_path or cfg_path)
+                        for drule in matched.get("default_rules") or []:
+                            if isinstance(drule, dict) and not _rule_covers_default(ir_rules, drule):
+                                warnings.append(
+                                    f"workflow ({label_ir}): enabled provider {prov!r} is missing rule "
+                                    f"{drule.get('id')!r}; add it or run `loome init --owner <username>`"
+                                )
 
     return problems, warnings
 

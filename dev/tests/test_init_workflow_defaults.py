@@ -171,6 +171,51 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         self.assertEqual(json.loads(pj_path.read_text(encoding="utf-8"))["delivery"]["roles"]["owner"], "custom_owner")
         self.assertEqual(json.loads(ir_path.read_text(encoding="utf-8"))["default_priority"], "P1")
 
+    def test_ac1_kept_project_json_owner_wins_over_cli_for_owned_intake_rules(self):
+        """[IT-311a87b0.AC1] Editing only project.json keeps intake-rules.json owner aligned on rerun."""
+        self.assertEqual(self.loome("init", "--to", str(self.proj), "--owner", "alice", "--yes").returncode, 0)
+        pj_path = self.proj / ".loome/config/project.json"
+        ir_path = self.proj / ".loome/config/intake-rules.json"
+        pj_data = json.loads(pj_path.read_text(encoding="utf-8"))
+        pj_data["delivery"]["roles"]["owner"] = "kept_owner"
+        pj_path.write_text(json.dumps(pj_data, indent=2) + "\n", encoding="utf-8")
+        sh(self.proj, "git", "add", "-A", env=self.env)
+        sh(self.proj, "git", "commit", "-qm", "edit project.json owner only", env=self.env)
+
+        p = self.loome("init", "--to", str(self.proj), "--owner", "other_owner", "--yes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("KEPT    .loome/config/project.json: edited in the project repo", p.stdout)
+        self.assertIn("workflow config (owner kept_owner,", p.stdout)
+        self.assertEqual(json.loads(ir_path.read_text(encoding="utf-8"))["owner"], "kept_owner")
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("PROBLEM", doc.stdout)
+        self.assertNotIn("WARN    workflow", doc.stdout)
+
+    def test_ac1_from_workspace_with_intake_rules_only_links_existing_rules(self):
+        """[IT-311a87b0.AC1] --from with project/delivery/intake-rules.json but no project.json avoids dangling path."""
+        ws = self.git_init(self.tmp / "ws-ir-only")
+        (ws / "AGENTS.md").write_text("# ws rules\n", encoding="utf-8")
+        ir_file = ws / "project/delivery/intake-rules.json"
+        ir_file.parent.mkdir(parents=True, exist_ok=True)
+        ir_file.write_text(json.dumps({
+            "schema_version": 1,
+            "owner": "ws_owner",
+            "default_priority": "P2",
+            "rules": [{"id": "owner-any", "when": {"requester": ["$owner"]}, "then": {"auto_start": True}}],
+        }, indent=2) + "\n", encoding="utf-8")
+        sh(ws, "git", "add", "-A", env=self.env)
+        sh(ws, "git", "commit", "-qm", "ws intake rules only", env=self.env)
+
+        p = self.loome("init", "--to", str(self.proj), "--from", str(ws), "--yes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        proj_cfg = json.loads((self.proj / ".loome/config/project.json").read_text(encoding="utf-8"))
+        self.assertEqual(proj_cfg["paths"]["intake_rules"], "project/delivery/intake-rules.json")
+        self.assertTrue((self.proj / "project/delivery/intake-rules.json").is_file())
+        self.assertFalse((self.proj / ".loome/config/intake-rules.json").exists())
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("PROBLEM", doc.stdout)
+        self.assertNotIn("WARN    workflow", doc.stdout)
+
     def test_ac1_owner_fallback_git_user_name_and_provider_detection(self):
         """[IT-311a87b0.AC1] Owner falls back to git config user.name; provider auto-detects from connectors."""
         env_repo = self.git_init(self.code / "loome-env")
@@ -302,7 +347,28 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         self.assertIn("invalid JSON", d.stdout)
         self.assertIn("callback kind must be one of", d.stdout)
 
-        # 5. Broken adapter callback reference in installed copy -> PROBLEM (exit 1).
+        # 5. Bool schema_version, invalid provider path, and callback adapter missing callback/handler.py -> PROBLEM.
+        ir_bool = json.loads(json.dumps(base_ir))
+        ir_bool["schema_version"] = True
+        ir_path.write_text(json.dumps(ir_bool), encoding="utf-8")
+        pj = json.loads(json.dumps(base_pj))
+        pj["delivery"]["entrypoints"]["requirements"]["provider"] = "../evil"
+        (self.home / ".loome/adapters/hooksonly/intake").mkdir(parents=True, exist_ok=True)
+        (self.home / ".loome/adapters/hooksonly/intake/hooks.py").write_text("def default_callbacks(i): return []\n",
+                                                                             encoding="utf-8")
+        pj["delivery"]["callbacks"]["defaults"] = [{
+            "kind": "notify",
+            "adapter": "hooksonly",
+            "on": ["intake.done"],
+        }]
+        pj_path.write_text(json.dumps(pj), encoding="utf-8")
+        d = run_doc()
+        self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
+        self.assertIn("unsupported schema_version True", d.stdout)
+        self.assertIn("invalid requirements provider '../evil'", d.stdout)
+        self.assertIn("callback adapter 'hooksonly' has no valid handler", d.stdout)
+
+        # 6. Broken adapter callback reference in installed copy -> PROBLEM (exit 1).
         pj_path.write_text(json.dumps(base_pj), encoding="utf-8")
         ir_path.write_text(json.dumps(base_ir), encoding="utf-8")
         installed_ch = self.home / ".loome/adapters/tapd/intake/channel.json"
