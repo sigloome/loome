@@ -191,6 +191,35 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         self.assertNotIn("PROBLEM", doc.stdout)
         self.assertNotIn("WARN    workflow", doc.stdout)
 
+    def test_ac1_kept_target_intake_rules_owner_conflict_and_alignment(self):
+        """[IT-311a87b0.AC1] Kept target intake-rules.json rejects conflicting --owner and aligns otherwise."""
+        self.assertEqual(self.loome("init", "--to", str(self.proj), "--owner", "alice", "--yes").returncode, 0)
+        pj_path = self.proj / ".loome/config/project.json"
+        ir_path = self.proj / ".loome/config/intake-rules.json"
+        ir_data = json.loads(ir_path.read_text(encoding="utf-8"))
+        ir_data["owner"] = "custom_ir_owner"
+        ir_path.write_text(json.dumps(ir_data, indent=2) + "\n", encoding="utf-8")
+        sh(self.proj, "git", "add", "-A", env=self.env)
+        sh(self.proj, "git", "commit", "-qm", "edit intake-rules.json owner only", env=self.env)
+
+        # Conflicting explicit --owner fails with exit 2 before modifying project.json.
+        pj_before = pj_path.read_bytes()
+        p_bad = self.loome("init", "--to", str(self.proj), "--owner", "other_owner", "--yes")
+        self.assertEqual(p_bad.returncode, 2, p_bad.stdout + p_bad.stderr)
+        self.assertIn("conflicts with existing kept .loome/config/intake-rules.json owner", p_bad.stderr)
+        self.assertEqual(pj_path.read_bytes(), pj_before)
+
+        # Rerun without conflicting --owner aligns owned project.json to kept intake-rules.json owner.
+        p_ok = self.loome("init", "--to", str(self.proj), "--yes")
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+        self.assertEqual(
+            json.loads(pj_path.read_text(encoding="utf-8"))["delivery"]["roles"]["owner"],
+            "custom_ir_owner",
+        )
+        doc = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("PROBLEM", doc.stdout)
+        self.assertNotIn("WARN    workflow", doc.stdout)
+
     def test_ac1_from_workspace_with_intake_rules_only_links_existing_rules(self):
         """[IT-311a87b0.AC1] --from with project/delivery/intake-rules.json but no project.json avoids dangling path."""
         ws = self.git_init(self.tmp / "ws-ir-only")
@@ -291,6 +320,53 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         doc_b = self.ok(self.loome("doctor", "--user"))
         self.assertNotIn("PROBLEM", doc_b.stdout)
         self.assertNotIn("WARN    workflow", doc_b.stdout)
+
+        # Case C: updating owner in src/project/delivery/intake-rules.json (alice -> bob) and rerunning
+        # --from with --owner bob uses the updated source owner cleanly (no stale target cache conflict).
+        ws_c = self.git_init(self.tmp / "ws-ir-update")
+        (ws_c / "AGENTS.md").write_text("# ws c\n", encoding="utf-8")
+        (ws_c / "project/delivery").mkdir(parents=True, exist_ok=True)
+        (ws_c / "project/delivery/project.json").write_text(json.dumps({
+            "schema_version": 1,
+            "project_id": "ws-c",
+        }), encoding="utf-8")
+        ws_c_ir = ws_c / "project/delivery/intake-rules.json"
+        ws_c_ir.write_text(json.dumps({
+            "schema_version": 1,
+            "owner": "alice",
+            "default_priority": "P2",
+            "rules": [{"id": "owner-any", "when": {"requester": ["$owner"]}, "then": {"auto_start": True}}],
+        }), encoding="utf-8")
+        sh(ws_c, "git", "add", "-A", env=self.env)
+        sh(ws_c, "git", "commit", "-qm", "ws c alice", env=self.env)
+
+        proj_c = self.code / "proj-c"
+        self.assertEqual(
+            self.loome("init", "--to", str(proj_c), "--from", str(ws_c), "--owner", "alice", "--yes").returncode,
+            0,
+        )
+        ws_c_ir.write_text(json.dumps({
+            "schema_version": 1,
+            "owner": "bob",
+            "default_priority": "P2",
+            "rules": [{"id": "owner-any", "when": {"requester": ["$owner"]}, "then": {"auto_start": True}}],
+        }), encoding="utf-8")
+        sh(ws_c, "git", "add", "-A", env=self.env)
+        sh(ws_c, "git", "commit", "-qm", "ws c update owner to bob", env=self.env)
+
+        pc2 = self.loome("init", "--to", str(proj_c), "--from", str(ws_c), "--owner", "bob", "--yes")
+        self.assertEqual(pc2.returncode, 0, pc2.stdout + pc2.stderr)
+        self.assertEqual(
+            json.loads((proj_c / "project/delivery/intake-rules.json").read_text(encoding="utf-8"))["owner"],
+            "bob",
+        )
+        self.assertEqual(
+            json.loads((proj_c / ".loome/config/project.json").read_text(encoding="utf-8"))["delivery"]["roles"]["owner"],
+            "bob",
+        )
+        doc_c = self.ok(self.loome("doctor", "--user"))
+        self.assertNotIn("PROBLEM", doc_c.stdout)
+        self.assertNotIn("WARN    workflow", doc_c.stdout)
 
     def test_ac1_hand_edited_nondict_or_incomplete_project_json_no_crash_and_no_false_pass(self):
         """[IT-311a87b0.AC1] Non-dict or incomplete kept project.json never crashes and never emits false PASS."""

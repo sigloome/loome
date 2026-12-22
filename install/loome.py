@@ -360,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
                         "repos found by --scan are registered")
     _merge_args(p)
     p.add_argument("--answers", type=Path, metavar="FILE",
-                   help="JSON file holding init choices (drop, keep, person_skill, rules, "
+                   help="JSON file holding init choices (owner, drop, keep, person_skill, rules, "
                         "clone_repos, scan, register_repos, strategy, reconcile_trigger, "
                         "test_trigger); CLI flags override it")
     p.add_argument("--scan", action="append", default=[], metavar="DIR",

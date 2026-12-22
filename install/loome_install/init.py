@@ -1370,9 +1370,23 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
             if changed:
                 plan = plan_copy(src, loome_skill_names(source), drop, keep, person=pskills)
         ir_rel_ws = "project/delivery/intake-rules.json"
-        has_src_intake_rules = (ir_rel_ws in plan["copy"]) or (target / ir_rel_ws).is_file()
+        will_copy_ir = ir_rel_ws in plan["copy"]
+        target_ir = target / ir_rel_ws
+        has_src_intake_rules = will_copy_ir or target_ir.is_file()
         if has_src_intake_rules:
-            src_ir_path = (target / ir_rel_ws) if (target / ir_rel_ws).is_file() else (src / ir_rel_ws)
+            target_ir_kept = not will_copy_ir
+            if will_copy_ir and target_ir.is_file() and _is_repo_root(target):
+                try:
+                    file_ledger = json.loads(_ledger_path(target).read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    file_ledger = {}
+                owned_files = file_ledger.get("files", {}) if file_ledger.get("source") in (None, str(src)) else {}
+                src_ir_file = src / ir_rel_ws
+                if src_ir_file.is_file():
+                    target_ir_kept = (_digest(target_ir) != _digest(src_ir_file)) and (
+                        owned_files.get(ir_rel_ws) != _digest(target_ir)
+                    )
+            src_ir_path = target_ir if target_ir_kept else (src / ir_rel_ws)
             src_ir_data = _read_json_dict(src_ir_path)
             raw_copied_owner = src_ir_data.get("owner") if isinstance(src_ir_data, dict) else None
             if isinstance(raw_copied_owner, str) and not is_placeholder_value(raw_copied_owner):
@@ -1598,6 +1612,11 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     step("project config")
     dest = target / ".loome/config/project.json"
     existing_proj_before = dest.is_file()
+    if has_src_intake_rules and not dry_run and (target / "project/delivery/intake-rules.json").is_file():
+        post_ir_data = _read_json_dict(target / "project/delivery/intake-rules.json")
+        raw_post_owner = post_ir_data.get("owner") if isinstance(post_ir_data, dict) else None
+        if isinstance(raw_post_owner, str) and not is_placeholder_value(raw_post_owner):
+            copied_ir_owner = raw_post_owner.strip()
     cfg = delivery_config(src) if src is not None else None
     resolved_owner = _resolve_owner(target, src, explicit_owner, saved_answers.get("owner"))
     desired_owner = copied_ir_owner or resolved_owner
@@ -1625,6 +1644,8 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     cfg_ledger = _load_config_ledger(target) if is_repo else {}
     last_proj_sha = cfg_ledger.get(".loome/config/project.json")
     proj_owned = False
+    cur_proj_bytes: bytes | None = None
+    cur_proj_json: dict | None = None
     effective_proj: dict = cfg
     if dest.is_file():
         cur_proj_bytes = dest.read_bytes()
@@ -1635,13 +1656,46 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
         elif src is not None and isinstance(cur_proj_json, dict) and cur_proj_json.get("generated_by") == GENERATED:
             proj_owned = True
         if not proj_owned:
-            reason = "edited in the project repo" if last_proj_sha is not None else "written by hand"
-            print(f"  KEPT    .loome/config/project.json: {reason}, not replaced", file=out)
             effective_proj = cur_proj_json if isinstance(cur_proj_json, dict) else {}
             kept_del = effective_proj.get("delivery")
             kept_slug = kept_del.get("project") if isinstance(kept_del, dict) else None
             if isinstance(kept_slug, str) and kept_slug:
                 slug = project or kept_slug
+    else:
+        proj_owned = True
+
+    # Inspect any existing non-owned target intake-rules.json BEFORE writing project.json so a
+    # conflicting --owner fails cleanly (exit 2) and non-conflicting reruns stay aligned.
+    cand_paths = (effective_proj.get("paths") if isinstance(effective_proj, dict) else None)
+    cand_ir = cand_paths.get("intake_rules") if isinstance(cand_paths, dict) else None
+    cand_ir_rel = cand_ir.strip() if isinstance(cand_ir, str) and cand_ir.strip() else DEFAULT_INTAKE_RULES_PATH
+    cand_ir_p = Path(cand_ir_rel).expanduser()
+    if proj_owned and not has_src_intake_rules and not cand_ir_p.is_absolute():
+        cand_ir_path = target / cand_ir_p
+        if _inside(cand_ir_path, target) and not cand_ir_path.is_symlink() and cand_ir_path.is_file():
+            last_cand_ir_sha = cfg_ledger.get(cand_ir_rel)
+            cand_ir_owned = (
+                last_cand_ir_sha is not None
+                and sha256_bytes(cand_ir_path.read_bytes()) == last_cand_ir_sha
+            )
+            if not cand_ir_owned:
+                kept_ir_data = _read_json_dict(cand_ir_path)
+                raw_kept_ir_owner = kept_ir_data.get("owner") if isinstance(kept_ir_data, dict) else None
+                if isinstance(raw_kept_ir_owner, str) and not is_placeholder_value(raw_kept_ir_owner):
+                    kept_ir_owner = raw_kept_ir_owner.strip()
+                    if explicit_owner and explicit_owner != kept_ir_owner:
+                        raise LoomeError(
+                            f"--owner {explicit_owner!r} conflicts with existing kept {cand_ir_rel} owner "
+                            f"{kept_ir_owner!r}; pass --owner {kept_ir_owner} or update {cand_ir_rel}"
+                        )
+                    cfg["delivery"] = _apply_workflow_defaults(
+                        cfg["delivery"], kept_ir_owner, force_owner=True,
+                    )
+
+    if dest.is_file():
+        if not proj_owned:
+            reason = "edited in the project repo" if last_proj_sha is not None else "written by hand"
+            print(f"  KEPT    .loome/config/project.json: {reason}, not replaced", file=out)
         else:
             want_proj_bytes = dump_json(cfg)
             if cur_proj_bytes == want_proj_bytes:
@@ -1659,7 +1713,6 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
             write_atomic(dest, want_proj_bytes)
         cfg_ledger[".loome/config/project.json"] = sha256_bytes(want_proj_bytes)
         wrote.append(".loome/config/project.json")
-        proj_owned = True
 
     raw_delivery = effective_proj.get("delivery") if isinstance(effective_proj, dict) else None
     eff_delivery = raw_delivery if isinstance(raw_delivery, dict) else {}
@@ -2062,16 +2115,31 @@ def run(source: Path, target: Path | None, src: Path | None, project: str | None
     if missing_clis:
         summary.add("NOTE", f"host CLI not found on PATH: {', '.join(missing_clis)} "
                             "(config written; install the CLI to use it)")
-    wf_issue = any(
-        (line.startswith("WARN") and line[4:].strip().startswith(("workflow (", "intake adapter (")))
-        or (line.startswith("PROBLEM") and line[7:].strip().startswith(("workflow (", "intake adapter (")))
-        for line in doc_out.splitlines()
-    )
     ir_disk_exists = False
+    target_wf_paths = [dest]
     if cfg_ir_rel is not None:
         p_check = Path(cfg_ir_rel).expanduser()
         ir_disk_path = p_check if p_check.is_absolute() else (target / p_check)
         ir_disk_exists = ir_disk_path.is_file() and not ir_disk_path.is_symlink()
+        target_wf_paths.append(ir_disk_path)
+    target_wf_resolved = {p.resolve() for p in target_wf_paths}
+
+    def _is_target_wf_issue(line: str) -> bool:
+        if line.startswith("WARN"):
+            body = line[4:].strip()
+        elif line.startswith("PROBLEM"):
+            body = line[7:].strip()
+        else:
+            return False
+        if body.startswith("intake adapter ("):
+            return True
+        m = re.match(r"^workflow \((.+?)\):", body)
+        if not m:
+            return False
+        issue_p = Path(m.group(1))
+        return issue_p.resolve() in target_wf_resolved or _inside(issue_p, target)
+
+    wf_issue = any(_is_target_wf_issue(line) for line in doc_out.splitlines())
     if (target / ".loome/config/project.json").is_file() and cfg_owner and cfg_ir_rel and ir_disk_exists and not wf_issue:
         summary.add("PASS", f"workflow config (owner {cfg_owner}, provider {eff_provider}, "
                             f"intake_rules {cfg_ir_rel})")
