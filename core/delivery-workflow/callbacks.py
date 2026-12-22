@@ -35,7 +35,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
@@ -1627,6 +1627,12 @@ def _dispatch_notify(
         send_exc: Exception | None = None
         try:
             send_res = send_fn(draft_shape, dry_run=False)
+        except handoff_drafts.HandoffError as exc:
+            if exc.code not in ("adapter_missing", "client_missing") or delivery_mode == "local":
+                send_exc = exc
+        except Exception as exc:  # noqa: BLE001 - degrade cleanly so archive/sync never abort
+            send_exc = exc
+        else:
             ext_ref = send_res.get("external_ref") if isinstance(send_res, dict) else None
             rec_res = handoff_drafts.record_external_receipt(
                 sr,
@@ -1648,11 +1654,6 @@ def _dispatch_notify(
             entry["external_ref"] = rec_res["receipt"].get("external_ref")
             entry["payload_sha256"] = sha
             return entry
-        except handoff_drafts.HandoffError as exc:
-            if exc.code not in ("adapter_missing", "client_missing") or delivery_mode == "local":
-                send_exc = exc
-        except Exception as exc:  # noqa: BLE001 - degrade cleanly so archive/sync never abort
-            send_exc = exc
 
         if send_exc is not None:
             draft_res = _create_origin_fallback_draft()

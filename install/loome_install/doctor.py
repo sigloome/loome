@@ -414,7 +414,7 @@ _CALLBACK_EVENTS = frozenset({
     "iteration.mr_ready", "iteration.test_deployed", "iteration.accepted",
     "iteration.merged", "iteration.released", "iteration.completed",
 })
-_CALLBACK_KINDS = frozenset({"notify", "loop", "unblock"})
+_CALLBACK_KINDS = frozenset({"notify", "loop", "unblock", "archive"})
 _CALLBACK_TRUST_ZONES = frozenset({"public_oss", "internal_git", "internal_im"})
 _CALLBACK_LOOP_ACTIONS = frozenset({"record_fixed_in", "promote_decisions_preview", "checks_sync_hint"})
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -479,6 +479,9 @@ def _validate_callback_spec(spec: object, label: str, code_root: Path) -> list[s
         mode = spec.get("mode")
         if mode is not None and (not isinstance(mode, str) or mode not in ("draft", "auto")):
             errors.append(f"{label}: callback mode must be one of: draft, auto")
+        delivery = spec.get("delivery")
+        if delivery is not None and (not isinstance(delivery, str) or delivery not in ("local", "relay")):
+            errors.append(f"{label}: callback delivery must be one of: local, relay")
         adapter = spec.get("adapter")
         if adapter is not None:
             if not isinstance(adapter, str) or not _SAFE_ADAPTER_RE.fullmatch(adapter.strip()):

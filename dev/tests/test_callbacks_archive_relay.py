@@ -1166,6 +1166,54 @@ class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
         self.assertEqual(bf_rel_delivered[0]["status"], "queued")
         self.assertTrue(bf_rel_delivered[0]["relay_id"].startswith("cr-"))
 
+        # 10. `loome doctor` accepts `kind="archive"` and validates optional `delivery` ("local" | "relay").
+        from loome_install import doctor as doctor_mod  # noqa: PLC0415
+        self.assertEqual(
+            doctor_mod._validate_callback_spec(
+                {"id": "cb-arch", "kind": "archive", "on": ["intake.done"]},
+                "defaults[0]", REPO,
+            ),
+            [],
+        )
+        self.assertEqual(
+            doctor_mod._validate_callback_spec(
+                {"id": "cb-rel", "kind": "notify", "on": ["intake.done"], "delivery": "relay"},
+                "defaults[1]", REPO,
+            ),
+            [],
+        )
+        bad_deliv_errs = doctor_mod._validate_callback_spec(
+            {"id": "cb-bad", "kind": "notify", "on": ["intake.done"], "delivery": "webhook"},
+            "defaults[2]", REPO,
+        )
+        self.assertEqual(len(bad_deliv_errs), 1)
+        self.assertIn("delivery", bad_deliv_errs[0])
+
+        # End-to-end `doctor_mod.workflow_checks` on a project repo with kind="archive" & invalid delivery.
+        doc_proj = self.home / "doctor_proj"
+        (doc_proj / ".loome" / "config").mkdir(parents=True)
+        doc_cfg = {
+            "delivery": {
+                "project": "docproj",
+                "roles": {"owner": "alice"},
+                "callbacks": {
+                    "defaults": [
+                        {"id": "cb-arch", "kind": "archive", "on": ["intake.done"]},
+                        {"id": "cb-orig", "kind": "notify", "on": ["intake.done"], "delivery": "relay"},
+                    ],
+                },
+            },
+        }
+        doc_cfg_path = doc_proj / ".loome" / "config" / "project.json"
+        doc_cfg_path.write_text(json.dumps(doc_cfg), encoding="utf-8")
+        doc_scope = common_mod.Scope("repo", doc_proj, doc_proj / ".loome")
+        probs_ok, _ = doctor_mod.workflow_checks(doc_scope, code_root=REPO)
+        self.assertEqual([p for p in probs_ok if "callback" in p], [])
+        doc_cfg["delivery"]["callbacks"]["defaults"][1]["delivery"] = "invalid_transport"
+        doc_cfg_path.write_text(json.dumps(doc_cfg), encoding="utf-8")
+        probs_bad, _ = doctor_mod.workflow_checks(doc_scope, code_root=REPO)
+        self.assertTrue(any("callback delivery must be one of: local, relay" in p for p in probs_bad))
+
 
 if __name__ == "__main__":
     unittest.main()
