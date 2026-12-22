@@ -34,6 +34,7 @@ import datetime as dt
 import fcntl
 import importlib.util
 import json
+import math
 import os
 import re
 import secrets
@@ -903,12 +904,15 @@ def _item_age_days(item: dict[str, Any], cur: dt.datetime) -> float | None:
     ts = _parse_iso(item.get("created_at")) or _parse_iso(item.get("updated_at"))
     if ts is None:
         return None
-    return max(0.0, (cur - ts).total_seconds() / 86400.0)
+    return (cur - ts).total_seconds() / 86400.0
 
 
 def _is_noted_notice(item: dict[str, Any]) -> bool:
     origin = item.get("origin") or {}
     return origin.get("kind") in EMPTY_ORIGIN_KINDS and list(item.get("choices") or []) == ["noted"]
+
+
+TERMINAL_RUN_STATUSES = frozenset({"done", "ready", "closed", "failed"})
 
 
 def sweep(
@@ -923,9 +927,10 @@ def sweep(
     now: dt.datetime | None = None,
     run_status: Any = None,
 ) -> dict[str, Any]:
-    """Find (and optionally close) stale HITL notices and obsolete manual-run H6 items."""
-    if isinstance(older_than_days, bool) or older_than_days < 0:
-        raise HitlError("--older-than-days must be >= 0", "usage")
+    """Find (and optionally close) stale HITL notices and obsolete run H6 items."""
+    if (isinstance(older_than_days, bool) or not isinstance(older_than_days, (int, float))
+            or not math.isfinite(older_than_days) or older_than_days < 0):
+        raise HitlError("--older-than-days must be a finite non-negative number", "usage")
     if apply and (not isinstance(by, str) or not by.strip()):
         raise HitlError("sweep --apply needs --by", "usage")
     cur = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
@@ -936,7 +941,7 @@ def sweep(
         age = _item_age_days(item, cur)
         if age is None or age < older_than_days:
             continue
-        age_rounded = round(age, 2)
+        age_rounded = round(max(0.0, age), 2)
         if item.get("hard_gate"):
             skipped.append({"id": item["id"], "title": item["title"], "reason": "hard_gate"})
             continue
@@ -944,16 +949,35 @@ def sweep(
             skipped.append({"id": item["id"], "title": item["title"], "reason": "has_outcome_needs"})
             continue
         category = action = close_reason = close_answer = None
-        if notices and is_notice(item):
-            category, action, close_reason = "notice", "close:expired_notice", "expired_notice"
-        elif notices and noted_notices and _is_noted_notice(item):
-            category, action, close_reason, close_answer = "noted_notice", "answer:noted", "answered", "noted"
+        is_n = notices and is_notice(item)
+        is_nn = not is_n and notices and noted_notices and _is_noted_notice(item)
+        if is_n or is_nn:
+            if item.get("urgency") == "blocking":
+                skipped.append({"id": item["id"], "title": item["title"], "reason": "blocking"})
+                continue
+            if is_n:
+                category, action, close_reason = "notice", "close:expired_notice", "expired_notice"
+            else:
+                category, action, close_reason, close_answer = "noted_notice", "answer:noted", "answered", "noted"
         elif stale_runs and item.get("gate") == "H6" and (item.get("origin") or {}).get("kind") == ORIGIN_RUN:
+            if not callable(run_status):
+                skipped.append({"id": item["id"], "title": item["title"], "reason": "unverified_run_state"})
+                continue
             run_id = (item.get("origin") or {}).get("run_id")
-            status = run_status(run_id) if callable(run_status) and run_id else None
-            choices = list(item.get("choices") or [])
-            if status in ("done", "ready", "closed", "failed") or "answer and continue" not in choices:
+            status = run_status(run_id) if run_id else None
+            if status in TERMINAL_RUN_STATUSES:
                 category, action, close_reason = "stale_run", "close:swept_stale", "swept_stale"
+            elif status is None:
+                if item.get("urgency") == "blocking":
+                    skipped.append({"id": item["id"], "title": item["title"], "reason": "blocking"})
+                    continue
+                if list(item.get("choices") or []) == ["keep waiting"]:
+                    skipped.append({"id": item["id"], "title": item["title"], "reason": "prepare_failed_blocker"})
+                    continue
+                category, action, close_reason = "stale_run", "close:swept_stale", "swept_stale"
+            else:
+                skipped.append({"id": item["id"], "title": item["title"], "reason": "active_run"})
+                continue
         if category is None:
             continue
         entry = {
@@ -966,7 +990,8 @@ def sweep(
         candidates.append(entry)
         if apply:
             try:
-                res = close_item(state_root, item["id"], reason=close_reason, answer=close_answer, by=by.strip())
+                res = close_item(state_root, item["id"], reason=close_reason, answer=close_answer,
+                                 by=by.strip(), now=cur)
                 closed.append({**entry, "status": res["status"], "close_reason": res["close_reason"]})
             except HitlError as exc:
                 skipped.append({"id": item["id"], "title": item["title"], "reason": str(exc)})

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -137,8 +138,8 @@ def load(state_root: Path | str) -> dict[str, Any]:
         raise AutopilotConfigError(f"autopilot config {path}: 'notify_policy' has an unsupported type")
     if "hitl_notice_ttl_days" in data and data["hitl_notice_ttl_days"] is not None:
         ttl = data["hitl_notice_ttl_days"]
-        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl < 0:
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl < 0:
             raise AutopilotConfigError(
-                f"autopilot config {path}: 'hitl_notice_ttl_days' must be a non-negative number or null"
+                f"autopilot config {path}: 'hitl_notice_ttl_days' must be a finite non-negative number or null"
             )
     return _merge(DEFAULTS, data)

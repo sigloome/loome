@@ -2136,7 +2136,7 @@ def _hitl_ctx(a) -> dict:
 
 
 def run_hitl(a):
-    """`hitl list|flush|show|answer`: the private HITL item store (core/handoff/hitl.py)."""
+    """`hitl list|flush|show|answer|sweep`: the private HITL item store (core/handoff/hitl.py)."""
     sr = cfg.state_root()
     if sr is None:
         raise hitl_items.HitlError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
@@ -2157,9 +2157,12 @@ def run_hitl(a):
         return {"flushed": hitl_items.flush(sr, **ctx)}
     if a.hitlcmd == "sweep":
         include_notices = a.notices or (not a.notices and not a.stale_runs)
-        db_path = autopilot_mod.default_db_path(sr)
-        store = autopilot_mod.RunStore(db_path, read_only=True) if db_path.is_file() else None
-        run_status = (lambda rid: (store.get_run(rid) or {}).get("status")) if store is not None else None
+        run_status = None
+        if a.stale_runs:
+            db_path = autopilot_mod.default_db_path(sr)
+            if db_path.is_file():
+                store = autopilot_mod.RunStore(db_path, read_only=True)
+                run_status = lambda rid: (store.get_run(rid) or {}).get("status")
         return hitl_items.sweep(
             sr, older_than_days=a.older_than_days, notices=include_notices,
             stale_runs=bool(a.stale_runs), apply=bool(a.apply), by=a.by, run_status=run_status,

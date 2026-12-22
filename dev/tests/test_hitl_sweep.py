@@ -33,6 +33,8 @@ class HitlSweepTest(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.home = self.tmp / "home"
         self.home.mkdir()
+        self.codex_home = self.tmp / "codex"
+        self.codex_home.mkdir()
         self.sr = self.tmp / "state"
         self.sr.mkdir()
         self.proj = self.tmp / "proj"
@@ -40,7 +42,10 @@ class HitlSweepTest(unittest.TestCase):
         (self.proj / "loome-project.json").write_text(
             json.dumps({"delivery": {"project": "demo"}}), encoding="utf-8"
         )
-        env = mock.patch.dict(os.environ, {"HOME": str(self.home), "LOOME_STATE_ROOT": str(self.sr)})
+        env = mock.patch.dict(
+            os.environ,
+            {"HOME": str(self.home), "CODEX_HOME": str(self.codex_home), "LOOME_STATE_ROOT": str(self.sr)},
+        )
         env.start()
         self.addCleanup(env.stop)
 
@@ -48,7 +53,12 @@ class HitlSweepTest(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, "-B", str(DELIVERY), "--config", str(self.proj / "loome-project.json"), *args],
             capture_output=True, text=True,
-            env={**os.environ, "HOME": str(self.home), "LOOME_STATE_ROOT": str(self.sr)},
+            env={
+                **os.environ,
+                "HOME": str(self.home),
+                "CODEX_HOME": str(self.codex_home),
+                "LOOME_STATE_ROOT": str(self.sr),
+            },
         )
         return proc.returncode, json.loads(proc.stdout)
 
@@ -75,7 +85,6 @@ class HitlSweepTest(unittest.TestCase):
         self.assertEqual(res["data"]["item"]["answer"], "noted")
         self.assertEqual(res["data"]["dispatch"], {"kind": "none"})
 
-        # Notice/summary origin kinds also close cleanly
         for kind in ("notice", "summary", ""):
             it = hitl.open_item(
                 self.sr, hitl_type="permission_admin", title=f"info {kind}",
@@ -89,37 +98,38 @@ class HitlSweepTest(unittest.TestCase):
         old_ts = NOW - 10 * DAY
         fresh_ts = NOW - 1 * DAY
 
-        # 1. Old zero-choice notice -> candidate under --notices
         n_old = hitl.open_item(
             self.sr, hitl_type="permission_admin", title="Old daily digest",
             choices=[], origin={"kind": "notice", "record_kind": "feedback"}, now=old_ts,
         )
-        # 2. Fresh zero-choice notice -> not candidate when older_than_days=7
         n_fresh = hitl.open_item(
             self.sr, hitl_type="permission_admin", title="Fresh daily digest",
             choices=[], origin={"kind": "notice", "record_kind": "feedback"}, now=fresh_ts,
         )
-        # 3. Old empty-origin noted notice -> candidate under --notices
         noted_old = hitl.open_item(
             self.sr, hitl_type="permission_admin", title="2 unclassified denied request(s)",
             choices=["noted"], recommended="noted", origin={}, now=old_ts,
         )
-        # 4. Old legacy manual H6 item without "answer and continue" -> candidate under --stale-runs
-        legacy_h6 = hitl.open_item(
-            self.sr, hitl_type="permission_admin", title="Run r-legacy needs a person",
+        orphan_h6 = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Run r-orphan needs a person",
             choices=["save and remove", "keep folder"], recommended="save and remove",
-            origin={"kind": "run", "mode": "question", "run_id": "r-legacy"}, gate="H6", now=old_ts,
+            origin={"kind": "run", "mode": "question", "run_id": "r-orphan"}, gate="H6", now=old_ts,
         )
-        # 5. Old H6 item whose run is already done -> candidate under --stale-runs
         store = RunStore(autopilot.default_db_path(self.sr))
         store.create_run(run_id="r-done", kind="background", status="done", worktree=str(self.tmp))
+        store.create_run(run_id="r-failed", kind="background", status="failed", worktree=str(self.tmp))
         store.create_run(run_id="r-active", kind="background", status="manual", worktree=str(self.tmp))
         done_h6 = hitl.open_item(
             self.sr, hitl_type="permission_admin", title="Run r-done needs a person",
             choices=["answer and continue", "keep folder"], recommended="keep folder",
             origin={"kind": "run", "mode": "question", "run_id": "r-done"}, gate="H6", now=old_ts,
         )
-        # 6. Active multi-question decision with outcome.needs (H-894a8934 shape) -> NEVER touched
+        failed_blocking_h6 = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Run r-failed needs a person",
+            choices=["save and remove", "keep folder"], recommended="keep folder",
+            urgency="blocking",
+            origin={"kind": "run", "mode": "question", "run_id": "r-failed"}, gate="H6", now=old_ts,
+        )
         structured_h6 = hitl.open_item(
             self.sr, hitl_type="permission_admin", title="Run r-active waits for your answer: 1 question(s)",
             choices=["answer and continue", "save and remove", "keep folder"],
@@ -131,7 +141,6 @@ class HitlSweepTest(unittest.TestCase):
             ]},
             now=old_ts,
         )
-        # 7. Hard gate item -> NEVER touched
         hard = hitl.open_item(
             self.sr, hitl_type="acceptance_release", title="Merge main?",
             choices=["merge", "do not"], recommended="do not",
@@ -156,7 +165,7 @@ class HitlSweepTest(unittest.TestCase):
         self.assertEqual(rc, 0, dry_all)
         self.assertEqual(
             {c["id"] for c in dry_all["data"]["candidates"]},
-            {n_old["id"], noted_old["id"], legacy_h6["id"], done_h6["id"]},
+            {n_old["id"], noted_old["id"], orphan_h6["id"], done_h6["id"], failed_blocking_h6["id"]},
         )
         self.assertEqual({s["id"] for s in dry_all["data"]["skipped"]}, {structured_h6["id"], hard["id"]})
 
@@ -166,17 +175,17 @@ class HitlSweepTest(unittest.TestCase):
         self.assertFalse(applied["data"]["dry_run"])
         self.assertEqual(
             {c["id"] for c in applied["data"]["closed"]},
-            {n_old["id"], noted_old["id"], legacy_h6["id"], done_h6["id"]},
+            {n_old["id"], noted_old["id"], orphan_h6["id"], done_h6["id"], failed_blocking_h6["id"]},
         )
 
         self.assertEqual(hitl.get(self.sr, n_old["id"])["close_reason"], "expired_notice")
         self.assertEqual(hitl.get(self.sr, noted_old["id"])["close_reason"], "answered")
         self.assertEqual(hitl.get(self.sr, noted_old["id"])["answer"], "noted")
-        self.assertEqual(hitl.get(self.sr, legacy_h6["id"])["close_reason"], "swept_stale")
-        self.assertIsNone(hitl.get(self.sr, legacy_h6["id"])["answer"])  # non-destructive
+        self.assertEqual(hitl.get(self.sr, orphan_h6["id"])["close_reason"], "swept_stale")
+        self.assertIsNone(hitl.get(self.sr, orphan_h6["id"])["answer"])
         self.assertEqual(hitl.get(self.sr, done_h6["id"])["close_reason"], "swept_stale")
+        self.assertEqual(hitl.get(self.sr, failed_blocking_h6["id"])["close_reason"], "swept_stale")
 
-        # Preserved items remain open
         self.assertEqual(hitl.get(self.sr, n_fresh["id"])["status"], "open")
         self.assertEqual(hitl.get(self.sr, structured_h6["id"])["status"], "open")
         self.assertEqual(hitl.get(self.sr, hard["id"])["status"], "open")
@@ -186,35 +195,152 @@ class HitlSweepTest(unittest.TestCase):
         self.assertEqual(rc, 0, today_dry)
         self.assertEqual([c["id"] for c in today_dry["data"]["candidates"]], [n_fresh["id"]])
 
-    def test_autopilot_tick_auto_expires_old_zero_choice_notices(self):
-        (self.sr / "config").mkdir(parents=True, exist_ok=True)
-        (self.sr / "config" / "autopilot.json").write_text(
-            json.dumps({"enabled": False, "hitl_notice_ttl_days": 5}), encoding="utf-8"
+    def test_stale_runs_preserves_active_runs_prepare_blockers_and_unverified_db(self):
+        old_ts = NOW - 10 * DAY
+        # Without runs.db, run items are skipped with unverified_run_state
+        unverified_h6 = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Run r-x needs a person",
+            choices=["save and remove", "keep folder"],
+            origin={"kind": "run", "mode": "question", "run_id": "r-x"}, gate="H6", now=old_ts,
         )
-        cfg = autopilot_config.load(self.sr)
-        self.assertEqual(cfg["hitl_notice_ttl_days"], 5)
+        rc, res_no_db = self._run_cli("hitl", "sweep", "--stale-runs", "--apply", "--by", "tester")
+        self.assertEqual(rc, 0, res_no_db)
+        self.assertEqual(res_no_db["data"]["closed"], [])
+        self.assertEqual(
+            [{"id": unverified_h6["id"], "title": unverified_h6["title"], "reason": "unverified_run_state"}],
+            res_no_db["data"]["skipped"],
+        )
+        self.assertEqual(hitl.get(self.sr, unverified_h6["id"])["status"], "open")
 
+        # Create runs.db with active/live statuses and an orphaned prepare_failed blocker
+        store = RunStore(autopilot.default_db_path(self.sr))
+        active_ids = []
+        for st in ("running", "waiting", "queued", "interrupted", "manual"):
+            rid = f"r-{st}"
+            store.create_run(run_id=rid, kind="background", status=st, worktree=str(self.tmp))
+            it = hitl.open_item(
+                self.sr, hitl_type="permission_admin", title=f"Run {rid} needs a person",
+                choices=["save and remove", "keep folder"],
+                origin={"kind": "run", "mode": "question", "run_id": rid}, gate="H6", now=old_ts,
+            )
+            active_ids.append(it["id"])
+        prep_blocker = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Item IN-1 cannot be prepared (err)",
+            choices=["keep waiting"], recommended="keep waiting",
+            origin={"kind": "run", "mode": "question", "run_id": "r-missing"}, gate="H6", now=old_ts,
+        )
+
+        out = hitl.sweep(
+            self.sr, older_than_days=7, notices=False, stale_runs=True, apply=True, by="tester",
+            now=NOW, run_status=lambda rid: (store.get_run(rid) or {}).get("status"),
+        )
+        # unverified_h6 has run_id="r-x" (status None, choices != ["keep waiting"]) -> swept
+        self.assertEqual([c["id"] for c in out["closed"]], [unverified_h6["id"]])
+        self.assertEqual(hitl.get(self.sr, unverified_h6["id"])["updated_at"], "2026-12-22T12:00:00Z")
+        skipped_reasons = {s["id"]: s["reason"] for s in out["skipped"]}
+        for aid in active_ids:
+            self.assertEqual(skipped_reasons.get(aid), "active_run")
+            self.assertEqual(hitl.get(self.sr, aid)["status"], "open")
+        self.assertEqual(skipped_reasons.get(prep_blocker["id"]), "prepare_failed_blocker")
+        self.assertEqual(hitl.get(self.sr, prep_blocker["id"])["status"], "open")
+
+    def test_blocking_notices_and_timestamp_edge_cases_and_validation(self):
+        old_ts = NOW - 10 * DAY
+        blocking_notice = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Blocking notice",
+            choices=[], urgency="blocking", origin={"kind": "notice"}, hard_gate=False, now=old_ts,
+        )
+        blocking_noted = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Blocking noted",
+            choices=["noted"], urgency="blocking", origin={}, hard_gate=False, now=old_ts,
+        )
+        future_notice = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Future notice",
+            choices=[], origin={"kind": "notice"}, now=NOW + 1 * DAY,
+        )
+        # Inject naive and malformed created_at directly via append event
+        naive_notice = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Naive notice",
+            choices=[], origin={"kind": "notice"}, now=old_ts,
+        )
+        hitl._update(self.sr, naive_notice["id"], {"created_at": "2026-12-10T12:00:00"})
+        bad_notice = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Bad ts notice",
+            choices=[], origin={"kind": "notice"}, now=old_ts,
+        )
+        hitl._append_event(self.sr, {
+            "ev": "open", "id": bad_notice["id"], "at": "also-bad",
+            "set": {**bad_notice, "created_at": "not-a-timestamp", "updated_at": "also-bad"},
+        })
+
+        res = hitl.sweep(self.sr, older_than_days=0, notices=True, apply=True, by="tester", now=NOW)
+        self.assertEqual([c["id"] for c in res["closed"]], [naive_notice["id"]])
+        self.assertEqual(hitl.get(self.sr, naive_notice["id"])["updated_at"], "2026-12-22T12:00:00Z")
+        skipped = {s["id"]: s["reason"] for s in res["skipped"]}
+        self.assertEqual(skipped[blocking_notice["id"]], "blocking")
+        self.assertEqual(skipped[blocking_noted["id"]], "blocking")
+        self.assertEqual(hitl.get(self.sr, future_notice["id"])["status"], "open")
+        self.assertEqual(hitl.get(self.sr, bad_notice["id"])["status"], "open")
+
+        # NaN / inf / negative validation on CLI and hitl.sweep
+        for bad_val in (float("nan"), float("inf"), -1, True):
+            with self.assertRaises(hitl.HitlError):
+                hitl.sweep(self.sr, older_than_days=bad_val)
+        rc, nan_res = self._run_cli("hitl", "sweep", "--older-than-days", "nan")
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(nan_res["ok"])
+
+    def test_autopilot_tick_ttl_config_variants_and_notice_expiry(self):
+        cfg_dir = self.sr / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_file = cfg_dir / "autopilot.json"
+
+        # Invalid TTL values raise AutopilotConfigError
+        for bad_ttl in (-1, True, float("nan"), float("inf"), "7"):
+            if isinstance(bad_ttl, float):
+                # JSON doesn't allow NaN/Inf in strict parsers, test directly or via string if supported
+                with mock.patch("json.loads", return_value={"hitl_notice_ttl_days": bad_ttl}):
+                    cfg_file.write_text("{}", encoding="utf-8")
+                    with self.assertRaises(autopilot_config.AutopilotConfigError):
+                        autopilot_config.load(self.sr)
+            else:
+                cfg_file.write_text(json.dumps({"hitl_notice_ttl_days": bad_ttl}), encoding="utf-8")
+                with self.assertRaises(autopilot_config.AutopilotConfigError):
+                    autopilot_config.load(self.sr)
+
+        # null disables auto-expiry
         old_notice = hitl.open_item(
             self.sr, hitl_type="permission_admin", title="Old digest",
             choices=[], origin={"kind": "notice"}, now=NOW - 6 * DAY,
         )
+        blocking_notice = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Blocking digest",
+            choices=[], urgency="blocking", origin={"kind": "notice"}, now=NOW - 10 * DAY,
+        )
+        cfg_file.write_text(json.dumps({"enabled": False, "hitl_notice_ttl_days": None}), encoding="utf-8")
+        out_null = autopilot.tick(self.sr, now=NOW)
+        self.assertEqual(out_null["expired_notices"], [])
+        self.assertEqual(hitl.get(self.sr, old_notice["id"])["status"], "open")
+
+        # 5-day TTL expires old_notice, preserves recent_notice and blocking_notice
         recent_notice = hitl.open_item(
             self.sr, hitl_type="permission_admin", title="Recent digest",
             choices=[], origin={"kind": "notice"}, now=NOW - 2 * DAY,
         )
-        blocking_q = hitl.open_item(
-            self.sr, hitl_type="acceptance_release", title="Need decision",
-            choices=["yes", "no"], urgency="blocking",
-            origin={"kind": "run", "mode": "question", "run_id": "r1"},
-            hard_gate=True, now=NOW - 10 * DAY,
-        )
-
+        cfg_file.write_text(json.dumps({"enabled": False, "hitl_notice_ttl_days": 5}), encoding="utf-8")
         out = autopilot.tick(self.sr, now=NOW)
         self.assertEqual([e["id"] for e in out["expired_notices"]], [old_notice["id"]])
         self.assertEqual(hitl.get(self.sr, old_notice["id"])["status"], "closed")
         self.assertEqual(hitl.get(self.sr, old_notice["id"])["close_reason"], "expired_notice")
+        self.assertEqual(hitl.get(self.sr, old_notice["id"])["updated_at"], "2026-12-22T12:00:00Z")
         self.assertEqual(hitl.get(self.sr, recent_notice["id"])["status"], "open")
-        self.assertEqual(hitl.get(self.sr, blocking_q["id"])["status"], "open")
+        self.assertEqual(hitl.get(self.sr, blocking_notice["id"])["status"], "open")
+
+        # 0-day TTL expires recent_notice too
+        cfg_file.write_text(json.dumps({"enabled": False, "hitl_notice_ttl_days": 0}), encoding="utf-8")
+        out_zero = autopilot.tick(self.sr, now=NOW)
+        self.assertEqual([e["id"] for e in out_zero["expired_notices"]], [recent_notice["id"]])
+        self.assertEqual(hitl.get(self.sr, recent_notice["id"])["status"], "closed")
 
 
 if __name__ == "__main__":
