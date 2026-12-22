@@ -447,6 +447,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--iteration-id")
     s.add_argument("--event-name", choices=callbacks_mod.EVENTS)
     s.add_argument("--mode", choices=callback_relay.RELAY_MODES, default="auto")
+    s.add_argument("--confirm", action="store_true",
+                   help="explicit G3 confirmation required when --mode draft")
     s.add_argument("--confirmed-by", default="policy:auto")
     s.add_argument("--idempotency-key")
     s.add_argument("--channel-origin", help="JSON (or @file) structured channel origin envelope")
@@ -1640,12 +1642,13 @@ def _resolve_trusted_origin(
     channel_origin_arg: str | None,
     *,
     delivery_cfg: dict | None = None,
-):
+) -> tuple[dict | None, list[str], dict | None]:
     """Validate `--channel-origin` against origins stored on `intake_id` (fail-closed G2 guard)."""
     raw_origin = intake.parse_json_arg(channel_origin_arg, "--channel-origin") if channel_origin_arg else None
     validated_origin = inputs_mod.validate_channel_origin(raw_origin) if raw_origin is not None else None
     trusted_origin = None
     item_repos: list[str] = []
+    ref_item: dict | None = None
     if intake_id:
         q_ref = intake.Intake(db, project, None, delivery_cfg=delivery_cfg)
         ref_item, _ = q_ref.load(intake_id)
@@ -1667,7 +1670,7 @@ def _resolve_trusted_origin(
                 trusted_origin = validated_origin
         elif stored_origins:
             trusted_origin = stored_origins[0]
-    return trusted_origin, item_repos
+    return trusted_origin, item_repos, ref_item
 
 
 def run(a):
@@ -2070,7 +2073,9 @@ def run(a):
             raise handoff_drafts.HandoffError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
         handoff_cfg = conf.delivery.get("handoff") if isinstance(conf.delivery.get("handoff"), dict) else {}
         if a.hcmd == "draft":
-            trusted_origin, draft_repos = _resolve_trusted_origin(db, conf.project, a.intake_id, a.channel_origin, delivery_cfg=conf.delivery)
+            trusted_origin, draft_repos, _ref_item = _resolve_trusted_origin(
+                db, conf.project, a.intake_id, a.channel_origin, delivery_cfg=conf.delivery,
+            )
             return handoff_drafts.create_draft(
                 sr,
                 adapter=a.adapter,
@@ -2151,7 +2156,31 @@ def run(a):
                     sr, a.relay_id, status=a.status, by=a.by,
                     external_ref=a.external_ref, error=a.error,
                 ), warnings
-            trusted_origin, item_repos = _resolve_trusted_origin(db, conf.project, a.intake_id, a.channel_origin)
+            trusted_origin, item_repos, ref_item = _resolve_trusted_origin(
+                db, conf.project, a.intake_id, a.channel_origin, delivery_cfg=conf.delivery,
+            )
+            if a.mode == "auto":
+                eff_mode = callbacks_mod.resolve_callback_mode(
+                    {"mode": None}, ref_item, conf.delivery, adapter_name=a.adapter, loome_root=LOOME_ROOT,
+                )
+                if eff_mode != "auto":
+                    raise callback_relay.RelayError(
+                        f"callbacks relay enqueue --mode auto rejected: project callback policy resolves to {eff_mode!r}; "
+                        "create a draft and confirm with `delivery.py handoff send <draft-id> --confirm --sha256 <sha> --relay`",
+                        "mode_not_allowed",
+                    )
+            else:
+                if not a.confirm:
+                    raise callback_relay.RelayError(
+                        "G3 confirmation required for --mode draft relay enqueue: pass --confirm --confirmed-by <user>, "
+                        "or use `delivery.py handoff send <draft-id> --confirm --sha256 <sha> --relay`",
+                        "confirm_required",
+                    )
+                if not isinstance(a.confirmed_by, str) or not a.confirmed_by.strip() or a.confirmed_by.strip() == "policy:auto":
+                    raise callback_relay.RelayError(
+                        "draft relay enqueue requires a human --confirmed-by (cannot be empty or 'policy:auto')",
+                        "usage",
+                    )
             return callback_relay.enqueue(
                 sr,
                 adapter=a.adapter,

@@ -1873,7 +1873,9 @@ def _enrich_archive_callbacks(
     entry: dict[str, Any],
     drafts_by_id: dict[str, dict[str, Any]],
     relays_by_id: dict[str, dict[str, Any]],
+    relays_by_draft_id: dict[str, dict[str, Any]],
     sent_by_idem: dict[str, dict[str, Any]],
+    sent_by_draft_id: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     """Overlay live draft/relay/sent status onto an archive entry's callback summaries."""
     cbs = entry.get("callbacks")
@@ -1893,6 +1895,19 @@ def _enrich_archive_callbacks(
                 cur["external_ref"] = rel["external_ref"]
             if rel.get("error"):
                 cur["error"] = rel["error"]
+        elif did and did in relays_by_draft_id:
+            rel = relays_by_draft_id[did]
+            cur["relay_id"] = rel.get("relay_id")
+            cur["status"] = rel.get("status") or cur.get("status")
+            if rel.get("external_ref"):
+                cur["external_ref"] = rel["external_ref"]
+            if rel.get("error"):
+                cur["error"] = rel["error"]
+        elif did and did in sent_by_draft_id:
+            rec = sent_by_draft_id[did]
+            cur["status"] = "sent"
+            if rec.get("external_ref"):
+                cur["external_ref"] = rec["external_ref"]
         elif did and did in drafts_by_id:
             dr = drafts_by_id[did]
             cur["status"] = dr.get("status") or cur.get("status")
@@ -1927,11 +1942,19 @@ def list_archive(
     if not rows:
         return []
     drafts_by_id = {d["id"]: d for d in handoff_drafts.list_drafts(sr) if d.get("id")}
-    relays_by_id = {r["relay_id"]: r for r in callback_relay.list_relay(sr, status="all") if r.get("relay_id")}
+    all_relays = callback_relay.list_relay(sr, status="all")
+    relays_by_id = {r["relay_id"]: r for r in all_relays if r.get("relay_id")}
+    relays_by_draft_id = {r["draft_id"]: r for r in all_relays if r.get("draft_id")}
+    sent_receipts = handoff_drafts.list_sent_receipts(sr)
     sent_by_idem = {
         r["idempotency_key"]: r
-        for r in handoff_drafts.list_sent_receipts(sr)
+        for r in sent_receipts
         if r.get("idempotency_key")
+    }
+    sent_by_draft_id = {
+        r["draft_id"]: r
+        for r in sent_receipts
+        if r.get("draft_id")
     }
     filtered: list[dict[str, Any]] = []
     for row in rows:
@@ -1939,7 +1962,11 @@ def list_archive(
             continue
         if intake_id and row.get("intake_id") != intake_id:
             continue
-        filtered.append(_enrich_archive_callbacks(row, drafts_by_id, relays_by_id, sent_by_idem))
+        filtered.append(
+            _enrich_archive_callbacks(
+                row, drafts_by_id, relays_by_id, relays_by_draft_id, sent_by_idem, sent_by_draft_id,
+            )
+        )
     filtered.sort(key=lambda r: (str(r.get("at") or ""), str(r.get("archive_id") or "")), reverse=True)
     if limit is not None:
         filtered = filtered[:limit]

@@ -294,7 +294,8 @@ class TestAC2DualModesAndInvariants(CallbacksArchiveRelayTestBase):
         self.assertEqual(re_emit["fired"], [])
         self.assertEqual(len(self.ok("callbacks", "relay", "list", "--status", "all")), 1)
 
-        # 2. GitLab tracker source respects `mode_by_source: {"gitlab": "auto"}` too!
+        # 2. GitLab tracker source respects `mode_by_source: {"gitlab": "auto"}` and
+        #    cleanly defers to pending draft (`no_live_client`, D-272ef601) unless opted into relay.
         gl_item = self.ok(
             "intake", "add", "--source", "gitlab", "--ref", "group/proj#44",
             "--title", "Tracker auto mode", "--requester", "bob", "--kind", "chore",
@@ -304,7 +305,27 @@ class TestAC2DualModesAndInvariants(CallbacksArchiveRelayTestBase):
         notify_gl = next(c for c in done_gl["callbacks"] if c["kind"] == "notify")
         self.assertEqual(notify_gl["adapter"], "gitlab")
         self.assertEqual(notify_gl["mode"], "auto")
-        self.assertEqual(notify_gl["status"], "queued")
+        self.assertEqual(notify_gl["status"], "drafted")
+        self.assertEqual(notify_gl["auto_deliver_deferred"], "no_live_client")
+
+        # When `handoff.relay_adapters` opts `gitlab` into relay, no-live-client auto mode queues to relay.
+        cfg_relay_gl = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_relay_gl["delivery"]["handoff"]["relay_adapters"] = ["gitlab"]
+        self.write_config(cfg_relay_gl)
+        gl_relay_item = self.ok(
+            "intake", "add", "--source", "gitlab", "--ref", "group/proj#45",
+            "--title", "Tracker auto relay mode", "--requester", "bob", "--kind", "chore",
+        )
+        self.ok("intake", "decide", gl_relay_item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        done_gl_relay = self.ok(
+            "intake", "complete", gl_relay_item["id"], "--by", "alice", "--result", "Relayed issue update",
+        )
+        notify_gl_relay = next(c for c in done_gl_relay["callbacks"] if c["kind"] == "notify")
+        self.assertEqual(notify_gl_relay["adapter"], "gitlab")
+        self.assertEqual(notify_gl_relay["mode"], "auto")
+        self.assertEqual(notify_gl_relay["status"], "queued")
+        self.assertTrue(notify_gl_relay["relay_id"].startswith("cr-"))
+        self.write_config(cfg)
 
         # 3. TAPD tracker stays in `draft` mode (since mode="draft" and tapd not in mode_by_source).
         tp_item = self.ok(
@@ -317,6 +338,7 @@ class TestAC2DualModesAndInvariants(CallbacksArchiveRelayTestBase):
         self.assertEqual(notify_tp["adapter"], "tapd")
         self.assertEqual(notify_tp["mode"], "draft")
         self.assertEqual(notify_tp["status"], "drafted")
+        self.assertNotIn("auto_deliver_deferred", notify_tp)
 
         # 4. G1 violation in auto mode MUST block (never enqueue to relay!).
         sec_item = self.ok(
@@ -387,6 +409,101 @@ class TestAC2DualModesAndInvariants(CallbacksArchiveRelayTestBase):
         self.assertEqual(len(relays), 1)
         self.assertEqual(relays[0]["mode"], "draft")
         self.assertEqual(relays[0]["confirmed_by"], "alice")
+
+    def test_relay_enqueue_cli_enforces_mode_policy_and_g3_confirm(self) -> None:
+        # Project default mode is "draft": --mode auto MUST fail closed.
+        rc, err_auto, _ = self.run_cli(
+            "callbacks", "relay", "enqueue",
+            "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
+            "--body", "Bypass attempt", "--mode", "auto",
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(err_auto["error"]["code"], "mode_not_allowed")
+
+        # --mode draft without --confirm MUST fail closed (G3).
+        rc, err_unconf, _ = self.run_cli(
+            "callbacks", "relay", "enqueue",
+            "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
+            "--body", "Unconfirmed draft", "--mode", "draft", "--confirmed-by", "alice",
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(err_unconf["error"]["code"], "confirm_required")
+
+        # --mode draft with --confirm but --confirmed-by policy:auto MUST fail closed.
+        rc, err_by, _ = self.run_cli(
+            "callbacks", "relay", "enqueue",
+            "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
+            "--body", "Auto spoof attempt", "--mode", "draft", "--confirm", "--confirmed-by", "policy:auto",
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(err_by["error"]["code"], "usage")
+
+        # --mode draft WITH --confirm and human --confirmed-by succeeds.
+        ok_draft = self.ok(
+            "callbacks", "relay", "enqueue",
+            "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
+            "--body", "Confirmed manual relay", "--mode", "draft", "--confirm", "--confirmed-by", "alice",
+        )
+        self.assertEqual(ok_draft["status"], "pending")
+        self.assertEqual(ok_draft["confirmed_by"], "alice")
+
+        # When policy resolves to auto (via mode_by_adapter), --mode auto succeeds.
+        cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg["delivery"]["callbacks"] = {"mode_by_adapter": {"dingtalk": "auto"}}
+        self.write_config(cfg)
+        ok_auto = self.ok(
+            "callbacks", "relay", "enqueue",
+            "--adapter", "dingtalk", "--target-kind", "group", "--target", "cid-allowed",
+            "--body", "Allowed auto relay", "--mode", "auto",
+        )
+        self.assertEqual(ok_auto["status"], "pending")
+        self.assertEqual(ok_auto["mode"], "auto")
+
+    def test_relay_fallback_dry_run_and_cross_host_archive_draft_id_enrichment(self) -> None:
+        # relay_fallback=True reports relay preview cleanly on --dry-run when adapter_missing.
+        hcfg = {
+            "relay_fallback": True,
+            "allowed_targets": {"adapters": ["im"], "groups": ["cid-allowed"]},
+        }
+        dr = handoff_drafts.create_draft(
+            self.state_root,
+            adapter="im", target_kind="group", target="cid-allowed",
+            body="Dry-run relay preview", handoff_cfg=hcfg,
+        )
+        dry = handoff_drafts.send_draft(
+            self.state_root, dr["id"], dry_run=True, handoff_cfg=hcfg,
+        )
+        self.assertTrue(dry["dry_run"])
+        self.assertTrue(dry["relay"])
+        self.assertTrue(dry["preview"]["relay"])
+
+        # Cross-host archive enrichment by draft_id even when local handoff/drafts/<id>.json is absent:
+        # create a draft-originated relay & archive entry without writing local drafts/<id>.json.
+        rel_item = callback_relay.enqueue(
+            self.state_root,
+            adapter="im", target_kind="group", target="cid-allowed",
+            body="Draft relay on remote host", draft_id="hd-remote-only",
+            intake_id="in-remote", mode="draft", confirmed_by="alice",
+            idempotency_key="remote:draft:1", handoff_cfg=hcfg,
+        )
+        callbacks_mod._append_archive_entry(self.state_root, {
+            "archive_id": "ar-remote1",
+            "idempotency_key": "intake.done:in-remote:cb-builtin-owner-archive",
+            "at": "2026-12-22T08:00:00Z",
+            "event": "intake.done",
+            "callback_id": "cb-builtin-owner-archive",
+            "intake_id": "in-remote",
+            "title": "Remote draft item",
+            "source": "chat",
+            "summary": "Done",
+            "callbacks": [{"callback_id": "cb-builtin-origin-notify", "kind": "notify", "adapter": "im", "status": "drafted", "draft_id": "hd-remote-only"}],
+        })
+        callback_relay.ack_relay(self.state_root, rel_item["relay_id"], status="sent", by="bot-harness", external_ref="msg-99")
+        arch = callbacks_mod.list_archive(self.state_root, intake_id="in-remote")
+        self.assertEqual(len(arch), 1)
+        self.assertEqual(arch[0]["callbacks"][0]["status"], "sent")
+        self.assertEqual(arch[0]["callbacks"][0]["relay_id"], rel_item["relay_id"])
+        self.assertEqual(arch[0]["callbacks"][0]["external_ref"], "msg-99")
 
 
 class TestAC3CrossEnvRelayAndSync(SyncTestCase):
@@ -541,6 +658,17 @@ class TestAC3CrossEnvRelayAndSync(SyncTestCase):
             "callbacks", "emit", "--event", "intake.done", "--intake", item["id"],
         )
         self.assertEqual(re_emit_a["fired"], [])
+
+        # Polish checks: _merge_callback_conflict returns False when both :2: and :3: are absent;
+        # restore._ignore_person_top_level ignores root callbacks/ but keeps nested skills/*/callbacks/.
+        if str(REPO / "install") not in sys.path:
+            sys.path.insert(0, str(REPO / "install"))
+        from loome_install import restore as restore_mod, sync as sync_mod  # noqa: PLC0415
+
+        self.assertFalse(sync_mod._merge_callback_conflict(self.env_repo, "callbacks/archive.jsonl"))
+        ignore_fn = restore_mod._ignore_person_top_level(self.env_repo)
+        self.assertIn("callbacks", ignore_fn(str(self.env_repo), ["callbacks", "skills"]))
+        self.assertNotIn("callbacks", ignore_fn(str(self.env_repo / "skills" / "demo"), ["callbacks", "SKILL.md"]))
 
 
 class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):

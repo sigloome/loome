@@ -21,7 +21,6 @@ import os
 import re
 import socket
 import sys
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -121,23 +120,6 @@ def _append_jsonl_nofollow(path: Path, obj: dict[str, Any]) -> None:
         fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
 
-def _write_jsonl_atomic(path: Path, rows: list[dict[str, Any]]) -> None:
-    _reject_symlink(path.parent)
-    _reject_symlink(path)
-    _ensure_private_dir(path.parent)
-    text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
-
-
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     _reject_symlink(path.parent)
     _reject_symlink(path)
@@ -171,43 +153,6 @@ def _origin_host() -> str:
     if isinstance(env_host, str) and env_host.strip():
         return env_host.strip()
     return socket.gethostname() or "unknown"
-
-
-def _row_key(row: dict[str, Any], key_fields: tuple[str, ...]) -> str | None:
-    for field in key_fields:
-        val = row.get(field)
-        if isinstance(val, str) and val.strip():
-            return f"{field}:{val.strip()}"
-    return None
-
-
-def merge_jsonl_rows(
-    rows_a: list[dict[str, Any]],
-    rows_b: list[dict[str, Any]],
-    *,
-    key_fields: tuple[str, ...],
-    sort_fields: tuple[str, ...],
-) -> list[dict[str, Any]]:
-    """Deterministically union-merge two lists of JSON objects by unique key."""
-    merged: dict[str, dict[str, Any]] = {}
-    for row in [*rows_a, *rows_b]:
-        if not isinstance(row, dict):
-            continue
-        k = _row_key(row, key_fields)
-        if k is None:
-            k = "raw:" + json.dumps(row, sort_keys=True, ensure_ascii=False)
-        existing = merged.get(k)
-        if existing is None:
-            merged[k] = row
-        else:
-            existing_sort = tuple(str(existing.get(f) or "") for f in sort_fields)
-            row_sort = tuple(str(row.get(f) or "") for f in sort_fields)
-            if row_sort < existing_sort:
-                merged[k] = row
-    return sorted(
-        merged.values(),
-        key=lambda r: tuple(str(r.get(f) or "") for f in sort_fields),
-    )
 
 
 def _fold_receipts(

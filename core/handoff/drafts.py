@@ -1007,31 +1007,37 @@ def send_draft(
             try:
                 send_fn = load_sender(loome_root or LOOME_ROOT, draft["adapter"])
             except HandoffError as exc:
-                if relay_fallback and exc.code == "adapter_missing" and not dry_run:
+                if relay_fallback and exc.code == "adapter_missing":
                     use_relay = True
                 else:
                     raise
 
         if dry_run:
-            if use_relay:
-                return {
-                    "dry_run": True,
-                    "relay": True,
-                    "draft_id": draft_id,
-                    "payload_sha256": current_sha,
-                    "g1_scan": g1,
-                    "g2_allowlist": g2,
-                    "preview": {"relay": True, "adapter": draft["adapter"], "target": draft["target"]},
-                }
-            assert send_fn is not None
-            preview = send_fn(draft, dry_run=True)
+            if not use_relay:
+                assert send_fn is not None
+                try:
+                    preview = send_fn(draft, dry_run=True)
+                    return {
+                        "dry_run": True,
+                        "draft_id": draft_id,
+                        "payload_sha256": current_sha,
+                        "g1_scan": g1,
+                        "g2_allowlist": g2,
+                        "preview": preview,
+                    }
+                except HandoffError as exc:
+                    if relay_fallback and exc.code == "client_missing":
+                        use_relay = True
+                    else:
+                        raise
             return {
                 "dry_run": True,
+                "relay": True,
                 "draft_id": draft_id,
                 "payload_sha256": current_sha,
                 "g1_scan": g1,
                 "g2_allowlist": g2,
-                "preview": preview,
+                "preview": {"relay": True, "adapter": draft["adapter"], "target": draft["target"]},
             }
 
         # G3: Explicit confirmation + exact SHA-256 match required.

@@ -75,9 +75,9 @@ CALLBACKS_ARCHIVE_REL = f"{CALLBACKS_DIRNAME}/archive.jsonl"
 CALLBACKS_RELAY_QUEUE_REL = f"{CALLBACKS_DIRNAME}/relay_queue.jsonl"
 CALLBACKS_RELAY_RECEIPTS_REL = f"{CALLBACKS_DIRNAME}/relay_receipts.jsonl"
 PERSON_CALLBACK_SPECS = (
-    (CALLBACKS_ARCHIVE_REL, ("idempotency_key", "archive_id"), ("at", "idempotency_key")),
-    (CALLBACKS_RELAY_QUEUE_REL, ("idempotency_key", "relay_id"), ("created_at", "relay_id")),
-    (CALLBACKS_RELAY_RECEIPTS_REL, ("receipt_id",), ("at", "receipt_id")),
+    (CALLBACKS_ARCHIVE_REL, ("idempotency_key", "archive_id"), ("at", "idempotency_key"), ".archive.lock"),
+    (CALLBACKS_RELAY_QUEUE_REL, ("idempotency_key", "relay_id"), ("created_at", "relay_id"), ".relay.lock"),
+    (CALLBACKS_RELAY_RECEIPTS_REL, ("receipt_id",), ("at", "receipt_id"), ".relay.lock"),
 )
 PERSON_CALLBACK_FILES = tuple(spec[0] for spec in PERSON_CALLBACK_SPECS)
 EXIT_GUARD = 4  # a pre-commit hook refuses the commit
@@ -365,9 +365,11 @@ def _merge_callback_conflict(repo: Path, rel: str) -> bool:
     spec = next((s for s in PERSON_CALLBACK_SPECS if s[0] == rel), None)
     if spec is None or _linked(repo, rel) or not _inside((repo / rel).parent, repo):
         return False
-    _, key_fields, sort_fields = spec
+    _, key_fields, sort_fields, _lock_name = spec
     ours_p = git(repo, "show", f":2:{rel}")
     theirs_p = git(repo, "show", f":3:{rel}")
+    if ours_p.returncode != 0 and theirs_p.returncode != 0:
+        return False
     ours_rows = _parse_jsonl_text(ours_p.stdout) if ours_p.returncode == 0 else []
     theirs_rows = _parse_jsonl_text(theirs_p.stdout) if theirs_p.returncode == 0 else []
     merged = _merge_callback_rows(ours_rows, theirs_rows, key_fields, sort_fields)
@@ -412,6 +414,31 @@ def _sync_sent_receipts_to_handoff(user: Scope, state_root: Path) -> None:
                 sys.path.remove(p)
 
 
+@contextmanager
+def _callback_state_lock(state_cb_dir: Path, lock_name: str):
+    """Acquire `.archive.lock` or `.relay.lock` under `<state-root>/callbacks/` (0700/0600, O_NOFOLLOW)."""
+    if state_cb_dir.is_symlink():
+        raise LoomeError(f"{state_cb_dir}: refusing symlinked callbacks directory")
+    state_cb_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_cb_dir, 0o700)
+    lock_file = state_cb_dir / lock_name
+    if lock_file.is_symlink():
+        raise LoomeError(f"{lock_file}: refusing symlinked callback lock file")
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_file), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _sync_person_callbacks(user: Scope, repo: Path, *, export: bool = True) -> tuple[bool, list[str], list[str]]:
     """Union-merge private callback archive/relay JSONL files between `<state-root>/callbacks/` and `env_repo`."""
     state_root = resolve_state_root(user)[0]
@@ -424,7 +451,7 @@ def _sync_person_callbacks(user: Scope, repo: Path, *, export: bool = True) -> t
     errors: list[str] = []
     receipts_updated = False
 
-    for rel, key_fields, sort_fields in PERSON_CALLBACK_SPECS:
+    for rel, key_fields, sort_fields, lock_name in PERSON_CALLBACK_SPECS:
         repo_file = repo / rel
         state_file = state_root / rel
         if _linked(repo, rel) or not _inside(repo_file.parent, repo):
@@ -434,25 +461,28 @@ def _sync_person_callbacks(user: Scope, repo: Path, *, export: bool = True) -> t
             errors.append(f"{state_file}: refusing symlinked callback state file")
             continue
 
-        repo_rows = _read_jsonl_safe(repo_file)
-        local_rows = _read_jsonl_safe(state_file)
-        if not repo_rows and not local_rows and not repo_file.is_file():
+        # Fast-path skip when neither side has any file yet (avoids creating empty callbacks/ dir).
+        if not repo_file.is_file() and not state_file.is_file():
             continue
 
-        merged = _merge_callback_rows(local_rows, repo_rows, key_fields, sort_fields)
-        if merged != local_rows and merged:
-            state_cb_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(state_cb_dir, 0o700)
-            write_atomic(state_file, _dump_jsonl_rows(merged), mode=0o600)
-            notes.append(f"synced {len(merged)} entry(s) into {state_file.name}")
-            if rel == CALLBACKS_RELAY_RECEIPTS_REL:
-                receipts_updated = True
+        with _callback_state_lock(state_cb_dir, lock_name):
+            repo_rows = _read_jsonl_safe(repo_file)
+            local_rows = _read_jsonl_safe(state_file)
+            if not repo_rows and not local_rows and not repo_file.is_file():
+                continue
 
-        if export and (merged != repo_rows) and (merged or repo_file.is_file()):
-            repo_file.parent.mkdir(parents=True, exist_ok=True)
-            os.chmod(repo_file.parent, 0o700)
-            write_atomic(repo_file, _dump_jsonl_rows(merged), mode=0o600)
-            changed = True
+            merged = _merge_callback_rows(local_rows, repo_rows, key_fields, sort_fields)
+            if merged != local_rows and merged:
+                write_atomic(state_file, _dump_jsonl_rows(merged), mode=0o600)
+                notes.append(f"synced {len(merged)} entry(s) into {state_file.name}")
+                if rel == CALLBACKS_RELAY_RECEIPTS_REL:
+                    receipts_updated = True
+
+            if export and (merged != repo_rows) and (merged or repo_file.is_file()):
+                repo_file.parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(repo_file.parent, 0o700)
+                write_atomic(repo_file, _dump_jsonl_rows(merged), mode=0o600)
+                changed = True
 
     if receipts_updated or (state_root / CALLBACKS_RELAY_RECEIPTS_REL).is_file():
         _sync_sent_receipts_to_handoff(user, state_root)
@@ -930,7 +960,8 @@ def _person_hashes(tree: Path) -> dict[str, str]:
         if p.is_symlink() or not p.is_file():
             continue
         rel = p.relative_to(tree).as_posix()
-        if _is_person_data_file(rel) or ".git" in p.relative_to(tree).parts:
+        if rel == USER_RECORDS or rel == CALLBACKS_DIRNAME or rel.startswith(f"{CALLBACKS_DIRNAME}/") \
+                or ".git" in p.relative_to(tree).parts:
             continue
         out[rel] = sha256_file(p)
     return out
@@ -2086,7 +2117,8 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
             if part == "user":
                 cb_ch, cb_n, cb_e = _sync_person_callbacks(user, r, export=True)
                 changed = changed or cb_ch
-                notes += cb_n + cb_e
+                notes += cb_n
+                problems.extend(cb_e)
         for note in notes:
             say(f"records {note}")
         if changed:
@@ -2147,9 +2179,14 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
             if done and r == person:
                 now_ts = time.time()
                 write_records_sync_state(user, last_pull_at=now_ts, last_push_at=now_ts, last_error=None)
-                if not hook and capture_ok and git(r, "rev-parse", "HEAD").stdout.strip() != head_before_push:
-                    ar = auto_restore_person(source, user, person, allow_dirty=True, out=out)
-                    needs.extend(ar["needs"])
+                if git(r, "rev-parse", "HEAD").stdout.strip() != head_before_push:
+                    _ch, cb_n, cb_e = _sync_person_callbacks(user, person, export=False)
+                    for note in cb_n:
+                        say(f"records {note}")
+                    problems.extend(cb_e)
+                    if not hook and capture_ok:
+                        ar = auto_restore_person(source, user, person, allow_dirty=True, out=out)
+                        needs.extend(ar["needs"])
             if not done and note.startswith("push to "):
                 is_central = r == central_sync
                 part = "user" if r == person else "project"

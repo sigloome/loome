@@ -81,6 +81,19 @@ OWNER_RUN = "owner-run.json"  # in the user install's local/: the owner's skills
 PERSON_MODES = (True, False, "owner")
 
 
+def _ignore_person_top_level(person_root: Path):
+    """Ignore `.git` anywhere and `NOT_LANDED` entries only at the root of `person_root`."""
+    root_resolved = person_root.resolve()
+
+    def _ignore(dirpath: str, names: list[str]) -> list[str]:
+        ignored = [n for n in names if n == ".git"]
+        if Path(dirpath).resolve() == root_resolved:
+            ignored.extend(n for n in names if n in NOT_LANDED and n not in ignored)
+        return ignored
+
+    return _ignore
+
+
 def _hashes(tree: Path) -> dict:
     return {p.relative_to(tree).as_posix(): sha256_file(p) for p in sorted(tree.rglob("*"))
             if p.is_file() and ".git" not in p.relative_to(tree).parts}
@@ -642,7 +655,7 @@ def apply_person(user: Scope, env: str, person: Path) -> tuple[int, list[str], l
             if copy_person is not None:
                 if landed.exists():
                     shutil.rmtree(landed)
-                shutil.copytree(copy_person, landed, ignore=shutil.ignore_patterns(*NOT_LANDED))
+                shutil.copytree(copy_person, landed, ignore=_ignore_person_top_level(copy_person))
             _record(user, env, prof, copy_person, central=None)
             servers = _filter(person_servers, prof, "person") if person_servers is not None else {}
             if person_servers is not None:
@@ -736,7 +749,7 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
     if person is not None:
         if landed.exists():
             shutil.rmtree(landed)
-        shutil.copytree(person, landed, ignore=shutil.ignore_patterns(*NOT_LANDED))
+        shutil.copytree(person, landed, ignore=_ignore_person_top_level(person))
         print(f"person layer: {person} -> {landed}", file=out)
     elif layer is None:
         print("person layer: none", file=out)
