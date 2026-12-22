@@ -719,9 +719,108 @@ def check_pre_release(phase: str, pre_release: dict | None) -> tuple[str | None,
         for item in open_soft:
             warns.append(f"WARN pre-release (soft/warns_release): {_format_pre_release_item(item)}")
 
+    iter_info = pre_release.get("iteration") if isinstance(pre_release.get("iteration"), dict) else {}
+    iter_ref = _pre_release_label(iter_info) if iter_info else "<iteration>"
     for item in unconfirmed:
+        item_ref = _pre_release_label(item)
         warns.append(
-            f"WARN pre-release mode unconfirmed for {_pre_release_label(item)} "
-            f"(currently {item.get('mode')}/{item.get('rel')}): confirm hard vs soft via `delivery.py intake link`"
+            f"WARN pre-release mode unconfirmed for {item_ref} "
+            f"(currently {item.get('mode')}/{item.get('rel')}): confirm hard vs soft via "
+            f"`delivery.py intake link {item_ref} blocks_release|warns_release {iter_ref}`"
         )
     return block_msg, warns
+
+
+def valid_iteration_ref(val) -> str | None:
+    """Return stripped non-empty, non-leading-dash string reference, or None if invalid."""
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if cleaned and not cleaned.startswith("-"):
+            return cleaned
+    return None
+
+
+def evaluate_pre_release_gate(db, evidence_path: str, phase: str, *,
+                              iteration: str | None = None) -> tuple[dict | None, list[str]]:
+    """Resolve the target iteration and evaluate pre-release intake gates for `gate check` / `check_gate.py`.
+
+    - Explicit `--iteration` is strictly validated (exit 2 on invalid syntax/non-iteration, exit 1 if missing/ambiguous).
+    - Fallback `evidence["requirement_id"]` is strictly guarded against non-strings and leading `-` so it never
+      crashes with `TypeError` or `DataError("usage")`, and NEVER silently fails open on `ambiguous` during
+      `released`/`completed`.
+    """
+    if iteration is not None:
+        explicit_ref = valid_iteration_ref(iteration)
+        if explicit_ref is None:
+            raise GateError("usage", f"invalid --iteration reference: {iteration!r}")
+    else:
+        explicit_ref = None
+
+    if phase not in PRE_RELEASE_PHASES:
+        return None, []
+
+    import data as data_mod  # noqa: PLC0415 - lazy import keeps gates.py lightweight outside pre-release phases
+    import intake  # noqa: PLC0415
+
+    if explicit_ref is not None:
+        try:
+            it = db.get(explicit_ref)
+        except data_mod.DataError as exc:
+            if exc.code == "ambiguous":
+                raise GateError(
+                    "ambiguous",
+                    f"BLOCK {phase}: --iteration {explicit_ref!r} is ambiguous; pass an exact iteration number, alias or ID",
+                ) from exc
+            if exc.code == "not_found":
+                raise GateError("gate", f"BLOCK {phase}: --iteration {explicit_ref!r} not found") from exc
+            if exc.code == "uninitialized":
+                raise GateError(
+                    "gate",
+                    f"BLOCK {phase}: data store is not initialized for --iteration {explicit_ref!r}",
+                ) from exc
+            raise
+        if it.get("kind") != "iteration":
+            raise GateError("usage", f"--iteration {explicit_ref!r} is a {it.get('kind')}, not an iteration")
+    else:
+        rid = read_evidence(evidence_path).get("requirement_id")
+        if rid is None or (isinstance(rid, str) and not rid.strip()):
+            return None, []
+        ref = valid_iteration_ref(rid)
+        if ref is None:
+            if phase in PRE_RELEASE_BLOCK_PHASES:
+                raise GateError(
+                    "invalid",
+                    f"BLOCK {phase}: evidence requirement_id {rid!r} is invalid for pre-release gate lookup; "
+                    f"fix requirement_id or pass --iteration <ref>",
+                )
+            return None, [
+                f"WARN pre-release: skipped pre-release lookup because evidence requirement_id {rid!r} is invalid; "
+                f"pass --iteration <ref> to check pre-release items"
+            ]
+        try:
+            it = db.get(ref)
+        except data_mod.DataError as exc:
+            if exc.code in ("uninitialized", "not_found"):
+                return None, []
+            if exc.code == "ambiguous":
+                if phase in PRE_RELEASE_BLOCK_PHASES:
+                    raise GateError(
+                        "ambiguous",
+                        f"BLOCK {phase}: requirement_id {ref!r} is ambiguous and cannot verify pre-release gates; "
+                        f"pass --iteration <ref> to disambiguate",
+                    ) from exc
+                return None, [
+                    f"WARN pre-release: requirement_id {ref!r} is ambiguous; "
+                    f"pass --iteration <ref> to check pre-release items"
+                ]
+            raise
+        if it.get("kind") != "iteration":
+            return None, []
+
+    pre = intake.collect_pre_release_items(db, it)
+    block_msg, pre_warns = check_pre_release(phase, pre)
+    if block_msg:
+        full_block = f"BLOCK {phase}: {block_msg}"
+        extra = {"pre_release": pre, **({"warnings": pre_warns} if pre_warns else {})}
+        raise GateError("gate", full_block, extra=extra)
+    return pre, pre_warns

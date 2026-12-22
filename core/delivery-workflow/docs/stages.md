@@ -62,7 +62,7 @@ Bugs add `root_cause` and `fix_decision` (planned on), `regression_test` (verifi
 Before advancing a phase, and before reporting "reached phase X", run the check and include its output:
 
 ```bash
-python3 -B <loome>/core/delivery-workflow/delivery.py gate check --evidence <gate-evidence.json> [--phase <phase>]
+python3 -B <loome>/core/delivery-workflow/delivery.py gate check --evidence <gate-evidence.json> [--phase <phase>] [--iteration <ref>]
 python3 -B <loome>/core/delivery-workflow/delivery.py gate advance <iteration> --phase <phase> --evidence <gate-evidence.json> --by <who>
 python3 -B <loome>/core/delivery-workflow/delivery.py gate pre-release <iteration>
 ```

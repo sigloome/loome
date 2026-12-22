@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "delivery-workflow"))
 import acceptance  # noqa: E402
+import data as data_mod  # noqa: E402
 import gates  # noqa: E402
 
 
@@ -21,20 +22,33 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--phase")
+    parser.add_argument("--iteration",
+                        help="iteration reference for pre-release gate checks (default: evidence requirement_id)")
     parser.add_argument("--commit-time", action="store_true",
                         help="the commit hook's mode: a test run in the branch's history counts")
     parser.add_argument("--root", action="append",
                         help="checkout of the repository the tests ran in (or `<repo>=<checkout>`, repeatable): "
                              "compared with the run; its project config is used when the working directory has none")
     args = parser.parse_args(argv)
+    pre_warns = []
     try:
-        ok, message, _ = gates.check(args.evidence, args.phase, resolve=acceptance.resolver(),
-                                fresh="ancestor" if args.commit_time else "strict", here=args.root)
+        if args.iteration is not None and gates.valid_iteration_ref(args.iteration) is None:
+            raise gates.GateError("usage", f"invalid --iteration reference: {args.iteration!r}")
+        ok, message, phase = gates.check(args.evidence, args.phase, resolve=acceptance.resolver(),
+                                         fresh="ancestor" if args.commit_time else "strict", here=args.root)
+        if ok and phase in gates.PRE_RELEASE_PHASES:
+            _, pre_warns = gates.evaluate_pre_release_gate(
+                data_mod.Data(), args.evidence, phase, iteration=args.iteration,
+            )
     except gates.GateError as exc:
-        ok, message = False, f"BLOCK: {exc}"
+        msg = str(exc)
+        ok, message = False, msg if msg.startswith("BLOCK") else f"BLOCK: {msg}"
+        pre_warns = list(exc.extra.get("warnings") or [])
     except Exception as exc:  # noqa: BLE001 - the hook lets a crashed checker pass, so say BLOCK instead
         ok, message = False, f"BLOCK: the gate could not be judged ({type(exc).__name__}: {exc})"
     print(message)
+    for w in pre_warns:
+        print(w)
     return 0 if ok else 1
 
 

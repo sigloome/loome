@@ -209,7 +209,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--by", required=True)
     s.add_argument("--result", required=True, help="what was done, with commit or evidence")
 
-    s = _intake_sub("link", help="link an intake item to a parent, prerequisite or related record")
+    s = _intake_sub("link", help="link an intake item to a parent, prerequisite, pre-release gate, or related record")
     s.add_argument("id")
     s.add_argument("rel", choices=intake.LINK_RELS)
     s.add_argument("target", help="target intake, iteration, task or decision reference")
@@ -414,6 +414,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = gsub.add_parser("check", help="check a phase's gates; writes nothing")
     s.add_argument("--evidence", required=True)
     s.add_argument("--phase", help="phase to enter (default: the file's phase)")
+    s.add_argument("--iteration", help="iteration reference for pre-release gate checks (default: evidence requirement_id)")
     s.add_argument("--root", action="append", help="checkout of the repository the tests ran in, to compare "
                                   "the test run with (default: the current directory); `<repo>=<checkout>` per "
                                   "repo, repeatable")
@@ -1071,31 +1072,16 @@ def read_payload(value):
         raise intake.IntakeError(f"payload is not valid JSON: {exc}", "usage")
 
 
-def _check_gate_pre_release(db: data_mod.Data, evidence_path: str, phase: str) -> tuple[dict | None, list[str]]:
-    """Evaluate pre-release intake gates during `gate check` when the iteration exists in the store."""
-    if phase not in gates.PRE_RELEASE_PHASES:
-        return None, []
-    rid = gates.read_evidence(evidence_path).get("requirement_id")
-    if not rid:
-        return None, []
+def _check_gate_pre_release(db: data_mod.Data, evidence_path: str, phase: str, *,
+                            iteration: str | None = None) -> tuple[dict | None, list[str]]:
+    """Evaluate pre-release intake gates during `gate check` and mirror blocks/warnings to stderr."""
     try:
-        it = db.get(rid)
-    except data_mod.DataError as exc:
-        if exc.code in ("uninitialized", "not_found", "ambiguous"):
-            return None, []
-        raise
-    if it.get("kind") != "iteration":
-        return None, []
-    pre = intake.collect_pre_release_items(db, it)
-    block_msg, pre_warns = gates.check_pre_release(phase, pre)
-    if block_msg:
-        full_block = f"BLOCK {phase}: {block_msg}"
-        sys.stderr.write(full_block + "\n")
-        for w in pre_warns:
+        return gates.evaluate_pre_release_gate(db, evidence_path, phase, iteration=iteration)
+    except gates.GateError as exc:
+        sys.stderr.write(str(exc) + "\n")
+        for w in exc.extra.get("warnings") or []:
             sys.stderr.write(w + "\n")
-        extra = {"pre_release": pre, **({"warnings": pre_warns} if pre_warns else {})}
-        raise gates.GateError("gate", full_block, extra=extra)
-    return pre, pre_warns
+        raise
 
 
 def advance(conf, db, a):
@@ -1586,12 +1572,16 @@ def run(a):
             },
         }, warnings
     if a.cmd == "gate" and a.gcmd == "check":
+        if a.iteration is not None and gates.valid_iteration_ref(a.iteration) is None:
+            raise gates.GateError("usage", f"invalid --iteration reference: {a.iteration!r}")
         ok, message, phase = gates.check(a.evidence, a.phase, resolve=acceptance.resolver(a.config, a.db),
                                          runs=testing.RunLookup.open(a.config, a.db), here=a.root)
         if not ok:
             sys.stderr.write(message + "\n")
             raise gates.GateError("gate", message)
-        pre_release, pre_warns = _check_gate_pre_release(data_mod.Data(a.db), a.evidence, phase)
+        pre_release, pre_warns = _check_gate_pre_release(
+            data_mod.Data(a.db), a.evidence, phase, iteration=a.iteration,
+        )
         sys.stderr.write(message + "\n")
         for w in pre_warns:
             sys.stderr.write(w + "\n")

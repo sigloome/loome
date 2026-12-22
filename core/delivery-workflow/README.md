@@ -100,7 +100,7 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | `callbacks list/emit …` | declarative post-lifecycle callbacks (`notify` -> handoff draft, internal `loop` / `unblock` hooks) |
 | `hitl route --type …` | channel-agnostic HITL routing (who to contact, where, fallback chain, quiet hours & cooldowns) |
 | `handoff draft/list/show/edit/reject/defer/send …` | human-gated outbound handoff drafts (G1 trust-zone scan, G2 allowlist, G3 `--confirm` + `--sha256`, G4 idempotent receipt) |
-| `gate check --evidence FILE [--phase P]` | check a phase's gates against an evidence file (and pre-release intake links for `merged`/`released`/`completed`); writes nothing |
+| `gate check --evidence FILE [--phase P] [--iteration REF]` | check a phase's gates against an evidence file (and pre-release intake links for `merged`/`released`/`completed`); writes nothing |
 | `gate advance <iteration> --phase P --evidence FILE --by WHO [--rework-reason R]` | check, then record the phase and work-item status on the iteration (blocks `released`/`completed` on open `blocks_release` intake items; warns on `warns_release` and at `merged`) |
 | `gate pre-release <iteration>` | list hard (`blocks_release`) and soft (`warns_release`) pre-release intake items and open counts for an iteration; writes nothing |
 | `test select\|run\|record\|status\|policy\|trigger …` | select/run/record/check work-item tests, check full-suite policy, or print scheduled full-suite trigger setup (`agent-cron` default; `launchd`/`cron`/`manual` optional, print-only; [docs/tests.md](docs/tests.md)) |

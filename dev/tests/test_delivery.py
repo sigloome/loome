@@ -1468,6 +1468,309 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertEqual(rc, 0, env_cd)
         self.assertEqual((env_cd["data"]["phase"], env_cd["data"]["status"]), ("completed", "done"))
 
+    def test_multi_iteration_confirmation_isolation_and_mixed_flags(self):
+        """[IN-4ad0a35f] Per-iteration confirmation isolates confirming/switching it1 from it2, including mixed flags."""
+        it1 = self.make_iteration("1.1.2", title="Release 1.1.2", phase="accepted", status="verifying")
+        it2 = self.make_iteration("1.1.3", title="Release 1.1.3", phase="accepted", status="verifying")
+
+        # 1. --pre-release it1 --pre-release it2 marks BOTH unconfirmed.
+        both = self.add("mi-1", "Rotate prod signing key", "manual", "--priority", "P1",
+                        "--pre-release", "1.1.2", "--pre-release", "1.1.3")
+        pre1 = self.ok("gate", "pre-release", "1.1.2")
+        pre2 = self.ok("gate", "pre-release", "1.1.3")
+        self.assertEqual([i["alias"] for i in pre1["unconfirmed"]], [both["alias"]])
+        self.assertEqual([i["alias"] for i in pre2["unconfirmed"]], [both["alias"]])
+
+        # Confirming/switching ONLY it1 leaves it2 unconfirmed (and keeps summary confirmed=False).
+        sw = self.ok("intake", "link", both["alias"], "warns_release", "1.1.2")
+        self.assertEqual((sw["mode"], sw["replaced_rel"], sw["confirmed"]), ("soft", "blocks_release", True))
+
+        pre1_after = self.ok("gate", "pre-release", "1.1.2")
+        pre2_after = self.ok("gate", "pre-release", "1.1.3")
+        self.assertEqual(pre1_after["unconfirmed"], [])
+        self.assertEqual(pre1_after["open_soft"][0]["confirmed"], True)
+        self.assertEqual([i["alias"] for i in pre2_after["unconfirmed"]], [both["alias"]])
+        self.assertEqual(pre2_after["open_hard"][0]["confirmed"], False)
+
+        shown = self.ok("intake", "show", both["alias"])
+        self.assertIs(shown["pre_release_mode_confirmed"], False)
+        self.assertTrue(shown["pre_release_modes"][it1["id"]]["confirmed"])
+        self.assertFalse(shown["pre_release_modes"][it2["id"]]["confirmed"])
+
+        # Gate check on it2 still emits the unconfirmed warning with exact copyable `intake link` command.
+        run2 = self.green_run(branch="main", requirement="1.1.3")
+        merge_commit = subprocess.run(
+            ["git", "rev-parse", "main"], cwd=self.repo, env=self.env, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        ev2 = self.make_merged_evidence("1.1.3", "merged", merge_commit=merge_commit, run_alias=run2, name="m2.json")
+        rc, env2, _ = self.run_cli_full("gate", "check", "--evidence", str(ev2))
+        self.assertEqual(rc, 0, env2)
+        it2_ref = it2.get("full_number") or it2.get("number") or it2["alias"]
+        expected_cmd = f"delivery.py intake link {both['alias']} blocks_release|warns_release {it2_ref}"
+        self.assertTrue(any("unconfirmed" in w and expected_cmd in w for w in env2["warnings"]), env2["warnings"])
+
+        # Confirming it2 flips summary pre_release_mode_confirmed -> True.
+        self.ok("intake", "link", both["alias"], "blocks_release", "1.1.3")
+        shown_all = self.ok("intake", "show", both["alias"])
+        self.assertIs(shown_all["pre_release_mode_confirmed"], True)
+        self.assertEqual(shown_all["pre_release_mode_source"], "explicit")
+        self.assertEqual(self.ok("gate", "pre-release", "1.1.3")["unconfirmed"], [])
+
+        # 2. Mixed --blocks-release it1 --pre-release it2 marks it1 explicit/confirmed and ONLY it2 auto/unconfirmed.
+        mixed = self.add("mi-2", "Mixed explicit and auto", "manual", "--priority", "P1",
+                         "--blocks-release", "1.1.2", "--pre-release", "1.1.3")
+        self.assertEqual([t["id"] for t in mixed["pre_release_confirm"]["targets"]], [it2["id"]])
+        shown_m = self.ok("intake", "show", mixed["alias"])
+        self.assertIs(shown_m["pre_release_mode_confirmed"], False)
+        self.assertEqual(shown_m["pre_release_modes"][it1["id"]], {"source": "explicit", "confirmed": True})
+        self.assertEqual(shown_m["pre_release_modes"][it2["id"]]["source"], "auto")
+        self.assertIs(shown_m["pre_release_modes"][it2["id"]]["confirmed"], False)
+        self.assertEqual(self.ok("gate", "pre-release", "1.1.2")["unconfirmed"], [])
+        self.assertEqual([i["alias"] for i in self.ok("gate", "pre-release", "1.1.3")["unconfirmed"]],
+                         [mixed["alias"]])
+
+    def test_self_deadlock_rejection_on_start_and_link(self):
+        """[IN-4ad0a35f] Reject direct blocks_release <-> led_to/work_items self-deadlock on the same iteration."""
+        it = self.make_iteration("1.1.2")
+
+        # 1. Item blocks_release it -> `intake start --iteration it` MUST be rejected with code="invalid".
+        blocker = self.add("dl-1", "Blocker item", "manual", "--priority", "P1", "--blocks-release", "1.1.2")
+        self.ok("intake", "decide", blocker["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        err = self.fails("intake", "start", blocker["alias"], "--iteration", "1.1.2", "--by", "alice",
+                         code=1, error="invalid")
+        self.assertIn("--key", err["message"])
+        self.assertIn("unlink", err["message"])
+        self.assertEqual(self.ok("intake", "show", blocker["alias"])["status"], "accepted")
+
+        # Starting onto a separate sub-iteration via --key succeeds cleanly.
+        started = self.ok("intake", "start", blocker["alias"], "--key", "sub-blocker", "--by", "alice")
+        self.assertEqual(started["status"], "linked")
+        self.assertNotEqual(started["iteration"]["id"], it["id"])
+
+        # 2. Item already leads to it -> `intake link blocks_release it` MUST be rejected with code="invalid".
+        worker = self.add("dl-2", "Worker item", "manual", "--priority", "P1")
+        self.ok("intake", "decide", worker["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("intake", "start", worker["alias"], "--iteration", "1.1.2", "--by", "alice")
+        err2 = self.fails("intake", "link", worker["alias"], "blocks_release", "1.1.2", code=1, error="invalid")
+        self.assertIn("deadlock", err2["message"].lower())
+        self.assertNotIn("blocks_release", self.ok("intake", "show", worker["alias"]))
+
+        # warns_release on the same iteration does NOT deadlock and is allowed.
+        warn_res = self.ok("intake", "link", worker["alias"], "warns_release", "1.1.2")
+        self.assertEqual(warn_res["mode"], "soft")
+
+    def test_pre_release_is_open_boundary_states(self):
+        """[IN-4ad0a35f] pre_release_is_open handles duplicate, archived, and linked edge cases correctly."""
+        self.make_iteration("1.1.2")
+        kept = self.add("kept-1", "Kept item", "manual")
+
+        dup = self.add("st-dup", "Duplicate blocker", "manual", "--blocks-release", "1.1.2")
+        self.ok("intake", "decide", dup["alias"], "--decision", "duplicate",
+                "--duplicate-of", kept["alias"], "--reason", "same", "--by", "alice")
+
+        arch = self.add("st-arch", "Archived blocker", "manual", "--blocks-release", "1.1.2")
+        self.ok("intake", "archive", arch["alias"], "--by", "alice", "--reason", "obsolete")
+
+        # Linked with empty work_items (and no led_to links): must stay OPEN.
+        empty_linked = self.add("st-empty", "Empty linked blocker", "manual", "--blocks-release", "1.1.2")
+        self.data_cli("update", empty_linked["alias"], "--set", "status=linked", "--set", "work_items=[]")
+
+        # Linked with a cancelled work item: must stay OPEN.
+        cancelled_item = self.add("st-cancel", "Cancelled work blocker", "manual", "--blocks-release", "1.1.2")
+        self.ok("intake", "decide", cancelled_item["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        sub_c = self.ok("intake", "start", cancelled_item["alias"], "--key", "sub-cancelled", "--by", "alice")
+        self.data_cli("update", sub_c["iteration"]["alias"], "--status", "cancelled")
+
+        # Linked with a missing (non-existent) work item ID: must stay OPEN.
+        missing_item = self.add("st-missing", "Missing work blocker", "manual", "--blocks-release", "1.1.2")
+        self.data_cli("update", missing_item["alias"], "--set", "status=linked",
+                      "--set", 'work_items=["nonexistent-wi-id"]')
+
+        inspect = self.ok("gate", "pre-release", "1.1.2")
+        by_alias = {i["alias"]: i for i in inspect["hard"]}
+        self.assertIs(by_alias[dup["alias"]]["open"], False)
+        self.assertIs(by_alias[arch["alias"]]["open"], False)
+        self.assertIs(by_alias[empty_linked["alias"]]["open"], True)
+        self.assertIs(by_alias[cancelled_item["alias"]]["open"], True)
+        self.assertIs(by_alias[missing_item["alias"]]["open"], True)
+        self.assertTrue(inspect["summary"]["release_blocked"])
+        self.assertEqual(
+            {i["alias"] for i in inspect["open_hard"]},
+            {empty_linked["alias"], cancelled_item["alias"], missing_item["alias"]},
+        )
+
+    def test_idempotent_relink_unlink_cleanup_and_add_validation_edge_cases(self):
+        """[IN-4ad0a35f] Re-linking confirmed edge is idempotent; unlink clears stale metadata; add validates cleanly."""
+        self.make_iteration("1.1.2")
+        dec = self.data_cli("add", "decision", "--title", "D-1", "--status", "decided", "--project", "demo")["record"]
+
+        # Should-fix: --pre-release <non-iter> --pre-release-mode soft mentions warns_release (not blocks_release),
+        # and auto mode mentions pre_release.
+        err_soft = self.fails("intake", "add", "--source", "manual", "--ref", "val-soft", "--title", "bad",
+                              "--pre-release", dec["alias"], "--pre-release-mode", "soft", code=2, error="usage")
+        self.assertIn("warns_release", err_soft["message"])
+        self.assertNotIn("blocks_release", err_soft["message"])
+        err_auto = self.fails("intake", "add", "--source", "manual", "--ref", "val-auto", "--title", "bad",
+                              "--pre-release", dec["alias"], code=2, error="usage")
+        self.assertIn("pre_release", err_auto["message"])
+        self.assertNotIn("blocks_release", err_auto["message"])
+
+        # Add confirmed item; re-linking same edge must be completely idempotent (no rev bump, no extra history).
+        item = self.add("idem-1", "Confirmed blocker", "manual", "--priority", "P1", "--blocks-release", "1.1.2")
+        before = self.ok("intake", "show", item["alias"])
+        relink = self.ok("intake", "link", item["alias"], "blocks_release", "1.1.2")
+        self.assertIs(relink["changed"], False)
+        self.assertIs(relink["confirmed"], True)
+        after = self.ok("intake", "show", item["alias"])
+        self.assertEqual(after["rev"], before["rev"])
+        self.assertEqual(len(after["history"]), len(before["history"]))
+
+        # Should-fix: conflicting flags on an existing (source, ref) still exit 2 (usage) before _seen early return.
+        self.fails("intake", "add", "--source", "manual", "--ref", "idem-1", "--title", "dup conflict",
+                   "--blocks-release", "1.1.2", "--pre-release", "1.1.2", "--pre-release-mode", "soft",
+                   code=2, error="usage")
+        self.fails("intake", "add", "--source", "manual", "--ref", "idem-1", "--title", "dup auto conflict",
+                   "--priority", "P2", "--blocks-release", "1.1.2", "--pre-release", "1.1.2",
+                   code=2, error="usage")
+
+        # Unlink removes ALL pre_release_mode* metadata once no pre-release links remain (both show & list).
+        self.assertTrue(self.ok("intake", "unlink", item["alias"], "blocks_release", "1.1.2")["changed"])
+        cleaned = self.ok("intake", "show", item["alias"])
+        for key in ("blocks_release", "warns_release", "pre_release_modes",
+                    "pre_release_mode_source", "pre_release_mode_confirmed", "pre_release_mode_reason"):
+            self.assertNotIn(key, cleaned)
+        listed = [r for r in self.ok("intake", "list") if r["alias"] == item["alias"]][0]
+        for key in ("pre_release_modes", "pre_release_mode_source",
+                    "pre_release_mode_confirmed", "pre_release_mode_reason"):
+            self.assertNotIn(key, listed)
+
+    def test_gate_pre_release_exit_codes_and_gate_check_iteration_ambiguity_and_guards(self):
+        """[IN-4ad0a35f] gate pre-release exit codes; gate check --iteration, ambiguous/malformed rid, and check_gate.py."""
+        it1 = self.make_iteration("dup-key", title="Iter A", phase="accepted", status="verifying")
+        it2 = self.make_iteration("dup-key", title="Iter B", phase="accepted", status="verifying")
+        dec = self.data_cli("add", "decision", "--title", "D-x", "--status", "decided", "--project", "demo")["record"]
+
+        # 1. `gate pre-release` exit codes: non-iteration -> exit 2 (usage), unknown -> exit 1 (not_found).
+        self.fails("gate", "pre-release", dec["alias"], code=2, error="usage")
+        self.fails("gate", "pre-release", "no-such-iteration-999", code=1, error="not_found")
+
+        # Attach a hard blocker to it1.
+        blocker = self.add("amb-h1", "Hard blocker on Iter A", "manual", "--priority", "P1",
+                           "--blocks-release", it1["alias"])
+
+        # Evidence with no_registered_command exception lets us test requirement_id edge cases cleanly.
+        def make_exc_evidence(rid, phase, name):
+            passed = lambda **kw: {"status": "passed", "evidence": "ok", **kw}
+            body = {
+                "requirement_id": rid,
+                "phase": phase,
+                "branches": ["main"],
+                "evidence": {
+                    "tests": passed(repo="demo-repo", exception={
+                        "kind": "no_registered_command", "reason": "no runner",
+                        "approved_by": "alice", "approved_at": "2026-12-20T10:00:00Z",
+                    }),
+                    "review": passed(),
+                    "specs": passed(),
+                    "render": passed(no_ui_reason="none"),
+                    "design_check": passed(no_ui_reason="none"),
+                    "proposals": passed(no_ui_reason="none"),
+                    "test_deploy": passed(),
+                    "human_acceptance": passed(person="alice", confirmed_at="2026-12-20T10:00:00Z"),
+                    "merge": passed(commit="abc1234", target="main"),
+                    "production": passed(),
+                },
+            }
+            path = self.repo / "local" / "requirements" / "edge" / name
+            write_json(path, body)
+            return path
+
+        # 2. Ambiguous requirement_id MUST NOT silently pass released!
+        ev_amb_rel = make_exc_evidence("dup-key", "released", "amb-rel.json")
+        ev_amb_mrg = make_exc_evidence("dup-key", "merged", "amb-mrg.json")
+        err_amb = self.fails("gate", "check", "--evidence", str(ev_amb_rel), code=1, error="ambiguous")
+        self.assertIn("--iteration", err_amb["message"])
+
+        rc_mrg, env_mrg, _ = self.run_cli_full("gate", "check", "--evidence", str(ev_amb_mrg))
+        self.assertEqual(rc_mrg, 0, env_mrg)
+        self.assertTrue(any("ambiguous" in w and "--iteration" in w for w in env_mrg["warnings"]),
+                        env_mrg["warnings"])
+
+        # Disambiguating with --iteration enforces it1's hard blocker and passes it2 (no blockers).
+        err_it1 = self.fails("gate", "check", "--evidence", str(ev_amb_rel), "--iteration", it1["alias"],
+                             code=1, error="gate")
+        self.assertIn(blocker["alias"], err_it1["message"])
+        ok_it2 = self.ok("gate", "check", "--evidence", str(ev_amb_rel), "--iteration", it2["alias"])
+        self.assertTrue(ok_it2["pass"])
+        # Invalid --iteration flags fail cleanly with usage (exit 2).
+        self.fails("gate", "check", "--evidence", str(ev_amb_rel), "--iteration", dec["alias"], code=2, error="usage")
+        self.fails("gate", "check", "--evidence", str(ev_amb_rel), "--iteration=-bad", code=2, error="usage")
+
+        # 3. Non-string and leading-dash requirement_id never crash with TypeError or DataError("usage").
+        for idx, bad_rid in enumerate((123, ["list-id"], "--help")):
+            ev_bad_rel = make_exc_evidence(bad_rid, "released", f"bad-rel-{idx}.json")
+            self.fails("gate", "check", "--evidence", str(ev_bad_rel), code=1, error="invalid")
+            ev_bad_mrg = make_exc_evidence(bad_rid, "merged", f"bad-mrg-{idx}.json")
+            rc_bm, env_bm, _ = self.run_cli_full("gate", "check", "--evidence", str(ev_bad_mrg))
+            self.assertEqual(rc_bm, 0, env_bm)
+            self.assertTrue(any("invalid" in w and "--iteration" in w for w in env_bm["warnings"]),
+                            env_bm["warnings"])
+
+        # 4. check_gate.py enforces the same pre-release gate and never bypasses blocks_release.
+        checker = REPO / "core" / "skills" / "development-workflow" / "scripts" / "check_gate.py"
+        ev_it1_rel = make_exc_evidence(it1["alias"], "released", "it1-rel.json")
+        proc_blk = subprocess.run(
+            [sys.executable, "-B", str(checker), "--evidence", str(ev_it1_rel)],
+            cwd=self.repo, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc_blk.returncode, 1, proc_blk.stdout + proc_blk.stderr)
+        self.assertIn("BLOCK released", proc_blk.stdout)
+        self.assertIn(blocker["alias"], proc_blk.stdout)
+
+        proc_pass = subprocess.run(
+            [sys.executable, "-B", str(checker), "--evidence", str(ev_amb_rel), "--iteration", it2["alias"]],
+            cwd=self.repo, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc_pass.returncode, 0, proc_pass.stdout + proc_pass.stderr)
+        self.assertIn("PASS released", proc_pass.stdout)
+
+    def test_auto_mode_classification_with_rule_assigned_priority(self):
+        """[IN-4ad0a35f] auto mode classifies using priority assigned by an intake rule on add."""
+        it = self.make_iteration("1.1.2")
+        rules_file = self.tmp / "pre-release-rules.json"
+        write_json(rules_file, {
+            "schema_version": 1, "owner": "alice", "default_priority": "P2",
+            "rules": [
+                {"id": "urgent-chore", "when": {"requester": ["$owner"], "kind": ["chore"]},
+                 "then": {"priority": "P1", "auto_start": False}},
+                {"id": "low-feature", "when": {"requester": ["$owner"], "kind": ["feature"]},
+                 "then": {"priority": "P3", "auto_start": False}},
+            ],
+        })
+
+        # Unprioritized chore normally defaults to soft, but rule assigns P1 -> auto classifies as hard!
+        res_hard = self.ok(
+            "intake", "--rules", str(rules_file), "add",
+            "--source", "manual", "--ref", "rule-p1", "--title", "Pre-release chore promoted to P1",
+            "--requester", "alice", "--kind", "chore", "--pre-release", "1.1.2",
+        )
+        self.assertEqual(res_hard["rule"], "urgent-chore")
+        self.assertEqual(res_hard["status"], "accepted")
+        self.assertEqual(res_hard["pre_release_confirm"]["mode"], "hard")
+        self.assertEqual(res_hard["pre_release_confirm"]["rel"], "blocks_release")
+        self.assertEqual([r["id"] for r in res_hard["blocks_release"]], [it["id"]])
+
+        # Unprioritized feature with rule assigning P3 -> auto classifies as soft!
+        res_soft = self.ok(
+            "intake", "--rules", str(rules_file), "add",
+            "--source", "manual", "--ref", "rule-p3", "--title", "Low priority reminder",
+            "--requester", "alice", "--kind", "feature", "--pre-release", "1.1.2",
+        )
+        self.assertEqual(res_soft["rule"], "low-feature")
+        self.assertEqual(res_soft["pre_release_confirm"]["mode"], "soft")
+        self.assertEqual(res_soft["pre_release_confirm"]["rel"], "warns_release")
+        self.assertEqual([r["id"] for r in res_soft["warns_release"]], [it["id"]])
+
 
 if __name__ == "__main__":
     unittest.main()

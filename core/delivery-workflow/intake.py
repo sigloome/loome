@@ -700,13 +700,80 @@ def brief(item: dict) -> dict:
         out["report_count"] = len(item["reports"])
     if item.get("channel_origin"):
         out["has_channel_origin"] = True
-    if item.get("pre_release_mode_source"):
+    if item.get("pre_release_modes"):
+        modes = item["pre_release_modes"]
+        out["pre_release_mode_source"] = (
+            "explicit" if all(v.get("source") == "explicit" for v in modes.values()) else "auto"
+        )
+        out["pre_release_mode_confirmed"] = all(bool(v.get("confirmed", True)) for v in modes.values())
+    elif item.get("pre_release_mode_source"):
         out["pre_release_mode_source"] = item["pre_release_mode_source"]
         out["pre_release_mode_confirmed"] = bool(item.get("pre_release_mode_confirmed", False))
     if (item["status"] in ("deferred", "needs_info") and item.get("revisit_at")
             and _iso_epoch(item["revisit_at"], float("inf")) <= _iso_epoch(now(), float("-inf"))):
         out["overdue"] = True
     return out
+
+
+def _sync_pre_release_summary(item: dict) -> None:
+    """Derive item-level `pre_release_mode_*` summary fields from per-iteration `pre_release_modes`."""
+    raw = item.get("pre_release_modes")
+    modes = (
+        {k: v for k, v in raw.items() if isinstance(k, str) and k and isinstance(v, dict)}
+        if isinstance(raw, dict) else {}
+    )
+    if not modes:
+        item.pop("pre_release_modes", None)
+        item.pop("pre_release_mode_source", None)
+        item.pop("pre_release_mode_confirmed", None)
+        item.pop("pre_release_mode_reason", None)
+        return
+    item["pre_release_modes"] = modes
+    all_confirmed = all(bool(v.get("confirmed", True)) for v in modes.values())
+    all_explicit = all(v.get("source") == "explicit" for v in modes.values())
+    item["pre_release_mode_confirmed"] = all_confirmed
+    item["pre_release_mode_source"] = "explicit" if all_explicit else "auto"
+    unconfirmed_reason = next(
+        (v.get("reason") for v in modes.values() if not bool(v.get("confirmed", True)) and v.get("reason")),
+        None,
+    )
+    if unconfirmed_reason:
+        item["pre_release_mode_reason"] = unconfirmed_reason
+    else:
+        item.pop("pre_release_mode_reason", None)
+
+
+def _ensure_pre_release_modes(item: dict, existing_pre_dsts: list[str]) -> dict[str, dict]:
+    """Return a mutable per-iteration `pre_release_modes` dict, migrating legacy item-wide fields when present."""
+    raw = item.get("pre_release_modes")
+    if isinstance(raw, dict):
+        return {k: dict(v) for k, v in raw.items() if isinstance(k, str) and k and isinstance(v, dict)}
+    modes: dict[str, dict] = {}
+    if item.get("pre_release_mode_source"):
+        legacy_entry: dict = {
+            "source": item["pre_release_mode_source"],
+            "confirmed": bool(item.get("pre_release_mode_confirmed", True)),
+        }
+        if item.get("pre_release_mode_reason") and not legacy_entry["confirmed"]:
+            legacy_entry["reason"] = item["pre_release_mode_reason"]
+        for dst in existing_pre_dsts:
+            modes[dst] = dict(legacy_entry)
+    return modes
+
+
+def _pre_release_mode_for(item: dict, iter_id: str) -> tuple[bool, str | None, str | None]:
+    """Return `(confirmed, source, reason)` for a specific target iteration."""
+    modes = item.get("pre_release_modes")
+    if isinstance(modes, dict):
+        info = modes.get(iter_id)
+        if isinstance(info, dict):
+            raw_conf = info.get("confirmed")
+            confirmed = raw_conf if isinstance(raw_conf, bool) else True
+            return confirmed, info.get("source"), info.get("reason")
+        return True, None, None
+    raw_conf = item.get("pre_release_mode_confirmed")
+    confirmed = raw_conf if isinstance(raw_conf, bool) else True
+    return confirmed, item.get("pre_release_mode_source"), item.get("pre_release_mode_reason")
 
 
 def classify_pre_release_mode(*, priority: str | None = None, kind: str | None = None) -> tuple[str, str]:
@@ -817,8 +884,7 @@ def collect_pre_release_for_iterations(db: Data, it_recs: list[dict]) -> dict[st
                 continue
             item, _ = normalize(rec)
             is_open = pre_release_is_open(item, rec, work_map)
-            raw_conf = item.get("pre_release_mode_confirmed")
-            confirmed = raw_conf if isinstance(raw_conf, bool) else True
+            confirmed, mode_source, mode_reason = _pre_release_mode_for(item, it["id"])
             entry = {
                 **ident(item),
                 "title": item.get("title"),
@@ -831,10 +897,10 @@ def collect_pre_release_for_iterations(db: Data, it_recs: list[dict]) -> dict[st
             for k in ("priority", "kind", "trigger", "work_items"):
                 if item.get(k) not in (None, [], ""):
                     entry[k] = item[k]
-            if item.get("pre_release_mode_source"):
-                entry["mode_source"] = item["pre_release_mode_source"]
-            if item.get("pre_release_mode_reason"):
-                entry["mode_reason"] = item["pre_release_mode_reason"]
+            if mode_source:
+                entry["mode_source"] = mode_source
+            if mode_reason:
+                entry["mode_reason"] = mode_reason
             order = (0 if is_open else 1, sort_key(item))
             (hard_pairs if rel == "blocks_release" else soft_pairs).append((order, entry))
         hard = [e for _, e in sorted(hard_pairs, key=lambda x: x[0])]
@@ -993,16 +1059,32 @@ class Intake:
         return None
 
     # -- relationships & readiness
-    def _validate_target(self, rel: str, ref: str, src_id: str | None = None) -> dict:
+    def _validate_target(self, rel: str, ref: str, src_id: str | None = None, *,
+                         label_name: str | None = None) -> dict:
         if rel not in LINK_TARGETS:
             raise IntakeError(f"unknown link relation {rel!r}; use: {', '.join(LINK_RELS)}", "usage")
+        shown = label_name or rel
         target = self.data.get(ref)
         if src_id and target["id"] == src_id:
-            raise IntakeError(f"an item cannot {rel} itself", "usage")
+            raise IntakeError(f"an item cannot {shown} itself", "usage")
         if target["kind"] not in LINK_TARGETS[rel]:
             allowed = ", ".join(LINK_TARGETS[rel])
-            raise IntakeError(f"{rel} target {ref!r} is a {target['kind']}; allowed: {allowed}", "usage")
+            raise IntakeError(f"{shown} target {ref!r} is a {target['kind']}; allowed: {allowed}", "usage")
         return target
+
+    @staticmethod
+    def _check_no_release_self_deadlock(item: dict, rec: dict, target: dict) -> None:
+        """Reject linking `blocks_release` onto an iteration this item already leads to."""
+        led_ids = set(item.get("work_items") or []) | {
+            e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "led_to"
+        }
+        if target["id"] in led_ids:
+            raise IntakeError(
+                f"self-deadlock: {label(ident(item))} already leads to {label(target)}, so it cannot also "
+                f"blocks_release {label(target)} (the iteration could never reach released); "
+                f"start a separate sub-iteration via `--key` instead, or unlink `blocks_release` / use `warns_release`",
+                "invalid",
+            )
 
     def _has_dep_path(self, start_id: str, goal_id: str) -> bool:
         """True if `start_id` already reaches `goal_id` along outgoing `depends_on` edges."""
@@ -1170,14 +1252,12 @@ class Intake:
             names = ", ".join(label(hard_map[i]) for i in overlap)
             raise IntakeError(f"cannot pass the same iteration to both --blocks-release and --warns-release: {names}",
                               "usage")
+        pre_validate_rel = MODE_TO_REL.get(pre_mode, "blocks_release")
+        pre_validate_label = MODE_TO_REL.get(pre_mode, "pre_release")
         pre_map = {
             t["id"]: t for r in raw_pre
-            for t in (self._validate_target("blocks_release", r),)
+            for t in (self._validate_target(pre_validate_rel, r, label_name=pre_validate_label),)
         }
-        for item in self.all():
-            if item.get("source") == a.source and item.get("ref") == a.ref:
-                return self._seen(item["_id"], a.summary, subject_version=subject_version,
-                                  event_at=received, by=a.by)
         # Align initial timestamps to external received_at when provided so two machines
         # collecting the same external item independently produce identical version hashes.
         ts = received or now()
@@ -1235,15 +1315,28 @@ class Intake:
                             "usage",
                         )
                     target_map[tid] = target
+        for existing in self.all():
+            if existing.get("source") == a.source and existing.get("ref") == a.ref:
+                return self._seen(existing["_id"], a.summary, subject_version=subject_version,
+                                  event_at=received, by=a.by)
         hard_targets = list(hard_map.values())
         soft_targets = list(soft_map.values())
-        if auto_targets:
-            item["pre_release_mode_source"] = "auto"
-            item["pre_release_mode_reason"] = auto_reason
-            item["pre_release_mode_confirmed"] = False
-        elif hard_targets or soft_targets:
-            item["pre_release_mode_source"] = "explicit"
-            item["pre_release_mode_confirmed"] = True
+        if set(item.get("work_items") or []) & set(hard_map):
+            raise IntakeError(
+                "self-deadlock: an intake item cannot blocks_release an iteration it already leads to; "
+                "start a separate sub-iteration via `--key` instead, or unlink `blocks_release` first",
+                "invalid",
+            )
+        auto_ids = {t["id"] for t in auto_targets}
+        pre_release_modes: dict[str, dict] = {}
+        for tid in (*hard_map, *soft_map):
+            if tid in auto_ids:
+                pre_release_modes[tid] = {"source": "auto", "confirmed": False, "reason": auto_reason}
+            else:
+                pre_release_modes[tid] = {"source": "explicit", "confirmed": True}
+        if pre_release_modes:
+            item["pre_release_modes"] = pre_release_modes
+            _sync_pre_release_summary(item)
         # Shared deterministic key: JSON array is injective and safe as a POSIX CLI argument.
         det_key = json.dumps([self.project or "", a.source, a.ref], ensure_ascii=False, separators=(",", ":"))
         op = "intake-add-" + hashlib.sha256(det_key.encode("utf-8")).hexdigest()[:32]
@@ -1879,45 +1972,95 @@ class Intake:
 
         return self.mutate(a.id, fn)
 
+    def _cleanup_pre_release_modes_after_unlink(self, src_id: str) -> None:
+        after_rec = self.data.get(src_id)
+        remaining_dsts = {
+            e["dst"] for e in after_rec.get("links", {}).get("out", [])
+            if e["rel"] in PRE_RELEASE_RELS
+        }
+
+        def cleanup_fn(cur):
+            has_meta = any(
+                k in cur for k in (
+                    "pre_release_modes", "pre_release_mode_source",
+                    "pre_release_mode_confirmed", "pre_release_mode_reason",
+                )
+            )
+            if not has_meta:
+                return {"_unchanged": True}
+            before = json.dumps(stored(cur), sort_keys=True, ensure_ascii=False)
+            if not remaining_dsts:
+                cur.pop("pre_release_modes", None)
+                _sync_pre_release_summary(cur)
+            else:
+                modes = _ensure_pre_release_modes(cur, list(remaining_dsts))
+                modes = {k: v for k, v in modes.items() if k in remaining_dsts}
+                cur["pre_release_modes"] = modes
+                _sync_pre_release_summary(cur)
+            if json.dumps(stored(cur), sort_keys=True, ensure_ascii=False) == before:
+                return {"_unchanged": True}
+            cur["updated_at"] = now()
+            return {}
+
+        self.mutate(src_id, cleanup_fn)
+
     def link(self, a, remove: bool = False) -> dict:
         """Add or remove a typed relationship from an intake item (intake is always the source).
 
-        For pre-release relations (`blocks_release` / `warns_release`), linking automatically removes
-        the opposite pre-release relation between the same `(src, dst)`, confirms the mode explicitly,
-        and reports `replaced_rel` when a switch occurred.
+        For pre-release relations (`blocks_release` / `warns_release`), linking creates the new edge
+        before removing any opposite pre-release relation between the same `(src, dst)`, confirms
+        the mode explicitly for that target iteration, and reports `replaced_rel` when switched.
         """
         src_rec = self.data.get(a.id)
         if src_rec["kind"] != "intake":
             raise IntakeError(f"{a.id} is a {src_rec['kind']}, not an intake item")
         src, _ = normalize(src_rec)
         target = self._validate_target(a.rel, a.target, src_id=src["_id"])
+        out_edges = src_rec.get("links", {}).get("out", [])
         if not remove and a.rel == "depends_on" and target["kind"] == "intake":
             if self._has_dep_path(target["id"], src["_id"]):
                 raise IntakeError(f"dependency cycle: {label(target)} already depends on {label(ident(src))}",
                                   "invalid")
+        if not remove and a.rel == "blocks_release":
+            self._check_no_release_self_deadlock(src, src_rec, target)
         if remove:
             res = self.data.unlink(src["_id"], a.rel, target["id"])
+            if a.rel in PRE_RELEASE_RELS:
+                self._cleanup_pre_release_modes_after_unlink(src["_id"])
             return {**ident(src), "rel": a.rel, "target": ref_summary(target), "changed": res["changed"]}
 
+        res = self.data.link(src["_id"], a.rel, target["id"])
         replaced_rel: str | None = None
         if a.rel in PRE_RELEASE_RELS:
             opposite = "warns_release" if a.rel == "blocks_release" else "blocks_release"
-            out_edges = src_rec.get("links", {}).get("out", [])
             if any(e["rel"] == opposite and e["dst"] == target["id"] for e in out_edges):
                 if self.data.unlink(src["_id"], opposite, target["id"]).get("changed"):
                     replaced_rel = opposite
-        res = self.data.link(src["_id"], a.rel, target["id"])
         out = {**ident(src), "rel": a.rel, "target": ref_summary(target), "changed": res["changed"]}
         if a.rel in PRE_RELEASE_RELS:
+            existing_pre_dsts = [e["dst"] for e in out_edges if e["rel"] in PRE_RELEASE_RELS]
+
             def confirm_fn(cur):
-                if (cur.get("pre_release_mode_confirmed") is True
-                        and cur.get("pre_release_mode_source") == "explicit"
-                        and not res["changed"] and not replaced_rel):
-                    return {"_unchanged": True}
+                modes = _ensure_pre_release_modes(cur, existing_pre_dsts)
+                cur_entry = modes.get(target["id"])
+                already_confirmed = (
+                    isinstance(cur_entry, dict)
+                    and cur_entry.get("confirmed") is True
+                    and cur_entry.get("source") == "explicit"
+                    and "reason" not in cur_entry
+                )
+                if already_confirmed and not res["changed"] and not replaced_rel:
+                    before = json.dumps(stored(cur), sort_keys=True, ensure_ascii=False)
+                    cur["pre_release_modes"] = modes
+                    _sync_pre_release_summary(cur)
+                    if json.dumps(stored(cur), sort_keys=True, ensure_ascii=False) == before:
+                        return {"_unchanged": True}
+                    cur["updated_at"] = now()
+                    return {}
                 ts = now()
-                cur["pre_release_mode_confirmed"] = True
-                cur["pre_release_mode_source"] = "explicit"
-                cur.pop("pre_release_mode_reason", None)
+                modes[target["id"]] = {"source": "explicit", "confirmed": True}
+                cur["pre_release_modes"] = modes
+                _sync_pre_release_summary(cur)
                 cur["updated_at"] = ts
                 entry = {"at": ts, "by": "agent", "event": "pre_release_linked", "rel": a.rel,
                          "mode": REL_TO_MODE[a.rel], "target": target["id"]}
@@ -2018,11 +2161,17 @@ class Intake:
         """Lead an accepted item to an iteration: a new one (--key) or an existing one (--iteration)."""
         if bool(a.iteration) == bool(a.key):
             raise IntakeError("start needs exactly one of --iteration <ref> or --key <requirement id>", "usage")
-        item, _ = self.load(a.id)
+        src_rec = self.data.get(a.id)
+        if src_rec["kind"] != "intake":
+            raise IntakeError(f"{a.id} is a {src_rec['kind']}, not an intake item")
+        item, _ = normalize(src_rec)
         if item["status"] not in ("accepted", "linked"):
             raise IntakeError(f"{label(ident(item))} is {item['status']}; only accepted items can start", "state")
         if item.get("kind") == "bug" and not item.get("repro"):
             raise IntakeError("a bug starts only with a reproduction on record", "gate")
+        blocked_release_ids = {
+            e["dst"] for e in src_rec.get("links", {}).get("out", []) if e["rel"] == "blocks_release"
+        }
         ts = now()
         accepted = next((h for h in reversed(item["history"]) if h.get("state") == "accepted"), {})
         # The iteration is shared; the requester, their words, refs and links stay on the
@@ -2062,6 +2211,13 @@ class Intake:
             it = self.data.get(a.iteration)
             if it["kind"] != "iteration":
                 raise IntakeError(f"{a.iteration} is a {it['kind']}, not an iteration", "usage")
+            if it["id"] in blocked_release_ids:
+                raise IntakeError(
+                    f"self-deadlock: {label(ident(item))} blocks_release {label(it)} and cannot start onto the "
+                    f"same iteration (the iteration could never reach released); start a separate sub-iteration "
+                    f"with `--key <sub-id>` instead, or unlink `blocks_release` first",
+                    "invalid",
+                )
             for attempt in range(RETRIES):
                 cur = self.data.get(it["id"])
                 sources = list(cur["data"].get("sources", []))
@@ -2073,6 +2229,13 @@ class Intake:
                 except DataError as exc:
                     if exc.exit_code != 3 or attempt == RETRIES - 1:
                         raise
+        if it["id"] in blocked_release_ids:
+            raise IntakeError(
+                f"self-deadlock: {label(ident(item))} blocks_release {label(it)} and cannot start onto the "
+                f"same iteration (the iteration could never reach released); start a separate sub-iteration "
+                f"with `--key <sub-id>` instead, or unlink `blocks_release` first",
+                "invalid",
+            )
         self.data.link(item["_id"], "led_to", it["id"])
 
         def fn(cur):
@@ -2329,7 +2492,10 @@ class Intake:
         by = (getattr(a, "by", None) or "").strip()
         if not by:
             raise IntakeError("prep-apply needs --by", "usage")
-        item, _ = self.load(a.id)
+        rec = self.data.get(a.id)
+        if rec["kind"] != "intake":
+            raise IntakeError(f"{a.id} is a {rec['kind']}, not an intake item")
+        item, _ = normalize(rec)
         state = prep_state(item)
         if state != "fresh":
             raise IntakeError(f"{label(ident(item))} has a {state} prep; process the item again before applying it",
@@ -2383,6 +2549,8 @@ class Intake:
             if rel == "depends_on" and linked["kind"] == "intake" and self._has_dep_path(linked["id"], item["_id"]):
                 raise IntakeError(f"dependency cycle: {label(linked)} already depends on {label(ident(item))}",
                                   "invalid")
+            if rel == "blocks_release":
+                self._check_no_release_self_deadlock(item, rec, linked)
         if kind_change and item["status"] not in EDITABLE:
             raise IntakeError(f"{label(ident(item))} is {item['status']}; its kind cannot be corrected", "state")
 
