@@ -146,13 +146,31 @@ def _intake(db: Any, project: str | None, full: bool, keep: set) -> dict:
 
 
 def _iterations(db: Any, project: str | None) -> list[dict]:
-    out = []
+    open_recs = []
     for rec in db.q(kind="iteration"):
         data = rec.get("data") or {}
         if data.get("status") in CLOSED_ITERATIONS or (project and data.get("project") not in (None, project)):
             continue
-        out.append({"id": rec["id"], "alias": rec.get("alias"), "number": rec.get("number"),
-                    "title": data.get("title"), "status": data.get("status"), "phase": data.get("phase")})
+        open_recs.append(rec)
+    pre_by_iter = intake.collect_pre_release_for_iterations(db, open_recs) if open_recs else {}
+    out = []
+    for rec in open_recs:
+        data = rec.get("data") or {}
+        row = {"id": rec["id"], "alias": rec.get("alias"), "number": rec.get("number"),
+               "title": data.get("title"), "status": data.get("status"), "phase": data.get("phase")}
+        pre = pre_by_iter.get(rec["id"])
+        if pre and (pre["open_hard"] or pre["open_soft"]):
+            row["pre_release"] = {
+                "hard_open": len(pre["open_hard"]),
+                "soft_open": len(pre["open_soft"]),
+                "unconfirmed": len(pre["unconfirmed"]),
+                "items": [
+                    {k: i[k] for k in ("number", "full_number", "alias", "id", "title", "status", "mode",
+                                       "confirmed", "trigger") if k in i}
+                    for i in (*pre["open_hard"], *pre["open_soft"])
+                ],
+            }
+        out.append(row)
     return out
 
 

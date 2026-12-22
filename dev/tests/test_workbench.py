@@ -168,6 +168,28 @@ class StatusTests(WorkbenchCase):
             self.env = env
             self.fails("status", code=2, error="usage")
 
+    def test_status_surfaces_open_pre_release_items_and_dashboard_compat(self):
+        """[IN-4ad0a35f] `status` surfaces open pre-release counts/items on iterations without breaking dashboard/render."""
+        self.seed()
+        it = [i for i in self.ok("status")["iterations"] if i["title"] == "Iteration one"][0]
+        hard = self.add("pr-h1", "Run prod migration", "manual", "--priority", "P1", "--blocks-release", it["alias"])
+        soft = self.add("pr-s1", "Add CLS dashboard", "manual", "--priority", "P2", "--pre-release", it["alias"])
+        closed = self.add("pr-h2", "Done check", "manual", "--kind", "chore", "--blocks-release", it["alias"])
+        self.ok("intake", "decide", closed["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("intake", "complete", closed["alias"], "--by", "alice", "--result", "ok")
+
+        snap = self.ok("status")
+        [it_row] = snap["iterations"]
+        pre = it_row["pre_release"]
+        self.assertEqual((pre["hard_open"], pre["soft_open"], pre["unconfirmed"]), (1, 1, 1))
+        self.assertEqual([i["alias"] for i in pre["items"]], [hard["alias"], soft["alias"]])
+        self.assertEqual([i["mode"] for i in pre["items"]], ["hard", "soft"])
+        # Dashboard projection and workbench render stay completely compatible.
+        dash = self.ok("status", "--view", "dashboard")
+        self.assertEqual(dash["warnings"], [])
+        rendered = self.ok("workbench", "render")
+        self.assertTrue(Path(rendered["path"]).is_file())
+
 
     def test_wb_ac17_the_open_intake_list_is_capped_unless_full(self):
         """[WB.AC17] counts cover every item; 25 per state are listed, plus those a run or decision names."""

@@ -100,8 +100,9 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | `callbacks list/emit …` | declarative post-lifecycle callbacks (`notify` -> handoff draft, internal `loop` / `unblock` hooks) |
 | `hitl route --type …` | channel-agnostic HITL routing (who to contact, where, fallback chain, quiet hours & cooldowns) |
 | `handoff draft/list/show/edit/reject/defer/send …` | human-gated outbound handoff drafts (G1 trust-zone scan, G2 allowlist, G3 `--confirm` + `--sha256`, G4 idempotent receipt) |
-| `gate check --evidence FILE [--phase P]` | check a phase's gates against an evidence file; writes nothing |
-| `gate advance <iteration> --phase P --evidence FILE --by WHO [--rework-reason R]` | check, then record the phase and work-item status on the iteration |
+| `gate check --evidence FILE [--phase P]` | check a phase's gates against an evidence file (and pre-release intake links for `merged`/`released`/`completed`); writes nothing |
+| `gate advance <iteration> --phase P --evidence FILE --by WHO [--rework-reason R]` | check, then record the phase and work-item status on the iteration (blocks `released`/`completed` on open `blocks_release` intake items; warns on `warns_release` and at `merged`) |
+| `gate pre-release <iteration>` | list hard (`blocks_release`) and soft (`warns_release`) pre-release intake items and open counts for an iteration; writes nothing |
 | `test select\|run\|record\|status\|policy\|trigger …` | select/run/record/check work-item tests, check full-suite policy, or print scheduled full-suite trigger setup (`agent-cron` default; `launchd`/`cron`/`manual` optional, print-only; [docs/tests.md](docs/tests.md)) |
 | `ports list`, `ports preflight <service>`, `ports run <service>` | dev server ports: validate and show them, pick a free one before starting, or pick and start ([docs/ports.md](docs/ports.md)) |
 | `lease acquire/renew/release/release-all/preempt/check/status/migrate …` | advisory leases on scarce shared resources, such as a singleton dev server; busy exits 3 ([docs/ports.md](docs/ports.md)) |
@@ -116,7 +117,7 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | task | `task` | `parent`, `status`, `external_refs`, `acceptance`, `repos` |
 | decision | `decision` | `status`, `type`, `scope`, `repos`, `question`, `recommendation`, `decision`, `decided_by`, `user_words`; linked `applies_to` |
 
-Links: intake `led_to` iteration; intake `derived_from` intake/iteration/task/decision; intake `depends_on` intake/iteration/task; intake `relates`; decision `applies_to` iteration or task; `supersedes`; `revises`; decision `conflicts_with` decision; `duplicate_of`.
+Links: intake `led_to` iteration; intake `derived_from` intake/iteration/task/decision; intake `depends_on` intake/iteration/task; intake `relates`; intake `blocks_release` iteration (hard release gate); intake `warns_release` iteration (soft release reminder); decision `applies_to` iteration or task; `supersedes`; `revises`; decision `conflicts_with` decision; `duplicate_of`.
 
 ## Data access
 

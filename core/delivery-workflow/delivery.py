@@ -113,6 +113,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="parent intake, iteration, task or decision this came from (repeatable)")
     s.add_argument("--depends-on", action="append", metavar="REF",
                    help="intake, iteration or task that must finish before this is ready (repeatable)")
+    s.add_argument("--blocks-release", action="append", metavar="ITERATION",
+                   help="iteration whose release this item hard-blocks until resolved (repeatable)")
+    s.add_argument("--warns-release", action="append", metavar="ITERATION",
+                   help="iteration where this item emits a soft release reminder until resolved (repeatable)")
+    s.add_argument("--pre-release", action="append", metavar="ITERATION",
+                   help="iteration this pre-release item applies to; mode chosen by --pre-release-mode (repeatable)")
+    s.add_argument("--pre-release-mode", choices=intake.PRE_RELEASE_MODES, default=None,
+                   help="mode for --pre-release: auto (default, requires confirmation), hard (blocks_release), "
+                        "or soft (warns_release)")
     s.add_argument("--subject-version", help="subject commit or loome fingerprint (used for regression detection)")
     s.add_argument("--bucket", choices=intake.BUCKETS, help="queue bucket (default: telemetry for telemetry source, else work)")
     s.add_argument("--channel-origin", help="JSON (or @file) structured channel origin envelope (kept private on intake)")
@@ -137,6 +146,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reason-code", choices=intake.REASON_CODES,
                    help="only items closed with this structured reason, in any state, e.g. cannot_reproduce: "
                         "bugs declined automatically because the repro run could not reproduce them")
+    s.add_argument("--pre-release", metavar="ITERATION",
+                   help="only pre-release items (blocks_release or warns_release) linked to this iteration")
 
     s = _intake_sub("next", help="top ready auto-start item for immediate or idle pickup, or null")
     s.add_argument("--assignee", action="append", help="only items assigned to this username (repeatable)")
@@ -415,6 +426,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--root", action="append", help="checkout of the repository the tests ran in, to compare "
                                   "the test run with (default: the current directory); `<repo>=<checkout>` per "
                                   "repo, repeatable")
+    s = gsub.add_parser("pre-release", help="list hard and soft pre-release intake items for an iteration; writes nothing")
+    s.add_argument("iteration", help="iteration reference (number, alias or ID)")
 
     s = sub.add_parser("tasks", help="the tasks of an iteration (records whose parent is it)")
     s.add_argument("iteration")
@@ -1058,6 +1071,33 @@ def read_payload(value):
         raise intake.IntakeError(f"payload is not valid JSON: {exc}", "usage")
 
 
+def _check_gate_pre_release(db: data_mod.Data, evidence_path: str, phase: str) -> tuple[dict | None, list[str]]:
+    """Evaluate pre-release intake gates during `gate check` when the iteration exists in the store."""
+    if phase not in gates.PRE_RELEASE_PHASES:
+        return None, []
+    rid = gates.read_evidence(evidence_path).get("requirement_id")
+    if not rid:
+        return None, []
+    try:
+        it = db.get(rid)
+    except data_mod.DataError as exc:
+        if exc.code in ("uninitialized", "not_found", "ambiguous"):
+            return None, []
+        raise
+    if it.get("kind") != "iteration":
+        return None, []
+    pre = intake.collect_pre_release_items(db, it)
+    block_msg, pre_warns = gates.check_pre_release(phase, pre)
+    if block_msg:
+        full_block = f"BLOCK {phase}: {block_msg}"
+        sys.stderr.write(full_block + "\n")
+        for w in pre_warns:
+            sys.stderr.write(w + "\n")
+        extra = {"pre_release": pre, **({"warnings": pre_warns} if pre_warns else {})}
+        raise gates.GateError("gate", full_block, extra=extra)
+    return pre, pre_warns
+
+
 def advance(conf, db, a):
     store = db.get(a.iteration)
     if store["kind"] != "iteration":
@@ -1069,6 +1109,8 @@ def advance(conf, db, a):
     gates.next_state(current, a.phase, a.rework_reason)
     rework = a.phase == "implementing" and gates.PHASES.index(current) > gates.PHASES.index("implementing")
     message = None
+    pre_release = None
+    pre_warns: list[str] = []
     if not rework:
         if not a.evidence:
             raise intake.IntakeError("--evidence is required to advance", "usage")
@@ -1126,6 +1168,18 @@ def advance(conf, db, a):
                 names = ", ".join(data_mod.label(r) for r in still_open)
                 raise gates.GateError("gate", f"BLOCK {a.phase}: {open_type} decisions linked to "
                                               f"{data_mod.label(store)} are still proposed: {names}")
+        if a.phase in gates.PRE_RELEASE_PHASES:
+            pre_release = intake.collect_pre_release_items(db, store)
+            block_msg, pre_warns = gates.check_pre_release(a.phase, pre_release)
+            if block_msg:
+                full_block = f"BLOCK {a.phase}: {block_msg}"
+                sys.stderr.write(full_block + "\n")
+                for w in pre_warns:
+                    sys.stderr.write(w + "\n")
+                extra = {"pre_release": pre_release, **({"warnings": pre_warns} if pre_warns else {})}
+                raise gates.GateError("gate", full_block, extra=extra)
+            for w in pre_warns:
+                sys.stderr.write(w + "\n")
     status, stage = gates.STATUS[a.phase]
     entry = {"phase": a.phase, "at": intake.now(), "by": a.by}
     if a.evidence:
@@ -1138,6 +1192,10 @@ def advance(conf, db, a):
     rec = out["record"]
     res = {**data_mod.numbers(rec), "id": rec["id"], "alias": rec["alias"], "phase": a.phase,
            "status": status, "verifying_stage": stage, "check": message}
+    if pre_warns:
+        res["notes"] = pre_warns
+    if pre_release and (pre_release["hard"] or pre_release["soft"]):
+        res["pre_release"] = pre_release
     ev_name = f"iteration.{a.phase}"
     sr = cfg.state_root()
     if sr is not None and ev_name in callbacks_mod.EVENTS:
@@ -1148,7 +1206,7 @@ def advance(conf, db, a):
         cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, iteration_rec=full_rec, context=adv_ctx)
         if cb_res.get("fired"):
             res["callbacks"] = cb_res["fired"]
-    return res
+    return res, pre_warns
 
 
 def checkout(a) -> Path:
@@ -1514,13 +1572,36 @@ def run(a):
     warnings = []
     if a.cmd in pure.COMMANDS:
         return pure.run_pure(a.cmd, read_payload(a.payload)), warnings
+    if a.cmd == "gate" and a.gcmd == "pre-release":
+        pre = intake.collect_pre_release_items(data_mod.Data(a.db), a.iteration)
+        return {
+            **pre,
+            "summary": {
+                "hard_total": len(pre["hard"]),
+                "hard_open": len(pre["open_hard"]),
+                "soft_total": len(pre["soft"]),
+                "soft_open": len(pre["open_soft"]),
+                "unconfirmed": len(pre["unconfirmed"]),
+                "release_blocked": bool(pre["open_hard"]),
+            },
+        }, warnings
     if a.cmd == "gate" and a.gcmd == "check":
-        ok, message, _ = gates.check(a.evidence, a.phase, resolve=acceptance.resolver(a.config, a.db),
-                                 runs=testing.RunLookup.open(a.config, a.db), here=a.root)
-        sys.stderr.write(message + "\n")
+        ok, message, phase = gates.check(a.evidence, a.phase, resolve=acceptance.resolver(a.config, a.db),
+                                         runs=testing.RunLookup.open(a.config, a.db), here=a.root)
         if not ok:
+            sys.stderr.write(message + "\n")
             raise gates.GateError("gate", message)
-        return {"pass": True, "message": message}, warnings
+        pre_release, pre_warns = _check_gate_pre_release(data_mod.Data(a.db), a.evidence, phase)
+        sys.stderr.write(message + "\n")
+        for w in pre_warns:
+            sys.stderr.write(w + "\n")
+        warnings.extend(pre_warns)
+        out = {"pass": True, "message": message}
+        if pre_warns:
+            out["notes"] = pre_warns
+        if pre_release and (pre_release["hard"] or pre_release["soft"]):
+            out["pre_release"] = pre_release
+        return out, warnings
     if a.cmd == "personal-main":
         repo_path = personal_main.resolve_repo(a.repo)
         pm_conf = cfg.load(a.config, cwd=repo_path)
@@ -1628,7 +1709,9 @@ def run(a):
         warnings.extend(out.get("warnings") or [])
         return out, warnings
     if a.cmd == "gate":
-        return advance(conf, db, a), warnings
+        out, adv_warns = advance(conf, db, a)
+        warnings.extend(adv_warns)
+        return out, warnings
     if a.cmd == "test":
         out = test_command(conf, db, a)
         if a.tcmd == "run" and not out.get("counts"):
@@ -2009,6 +2092,7 @@ def run(a):
                 res["callbacks"] = fired
         if res.get("status") == "accepted":
             wake_files.drop(sr, f"intake-{res.get('id')}")  # best effort: the tick may start it
+        warnings.extend(q.notes)
         if do_sync:
             raw_tel = (a.source == "telemetry" and not res.get("regressed")
                        and res.get("status") not in PROMOTED_INTAKE_STATES)
@@ -2023,6 +2107,7 @@ def run(a):
             bucket=a.bucket, view=a.view, sources_filter=a.source,
             open_hitl=open_intake_hitl(sr) if a.view == "decide" else None, reason_code=a.reason_code,
             repro_cannot=repro_cannot(conf, sr) if a.view == "decide" else None,
+            pre_release=a.pre_release,
         )
         if q.held:
             warnings.append(f"{len(q.held)} bug(s) left out until the autopilot has tried to reproduce them: "

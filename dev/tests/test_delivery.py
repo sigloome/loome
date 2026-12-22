@@ -1135,5 +1135,339 @@ class PureAndConfigTests(DeliveryTestCase):
         self.ok("intake", "add", "--source", "tapd", "--ref", "bug:1", "--title", "via install", script=installed)
 
 
+class PreReleaseGatesTests(DeliveryTestCase):
+    """[IN-4ad0a35f] Pre-release hard (`blocks_release`) and soft (`warns_release`) intake gates."""
+
+    def run_cli_full(self, *args, cwd=None):
+        proc = subprocess.run([sys.executable, "-B", str(DELIVERY), *args], cwd=cwd or self.repo,
+                              env=self.env, capture_output=True, text=True)
+        env = json.loads(proc.stdout.strip().splitlines()[-1])
+        return proc.returncode, env, proc.stderr
+
+    def make_iteration(self, key="1.1.2", title="Release 1.1.2", phase="selected", status="ready"):
+        self.data_cli("init")
+        return self.data_cli(
+            "add", "iteration", "--title", title, "--status", status,
+            "--set", f"phase={phase}", "--set", f"legacy={json.dumps([key])}", "--set", "project=demo",
+        )["record"]
+
+    def make_merged_evidence(self, key, phase, *, merge_commit, run_alias, name="gate-evidence.json"):
+        passed = lambda **kw: {"status": "passed", "evidence": "verified", **kw}
+        items = {
+            "tests": passed(runs=[run_alias]),
+            "review": passed(),
+            "specs": passed(),
+            "render": passed(no_ui_reason="backend only"),
+            "design_check": passed(no_ui_reason="backend only"),
+            "proposals": passed(no_ui_reason="backend only"),
+            "test_deploy": passed(),
+            "human_acceptance": passed(person="alice", confirmed_at="2026-12-20T10:00:00Z"),
+            "merge": passed(commit=merge_commit, target="main"),
+            "production": passed(),
+            "documents_delivered": passed(),
+            "requirements_synced": passed(),
+        }
+        body = {"requirement_id": key, "phase": phase, "branches": ["main"], "evidence": items}
+        path = self.repo / "local" / "requirements" / key / name
+        write_json(path, body)
+        return path
+
+    def test_add_explicit_hard_and_soft_and_validation(self):
+        """[IN-4ad0a35f] Explicit --blocks-release, --warns-release, --pre-release-mode hard/soft, validation & privacy."""
+        it = self.make_iteration("1.1.2")
+        dec = self.data_cli("add", "decision", "--title", "D-1", "--status", "decided", "--project", "demo")["record"]
+
+        # Validation failures do not create intake records.
+        self.fails("intake", "add", "--source", "manual", "--ref", "bad-target", "--title", "bad",
+                   "--blocks-release", dec["alias"], error="usage")
+        self.fails("intake", "add", "--source", "manual", "--ref", "bad-both", "--title", "bad",
+                   "--blocks-release", "1.1.2", "--warns-release", "1.1.2", error="usage")
+        self.fails("intake", "add", "--source", "manual", "--ref", "bad-mode", "--title", "bad",
+                   "--pre-release-mode", "hard", error="usage")
+        self.assertEqual(self.ok("intake", "list"), [])
+
+        # Explicit hard & soft flags confirm immediately with zero confirmation warnings.
+        rc, env, _ = self.run_cli_full(
+            "intake", "add", "--source", "manual", "--ref", "h1", "--title", "Run DDL migration",
+            "--priority", "P1", "--blocks-release", "1.1.2",
+        )
+        self.assertEqual(rc, 0, env)
+        self.assertEqual(env["warnings"], [])
+        self.assertEqual([r["id"] for r in env["data"]["blocks_release"]], [it["id"]])
+        self.assertNotIn("pre_release_confirm", env["data"])
+        shown_h = self.ok("intake", "show", env["data"]["alias"])
+        self.assertEqual(shown_h["pre_release_mode_source"], "explicit")
+        self.assertIs(shown_h["pre_release_mode_confirmed"], True)
+        self.assertEqual([r["id"] for r in shown_h["blocks_release"]], [it["id"]])
+
+        rc, env_s, _ = self.run_cli_full(
+            "intake", "add", "--source", "manual", "--ref", "s1", "--title", "Build CLS dashboard",
+            "--priority", "P2", "--warns-release", "1.1.2",
+        )
+        self.assertEqual(rc, 0, env_s)
+        self.assertEqual(env_s["warnings"], [])
+        self.assertEqual([r["id"] for r in env_s["data"]["warns_release"]], [it["id"]])
+
+        # --pre-release with explicit hard/soft mode confirms immediately.
+        ex_h = self.add("h2", "Check submodule gitignore", "manual", "--pre-release", "1.1.2",
+                        "--pre-release-mode", "hard")
+        ex_s = self.add("s2", "Update release notes", "manual", "--pre-release", "1.1.2",
+                        "--pre-release-mode", "soft")
+        self.assertEqual([r["id"] for r in ex_h["blocks_release"]], [it["id"]])
+        self.assertEqual([r["id"] for r in ex_s["warns_release"]], [it["id"]])
+        self.assertNotIn("pre_release_confirm", ex_h)
+        self.assertNotIn("pre_release_confirm", ex_s)
+
+        # Privacy boundary: project export never leaks blocks_release/warns_release links.
+        proj_export = self.tmp / "proj.jsonl"
+        user_export = self.tmp / "user.jsonl"
+        self.data_cli("export", "--project", "demo", "--out", str(proj_export))
+        self.data_cli("export", "--user", "--out", str(user_export))
+        proj_text = proj_export.read_text(encoding="utf-8")
+        user_text = user_export.read_text(encoding="utf-8")
+        self.assertNotIn("blocks_release", proj_text)
+        self.assertNotIn("warns_release", proj_text)
+        self.assertIn("blocks_release", user_text)
+        self.assertIn("warns_release", user_text)
+
+    def test_add_auto_mode_classification_and_confirmation(self):
+        """[IN-4ad0a35f] --pre-release auto classifies structurally, emits pre_release_confirm + warning, and confirms via link."""
+        it = self.make_iteration("1.1.2")
+
+        # P1 -> hard (blocks_release), unconfirmed.
+        rc, env_p1, _ = self.run_cli_full(
+            "intake", "add", "--source", "manual", "--ref", "auto-p1", "--title", "Verify prod secret",
+            "--priority", "P1", "--pre-release", "1.1.2",
+        )
+        self.assertEqual(rc, 0, env_p1)
+        conf_p1 = env_p1["data"]["pre_release_confirm"]
+        self.assertEqual((conf_p1["mode"], conf_p1["rel"], conf_p1["needs_confirmation"]),
+                         ("hard", "blocks_release", True))
+        self.assertIn("warns_release", conf_p1["how_to_switch"])
+        self.assertIn("blocks_release", conf_p1["how_to_confirm"])
+        self.assertTrue(any("confirm" in w and "blocks_release" in w for w in env_p1["warnings"]), env_p1["warnings"])
+        shown = self.ok("intake", "show", env_p1["data"]["alias"])
+        self.assertEqual(shown["pre_release_mode_source"], "auto")
+        self.assertIs(shown["pre_release_mode_confirmed"], False)
+
+        # P2 -> soft (warns_release), unconfirmed.
+        rc, env_p2, _ = self.run_cli_full(
+            "intake", "add", "--source", "manual", "--ref", "auto-p2", "--title", "Add monitoring panel",
+            "--priority", "P2", "--pre-release", "1.1.2", "--pre-release-mode", "auto",
+        )
+        self.assertEqual(rc, 0, env_p2)
+        conf_p2 = env_p2["data"]["pre_release_confirm"]
+        self.assertEqual((conf_p2["mode"], conf_p2["rel"], conf_p2["needs_confirmation"]),
+                         ("soft", "warns_release", True))
+        self.assertTrue(any("warns_release" in w for w in env_p2["warnings"]))
+
+        # Unprioritized bug -> hard; unprioritized chore -> soft.
+        auto_bug = self.add("auto-bug", "Race on release", "manual", "--kind", "bug", "--pre-release", "1.1.2")
+        auto_chore = self.add("auto-chore", "Clean temp notes", "manual", "--kind", "chore", "--pre-release", "1.1.2")
+        self.assertEqual(auto_bug["pre_release_confirm"]["mode"], "hard")
+        self.assertEqual(auto_chore["pre_release_confirm"]["mode"], "soft")
+
+        # Confirming the same relation via `intake link` flips confirmed -> True without changing edges.
+        confirmed = self.ok("intake", "link", env_p1["data"]["alias"], "blocks_release", it["alias"])
+        self.assertIs(confirmed["confirmed"], True)
+        self.assertEqual(confirmed["mode"], "hard")
+        self.assertNotIn("replaced_rel", confirmed)
+        shown_after = self.ok("intake", "show", env_p1["data"]["alias"])
+        self.assertIs(shown_after["pre_release_mode_confirmed"], True)
+        self.assertEqual(shown_after["pre_release_mode_source"], "explicit")
+
+    def test_add_trigger_without_pre_release_emits_hint(self):
+        """[IN-4ad0a35f] --trigger without a pre-release link emits non-breaking pre_release_hint and warning."""
+        self.make_iteration("1.1.2")
+        rc, env, _ = self.run_cli_full(
+            "intake", "add", "--source", "manual", "--ref", "tr1", "--title", "Check .gitignore submodule",
+            "--priority", "P1", "--trigger", "1.1.2 发版前",
+        )
+        self.assertEqual(rc, 0, env)
+        hint = env["data"]["pre_release_hint"]
+        self.assertEqual((hint["suggested_mode"], hint["suggested_rel"]), ("hard", "blocks_release"))
+        self.assertEqual(hint["trigger"], "1.1.2 发版前")
+        self.assertIn("intake link", hint["how_to_link"])
+        self.assertTrue(any("pre-release" in w for w in env["warnings"]), env["warnings"])
+
+        # With an explicit pre-release link, no hint is emitted.
+        rc2, env2, _ = self.run_cli_full(
+            "intake", "add", "--source", "manual", "--ref", "tr2", "--title", "Linked check",
+            "--priority", "P1", "--trigger", "1.1.2 发版前", "--blocks-release", "1.1.2",
+        )
+        self.assertEqual(rc2, 0, env2)
+        self.assertNotIn("pre_release_hint", env2["data"])
+        self.assertEqual(env2["warnings"], [])
+
+    def test_link_swaps_blocks_and_warns_cleanly_and_prep_apply(self):
+        """[IN-4ad0a35f] intake link swaps blocks_release <-> warns_release cleanly without duplicate edges."""
+        it = self.make_iteration("1.1.2")
+        item = self.add("sw1", "Confirm privacy notice", "manual", "--priority", "P2", "--pre-release", "1.1.2")
+        self.assertEqual([r["id"] for r in item["warns_release"]], [it["id"]])
+
+        # Switch soft -> hard: automatically unlinks warns_release and reports replaced_rel.
+        sw = self.ok("intake", "link", item["alias"], "blocks_release", "1.1.2")
+        self.assertEqual((sw["rel"], sw["mode"], sw["replaced_rel"], sw["confirmed"]),
+                         ("blocks_release", "hard", "warns_release", True))
+        shown = self.ok("intake", "show", item["alias"])
+        self.assertEqual([r["id"] for r in shown["blocks_release"]], [it["id"]])
+        self.assertNotIn("warns_release", shown)
+
+        # Switch hard -> soft.
+        sw2 = self.ok("intake", "link", item["alias"], "warns_release", "1.1.2")
+        self.assertEqual((sw2["rel"], sw2["mode"], sw2["replaced_rel"], sw2["confirmed"]),
+                         ("warns_release", "soft", "blocks_release", True))
+        shown2 = self.ok("intake", "show", item["alias"])
+        self.assertEqual([r["id"] for r in shown2["warns_release"]], [it["id"]])
+        self.assertNotIn("blocks_release", shown2)
+
+        # Unlink removes the pre-release relation.
+        self.assertTrue(self.ok("intake", "unlink", item["alias"], "warns_release", "1.1.2")["changed"])
+        shown3 = self.ok("intake", "show", item["alias"])
+        self.assertNotIn("warns_release", shown3)
+
+        # prep-record / prep-apply supports blocks_release/warns_release and rejects conflicting same target.
+        bad_prep = {"type": "digest_only", "summary": "both", "digest": {"blocks_release": ["1.1.2"],
+                                                                          "warns_release": ["1.1.2"]}}
+        bad_file = self.tmp / "bad-prep.json"
+        write_json(bad_file, bad_prep)
+        self.fails("intake", "prep-record", item["alias"], "--data", f"@{bad_file}", "--by", "agent", error="usage")
+
+        good_prep = {"type": "digest_only", "summary": "hard gate", "digest": {"blocks_release": ["1.1.2"]}}
+        good_file = self.tmp / "good-prep.json"
+        write_json(good_file, good_prep)
+        self.ok("intake", "prep-record", item["alias"], "--data", f"@{good_file}", "--by", "agent")
+        applied = self.ok("intake", "prep-apply", item["alias"], "--by", "alice")
+        self.assertIn("link blocks_release 1.1.2", applied["applied"])
+        self.assertEqual([r["id"] for r in self.ok("intake", "show", item["alias"])["blocks_release"]], [it["id"]])
+
+    def test_list_pre_release_and_gate_pre_release(self):
+        """[IN-4ad0a35f] intake list --pre-release and gate pre-release inspect hard/soft/open/closed items."""
+        self.make_iteration("1.1.2")
+        open_hard = self.add("lp-h1", "Open hard migration", "manual", "--priority", "P1", "--blocks-release", "1.1.2")
+        done_hard = self.add("lp-h2", "Done hard check", "manual", "--kind", "chore", "--blocks-release", "1.1.2")
+        self.ok("intake", "decide", done_hard["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("intake", "complete", done_hard["alias"], "--by", "alice", "--result", "migrated")
+        open_soft = self.add("lp-s1", "Open soft dashboard", "manual", "--priority", "P2", "--pre-release", "1.1.2")
+        self.add("lp-other", "Unrelated item", "manual")
+
+        listed = self.ok("intake", "list", "--pre-release", "1.1.2")
+        self.assertEqual([i["alias"] for i in listed], [open_hard["alias"], open_soft["alias"], done_hard["alias"]])
+        by_alias = {i["alias"]: i for i in listed}
+        self.assertEqual((by_alias[open_hard["alias"]]["mode"], by_alias[open_hard["alias"]]["open"],
+                          by_alias[open_hard["alias"]]["confirmed"]), ("hard", True, True))
+        self.assertEqual((by_alias[open_soft["alias"]]["mode"], by_alias[open_soft["alias"]]["open"],
+                          by_alias[open_soft["alias"]]["confirmed"]), ("soft", True, False))
+        self.assertEqual((by_alias[done_hard["alias"]]["mode"], by_alias[done_hard["alias"]]["open"]),
+                         ("hard", False))
+
+        inspect = self.ok("gate", "pre-release", "1.1.2")
+        self.assertEqual(inspect["summary"], {
+            "hard_total": 2, "hard_open": 1, "soft_total": 1, "soft_open": 1,
+            "unconfirmed": 1, "release_blocked": True,
+        })
+        self.assertEqual([i["alias"] for i in inspect["open_hard"]], [open_hard["alias"]])
+        self.assertEqual([i["alias"] for i in inspect["open_soft"]], [open_soft["alias"]])
+        self.assertEqual([i["alias"] for i in inspect["unconfirmed"]], [open_soft["alias"]])
+
+    def test_gate_check_and_advance_merged_and_released_lifecycle(self):
+        """[IN-4ad0a35f] merged warns both hard+soft; released/completed block on open hard & warn on open soft."""
+        self.make_iteration("1.1.2", phase="accepted", status="verifying")
+        run_alias = self.green_run(branch="main", requirement="1.1.2")
+        merge_commit = subprocess.run(
+            ["git", "rev-parse", "main"], cwd=self.repo, env=self.env, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+        hard1 = self.add("gr-h1", "Apply INSTANT DDL migration", "manual", "--priority", "P1",
+                         "--trigger", "1.1.2 上线前", "--blocks-release", "1.1.2")
+        hard2 = self.add("gr-h2", "Check .gitignore submodule", "manual", "--kind", "chore", "--priority", "P1",
+                         "--blocks-release", "1.1.2")
+        soft1 = self.add("gr-s1", "Configure CLS dashboard", "manual", "--priority", "P2",
+                         "--pre-release", "1.1.2")
+
+        ev_merged = self.make_merged_evidence("1.1.2", "merged", merge_commit=merge_commit,
+                                              run_alias=run_alias, name="merged.json")
+        ev_released = self.make_merged_evidence("1.1.2", "released", merge_commit=merge_commit,
+                                                run_alias=run_alias, name="released.json")
+        ev_completed = self.make_merged_evidence("1.1.2", "completed", merge_commit=merge_commit,
+                                                 run_alias=run_alias, name="completed.json")
+
+        # 1. `merged` does NOT block, but warns loudly about BOTH open hard and open soft + unconfirmed.
+        rc, env_mc, stderr_mc = self.run_cli_full("gate", "check", "--evidence", str(ev_merged))
+        self.assertEqual(rc, 0, env_mc)
+        self.assertIn("PASS merged:", stderr_mc)
+        self.assertIn(hard1["alias"], stderr_mc)
+        self.assertIn(soft1["alias"], stderr_mc)
+        self.assertTrue(any("blocks_release" in w and hard1["alias"] in w for w in env_mc["warnings"]))
+        self.assertTrue(any("warns_release" in w and soft1["alias"] in w for w in env_mc["warnings"]))
+        self.assertTrue(any("unconfirmed" in w and soft1["alias"] in w for w in env_mc["warnings"]))
+        self.assertEqual(len(env_mc["data"]["pre_release"]["open_hard"]), 2)
+
+        rc, env_ma, stderr_ma = self.run_cli_full(
+            "gate", "advance", "1.1.2", "--phase", "merged", "--evidence", str(ev_merged), "--by", "agent",
+        )
+        self.assertEqual(rc, 0, env_ma)
+        self.assertEqual(env_ma["data"]["phase"], "merged")
+        self.assertIn(hard1["alias"], stderr_ma)
+        self.assertTrue(env_ma["warnings"])
+        self.assertTrue(env_ma["data"]["notes"])
+
+        # 2. `released` HARD BLOCKS on open blocks_release items (both gate check and gate advance).
+        rc, env_rc, stderr_rc = self.run_cli_full("gate", "check", "--evidence", str(ev_released))
+        self.assertEqual(rc, 1, env_rc)
+        self.assertEqual(env_rc["error"]["code"], "gate")
+        self.assertIn("BLOCK released", stderr_rc)
+        self.assertNotIn("PASS released", stderr_rc)
+        self.assertIn(hard1["alias"], env_rc["error"]["message"])
+        self.assertIn("1.1.2 上线前", env_rc["error"]["message"])
+        self.assertEqual(len(env_rc["error"]["pre_release"]["open_hard"]), 2)
+
+        rc, env_ra, stderr_ra = self.run_cli_full(
+            "gate", "advance", "1.1.2", "--phase", "released", "--evidence", str(ev_released), "--by", "agent",
+        )
+        self.assertEqual(rc, 1, env_ra)
+        self.assertEqual(env_ra["error"]["code"], "gate")
+        self.assertIn("BLOCK released", stderr_ra)
+        self.assertEqual(self.data_cli("get", "1.1.2")["data"]["phase"], "merged")
+
+        # 3. Complete hard2 -> done, and link hard1 to a work item that is still in_progress -> STILL BLOCKS!
+        self.ok("intake", "decide", hard2["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("intake", "complete", hard2["alias"], "--by", "alice", "--result", "checked .gitignore")
+        self.ok("intake", "decide", hard1["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        started = self.ok("intake", "start", hard1["alias"], "--key", "ddl-sub", "--by", "alice")
+        self.data_cli("update", started["iteration"]["alias"], "--status", "in_progress")
+
+        rc, env_still, _ = self.run_cli_full("gate", "check", "--evidence", str(ev_released))
+        self.assertEqual(rc, 1, env_still)
+        self.assertEqual([i["alias"] for i in env_still["error"]["pre_release"]["open_hard"]], [hard1["alias"]])
+
+        # 4. Once hard1's linked work item reaches `released`, `released` gate PASSES while open soft item still WARNS.
+        self.data_cli("update", started["iteration"]["alias"], "--status", "released")
+        rc, env_pass, stderr_pass = self.run_cli_full(
+            "gate", "advance", "1.1.2", "--phase", "released", "--evidence", str(ev_released), "--by", "agent",
+        )
+        self.assertEqual(rc, 0, env_pass)
+        self.assertEqual((env_pass["data"]["phase"], env_pass["data"]["status"]), ("released", "released"))
+        self.assertIn(soft1["alias"], stderr_pass)
+        self.assertTrue(any("warns_release" in w and soft1["alias"] in w for w in env_pass["warnings"]))
+        self.assertEqual(env_pass["data"]["pre_release"]["open_hard"], [])
+        self.assertEqual([i["alias"] for i in env_pass["data"]["pre_release"]["open_soft"]], [soft1["alias"]])
+
+        # 5. Adding a new open hard blocker blocks `completed`; declining it unblocks `completed`.
+        late_hard = self.add("gr-h3", "Verify prod alert", "manual", "--blocks-release", "1.1.2")
+        rc, env_cb, _ = self.run_cli_full(
+            "gate", "advance", "1.1.2", "--phase", "completed", "--evidence", str(ev_completed), "--by", "agent",
+        )
+        self.assertEqual(rc, 1, env_cb)
+        self.assertIn(late_hard["alias"], env_cb["error"]["message"])
+        self.ok("intake", "decide", late_hard["alias"], "--decision", "decline", "--reason", "not needed",
+                "--by", "alice")
+        rc, env_cd, _ = self.run_cli_full(
+            "gate", "advance", "1.1.2", "--phase", "completed", "--evidence", str(ev_completed), "--by", "agent",
+        )
+        self.assertEqual(rc, 0, env_cd)
+        self.assertEqual((env_cd["data"]["phase"], env_cd["data"]["status"]), ("completed", "done"))
+
+
 if __name__ == "__main__":
     unittest.main()

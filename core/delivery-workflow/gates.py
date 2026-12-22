@@ -53,14 +53,18 @@ STATUS = {
     "released": ("released", None), "completed": ("done", None),
 }
 REVIEW_GATES = ("required", "auto")  # a person accepts, or loome does (`delivery.policies.review_gate`)
+PRE_RELEASE_BLOCK_PHASES = ("released", "completed")
+PRE_RELEASE_WARN_PHASES = ("merged",)
+PRE_RELEASE_PHASES = PRE_RELEASE_WARN_PHASES + PRE_RELEASE_BLOCK_PHASES
 TASK_CARD_FIELDS = ("ui_section", "design_ref", "acceptance")
 COMPARE_WORDS = ("对照", "compare against")
 
 
 class GateError(ValueError):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, extra: dict | None = None):
         super().__init__(message)
         self.code = code
+        self.extra = extra or {}
 
 
 def require(condition, message, code="gate"):
@@ -673,3 +677,51 @@ def next_state(current: str, requested: str, rework_reason: str | None) -> None:
         return
     require(PHASES.index(requested) == PHASES.index(current) + 1,
             f"Illegal phase transition {current} -> {requested}; phases advance one at a time", "state")
+
+
+def _pre_release_label(item: dict) -> str:
+    return item.get("full_number") or item.get("number") or item.get("alias") or item.get("id") or "?"
+
+
+def _format_pre_release_item(item: dict) -> str:
+    base = f"{_pre_release_label(item)} ({item.get('status', '?')}): {item.get('title') or ''}".rstrip()
+    trigger = item.get("trigger")
+    return f"{base} [trigger: {trigger}]" if trigger else base
+
+
+def check_pre_release(phase: str, pre_release: dict | None) -> tuple[str | None, list[str]]:
+    """Evaluate pre-release intake gates for `phase` against `collect_pre_release_items` output.
+
+    Returns `(block_message_or_None, warn_lines)`:
+    - `released` / `completed`: open `blocks_release` (hard) items block; open `warns_release` (soft)
+      items emit warnings without blocking.
+    - `merged`: neither blocks, but BOTH open hard and open soft items emit prominent warnings so the
+      agent sees them before merging.
+    - Any open item whose mode is still unconfirmed (`confirmed == False`) also emits a warning.
+    """
+    if not pre_release or phase not in PRE_RELEASE_PHASES:
+        return None, []
+    open_hard = pre_release.get("open_hard") or []
+    open_soft = pre_release.get("open_soft") or []
+    unconfirmed = pre_release.get("unconfirmed") or []
+    warns: list[str] = []
+    block_msg: str | None = None
+
+    if phase in PRE_RELEASE_BLOCK_PHASES:
+        if open_hard:
+            details = "; ".join(_format_pre_release_item(i) for i in open_hard)
+            block_msg = f"open hard pre-release blocker(s) (blocks_release): {details}"
+        for item in open_soft:
+            warns.append(f"WARN pre-release (soft/warns_release): {_format_pre_release_item(item)}")
+    elif phase in PRE_RELEASE_WARN_PHASES:
+        for item in open_hard:
+            warns.append(f"WARN pre-release (hard/blocks_release — will block release): {_format_pre_release_item(item)}")
+        for item in open_soft:
+            warns.append(f"WARN pre-release (soft/warns_release): {_format_pre_release_item(item)}")
+
+    for item in unconfirmed:
+        warns.append(
+            f"WARN pre-release mode unconfirmed for {_pre_release_label(item)} "
+            f"(currently {item.get('mode')}/{item.get('rel')}): confirm hard vs soft via `delivery.py intake link`"
+        )
+    return block_msg, warns

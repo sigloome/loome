@@ -30,9 +30,9 @@ flowchart TD
 | `mr_ready` | `tests`, `review`, `specs`, `render`; each repo's check report and semantic review, in the repo's format | `verifying` (testing) |
 | `test_deployed` | the above plus `design_check`, `proposals`, `test_deploy`: actual test version, entry, pipeline, business scenario | `verifying` (testing) |
 | `accepted` | the above plus the acceptance the [review gate](#review-gate-who-accepts) asks for: `human_acceptance` (`person`, `confirmed_at`, the version) or `agent_acceptance` (`verifier`, `confirmed_at`, the version) | `verifying` (awaiting release) |
-| `merged` | the above plus `merge`: the actual merge and its authorization, with `commit` (what landed on the target); "mergeable" does not count | `verifying` (awaiting release) |
-| `released` | `production`: actual production version, release authorization and check | `released` |
-| `completed` | `production`, `documents_delivered`, `requirements_synced`; nothing unsynced may be reported as done | `done` |
+| `merged` | the above plus `merge`: the actual merge and its authorization, with `commit` (what landed on the target); "mergeable" does not count. Open pre-release intake items (`blocks_release` and `warns_release`) emit `WARN` reminders without blocking | `verifying` (awaiting release) |
+| `released` | `production`: actual production version, release authorization and check. Open `blocks_release` intake items **block** release (`BLOCK released`); open `warns_release` items emit `WARN` reminders without blocking | `released` |
+| `completed` | `production`, `documents_delivered`, `requirements_synced`; nothing unsynced may be reported as done. Open `blocks_release` intake items also block `completed` | `done` |
 
 The `tests` evidence is the item's own tests passing ([tests.md](tests.md)): list the passing runs' `TR-…` aliases in its `runs`; the gate reads those records and accepts nothing typed by hand. Before a merge into a main branch, the repo's full-suite policy applies. The reviewer applies [test-rubric.md](test-rubric.md).
 
@@ -64,9 +64,18 @@ Before advancing a phase, and before reporting "reached phase X", run the check 
 ```bash
 python3 -B <loome>/core/delivery-workflow/delivery.py gate check --evidence <gate-evidence.json> [--phase <phase>]
 python3 -B <loome>/core/delivery-workflow/delivery.py gate advance <iteration> --phase <phase> --evidence <gate-evidence.json> --by <who>
+python3 -B <loome>/core/delivery-workflow/delivery.py gate pre-release <iteration>
 ```
 
-`check` writes nothing and prints `PASS …` or `BLOCK …` (what is missing). `advance` first checks that the file's `requirement_id` is the iteration (its requirement ID, alias or ID), runs the same check, then records `phase`, the work-item `status`, `verifying_stage` and a `phase_history` entry on the iteration. Phases advance one at a time; going back to `implementing` from later needs `--rework-reason` and no evidence. Advance only on `PASS`.
+`check` writes nothing and prints `PASS …` or `BLOCK …` (what is missing), plus any `WARN pre-release …` lines on `merged`/`released`/`completed`. `pre-release` is read-only and lists all `blocks_release` (hard) and `warns_release` (soft) intake items linked to `<iteration>` with open/closed and confirmation status. `advance` first checks that the file's `requirement_id` is the iteration (its requirement ID, alias or ID), runs the same check, then records `phase`, the work-item `status`, `verifying_stage` and a `phase_history` entry on the iteration. Phases advance one at a time; going back to `implementing` from later needs `--rework-reason` and no evidence. Advance only on `PASS`.
+
+### Pre-release gates (`blocks_release` and `warns_release`)
+
+Private `intake` items can attach to an iteration as hard blockers (`blocks_release`) or soft reminders (`warns_release`; see [intake.md](intake.md#relationships)):
+
+- **`merged`:** never blocks on pre-release items, but prints `WARN` reminders (stderr, JSON `warnings`, `notes`, and `pre_release` payload) for every open `blocks_release` and `warns_release` item so the agent sees them before merging.
+- **`released` and `completed`:** any open `blocks_release` item blocks the gate (`BLOCK released` / `BLOCK completed`, exit 1, with `error.pre_release` details); open `warns_release` items emit `WARN` reminders without blocking. Any open item whose mode is unconfirmed (`pre_release_mode_confirmed: false` from `--pre-release-mode auto`) also emits a reminder to confirm hard vs soft mode.
+- **Open vs closed:** closed when intake status is `done`, `declined`, `duplicate`, `archived`, or `linked` with all linked work items in `released`/`done`; open otherwise (`new`, `needs_info`, `accepted`, `deferred`, or `linked` with any unresolved work item). `delivery.py status` also surfaces open pre-release counts and items on each open iteration.
 
 The evidence file `gate-evidence.json` is `{"requirement_id", "scope", "phase", "kind", "branches": [business repo branch names], "evidence": {key: item}}`. **One branch belongs to exactly one evidence file:**
 

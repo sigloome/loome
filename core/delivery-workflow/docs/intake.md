@@ -69,7 +69,21 @@ Every relationship uses the `intake` item as the link source (`src`), so private
 | `duplicate_of` | `intake`, `iteration`, `task` | created by `decide --decision duplicate`: closed as duplicate of target |
 | `derived_from` | `intake`, `iteration`, `task`, `decision` | lineage / provenance: split from another intake, follow-up or leftover from an iteration/task, or spawned by a decision. Gives context without blocking |
 | `depends_on` | `intake`, `iteration`, `task` | readiness blocker: keeps the item out of `--ready` and `next` until the target resolves (`released` or `done` for an iteration/task; `done` for an intake, or `linked` whose iterations are all `released`/`done`). Cancelled, declined or duplicate targets stay blocking until a person unlinks or declines the dependent item. Cycles are rejected |
+| `blocks_release` | `iteration` | hard pre-release gate: while this intake item is open (`new`, `needs_info`, `accepted`, `deferred`, or `linked` with any work item not in `released`/`done`), `gate check` and `gate advance` block `released` and `completed`, and warn loudly at `merged`. Closed when `done`, `declined`, `duplicate`, `archived`, or `linked` with all work items `released`/`done` |
+| `warns_release` | `iteration` | soft pre-release reminder: while open, warns loudly at `merged`, `released` and `completed` without blocking exit 0 |
 | `relates` | `intake`, `iteration`, `task`, `decision` | loose cross-reference with no scheduling effect |
+
+An item never carries both `blocks_release` and `warns_release` to the same iteration: `intake link <item> blocks_release|warns_release <iteration>` automatically unlinks the opposite relation, marks `pre_release_mode_confirmed: true` (`pre_release_mode_source: "explicit"`), and reports `replaced_rel` when switched.
+
+### Pre-release mode determination and confirmation
+
+On `intake add`:
+
+- `--blocks-release <iter>` (repeatable) and `--warns-release <iter>` (repeatable) link explicitly with `pre_release_mode_source: "explicit"` and `pre_release_mode_confirmed: true`.
+- `--pre-release <iter>` (repeatable) takes `--pre-release-mode auto|hard|soft` (default `auto`):
+  - `hard` / `soft` link explicitly (`confirmed: true`).
+  - `auto` calls the deterministic structural classifier (`classify_pre_release_mode`): `P0`/`P1` priority (or unprioritized `bug`) defaults to `hard` (`blocks_release`); `P2`/`P3` (or unprioritized non-bug) defaults to `soft` (`warns_release`). Per `D-b2af464b`, code never enumerates natural-language keyword lists; semantic overrides (risky migrations/secrets vs observability/docs) are judged by the agent and user. The item records `pre_release_mode_source: "auto"`, `pre_release_mode_reason`, and `pre_release_mode_confirmed: false`, emits `pre_release_confirm` (`needs_confirmation: true`, `how_to_confirm`, `how_to_switch`) in `data`, and adds a warning to confirm or switch via `intake link`.
+- Passing `--trigger` without any pre-release link emits a non-breaking `pre_release_hint` in `data` and a warning so the agent can confirm hard vs soft mode and link the item to its target iteration when it is a pre-release check.
 
 ## Priority and automatic pickup
 
@@ -165,8 +179,8 @@ Configuration, in the project config under `delivery.intake_processor` (absent k
 
 | Command | Notes |
 | --- | --- |
-| `add --source --ref --title [--bucket work\|telemetry --channel-origin JSON --callback JSON … --input-id ID --summary --requester --assignee --kind --repo … --priority --link … --received-at --due --trigger --derived-from … --depends-on … --by]` | deduplicated by source and ref; rules run; validates relationship targets before writing |
-| `list [--bucket work\|telemetry\|all] [--view triage\|ready\|waiting\|snoozed\|telemetry\|archived\|prep] [--source …] [--status …] [--assignee …] [--repo …] [--ready] [--auto-start] [--reason-code cannot_reproduce]` | defaults to open items in the `work` bucket (isolating `telemetry` noise), sorted by priority/due/received; `overdue` marks a past `revisit_at`; `blocked_by` lists unresolved `depends_on` targets. `--view prep` lists owner-related items to process (see "Processing"); briefs carry `prep_state` (`none`, `stale`, `fresh`) when a `prep` exists, and the prep view adds `prep_kind` |
+| `add --source --ref --title [--bucket work\|telemetry --channel-origin JSON --callback JSON … --input-id ID --summary --requester --assignee --kind --repo … --priority --link … --received-at --due --trigger --derived-from … --depends-on … --blocks-release … --warns-release … --pre-release … [--pre-release-mode auto\|hard\|soft] --by]` | deduplicated by source and ref; rules run; validates relationship targets before writing; `--pre-release` with `auto` emits `pre_release_confirm` and a confirmation warning |
+| `list [--bucket work\|telemetry\|all] [--view triage\|ready\|waiting\|snoozed\|telemetry\|archived\|prep] [--source …] [--status …] [--assignee …] [--repo …] [--ready] [--auto-start] [--reason-code cannot_reproduce] [--pre-release <iteration>]` | defaults to open items in the `work` bucket (isolating `telemetry` noise), sorted by priority/due/received; `overdue` marks a past `revisit_at`; `blocked_by` lists unresolved `depends_on` targets. `--pre-release <iteration>` lists all `blocks_release`/`warns_release` items for that iteration with `mode`, `rel`, `open` and `confirmed`. `--view prep` lists owner-related items to process (see "Processing"); briefs carry `prep_state` (`none`, `stale`, `fresh`) when a `prep` exists, and the prep view adds `prep_kind` |
 | `list --view decide` | processed items waiting for the owner's decision; see "Processing" |
 | `push --by <who> [--dry-run]` | open or keep one HITL item per pending item and send an overview; see "Processing" |
 | `prep-apply <item> --by <who> [--decision … --priority … --reason …]` | apply the stored suggestion (and overrides); refuses a stale `prep`; see "Processing" |
@@ -176,11 +190,11 @@ Configuration, in the project config under `delivery.intake_processor` (absent k
 | `archive-stale [--bucket telemetry\|work\|all] [--days 30] [--dry-run] [--include-work --confirm]` | archives idle `new` telemetry items; never archives `work` items unless both `--include-work` and `--confirm` are passed |
 | `callback-add <item> --callback JSON [--by <who>]` | attaches or updates a declarative callback (`notify`, `loop`, `unblock`) on the intake item |
 | `next [--assignee …] [--repo …]` | top ready item with `auto_start: true` (or `null`), with `mode` (`immediate` / `when_idle`) and `derived_from` refs |
-| `show <item>` | the full record plus `derived_from`, `depends_on`, `relates`, incoming `derived`/`dependents`, `blocked_by`, and (for accepted items) `ready`. `<item>` is the user's number (`IN-<date>-<seq>`), the alias, or the ID |
+| `show <item>` | the full record plus `derived_from`, `depends_on`, `relates`, `blocks_release`, `warns_release`, incoming `derived`/`dependents`, `blocked_by`, and (for accepted items) `ready`. `<item>` is the user's number (`IN-<date>-<seq>`), the alias, or the ID |
 | `decide <item> --decision accept\|defer\|decline\|duplicate\|needs_info --by <username> […]` | accept needs `--priority` (bugs also `--repro` unless recorded; optional `--clear-trigger`); defer, decline, duplicate need `--reason`; duplicate needs `--duplicate-of`; needs_info needs `--waiting-on`; `--revisit-at` goes with defer and needs_info; `--trigger` goes with defer; `--auto-start` and `--due` may be set |
 | `edit <item> --by <who> [--title --kind --repo … --due --assignee --trigger --clear-trigger --note --source-ref --review]` | changes only those fields. `--repo` replaces the list. `--note` is appended to the summary as "Added (<local time>, <source-ref>): …". Priority, decisions and work items don't change. With `--review`, an accepted, deferred or needs_info item goes back to `new`, `auto_start` and the earlier decision fields are cleared, and `history` records the old state and "reopened after edit"; a rule may accept it again on `apply-rules`. With `--review --note`, a bug declined as `cannot_reproduce` goes back to `new` as well, and a bug whose repro attempt gave no reproduction gets one more (`repro_retry` in the output). Bot edits use `--review`, except edits the owner makes in a direct chat. Other declined items, duplicate, linked and done items can't be edited |
 | `repro <item> --evidence … --by <who>` | records a bug's reproduction and re-runs the rules |
 | `start <item> --by <who> (--key <id> \| --iteration <ref>) [--title --status --external-ref …]` | see above |
 | `complete <item> --by <who> --result …` | finishes a small accepted non-bug item directly as `done` without creating an iteration |
-| `link\|unlink <item> derived_from\|depends_on\|relates <target>` | adds or removes a typed link from the intake item (rejects self-links, wrong target kinds and `depends_on` cycles) |
+| `link\|unlink <item> derived_from\|depends_on\|relates\|blocks_release\|warns_release <target>` | adds or removes a typed link from the intake item (rejects self-links, wrong target kinds and `depends_on` cycles; linking `blocks_release`/`warns_release` auto-unlinks the opposite pre-release relation to the same iteration and confirms the mode) |
 | `apply-rules` | re-runs the rules over items still `new` |

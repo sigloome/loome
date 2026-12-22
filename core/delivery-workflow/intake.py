@@ -50,8 +50,15 @@ LINK_TARGETS = {
     "derived_from": ("intake", "iteration", "task", "decision"),
     "depends_on": ("intake", "iteration", "task"),
     "relates": ("intake", "iteration", "task", "decision"),
+    "blocks_release": ("iteration",),
+    "warns_release": ("iteration",),
 }
 LINK_RELS = tuple(LINK_TARGETS)
+PRE_RELEASE_RELS = ("blocks_release", "warns_release")
+PRE_RELEASE_MODES = ("auto", "hard", "soft")
+MODE_TO_REL = {"hard": "blocks_release", "soft": "warns_release"}
+REL_TO_MODE = {"blocks_release": "hard", "warns_release": "soft"}
+CLOSED_PRE_RELEASE_STATES = ("done", "declined", "duplicate", "archived")
 RESOLVED_WORK_STATES = ("released", "done")
 # Imported workspace items use `state` and `started`; loome uses `status` and `linked`.
 LEGACY_STATE = {"started": "linked"}
@@ -68,8 +75,8 @@ PREP_KEYS = ("type", "summary", "confidence", "path", "commits", "digest", "ques
 # Set by the CLI; values in the input are ignored.
 PREP_SERVER_KEYS = ("at", "by", "host", "basis")
 DIGEST_KEYS = ("group", "duplicate_of", "attach_to", "relates", "derived_from", "depends_on",
-               "kind", "priority", "decision", "reason")
-DIGEST_REF_LISTS = ("relates", "derived_from", "depends_on")
+               "blocks_release", "warns_release", "kind", "priority", "decision", "reason")
+DIGEST_REF_LISTS = ("relates", "derived_from", "depends_on", "blocks_release", "warns_release")
 # `delivery.intake_processor` (docs/intake.md, "Processing"): defaults when absent.
 PUSH_DEFAULTS = {"times": ["09:30", "13:30"], "weekdays_only": True}
 PREP_PATH_PREFIX = "research/intake/"
@@ -693,10 +700,167 @@ def brief(item: dict) -> dict:
         out["report_count"] = len(item["reports"])
     if item.get("channel_origin"):
         out["has_channel_origin"] = True
+    if item.get("pre_release_mode_source"):
+        out["pre_release_mode_source"] = item["pre_release_mode_source"]
+        out["pre_release_mode_confirmed"] = bool(item.get("pre_release_mode_confirmed", False))
     if (item["status"] in ("deferred", "needs_info") and item.get("revisit_at")
             and _iso_epoch(item["revisit_at"], float("inf")) <= _iso_epoch(now(), float("-inf"))):
         out["overdue"] = True
     return out
+
+
+def classify_pre_release_mode(*, priority: str | None = None, kind: str | None = None) -> tuple[str, str]:
+    """Deterministically propose 'hard' (blocks_release) or 'soft' (warns_release) from structural fields only.
+
+    Per D-b2af464b (harness forbids enumerating natural-language copy), free-text intent is never matched
+    against hardcoded keyword sets in code; semantic overrides belong to the agent/user via the rubric
+    and explicit confirmation (`--blocks-release`, `--warns-release`, `--pre-release-mode hard|soft`,
+    or `intake link`).
+    """
+    if priority in IMMEDIATE_PRIORITIES:
+        return "hard", f"priority {priority} defaults to hard release gate (blocks_release); confirm if soft reminder is intended"
+    if priority in ("P2", "P3"):
+        return "soft", f"priority {priority} defaults to soft release reminder (warns_release); confirm if hard release block is intended"
+    if kind == "bug":
+        return "hard", "bug without priority defaults to hard release gate (blocks_release); confirm if soft reminder is intended"
+    kind_label = kind or "unclassified"
+    return "soft", f"{kind_label} item without P0/P1 priority defaults to soft release reminder (warns_release); confirm if hard release block is intended"
+
+
+def pre_release_is_open(item: dict, rec: dict, work_map: dict[str, dict]) -> bool:
+    """Whether a pre-release intake item is still open (unresolved) for release gating.
+
+    Closed: status in CLOSED_PRE_RELEASE_STATES, or status == 'linked' whose work items
+    (work_items and outgoing led_to links) are non-empty and all in RESOLVED_WORK_STATES.
+    Open: new, needs_info, accepted, deferred, or linked with any unresolved work item.
+    """
+    st = item["status"]
+    if st in CLOSED_PRE_RELEASE_STATES:
+        return False
+    if st == "linked":
+        wi_ids = list(dict.fromkeys(
+            list(item.get("work_items") or [])
+            + [e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "led_to"]
+        ))
+        return not (
+            bool(wi_ids)
+            and all(
+                (w := work_map.get(wid)) and "error" not in w
+                and w.get("data", {}).get("status") in RESOLVED_WORK_STATES
+                for wid in wi_ids
+            )
+        )
+    return True
+
+
+def _fetch_records(db: Data, refs: list[str]) -> dict[str, dict]:
+    unique = list(dict.fromkeys(r for r in refs if r))
+    if not unique:
+        return {}
+    recs = db.get_many(unique)
+    out = {}
+    for ref, rec in zip(unique, recs):
+        out[ref] = rec
+        if rec.get("id"):
+            out[rec["id"]] = rec
+    return out
+
+
+def collect_pre_release_for_iterations(db: Data, it_recs: list[dict]) -> dict[str, dict]:
+    """Batch-collect pre-release intake items (hard/soft, open/closed, unconfirmed) for iteration records.
+
+    Accepts iteration records with or without `links` populated; returns {iteration_id: payload}.
+    """
+    if not it_recs:
+        return {}
+    need_links = [r["id"] for r in it_recs if "links" not in r]
+    fetched_iters = _fetch_records(db, need_links) if need_links else {}
+    full_iters = [fetched_iters.get(r["id"], r) if "links" not in r else r for r in it_recs]
+
+    per_iter_edges: dict[str, dict[str, str]] = {}
+    all_src_ids: list[str] = []
+    for it in full_iters:
+        if "error" in it:
+            continue
+        # If both rels somehow exist on the same (src, dst), hard (blocks_release) wins.
+        src_rel: dict[str, str] = {}
+        for edge in it.get("links", {}).get("in", []):
+            rel = edge.get("rel")
+            src = edge.get("src")
+            if rel not in PRE_RELEASE_RELS or not src:
+                continue
+            if src not in src_rel or rel == "blocks_release":
+                src_rel[src] = rel
+        per_iter_edges[it["id"]] = src_rel
+        all_src_ids.extend(src_rel)
+
+    src_map = _fetch_records(db, all_src_ids)
+    work_ids: list[str] = []
+    for rec in src_map.values():
+        if "error" in rec or rec.get("kind") != "intake":
+            continue
+        norm, _ = normalize(rec)
+        if norm["status"] == "linked":
+            work_ids.extend(norm.get("work_items") or [])
+            work_ids.extend(e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "led_to")
+    work_map = _fetch_records(db, work_ids)
+
+    results: dict[str, dict] = {}
+    for it in full_iters:
+        if "error" in it:
+            continue
+        hard_pairs: list[tuple[tuple, dict]] = []
+        soft_pairs: list[tuple[tuple, dict]] = []
+        for src_id, rel in per_iter_edges.get(it["id"], {}).items():
+            rec = src_map.get(src_id)
+            if not rec or "error" in rec or rec.get("kind") != "intake":
+                continue
+            item, _ = normalize(rec)
+            is_open = pre_release_is_open(item, rec, work_map)
+            raw_conf = item.get("pre_release_mode_confirmed")
+            confirmed = raw_conf if isinstance(raw_conf, bool) else True
+            entry = {
+                **ident(item),
+                "title": item.get("title"),
+                "status": item["status"],
+                "rel": rel,
+                "mode": REL_TO_MODE[rel],
+                "open": is_open,
+                "confirmed": confirmed,
+            }
+            for k in ("priority", "kind", "trigger", "work_items"):
+                if item.get(k) not in (None, [], ""):
+                    entry[k] = item[k]
+            if item.get("pre_release_mode_source"):
+                entry["mode_source"] = item["pre_release_mode_source"]
+            if item.get("pre_release_mode_reason"):
+                entry["mode_reason"] = item["pre_release_mode_reason"]
+            order = (0 if is_open else 1, sort_key(item))
+            (hard_pairs if rel == "blocks_release" else soft_pairs).append((order, entry))
+        hard = [e for _, e in sorted(hard_pairs, key=lambda x: x[0])]
+        soft = [e for _, e in sorted(soft_pairs, key=lambda x: x[0])]
+        open_hard = [e for e in hard if e["open"]]
+        open_soft = [e for e in soft if e["open"]]
+        unconfirmed = [e for e in (*open_hard, *open_soft) if not e["confirmed"]]
+        results[it["id"]] = {
+            "iteration": {**numbers(it), "id": it["id"], "alias": it["alias"],
+                          "title": (it.get("data") or {}).get("title")},
+            "hard": hard,
+            "soft": soft,
+            "open_hard": open_hard,
+            "open_soft": open_soft,
+            "unconfirmed": unconfirmed,
+        }
+    return results
+
+
+def collect_pre_release_items(db: Data, iteration_ref: str | dict) -> dict:
+    """Collect all hard (`blocks_release`) and soft (`warns_release`) intake items for one iteration."""
+    it = iteration_ref if isinstance(iteration_ref, dict) else db.get(iteration_ref)
+    if it.get("kind") != "iteration":
+        ref_name = iteration_ref if isinstance(iteration_ref, str) else label(it)
+        raise IntakeError(f"{ref_name} is a {it.get('kind')}, not an iteration", "usage")
+    return collect_pre_release_for_iterations(db, [it])[it["id"]]
 
 
 def ref_summary(rec: dict) -> dict:
@@ -974,6 +1138,16 @@ class Intake:
         due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
         trigger = parse_trigger(getattr(a, "trigger", None))
         subject_version = getattr(a, "subject_version", None)
+        raw_blocks = getattr(a, "blocks_release", None) or []
+        raw_warns = getattr(a, "warns_release", None) or []
+        raw_pre = getattr(a, "pre_release", None) or []
+        raw_pre_mode = getattr(a, "pre_release_mode", None)
+        if raw_pre_mode is not None and not raw_pre:
+            raise IntakeError("--pre-release-mode requires --pre-release", "usage")
+        pre_mode = raw_pre_mode or "auto"
+        if pre_mode not in PRE_RELEASE_MODES:
+            raise IntakeError(f"unknown --pre-release-mode {pre_mode!r}; expected: {', '.join(PRE_RELEASE_MODES)}",
+                              "usage")
         self.data.ensure()
         derived_targets = list({
             t["id"]: t for r in (getattr(a, "derived_from", None) or [])
@@ -983,6 +1157,23 @@ class Intake:
             t["id"]: t for r in (getattr(a, "depends_on", None) or [])
             for t in (self._validate_target("depends_on", r),)
         }.values())
+        hard_map = {
+            t["id"]: t for r in raw_blocks
+            for t in (self._validate_target("blocks_release", r),)
+        }
+        soft_map = {
+            t["id"]: t for r in raw_warns
+            for t in (self._validate_target("warns_release", r),)
+        }
+        overlap = sorted(set(hard_map) & set(soft_map))
+        if overlap:
+            names = ", ".join(label(hard_map[i]) for i in overlap)
+            raise IntakeError(f"cannot pass the same iteration to both --blocks-release and --warns-release: {names}",
+                              "usage")
+        pre_map = {
+            t["id"]: t for r in raw_pre
+            for t in (self._validate_target("blocks_release", r),)
+        }
         for item in self.all():
             if item.get("source") == a.source and item.get("ref") == a.ref:
                 return self._seen(item["_id"], a.summary, subject_version=subject_version,
@@ -1014,6 +1205,45 @@ class Intake:
                 callbacks_list.append(acb)
                 explicit_cb_ids.add(acb["id"])
         matched = apply_rules(item, self.rules, at=received)
+        auto_mode: str | None = None
+        auto_rel: str | None = None
+        auto_reason: str | None = None
+        auto_targets: list[dict] = []
+        if pre_map:
+            if pre_mode == "auto":
+                auto_mode, auto_reason = classify_pre_release_mode(priority=item.get("priority"), kind=item.get("kind"))
+                auto_rel = MODE_TO_REL[auto_mode]
+                target_map = hard_map if auto_rel == "blocks_release" else soft_map
+                other_map = soft_map if auto_rel == "blocks_release" else hard_map
+                for tid, target in pre_map.items():
+                    if tid in other_map:
+                        raise IntakeError(
+                            f"iteration {label(target)} conflicts between explicit pre-release flag and auto mode ({auto_rel})",
+                            "usage",
+                        )
+                    if tid not in target_map:
+                        target_map[tid] = target
+                        auto_targets.append(target)
+            else:
+                chosen_rel = MODE_TO_REL[pre_mode]
+                target_map = hard_map if chosen_rel == "blocks_release" else soft_map
+                other_map = soft_map if chosen_rel == "blocks_release" else hard_map
+                for tid, target in pre_map.items():
+                    if tid in other_map:
+                        raise IntakeError(
+                            f"iteration {label(target)} cannot be linked as both blocks_release and warns_release",
+                            "usage",
+                        )
+                    target_map[tid] = target
+        hard_targets = list(hard_map.values())
+        soft_targets = list(soft_map.values())
+        if auto_targets:
+            item["pre_release_mode_source"] = "auto"
+            item["pre_release_mode_reason"] = auto_reason
+            item["pre_release_mode_confirmed"] = False
+        elif hard_targets or soft_targets:
+            item["pre_release_mode_source"] = "explicit"
+            item["pre_release_mode_confirmed"] = True
         # Shared deterministic key: JSON array is injective and safe as a POSIX CLI argument.
         det_key = json.dumps([self.project or "", a.source, a.ref], ensure_ascii=False, separators=(",", ":"))
         op = "intake-add-" + hashlib.sha256(det_key.encode("utf-8")).hexdigest()[:32]
@@ -1036,6 +1266,10 @@ class Intake:
             self.data.link(rec["id"], "derived_from", t["id"])
         for t in dep_targets:
             self.data.link(rec["id"], "depends_on", t["id"])
+        for t in hard_targets:
+            self.data.link(rec["id"], "blocks_release", t["id"])
+        for t in soft_targets:
+            self.data.link(rec["id"], "warns_release", t["id"])
         res = {**numbers(rec), "id": rec["id"], "alias": rec["alias"],
                "status": rec["data"]["status"], "bucket": rec["data"].get("bucket", bucket), "rule": matched,
                **({"rule_match": rec["data"]["rule_match"]} if rec["data"].get("rule_match") else {})}
@@ -1043,6 +1277,47 @@ class Intake:
             res["derived_from"] = [ref_summary(t) for t in derived_targets]
         if dep_targets:
             res["depends_on"] = [ref_summary(t) for t in dep_targets]
+        if hard_targets:
+            res["blocks_release"] = [ref_summary(t) for t in hard_targets]
+        if soft_targets:
+            res["warns_release"] = [ref_summary(t) for t in soft_targets]
+        if auto_targets and auto_mode and auto_rel:
+            other_rel = "warns_release" if auto_rel == "blocks_release" else "blocks_release"
+            other_mode = REL_TO_MODE[other_rel]
+            target_placeholder = label(auto_targets[0]) if len(auto_targets) == 1 else "<iteration>"
+            item_ref = label(res)
+            res["pre_release_confirm"] = {
+                "mode": auto_mode,
+                "rel": auto_rel,
+                "targets": [ref_summary(t) for t in auto_targets],
+                "reason": auto_reason,
+                "needs_confirmation": True,
+                "how_to_confirm": f"delivery.py intake link {item_ref} {auto_rel} {target_placeholder}",
+                "how_to_switch": f"delivery.py intake link {item_ref} {other_rel} {target_placeholder}",
+            }
+            self.notes.append(
+                f"{item_ref} linked as {auto_mode} ({auto_rel}) by auto mode ({auto_reason}); "
+                f"confirm with the user whether hard (blocks_release) or soft (warns_release) is intended: "
+                f"confirm via `delivery.py intake link {item_ref} {auto_rel} {target_placeholder}` or switch to {other_mode} "
+                f"via `delivery.py intake link {item_ref} {other_rel} {target_placeholder}`"
+            )
+        elif trigger and not hard_targets and not soft_targets:
+            suggested_mode, reason = classify_pre_release_mode(priority=item.get("priority"), kind=item.get("kind"))
+            suggested_rel = MODE_TO_REL[suggested_mode]
+            item_ref = label(res)
+            res["pre_release_hint"] = {
+                "suggested_mode": suggested_mode,
+                "suggested_rel": suggested_rel,
+                "reason": reason,
+                "trigger": trigger,
+                "how_to_link": f"delivery.py intake link {item_ref} {suggested_rel} <iteration>",
+            }
+            self.notes.append(
+                f"{item_ref} has --trigger {trigger!r} without a pre-release iteration link; "
+                f"if this is a pre-release check, confirm hard (blocks_release) vs soft (warns_release) "
+                f"(structural default: {suggested_mode}; {reason}) and run "
+                f"`delivery.py intake link {item_ref} blocks_release|warns_release <iteration>`"
+            )
         return res
 
     def _linked_work_done(self, item: dict) -> bool:
@@ -1174,16 +1449,23 @@ class Intake:
              repos: list[str] | None = None, *, bucket: str | None = None,
              view: str | None = None, sources_filter: list[str] | None = None,
              open_hitl: dict[str, tuple] | None = None, reason_code: str | None = None,
-             repro_cannot: Callable[[dict], str | None] | None = None) -> list[dict]:
+             repro_cannot: Callable[[dict], str | None] | None = None,
+             pre_release: str | None = None) -> list[dict]:
         """`open_hitl` maps the id of each open HITL item about an intake item to its `hitl_key`.
 
         `repro_cannot` says why the autopilot cannot reproduce a bug (None: it can). With it, the decide view
-        leaves out the bugs still waiting for their reproduction and puts them in `self.held`."""
+        leaves out the bugs still waiting for their reproduction and puts them in `self.held`.
+        `pre_release` filters to items linked to that iteration via `blocks_release` or `warns_release`."""
         self.held = []
         if view is not None and view not in VIEWS:
             raise IntakeError(f"unknown view {view!r}; expected: {', '.join(VIEWS)}", "usage")
         if bucket is not None and bucket not in (*BUCKETS, "all"):
             raise IntakeError(f"unknown bucket {bucket!r}; expected: {', '.join(BUCKETS)}, all", "usage")
+
+        pre_map: dict[str, dict] | None = None
+        if pre_release is not None:
+            collected = collect_pre_release_items(self.data, pre_release)
+            pre_map = {e["id"]: e for e in (*collected["hard"], *collected["soft"])}
 
         effective_ready = ready
         if view == "triage":
@@ -1222,17 +1504,20 @@ class Intake:
         else:
             if bucket is not None:
                 eff_bucket = bucket
+            elif pre_map is not None:
+                eff_bucket = "all"
             elif sources_filter and all(s == "telemetry" for s in sources_filter):
                 eff_bucket = "telemetry"
             elif sources_filter:
                 eff_bucket = "all"
             else:
                 eff_bucket = DEFAULT_BUCKET
-            states = statuses or (["accepted"] if ready else list(STATES) if reason_code else list(OPEN_STATES))
+            states = statuses or (["accepted"] if ready else list(STATES) if (reason_code or pre_map is not None) else list(OPEN_STATES))
 
         items = [
             i for i in self.all()
             if i["status"] in states
+            and (pre_map is None or i["_id"] in pre_map)
             and (eff_bucket == "all" or i.get("bucket") == eff_bucket)
             and (not sources_filter or i.get("source") in sources_filter)
             and (not assignees or i.get("assignee") in assignees)
@@ -1243,7 +1528,13 @@ class Intake:
         _, blockers = self._enrich_links(items)
         now_iso = now()
         out = []
-        for item in sorted(items, key=sort_key):
+        order_fn = (
+            (lambda it: (0 if pre_map[it["_id"]]["open"] else 1,
+                         0 if pre_map[it["_id"]]["mode"] == "hard" else 1,
+                         sort_key(it)))
+            if pre_map is not None else sort_key
+        )
+        for item in sorted(items, key=order_fn):
             b = blockers.get(item["_id"], [])
             if effective_ready and not is_ready(item, b):
                 continue
@@ -1280,6 +1571,12 @@ class Intake:
                     continue
             view_item = dict(item, blocked_by=b) if b else item
             row = brief(view_item)
+            if pre_map is not None:
+                pe = pre_map[item["_id"]]
+                row["mode"] = pe["mode"]
+                row["rel"] = pe["rel"]
+                row["open"] = pe["open"]
+                row["confirmed"] = pe["confirmed"]
             if view == "prep":
                 row["prep_state"] = prep_state(item)
                 row["prep_kind"] = prep_kind(item)
@@ -1583,17 +1880,57 @@ class Intake:
         return self.mutate(a.id, fn)
 
     def link(self, a, remove: bool = False) -> dict:
-        """Add or remove a typed relationship from an intake item (intake is always the source)."""
-        src, _ = self.load(a.id)
+        """Add or remove a typed relationship from an intake item (intake is always the source).
+
+        For pre-release relations (`blocks_release` / `warns_release`), linking automatically removes
+        the opposite pre-release relation between the same `(src, dst)`, confirms the mode explicitly,
+        and reports `replaced_rel` when a switch occurred.
+        """
+        src_rec = self.data.get(a.id)
+        if src_rec["kind"] != "intake":
+            raise IntakeError(f"{a.id} is a {src_rec['kind']}, not an intake item")
+        src, _ = normalize(src_rec)
         target = self._validate_target(a.rel, a.target, src_id=src["_id"])
         if not remove and a.rel == "depends_on" and target["kind"] == "intake":
             if self._has_dep_path(target["id"], src["_id"]):
                 raise IntakeError(f"dependency cycle: {label(target)} already depends on {label(ident(src))}",
                                   "invalid")
-        res = self.data.unlink(src["_id"], a.rel, target["id"]) if remove else self.data.link(
-            src["_id"], a.rel, target["id"]
-        )
-        return {**ident(src), "rel": a.rel, "target": ref_summary(target), "changed": res["changed"]}
+        if remove:
+            res = self.data.unlink(src["_id"], a.rel, target["id"])
+            return {**ident(src), "rel": a.rel, "target": ref_summary(target), "changed": res["changed"]}
+
+        replaced_rel: str | None = None
+        if a.rel in PRE_RELEASE_RELS:
+            opposite = "warns_release" if a.rel == "blocks_release" else "blocks_release"
+            out_edges = src_rec.get("links", {}).get("out", [])
+            if any(e["rel"] == opposite and e["dst"] == target["id"] for e in out_edges):
+                if self.data.unlink(src["_id"], opposite, target["id"]).get("changed"):
+                    replaced_rel = opposite
+        res = self.data.link(src["_id"], a.rel, target["id"])
+        out = {**ident(src), "rel": a.rel, "target": ref_summary(target), "changed": res["changed"]}
+        if a.rel in PRE_RELEASE_RELS:
+            def confirm_fn(cur):
+                if (cur.get("pre_release_mode_confirmed") is True
+                        and cur.get("pre_release_mode_source") == "explicit"
+                        and not res["changed"] and not replaced_rel):
+                    return {"_unchanged": True}
+                ts = now()
+                cur["pre_release_mode_confirmed"] = True
+                cur["pre_release_mode_source"] = "explicit"
+                cur.pop("pre_release_mode_reason", None)
+                cur["updated_at"] = ts
+                entry = {"at": ts, "by": "agent", "event": "pre_release_linked", "rel": a.rel,
+                         "mode": REL_TO_MODE[a.rel], "target": target["id"]}
+                if replaced_rel:
+                    entry["replaced_rel"] = replaced_rel
+                cur["history"].append(entry)
+                return {}
+            self.mutate(src["_id"], confirm_fn)
+            out["mode"] = REL_TO_MODE[a.rel]
+            out["confirmed"] = True
+            if replaced_rel:
+                out["replaced_rel"] = replaced_rel
+        return out
 
     def repro(self, a) -> dict:
         """Record a reproduction (a script, a failing test, the environment); re-apply rules."""
@@ -1919,9 +2256,15 @@ class Intake:
 
     def _check_digest_refs(self, digest: dict, src_id: str) -> None:
         """Every reference must resolve to an existing record; relations follow the rules of `link`."""
+        resolved_pre: dict[str, set[str]] = {"blocks_release": set(), "warns_release": set()}
         for rel in DIGEST_REF_LISTS:
             for ref in digest.get(rel) or []:
-                self._validate_target(rel, ref, src_id=src_id)
+                target = self._validate_target(rel, ref, src_id=src_id)
+                if rel in resolved_pre:
+                    resolved_pre[rel].add(target["id"])
+        if resolved_pre["blocks_release"] & resolved_pre["warns_release"]:
+            raise IntakeError("digest cannot link the same iteration as both blocks_release and warns_release",
+                              "usage")
         for key in ("duplicate_of", "attach_to"):
             ref = digest.get(key)
             if not ref:
