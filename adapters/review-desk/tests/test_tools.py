@@ -117,8 +117,9 @@ class ServerTest(unittest.TestCase):
 
     def get(self, url: str) -> tuple[int, str, dict]:
         req = urllib.request.Request(url)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with opener.open(req, timeout=5) as r:
                 return r.status, r.read().decode("utf-8"), dict(r.headers)
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8"), dict(e.headers)

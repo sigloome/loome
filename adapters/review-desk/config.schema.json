@@ -48,6 +48,19 @@
           "repo": { "type": "string" },
           "url": { "type": "string" },
           "stub": { "type": "string" },
+          "viewports": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["label", "w", "h"],
+              "properties": {
+                "label": { "type": "string" },
+                "w": { "type": "integer", "minimum": 1 },
+                "h": { "type": "integer", "minimum": 1 }
+              }
+            }
+          },
           "rolePresets": {
             "type": "array",
             "items": {

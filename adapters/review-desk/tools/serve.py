@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -30,7 +31,7 @@ from functools import partial
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 SHELL_DIRS = ("shell", "overlay", "data", "prd", "local/prd", "local/anchors", "local/specs.json",
@@ -43,6 +44,7 @@ LOCAL_ATTRIBUTION = ROOT / "local" / "attribution.json"
 # Surface URLs for a device whose app ports differ from data/surfaces.json; generated
 # (git-ignored) by the workspace's pm-demo start, served in place of the committed file.
 LOCAL_SURFACES = ROOT / "local" / "surfaces.json"
+ANCHOR_ID_RE = re.compile(r"^[a-z0-9_-]+$")
 SPEC_RE = re.compile(r"^[A-Z]+[0-9]*-[0-9]+[A-Z]?$")
 DECISION_FIELDS = "number,full_number,alias,status,type,stage,title,question,recommendation,decision"
 DECISION_STAGES = ("prototype", "dev", "online", "all")
@@ -56,6 +58,55 @@ _cache_lock = threading.Lock()
 _stage_flag_cache: dict[tuple[str, int], bool] = {}
 
 
+def data_dir() -> Path | None:
+    """Resolved external workspace data directory from REVIEW_DESK_DATA_DIR, if configured."""
+    raw = (os.environ.get("REVIEW_DESK_DATA_DIR") or "").strip()
+    if not raw:
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+def _inside(target: Path, base: Path) -> bool:
+    """True when `target` resolves to `base` or strictly inside `base`."""
+    try:
+        resolved_base = base.resolve()
+        resolved_target = target.resolve()
+    except OSError:
+        return False
+    return resolved_target == resolved_base or resolved_base in resolved_target.parents
+
+
+def _resolve_in(base: Path, *parts: str, container: Path | None = None) -> Path | None:
+    """Resolve `base.joinpath(*parts)` only if it stays inside `base` and `container`."""
+    box = (container or base).resolve()
+    if not _inside(base, box):
+        return None
+    target = base.joinpath(*parts)
+    if not _inside(target, base) or not _inside(target, box):
+        return None
+    return target.resolve()
+
+
+def _first_contained_file(candidates: list[tuple[Path, Path, tuple[str, ...]]]) -> Path | None:
+    """First existing regular file matching `(container, base, rel_parts)` with strict containment."""
+    for container, base, rel_parts in candidates:
+        target = _resolve_in(base, *rel_parts, container=container)
+        if target is not None and target.is_file():
+            return target
+    return None
+
+
+def _split_url_path(raw_path: str) -> list[str] | None:
+    """Percent-decode a URL path and return safe path segments; None on traversal or bad chars."""
+    decoded = unquote(urlsplit(raw_path).path)
+    if "\x00" in decoded or "\\" in decoded:
+        return None
+    parts = [p for p in decoded.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        return None
+    return parts
+
+
 def project_config() -> dict:
     env_project = (os.environ.get("REVIEW_DESK_PROJECT") or "").strip()
     if env_project:
@@ -63,19 +114,37 @@ def project_config() -> dict:
     env_cfg = (os.environ.get("REVIEW_DESK_CONFIG") or "").strip()
     if env_cfg:
         return json.loads(Path(env_cfg).expanduser().read_text(encoding="utf-8"))
-    data_dir = (os.environ.get("REVIEW_DESK_DATA_DIR") or "").strip()
-    if data_dir:
-        candidate = Path(data_dir).expanduser() / "review-desk.json"
-        if candidate.is_file():
+    d = data_dir()
+    if d is not None:
+        candidate = _resolve_in(d, "review-desk.json", container=d)
+        if candidate is not None and candidate.is_file():
             return json.loads(candidate.read_text(encoding="utf-8"))
     return json.loads((ROOT / "review-desk.json").read_text(encoding="utf-8"))
 
 
 def specs_path() -> Path:
+    d = data_dir()
+    if d is not None:
+        ext = _first_contained_file([
+            (d, d / "local", ("specs.json",)),
+            (d, d, ("specs.json",)),
+            (d, d / "data", ("specs.json",)),
+        ])
+        if ext is not None:
+            return ext
     return LOCAL_SPECS if LOCAL_SPECS.is_file() else ROOT / "data" / "specs.json"
 
 
 def surfaces_path() -> Path:
+    d = data_dir()
+    if d is not None:
+        ext = _first_contained_file([
+            (d, d / "local", ("surfaces.json",)),
+            (d, d, ("surfaces.json",)),
+            (d, d / "data", ("surfaces.json",)),
+        ])
+        if ext is not None:
+            return ext
     return LOCAL_SURFACES if LOCAL_SURFACES.is_file() else ROOT / "data" / "surfaces.json"
 
 
@@ -95,15 +164,40 @@ def load_surfaces() -> dict | None:
 
 
 def anchors_path(surface_id: str) -> Path:
-    local = LOCAL_ANCHORS / f"{surface_id}.json"
-    if LOCAL_SPECS.is_file() and local.is_file():
-        return local
-    return ROOT / "data" / "anchors" / f"{surface_id}.json"
+    if not ANCHOR_ID_RE.match(surface_id):
+        return ROOT / "data" / "anchors" / "__invalid__.json"
+    filename = f"{surface_id}.json"
+    d = data_dir()
+    if d is not None:
+        ext = _first_contained_file([
+            (d, d / "local" / "anchors", (filename,)),
+            (d, d / "anchors", (filename,)),
+            (d, d / "data" / "anchors", (filename,)),
+        ])
+        if ext is not None:
+            return ext
+    local = LOCAL_ANCHORS / filename
+    if LOCAL_SPECS.is_file() and local.is_file() and _inside(local, LOCAL_ANCHORS):
+        return local.resolve()
+    return ROOT / "data" / "anchors" / filename
+
+
+def attribution_path() -> Path:
+    d = data_dir()
+    if d is not None:
+        ext = _first_contained_file([
+            (d, d / "local", ("attribution.json",)),
+            (d, d, ("attribution.json",)),
+            (d, d / "data", ("attribution.json",)),
+        ])
+        if ext is not None:
+            return ext
+    return LOCAL_ATTRIBUTION if LOCAL_ATTRIBUTION.is_file() else ROOT / "data" / "attribution.json"
 
 
 def load_attribution(spec: str | None = None) -> dict:
     """Read the two-column change-attribution list (本次要求 / 我自行补充)."""
-    src = LOCAL_ATTRIBUTION if LOCAL_ATTRIBUTION.is_file() else ROOT / "data" / "attribution.json"
+    src = attribution_path()
     if not src.is_file():
         return {"ok": True, "requirement": "", "items": []}
     try:
@@ -233,13 +327,99 @@ class Handler(SimpleHTTPRequestHandler):
 
     def allowed_file(self, path: str) -> Path | None:
         """The file a URL path maps to, if it sits inside an allowed directory.
-        Checked after percent-decoding and normalising, as the base class serves it."""
-        target = Path(self.translate_path(path)).resolve()
-        for d in self.allowed:
-            base = (ROOT / d).resolve()
-            if target == base or base in target.parents:
-                return target
+        Checked after percent-decoding and segment validation so resolved paths
+        stay strictly inside `data_dir()` (external workspace) or `ROOT` (plugin)."""
+        parts = _split_url_path(path)
+        if not parts:
+            return None
+        if self.stub:
+            if parts[0] != "stub":
+                return None
+            target = _resolve_in(ROOT / "stub", *parts[1:], container=ROOT)
+            return target if target is not None and target.is_file() else None
+
+        head, rest = parts[0], parts[1:]
+        if not rest:
+            return None
+
+        if head in ("shell", "overlay"):
+            target = _resolve_in(ROOT / head, *rest, container=ROOT)
+            return target if target is not None and target.is_file() else None
+
+        d = data_dir()
+        if head == "prd":
+            candidates: list[tuple[Path, Path, tuple[str, ...]]] = []
+            if d is not None:
+                candidates.append((d, d / "local" / "prd", tuple(rest)))
+                candidates.append((d, d / "prd", tuple(rest)))
+            candidates.append((ROOT, ROOT / "prd", tuple(rest)))
+            return _first_contained_file(candidates)
+
+        if head == "local":
+            sub_head, sub_rest = rest[0], rest[1:]
+            if sub_head in ("specs.json", "surfaces.json", "attribution.json") and not sub_rest:
+                candidates = []
+                if d is not None:
+                    candidates.append((d, d / "local", (sub_head,)))
+                    candidates.append((d, d, (sub_head,)))
+                candidates.append((ROOT, ROOT / "local", (sub_head,)))
+                return _first_contained_file(candidates)
+            if sub_head in ("prd", "anchors") and sub_rest:
+                candidates = []
+                if d is not None:
+                    candidates.append((d, d / "local" / sub_head, tuple(sub_rest)))
+                    candidates.append((d, d / sub_head, tuple(sub_rest)))
+                candidates.append((ROOT, ROOT / "local" / sub_head, tuple(sub_rest)))
+                return _first_contained_file(candidates)
+            return None
+
+        if head == "data":
+            if rest in (["specs.json"], ["surfaces.json"], ["attribution.json"]):
+                name = rest[0]
+                candidates = []
+                if d is not None:
+                    candidates.append((d, d / "local", (name,)))
+                    candidates.append((d, d, (name,)))
+                    candidates.append((d, d / "data", (name,)))
+                candidates.append((ROOT, ROOT / "local", (name,)))
+                candidates.append((ROOT, ROOT / "data", (name,)))
+                return _first_contained_file(candidates)
+            if len(rest) == 2 and rest[0] == "anchors" and rest[1].endswith(".json"):
+                sid = rest[1][:-5]
+                if not ANCHOR_ID_RE.match(sid):
+                    return None
+                candidates = []
+                if d is not None:
+                    candidates.append((d, d / "local" / "anchors", (rest[1],)))
+                    candidates.append((d, d / "anchors", (rest[1],)))
+                    candidates.append((d, d / "data" / "anchors", (rest[1],)))
+                if LOCAL_SPECS.is_file():
+                    candidates.append((ROOT, ROOT / "local" / "anchors", (rest[1],)))
+                candidates.append((ROOT, ROOT / "data" / "anchors", (rest[1],)))
+                return _first_contained_file(candidates)
+            candidates = []
+            if d is not None:
+                candidates.append((d, d / "data", tuple(rest)))
+            candidates.append((ROOT, ROOT / "data", tuple(rest)))
+            return _first_contained_file(candidates)
+
         return None
+
+    def send_file(self, file: Path) -> None:
+        try:
+            f = file.open("rb")
+        except OSError:
+            return self.send_error(HTTPStatus.NOT_FOUND)
+        with f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            ctype = self.guess_type(str(file))
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(st.st_size))
+            self.end_headers()
+            self.copyfile(f, self.wfile)
 
     def send_json(self, status: int, body: dict) -> None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -280,33 +460,41 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad spec id"})
             return self.send_json(HTTPStatus.OK, load_attribution(spec or None))
         if not self.stub and path in ("/", "/index.html"):
-            self.path = "/shell/index.html" + (f"?{url.query}" if url.query else "")
             path = "/shell/index.html"
         if self.stub and path == "/":
-            path = self.path = "/stub/admin.html"
+            path = "/stub/admin.html"
         if not self.stub and path == "/data/surfaces.json":
             surfaces = load_surfaces()
             if surfaces is not None:
                 return self.send_json(HTTPStatus.OK, surfaces)
-            path = "/" + surfaces_path().relative_to(ROOT).as_posix()
-            self.path = path
+            file = surfaces_path()
+            if not file.is_file():
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            return self.send_file(file)
         if not self.stub and path == "/data/specs.json":
-            if (parse_qs(url.query).get("stub") or [""])[0] != "1":
-                path = "/" + specs_path().relative_to(ROOT).as_posix()
-                self.path = path
+            if (parse_qs(url.query).get("stub") or [""])[0] == "1":
+                file = _resolve_in(ROOT / "data", "specs.json", container=ROOT)
+            else:
+                file = specs_path()
+            if file is None or not file.is_file():
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            return self.send_file(file)
         if not self.stub and path.startswith("/data/anchors/") and path.endswith(".json"):
             sid = Path(path).stem
-            if (parse_qs(url.query).get("stub") or [""])[0] != "1" and re.match(r"^[a-z0-9_-]+$", sid) and path == f"/data/anchors/{sid}.json":
-                resolved_anchor = anchors_path(sid)
-                if resolved_anchor.is_file():
-                    path = "/" + resolved_anchor.relative_to(ROOT).as_posix()
-                    self.path = path
+            if ANCHOR_ID_RE.match(sid) and path == f"/data/anchors/{sid}.json":
+                if (parse_qs(url.query).get("stub") or [""])[0] == "1":
+                    file = _resolve_in(ROOT / "data" / "anchors", f"{sid}.json", container=ROOT)
+                else:
+                    file = anchors_path(sid)
+                if file is None or not file.is_file():
+                    return self.send_error(HTTPStatus.NOT_FOUND)
+                return self.send_file(file)
         file = self.allowed_file(path)
         if file is None:
             return self.send_error(HTTPStatus.NOT_FOUND)
         if self.stub and file.suffix == ".html":
             return self.send_stub(file)
-        return super().do_GET()
+        return self.send_file(file)
 
     def send_stub(self, file: Path) -> None:
         if not file.is_file():
