@@ -1849,12 +1849,14 @@ class QuotaRefreshTickTests(Base):
 
         with mock.patch.object(quota_runs, "ensure_snapshot", side_effect=fake_pool_err) as ensure:
             out2 = self.tick(now=t0, sched_cfg=cfg)
-            out3 = self.tick(now=t0 + dt.timedelta(minutes=5), sched_cfg=cfg)
+            out3 = self.tick(now=t0 + dt.timedelta(minutes=1), sched_cfg=cfg)
+            out4 = self.tick(now=t0 + dt.timedelta(minutes=quota_runs.ERROR_RETRY_MIN, seconds=1), sched_cfg=cfg)
         self.assertTrue(out2["quota_refreshed"])
         self.assertTrue(any("pa: boom" in w for w in out2["warnings"]), out2["warnings"])
         self.assertEqual(out2["errors"], [])
         self.assertFalse(out3["quota_refreshed"])
-        self.assertEqual(ensure.call_count, 1)
+        self.assertTrue(out4["quota_refreshed"])
+        self.assertEqual(ensure.call_count, 2)
 
 
 if __name__ == "__main__":

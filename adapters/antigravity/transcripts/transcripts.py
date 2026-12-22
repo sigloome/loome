@@ -3,6 +3,7 @@
 Transcripts live at:
   - <ANTIGRAVITY_HOME or ~/.gemini/antigravity>/brain/<id>/.system_generated/logs/transcript.jsonl
   - <ANTIGRAVITY_CLI_HOME or ~/.gemini/antigravity-cli>/brain/<id>/.system_generated/logs/transcript.jsonl
+  - <HOME>/Library/Application Support/orca/agy-sessions/<provider>/brain/<id>/.system_generated/logs/transcript.jsonl
 
 Counting rules (only counts and identifiers leave `count()`, never raw content):
   question_rounds     one `ask_question` call = 1; `questions_total` sums its `questions` array.
@@ -32,6 +33,8 @@ from pathlib import Path
 SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 QUESTION_TAIL = 400
 QUESTION_MARKS = ("?", "？")
+QUESTION_MIN, ECHO_MIN = 4, 8
+SENTENCE_END = re.compile(r"(?:[?？。!！]|\.(?=[\s*`]|$))[*`]*|(?=：|:\s)")
 
 # Match adapters/antigravity/hook_bridge.py:_translate_tool so live PostToolUse events
 # and transcript-emitted events hash to the exact same signal fingerprint (design §5.2).
@@ -85,7 +88,22 @@ def antigravity_roots(env) -> list[tuple[str, Path]]:
     cli_raw = env.get("ANTIGRAVITY_CLI_HOME")
     app = _expand_with_home(app_raw, home) if app_raw else (home / ".gemini" / "antigravity")
     cli = _expand_with_home(cli_raw, home) if cli_raw else (home / ".gemini" / "antigravity-cli")
-    return [("app", app), ("cli", cli)]
+    roots: list[tuple[str, Path]] = [("app", app), ("cli", cli)]
+    lib_orca = home / "Library" / "Application Support" / "orca"
+    orca_base = lib_orca / "agy-sessions"
+    if (not any(p.is_symlink() for p in (home / "Library", home / "Library" / "Application Support", lib_orca, orca_base))
+            and orca_base.is_dir()):
+        try:
+            subdirs = sorted(orca_base.iterdir(), key=lambda p: p.name)
+        except OSError:
+            subdirs = []
+        for sub in subdirs:
+            if sub.is_symlink() or not sub.is_dir():
+                continue
+            brain = sub / "brain"
+            if not brain.is_symlink() and brain.is_dir():
+                roots.append((f"orca:{sub.name}", sub))
+    return roots
 
 
 def _safe_transcript_path(brain: Path, candidate: Path) -> bool:
@@ -179,12 +197,14 @@ def _command_head(cmd: str) -> str:
     return _redact_text(" ".join(tokens[:2]), 40) if tokens else ""
 
 
-def locate(session_id: str, env) -> list[Path]:
+def _locate_in_roots(session_id: str, env, *, include_cli: bool = True) -> list[Path]:
     if not SESSION_ID.match(session_id):
         return []
     hits: list[Path] = []
     seen: set[Path] = set()
-    for _, root in antigravity_roots(env):
+    for kind, root in antigravity_roots(env):
+        if not include_cli and kind == "cli":
+            continue
         if root.is_symlink():
             continue
         brain = root / "brain"
@@ -198,6 +218,10 @@ def locate(session_id: str, env) -> list[Path]:
             seen.add(rp)
             hits.append(cand)
     return sorted(hits)
+
+
+def locate(session_id: str, env) -> list[Path]:
+    return _locate_in_roots(session_id, env, include_cli=True)
 
 
 def detect(path: Path) -> bool:
@@ -228,6 +252,8 @@ def describe(path: Path) -> dict:
     entrypoint = None
     if "antigravity-cli" in parts:
         entrypoint = "cli"
+    elif "orca" in parts and "agy-sessions" in parts:
+        entrypoint = "orca"
     elif "antigravity" in parts:
         entrypoint = "app"
     meta = {
@@ -322,13 +348,164 @@ def count(path: Path) -> dict:
     return m
 
 
+def _extract_human_request(raw: str) -> str | None:
+    """Strictly extract the user's message from a `<USER_REQUEST>` envelope for `human_turns()`.
+
+    Only `<ADDITIONAL_METADATA>` and `<USER_SETTINGS_CHANGE>` blocks may surround `<USER_REQUEST>`;
+    missing/nested `<USER_REQUEST>` tags, `<SYSTEM_MESSAGE>`, artifact comments, or any trailing
+    non-whitespace outside the envelope return None so nothing ambiguous passes as owner words.
+    """
+    n = len(raw)
+
+    def skip_outer_wrappers(pos: int) -> int | None:
+        while pos < n:
+            while pos < n and raw[pos].isspace():
+                pos += 1
+            for tag in ("ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"):
+                open_t, close_t = f"<{tag}>", f"</{tag}>"
+                if raw.startswith(open_t, pos):
+                    end = raw.find(close_t, pos + len(open_t))
+                    if end < 0 or open_t in raw[pos + len(open_t):end]:
+                        return None
+                    pos = end + len(close_t)
+                    break
+            else:
+                break
+        return pos
+
+    pos = skip_outer_wrappers(0)
+    if pos is None or not raw.startswith("<USER_REQUEST>", pos):
+        return None
+    body_start = pos + len("<USER_REQUEST>")
+    close = raw.find("</USER_REQUEST>", body_start)
+    if close < 0:
+        return None
+    body = raw[body_start:close]
+    if "<USER_REQUEST>" in body or "</USER_REQUEST>" in body:
+        return None
+    tail = skip_outer_wrappers(close + len("</USER_REQUEST>"))
+    if tail is None or tail != n:
+        return None
+    return body.strip()
+
+
+def _when(step: dict) -> dt.datetime | None:
+    raw = step.get("created_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        at = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo else None
+
+
+def _plain(line: str) -> str:
+    """A line without list marks, emphasis and extra spaces."""
+    return " ".join(re.sub(r"^\s*(?:\d+[.)]|[-#]+)\s+|[*`]", "", line).split())
+
+
+def _questions(tool_calls) -> list[tuple[str, list[str]]]:
+    """Questions asked via `ask_question`, each with the labels of its offered options."""
+    out: list[tuple[str, list[str]]] = []
+    for tc in tool_calls if isinstance(tool_calls, list) else ():
+        if not isinstance(tc, dict) or tc.get("name") != "ask_question":
+            continue
+        args = tc.get("args")
+        if not isinstance(args, dict):
+            continue
+        qs = _unquote(args.get("questions"))
+        if not isinstance(qs, list):
+            continue
+        for q in qs:
+            if not isinstance(q, dict):
+                continue
+            text = q.get("question")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            raw_opts = _unquote(q.get("options"))
+            labels: list[str] = []
+            if isinstance(raw_opts, list):
+                for opt in raw_opts:
+                    if isinstance(opt, dict) and opt.get("label"):
+                        labels.append(str(opt["label"]))
+                    elif isinstance(opt, str) and opt.strip():
+                        labels.append(opt.strip())
+            out.append((text, labels))
+    return out
+
+
+def _shown(content: str, tool_calls) -> str:
+    asked = [" ".join([text, *(f"[{label}]" for label in labels)]) for text, labels in _questions(tool_calls)]
+    return "\n".join(part for part in (content, *asked) if part.strip())
+
+
+def _agent_lines(content: str, tool_calls) -> set[str]:
+    lines = {_plain(line) for text in (content, *(q for q, _ in _questions(tool_calls))) for line in text.splitlines()}
+    return {line for line in lines if len(line) >= (QUESTION_MIN if line.endswith(QUESTION_MARKS) else ECHO_MIN)}
+
+
+def _echoes(text: str, agent_lines: set[str]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    start = 0
+    for line in text.splitlines(keepends=True):
+        ends = [len(line.rstrip()), *(m.end() for m in reversed(list(SENTENCE_END.finditer(line))))]
+        out += [(start, start + end) for end in ends if _plain(line[:end]) in agent_lines][:1]
+        start += len(line)
+    return out
+
+
+def human_turns(session_id: str, env) -> list[dict]:
+    """Messages a person typed in an interactive App or Orca session (`app` or `orca:*` roots).
+
+    Excludes `cli` (`~/.gemini/antigravity-cli`), where headless `agy -p` runs also write
+    `USER_INPUT` with `source == "USER_EXPLICIT"`.
+    """
+    out: list[dict] = []
+    for path in _locate_in_roots(session_id, env, include_cli=False):
+        replies: list[tuple[dt.datetime, str]] = []
+        agent_lines: set[str] = set()
+        last: dt.datetime | None = None
+        for step in read_jsonl(path):
+            at = _when(step)
+            if at is None:
+                continue
+            stype, source = step.get("type"), step.get("source")
+            if stype == "PLANNER_RESPONSE" and source == "MODEL":
+                content = step.get("content") if isinstance(step.get("content"), str) else ""
+                tool_calls = step.get("tool_calls")
+                agent_lines |= _agent_lines(content, tool_calls)
+                shown = _shown(content, tool_calls)
+                if shown:
+                    replies.append((at, shown))
+                continue
+            if stype == "USER_INPUT" and source == "USER_EXPLICIT":
+                raw = step.get("content")
+                if not isinstance(raw, str):
+                    continue
+                text = _extract_human_request(raw)
+                if not text:
+                    continue
+                seen = [(then, shown) for then, shown in replies if then <= at]
+                before = "\n\n".join(shown for then, shown in seen if last is None or then > last) or (seen[-1][1] if seen else "")
+                last = at
+                out.append({
+                    "text": text,
+                    "echoes": _echoes(text, agent_lines),
+                    "at": step["created_at"],
+                    "before": before,
+                    "queued": False,
+                })
+    return out
+
+
 def session_roots(env) -> list[Path]:
     """Where `discover_transcripts` looks: a caller that must miss nothing checks that all of it can be read."""
     return [root if root.is_symlink() else root / "brain" for _, root in antigravity_roots(env)]
 
 
 def discover_transcripts(env, *, since_days: int = 14) -> list[Path]:
-    """Return Antigravity App and CLI transcript JSONL files modified within `since_days`."""
+    """Return Antigravity App, CLI, and Orca transcript JSONL files modified within `since_days`."""
     cutoff = time.time() - since_days * 86400
     found: list[Path] = []
     seen: set[Path] = set()

@@ -132,10 +132,10 @@ class FeedbackTests(Case):
         self.assertEqual(self.level(), 3)
 
     def test_slot_ac5_early_signs_halve_and_reset(self):
-        """[SLOT.AC5] warning, configured compressed >= 75% of the threshold and swap growth >= 50% each halve."""
+        """[SLOT.AC5] critical pressure, configured compressed >= 75% of the threshold and swap growth >= 50% each halve."""
         base_c = cfg(background=auto(min=1, max=8, reserve_gib=0, default_run_gib=1))
         comp_c = {**base_c, "admission": {**base_c["admission"], "compressed_max_pct_of_ram": 40}}
-        for name, c, bad in (("pressure", base_c, {"pressure": "warning"}),
+        for name, c, bad in (("pressure", base_c, {"pressure": "critical"}),
                              ("compressed", comp_c, {"compressed": int(0.76 * 0.40 * 64 * GIB)}),
                              ("swap", base_c, {"swap_used": int(0.5 * GIB)})):
             with self.subTest(name):
@@ -172,6 +172,19 @@ class FeedbackTests(Case):
         self.assertEqual(admission.early_pressure(c["admission"], high_comp, self.sr, self.clock), [])
         self.tick_n(3, c, readings=high_comp)
         self.assertEqual(self.level(), 2)
+
+    def test_slot_ac5d_warning_pressure_does_not_trigger_early_pressure_or_halve(self):
+        """[D-f2a234f8] pressure='warning' does not trigger early_pressure or halve feedback slots."""
+        from core.workflow import admission
+        c = cfg(background=auto(min=1, max=8, reserve_gib=0, default_run_gib=1))
+        warn = {**HEALTHY, "pressure": "warning"}
+        self.assertEqual(admission.early_pressure(c["admission"], warn, self.sr, self.clock), [])
+        self.tick_n(3 * 3, c, readings=HEALTHY)
+        self.assertEqual(self.level(), 4)
+        self.tick_n(1, c, readings=warn)
+        self.assertEqual(self.level(), 4)
+        self.tick_n(2, c, readings=warn)
+        self.assertEqual(self.level(), 5)
 
     def test_slot_ac6_denied_admission_halves(self):
         """[SLOT.AC6] a denied admission halves; the level never drops below min."""
@@ -408,7 +421,7 @@ class ReviewFixTests(Case):
         small = {**HEALTHY, "ram": 40 * GIB}  # (40 - 16) / 6 = 4
         self.tick_n(10, c, readings=small, **busy)
         self.assertEqual(self.level(), 4)
-        self.tick_n(1, c, readings={**small, "pressure": "warning"}, **busy)
+        self.tick_n(1, c, readings={**small, "pressure": "critical"}, **busy)
         self.assertEqual(self.level(), 2)
 
     def test_slot_ac27_growth_is_rate_limited_by_the_swap_window(self):
@@ -445,13 +458,14 @@ class ReviewFixTests(Case):
         self.assertEqual(slot_sizing.label(tiny), "auto: bound by min (device)")
 
     def test_slot_ac30_early_pressure_respects_a_disabled_pressure_rule(self):
-        """[SLOT.AC30] pause_on_pressure null/"off" means a pressure warning is no early sign."""
+        """[SLOT.AC30] pause_on_pressure null/"off" means even critical pressure is no early sign; warning is never an early sign."""
         from core.workflow import admission
         adm = autopilot_config.DEFAULTS["admission"]
-        warn = {**HEALTHY, "pressure": "warning"}
-        self.assertTrue(admission.early_pressure(adm, warn, self.sr, 1e6))
+        self.assertEqual(admission.early_pressure(adm, {**HEALTHY, "pressure": "warning"}, self.sr, 1e6), [])
+        crit = {**HEALTHY, "pressure": "critical"}
+        self.assertTrue(admission.early_pressure(adm, crit, self.sr, 1e6))
         for off in (None, "off"):
-            self.assertEqual(admission.early_pressure({**adm, "pause_on_pressure": off}, warn, self.sr, 1e6), [])
+            self.assertEqual(admission.early_pressure({**adm, "pause_on_pressure": off}, crit, self.sr, 1e6), [])
 
     def test_slot_ac31_swap_window_helper_is_shared(self):
         """[SLOT.AC31] one helper picks the baseline samples: the newest before the window plus those inside."""
@@ -642,7 +656,7 @@ class TickTests(unittest.TestCase):
         self.assertEqual(before, {p: p.read_bytes() for p in b.sr.rglob("*") if p.is_file()})
 
     def test_slot_ac20_tick_halves_on_pressure_and_never_stops_runs(self):
-        """[SLOT.AC20] a pressure warning halves the level; a running run keeps running."""
+        """[SLOT.AC20] warning pressure leaves level unchanged; early swap pressure halves the level and running runs stay running."""
         b = self.base
         b.config(enabled=True, slots={"background": auto(min=1, max=4, grow_after_ticks=1, reserve_gib=0)})
         for i in range(4):
@@ -651,7 +665,13 @@ class TickTests(unittest.TestCase):
             self.tick_at(i, **self.work(self.ONE_REPO))
         self.assertEqual(self.level(), 4)
         b.reader.pressure = "warning"
-        out = self.tick_at(3, **self.work(self.ONE_REPO))
+        out_warn = self.tick_at(3, **self.work(self.ONE_REPO))
+        self.assertTrue(out_warn["admission"]["admit"])
+        self.assertEqual(self.level(), 4)
+        b.reader.pressure = "normal"
+        orig_read = b.reader.read
+        b.reader.read = lambda: {**orig_read(), "swap_used": int(0.5 * GIB)}
+        out = self.tick_at(4, **self.work(self.ONE_REPO))
         self.assertTrue(out["admission"]["admit"])
         self.assertEqual(self.level(), 2)
         self.assertEqual(b.row("r1")["status"], "running")

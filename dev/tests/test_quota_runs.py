@@ -700,13 +700,71 @@ class SnapshotRobustnessTest(Base):
 
     def test_agy_failure_is_recorded_in_snapshot_errors(self):
         bad = self.tmp / "agy"
-        bad.write_text("#!/bin/sh\nexit 3\n")
+        bad.write_text("#!/bin/sh\necho 'keychain locked' >&2\nexit 3\n")
         bad.chmod(0o755)
         cfg = {"pools": {"agy-x": {"host": "antigravity", "group": "Gemini Models"}}}
         snap = quota_runs.refresh_quota(self.state, cfg, root=REPO / "adapters", now=NOW,
                                         env={"LOOME_AGY_BIN": str(bad)})
         self.assertEqual(snap["buckets"], [])
         self.assertIn("exited 3", snap["errors"]["agy-x"])
+        self.assertIn("keychain locked", snap["errors"]["agy-x"])
+
+    def test_errored_snapshot_uses_short_retry_ttl(self):
+        err_snap = {"schema": 1, "refreshed_at": iso(NOW), "buckets": [], "errors": {"pa": "boom"}}
+        ok_snap = {"schema": 1, "refreshed_at": iso(NOW), "buckets": HEALTHY, "errors": {}}
+        self.assertFalse(quota_runs.snapshot_is_stale(err_snap, self.cfg, NOW + datetime.timedelta(minutes=1)))
+        self.assertTrue(quota_runs.snapshot_is_stale(
+            err_snap, self.cfg, NOW + datetime.timedelta(minutes=quota_runs.ERROR_RETRY_MIN, seconds=1),
+        ))
+        self.assertFalse(quota_runs.snapshot_is_stale(ok_snap, self.cfg, NOW + datetime.timedelta(minutes=10)))
+        short_cfg = {**self.cfg, "stale_after_min": 1}
+        self.assertFalse(quota_runs.snapshot_is_stale(err_snap, short_cfg, NOW + datetime.timedelta(seconds=30)))
+        self.assertTrue(quota_runs.snapshot_is_stale(err_snap, short_cfg, NOW + datetime.timedelta(minutes=1, seconds=1)))
+        quota_runs.sched_dir(self.state).mkdir(parents=True, exist_ok=True)
+        quota_runs.snapshot_path(self.state).write_text(json.dumps(err_snap), encoding="utf-8")
+        refreshed = quota_runs.ensure_snapshot(
+            self.state, self.cfg, NOW + datetime.timedelta(minutes=quota_runs.ERROR_RETRY_MIN, seconds=1),
+            refresh=True, root=self.adapters,
+        )
+        self.assertEqual(refreshed["errors"], {})
+        self.assertTrue(refreshed["buckets"])
+
+    def test_refresh_and_execute_scrub_acp_env_vars(self):
+        dump = self.tmp / "scrubbed.json"
+        fake_agy = self.tmp / "agy"
+        fake_agy.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os\n"
+            "keys = ('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'AGY_ACP_FORCE_FILE_TOKEN_STORAGE', "
+            "'ANTIGRAVITY_APP_DATA_DIR', 'GEMINI_HOME', 'GEMINI_DIR')\n"
+            f"open({str(dump)!r}, 'w').write(json.dumps({{k: os.environ.get(k) for k in keys}}))\n"
+            "print(json.dumps({'status': 'SUCCESS', 'response': 'ok', 'command': {'data': {'groups': []}}}))\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        leaked = {
+            "LOOME_AGY_BIN": str(fake_agy),
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+            "AGY_ACP_FORCE_FILE_TOKEN_STORAGE": "1",
+            "ANTIGRAVITY_APP_DATA_DIR": "/tmp/acp",
+            "GEMINI_HOME": "/tmp/gem",
+            "GEMINI_DIR": "/tmp/gemd",
+        }
+        cfg = {"pools": {"agy-gemini": {"host": "antigravity", "group": "Gemini Models"}}}
+        with mock.patch.dict(os.environ, leaked):
+            snap = quota_runs.refresh_quota(self.state, cfg, root=REPO / "adapters", now=NOW)
+            self.assertEqual(snap["errors"], {})
+            seen_quota = json.loads(dump.read_text(encoding="utf-8"))
+            self.assertTrue(all(v is None for v in seen_quota.values()), seen_quota)
+
+            agy_runner = quota_runs.discover_runners(REPO / "adapters")["antigravity"]
+            req = RunnerRequest(prompt="hi", cwd=self.work, extra_env={"GEMINI_HOME": "explicit-gem"})
+            res = quota_runs._execute(agy_runner, req, lambda _pid: None)
+            self.assertFalse(res.is_error)
+            seen_exec = json.loads(dump.read_text(encoding="utf-8"))
+            self.assertIsNone(seen_exec["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"])
+            self.assertIsNone(seen_exec["ANTIGRAVITY_APP_DATA_DIR"])
+            self.assertEqual(seen_exec["GEMINI_HOME"], "explicit-gem")
 
     def test_naive_now_is_accepted(self):
         naive = NOW.replace(tzinfo=None)

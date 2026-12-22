@@ -119,6 +119,14 @@ class AgyRunner:
     host = "antigravity"
     # Read-only inspection tools enforced by `agy --mode plan` + engine-level `permissions.deny`.
     read_only_tools = ("read_file", "grep_search", "find_by_name", "list_dir")
+    # Strip ACP-injected isolation env vars from inherited process env before spawning `agy`.
+    scrub_env = (
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+        "AGY_ACP_FORCE_FILE_TOKEN_STORAGE",
+        "ANTIGRAVITY_APP_DATA_DIR",
+        "GEMINI_HOME",
+        "GEMINI_DIR",
+    )
 
     @staticmethod
     def binary() -> str:

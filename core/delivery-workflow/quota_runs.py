@@ -34,6 +34,7 @@ from core.workflow.run_store import RunStore, default_db_path
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TIMEOUT = 3600
+ERROR_RETRY_MIN = 2
 WRITE_TASK_TYPES = frozenset({"implement", "chore"})  # task types whose runs may edit files
 RESUME_PROMPT = ("You stopped because of a usage limit. Run `git status`, then continue "
                  "from the step where you stopped.")
@@ -201,8 +202,11 @@ def load_snapshot(state_root: Path) -> dict | None:
 def snapshot_is_stale(snap: dict | None, cfg: dict, now: datetime.datetime) -> bool:
     if snap is None:
         return True
-    return not scheduling._is_fresh({"read_at": snap.get("refreshed_at")}, now,
-                                    float(cfg.get("stale_after_min", 30)) * 60)
+    ttl_min = float(cfg.get("stale_after_min", 30))
+    errors = snap.get("errors")
+    if isinstance(errors, dict) and errors:
+        ttl_min = min(ttl_min, ERROR_RETRY_MIN)
+    return not scheduling._is_fresh({"read_at": snap.get("refreshed_at")}, now, ttl_min * 60)
 
 
 def _call_read(reader, env, pcfgs):
@@ -244,7 +248,10 @@ def refresh_quota(state_root: Path, cfg: dict, root: Path | None = None,
         if pcfgs is not None and not pcfgs:
             continue
         try:
-            got = _call_read(reader, dict(os.environ) if env is None else env, pcfgs)
+            scrub = set(getattr(reader, "scrub_env", ()) or ())
+            reader_env = ({k: v for k, v in os.environ.items() if k not in scrub}
+                          if env is None else env)
+            got = _call_read(reader, reader_env, pcfgs)
         except Exception as exc:  # noqa: BLE001
             for n in (pcfgs or names or (type(reader).__name__,)):
                 errors[n] = f"{type(exc).__name__}: {exc}"
@@ -430,9 +437,12 @@ def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
     except UnsupportedRequest as exc:
         raise ExecFailure("unsupported_request", str(exc)) from exc
     try:
+        scrub = set(getattr(runner, "scrub_env", ()) or ())
+        proc_env = {k: v for k, v in os.environ.items() if k not in scrub}
+        proc_env.update(request.extra_env)
         proc = subprocess.Popen(argv, cwd=str(request.cwd), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                env={**os.environ, **request.extra_env}, start_new_session=True)
+                                env=proc_env, start_new_session=True)
     except OSError as exc:
         raise ExecFailure("spawn_failed", f"{type(exc).__name__}: {exc}") from exc
     on_pid(proc.pid)

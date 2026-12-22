@@ -347,6 +347,91 @@ class AgyQuotaReaderTest(unittest.TestCase):
         readers = discover_readers(REPO / "adapters")
         self.assertIn(("agy-gemini",), [tuple(r.pools) for r in readers])
 
+    def test_strips_acp_env_vars_while_honoring_explicit_overrides(self):
+        from unittest import mock
+
+        stripped = (
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+            "AGY_ACP_FORCE_FILE_TOKEN_STORAGE",
+            "ANTIGRAVITY_APP_DATA_DIR",
+            "GEMINI_HOME",
+            "GEMINI_DIR",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "env.json"
+            agy_path = Path(tmp) / "agy"
+            agy_path.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os\n"
+                f"keys = {list(stripped)!r}\n"
+                f"open({str(dump)!r}, 'w').write(json.dumps({{k: os.environ.get(k) for k in keys}}))\n"
+                f"print(json.dumps({USAGE!r}))\n",
+                encoding="utf-8",
+            )
+            agy_path.chmod(agy_path.stat().st_mode | stat.S_IEXEC)
+            base_env = {"PATH": tmp + os.pathsep + os.environ.get("PATH", "")}
+            polluted = {k: f"leaked-{k}" for k in stripped}
+            with mock.patch.dict(os.environ, polluted):
+                buckets = self._reader().read(base_env)
+                self.assertTrue(buckets)
+                seen = json.loads(dump.read_text(encoding="utf-8"))
+                self.assertEqual(seen, {k: None for k in stripped})
+                # Explicit caller override must win over inherited stripping.
+                buckets2 = self._reader().read({**base_env, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "explicit-val"})
+                self.assertTrue(buckets2)
+                seen2 = json.loads(dump.read_text(encoding="utf-8"))
+                self.assertEqual(seen2["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "explicit-val")
+
+    def test_nonzero_exit_includes_sanitized_stderr_or_stdout_snippet(self):
+        mod = _load("adapters/antigravity/quota/agy_usage.py", "loome_agy_usage_diag")
+        with tempfile.TemporaryDirectory() as tmp:
+            reader = mod.AgyUsageReader()
+            cases = [
+                ("token=\"super secret with spaces\" ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                 ["super secret", "ghp_ABCDEF"]),
+                ("Authorization: Digest username=\"alice\", response=\"deadbeef1234\"",
+                 ["deadbeef1234"]),
+                ("Cookie: session=abc123; other=xyz789",
+                 ["abc123", "xyz789"]),
+                ("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA123456\n-----END RSA PRIVATE KEY-----",
+                 ["MIIEowIBAAKCAQEA123456"]),
+                ("error reading /Users/realperson/file for alice@corp.com 13812345678",
+                 ["/Users/realperson", "alice@corp.com", "13812345678"]),
+            ]
+            for idx, (payload, forbidden) in enumerate(cases, 1):
+                with self.subTest(payload=payload):
+                    agy_path = Path(tmp) / "agy"
+                    agy_path.write_text(
+                        f"#!{sys.executable}\nimport sys\nsys.stderr.write({payload!r} + '\\n')\nsys.exit(1)\n",
+                        encoding="utf-8",
+                    )
+                    agy_path.chmod(agy_path.stat().st_mode | stat.S_IEXEC)
+                    with self.assertRaises(mod.AgyUsageError) as cm:
+                        reader.read({"PATH": tmp + os.pathsep + os.environ.get("PATH", "")})
+                    msg = str(cm.exception)
+                    self.assertIn("agy usage exited 1:", msg)
+                    self.assertNotIn("\n", msg)
+                    for secret in forbidden:
+                        self.assertNotIn(secret, msg)
+
+            env_out = self._fake(tmp, "echo 'fallback stdout error Authorization: Bearer secret999'\nexit 2\n")
+            with self.assertRaises(mod.AgyUsageError) as cm2:
+                reader.read(env_out)
+            msg2 = str(cm2.exception)
+            self.assertIn("agy usage exited 2:", msg2)
+            self.assertIn("fallback stdout error", msg2)
+            self.assertNotIn("secret999", msg2)
+
+    def test_runner_declares_scrub_env_for_acp_vars(self):
+        expected = {
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+            "AGY_ACP_FORCE_FILE_TOKEN_STORAGE",
+            "ANTIGRAVITY_APP_DATA_DIR",
+            "GEMINI_HOME",
+            "GEMINI_DIR",
+        }
+        self.assertTrue(expected <= set(getattr(agy_runner.AgyRunner, "scrub_env", ())))
+
 
 if __name__ == "__main__":
     unittest.main()

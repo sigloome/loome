@@ -7,17 +7,59 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from pathlib import Path
 
 from core.runner.quota import QuotaBucket
 
 NO_WINDOW_TIME = "1970-01-01T00:00:00Z"
 TIMEOUT = 30
+# ACP / isolated host environments set these to isolate child sessions; inherited values
+# would divert `agy` away from the owner's real Keychain/auth store.
+_STRIPPED_ENV_VARS = (
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    "AGY_ACP_FORCE_FILE_TOKEN_STORAGE",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "GEMINI_HOME",
+    "GEMINI_DIR",
+)
+_SIGNALS = None
+
+
+def _signals():
+    global _SIGNALS
+    if _SIGNALS is None:
+        path = Path(__file__).resolve().parents[3] / "core" / "delivery-workflow" / "signals.py"
+        spec = importlib.util.spec_from_file_location("loome_antigravity_signals", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load signals module from {path}")
+        mod = importlib.util.module_from_spec(spec)
+        previous = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = previous
+        _SIGNALS = mod
+    return _SIGNALS
+
+
+def _error_snippet(stderr: str | None, stdout: str | None) -> str:
+    raw = (stderr or "").strip() or (stdout or "").strip()
+    if not raw:
+        return ""
+    sig = _signals()
+    # Apply PEM masking before signals.redact() (which does not strip PEM blocks itself),
+    # and redact the full text before signals.redact() collapses whitespace and truncates.
+    cleaned = sig._PEM_BLOCK_RE.sub("<redacted>", raw)
+    return sig.redact(cleaned)
 
 
 class AgyUsageError(RuntimeError):
@@ -27,6 +69,7 @@ class AgyUsageError(RuntimeError):
 class AgyUsageReader:
     host = "antigravity"
     pools = ("agy-gemini",)
+    scrub_env = _STRIPPED_ENV_VARS
 
     def __init__(self, pool: str = "agy-gemini", group: str = "Gemini Models") -> None:
         self.pool = pool
@@ -36,7 +79,7 @@ class AgyUsageReader:
     def read(self, env: Mapping[str, str] | None = None,
              pools: Mapping[str, Mapping] | None = None) -> list[QuotaBucket]:
         """Buckets of each configured pool's group; raises `AgyUsageError` when agy cannot be read."""
-        full_env = dict(os.environ)
+        full_env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV_VARS}
         if env:
             full_env.update(env)
         binary = full_env.get("LOOME_AGY_BIN") or shutil.which("agy", path=full_env.get("PATH")) or "agy"
@@ -46,7 +89,9 @@ class AgyUsageReader:
                 timeout=TIMEOUT, env=full_env, check=False,
             )
             if proc.returncode != 0:
-                raise AgyUsageError(f"agy usage exited {proc.returncode}")
+                snippet = _error_snippet(proc.stderr, proc.stdout)
+                msg = f"agy usage exited {proc.returncode}: {snippet}" if snippet else f"agy usage exited {proc.returncode}"
+                raise AgyUsageError(msg)
             data = json.loads(proc.stdout)
             if data.get("status") != "SUCCESS":
                 raise AgyUsageError(f"agy usage status {data.get('status')}")

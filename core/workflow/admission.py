@@ -307,15 +307,16 @@ def early_pressure(
 ) -> list[str]:
     """Signs that the machine is heading towards a pause, before admission would deny.
 
-    Pressure "warning" or worse; compressed memory at 75% of the admission threshold; swap growth
-    at 50% of the admission swap threshold (over the same sample window). `cfg` is the
-    `admission` config section. Reads the samples file, never writes it. A disabled threshold, a
-    missing reading or a bad value contributes no sign (admission itself fails closed on those).
+    Pressure "critical" (when `pause_on_pressure` is active); compressed memory at 75% of the
+    admission threshold (when configured); swap growth at 50% of the admission swap threshold
+    (over the same sample window). `cfg` is the `admission` config section. Reads the samples
+    file, never writes it. A disabled threshold, a missing reading or a bad value contributes
+    no sign (admission itself fails closed on those).
     """
     signs: list[str] = []
     try:
         pressure = readings.get("pressure")
-        if cfg.get("pause_on_pressure") not in (None, "off") and pressure in _PRESSURE_RANK and _PRESSURE_RANK[pressure] >= _PRESSURE_RANK["warning"]:
+        if cfg.get("pause_on_pressure") not in (None, "off") and pressure == "critical":
             signs.append(f"memory pressure is {pressure}")
         comp_pct, compressed, ram = cfg.get("compressed_max_pct_of_ram"), readings.get("compressed"), readings.get("ram")
         if comp_pct is not None and compressed is not None and ram:
