@@ -272,6 +272,66 @@ def explain(kind: str, *, state_root: Path | str, config: dict[str, Any] | None 
     return _explain(kind, s, _load_state(state_root), readings or {}, state_root, quota_cap)
 
 
+def limit_detail(kind: str, *, state_root: Path | str, config: dict[str, Any] | None = None,
+                 readings: dict[str, Any] | None = None, quota_cap: int | None = None,
+                 record: bool = False, now: Any = None, admitted: bool | None = None,
+                 running: int | None = None, waiting: int = 0) -> dict[str, Any]:
+    """Like `limit`, returning the full explain dict plus AIMD transition metadata.
+
+    When `record=True` in auto mode, includes `level_before`, `level_after`, `event`
+    (`grow`|`halve`|`hold`), `early_pressure`, `running`, and `waiting`.
+    """
+    cfg = _config(state_root, config)
+    s = spec(kind, cfg)
+    if s["mode"] == "fixed":
+        return {
+            "kind": kind, "mode": "fixed", "effective": int(s["n"]), "bound": "fixed",
+            "layers": {"fixed": int(s["n"])}, "healthy": None,
+            "level_before": None, "level_after": None, "event": "hold",
+            "early_pressure": [], "running": running, "waiting": int(waiting),
+        }
+    if readings is None:
+        readings = admission.read_readings(state_root)
+    state = _load_state(state_root)
+    entry = _entry(state, kind, s)
+    level_before = entry["level"]
+    level_after = level_before
+    signs: list[str] = []
+    if record:
+        adm = cfg.get("admission") or autopilot_config.DEFAULTS["admission"]
+        signs = admission.early_pressure(adm, readings, state_root, now)
+        try:
+            window_s = float(adm.get("swap_window_min") or 15) * 60
+        except (TypeError, ValueError):
+            window_s = 15 * 60
+        demand = running is None or running + int(waiting) > entry["level"]
+        # Only the feedback level may be the reason runs are held back: while the device or the quota
+        # allows no more than the level, growing it would just store a jump for later.
+        others = [v for v in (_device(kind, s, readings, state_root)["limit"],
+                              quota_cap if kind == "background" else None) if v is not None]
+        demand = demand and (not others or min(others) > entry["level"])
+        next_entry = _feedback_step(
+            entry, s, good=admitted is not False and not signs, demand=demand,
+            t_now=admission.epoch(now), window_s=window_s, immediate_pressure=bool(signs),
+        )
+        state["levels"][kind] = next_entry
+        level_after = next_entry["level"]
+        try:
+            _save_state(state_root, state)
+        except OSError:
+            pass  # the level still applies for this call; the next tick tries again
+    info = _explain(kind, s, state, readings, state_root, quota_cap)
+    event = "grow" if level_after > level_before else ("halve" if level_after < level_before else "hold")
+    info["level_before"] = level_before
+    info["level_after"] = level_after
+    info["event"] = event
+    info["healthy"] = info["feedback"]["healthy"]
+    info["early_pressure"] = signs
+    info["running"] = running
+    info["waiting"] = int(waiting)
+    return info
+
+
 def limit(kind: str, *, state_root: Path | str, config: dict[str, Any] | None = None,
           readings: dict[str, Any] | None = None, quota_cap: int | None = None, record: bool = False,
           now: Any = None, admitted: bool | None = None, running: int | None = None,
@@ -285,37 +345,10 @@ def limit(kind: str, *, state_root: Path | str, config: dict[str, Any] | None = 
     items or queued runs wait for this kind). The tick has demand only when `running + waiting`
     exceeds the current level. `readings` default to a fresh admission reading when an auto limit needs them.
     """
-    cfg = _config(state_root, config)
-    s = spec(kind, cfg)
-    if s["mode"] == "fixed":
-        return int(s["n"])
-    if readings is None:
-        readings = admission.read_readings(state_root)
-    state = _load_state(state_root)
-    if record:
-        signs = admission.early_pressure(cfg.get("admission") or autopilot_config.DEFAULTS["admission"],
-                                         readings, state_root, now)
-        entry = _entry(state, kind, s)
-        adm = cfg.get("admission") or autopilot_config.DEFAULTS["admission"]
-        try:
-            window_s = float(adm.get("swap_window_min") or 15) * 60
-        except (TypeError, ValueError):
-            window_s = 15 * 60
-        demand = running is None or running + int(waiting) > entry["level"]
-        # Only the feedback level may be the reason runs are held back: while the device or the quota
-        # allows no more than the level, growing it would just store a jump for later.
-        others = [v for v in (_device(kind, s, readings, state_root)["limit"],
-                              quota_cap if kind == "background" else None) if v is not None]
-        demand = demand and (not others or min(others) > entry["level"])
-        state["levels"][kind] = _feedback_step(
-            entry, s, good=admitted is not False and not signs, demand=demand,
-            t_now=admission.epoch(now), window_s=window_s, immediate_pressure=bool(signs),
-        )
-        try:
-            _save_state(state_root, state)
-        except OSError:
-            pass  # the level still applies for this call; the next tick tries again
-    return _explain(kind, s, state, readings, state_root, quota_cap)["effective"]
+    return int(limit_detail(
+        kind, state_root=state_root, config=config, readings=readings, quota_cap=quota_cap,
+        record=record, now=now, admitted=admitted, running=running, waiting=waiting,
+    )["effective"])
 
 
 def label(info: dict[str, Any]) -> str:

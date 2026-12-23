@@ -70,7 +70,7 @@ import worktree_bind  # noqa: E402
 import worktree_gc  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 from core.orchestration import OrchestrationError, resolve_backend_id  # noqa: E402
-from core.workflow import admission, autopilot_config, failure_triage, liveness, plugins, slot_sizing, slots, stops, wake, worktree_state  # noqa: E402
+from core.workflow import admission, autopilot_config, failure_triage, liveness, plugins, scheduling_history, slot_sizing, slots, stops, wake, worktree_state  # noqa: E402
 from core.runner.registry import discover_runners  # noqa: E402
 from core.workflow.run_store import TIMED_WAITS, RunStore, default_db_path  # noqa: E402
 
@@ -6485,17 +6485,17 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
                         reader: Any, intake_ready: Callable[[], list[dict]] | None = None,
                         resolve_repo: Callable[[str], Path | None] | None = None,
                         quota_cap: int | None = None,
-                        readings: dict[str, Any] | None = None) -> None:
+                        readings: dict[str, Any] | None = None) -> dict[str, Any]:
     """Once per tick: feed the admission result into the auto slot levels and measure running runs.
 
-    Does nothing while every slot kind is a fixed integer: no sampling, no files."""
-    if not slot_sizing.any_auto(cfg):
-        return
+    Returns a per-kind snapshot (including fixed limits and demand counts) for scheduling history.
+    When every slot kind is a fixed integer, no slot-sizing files are written and no RSS sampling runs."""
+    any_auto = slot_sizing.any_auto(cfg)
     if readings is None:
         adm_enabled = bool((cfg.get("admission") or {}).get("enabled", True))
         readings = (
             (decision.readings if decision is not None else {})
-            if adm_enabled
+            if (adm_enabled or not any_auto)
             else admission.read_readings(sr, reader=reader)
         )
     admitted = bool(decision is not None and decision.admit)
@@ -6505,24 +6505,38 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
                if not boot or not r.get("boot_time") or r["boot_time"] == boot]
     queued = Counter(_slot_kind(r) for r in store.list_runs(status="queued", limit=BIG))
     startable = 0
-    if admitted and intake_ready is not None and slot_sizing.spec("background", cfg)["mode"] == "auto":
+    if admitted and intake_ready is not None and any_auto and slot_sizing.spec("background", cfg)["mode"] == "auto":
         try:  # items the tick could start (the same checks as `_pick`) are demand for background slots
             skip = _busy(store) | _blocked_items(sr)
             startable = sum(1 for i in intake_ready() if i["id"] not in skip and not _unstartable(resolve_repo, i))
         except Exception:  # noqa: BLE001 - unknown demand counts as none
             startable = 0
+    slot_details: dict[str, dict[str, Any]] = {}
+    adm_cfg = cfg.get("admission") or autopilot_config.DEFAULTS["admission"]
+    early_signs = (
+        admission.early_pressure(adm_cfg, readings, sr, now)
+        if readings
+        else []
+    )
     for kind in autopilot_config.DEFAULTS["slots"]:
+        running_k = sum(1 for r in running if r["kind"] == kind)
         if kind == "chat":  # a full chat slot denies instead of queueing: assume one more request would come
             waiting = 1
         else:
             waiting = queued[kind] + (startable if kind == "background" else 0)
         try:
-            slot_sizing.limit(kind, state_root=sr, config=cfg, readings=readings, record=True, now=now,
-                              admitted=admitted, running=sum(1 for r in running if r["kind"] == kind),
-                              waiting=waiting, quota_cap=quota_cap)
+            detail = slot_sizing.limit_detail(
+                kind, state_root=sr, config=cfg, readings=readings, record=any_auto, now=now,
+                admitted=admitted, running=running_k, waiting=waiting, quota_cap=quota_cap,
+            )
+            slot_details[kind] = detail
+            if detail.get("early_pressure"):
+                early_signs = detail["early_pressure"]
         except autopilot_config.AutopilotConfigError:
             continue  # an unreadable value of one kind does not stop the others
-    slot_sizing.sample_runs(sr, _measurable_rows(running), reader=reader, now=now)
+    if any_auto:
+        slot_sizing.sample_runs(sr, _measurable_rows(running), reader=reader, now=now)
+    return {"slot_sizing": slot_details, "early_pressure": early_signs}
 
 
 def _intake_collect(
@@ -6743,8 +6757,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             if (adm_enabled or not slot_sizing.any_auto(cfg))
             else (_phase(out, sr, "slot_readings", admission.read_readings, sr, reader) or {})
         )
-        _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader, intake_ready,
-               resolve_repo, quota_cap, sizing_readings)
+        sizing_snap = _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader,
+                             intake_ready, resolve_repo, quota_cap, sizing_readings)
         if decision is not None and decision.admit:
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
                      intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only, project_root,
@@ -6787,6 +6801,20 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "worktree_gc", _worktree_gc_phase, sr, cfg, now, out, ready_reconcile_db)
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         out["items_opened"] = items.opened
+        if decision is not None:
+            hist_rec = scheduling_history.build_record(
+                now=now,
+                readings=sizing_readings,
+                admission_enabled=adm_enabled,
+                admit=decision.admit,
+                reasons=decision.reasons,
+                early_pressure=(sizing_snap or {}).get("early_pressure") or [],
+                slot_sizing_info=(sizing_snap or {}).get("slot_sizing") or {},
+                started=len(out["started"]),
+                skipped=len(out["skipped"]),
+                quota_cap=quota_cap,
+            )
+            _phase(out, sr, "scheduling_history", scheduling_history.append_record, sr, hist_rec)
     if intake_only and not out["enabled"]:
         out["skipped"].append({"item": intake_only, "reason": "autopilot_disabled"})
     _handle_phase_errors(sr, out, now, notify_ctx=ctx)

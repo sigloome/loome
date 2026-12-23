@@ -64,7 +64,7 @@ from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import relay as callback_relay  # noqa: E402
 from core.handoff import hitl as hitl_items  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
-from core.workflow import autopilot_config, slot_sizing, wake as wake_files  # noqa: E402
+from core.workflow import autopilot_config, scheduling_history, slot_sizing, wake as wake_files  # noqa: E402
 from model import PROMOTED_WORK_ITEM_STATES, lead  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
@@ -624,6 +624,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--work-item", dest="work_item_ref", help="start new work for this work item (id or alias) only")
     s = apsub.add_parser("status", help="admission, slots, runs by status, open HITL items; writes nothing")
     s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
+    s = apsub.add_parser("history", help="read-only summary and export of scheduling history metrics")
+    s.add_argument("--window-min", type=int, default=scheduling_history.DEFAULT_WINDOW_MIN,
+                   help="aggregation window in minutes (default: 1440)")
+    s.add_argument("--export", action="store_true", help="include raw history records in the JSON output")
+    s.add_argument("--limit", type=int, help="with --export: return only the newest N records")
     s = apsub.add_parser("trigger", help="print, install, inspect, or uninstall the platform job that runs the tick")
     tg = s.add_mutually_exclusive_group()
     tg.add_argument("--print", dest="print_job", action="store_true",
@@ -3093,6 +3098,13 @@ def run_autopilot(a):
     warnings: list[str] = []
     if a.apcmd == "status":
         return autopilot_mod.status(sr), warnings
+    if a.apcmd == "history":
+        return scheduling_history.summarize(
+            sr,
+            window_min=a.window_min,
+            export_records=bool(a.export),
+            limit=a.limit,
+        ), warnings
     if a.apcmd == "trigger":
         if a.status_job:
             return autopilot_mod.status_trigger(sr), warnings
@@ -3439,6 +3451,7 @@ def main(argv=None) -> int:
         return {"usage": EXIT_USAGE, "busy": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
     except (ports.PortsError, handoff_drafts.HandoffError, callback_relay.RelayError, quota_runs.QuotaRunsError,
             autopilot_mod.AutopilotError, stops_mod.StopsError, telemetry_mod.TelemetryError,
+            scheduling_history.SchedulingHistoryError,
             ready_reconcile_mod.ReconcileError, worktree_bind_mod.WorktreeBindError,
             worktree_gc_mod.WorktreeGcError, branch_sync_mod.BranchSyncError) as exc:
         extra = getattr(exc, "extra", None) or {}
