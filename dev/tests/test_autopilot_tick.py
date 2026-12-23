@@ -2687,5 +2687,129 @@ class MultiAndZeroRepoTests(Base):
                             for r in self.store().list_runs(kind="background")))
 
 
+class CowCloneAndQuotaPrecheckTests(Base):
+    """APFS CoW object unsharing in `_clone_run_dir` and pre-clone quota pool eligibility checks."""
+
+    def test_clone_run_dir_breaks_hardlinks_and_isolates_objects(self):
+        repo = self.make_repo("cow-repo")
+        # Pack objects so `.git/objects/pack/*` exists and is hardlinked by `git clone --local`.
+        git("gc", "--quiet", cwd=repo)
+        clone = self.tmp / "clone-cow"
+        base = autopilot._clone_run_dir(repo, clone, "autopilot/cow-test")
+        self.assertTrue(base)
+        objs = [p for p in (clone / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(objs)
+        self.assertTrue(all(os.lstat(p).st_nlink == 1 for p in objs))
+        # Mutating/adding commits in the clone does not affect the source repository's refs or objects.
+        (clone / "new.txt").write_text("isolated", encoding="utf-8")
+        git("add", ".", cwd=clone)
+        git("commit", "-q", "-m", "clone commit", cwd=clone)
+        clone_head = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        repo_cat = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", clone_head], capture_output=True)
+        self.assertNotEqual(repo_cat.returncode, 0)
+
+    def test_clone_run_dir_falls_back_to_no_hardlinks_when_cp_c_fails(self):
+        repo = self.make_repo("cow-fallback")
+        git("gc", "--quiet", cwd=repo)
+        clone = self.tmp / "clone-fallback"
+        real_run = subprocess.run
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            if cmd[:3] == ["cp", "-c", "-p"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "not APFS")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(autopilot.sys, "platform", "darwin"), \
+                mock.patch.object(autopilot.subprocess, "run", side_effect=fake_run):
+            autopilot._clone_run_dir(repo, clone, "autopilot/fallback-test")
+
+        self.assertTrue(any(c[:3] == ["cp", "-c", "-p"] for c in seen_cmds))
+        self.assertTrue(any("--no-hardlinks" in c for c in seen_cmds))
+        objs = [p for p in (clone / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(objs)
+        self.assertTrue(all(os.lstat(p).st_nlink == 1 for p in objs))
+
+    def test_quota_precheck_skips_cloning_and_attempts_when_no_eligible_pool(self):
+        import quota_runs
+
+        self.config(enabled=True, slots={"background": 3}, prep_max_concurrent=2)
+        repo = self.make_repo("quota-precheck")
+        t0 = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
+        sched = {
+            "balancing": {"enabled": True},
+            "stale_after_min": 60,
+            "pools": {"pa": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05}},
+            "task_types": {"implement": ["pa"], "chore": ["pa"], "repro": ["pa"], "research": ["pa"]},
+            "kind_task_type": {"feature": "implement", "chore": "chore"},
+        }
+        # Fresh snapshot where `pa` is exhausted -> quota_pick returns pool=None for every task type.
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [{"pool": "pa", "window": "5h", "remaining_fraction": 0.0,
+                         "reset_at": reset_at, "read_at": quota_runs.iso(t0)}],
+            "errors": {},
+        }), encoding="utf-8")
+
+        ready_items = [
+            {"id": "it-1", "alias": "IN-Q1", "title": "first", "kind": "feature", "summary": "s", "repos": ["app"]},
+            {"id": "it-2", "alias": "IN-Q2", "title": "second", "kind": "feature", "summary": "s", "repos": ["app"]},
+        ]
+        repro_items = [
+            {"id": "rep-1", "alias": "IN-QR1", "title": "bug1", "kind": "bug", "summary": "s", "repos": ["app"], "released": []},
+            {"id": "rep-2", "alias": "IN-QR2", "title": "bug2", "kind": "bug", "summary": "s", "repos": ["app"], "released": []},
+        ]
+        prep_items = [
+            {"id": "prep-1", "alias": "IN-QP1", "title": "p1", "kind": "feature", "status": "new",
+             "prep_kind": "feature", "basis": "b1", "summary": "s", "repos": ["app"]},
+            {"id": "prep-2", "alias": "IN-QP2", "title": "p2", "kind": "feature", "status": "new",
+             "prep_kind": "feature", "basis": "b2", "summary": "s", "repos": ["app"]},
+        ]
+        start_calls: list[tuple[str, str]] = []
+        with mock.patch.object(autopilot, "_clone_run_dir") as clone_mock:
+            out = self.tick(
+                now=t0,
+                sched_cfg=sched,
+                intake_ready=lambda: ready_items,
+                intake_start=lambda iid, key: start_calls.append((iid, key)),
+                intake_repro_pending=lambda: repro_items,
+                intake_prep_pending=lambda: prep_items,
+                resolve_repo=lambda _n: repo,
+            )
+
+        self.assertEqual(clone_mock.call_count, 0)
+        self.assertEqual(start_calls, [])
+        self.assertEqual(self.launched, [])
+        self.assertEqual(self.store().list_runs(kind="background"), [])
+        self.assertFalse((self.sr / "autopilot" / "item-failures.json").exists())
+        self.assertEqual(autopilot._load_attempts(self.sr), {})
+        self.assertEqual(autopilot._load_prep_attempts(self.sr), {})
+        self.assertEqual(
+            out["skipped"],
+            [
+                {"item": "it-1", "reason": "no_eligible_pool"},
+                {"item": "rep-1", "reason": "no_eligible_pool"},
+                {"item": "prep-1", "reason": "no_eligible_pool"},
+            ],
+        )
+
+        # If quota_pick raises unexpectedly, pre-check fails open and proceeds normally.
+        with mock.patch.object(quota_runs, "quota_pick", side_effect=RuntimeError("unexpected")):
+            out_open = self.tick(
+                now=t0,
+                sched_cfg=sched,
+                intake_ready=lambda: ready_items[:1],
+                intake_start=lambda iid, key: start_calls.append((iid, key)),
+                resolve_repo=lambda _n: repo,
+            )
+        self.assertEqual(len(start_calls), 1)
+        self.assertEqual(len(out_open["started"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

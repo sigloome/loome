@@ -511,17 +511,17 @@ class CrashProtectionAdmissionTests(TmpCase):
 
     def test_defaults_include_crash_protection_thresholds(self):
         cfg = autopilot_config.load(self.root)
-        self.assertEqual(cfg["admission"]["swap_used_max_gib"], 12)
+        self.assertEqual(cfg["admission"]["swap_used_max_gib"], 6)
         self.assertAlmostEqual(cfg["admission"]["load_max_per_core"], 0.85)
         self.assertEqual(cfg["admission"]["boot_cooldown_sec"], 240)
         self.assertIsNone(cfg["admission"]["compressed_max_pct_of_ram"])
 
     def test_swap_used_max_gib_hard_gate_and_disable(self):
         cfg = autopilot_config.load(self.root)
-        self.assertTrue(self.check(reading(swap_used=11 * GIB), config=cfg, record=False).admit)
-        d = self.check(reading(swap_used=12 * GIB), config=cfg, record=False)
+        self.assertTrue(self.check(reading(swap_used=5 * GIB), config=cfg, record=False).admit)
+        d = self.check(reading(swap_used=6 * GIB), config=cfg, record=False)
         self.assertFalse(d.admit)
-        self.assertIn("swap used 12.0 GiB", d.reasons[0])
+        self.assertIn("swap used 6.0 GiB", d.reasons[0])
 
         # swap_used=None fails closed even if swap_growth_gib is disabled
         cfg_only_cap = autopilot_config.load(self.root)
@@ -529,9 +529,9 @@ class CrashProtectionAdmissionTests(TmpCase):
         d_none = self.check(reading(swap_used=None), config=cfg_only_cap, record=False)
         self.assertFalse(d_none.admit)
         self.assertEqual(d_none.reasons, ["swap usage unreadable"])
-        d_cap = self.check(reading(swap_used=12 * GIB), config=cfg_only_cap, record=False)
+        d_cap = self.check(reading(swap_used=6 * GIB), config=cfg_only_cap, record=False)
         self.assertFalse(d_cap.admit)
-        self.assertIn("swap used 12.0 GiB", d_cap.reasons[0])
+        self.assertIn("swap used 6.0 GiB", d_cap.reasons[0])
 
         # null disables swap_used_max_gib
         cfg["admission"]["swap_used_max_gib"] = None

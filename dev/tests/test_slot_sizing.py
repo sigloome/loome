@@ -191,16 +191,16 @@ class FeedbackTests(Case):
         from core.workflow import admission
         c = cfg(background=auto(min=1, max=8, reserve_gib=0, default_run_gib=1))
         adm = c["admission"]
-        # Default swap_used_max_gib=12 -> 75% is 9 GiB
-        self.assertEqual(admission.early_pressure(adm, {**HEALTHY, "swap_used": int(8.9 * GIB)}, self.sr, self.clock), [])
-        signs = admission.early_pressure(adm, {**HEALTHY, "swap_used": 9 * GIB}, self.sr, self.clock)
+        # Default swap_used_max_gib=6 -> 75% is 4.5 GiB
+        self.assertEqual(admission.early_pressure(adm, {**HEALTHY, "swap_used": int(4.4 * GIB)}, self.sr, self.clock), [])
+        signs = admission.early_pressure(adm, {**HEALTHY, "swap_used": int(4.5 * GIB)}, self.sr, self.clock)
         self.assertEqual(len(signs), 1)
         self.assertIn("75%", signs[0])
         self.assertEqual(admission.early_pressure({**adm, "swap_used_max_gib": None}, {**HEALTHY, "swap_used": 10 * GIB}, self.sr, self.clock), [])
 
         self.tick_n(3 * 7, c)
         self.assertEqual(self.level(), 8)
-        self.tick_n(1, c, readings={**HEALTHY, "swap_used": 9 * GIB})
+        self.tick_n(1, c, readings={**HEALTHY, "swap_used": int(4.5 * GIB)})
         self.assertEqual(self.level(), 4)
 
     def test_slot_ac6_denied_admission_halves(self):

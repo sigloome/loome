@@ -1447,6 +1447,71 @@ def _clone_checked(c: "_Ctx", repo: Path, path: Path, branch: str, *,
     return base
 
 
+def _cow_clone_dir(repo: Path, path: Path) -> bool:
+    """Clone `repo` via `--local` hardlinks and break `.git/objects` hardlinks with APFS CoW (`cp -c`)."""
+    try:
+        proc = subprocess.run(
+            ["git", "clone", "-q", "--local", "--no-checkout", str(repo), str(path)],
+            capture_output=True, text=True, timeout=600,
+        )
+    except (OSError, subprocess.SubprocessError):
+        proc = None
+    if proc is None or proc.returncode != 0:
+        shutil.rmtree(path, ignore_errors=True)
+        return False
+    objects_dir = path / ".git" / "objects"
+    if objects_dir.is_symlink() or not objects_dir.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+        return False
+    pid = os.getpid()
+    try:
+        for root, _dirs, files in os.walk(objects_dir, followlinks=False):
+            root_path = Path(root)
+            for name in files:
+                fpath = root_path / name
+                st = os.lstat(fpath)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink <= 1:
+                    continue
+                tmp = fpath.with_name(f".{fpath.name}.cow.{pid}.tmp")
+                try:
+                    cp = subprocess.run(
+                        ["cp", "-c", "-p", str(fpath), str(tmp)],
+                        capture_output=True, text=True, timeout=120,
+                    )
+                    if cp.returncode != 0:
+                        shutil.rmtree(path, ignore_errors=True)
+                        return False
+                    os.replace(tmp, fpath)
+                finally:
+                    if tmp.exists() or tmp.is_symlink():
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
+                if os.lstat(fpath).st_nlink != 1:
+                    shutil.rmtree(path, ignore_errors=True)
+                    return False
+    except (OSError, subprocess.SubprocessError):
+        shutil.rmtree(path, ignore_errors=True)
+        return False
+    return True
+
+
+def _clone_local_no_hardlinks(repo: Path, path: Path) -> None:
+    """Clone `repo` into `path` with `--no-checkout` and every `.git/objects` regular file unshared (`st_nlink == 1`)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin" and _cow_clone_dir(repo, path):
+        return
+    try:
+        proc = subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", "--no-checkout", str(repo), str(path)],
+                              capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        proc = None
+    if proc is None or proc.returncode != 0:
+        shutil.rmtree(path, ignore_errors=True)
+        raise AutopilotError("git clone failed", "clone_failed")
+
+
 def _clone_run_dir(repo: Path, path: Path, branch: str, *,
                    extra_branches: Iterable[str] = (), item: dict | None = None,
                    info_out: dict | None = None) -> str:
@@ -1458,15 +1523,7 @@ def _clone_run_dir(repo: Path, path: Path, branch: str, *,
     resolved = _fetch_extra_branches(repo, candidates) if candidates else {}
     target_branch = _select_target_branch(item, resolved)
     base = resolved[target_branch][1] if target_branch else default_base
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        proc = subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", "--no-checkout", str(repo), str(path)],
-                              capture_output=True, text=True, timeout=600)
-    except (OSError, subprocess.SubprocessError):
-        proc = None
-    if proc is None or proc.returncode != 0:
-        shutil.rmtree(path, ignore_errors=True)
-        raise AutopilotError("git clone failed", "clone_failed")
+    _clone_local_no_hardlinks(repo, path)
     _git(path, "remote", "remove", "origin")
     # Checkout the run branch BEFORE fetching active branches so HEAD never points to a branch being updated.
     made = _git(path, "checkout", "-q", "-b", branch, base, timeout=300)
@@ -2564,10 +2621,42 @@ def _fail_row(c: _Ctx, row: dict, code: str) -> None:
     c.out["manual"].append({"run_id": row["run_id"], "code": code})
 
 
+def _precheck_quota_eligible(c: _Ctx, sa: dict, ap: dict) -> bool:
+    """Check quota pool eligibility before cloning a new workspace when balancing is enabled."""
+    if not c.sched_cfg or sa.get("cwd"):
+        return True
+    if "item" in ap:
+        meta = ap["item"]
+        kind = meta.get("kind")
+        ktt = (c.sched_cfg.get("kind_task_type") or {})
+        task_type = sa.get("task_type") or (ktt[kind] if kind in ktt else "implement")
+    elif "repro" in ap:
+        meta = ap["repro"]
+        task_type = sa.get("task_type") or "repro"
+    elif "prep" in ap:
+        meta = ap["prep"]
+        task_type = sa.get("task_type") or "research"
+    else:
+        return True
+    import quota_runs
+    try:
+        if not quota_runs._balancing_on(c.sched_cfg):
+            return True
+        pick = quota_runs.quota_pick(c.sr, c.sched_cfg, task_type, now=c.now)
+    except Exception:  # noqa: BLE001 - unexpected quota probe/config error fails open
+        return True
+    if pick.get("pool") is None:
+        c.out["skipped"].append({"item": meta.get("id"), "reason": "no_eligible_pool"})
+        return False
+    return True
+
+
 def _launch_row(c: _Ctx, row: dict) -> str:
     """Claim a queued row under its slot and start or resume it detached.
 
-    Returns "started", "no_slot", "dep_blocked", "deps_pending", "dropped" or "manual".
+    Returns "started", "no_slot" (the row stays queued), "no_quota" (pre-clone quota check found
+    no eligible pool), "dep_blocked", "deps_pending", "dropped" (a new item row that could not be
+    started: its row is deleted, nothing external is left behind) or "manual".
     """
     dep_st = c.store.dep_status(row["run_id"])
     if not dep_st["satisfied"]:
@@ -2612,6 +2701,8 @@ def _launch_row(c: _Ctx, row: dict) -> str:
     elif not sa.get("cwd") and not ap.get("item") and not ap.get("repro") and not ap.get("prep"):
         _fail_row(c, row, "no_start_args")
         return "manual"
+    if not resume and not _precheck_quota_eligible(c, sa, ap):
+        return "no_quota"
     if sa.get("write_access") and row.get("kind") in ("background", "scheduled"):
         sa.setdefault("dev_run", True)  # a never-started resume must build the same development request
         sa.setdefault("sandbox", bool((c.cfg or {}).get("sandbox", False)))
@@ -2913,7 +3004,7 @@ def _new_background(c: _Ctx) -> None:
                                                           "branch", "requirement_branches", "answers")
                                if picked.get(k) is not None}}})
         result = _launch_row(c, c.store.get_run(run_id))
-        if result == "no_slot":  # nothing happened yet: the row is not worth keeping
+        if result in ("no_slot", "no_quota"):  # nothing happened yet: the row is not worth keeping
             c.store.delete_run(run_id)
             return
         if c.intake_only:  # one explicitly named item: exactly one attempt
@@ -2996,13 +3087,13 @@ def _new_repro(c: _Ctx) -> None:
                                                           "branch", "requirement_branches", "basis")
                                if picked.get(k) is not None}}})
         result = _launch_row(c, c.store.get_run(run_id))
-        if result in ("no_slot", "fetch_failed"):  # nothing happened: not an attempt
+        if result in ("no_slot", "fetch_failed", "no_quota"):  # nothing happened: not an attempt
             c.store.delete_run(run_id)
             del attempts[picked["id"]]
             if earlier is not None:
                 attempts[picked["id"]] = earlier
             _write_private(_attempts_path(c.sr), json.dumps(attempts))
-            if result == "no_slot":
+            if result in ("no_slot", "no_quota"):
                 return  # the other repositories' work goes on after a failing fetch
 
 
@@ -3099,14 +3190,14 @@ def _new_prep(c: _Ctx) -> None:
             task_type="research", start_args={"autopilot": {"prep": prep_meta}},
         )
         result = _launch_row(c, c.store.get_run(run_id))
-        if result in ("no_slot", "fetch_failed"):
+        if result in ("no_slot", "fetch_failed", "no_quota"):
             c.store.delete_run(run_id)
             if earlier is not None:
                 attempts[picked["id"]] = earlier
             else:
                 attempts.pop(picked["id"], None)
             _write_private(_prep_attempts_path(c.sr), json.dumps(attempts))
-            if result == "no_slot":
+            if result in ("no_slot", "no_quota"):
                 return
 
 
