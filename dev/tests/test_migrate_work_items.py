@@ -117,7 +117,7 @@ class TestMigrateWorkItems(unittest.TestCase):
         self.adapter = mwi._load_sqlite_adapter()
         self.fake_home = self.tmp / "home"
         self.fake_home.mkdir()
-        self.env = {k: v for k, v in os.environ.items() if k not in ("LOOME_DATA_DB", "LOOME_STATE_ROOT")}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("LOOME_", "GIT_"))}
         self.env["HOME"] = str(self.fake_home)
 
     def _build_rich_legacy_db(self, db_path: Path) -> dict[str, tuple[str, str]]:

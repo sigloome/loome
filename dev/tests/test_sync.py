@@ -265,6 +265,7 @@ class SafetyTests(SyncTestCase):
         self.g(self.env_repo, "commit", "-qam", "x")
         import os  # noqa: PLC0415
         old = dict(os.environ)
+        os.environ.clear()
         os.environ.update(self.env)
         try:
             done, note = self.sync_mod.push(self.env_repo)
@@ -468,6 +469,7 @@ class SafetyTests(SyncTestCase):
             return res_pull
 
         old_env = dict(os.environ)
+        os.environ.clear()
         os.environ.update(env_b)
         self.sync_mod.pull = pull_then_race
         try:

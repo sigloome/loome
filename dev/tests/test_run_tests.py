@@ -41,12 +41,13 @@ class ParallelRunnerTests(unittest.TestCase):
                 subprocess.run(cmd, cwd=root, check=True, capture_output=True)
         return root
 
-    def run_runner(self, root: Path, *args: str) -> subprocess.CompletedProcess:
+    def run_runner(self, root: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, "-B", str(root / "dev/run_tests.py"), *args],
             cwd=root,
             capture_output=True,
             text=True,
+            env=env,
         )
 
     def test_parallel_passing_and_timings(self):
@@ -349,6 +350,31 @@ class DefaultJobsAndNiceTests(unittest.TestCase):
             ),
         })
         r = ParallelRunnerTests.run_runner(self, root, "--jobs", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_worker_strips_hostile_loome_and_host_home_env(self):
+        """[WI-02be2751] Worker subprocesses strip hostile LOOME_*/GIT_*/HOST_HOME overrides."""
+        import os
+        root = ParallelRunnerTests.make_tree(self, {
+            "dev/tests/test_env_clean.py": (
+                "import os, unittest\n"
+                "class E(unittest.TestCase):\n"
+                "    def test_clean(self):\n"
+                "        for k in ('LOOME_STATE_ROOT', 'LOOME_DATA_DB', 'LOOME_PROJECT_CONFIG', 'CODEX_HOME', 'GIT_DIR'):\n"
+                "            self.assertNotIn(k, os.environ)\n"
+                "        self.assertEqual(os.environ.get('LOOME_TEST_JOBS'), '2')\n"
+            ),
+        })
+        env = dict(
+            os.environ,
+            LOOME_STATE_ROOT="/tmp/hostile-sr",
+            LOOME_DATA_DB="/tmp/hostile.db",
+            LOOME_PROJECT_CONFIG="/tmp/hostile.json",
+            CODEX_HOME="/tmp/hostile-codex",
+            GIT_DIR="/tmp/hostile-git",
+            LOOME_TEST_JOBS="2",
+        )
+        r = ParallelRunnerTests.run_runner(self, root, "--jobs", "1", env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 

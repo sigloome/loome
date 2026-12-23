@@ -15,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_sync import SyncTestCase, USER_RECORDS  # noqa: E402
@@ -515,6 +516,7 @@ class IntakeSyncTestCase(SyncTestCase):
 
         old_env = dict(os.environ)
         old_cwd = os.getcwd()
+        os.environ.clear()
         os.environ.update(env_b)
         os.environ["LOOME_DATA_CLI"] = str(home_b / ".loome" / "core" / "store" / "loome_data.py")
         sync.records_sync = raced_sync
@@ -584,6 +586,23 @@ class IntakeSyncTestCase(SyncTestCase):
         # Project remote MUST NOT have received the user's unpushed commit or any background sync commit.
         self.assertEqual(self.g(self.project_remote, "rev-parse", "main").stdout.strip(), remote_head_before)
         self.assertEqual(self.g(self.target, "rev-parse", "HEAD").stdout.strip(), local_head)
+
+    def test_hostile_loome_env_never_leaks_to_external_state_root(self):
+        """[WI-02be2751] Hostile LOOME_STATE_ROOT/LOOME_DATA_DB/LOOME_PROJECT_CONFIG never leak out of temp HOMEs."""
+        hostile_sr = self.tmp / "hostile-state-root"
+        hostile_sr.mkdir()
+        hostile_db = self.tmp / "hostile-db" / "loome.db"
+        hostile_cfg = self.tmp / "hostile-project.json"
+        hostile_cfg.write_text('{"delivery": {"project": "hostile"}}\n', encoding="utf-8")
+        hostile_vars = {
+            "LOOME_STATE_ROOT": str(hostile_sr),
+            "LOOME_DATA_DB": str(hostile_db),
+            "LOOME_PROJECT_CONFIG": str(hostile_cfg),
+        }
+        with mock.patch.dict(os.environ, hostile_vars):
+            self.test_optimistic_claim_start_pre_pull_and_concurrent_push_race()
+        self.assertEqual(list(hostile_sr.rglob("*")), [])
+        self.assertFalse(hostile_db.exists())
 
 
 if __name__ == "__main__":

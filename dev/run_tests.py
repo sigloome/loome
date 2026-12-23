@@ -61,6 +61,7 @@ STATIC_GUARDRAILS = (
     "dev/tests/test_doc_budget.py",
     "dev/tests/test_always_on_rules.py",
 )
+HOST_HOME_VARS = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")
 
 
 # -- glob & git helpers (same semantics as core/delivery-workflow/testing.py)
@@ -407,7 +408,13 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
     results: list[dict] = []
     lock = threading.Lock()
     script = str(Path(__file__).resolve())
-    worker_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    # Strip ambient loome/git/host-home overrides so workers never inherit real state roots;
+    # keep LOOME_TEST_* knobs (such as LOOME_TEST_JOBS and LOOME_TEST_DATA_CLI).
+    worker_env = {
+        k: v for k, v in os.environ.items()
+        if (not k.startswith(("LOOME_", "GIT_")) or k.startswith("LOOME_TEST_")) and k not in HOST_HOME_VARS
+    }
+    worker_env["PYTHONDONTWRITEBYTECODE"] = "1"
     num_workers = max(1, min(jobs, len(test_ids)))
 
     def spawn_worker():
