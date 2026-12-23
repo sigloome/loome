@@ -50,7 +50,7 @@ _WINDOW_ALIASES = {
 _WINDOW_BY_MINUTES = {300: "5h", 10080: "weekly"}
 # Engine-level deny rules enforced by `agy --settings` in read-only mode (verified on agy 1.6.1).
 # `command(regex:.*)` and `command(*)` both hard-block shell commands even when user settings.json
-# has `permissions.allow` entries (which are also cleared via `permissions.allow: []`).
+# has `permissions.allow` entries (non-`read_file` allow rules are also stripped).
 READ_ONLY_DENY_RULES = ("command(regex:.*)", "command(*)", "write_file(*)", "mcp(*)", "read_url(*)")
 # Sensitive paths under `$HOME` blocked via resolved absolute `read_file(<abs-path>)` prefix rules
 # (verified on agy 1.6.1: `read_file(...)` matches resolved absolute path prefixes, not `~` or globs).
@@ -90,11 +90,15 @@ def _resolve_configured_bin(configured: str) -> Path | None:
     return Path(configured).expanduser()
 
 
-def _user_deny_rules() -> list[str]:
-    """Read `permissions.deny` from `~/.gemini/antigravity-cli/settings.json` when present.
+_WILDCARD_CHARS = frozenset("*?[]")
 
-    Verified on agy 1.6.1: `--settings` replaces `permissions.deny` instead of merging it,
-    so read-only runs carry forward user-configured deny rules alongside loome's own rules.
+
+def _user_permission_rules(key: str) -> list[str]:
+    """Read `permissions.<key>` from `~/.gemini/antigravity-cli/settings.json` when present.
+
+    Verified on agy 1.6.1: `--settings` replaces `permissions.allow` and `permissions.deny`
+    per sub-key instead of merging them, so read-only runs carry forward user deny rules and
+    safe `read_file(<abs-dir>)` allow rules.
     """
     path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
     try:
@@ -106,16 +110,59 @@ def _user_deny_rules() -> list[str]:
     perms = data.get("permissions")
     if not isinstance(perms, dict):
         return []
-    raw = perms.get("deny")
+    raw = perms.get(key)
     if not isinstance(raw, list):
         return []
     return [r for r in raw if isinstance(r, str) and r.strip()]
 
 
+def _safe_read_only_allow_rule(rule: str, raw_home: Path, resolved_home: Path) -> str | None:
+    """Return a normalized `read_file(<resolved-abs-dir>)` allow rule, or None if unsafe.
+
+    Rejects non-`read_file(...)` rules, wildcards/regex, relative paths (including `~`), `/`,
+    `$HOME`, and ancestors of `$HOME` so read-only runs only read explicitly allowed subtrees.
+    """
+    text = rule.strip()
+    if not (text.startswith("read_file(") and text.endswith(")")):
+        return None
+    raw_path = text[len("read_file("):-1].strip()
+    if not raw_path or raw_path.startswith("regex:") or any(ch in _WILDCARD_CHARS for ch in raw_path):
+        return None
+    path = Path(raw_path)
+    if not path.is_absolute():
+        return None
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == Path("/") or resolved == resolved_home or resolved == raw_home:
+        return None
+    if resolved in resolved_home.parents or resolved in raw_home.parents:
+        return None
+    return f"read_file({resolved})"
+
+
 def _read_only_sensitive_deny_rules() -> list[str]:
-    """Resolved absolute `read_file(...)` prefix deny rules for sensitive paths under `$HOME`."""
-    home = Path.home().resolve()
-    return [f"read_file({home / rel})" for rel in _READ_ONLY_SENSITIVE_HOME_PATHS]
+    """Absolute `read_file(...)` prefix deny rules for sensitive paths under `$HOME`.
+
+    Writes both the raw `$HOME/<rel>` path, `$HOME.resolve()/<rel>`, and `(home / rel).resolve()`
+    (deduplicated) so symlinks on `$HOME` or on the sensitive target itself cannot bypass `deny`.
+    """
+    raw_home = Path.home()
+    resolved_home = raw_home.resolve()
+    rules: list[str] = []
+    for rel in _READ_ONLY_SENSITIVE_HOME_PATHS:
+        candidates = [raw_home / rel, resolved_home / rel]
+        for base in (raw_home, resolved_home):
+            try:
+                candidates.append((base / rel).resolve())
+            except (OSError, RuntimeError):
+                pass
+        for cand in candidates:
+            rule = f"read_file({cand})"
+            if rule not in rules:
+                rules.append(rule)
+    return rules
 
 
 class AgyRunner:
@@ -192,16 +239,25 @@ class AgyRunner:
         explicit_sandbox = settings.get("enableTerminalSandbox") is True
         if read_only:
             # `--disable-slash-commands` neutralizes `--mode plan` in agy 1.6.1; omit it here and
-            # enforce hard read-only at the engine permission layer via `permissions.allow: []`
-            # (clears inherited user allow rules) and `permissions.deny`.
+            # enforce hard read-only at the engine permission layer via `permissions.allow`
+            # (carrying forward only safe `read_file(<abs-dir>)` rules) and `permissions.deny`.
             argv.extend(["--mode", "plan"])
             settings["toolPermission"] = "request-review"
             settings["agentMode"] = "plan"
             perms = dict(settings["permissions"]) if isinstance(settings.get("permissions"), dict) else {}
-            perms["allow"] = []
+            raw_home = Path.home()
+            resolved_home = raw_home.resolve()
+            raw_allow = perms.get("allow")
+            req_allow = [r for r in raw_allow if isinstance(r, str)] if isinstance(raw_allow, list) else []
+            allow: list[str] = []
+            for rule in (*req_allow, *_user_permission_rules("allow")):
+                safe = _safe_read_only_allow_rule(rule, raw_home, resolved_home)
+                if safe and safe not in allow:
+                    allow.append(safe)
+            perms["allow"] = allow
             raw_deny = perms.get("deny")
             deny = [r for r in raw_deny if isinstance(r, str)] if isinstance(raw_deny, list) else []
-            for rule in (*_user_deny_rules(), *READ_ONLY_DENY_RULES, *_read_only_sensitive_deny_rules()):
+            for rule in (*_user_permission_rules("deny"), *READ_ONLY_DENY_RULES, *_read_only_sensitive_deny_rules()):
                 if rule not in deny:
                     deny.append(rule)
             perms["deny"] = deny
