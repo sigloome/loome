@@ -542,6 +542,22 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
         )
 
     if not bounce:
+        if is_stop and not payload.get("audit_disabled"):
+            try:
+                from core.workflow import prose_auditor  # noqa: PLC0415
+                acfg = prose_auditor.load_auditor_config(sr)
+                if prose_auditor.should_audit(cls, event.get("text") or "", acfg):
+                    prose_auditor.enqueue_audit(sr, {
+                        "host": host,
+                        "session": session,
+                        "issue": issue["ref"] if issue else None,
+                        "subcause": cls,
+                        "rule": verdict["rule"],
+                        "cwd": cwd,
+                        "reply_text": event.get("text") or "",
+                    })
+            except Exception:  # noqa: BLE001 - async audit enqueue must never affect stop hook
+                pass
         # Native hooks keep their mark until the next prompt, including across replays.
         if is_stop and not payload.get("hook_event_name") and not payload.get("turn_id"):
             stops.end_turn(sr, session)

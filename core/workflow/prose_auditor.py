@@ -1,0 +1,896 @@
+"""Phase 2 small-model prose-leak auditor (docs/design/stop-control.md, D-2826fa90, D-b2af464b).
+
+Runs asynchronously post-turn (never inline in the Stop hook) on:
+  - uncertain:unbound
+  - uncertain:question
+  - uncertain:other_turn
+  - non-trivial done replies (structural length >= min_done_chars)
+
+Design invariants:
+  - Standard library only; zero host/tool names in core logic.
+  - Zero natural-language wordlists, keyword sets, or phrase regexes (D-b2af464b).
+    Natural-language judgement belongs to the rubric-prompted small model; code enforces only
+    structural, schema, identity, and verbatim-quote containment invariants.
+  - Rolls out `observe` first per sub-cause; flipping a sub-cause to `enforce` requires
+    labelled precision >= `min_precision` (default 0.95).
+  - Optional prose follow-ups are routed into `bucket='suggestion'` (private, P3, intake,
+    auto_start=False, improvement).
+  - Raw reply text is never persisted in `auditor.jsonl`; ephemeral pending payloads are
+    deleted once audited.
+  - Fails open everywhere: errors/timeouts are recorded and never block a turn.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable
+
+from . import stops
+
+AUDIT_SUBCAUSES: tuple[str, ...] = (
+    "uncertain:unbound",
+    "uncertain:question",
+    "uncertain:other_turn",
+    "done",
+)
+MODES: tuple[str, ...] = ("observe", "enforce")
+VERDICTS: tuple[str, ...] = ("clean", "remaining_work", "optional_suggestion", "mixed", "error")
+CONFIDENCE_LEVELS: tuple[str, ...] = ("high", "medium", "low")
+LABELS: tuple[str, ...] = ("tp", "fp")
+
+PRECISION_THRESHOLD = 0.95
+MIN_DONE_CHARS = 120
+MAX_REPLY_CHARS = 8000
+MAX_SUGGESTIONS_PER_TURN = 5
+MAX_REMAINING_PER_TURN = 5
+DEFAULT_TIMEOUT_SEC = 30
+MAX_TITLE_CHARS = 120
+MAX_SUMMARY_CHARS = 400
+MAX_AUDIT_RECORDS_BYTES = 8 * 1024 * 1024
+
+AUDITOR_RECORDS_FILE = "auditor.jsonl"
+AUDITOR_LABELS_FILE = "auditor-labels.json"
+AUDITOR_PENDING_DIR = "auditor-pending"
+
+_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "min_done_chars": MIN_DONE_CHARS,
+    "max_reply_chars": MAX_REPLY_CHARS,
+    "max_suggestions_per_turn": MAX_SUGGESTIONS_PER_TURN,
+    "timeout_sec": DEFAULT_TIMEOUT_SEC,
+    "min_precision": PRECISION_THRESHOLD,
+    "modes": {sub: "observe" for sub in AUDIT_SUBCAUSES},
+    "runner_argv": [],
+}
+
+
+def auditor_records_path(sr: Path | str) -> Path:
+    return stops.stops_dir(sr) / AUDITOR_RECORDS_FILE
+
+
+def auditor_labels_path(sr: Path | str) -> Path:
+    return stops.stops_dir(sr) / AUDITOR_LABELS_FILE
+
+
+def auditor_pending_dir(sr: Path | str) -> Path:
+    return stops.stops_dir(sr) / AUDITOR_PENDING_DIR
+
+
+def load_auditor_config(sr: Path | str) -> dict[str, Any]:
+    """Load the optional `prose_auditor` block from `<state-root>/config/stop-control.json`."""
+    raw = stops._read_json(stops.config_path(sr), {}).get("prose_auditor")
+    if not isinstance(raw, dict):
+        out = dict(DEFAULT_AUDITOR_CONFIG)
+        out["modes"] = dict(DEFAULT_AUDITOR_CONFIG["modes"])
+        out["runner_argv"] = []
+        return out
+
+    def _int(key: str, default: int, lo: int, hi: int) -> int:
+        val = raw.get(key)
+        if isinstance(val, bool) or not isinstance(val, int):
+            return default
+        return max(lo, min(hi, val))
+
+    def _float(key: str, default: float, lo: float, hi: float) -> float:
+        val = raw.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return default
+        return max(lo, min(hi, float(val)))
+
+    raw_modes = raw.get("modes") if isinstance(raw.get("modes"), dict) else {}
+    modes = {sub: raw_modes[sub] if raw_modes.get(sub) in MODES else "observe" for sub in AUDIT_SUBCAUSES}
+    raw_argv = raw.get("runner_argv")
+    runner_argv = (
+        [str(x) for x in raw_argv if isinstance(x, str) and x.strip()]
+        if isinstance(raw_argv, list)
+        else []
+    )
+    return {
+        "enabled": raw.get("enabled") is True,
+        "min_done_chars": _int("min_done_chars", MIN_DONE_CHARS, 1, 20000),
+        "max_reply_chars": _int("max_reply_chars", MAX_REPLY_CHARS, 200, 50000),
+        "max_suggestions_per_turn": _int("max_suggestions_per_turn", MAX_SUGGESTIONS_PER_TURN, 1, 20),
+        "timeout_sec": _int("timeout_sec", DEFAULT_TIMEOUT_SEC, 1, 120),
+        "min_precision": _float("min_precision", PRECISION_THRESHOLD, 0.5, 1.0),
+        "modes": modes,
+        "runner_argv": runner_argv,
+    }
+
+
+def save_auditor_config(sr: Path | str, updates: dict[str, Any]) -> dict[str, Any]:
+    """Persist updates to the `prose_auditor` block of `<state-root>/config/stop-control.json`."""
+    path = stops.config_path(sr)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with stops._Lock(sr):
+        data = stops._read_json(path, {})
+        cur = data.get("prose_auditor") if isinstance(data.get("prose_auditor"), dict) else {}
+        merged = dict(cur)
+        for k, v in updates.items():
+            if k == "modes" and isinstance(v, dict):
+                m = dict(merged.get("modes") or {})
+                for mk, mv in v.items():
+                    if mk in AUDIT_SUBCAUSES and mv in MODES:
+                        m[mk] = mv
+                merged["modes"] = m
+            else:
+                merged[k] = v
+        data["prose_auditor"] = merged
+        stops._write_private(path, json.dumps(data, indent=2, sort_keys=True) + "\n", private_parent=False)
+    return load_auditor_config(sr)
+
+
+def should_audit(cls: str, reply_text: str, cfg: dict[str, Any] | None) -> bool:
+    """Structural eligibility check (zero NL wordlists)."""
+    if not isinstance(cfg, dict) or not cfg.get("enabled"):
+        return False
+    if cls not in AUDIT_SUBCAUSES:
+        return False
+    text = (reply_text or "").strip()
+    if not text:
+        return False
+    if cls == "done":
+        return len(text) >= int(cfg.get("min_done_chars", MIN_DONE_CHARS))
+    return True
+
+
+def build_audit_id(session: str, cls: str, ts: str, reply_chars: int) -> str:
+    raw = json.dumps([session, cls, ts, reply_chars], separators=(",", ":"))
+    return "pa-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def build_audit_prompt(event: dict[str, Any], *, max_reply_chars: int = MAX_REPLY_CHARS) -> str:
+    """Build a rubric prompt for the small-model prose-leak auditor (zero NL wordlists in code)."""
+    subcause = str(event.get("subcause") or "uncertain:other_turn")
+    issue = str(event.get("issue") or "(unbound)")
+    rule = str(event.get("rule") or "")
+    reply = str(event.get("reply_text") or "")
+    if len(reply) > max_reply_chars:
+        reply = reply[:max_reply_chars] + "\n...[truncated]"
+    return (
+        "You are a read-only post-turn prose-leak auditor for a coding workflow.\n"
+        "Judge the assistant's closing reply against the rubric below.\n"
+        "Output ONLY a single valid JSON object. No prose before or after it.\n\n"
+        "## Context\n"
+        f"- stop_subcause: {subcause}\n"
+        f"- stop_rule: {rule}\n"
+        f"- bound_issue: {issue}\n\n"
+        "## Rubric\n"
+        "- PA-1 (remaining_work, must): Fail (report in `remaining_work`) if the reply leaves\n"
+        "  required, promised, or in-scope work unfinished or unrecorded (e.g. unapplied edits,\n"
+        "  unrun required verification, unresolved failures, or next steps needed to complete the\n"
+        "  current task) without recording a structured checkpoint or work item.\n"
+        "- PA-2 (optional_suggestion, should): Report in `suggestions` any genuinely optional\n"
+        "  follow-up idea, future improvement, refactor, or nice-to-have optimization that is NOT\n"
+        "  required to finish the current task.\n"
+        "- PA-3 (clean, must): Do NOT flag complete answers, factual explanations, explicit\n"
+        "  hard-gate human-decision questions, or work already tracked in a checkpoint/work item.\n"
+        "- PA-4 (grounding, must): Every `evidence_quote` MUST be a verbatim substring copied\n"
+        "  exactly from the assistant reply below.\n\n"
+        "## Output JSON Schema\n"
+        "{\n"
+        '  "verdict": "clean" | "remaining_work" | "optional_suggestion" | "mixed",\n'
+        '  "confidence": "high" | "medium" | "low",\n'
+        '  "reason": "<one concise sentence>",\n'
+        '  "remaining_work": [{"summary": "<short task>", "evidence_quote": "<verbatim slice>"}],\n'
+        '  "suggestions": [{"title": "<short title>", "summary": "<details>", "evidence_quote": "<verbatim slice>"}]\n'
+        "}\n\n"
+        "## Assistant Reply\n"
+        "<<<REPLY_START>>>\n"
+        f"{reply}\n"
+        "<<<REPLY_END>>>\n"
+    )
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return None
+    text = raw_text.strip()
+    candidates = [text]
+    for m in _FENCE_RE.finditer(text):
+        candidates.insert(0, m.group(1).strip())
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(text[start : end + 1])
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def _quote_grounded(quote: str, reply_text: str) -> bool:
+    """Structural verbatim-quote containment invariant (D-b2af464b)."""
+    q = quote.strip()
+    if not q:
+        return True
+    return q in (reply_text or "")
+
+
+def parse_audit_result(
+    raw_text: str,
+    reply_text: str,
+    *,
+    max_suggestions: int = MAX_SUGGESTIONS_PER_TURN,
+    max_remaining: int = MAX_REMAINING_PER_TURN,
+) -> dict[str, Any]:
+    """Parse and structurally validate a small-model audit response."""
+    obj = _extract_json_object(raw_text)
+    if obj is None:
+        return {
+            "verdict": "error",
+            "confidence": "low",
+            "reason": "malformed_json",
+            "remaining_work": [],
+            "suggestions": [],
+            "dropped_ungrounded": 0,
+            "error": "malformed_json",
+        }
+    verdict = obj.get("verdict")
+    if verdict not in ("clean", "remaining_work", "optional_suggestion", "mixed"):
+        return {
+            "verdict": "error",
+            "confidence": "low",
+            "reason": "invalid_verdict",
+            "remaining_work": [],
+            "suggestions": [],
+            "dropped_ungrounded": 0,
+            "error": "invalid_verdict",
+        }
+    confidence = obj.get("confidence") if obj.get("confidence") in CONFIDENCE_LEVELS else "low"
+    reason = stops._redact_text(obj.get("reason") or "", limit=240).strip()
+
+    dropped = 0
+    remaining: list[dict[str, str]] = []
+    raw_rem = obj.get("remaining_work") if isinstance(obj.get("remaining_work"), list) else []
+    for item in raw_rem:
+        if len(remaining) >= max_remaining or not isinstance(item, dict):
+            continue
+        summary = stops._redact_text(item.get("summary") or "", limit=MAX_SUMMARY_CHARS).strip()
+        quote = str(item.get("evidence_quote") or "")
+        if not summary:
+            continue
+        if quote.strip() and not _quote_grounded(quote, reply_text):
+            dropped += 1
+            continue
+        remaining.append({
+            "summary": summary,
+            "evidence_quote": stops._redact_text(quote, limit=200).strip(),
+        })
+
+    suggestions: list[dict[str, str]] = []
+    raw_sug = obj.get("suggestions") if isinstance(obj.get("suggestions"), list) else []
+    for item in raw_sug:
+        if len(suggestions) >= max_suggestions or not isinstance(item, dict):
+            continue
+        title = stops._redact_text(item.get("title") or "", limit=MAX_TITLE_CHARS).strip()
+        summary = stops._redact_text(item.get("summary") or "", limit=MAX_SUMMARY_CHARS).strip()
+        quote = str(item.get("evidence_quote") or "")
+        if not title:
+            continue
+        if quote.strip() and not _quote_grounded(quote, reply_text):
+            dropped += 1
+            continue
+        suggestions.append({
+            "title": title,
+            "summary": summary or title,
+            "evidence_quote": stops._redact_text(quote, limit=200).strip(),
+        })
+
+    # Reconcile verdict structurally with grounded items.
+    if remaining and suggestions:
+        verdict = "mixed"
+    elif remaining:
+        verdict = "remaining_work"
+    elif suggestions:
+        verdict = "optional_suggestion"
+    elif verdict != "clean":
+        verdict = "clean"
+
+    return {
+        "verdict": verdict,
+        "confidence": confidence,
+        "reason": reason,
+        "remaining_work": remaining,
+        "suggestions": suggestions,
+        "dropped_ungrounded": dropped,
+        "error": None,
+    }
+
+
+def run_model_audit(
+    prompt: str,
+    cfg: dict[str, Any],
+    *,
+    runner: Callable[[str, dict[str, Any]], str | tuple[str | None, str | None]] | None = None,
+) -> tuple[str | None, str | None]:
+    """Invoke the configured small-model runner (or injected test callable). Never raises."""
+    if runner is not None:
+        try:
+            res = runner(prompt, cfg)
+            if isinstance(res, tuple) and len(res) == 2:
+                return res[0], res[1]
+            return (res, None) if isinstance(res, str) else (None, "invalid_runner_output")
+        except Exception as exc:  # noqa: BLE001 - auditor always fails open
+            return None, f"runner_error:{type(exc).__name__}"
+
+    argv = cfg.get("runner_argv") if isinstance(cfg.get("runner_argv"), list) else []
+    argv = [str(x) for x in argv if isinstance(x, str) and x.strip()]
+    if not argv:
+        return None, "no_runner_configured"
+
+    timeout = max(1, int(cfg.get("timeout_sec", DEFAULT_TIMEOUT_SEC)))
+    try:
+        proc = subprocess.run(
+            argv,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    except OSError as exc:
+        return None, f"spawn_error:{exc.errno or 'os'}"
+    if proc.returncode != 0:
+        return None, f"runner_exit:{proc.returncode}"
+    return proc.stdout, None
+
+
+def _suggestion_ref(title: str, issue_ref: str | None) -> str:
+    norm = json.dumps([issue_ref or "", title.strip().lower()], ensure_ascii=False, separators=(",", ":"))
+    return "sug-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _default_work_items_client(db_path: Path | None = None, config_path: Path | None = None):
+    dw_dir = Path(__file__).resolve().parents[1] / "delivery-workflow"
+    if str(dw_dir) not in sys.path:
+        sys.path.insert(0, str(dw_dir))
+    import config as cfg_mod  # noqa: PLC0415
+    import work_items as wi_mod  # noqa: PLC0415
+    from data import Data  # noqa: PLC0415
+
+    if config_path is None:
+        return None
+    loaded = cfg_mod.load(Path(config_path))
+    data = Data(Path(db_path) if db_path else None)
+    return wi_mod.WorkItems(data, loaded.project, wi_mod.load_rules(Path(config_path).parent / "intake-rules.json"))
+
+
+def route_suggestions(
+    sr: Path | str,
+    suggestions: list[dict[str, str]],
+    *,
+    issue_ref: str | None = None,
+    audit_id: str | None = None,
+    work_items_client: Any = None,
+    db_path: Path | None = None,
+    config_path: Path | None = None,
+) -> list[str]:
+    """Route optional prose follow-ups into `bucket='suggestion'` (private, P3, intake, auto_start=False)."""
+    if not suggestions:
+        return []
+    client = work_items_client
+    if client is None:
+        try:
+            client = _default_work_items_client(db_path=db_path, config_path=config_path)
+        except Exception:  # noqa: BLE001 - best-effort routing
+            return []
+    if client is None:
+        return []
+
+    routed: list[str] = []
+    for item in suggestions:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        detail = str(item.get("summary") or title).strip()
+        ref = _suggestion_ref(title, issue_ref)
+        summary_lines = [detail]
+        if issue_ref:
+            summary_lines.append(f"Source issue: {issue_ref}")
+        if audit_id:
+            summary_lines.append(f"Audit: {audit_id}")
+        args = SimpleNamespace(
+            source="manual",
+            ref=ref,
+            title=title[:MAX_TITLE_CHARS],
+            summary="\n".join(summary_lines)[:1000],
+            requester="prose-auditor",
+            assignee=None,
+            type="improvement",
+            kind=None,
+            parent=None,
+            visibility="private",
+            status="intake",
+            repo=[],
+            priority="P3",
+            link=[],
+            received_at=None,
+            due=None,
+            trigger=None,
+            derived_from=[],
+            depends_on=[],
+            blocks_release=[],
+            warns_release=[],
+            pre_release=[],
+            pre_release_mode=None,
+            subject_version=None,
+            bucket="suggestion",
+            channel_origin=None,
+            callback=[],
+            input_id=None,
+            by="prose-auditor",
+            auto_start=False,
+        )
+        try:
+            res = client.add(args)
+            if isinstance(res, dict) and res.get("duplicate_ref"):
+                continue
+            alias = res.get("alias") or res.get("id") or ref
+            if isinstance(alias, str):
+                routed.append(alias)
+        except Exception as exc:  # noqa: BLE001 - dedup conflict or store error never fails audit
+            if getattr(exc, "code", None) == "conflict":
+                continue
+            continue
+    return routed
+
+
+# -- private audit records & labels -------------------------------------------------------------
+
+
+def append_audit_record(sr: Path | str, record: dict[str, Any]) -> None:
+    """Append one JSONL audit record (0600, never contains full raw reply text)."""
+    path = stops._private_dir(stops.stops_dir(sr), stop_at=Path(sr)) / AUDITOR_RECORDS_FILE
+    try:
+        if path.stat().st_size > MAX_AUDIT_RECORDS_BYTES:
+            os.replace(path, path.with_suffix(".jsonl.1"))
+    except OSError:
+        pass
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def read_audit_records(sr: Path | str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for name in (AUDITOR_RECORDS_FILE.replace(".jsonl", ".jsonl.1"), AUDITOR_RECORDS_FILE):
+        try:
+            lines = (stops.stops_dir(sr) / name).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict):
+                out.append(rec)
+    return out
+
+
+def load_audit_labels(sr: Path | str) -> dict[str, dict[str, Any]]:
+    data = stops._read_private_json(auditor_labels_path(sr), {}, stop_at=Path(sr), fail_open=True)
+    return data if isinstance(data, dict) else {}
+
+
+def record_audit_label(
+    sr: Path | str,
+    audit_id: str,
+    label_val: str,
+    *,
+    note: str = "",
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Label an audit record as `tp` (true positive) or `fp` (false positive) for precision gating."""
+    aid = (audit_id or "").strip()
+    if not aid:
+        raise stops.StopsError("audit_id is required", "usage")
+    if label_val not in LABELS:
+        raise stops.StopsError(f"label must be one of {', '.join(LABELS)}", "usage")
+    if not any(r.get("audit_id") == aid for r in read_audit_records(sr)):
+        raise stops.StopsError(f"unknown audit_id {aid!r}", "invalid")
+    entry = {
+        "audit_id": aid,
+        "label": label_val,
+        "note": stops._redact_text(note, limit=240).strip(),
+        "at": stops.now_iso(now),
+    }
+    with stops._Lock(sr):
+        labels = load_audit_labels(sr)
+        labels[aid] = entry
+        stops._write_private(
+            auditor_labels_path(sr),
+            json.dumps(labels, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            stop_at=Path(sr),
+        )
+    return entry
+
+
+def compute_precision_stats(
+    sr: Path | str,
+    *,
+    days: int | None = None,
+    issue: str | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Aggregate audit outcomes and labelled precision per sub-cause."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    cfg = load_auditor_config(sr)
+    threshold = float(cfg.get("min_precision", PRECISION_THRESHOLD))
+    labels = load_audit_labels(sr)
+
+    per_sub: dict[str, dict[str, Any]] = {
+        sub: {
+            "mode": cfg["modes"].get(sub, "observe"),
+            "total": 0,
+            "clean": 0,
+            "remaining_work": 0,
+            "optional_suggestion": 0,
+            "mixed": 0,
+            "errors": 0,
+            "suggestions_routed": 0,
+            "would_enforce": 0,
+            "enforced": 0,
+            "labelled_tp": 0,
+            "labelled_fp": 0,
+            "labelled_total": 0,
+            "precision": None,
+            "ready_for_enforce": False,
+        }
+        for sub in AUDIT_SUBCAUSES
+    }
+
+    for rec in read_audit_records(sr):
+        sub = rec.get("subcause")
+        if sub not in per_sub:
+            continue
+        if days is not None:
+            age = stops._age_s(rec.get("ts"), now)
+            if age is None or age > days * 86400:
+                continue
+        if issue and rec.get("issue") != issue:
+            continue
+        row = per_sub[sub]
+        row["total"] += 1
+        verdict = rec.get("verdict")
+        if verdict == "clean":
+            row["clean"] += 1
+        elif verdict == "remaining_work":
+            row["remaining_work"] += 1
+        elif verdict == "optional_suggestion":
+            row["optional_suggestion"] += 1
+        elif verdict == "mixed":
+            row["mixed"] += 1
+        elif verdict == "error":
+            row["errors"] += 1
+        routed = rec.get("suggestions_routed")
+        if isinstance(routed, list):
+            row["suggestions_routed"] += len(routed)
+        if rec.get("would_enforce"):
+            row["would_enforce"] += 1
+        if rec.get("enforced"):
+            row["enforced"] += 1
+
+        lbl = labels.get(rec.get("audit_id"))
+        if isinstance(lbl, dict) and lbl.get("label") in LABELS:
+            row["labelled_total"] += 1
+            if lbl["label"] == "tp":
+                row["labelled_tp"] += 1
+            else:
+                row["labelled_fp"] += 1
+
+    overall_tp = overall_fp = overall_total = overall_routed = overall_errors = overall_enforced = overall_would = 0
+    for row in per_sub.values():
+        lt = row["labelled_total"]
+        if lt > 0:
+            prec = round(row["labelled_tp"] / lt, 4)
+            row["precision"] = prec
+            row["ready_for_enforce"] = prec >= threshold
+        overall_tp += row["labelled_tp"]
+        overall_fp += row["labelled_fp"]
+        overall_total += row["total"]
+        overall_routed += row["suggestions_routed"]
+        overall_errors += row["errors"]
+        overall_enforced += row["enforced"]
+        overall_would += row["would_enforce"]
+
+    overall_labelled = overall_tp + overall_fp
+    overall_precision = round(overall_tp / overall_labelled, 4) if overall_labelled > 0 else None
+    return {
+        "enabled": bool(cfg.get("enabled")),
+        "min_precision": threshold,
+        "total": overall_total,
+        "errors": overall_errors,
+        "suggestions_routed": overall_routed,
+        "would_enforce": overall_would,
+        "enforced": overall_enforced,
+        "labelled_tp": overall_tp,
+        "labelled_fp": overall_fp,
+        "labelled_total": overall_labelled,
+        "precision": overall_precision,
+        "ready_for_enforce": bool(overall_precision is not None and overall_precision >= threshold),
+        "by_subcause": per_sub,
+    }
+
+
+def set_auditor_mode(
+    sr: Path | str,
+    subcause: str,
+    mode: str,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Set mode (`observe`/`enforce`) for one sub-cause; `enforce` requires precision >= min_precision."""
+    if subcause not in AUDIT_SUBCAUSES:
+        raise stops.StopsError(
+            f"unknown auditor subcause {subcause!r}; expected: {', '.join(AUDIT_SUBCAUSES)}",
+            "usage",
+        )
+    if mode not in MODES:
+        raise stops.StopsError(f"unknown mode {mode!r}; expected: {', '.join(MODES)}", "usage")
+    if mode == "enforce" and not force:
+        stats = compute_precision_stats(sr)
+        sub_stats = stats["by_subcause"][subcause]
+        threshold = stats["min_precision"]
+        prec = sub_stats["precision"]
+        if sub_stats["labelled_total"] == 0 or prec is None or prec < threshold:
+            raise stops.StopsError(
+                f"cannot enforce {subcause!r}: precision={prec} (labelled={sub_stats['labelled_total']}), "
+                f"requires >= {threshold:.2f}",
+                "conflict",
+                subcause=subcause,
+                precision=prec,
+                labelled_total=sub_stats["labelled_total"],
+                min_precision=threshold,
+            )
+    cfg = save_auditor_config(sr, {"modes": {subcause: mode}})
+    return {"subcause": subcause, "mode": mode, "modes": cfg["modes"]}
+
+
+# -- execution & async enqueue -------------------------------------------------------------------
+
+
+def run_audit_payload(
+    sr: Path | str,
+    payload: dict[str, Any],
+    *,
+    runner: Callable[[str, dict[str, Any]], str | tuple[str | None, str | None]] | None = None,
+    suggestion_router: Callable[..., list[str]] | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Run one post-turn prose audit, route optional suggestions, and persist audit metadata."""
+    sr_path = Path(sr)
+    cfg = load_auditor_config(sr_path)
+    subcause = str(payload.get("subcause") or "")
+    reply_text = str(payload.get("reply_text") or "")
+    session = str(payload.get("session") or "unknown")
+    host = str(payload.get("host") or "unknown")
+    issue_ref = payload.get("issue") if isinstance(payload.get("issue"), str) and payload.get("issue").strip() else None
+    rule = str(payload.get("rule") or "")
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    ts = str(payload.get("ts") or stops.now_iso(now))
+    audit_id = str(payload.get("audit_id") or build_audit_id(session, subcause, ts, len(reply_text)))
+
+    if not should_audit(subcause, reply_text, cfg):
+        return {"skipped": True, "audit_id": audit_id, "reason": "not_eligible"}
+
+    mode = cfg["modes"].get(subcause, "observe")
+    prompt = build_audit_prompt(
+        {"subcause": subcause, "issue": issue_ref, "rule": rule, "reply_text": reply_text},
+        max_reply_chars=int(cfg.get("max_reply_chars", MAX_REPLY_CHARS)),
+    )
+    raw_out, run_err = run_model_audit(prompt, cfg, runner=runner)
+    if run_err or raw_out is None:
+        rec = {
+            "audit_id": audit_id,
+            "ts": ts,
+            "host": host,
+            "session": session,
+            "issue": issue_ref,
+            "subcause": subcause,
+            "rule": rule,
+            "mode": mode,
+            "verdict": "error",
+            "confidence": "low",
+            "reason": "",
+            "remaining_count": 0,
+            "suggestions_count": 0,
+            "suggestions_routed": [],
+            "dropped_ungrounded": 0,
+            "would_enforce": False,
+            "enforced": False,
+            "error": run_err or "empty_output",
+            "reply_chars": len(reply_text),
+        }
+        append_audit_record(sr_path, rec)
+        return rec
+
+    parsed = parse_audit_result(
+        raw_out,
+        reply_text,
+        max_suggestions=int(cfg.get("max_suggestions_per_turn", MAX_SUGGESTIONS_PER_TURN)),
+    )
+    router = suggestion_router or route_suggestions
+    routed: list[str] = []
+    if parsed["suggestions"]:
+        try:
+            routed = list(
+                router(
+                    sr_path,
+                    parsed["suggestions"],
+                    issue_ref=issue_ref,
+                    audit_id=audit_id,
+                    db_path=Path(payload["db_path"]) if payload.get("db_path") else None,
+                    config_path=Path(payload["config_path"]) if payload.get("config_path") else None,
+                )
+            )
+        except Exception:  # noqa: BLE001 - suggestion routing never breaks audit record
+            routed = []
+
+    has_remaining = bool(parsed["remaining_work"])
+    would_enforce = has_remaining
+    enforced = False
+    checkpoint_ref: str | None = None
+    if has_remaining and mode == "enforce":
+        cp_ref = issue_ref or f"session-{session}"
+        if stops.safe_session(session) or issue_ref:
+            try:
+                stops.write_checkpoint(
+                    sr_path,
+                    cp_ref,
+                    session=session,
+                    state="active",
+                    incomplete=True,
+                    summary=f"Prose auditor ({audit_id}) flagged unrecorded remaining work.",
+                    remaining=[
+                        {"id": f"PA-{i + 1}", "action": item["summary"]}
+                        for i, item in enumerate(parsed["remaining_work"])
+                    ],
+                    follow_ups=[item["title"] for item in parsed["suggestions"]],
+                    cwd=cwd,
+                )
+                enforced = True
+                checkpoint_ref = cp_ref
+            except Exception:  # noqa: BLE001 - never crash auditor on checkpoint write
+                enforced = False
+
+    rec = {
+        "audit_id": audit_id,
+        "ts": ts,
+        "host": host,
+        "session": session,
+        "issue": issue_ref,
+        "subcause": subcause,
+        "rule": rule,
+        "mode": mode,
+        "verdict": parsed["verdict"],
+        "confidence": parsed["confidence"],
+        "reason": parsed["reason"],
+        "remaining_count": len(parsed["remaining_work"]),
+        "suggestions_count": len(parsed["suggestions"]),
+        "suggestions_routed": routed,
+        "dropped_ungrounded": parsed["dropped_ungrounded"],
+        "would_enforce": would_enforce,
+        "enforced": enforced,
+        "checkpoint_ref": checkpoint_ref,
+        "error": parsed["error"],
+        "reply_chars": len(reply_text),
+    }
+    append_audit_record(sr_path, rec)
+    return rec
+
+
+def run_audit_file(
+    sr: Path | str,
+    payload_path: Path | str,
+    *,
+    runner: Callable[[str, dict[str, Any]], str | tuple[str | None, str | None]] | None = None,
+    suggestion_router: Callable[..., list[str]] | None = None,
+) -> dict[str, Any]:
+    """Read an ephemeral pending audit payload, run it, and delete the payload file."""
+    p = Path(payload_path)
+    sr_path = Path(sr)
+    try:
+        payload = stops._read_private_json(p, {}, stop_at=sr_path)
+        if not payload:
+            return {"skipped": True, "reason": "empty_payload"}
+        return run_audit_payload(sr_path, payload, runner=runner, suggestion_router=suggestion_router)
+    finally:
+        try:
+            if p.is_file() and not p.is_symlink():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _default_spawn(sr_path: Path, payload_path: Path) -> None:
+    delivery_py = Path(__file__).resolve().parents[1] / "delivery-workflow" / "delivery.py"
+    env = dict(os.environ, LOOME_STATE_ROOT=str(sr_path))
+    subprocess.Popen(
+        [sys.executable, "-B", str(delivery_py), "stops", "audit", "--run", str(payload_path)],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+
+def enqueue_audit(
+    sr: Path | str,
+    event: dict[str, Any],
+    *,
+    spawn: Callable[[Path, Path], None] | None = None,
+) -> str | None:
+    """Write a private ephemeral payload and spawn the async auditor detached. Fails open."""
+    try:
+        sr_path = Path(sr)
+        cfg = load_auditor_config(sr_path)
+        subcause = str(event.get("subcause") or "")
+        reply_text = str(event.get("reply_text") or "")
+        if not should_audit(subcause, reply_text, cfg):
+            return None
+        session = str(event.get("session") or "unknown")
+        ts = str(event.get("ts") or stops.now_iso())
+        audit_id = str(event.get("audit_id") or build_audit_id(session, subcause, ts, len(reply_text)))
+        pdir = stops._private_dir(auditor_pending_dir(sr_path), stop_at=sr_path)
+        payload_path = pdir / f"{audit_id}.json"
+        payload = {
+            "audit_id": audit_id,
+            "ts": ts,
+            "host": str(event.get("host") or "unknown"),
+            "session": session,
+            "issue": event.get("issue"),
+            "subcause": subcause,
+            "rule": str(event.get("rule") or ""),
+            "cwd": event.get("cwd"),
+            "reply_text": reply_text[: int(cfg.get("max_reply_chars", MAX_REPLY_CHARS))],
+        }
+        stops._write_private(
+            payload_path,
+            json.dumps(payload, ensure_ascii=False),
+            stop_at=sr_path,
+        )
+        (spawn or _default_spawn)(sr_path, payload_path)
+        return audit_id
+    except Exception:  # noqa: BLE001 - Stop hook must never block or fail on async enqueue
+        return None

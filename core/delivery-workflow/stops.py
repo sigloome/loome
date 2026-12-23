@@ -28,7 +28,7 @@ if str(LOOME_ROOT) not in sys.path:
     sys.path.insert(0, str(LOOME_ROOT))
 
 from core.handoff import hitl  # noqa: E402
-from core.workflow import failure_triage, stops as store, wake  # noqa: E402
+from core.workflow import failure_triage, prose_auditor, stops as store, wake  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 from data import Data, label  # noqa: E402
 
@@ -208,7 +208,8 @@ def report(sr: Path, *, days: int | None = None, issue: str | None = None, now: 
            "by_cause": dict(sorted(per_cause.items())), "coverage": coverage(sr, days=days, now=now),
            "work": store.work_rows(sr, ref=issue, include_done=True),
            "checkpoints": cp_summary,
-           "persistent_telemetry": persistent_telemetry}
+           "persistent_telemetry": persistent_telemetry,
+           "prose_auditor": prose_auditor.compute_precision_stats(sr, days=days, issue=issue, now=now)}
     out["text"] = render_report(out)
     return out
 
@@ -265,6 +266,15 @@ def render_report(r: dict) -> str:
             f"persistent stops: {pt.get('persistent_stops', 0)}, reminders: {pt.get('reminders_issued', 0)} "
             f"(checkpoint_only: {pt.get('checkpoint_only_reminders', 0)}), stalls: {pt.get('stalls_total', 0)}, "
             f"no_progress_hits: {np.get('hits', 0)}"
+        )
+    pa = r.get("prose_auditor") or {}
+    if pa.get("total") or pa.get("enabled"):
+        prec_s = f"{pa['precision']:.1%}" if isinstance(pa.get("precision"), (int, float)) else "n/a"
+        lines.append(
+            f"prose auditor: enabled={pa.get('enabled')}, total={pa.get('total', 0)}, "
+            f"suggestions_routed={pa.get('suggestions_routed', 0)}, "
+            f"would_enforce={pa.get('would_enforce', 0)}, enforced={pa.get('enforced', 0)}, "
+            f"precision={prec_s} ({pa.get('labelled_tp', 0)}/{pa.get('labelled_total', 0)})"
         )
     return "\n".join(lines)
 
@@ -1159,3 +1169,30 @@ def resume_prompt_cmd(sr: Path, a, *, db=None) -> dict:
 
     prompt = hitl.redact("\n".join(lines), limit=hitl.MAX_BODY)
     return {"ref": ref_label, "state": state, "prompt": prompt}
+
+
+# -- Phase 2 prose-leak auditor ---------------------------------------------------------------------
+
+
+def audit_cmd(sr: Path, a) -> dict:
+    """Run an async prose-audit payload, report precision stats, label records, or toggle modes."""
+    run_file = getattr(a, "run_file", None)
+    if run_file:
+        return prose_auditor.run_audit_file(sr, Path(run_file))
+    label_id = getattr(a, "label_id", None)
+    label_val = getattr(a, "label_val", None)
+    if label_id or label_val:
+        if not (label_id and label_val):
+            raise StopsError("--label requires AUDIT_ID and tp|fp", "usage")
+        return prose_auditor.record_audit_label(
+            sr, label_id, label_val, note=str(getattr(a, "note", None) or "")
+        )
+    subcause = getattr(a, "subcause", None)
+    mode = getattr(a, "mode_val", None)
+    if subcause or mode:
+        if not (subcause and mode):
+            raise StopsError("--mode requires SUBCAUSE and observe|enforce", "usage")
+        return prose_auditor.set_auditor_mode(sr, subcause, mode, force=bool(getattr(a, "force", False)))
+    return prose_auditor.compute_precision_stats(
+        sr, days=getattr(a, "days", None), issue=getattr(a, "work_item", None)
+    )
